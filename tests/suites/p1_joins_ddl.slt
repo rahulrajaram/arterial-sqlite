@@ -1,0 +1,144 @@
+# P1-3 differential SQL completeness suite (verified against Python sqlite3 3.53.1)
+
+statement ok
+CREATE TABLE ltbl (id INTEGER PRIMARY KEY, k INTEGER, lv TEXT)
+
+statement ok
+CREATE TABLE rtbl (id INTEGER PRIMARY KEY, k INTEGER, rv TEXT)
+
+statement ok
+INSERT INTO ltbl VALUES (1, 10, 'L1'), (2, 20, 'L2'), (3, NULL, 'LN')
+
+statement ok
+INSERT INTO rtbl VALUES (1, 20, 'R2'), (2, 30, 'R3'), (3, NULL, 'RN')
+
+# RIGHT JOIN
+query ITTT rowsort
+SELECT ltbl.id, ltbl.lv, rtbl.rv, rtbl.k FROM ltbl RIGHT JOIN rtbl ON ltbl.k = rtbl.k
+----
+2 L2 R2 20
+NULL NULL R3 30
+NULL NULL RN NULL
+
+# RIGHT OUTER JOIN with WHERE filter on outer side
+query ITT rowsort
+SELECT ltbl.id, ltbl.lv, rtbl.rv FROM ltbl RIGHT OUTER JOIN rtbl ON ltbl.k = rtbl.k WHERE ltbl.id IS NULL
+----
+NULL NULL R3
+NULL NULL RN
+
+# FULL OUTER JOIN
+query ITTT rowsort
+SELECT ltbl.id, ltbl.lv, rtbl.id, rtbl.rv FROM ltbl FULL OUTER JOIN rtbl ON ltbl.k = rtbl.k
+----
+1 L1 NULL NULL
+2 L2 1 R2
+3 LN NULL NULL
+NULL NULL 2 R3
+NULL NULL 3 RN
+
+# FULL JOIN without OUTER keyword
+query II rowsort
+SELECT ltbl.k, rtbl.k FROM ltbl FULL JOIN rtbl ON ltbl.k = rtbl.k
+----
+10 NULL
+20 20
+NULL 30
+NULL NULL
+NULL NULL
+
+# INNER JOIN USING
+query ITT rowsort
+SELECT k, lv, rv FROM ltbl INNER JOIN rtbl USING (k)
+----
+20 L2 R2
+
+# LEFT JOIN USING
+query ITT rowsort
+SELECT k, lv, rv FROM ltbl LEFT JOIN rtbl USING (k)
+----
+10 L1 NULL
+20 L2 R2
+NULL LN NULL
+
+# RIGHT JOIN USING
+query ITT rowsort
+SELECT k, lv, rv FROM ltbl RIGHT JOIN rtbl USING (k)
+----
+20 L2 R2
+30 NULL R3
+NULL NULL RN
+
+# CREATE TABLE AS SELECT
+statement ok
+CREATE TABLE ct_copy AS SELECT id, k, lv FROM ltbl WHERE id <= 2
+
+query ITT rowsort
+SELECT id, k, lv FROM ct_copy
+----
+1 10 L1
+2 20 L2
+
+# CREATE TABLE IF NOT EXISTS AS SELECT (no-op when exists)
+statement ok
+CREATE TABLE IF NOT EXISTS ct_copy AS SELECT id, k, lv FROM ltbl WHERE id = 3
+
+query ITT rowsort
+SELECT id, k, lv FROM ct_copy
+----
+1 10 L1
+2 20 L2
+
+# CREATE TABLE AS SELECT with expression & alias
+statement ok
+CREATE TABLE ct_expr AS SELECT id, COALESCE(k, 0) + 1 AS k1 FROM ltbl
+
+query II rowsort
+SELECT id, k1 FROM ct_expr
+----
+1 11
+2 21
+3 1
+
+# ALTER TABLE RENAME TO
+statement ok
+ALTER TABLE ct_copy RENAME TO ct_renamed
+
+query ITT rowsort
+SELECT id, k, lv FROM ct_renamed
+----
+1 10 L1
+2 20 L2
+
+# ALTER TABLE RENAME COLUMN
+statement ok
+ALTER TABLE ct_renamed RENAME COLUMN lv TO label
+
+query ITT rowsort
+SELECT id, k, label FROM ct_renamed
+----
+1 10 L1
+2 20 L2
+
+# UPDATE and SELECT via renamed table & column
+statement ok
+UPDATE ct_renamed SET label = 'UPDATED' WHERE id = 1
+
+query IT rowsort
+SELECT id, label FROM ct_renamed
+----
+1 UPDATED
+2 L2
+
+# DROP renamed table
+statement ok
+DROP TABLE ct_renamed
+
+statement ok
+DROP TABLE ct_expr
+
+statement ok
+DROP TABLE ltbl
+
+statement ok
+DROP TABLE rtbl
