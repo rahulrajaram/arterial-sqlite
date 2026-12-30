@@ -32,7 +32,9 @@
 
 (defstruct select-item expr alias)
 (defstruct order-item expr dir nulls)          ; dir: :asc :desc | nulls: :first :last nil
-(defstruct table-ref name alias)
+;; SCHEMA is NIL for an unqualified table reference, or the lower-case schema
+;; name of a "schema.table" reference (e.g. "pg_catalog").
+(defstruct table-ref name alias schema)
 (defstruct subquery-ref query alias)
 (defstruct join-ref type left right on)        ; type: :inner :left :cross
 (defstruct col-def name type not-null primary-key unique default)
@@ -73,6 +75,14 @@
 (defstruct stmt-savepoint name)
 (defstruct stmt-release name)
 
+;; Session configuration (PostgreSQL compatibility):
+;;   SET name = value / SET name TO value / SET name TO DEFAULT (VALUE = NIL)
+;;   SHOW name
+;;   RESET name / RESET ALL
+(defstruct stmt-set name value)
+(defstruct stmt-show name)
+(defstruct stmt-reset name)
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; Helpers
 ;;;; ---------------------------------------------------------------------------
@@ -92,7 +102,7 @@
       (stmt-create-table-p x) (stmt-drop-table-p x) (stmt-create-index-p x)
       (stmt-drop-index-p x) (stmt-begin-p x) (stmt-commit-p x)
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
-      (stmt-release-p x)))
+      (stmt-release-p x) (stmt-set-p x) (stmt-show-p x) (stmt-reset-p x)))
 
 (defun expr-subexprs (e)
   "Direct sub-expressions of expression node E (never follows subquery bodies)."

@@ -252,6 +252,13 @@
                   (n (if (second args) (sql-to-integer (second args)) 0))
                   (scale (expt 10.0d0 n)))
              (/ (float (round (* x scale)) 1.0d0) scale)))))
+    ((string= name "version")
+     ;; PostgreSQL-style server version banner (names arterial-sql).
+     (concatenate 'string
+                  "PostgreSQL 15.0 (arterial-sql 1.0) on Common Lisp, "
+                  "compiled by Arterial Common Lisp"))
+    ((string= name "current_schema")
+     "public")
     ((string= name "typeof")
      (let ((v (first args)))
        (cond ((sql-null-p v) "null")
@@ -601,15 +608,95 @@ the result can be destructured safely on every implementation."
           (push (concat-rows lr null-right) acc))))
     (nreverse acc)))
 
+;;;; ---------------------------------------------------------------------------
+;;;; pg_catalog: minimal PostgreSQL introspection tables
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; These are virtual tables: they exist only for reads, are derived from the
+;;; live catalog on every query (so newly created tables and indexes show up
+;;; immediately) and are addressed either as `pg_catalog.NAME' or unqualified.
+
+(defparameter *pg-type-catalog*
+  '((16 "bool") (17 "bytea") (20 "int8") (21 "int2") (23 "int4")
+    (25 "text") (700 "float8") (701 "float4") (705 "unknown")
+    (1043 "varchar") (1082 "date") (1083 "time") (1114 "timestamp")
+    (1184 "timestamptz") (1700 "numeric"))
+  "pg_catalog.pg_type contents as (oid typname) pairs.")
+
+(defparameter *pg-namespace-catalog*
+  '((11 "pg_catalog") (2200 "public"))
+  "pg_catalog.pg_namespace contents as (oid nspname) pairs.")
+
+(defparameter *pg-catalog-table-names*
+  '("pg_class" "pg_namespace" "pg_type")
+  "Virtual tables this build serves under the pg_catalog schema.")
+
+(defun pg-catalog-name-p (name)
+  (and (stringp name)
+       (member name *pg-catalog-table-names* :test #'string=)
+       t))
+
+(defun pg-catalog-ref-p (schema name)
+  "True when (SCHEMA . NAME) addresses a virtual pg_catalog table."
+  (and (pg-catalog-name-p name)
+       (or (null schema) (string= schema "pg_catalog"))
+       t))
+
+(defun pg-real-schema-name-p (schema)
+  "True when SCHEMA may name a user table (unqualified or the public schema)."
+  (or (null schema) (string= schema "public")))
+
+(defun pg-class-rows (db)
+  "Dynamic pg_catalog.pg_class rows: (oid relname relkind) for tables/indexes."
+  (let ((tn nil) (in nil))
+    (maphash (lambda (k v) (declare (ignore v)) (push k tn)) (asql-db-tables db))
+    (maphash (lambda (k v) (declare (ignore v)) (push k in)) (asql-db-indexes db))
+    (setq tn (sort tn #'string<)
+          in (sort in #'string<))
+    (let ((rows nil)
+          (oid 16384))
+      (dolist (n tn) (push (vector oid n "r") rows) (incf oid))
+      (dolist (n in) (push (vector oid n "i") rows) (incf oid))
+      (nreverse rows))))
+
+(defun pg-catalog-table (db name)
+  "Return (values COLUMN-NAMES ROWS) for the virtual table NAME (or NIL)."
+  (cond
+    ((string= name "pg_type")
+     (values '("oid" "typname")
+             (mapcar (lambda (p) (vector (first p) (second p)))
+                     *pg-type-catalog*)))
+    ((string= name "pg_namespace")
+     (values '("oid" "nspname")
+             (mapcar (lambda (p) (vector (first p) (second p)))
+                     *pg-namespace-catalog*)))
+    ((string= name "pg_class")
+     (values '("oid" "relname" "relkind") (pg-class-rows db)))
+    (t (values nil nil))))
+
 (defun build-from (ref db params outers)
   (cond
     ((table-ref-p ref)
      (let* ((name (table-ref-name ref))
-            (tbl (require-table db name))
+            (schema (asql.sql::table-ref-schema ref))
             (alias (or (table-ref-alias ref) name))
-            (names (list-to-vec (table-col-names tbl))))
-       (make-rsource :groups (list (cons alias names))
-                     :rows (copy-list (asql-table-rows tbl)))))
+            (tbl (and (pg-real-schema-name-p schema) (find-table db name))))
+       (cond
+         (tbl
+          (make-rsource :groups (list (cons alias (list-to-vec (table-col-names tbl))))
+                        :rows (copy-list (asql-table-rows tbl))))
+         ((pg-catalog-ref-p schema name)
+          (multiple-value-bind (cols rows) (pg-catalog-table db name)
+            (if cols
+                (make-rsource :groups (list (cons alias (list-to-vec cols)))
+                              :rows (copy-list rows))
+                (error 'sql-runtime-error :code "42P01"
+                       :message (format nil "no such table: pg_catalog.~A" name)))))
+         (t (error 'sql-runtime-error :code "42P01"
+                   :message (format nil "no such table: ~A"
+                                    (if (or (null schema) (string= schema "public"))
+                                        name
+                                        (concatenate 'string schema "." name))))))))
     ((subquery-ref-p ref)
      (let ((inner (make-ectx :frame (make-rowframe :groups nil) :outers outers
                              :db db :params params)))

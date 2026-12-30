@@ -459,8 +459,14 @@ carry ORDER BY / LIMIT at its outermost level)."
                  (unsupported "alias on a parenthesized join is not supported"))
                inner)))))
     ((name-token-p (peek))
-     (let ((name (token-val (next-tok))))
-       (make-table-ref :name name :alias (parse-opt-alias))))
+     ;; table reference, optionally schema-qualified: pg_catalog.pg_type
+     (let* ((first (token-val (next-tok)))
+            (schema nil)
+            (name first))
+       (when (accept-punct ".")
+         (setq schema first
+               name (parse-name "table name")))
+       (make-table-ref :name name :alias (parse-opt-alias) :schema schema)))
     (t (syntax-err "expected a table reference in FROM"))))
 
 ;;;; ---------------------------------------------------------------------------
@@ -719,13 +725,92 @@ carry ORDER BY / LIMIT at its outermost level)."
     (t (syntax-err "expected a transaction statement"))))
 
 ;;;; ---------------------------------------------------------------------------
+;;;; Session settings: SET / SHOW / RESET
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; These carry no SQL semantics beyond session configuration, so the value of a
+;;; SET is kept as plain text (as PostgreSQL's GUC values are).  A SET value is
+;;; read token by token up to the end of the statement so that lists such as
+;;; `SET search_path TO public, pg_catalog' survive intact.
+
+(defun parse-setting-name ()
+  "Parse a configuration parameter name (optionally dotted), lower-cased."
+  (let ((name (parse-name "configuration parameter name")))
+    (do ()
+        ((not (accept-punct ".")))
+      (setq name (concatenate 'string name "."
+                              (parse-name "configuration parameter name"))))
+    name))
+
+(defun parse-setting-value ()
+  "Read the value of a SET clause up to the end of the statement.
+Returns the value as text, or :DEFAULT for the DEFAULT keyword."
+  (let ((parts nil))
+    (do ()
+        ((or (eof-p (peek)) (punct-p (peek) ";"))
+         (when (null parts) (syntax-err "expected a value after SET"))
+         (let ((parts (nreverse parts)))
+           (if (and (null (cdr parts))
+                    (eq (caar parts) :ident)
+                    (string-equal (cdar parts) "default"))
+               :default
+               (render-setting-parts parts))))
+      (let ((tok (next-tok)))
+        (push (cond
+                ((eq (token-kind tok) :str) (cons :word (token-val tok)))
+                ((eq (token-kind tok) :int) (cons :word (format nil "~D" (token-val tok))))
+                ((eq (token-kind tok) :float)
+                 (cons :word (format nil "~A" (token-val tok))))
+                ((eq (token-kind tok) :blob)
+                 (cons :word (concatenate 'string "X'"
+                                          (bytes-to-hex (token-val tok)) "'")))
+                ((eq (token-kind tok) :qident) (cons :word (token-val tok)))
+                ((eq (token-kind tok) :ident) (cons :ident (token-val tok)))
+                ((and (eq (token-kind tok) :punct)
+                      (string= (token-val tok) ","))
+                 (cons :comma ","))
+                (t (syntax-err "unexpected token ~S in SET value"
+                               (token-val tok))))
+              parts)))))
+
+(defun render-setting-parts (parts)
+  "Flatten PARSED value tokens into one configuration value string."
+  (let ((out ""))
+    (dolist (p parts out)
+      (let ((text (cdr p)))
+        (cond ((string= out "") (setq out text))
+              ((string= text ",") (setq out (concatenate 'string out ",")))
+              (t (setq out (concatenate 'string out " " text))))))))
+
+(defun parse-set ()
+  (expect-kw "set")
+  ;; optional scope word: SET SESSION x = 1 / SET LOCAL x = 1
+  (cond ((accept-kw "session") nil)
+        ((accept-kw "local") nil))
+  (let ((name (parse-setting-name)))
+    (cond ((accept-punct "=") nil)
+          ((accept-kw "to") nil)
+          (t (syntax-err "expected \"=\" or TO after SET ~A" name)))
+    (let ((value (parse-setting-value)))
+      (make-stmt-set :name name
+                     :value (if (eq value :default) nil value)))))
+
+(defun parse-show ()
+  (expect-kw "show")
+  (make-stmt-show :name (parse-setting-name)))
+
+(defun parse-reset ()
+  (expect-kw "reset")
+  (make-stmt-reset :name (parse-setting-name)))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; Statements / entry points
 ;;;; ---------------------------------------------------------------------------
 
 (defparameter *unsupported-statement-words*
   '("pragma" "with" "vacuum" "attach" "detach" "explain" "reindex"
     "analyze" "replace" "truncate" "grant" "revoke" "merge" "call" "prepare"
-    "execute" "deallocate" "copy" "do" "show" "reset" "listen" "notify"))
+    "execute" "deallocate" "copy" "do" "listen" "notify"))
 
 (defun parse-statement ()
   (let ((tok (peek)))
@@ -737,6 +822,9 @@ carry ORDER BY / LIMIT at its outermost level)."
       ((kw-p tok "create") (parse-create))
       ((kw-p tok "alter") (parse-alter))
       ((kw-p tok "drop") (parse-drop))
+      ((kw-p tok "set") (parse-set))
+      ((kw-p tok "show") (parse-show))
+      ((kw-p tok "reset") (parse-reset))
       ((and (eq (token-kind tok) :ident)
             (member (token-val tok)
                     '("begin" "commit" "rollback" "savepoint" "release")

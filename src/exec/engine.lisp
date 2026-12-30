@@ -37,7 +37,8 @@
   (schema-dirty nil)                            ; T => next persist rebuilds the whole image
   (layout nil)                                  ; hash: table name -> (heap-first . heap-last) on disk
   (btree-roots nil)                             ; hash: index name -> B+tree root page on disk
-  (persist-valid nil))                          ; T => LAYOUT/BTREE-ROOTS mirror the durable image
+  (persist-valid nil)                           ; T => LAYOUT/BTREE-ROOTS mirror the durable image
+  (settings nil))                               ; hash: session GUC name -> value (SET/SHOW/RESET)
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Dirty tracking
@@ -1004,8 +1005,94 @@ ends any transaction the statement opened."
 
 (defun exec-statement (db stmt params)
   (prog1 (exec-statement-1 db stmt params)
-    (unless (or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-begin-p stmt))
+    (unless (or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-begin-p stmt)
+                (asql.sql::stmt-set-p stmt) (asql.sql::stmt-show-p stmt)
+                (asql.sql::stmt-reset-p stmt))
       (maybe-persist db))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Session configuration (SET / SHOW / RESET)
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; PostgreSQL clients (psql, psycopg, drivers) issue SET / SHOW / RESET during
+;;; startup.  Values are plain text, exactly like PostgreSQL's GUC settings; the
+;;; defaults below cover everything a stock client asks about.
+
+(defparameter *default-settings*
+  '(("application_name" . "")
+    ("bytea_output" . "hex")
+    ("client_encoding" . "UTF8")
+    ("datestyle" . "ISO, MDY")
+    ("default_transaction_isolation" . "read committed")
+    ("default_transaction_read_only" . "off")
+    ("extra_float_digits" . "1")
+    ("integer_datetimes" . "on")
+    ("intervalstyle" . "postgres")
+    ("is_superuser" . "on")
+    ("lc_collate" . "C")
+    ("lc_ctype" . "C")
+    ("max_identifier_length" . "63")
+    ("search_path" . "\"$user\", public")
+    ("server_encoding" . "UTF8")
+    ("server_version" . "15.0")
+    ("server_version_num" . "150000")
+    ("session_authorization" . "postgres")
+    ("standard_conforming_strings" . "on")
+    ("timezone" . "UTC")
+    ("transaction_isolation" . "read committed")
+    ("transaction_read_only" . "off"))
+  "Default session settings: (name . text-value) pairs.")
+
+(defun db-settings (db)
+  "Session settings hash for DB, created on first use."
+  (or (asql-db-settings db)
+      (setf (asql-db-settings db) (make-hash-table :test 'equal))))
+
+(defun setting-get (db name)
+  "Value of setting NAME.  Returns (values value found-p)."
+  (multiple-value-bind (v found) (gethash name (db-settings db))
+    (if found
+        (values v t)
+        (let ((pair (assoc name *default-settings* :test #'string-equal)))
+          (if pair (values (cdr pair) t) (values nil nil))))))
+
+(defun setting-set (db name value)
+  (setf (gethash name (db-settings db)) value)
+  value)
+
+(defun setting-reset (db name)
+  (remhash name (db-settings db))
+  (values))
+
+(defun exec-set (db stmt)
+  "SET name = value / SET name TO value / SET name TO DEFAULT."
+  (let ((name (asql.sql::stmt-set-name stmt))
+        (value (asql.sql::stmt-set-value stmt)))
+    (if value
+        (setting-set db name value)
+        (setting-reset db name))
+    (make-exec-result :command-p t :tag "SET")))
+
+(defun exec-reset (db stmt)
+  "RESET name / RESET ALL."
+  (let ((name (asql.sql::stmt-reset-name stmt)))
+    (if (string-equal name "all")
+        (clrhash (db-settings db))
+        (setting-reset db name))
+    (make-exec-result :command-p t :tag "RESET")))
+
+(defun exec-show (db stmt)
+  "SHOW name: one-row, one-column result holding the setting's value."
+  (let ((name (asql.sql::stmt-show-name stmt)))
+    (multiple-value-bind (value found) (setting-get db name)
+      (unless found
+        (error 'sql-runtime-error :code "42704"
+               :message (format nil "unrecognized configuration parameter \"~A\""
+                                name)))
+      (make-exec-result :columns (list name)
+                        :rows (list (list value))
+                        :command-p nil
+                        :tag "SHOW"))))
 
 (defun exec-statement-1 (db stmt params)
   (let ((pv (cond ((null params) nil)
@@ -1032,6 +1119,9 @@ ends any transaction the statement opened."
       ((stmt-rollback-to-p stmt) (exec-rollback-to db (stmt-rollback-to-name stmt)))
       ((stmt-savepoint-p stmt) (exec-savepoint db (stmt-savepoint-name stmt)))
       ((stmt-release-p stmt) (exec-release db (stmt-release-name stmt)))
+      ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
+      ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
+      ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
       (t (error 'sql-unsupported-error
                 :message (format nil "unsupported statement ~S" stmt))))))
 
