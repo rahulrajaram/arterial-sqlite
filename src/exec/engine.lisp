@@ -44,6 +44,8 @@
   (persist-valid nil)                           ; T => LAYOUT/BTREE-ROOTS mirror the durable image
   (settings nil)                                ; hash: session GUC name -> value (SET/SHOW/RESET)
   (foreign-keys nil)                            ; PRAGMA foreign_keys: enforce FOREIGN KEYs?
+  ;; --- bounded parsed-statement cache --------------------------------------
+  (stmt-cache nil)                              ; hash: SQL text -> parsed statement list
   ;; --- multi-connection transaction isolation (pgwire sessions) -------------
   (shared nil)                                  ; the committed DB this session view mirrors
   (txlog nil))                                  ; reversed list of (stmt . params) since BEGIN
@@ -62,6 +64,41 @@
   "T when DB is a session view holding its own private catalog copy."
   (let ((shared (asql-db-shared db)))
     (and shared (not (eq (asql-db-tables db) (asql-db-tables shared))))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Bounded parsed-statement cache
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; Parsing dominates short embedded queries.  Each DB keeps a small bounded
+;;; map SQL text -> parsed statement list.  Cached ASTs are immutable during
+;;; execution, so the same statement list may be executed repeatedly (also by
+;;; a prepared portal).  The cache is dropped on overflow and on any schema
+;;; mutation (DDL / PRAGMA) so cached parse state can never outlive a schema
+;;; change.
+
+(defparameter *parse-cache-max-sql-length* 2048
+  "Longest SQL text kept in the per-database parsed-statement cache.")
+(defparameter *parse-cache-max-entries* 128
+  "Maximum number of parsed statements held in one parsed-statement cache.")
+
+(defun stmt-schema-mutating-p (stmt)
+  "T when STMT is DDL or a PRAGMA: the parsed-statement cache must be dropped."
+  (or (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
+      (stmt-drop-table-p stmt)
+      (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
+      (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
+      (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)
+      (stmt-pragma-p stmt)))
+
+(defun db-clear-parse-cache (db)
+  "Forget every cached parsed statement of DB (and its shared catalog)."
+  (let ((cache (asql-db-stmt-cache db)))
+    (when cache (clrhash cache)))
+  (let* ((shared (asql-db-shared db))
+         (scache (and shared (asql-db-stmt-cache shared))))
+    (when (and scache (not (eq scache (asql-db-stmt-cache db))))
+      (clrhash scache)))
+  (values))
 
 (defun db-mark-table-dirty (db name)
   "Note that table NAME's rows changed since the last persist."
@@ -250,7 +287,8 @@ A file-backed database replays its write-ahead log before its catalog is read."
                            :dirty-tables (make-hash-table :test 'equal)
                            :dirty-indexes (make-hash-table :test 'equal)
                            :layout (make-hash-table :test 'equal)
-                           :btree-roots (make-hash-table :test 'equal))))
+                           :btree-roots (make-hash-table :test 'equal)
+                           :stmt-cache (make-hash-table :test 'equal))))
     (setf (asql-db-path db) (if (memory-path-p p) :memory p))
     (unless (memory-path-p p)
       (handler-case
@@ -1975,40 +2013,43 @@ engine can honour are accepted; anything else is refused loudly."
                 :message (format nil "PRAGMA ~A is not supported" name))))))
 
 (defun exec-statement-1 (db stmt params)
-  (let ((pv (cond ((null params) nil)
-                  ((vectorp params) params)
-                  (t (coerce params 'vector)))))
-    (cond
-      ((or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt))
-       (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
-         (make-exec-result :columns (vec-to-list cols)
-                           :rows (mapcar (lambda (r) (vec-to-list r)) rows)
-                           :command-p nil
-                           :tag (format nil "SELECT ~D" (length rows)))))
-      ((stmt-insert-p stmt) (exec-insert db stmt pv))
-      ((stmt-update-p stmt) (exec-update db stmt pv))
-      ((stmt-delete-p stmt) (exec-delete db stmt pv))
-      ((stmt-create-table-p stmt) (exec-create-table db stmt))
-      ((stmt-create-table-as-p stmt) (exec-create-table-as db stmt pv))
-      ((stmt-alter-add-p stmt) (exec-alter-add-column db stmt))
-      ((stmt-alter-drop-column-p stmt) (exec-alter-drop-column db stmt))
-      ((stmt-pragma-p stmt) (exec-pragma db stmt))
-      ((stmt-alter-rename-table-p stmt) (exec-alter-rename-table db stmt))
-      ((stmt-alter-rename-column-p stmt) (exec-alter-rename-column db stmt))
-      ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
-      ((stmt-create-index-p stmt) (exec-create-index db stmt))
-      ((stmt-drop-index-p stmt) (exec-drop-index db stmt))
-      ((stmt-begin-p stmt) (exec-begin db))
-      ((stmt-commit-p stmt) (exec-commit db))
-      ((stmt-rollback-p stmt) (exec-rollback db))
-      ((stmt-rollback-to-p stmt) (exec-rollback-to db (stmt-rollback-to-name stmt)))
-      ((stmt-savepoint-p stmt) (exec-savepoint db (stmt-savepoint-name stmt)))
-      ((stmt-release-p stmt) (exec-release db (stmt-release-name stmt)))
-      ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
-      ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
-      ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
-      (t (error 'sql-unsupported-error
-                :message (format nil "unsupported statement ~S" stmt))))))
+  (unwind-protect
+       (let ((pv (cond ((null params) nil)
+                       ((vectorp params) params)
+                       (t (coerce params 'vector)))))
+         (cond
+           ((or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt))
+            (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
+              (make-exec-result :columns (vec-to-list cols)
+                                :rows (mapcar (lambda (r) (vec-to-list r)) rows)
+                                :command-p nil
+                                :tag (format nil "SELECT ~D" (length rows)))))
+           ((stmt-insert-p stmt) (exec-insert db stmt pv))
+           ((stmt-update-p stmt) (exec-update db stmt pv))
+           ((stmt-delete-p stmt) (exec-delete db stmt pv))
+           ((stmt-create-table-p stmt) (exec-create-table db stmt))
+           ((stmt-create-table-as-p stmt) (exec-create-table-as db stmt pv))
+           ((stmt-alter-add-p stmt) (exec-alter-add-column db stmt))
+           ((stmt-alter-drop-column-p stmt) (exec-alter-drop-column db stmt))
+           ((stmt-pragma-p stmt) (exec-pragma db stmt))
+           ((stmt-alter-rename-table-p stmt) (exec-alter-rename-table db stmt))
+           ((stmt-alter-rename-column-p stmt) (exec-alter-rename-column db stmt))
+           ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
+           ((stmt-create-index-p stmt) (exec-create-index db stmt))
+           ((stmt-drop-index-p stmt) (exec-drop-index db stmt))
+           ((stmt-begin-p stmt) (exec-begin db))
+           ((stmt-commit-p stmt) (exec-commit db))
+           ((stmt-rollback-p stmt) (exec-rollback db))
+           ((stmt-rollback-to-p stmt) (exec-rollback-to db (stmt-rollback-to-name stmt)))
+           ((stmt-savepoint-p stmt) (exec-savepoint db (stmt-savepoint-name stmt)))
+           ((stmt-release-p stmt) (exec-release db (stmt-release-name stmt)))
+           ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
+           ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
+           ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
+           (t (error 'sql-unsupported-error
+                     :message (format nil "unsupported statement ~S" stmt)))))
+    (when (stmt-schema-mutating-p stmt)
+      (db-clear-parse-cache db))))
 
 (defun exec-statement-safe (db stmt params)
   "exec-statement with a safety net: no non-ASQL condition escapes."
@@ -2038,9 +2079,27 @@ A statement ends at \";\" or at end of input; anything else is a syntax error."
                           (punct-p (asql.sql::peek) ";"))
                 (asql.sql::syntax-err "expected \";\" or end of input"))))))))
 
+(defun parse-sql-text-cached (db sql)
+  "Parse SQL text through DB's bounded parsed-statement cache.
+The returned statement list is shared and must be treated as read-only."
+  (if (or (null db) (not (stringp sql))
+          (> (length sql) *parse-cache-max-sql-length*))
+      (parse-sql-text sql)
+      (let ((cache (or (asql-db-stmt-cache db)
+                       (setf (asql-db-stmt-cache db)
+                             (make-hash-table :test 'equal)))))
+        (multiple-value-bind (hit found) (gethash sql cache)
+          (if found
+              hit
+              (let ((stmts (parse-sql-text sql)))
+                (when (>= (hash-table-count cache) *parse-cache-max-entries*)
+                  (clrhash cache))
+                (setf (gethash sql cache) stmts)
+                stmts))))))
+
 (defun execute-sql (db sql &optional params)
   "Execute SQL text (one or more statements); return the last statement's result."
-  (let ((stmts (parse-sql-text sql)))
+  (let ((stmts (parse-sql-text-cached db sql)))
     (if (null stmts)
         (make-exec-result :command-p t :tag "")
         (let ((res nil))
@@ -2050,7 +2109,7 @@ A statement ends at \";\" or at end of input; anything else is a syntax error."
 (defun execute-sql-multi (db sql &optional params)
   "Execute SQL text; return the list of per-statement results."
   (mapcar (lambda (s) (exec-statement-safe db s params))
-          (parse-sql-text sql)))
+          (parse-sql-text-cached db sql)))
 
 (defun execute-sql-params (db sql params)
   "Execute SQL with $1..$n parameter values; return the last result."

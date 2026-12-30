@@ -84,6 +84,60 @@ the final line read, so callers must not read a terminator afterwards."
              (push (slt-utf8-prefix line need) parts)
              (return (apply #'concatenate 'string (nreverse parts))))))))))
 
+(defparameter *slt-int-buf* (make-string 32)
+  "Scratch buffer for rendering INTEGER SLT cells without temporary strings.")
+
+(defun slt-uint-digit-count (n)
+  "Number of decimal digits of non-negative integer N (at least 1)."
+  (let ((d 1))
+    (do ((x n (truncate x 10)))
+        ((< x 10) d)
+      (incf d))))
+
+(defun slt-render-uint (n buf)
+  "Right-align the decimal digits of non-negative N in BUF.
+Returns (values START END), or NIL for NIL when N does not fit."
+  (let* ((cap (length buf))
+         (nd (slt-uint-digit-count n)))
+    (when (> nd cap)
+      (return-from slt-render-uint nil))
+    (let ((pos cap))
+      (do ((x n))
+          ((= x 0))
+        (multiple-value-bind (q r) (truncate x 10)
+          (setq x q)
+          (decf pos)
+          (setf (char buf pos) (code-char (+ 48 r)))))
+      (when (= n 0)
+        (decf pos)
+        (setf (char buf pos) #\0))
+      (values pos cap))))
+
+(defun slt-write-integer-cell (v)
+  "Write INTEGER V as a VAL frame, reusing a small scratch buffer."
+  (let* ((neg (< v 0))
+         (mag (if neg (- v) v))
+         (nd (slt-uint-digit-count mag))
+         (total (+ nd (if neg 1 0)))
+         (buf *slt-int-buf*))
+    (if (> total (length buf))
+        ;; pathological bignum: fall back to the general formatter
+        (let ((s (format-sql-value v)))
+          (write-string "VAL " *standard-output*)
+          (princ (asql.util::utf8-byte-length s) *standard-output*)
+          (terpri *standard-output*)
+          (write-string s *standard-output*)
+          (terpri *standard-output*))
+        (progn
+          (write-string "VAL " *standard-output*)
+          (multiple-value-bind (hs he) (slt-render-uint total buf)
+            (write-string buf *standard-output* :start hs :end he))
+          (terpri *standard-output*)
+          (when neg (write-char #\- *standard-output*))
+          (multiple-value-bind (vs ve) (slt-render-uint mag buf)
+            (write-string buf *standard-output* :start vs :end ve))
+          (terpri *standard-output*)))))
+
 (defun slt-write-cell (v)
   (cond
     ((sql-null-p v)
@@ -95,6 +149,8 @@ the final line read, so callers must not read a terminator afterwards."
      (dotimes (i (length v))
        (write-char (code-char (aref v i)) *standard-output*))
      (terpri *standard-output*))
+    ((integerp v)
+     (slt-write-integer-cell v))
     (t (let* ((s (if (stringp v) v (format-sql-value v))))
          (write-string "VAL " *standard-output*)
          (princ (asql.util::utf8-byte-length s) *standard-output*)

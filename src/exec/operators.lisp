@@ -1337,6 +1337,202 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
           (values outnames rows))))))
 
 ;;;; ---------------------------------------------------------------------------
+;;;; Fused hash-join aggregate fast path
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; A SELECT whose whole select list is simple COUNT/SUM/MIN/MAX aggregates
+;;; over a two-table INNER equi-join (no GROUP BY / HAVING / ORDER BY / LIMIT /
+;;; DISTINCT) does not need to materialise the joined row list at all.  The
+;;; right side is bucketed once and every left-row match updates the
+;;; accumulators in place, walking rows in exactly the same order as the
+;;; general hash-join -> group -> aggregate path (so floating-point SUM and
+;;; MIN/MAX ties keep their usual semantics).  Anything outside this narrow
+;;; shape -- outer joins, USING, residual ON predicates, GROUP BY, DISTINCT,
+;;; ORDER BY, LIMIT, complex select items -- silently falls back to the
+;;; general path.
+
+(defstruct facc kind arg count total best)
+(defstruct jagg-plan ltable rtable lalias ralias lwidth rwidth key-left
+  key-right accs outnames where)
+
+(defun fused-table-info (ref db)
+  "For a plain base-table REF return (values TABLE ALIAS); otherwise NIL."
+  (when (table-ref-p ref)
+    (let ((name (table-ref-name ref))
+          (schema (asql.sql::table-ref-schema ref))
+          (alias (or (table-ref-alias ref) (table-ref-name ref))))
+      (when (and (pg-real-schema-name-p schema)
+                 (null (cte-lookup name)))
+        (let ((tbl (find-table db name)))
+          (when tbl (values tbl alias)))))))
+
+(defun fused-agg-arg-clean-p (e)
+  "T when aggregate argument E holds no nested aggregate or star."
+  (let ((ok t))
+    (walk-expr (lambda (x)
+                 (when (or (aggregate-func-node-p x) (star-expr-p x))
+                   (setq ok nil)))
+               e)
+    ok))
+
+(defun fused-agg-kind (e)
+  "Accumulator kind for select-item expression E, or NIL to fall back."
+  (when (and (func-expr-p e)
+             (aggregate-func-node-p e)
+             (not (func-expr-distinct e)))
+    (let ((nm (func-expr-name e)))
+      (cond
+        ((string= nm "count")
+         (if (func-expr-star e)
+             (if (null (func-expr-args e)) :count-all nil)
+             (let ((arg (first (func-expr-args e))))
+               (when (and arg (fused-agg-arg-clean-p arg)) :count))))
+        ((member nm '("sum" "min" "max") :test #'string=)
+         (let ((arg (first (func-expr-args e))))
+           (when (and arg (fused-agg-arg-clean-p arg))
+             (cond ((string= nm "sum") :sum)
+                   ((string= nm "min") :min)
+                   (t :max)))))
+        (t nil)))))
+
+(defun fused-join-agg-plan (stmt db)
+  "Plan the fused hash-join aggregate path for STMT, or NIL to fall back."
+  (when (and (null (stmt-select-group-by stmt))
+             (null (stmt-select-having stmt))
+             (null (stmt-select-order-by stmt))
+             (null (stmt-select-limit stmt))
+             (null (stmt-select-offset stmt))
+             (not (stmt-select-distinct stmt)))
+    (let ((from (stmt-select-from stmt))
+          (items (stmt-select-columns stmt)))
+      (when (and (join-ref-p from)
+                 (eq (join-ref-type from) :inner)
+                 (null (join-ref-using from))
+                 (join-ref-on from)
+                 items)
+        (multiple-value-bind (ltbl lalias) (fused-table-info (join-ref-left from) db)
+          (multiple-value-bind (rtbl ralias) (fused-table-info (join-ref-right from) db)
+            (when (and ltbl rtbl)
+              (let* ((lcols (table-col-name-vec ltbl))
+                     (rcols (table-col-name-vec rtbl))
+                     (lwidth (length lcols))
+                     (rwidth (length rcols))
+                     (groups (list (cons lalias lcols) (cons ralias rcols)))
+                     (plan (analyze-join-on (join-ref-on from) groups
+                                            (combined-group-offsets groups) lwidth))
+                     (keys (car plan))
+                     (residual (cadr plan)))
+                (when (and plan (= (length keys) 1) (null residual))
+                  (let ((accs nil)
+                        (outnames nil)
+                        (ok t))
+                    (dolist (it items)
+                      (let* ((e (select-item-expr it))
+                             (kind (fused-agg-kind e)))
+                        (if (null kind)
+                            (setq ok nil)
+                            (progn
+                              (push (make-facc :kind kind
+                                               :arg (first (func-expr-args e))
+                                               :count 0
+                                               :total +sql-null+
+                                               :best +sql-null+)
+                                    accs)
+                              (push (select-item-outname it) outnames)))))
+                    (when (and ok accs)
+                      (make-jagg-plan
+                       :ltable ltbl :rtable rtbl
+                       :lalias lalias :ralias ralias
+                       :lwidth lwidth :rwidth rwidth
+                       :key-left (car (car keys))
+                       :key-right (cdr (car keys))
+                       :accs (nreverse accs)
+                       :outnames (coerce (nreverse outnames) 'vector)
+                       :where (stmt-select-where stmt)))))))))))))
+
+(defun facc-update (a ec)
+  "Fold one joined row (visible through EC) into accumulator A."
+  (case (facc-kind a)
+    (:count-all (incf (facc-count a)))
+    (:count
+     (unless (sql-null-p (eval-expr (facc-arg a) ec))
+       (incf (facc-count a))))
+    (:sum
+     (let ((v (eval-expr (facc-arg a) ec)))
+       (unless (sql-null-p v)
+         (let ((total (facc-total a)))
+           (setf (facc-total a)
+                 (if (sql-null-p total) v (sql-arith :add total v)))))))
+    (:min
+     (let ((v (eval-expr (facc-arg a) ec)))
+       (unless (sql-null-p v)
+         (let ((best (facc-best a)))
+           (when (or (sql-null-p best) (< (sql-value-compare v best) 0))
+             (setf (facc-best a) v))))))
+    (:max
+     (let ((v (eval-expr (facc-arg a) ec)))
+       (unless (sql-null-p v)
+         (let ((best (facc-best a)))
+           (when (or (sql-null-p best) (> (sql-value-compare v best) 0))
+             (setf (facc-best a) v))))))))
+
+(defun fused-join-aggregate (stmt db params outers)
+  "Try the fused hash-join aggregate path.
+Returns (values COLUMN-NAMES ROWS T) when handled, or NIL to fall back."
+  (let ((plan (fused-join-agg-plan stmt db)))
+    (when plan
+      (let* ((lrows (asql-table-rows (jagg-plan-ltable plan)))
+             (rrows (asql-table-rows (jagg-plan-rtable plan)))
+             (lpos (jagg-plan-key-left plan))
+             (rpos (jagg-plan-key-right plan))
+             (lg (make-colgroup :alias (jagg-plan-lalias plan)
+                                :names (table-col-name-vec (jagg-plan-ltable plan))
+                                :values (make-array (jagg-plan-lwidth plan)
+                                                    :initial-element +sql-null+)))
+             (rg (make-colgroup :alias (jagg-plan-ralias plan)
+                                :names (table-col-name-vec (jagg-plan-rtable plan))
+                                :values (make-array (jagg-plan-rwidth plan)
+                                                    :initial-element +sql-null+)))
+             (ec (make-ectx :frame (make-rowframe :groups (list lg rg))
+                            :outers outers :db db :params params))
+             (where (jagg-plan-where plan))
+             (accs (jagg-plan-accs plan))
+             (ht (make-hash-table :test 'equal :size (max 16 (length rrows))))
+             (bkeys nil))
+        ;; build side: right rows bucketed by the join key; NULL keys never join
+        (dolist (rr rrows)
+          (let ((v (aref rr rpos)))
+            (unless (sql-null-p v)
+              (push rr (gethash (sql-value-key v) ht)))))
+        ;; preserve the right source's row order inside each bucket
+        (maphash (lambda (k v) (declare (ignore v)) (push k bkeys)) ht)
+        (dolist (k bkeys)
+          (setf (gethash k ht) (nreverse (gethash k ht))))
+        ;; probe side: left rows in order; update accumulators inline
+        (dolist (lr lrows)
+          (let ((v (aref lr lpos)))
+            (unless (sql-null-p v)
+              (let ((bucket (gethash (sql-value-key v) ht)))
+                (dolist (rr bucket)
+                  (setf (colgroup-values lg) lr
+                        (colgroup-values rg) rr)
+                  (when (or (null where)
+                            (sql-truthy-p (eval-expr where ec)))
+                    (dolist (a accs) (facc-update a ec))))))))
+        (let* ((n (length accs))
+               (vals (make-array n))
+               (i 0))
+          (dolist (a accs)
+            (setf (aref vals i)
+                  (case (facc-kind a)
+                    (:sum (facc-total a))
+                    (:min (facc-best a))
+                    (:max (facc-best a))
+                    (t (facc-count a))))
+            (incf i))
+          (values (jagg-plan-outnames plan) (list vals) t))))))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; SELECT execution
 ;;;; ---------------------------------------------------------------------------
 
@@ -1375,10 +1571,14 @@ written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
-  (let* ((outers (if outer-ectx
-                     (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
-                     nil))
-         (from (stmt-select-from stmt))
+  (let ((outers (if outer-ectx
+                    (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
+                    nil)))
+    (multiple-value-bind (fcols frows fused)
+        (fused-join-aggregate stmt db params outers)
+      (if fused
+          (values fcols frows)
+          (let* ((from (stmt-select-from stmt))
          (where (stmt-select-where stmt))
          (rs (if from
                  (or (index-source db from where params)
@@ -1469,4 +1669,4 @@ Returns (values COLUMN-NAMES ROWS)."
                                       (stmt-select-limit stmt)
                                       (stmt-select-offset stmt)
                                       db params outers))
-    (values outnames (mapcar #'orow-values records))))
+    (values outnames (mapcar #'orow-values records)))))))
