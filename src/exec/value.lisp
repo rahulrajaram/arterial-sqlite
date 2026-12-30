@@ -1,5 +1,382 @@
 (in-package #:asql.exec)
-;;; SQL runtime values & 3VL semantics (M1)
+;;; SQL runtime values, comparisons, 3VL, arithmetic, LIKE, CAST, formatting (M1)
+;;;
+;;; Runtime value representation:
+;;;   NULL    -> :sql-null
+;;;   INTEGER -> CL integer
+;;;   REAL    -> double-float
+;;;   TEXT    -> string
+;;;   BLOB    -> (simple-array (unsigned-byte 8) (*))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Basic predicates
+;;;; ---------------------------------------------------------------------------
+
 (defvar *sql-null* :sql-null)
 (defconstant +sql-null+ :sql-null)
+
 (defun sql-null-p (v) (eq v :sql-null))
+(defun sql-integer-p (v) (integerp v))
+(defun sql-real-p (v) (floatp v))
+(defun sql-number-p (v) (or (integerp v) (floatp v)))
+(defun sql-text-p (v) (stringp v))
+
+(defun sql-blob-p (v)
+  (and (arrayp v)
+       (not (stringp v))
+       (equal (array-element-type v) '(unsigned-byte 8))))
+
+(defun sql-value-rank (v)
+  "Sort rank: NULL < numeric < TEXT < BLOB."
+  (cond ((sql-null-p v) 0)
+        ((sql-number-p v) 1)
+        ((stringp v) 2)
+        ((sql-blob-p v) 3)
+        (t (error 'sql-runtime-error
+                  :message (format nil "not a SQL value: ~S" v)))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Sequence helpers (avoid COERCE/MAPCAR on vectors: Arterial-safe)
+;;;; ---------------------------------------------------------------------------
+
+(defun vec-to-list (v)
+  (let ((out nil)
+        (n (length v)))
+    (do ((i (1- n) (1- i)))
+        ((< i 0) out)
+      (push (aref v i) out))))
+
+(defun list-to-vec (l)
+  (let* ((n (length l))
+         (v (make-array n)))
+    (do ((i 0 (1+ i))
+         (r l (cdr r)))
+        ((>= i n) v)
+      (setf (aref v i) (car r)))))
+
+(defun vec-copy (v)
+  (list-to-vec (vec-to-list v)))
+
+(defun vec-map-to-list (fn v)
+  (let ((out nil)
+        (n (length v)))
+    (do ((i (1- n) (1- i)))
+        ((< i 0) out)
+      (push (funcall fn (aref v i)) out))))
+
+(defun str-to-charlist (s)
+  (let ((n (length s))
+        (out nil))
+    (do ((i (1- n) (1- i)))
+        ((< i 0) out)
+      (push (char s i) out))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Float / numeric formatting
+;;;; ---------------------------------------------------------------------------
+
+(defun format-sql-float (x)
+  "Render a double-float as plain decimal text (never with a 'd' marker)."
+  (cond ((null x) "0.0")
+        ((= x x)
+         (let ((s (format nil "~F" x)))
+           (if (and (> (length s) 0) (char= (char s (1- (length s))) #\.))
+               (concatenate 'string s "0")
+               s)))
+        (t "9.0e999")))
+
+(defun sql-to-text (v)
+  "Convert a non-NULL SQL value to TEXT."
+  (cond ((stringp v) v)
+        ((integerp v) (format nil "~D" v))
+        ((floatp v) (format-sql-float v))
+        ((sql-blob-p v) (utf8-to-string v))
+        ((sql-null-p v) "")
+        (t (format nil "~A" v))))
+
+(defun format-sql-value (v &optional (null-text "NULL"))
+  "TEXT rendering of V for display (NULL -> NULL-TEXT, BLOB -> 0x hex)."
+  (cond ((sql-null-p v) null-text)
+        ((stringp v) v)
+        ((integerp v) (format nil "~D" v))
+        ((floatp v) (format-sql-float v))
+        ((sql-blob-p v) (concatenate 'string "0x" (bytes-to-hex v)))
+        (t (format nil "~A" v))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Text -> number (SQLite-compatible leading numeric prefix)
+;;;; ---------------------------------------------------------------------------
+
+(defun sql-ws-p (ch)
+  (or (char= ch #\Space) (char= ch #\Tab) (char= ch #\Newline) (char= ch #\Return)))
+
+(defun parse-numeric-prefix (s)
+  "Parse the leading numeric prefix of S (SQLite semantics).
+Returns an integer when no '.'/'e' is present, else a double-float.
+Non-numeric text yields 0."
+  (let* ((n (length s))
+         (i 0)
+         (digits 0)
+         (isfloat nil))
+    (do () ((or (>= i n) (not (sql-ws-p (char s i)))) ) (incf i))
+    (let ((start i))
+      (when (and (< i n) (or (char= (char s i) #\-) (char= (char s i) #\+)))
+        (incf i))
+      (do () ((or (>= i n) (not (digit-char-p (char s i))))) (incf i) (incf digits))
+      (when (and (< i n) (char= (char s i) #\.))
+        (let ((j (1+ i)))
+          (cond ((and (< j n) (digit-char-p (char s j)))
+                 (setq isfloat t)
+                 (incf i)
+                 (do () ((or (>= i n) (not (digit-char-p (char s i)))))
+                   (incf i)
+                   (incf digits)))
+                ((> digits 0)
+                 (setq isfloat t)
+                 (incf i)))))
+      (when (and (> digits 0) (< i n) (let ((c (char s i))) (or (char= c #\e) (char= c #\E))))
+        (let* ((save i)
+               (j (1+ i)))
+          (when (and (< j n) (or (char= (char s j) #\+) (char= (char s j) #\-)))
+            (incf j))
+          (if (and (< j n) (digit-char-p (char s j)))
+              (progn
+                (setq isfloat t)
+                (do () ((or (>= j n) (not (digit-char-p (char s j))))) (incf j))
+                (setq i j))
+              (setq i save))))
+      (if (= digits 0)
+          0
+          (numeric-text-to-number (subseq s start i) isfloat)))))
+
+(defun numeric-text-to-number (text isfloat)
+  (if isfloat
+      (let ((*read-default-float-format* 'double-float))
+        (handler-case (float (read-from-string text) 1.0d0)
+          (error () 0.0d0)))
+      (handler-case (parse-integer text)
+        (error () 0))))
+
+(defun sql-to-number (v)
+  "Coerce V to an INTEGER or REAL (NULL handled by callers)."
+  (cond ((integerp v) v)
+        ((floatp v) v)
+        ((stringp v) (parse-numeric-prefix v))
+        (t 0)))
+
+(defun sql-to-integer (v)
+  (cond ((integerp v) v)
+        ((floatp v) (truncate v))
+        ((stringp v) (let ((n (parse-numeric-prefix v)))
+                       (if (integerp n) n (truncate n))))
+        (t 0)))
+
+(defun sql-to-float (v)
+  (cond ((floatp v) v)
+        ((integerp v) (float v 1.0d0))
+        ((stringp v) (float (parse-numeric-prefix v) 1.0d0))
+        (t 0.0d0)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Truth, 3VL
+;;;; ---------------------------------------------------------------------------
+
+(defun sql-truthy-p (v)
+  "SQL truth value of V: NIL for false/NULL."
+  (cond ((sql-null-p v) nil)
+        ((integerp v) (/= v 0))
+        ((floatp v) (/= v 0.0d0))
+        ((stringp v) (let ((n (parse-numeric-prefix v)))
+                       (if (floatp n) (/= n 0.0d0) (/= n 0))))
+        (t nil)))
+
+(defun sql-and (a b)
+  "Strict three-valued AND; returns 1, 0 or NULL."
+  (let ((fa (and (not (sql-null-p a)) (not (sql-truthy-p a))))
+        (fb (and (not (sql-null-p b)) (not (sql-truthy-p b)))))
+    (cond ((or fa fb) 0)
+          ((or (sql-null-p a) (sql-null-p b)) +sql-null+)
+          (t 1))))
+
+(defun sql-or (a b)
+  "Strict three-valued OR; returns 1, 0 or NULL."
+  (let ((ta (and (not (sql-null-p a)) (sql-truthy-p a)))
+        (tb (and (not (sql-null-p b)) (sql-truthy-p b))))
+    (cond ((or ta tb) 1)
+          ((or (sql-null-p a) (sql-null-p b)) +sql-null+)
+          (t 0))))
+
+(defun sql-not (a)
+  (cond ((sql-null-p a) +sql-null+)
+        ((sql-truthy-p a) 0)
+        (t 1)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Total ordering & SQL comparisons
+;;;; ---------------------------------------------------------------------------
+
+(defun sql-blob-compare (a b)
+  (let* ((la (length a))
+         (lb (length b))
+         (n (min la lb)))
+    (dotimes (i n (cond ((< la lb) -1) ((> la lb) 1) (t 0)))
+      (cond ((< (aref a i) (aref b i)) (return-from sql-blob-compare -1))
+            ((> (aref a i) (aref b i)) (return-from sql-blob-compare 1))))))
+
+(defun sql-value-compare (a b)
+  "Total order comparison of two SQL values (-1, 0, 1).
+NULL sorts lowest, then numerics, then TEXT, then BLOB."
+  (let ((ra (sql-value-rank a))
+        (rb (sql-value-rank b)))
+    (cond ((< ra rb) -1)
+          ((> ra rb) 1)
+          ((= ra 0) 0)
+          ((= ra 1) (cond ((< a b) -1) ((> a b) 1) (t 0)))
+          ((= ra 2) (cond ((string< a b) -1) ((string> a b) 1) (t 0)))
+          (t (sql-blob-compare a b)))))
+
+(defun sql-compare-op (op a b)
+  "SQL comparison operator with NULL propagation. Returns 1, 0 or NULL."
+  (if (or (sql-null-p a) (sql-null-p b))
+      +sql-null+
+      (let ((c (sql-value-compare a b)))
+        (if (case op
+              (:eq (= c 0))
+              (:ne (/= c 0))
+              (:lt (< c 0))
+              (:le (<= c 0))
+              (:gt (> c 0))
+              (:ge (>= c 0))
+              (t (error 'sql-runtime-error
+                        :message (format nil "unknown comparison operator ~S" op))))
+            1 0))))
+
+(defun sql-null-equal-p (a b)
+  "Equality treating NULL as equal to NULL (GROUP BY / IS NOT DISTINCT FROM)."
+  (cond ((and (sql-null-p a) (sql-null-p b)) t)
+        ((or (sql-null-p a) (sql-null-p b)) nil)
+        (t (= 0 (sql-value-compare a b)))))
+
+(defun sql-value-key (v)
+  "Hash key such that numerically-equal numbers share a key, and NULLs group."
+  (cond ((sql-null-p v) :asql-key-null)
+        ((integerp v) v)
+        ((floatp v) (if (and (<= (abs v) 9007199254740992d0)
+                             (= v (float (truncate v) 1.0d0)))
+                        (truncate v)
+                        v))
+        ((stringp v) v)
+        ((sql-blob-p v) (cons :asql-key-blob (vec-to-list v)))
+        (t v)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Arithmetic & concatenation
+;;;; ---------------------------------------------------------------------------
+
+(defun sql-arith (op a b)
+  (if (or (sql-null-p a) (sql-null-p b))
+      +sql-null+
+      (let ((x (sql-to-number a))
+            (y (sql-to-number b)))
+        (cond
+          ((eq op :add)
+           (if (and (integerp x) (integerp y))
+               (+ x y)
+               (+ (sql-to-float x) (sql-to-float y))))
+          ((eq op :sub)
+           (if (and (integerp x) (integerp y))
+               (- x y)
+               (- (sql-to-float x) (sql-to-float y))))
+          ((eq op :mul)
+           (if (and (integerp x) (integerp y))
+               (* x y)
+               (* (sql-to-float x) (sql-to-float y))))
+          ((eq op :div)
+           (if (and (integerp x) (integerp y))
+               (if (zerop y) +sql-null+ (truncate x y))
+               (let ((fy (sql-to-float y)))
+                 (if (= fy 0.0d0) +sql-null+ (/ (sql-to-float x) fy)))))
+          ((eq op :mod)
+           (if (and (integerp x) (integerp y))
+               (if (zerop y) +sql-null+ (rem x y))
+               (let ((ix (truncate (sql-to-float x)))
+                     (iy (truncate (sql-to-float y))))
+                 (if (zerop iy) +sql-null+ (rem ix iy)))))
+          (t (error 'sql-runtime-error
+                    :message (format nil "unknown arithmetic operator ~S" op)))))))
+
+(defun sql-negate (a)
+  (if (sql-null-p a)
+      +sql-null+
+      (let ((n (sql-to-number a)))
+        (if (integerp n) (- n) (- (sql-to-float n))))))
+
+(defun sql-concat (a b)
+  (if (or (sql-null-p a) (sql-null-p b))
+      +sql-null+
+      (concatenate 'string (sql-to-text a) (sql-to-text b))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; LIKE
+;;;; ---------------------------------------------------------------------------
+
+(defun sql-char-ci-equal (a b)
+  (let ((ca (char-code a))
+        (cb (char-code b)))
+    (when (and (>= ca 65) (<= ca 90)) (setq ca (+ ca 32)))
+    (when (and (>= cb 65) (<= cb 90)) (setq cb (+ cb 32)))
+    (= ca cb)))
+
+(defun sql-like-match-p (text pattern esc)
+  "Case-insensitive (ASCII) LIKE matcher. ESC is NIL or a character."
+  (let ((slen (length text))
+        (plen (length pattern)))
+    (labels ((rec (si pj)
+               (cond
+                 ((>= pj plen) (>= si slen))
+                 (t (let ((pc (char pattern pj)))
+                      (cond
+                        ((and esc (char= pc esc))
+                         (if (>= (1+ pj) plen)
+                             (and (< si slen)
+                                  (sql-char-ci-equal (char text si) pc)
+                                  (rec (1+ si) (1+ pj)))
+                             (and (< si slen)
+                                  (sql-char-ci-equal (char text si) (char pattern (1+ pj)))
+                                  (rec (1+ si) (+ pj 2)))))
+                        ((char= pc #\%) (or (rec si (1+ pj))
+                                            (and (< si slen) (rec (1+ si) pj))))
+                        ((char= pc #\_) (and (< si slen) (rec (1+ si) (1+ pj))))
+                        (t (and (< si slen)
+                                (sql-char-ci-equal (char text si) pc)
+                                (rec (1+ si) (1+ pj))))))))))
+      (rec 0 0))))
+
+(defun sql-like (text pattern esc)
+  "NULL-propagating LIKE. Returns 1/0/NULL."
+  (if (or (sql-null-p text) (sql-null-p pattern))
+      +sql-null+
+      (let* ((ttext (sql-to-text text))
+             (tpat (sql-to-text pattern))
+             (esc-ch (cond ((or (null esc) (sql-null-p esc)) nil)
+                           (t (let ((es (sql-to-text esc)))
+                                (when (/= (length es) 1)
+                                  (error 'sql-runtime-error
+                                         :message "ESCAPE expression must be a single character"))
+                                (char es 0))))))
+        (if (sql-like-match-p ttext tpat esc-ch) 1 0))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; CAST
+;;;; ---------------------------------------------------------------------------
+
+(defun sql-cast (v type)
+  (if (sql-null-p v)
+      +sql-null+
+      (cond ((string= type "INTEGER") (sql-to-integer v))
+            ((string= type "REAL") (sql-to-float v))
+            ((string= type "TEXT") (sql-to-text v))
+            ((string= type "BLOB")
+             (if (sql-blob-p v) v (string-to-utf8 (sql-to-text v))))
+            (t (error 'sql-unsupported-error
+                      :message (format nil "CAST to ~A is not supported" type))))))

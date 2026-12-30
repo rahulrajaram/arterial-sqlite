@@ -142,10 +142,11 @@
 (defpackage #:asql.exec
   (:use #:cl #:asql.util #:asql.sql #:asql.plan #:asql.storage #:asql.wal)
   (:export
-   #:+sql-null+ #:sql-null-p
+   #:+sql-null+ #:sql-null-p #:sql-blob-p #:sql-text-p #:sql-number-p
+   #:sql-truthy-p #:sql-null-equal-p #:sql-value-key #:sql-to-text
    #:open-db #:close-db #:execute-sql #:execute-sql-multi #:execute-sql-params
    #:result-columns #:result-rows #:result-tag #:result-command-p
-   #:format-sql-value #:sql-value-compare))
+   #:format-sql-value #:format-sql-float #:sql-value-compare))
 
 (defpackage #:asql.pgwire
   (:use #:cl #:asql.util #:asql.exec)
