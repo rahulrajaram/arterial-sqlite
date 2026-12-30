@@ -1,2 +1,129 @@
 (in-package #:asql.sql)
 ;;; SQL AST definitions (M1)
+;;;
+;;; All names (table, column, alias, function) are lower-case strings, matching
+;;; the lexer.  Literal expression values are Lisp values:
+;;;   :null | integer | double-float | string | (unsigned-byte 8) vector
+
+;;;; ---------------------------------------------------------------------------
+;;;; Expressions
+;;;; ---------------------------------------------------------------------------
+
+(defstruct lit-expr value)
+(defstruct col-expr table name)
+(defstruct star-expr table)
+(defstruct unary-expr op arg)
+(defstruct binary-expr op left right)
+(defstruct func-expr name args distinct star)
+(defstruct case-expr operand whens else)
+(defstruct cast-expr arg type)
+(defstruct between-expr arg low high not-p)
+(defstruct in-expr arg items query not-p)
+(defstruct like-expr arg pattern escape not-p)
+(defstruct is-null-expr arg not-p)
+(defstruct is-distinct-expr left right not-p)
+(defstruct exists-expr query not-p)
+(defstruct subquery-expr query)
+(defstruct param-expr index)
+
+;;;; ---------------------------------------------------------------------------
+;;;; Query clauses
+;;;; ---------------------------------------------------------------------------
+
+(defstruct select-item expr alias)
+(defstruct order-item expr dir nulls)          ; dir: :asc :desc | nulls: :first :last nil
+(defstruct table-ref name alias)
+(defstruct subquery-ref query alias)
+(defstruct join-ref type left right on)        ; type: :inner :left :cross
+(defstruct col-def name type not-null primary-key unique default)
+
+;;;; ---------------------------------------------------------------------------
+;;;; Statements
+;;;; ---------------------------------------------------------------------------
+
+(defstruct stmt-select
+  distinct columns from where group-by having order-by limit offset)
+
+(defstruct stmt-insert table columns rows query)
+
+(defstruct stmt-update table alias sets where)
+
+(defstruct stmt-delete table alias where)
+
+(defstruct stmt-create-table name columns if-not-exists)
+
+(defstruct stmt-drop-table name if-exists)
+
+(defstruct stmt-create-index name table columns unique if-not-exists)
+
+(defstruct stmt-drop-index name if-exists)
+
+(defstruct stmt-begin)
+(defstruct stmt-commit)
+(defstruct stmt-rollback)
+(defstruct stmt-rollback-to name)
+(defstruct stmt-savepoint name)
+(defstruct stmt-release name)
+
+;;;; ---------------------------------------------------------------------------
+;;;; Helpers
+;;;; ---------------------------------------------------------------------------
+
+(defun expr-node-p (x)
+  "True when X is any expression AST node."
+  (or (lit-expr-p x) (col-expr-p x) (star-expr-p x) (unary-expr-p x)
+      (binary-expr-p x) (func-expr-p x) (case-expr-p x) (cast-expr-p x)
+      (between-expr-p x) (in-expr-p x) (like-expr-p x) (is-null-expr-p x)
+      (is-distinct-expr-p x) (exists-expr-p x) (subquery-expr-p x)
+      (param-expr-p x)))
+
+(defun stmt-node-p (x)
+  "True when X is any statement AST node."
+  (or (stmt-select-p x) (stmt-insert-p x) (stmt-update-p x) (stmt-delete-p x)
+      (stmt-create-table-p x) (stmt-drop-table-p x) (stmt-create-index-p x)
+      (stmt-drop-index-p x) (stmt-begin-p x) (stmt-commit-p x)
+      (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
+      (stmt-release-p x)))
+
+(defun expr-subexprs (e)
+  "Direct sub-expressions of expression node E (never follows subquery bodies)."
+  (cond
+    ((unary-expr-p e) (list (unary-expr-arg e)))
+    ((binary-expr-p e) (list (binary-expr-left e) (binary-expr-right e)))
+    ((func-expr-p e) (func-expr-args e))
+    ((case-expr-p e)
+     (let ((out (if (case-expr-operand e) (list (case-expr-operand e)) nil)))
+       (dolist (p (case-expr-whens e))
+         (setq out (nconc out (list (car p) (cdr p)))))
+       (if (case-expr-else e) (nconc out (list (case-expr-else e))) out)))
+    ((cast-expr-p e) (list (cast-expr-arg e)))
+    ((between-expr-p e) (list (between-expr-arg e) (between-expr-low e)
+                             (between-expr-high e)))
+    ((in-expr-p e) (cons (in-expr-arg e) (in-expr-items e)))
+    ((like-expr-p e) (remove nil (list (like-expr-arg e) (like-expr-pattern e)
+                                       (like-expr-escape e))))
+    ((is-null-expr-p e) (list (is-null-expr-arg e)))
+    ((is-distinct-expr-p e) (list (is-distinct-expr-left e)
+                                  (is-distinct-expr-right e)))
+    (t nil)))
+
+(defun walk-expr (fn e)
+  "Call FN on E and every sub-expression reachable without entering subqueries."
+  (funcall fn e)
+  (dolist (c (expr-subexprs e)) (walk-expr fn c))
+  e)
+
+(defun make-and-expr (a b)
+  (if (null a) b
+      (if (null b) a
+          (make-binary-expr :op :and :left a :right b))))
+
+(defun conjuncts (e)
+  "Split an expression into its top-level AND conjuncts."
+  (if (and (binary-expr-p e) (eq (binary-expr-op e) :and))
+      (append (conjuncts (binary-expr-left e)) (conjuncts (binary-expr-right e)))
+      (list e)))
+
+(defun make-and-list (exprs)
+  (let ((acc nil))
+    (dolist (e exprs acc) (setq acc (make-and-expr acc e)))))

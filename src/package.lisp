@@ -36,11 +36,92 @@
 
 (defpackage #:asql.sql
   (:use #:cl #:asql.util)
-  (:export #:tokenize #:parse-sql #:parse-sql-all #:parse-expr-string))
+  (:export
+   ;; entry points
+   #:tokenize #:parse-sql #:parse-sql-all #:parse-expr-string
+   ;; tokens
+   #:token #:make-token #:token-p #:token-kind #:token-val #:token-pos
+   #:kw-p #:punct-p #:eof-p #:keyword-p #:ident-token-p #:name-token-p
+   ;; expression nodes
+   #:lit-expr #:make-lit-expr #:lit-expr-p #:lit-expr-value
+   #:col-expr #:make-col-expr #:col-expr-p #:col-expr-table #:col-expr-name
+   #:star-expr #:make-star-expr #:star-expr-p #:star-expr-table
+   #:unary-expr #:make-unary-expr #:unary-expr-p #:unary-expr-op #:unary-expr-arg
+   #:binary-expr #:make-binary-expr #:binary-expr-p
+   #:binary-expr-op #:binary-expr-left #:binary-expr-right
+   #:func-expr #:make-func-expr #:func-expr-p
+   #:func-expr-name #:func-expr-args #:func-expr-distinct #:func-expr-star
+   #:case-expr #:make-case-expr #:case-expr-p
+   #:case-expr-operand #:case-expr-whens #:case-expr-else
+   #:cast-expr #:make-cast-expr #:cast-expr-p #:cast-expr-arg #:cast-expr-type
+   #:between-expr #:make-between-expr #:between-expr-p
+   #:between-expr-arg #:between-expr-low #:between-expr-high #:between-expr-not-p
+   #:in-expr #:make-in-expr #:in-expr-p
+   #:in-expr-arg #:in-expr-items #:in-expr-query #:in-expr-not-p
+   #:like-expr #:make-like-expr #:like-expr-p
+   #:like-expr-arg #:like-expr-pattern #:like-expr-escape #:like-expr-not-p
+   #:is-null-expr #:make-is-null-expr #:is-null-expr-p
+   #:is-null-expr-arg #:is-null-expr-not-p
+   #:is-distinct-expr #:make-is-distinct-expr #:is-distinct-expr-p
+   #:is-distinct-expr-left #:is-distinct-expr-right #:is-distinct-expr-not-p
+   #:exists-expr #:make-exists-expr #:exists-expr-p
+   #:exists-expr-query #:exists-expr-not-p
+   #:subquery-expr #:make-subquery-expr #:subquery-expr-p #:subquery-expr-query
+   #:param-expr #:make-param-expr #:param-expr-p #:param-expr-index
+   #:expr-node-p #:expr-subexprs #:walk-expr
+   #:make-and-expr #:make-and-list #:conjuncts
+   ;; clauses / refs
+   #:select-item #:make-select-item #:select-item-p
+   #:select-item-expr #:select-item-alias
+   #:order-item #:make-order-item #:order-item-p
+   #:order-item-expr #:order-item-dir #:order-item-nulls
+   #:table-ref #:make-table-ref #:table-ref-p
+   #:table-ref-name #:table-ref-alias
+   #:subquery-ref #:make-subquery-ref #:subquery-ref-p
+   #:subquery-ref-query #:subquery-ref-alias
+   #:join-ref #:make-join-ref #:join-ref-p
+   #:join-ref-type #:join-ref-left #:join-ref-right #:join-ref-on
+   #:col-def #:make-col-def #:col-def-p
+   #:col-def-name #:col-def-type #:col-def-not-null
+   #:col-def-primary-key #:col-def-unique #:col-def-default
+   ;; statements
+   #:stmt-node-p
+   #:stmt-select #:make-stmt-select #:stmt-select-p
+   #:stmt-select-distinct #:stmt-select-columns #:stmt-select-from
+   #:stmt-select-where #:stmt-select-group-by #:stmt-select-having
+   #:stmt-select-order-by #:stmt-select-limit #:stmt-select-offset
+   #:stmt-insert #:make-stmt-insert #:stmt-insert-p
+   #:stmt-insert-table #:stmt-insert-columns #:stmt-insert-rows #:stmt-insert-query
+   #:stmt-update #:make-stmt-update #:stmt-update-p
+   #:stmt-update-table #:stmt-update-alias #:stmt-update-sets #:stmt-update-where
+   #:stmt-delete #:make-stmt-delete #:stmt-delete-p
+   #:stmt-delete-table #:stmt-delete-alias #:stmt-delete-where
+   #:stmt-create-table #:make-stmt-create-table #:stmt-create-table-p
+   #:stmt-create-table-name #:stmt-create-table-columns #:stmt-create-table-if-not-exists
+   #:stmt-drop-table #:make-stmt-drop-table #:stmt-drop-table-p
+   #:stmt-drop-table-name #:stmt-drop-table-if-exists
+   #:stmt-create-index #:make-stmt-create-index #:stmt-create-index-p
+   #:stmt-create-index-name #:stmt-create-index-table #:stmt-create-index-columns
+   #:stmt-create-index-unique #:stmt-create-index-if-not-exists
+   #:stmt-drop-index #:make-stmt-drop-index #:stmt-drop-index-p
+   #:stmt-drop-index-name #:stmt-drop-index-if-exists
+   #:stmt-begin #:make-stmt-begin #:stmt-begin-p
+   #:stmt-commit #:make-stmt-commit #:stmt-commit-p
+   #:stmt-rollback #:make-stmt-rollback #:stmt-rollback-p
+   #:stmt-rollback-to #:make-stmt-rollback-to #:stmt-rollback-to-p #:stmt-rollback-to-name
+   #:stmt-savepoint #:make-stmt-savepoint #:stmt-savepoint-p #:stmt-savepoint-name
+   #:stmt-release #:make-stmt-release #:stmt-release-p #:stmt-release-name))
 
 (defpackage #:asql.plan
   (:use #:cl #:asql.util #:asql.sql)
-  (:export #:build-logical-plan #:optimize-plan))
+  (:export
+   #:build-logical-plan #:optimize-plan
+   #:plan-node #:make-plan-node #:plan-node-p
+   #:plan-node-kind #:plan-node-name #:plan-node-alias
+   #:plan-node-inputs #:plan-node-info
+   #:plan-kind #:plan-children #:plan-info #:set-plan-info #:pnode
+   #:aggregate-name-p #:collect-aggregates #:expr-has-aggregate-p
+   #:plan-table-set #:pushable-tables #:sargable-columns #:fold-expr))
 
 (defpackage #:asql.storage
   (:use #:cl #:asql.util)
