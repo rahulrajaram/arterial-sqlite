@@ -158,26 +158,33 @@
   frames                                ; simple-vector of frames (or NIL)
   table                                 ; page-id -> frame
   (clock 0)
-  (meta-dirty nil))
+  (meta-dirty nil)
+  staging)                              ; NIL = write-through; hash = WAL write-back
 
 (defun %magic-ok-p (buf)
   (dotimes (i 8 t)
     (unless (= (aref buf i) (char-code (char +meta-magic+ i)))
       (return-from %magic-ok-p nil))))
 
+(defun %meta-image (p)
+  "The 4 KiB meta page (page 0) describing P."
+  (let ((buf (make-octet-vec +page-size+)))
+    (dotimes (i 8) (setf (aref buf i) (char-code (char +meta-magic+ i))))
+    (u32le-set buf 8 +format-version+)
+    (u32le-set buf 12 (pg-n-pages p))
+    (u32le-set buf 16 (pg-catalog-root p))
+    (u32le-set buf 20 (pg-free-head p))
+    (u32le-set buf 24 (crc32 buf 0 24))
+    buf))
+
 (defun %pager-write-meta (p)
-  (let ((buf (make-octet-vec +page-size+))
-        (f (pg-file p)))
-    (when f
-      (dotimes (i 8) (setf (aref buf i) (char-code (char +meta-magic+ i))))
-      (u32le-set buf 8 +format-version+)
-      (u32le-set buf 12 (pg-n-pages p))
-      (u32le-set buf 16 (pg-catalog-root p))
-      (u32le-set buf 20 (pg-free-head p))
-      (u32le-set buf 24 (crc32 buf 0 24))
-      (os-pwrite f buf 0 +page-size+)
-      (setf (pg-meta-dirty p) nil))
-    t))
+  (when (pg-file p)
+    (let ((buf (%meta-image p)))
+      (if (pg-staging p)
+          (pager-stage-page p 0 buf)
+          (os-pwrite (pg-file p) buf 0 +page-size+)))
+    (setf (pg-meta-dirty p) nil))
+  t)
 
 (defun %pager-load-meta (p)
   (let ((buf (make-octet-vec +page-size+))
@@ -221,20 +228,26 @@
   (let ((pid (bframe-page-id f)))
     (when (and pid (bframe-dirty f) (< pid (pg-n-pages p)))
       (when (pg-file p)
-        (os-pwrite (pg-file p) (bframe-data f) (* pid +page-size+) +page-size+))
+        (if (pg-staging p)
+            (pager-stage-page p pid (bframe-data f))
+            (os-pwrite (pg-file p) (bframe-data f) (* pid +page-size+) +page-size+)))
       (setf (bframe-dirty f) nil)))
   (values))
 
 (defun %pager-load-frame (p f)
-  (let ((data (bframe-data f))
-        (pid (bframe-page-id f))
-        (n 0))
-    (when (pg-file p)
-      (setq n (os-pread (pg-file p) data (* pid +page-size+) +page-size+)))
-    (when (< n +page-size+)
-      (do ((i (max 0 n) (1+ i)))
-          ((>= i +page-size+))
-        (setf (aref data i) 0))))
+  (let* ((data (bframe-data f))
+         (pid (bframe-page-id f))
+         (staged (and (pg-staging p) (gethash pid (pg-staging p))))
+         (n 0))
+    (if staged
+        (replace data staged)
+        (progn
+          (when (pg-file p)
+            (setq n (os-pread (pg-file p) data (* pid +page-size+) +page-size+)))
+          (when (< n +page-size+)
+            (do ((i (max 0 n) (1+ i)))
+                ((>= i +page-size+))
+              (setf (aref data i) 0))))))
   (values))
 
 (defun %pager-take-frame (p)
@@ -291,6 +304,97 @@
   (bframe-data (pager-pin-frame p pid)))
 
 (defun pager-mark-dirty (f) (setf (bframe-dirty f) t) f)
+
+;;;; ---------------------------------------------------------------------------
+;;;; Write-ahead staging (M3)
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; When a WAL is attached the pager stops writing pages straight to the data
+;;; file: flushed frames are copied into a staging table instead, so the
+;;; transaction layer can log them (PAGE_BEFORE/PAGE_AFTER + COMMIT, fsynced)
+;;; before any of them reaches the file.  Frame reads consult the staging table
+;;; first, so buffer-pool eviction stays correct while writes are deferred.
+
+(defun pager-enable-wal (p)
+  "Route every page write through the write-back staging table."
+  (unless (pg-staging p)
+    (setf (pg-staging p) (make-hash-table :test 'eql)))
+  p)
+
+(defun pager-wal-active-p (p) (and (pg-staging p) t))
+
+(defun pager-wal-off (p)
+  "Back to write-through (used once the last commit has been checkpointed)."
+  (setf (pg-staging p) nil)
+  p)
+
+(defun pager-stage-page (p pid data)
+  "Remember DATA as the pending new image of page PID."
+  (let* ((tab (pg-staging p))
+         (copy (make-octet-vec +page-size+)))
+    (when tab
+      (replace copy data :end2 (min (length data) +page-size+))
+      (setf (gethash pid tab) copy))
+    pid))
+
+(defun pager-clear-pending (p)
+  "Forget every staged page image (they are durable in the data file)."
+  (when (pg-staging p)
+    (clrhash (pg-staging p)))
+  p)
+
+(defun pager-pending-pages (p)
+  "The staged page images as an ascending list of (page-id . octets)."
+  (let ((tab (pg-staging p))
+        (ids nil))
+    (when tab
+      (maphash (lambda (k v) (declare (ignore v)) (push k ids)) tab)
+      (mapcar (lambda (id) (cons id (gethash id tab))) (sort ids #'<)))))
+
+(defun pager-disk-image (p pid)
+  "A fresh copy of page PID as it currently sits in the data file."
+  (let ((buf (make-octet-vec +page-size+))
+        (n 0))
+    (when (pg-file p)
+      (setq n (os-pread (pg-file p) buf (* pid +page-size+) +page-size+)))
+    (when (< n +page-size+)
+      (do ((i (max 0 n) (1+ i)))
+          ((>= i +page-size+))
+        (setf (aref buf i) 0)))
+    buf))
+
+(defun pager-write-disk-image (p pid data)
+  "Write DATA at page PID straight to the data file, bypassing the pool."
+  (when (pg-file p)
+    (os-pwrite (pg-file p) data (* pid +page-size+) +page-size+))
+  pid)
+
+(defun pager-truncate-file (p len)
+  (when (pg-file p)
+    (ignore-errors (os-ftruncate (pg-file p) len)))
+  (values))
+
+(defun pager-fsync-file (p)
+  (when (pg-file p)
+    (os-fsync (pg-file p))
+    (os-fdatasync (pg-file p)))
+  (values))
+
+(defun pager-drop-cache (p)
+  "Forget every cached page but keep the file metadata."
+  (let ((frames (pg-frames p)))
+    (when frames
+      (dotimes (i (length frames))
+        (setf (aref frames i) nil))))
+  (clrhash (pg-table p))
+  (setf (pg-clock p) 0)
+  p)
+
+(defun pager-reload-meta (p)
+  "Re-read the meta page after recovery rewrote the data file."
+  (pager-drop-cache p)
+  (%pager-load-meta p)
+  p)
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Public page-level API
@@ -352,6 +456,7 @@ Used by whole-database snapshot persistence."
     (dotimes (i (length frames))
       (setf (aref frames i) nil)))
   (clrhash (pg-table p))
+  (pager-clear-pending p)
   (setf (pg-n-pages p) 1
         (pg-catalog-root p) 0
         (pg-free-head p) 0

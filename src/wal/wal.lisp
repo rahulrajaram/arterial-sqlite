@@ -1,2 +1,402 @@
 (in-package #:asql.wal)
-;;; CRC32-protected Write-Ahead Log (M3)
+;;; CRC32-protected Write-Ahead Log (M3) -- see SPEC.md section 3.
+;;;
+;;; A separate <db>.wal file holds a sequence of self-describing frames.  Every
+;;; integer is little-endian:
+;;;
+;;;   0..3    magic "AWAL"
+;;;   4       version (u8) = 1
+;;;   5..12   LSN (u64)
+;;;   13..20  tx_id (u64)
+;;;   21      record type (u8): BEGIN/PAGE_BEFORE/PAGE_AFTER/COMMIT/ABORT/CHECKPOINT
+;;;   22..25  page_id (u32)
+;;;   26..29  payload_len (u32)
+;;;   30..    payload bytes
+;;;   +0..+3  CRC32 (u32) over header+payload
+;;;
+;;; Scanning rules (wal-recover):
+;;;   * a partial frame at EOF (crash mid-write) is ignored -- the bytes are
+;;;     below the minimum frame size or the declared payload does not fit;
+;;;   * a checksum mismatch, a bad magic, a bad version or an absurd payload
+;;;     length inside a complete frame signals ASQL.UTIL:WAL-CORRUPT-ERROR
+;;;     loudly: the log must never be silently misread.
+
+;;;; ---------------------------------------------------------------------------
+;;;; Fault injection (ASQL_CRASH_POINT)
+;;;; ---------------------------------------------------------------------------
+
+(defvar *crash-point-reached* nil)
+(defvar *crash-point-name* :unknown)
+
+(defun crash-point-configured ()
+  "The ASQL_CRASH_POINT fault hook name, or NIL."
+  (when (eq *crash-point-name* :unknown)
+    (setq *crash-point-name*
+          (let ((v (get-env "ASQL_CRASH_POINT")))
+            (when (and v (> (length (string-trim-ws v)) 0))
+              (string-trim-ws v)))))
+  *crash-point-name*)
+
+(defun crash-point (name)
+  "Deterministic fault hook for the SIGKILL crash tests.  When NAME matches
+ASQL_CRASH_POINT, announce CRASH_READY on stdout and park the process until the
+parent delivers SIGKILL.  Never returns."
+  (when (and (not *crash-point-reached*)
+             (let ((cp (crash-point-configured)))
+               (and cp (string= cp name))))
+    (setq *crash-point-reached* t)
+    (ignore-errors
+     (format *standard-output* "CRASH_READY ~A~%" name)
+     (finish-output *standard-output*))
+    ;; Park forever; sweep up any CL error so nothing unwinds and SIGSEGVs.
+    (loop (handler-case (sleep 1) (error () nil)))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Frame layout
+;;;; ---------------------------------------------------------------------------
+
+(defconstant +wal-off-magic+ 0)
+(defconstant +wal-off-version+ 4)
+(defconstant +wal-off-lsn+ 5)
+(defconstant +wal-off-txid+ 13)
+(defconstant +wal-off-type+ 21)
+(defconstant +wal-off-page+ 22)
+(defconstant +wal-off-len+ 26)
+(defconstant +wal-header-size+ 30)
+(defconstant +wal-crc-size+ 4)
+(defconstant +wal-min-record-size+ (+ +wal-header-size+ +wal-crc-size+))
+(defconstant +wal-max-payload+ 65536)
+(defconstant +wal-version+ 1)
+
+(defconstant +rec-begin+ 1)
+(defconstant +rec-page-before+ 2)
+(defconstant +rec-page-after+ 3)
+(defconstant +rec-commit+ 4)
+(defconstant +rec-abort+ 5)
+(defconstant +rec-checkpoint+ 6)
+
+;;; Retire the log (truncate it back to zero) once it grows past this size and
+;;; the data file has been checkpointed.
+(defparameter *wal-retire-bytes* (* 4 1024 1024))
+
+;;;; ---------------------------------------------------------------------------
+;;;; POSIX primitives (borrowed from the storage layer's OS wrapper)
+;;;; ---------------------------------------------------------------------------
+
+(defun wal-open-file (path) (asql.storage::os-open path))
+(defun wal-read-file (f buf off n) (asql.storage::os-pread f buf off n))
+(defun wal-write-file (f buf off n) (asql.storage::os-pwrite f buf off n))
+(defun wal-fsync-file (f) (asql.storage::os-fsync f))
+(defun wal-fdatasync-file (f) (asql.storage::os-fdatasync f))
+(defun wal-truncate-file (f len) (asql.storage::os-ftruncate f len))
+(defun wal-close-file (f) (asql.storage::os-close f))
+
+(defun wal-type-code (type)
+  (case type
+    (:begin +rec-begin+)
+    (:page-before +rec-page-before+)
+    (:page-after +rec-page-after+)
+    (:commit +rec-commit+)
+    (:abort +rec-abort+)
+    (:checkpoint +rec-checkpoint+)
+    (t (error 'sql-unsupported-error
+              :message (format nil "unknown WAL record type ~S" type)))))
+
+(defun wal-type-from-code (code offset)
+  (cond ((= code +rec-begin+) :begin)
+        ((= code +rec-page-before+) :page-before)
+        ((= code +rec-page-after+) :page-after)
+        ((= code +rec-commit+) :commit)
+        ((= code +rec-abort+) :abort)
+        ((= code +rec-checkpoint+) :checkpoint)
+        (t (wal-corrupt "unknown WAL record type ~D at offset ~D" code offset))))
+
+(defun wal-corrupt (control &rest args)
+  (error 'wal-corrupt-error :message (apply #'format nil control args)))
+
+(defun octets-equal-p (a b &optional (n (length a)))
+  "T when the first N octets of A and B agree."
+  (and (= (length a) (length b))
+       (dotimes (i n t)
+         (unless (= (aref a i) (aref b i))
+           (return-from octets-equal-p nil)))))
+
+(defun wal-zero-magic-p (buf off)
+  (and (zerop (aref buf off)) (zerop (aref buf (+ off 1)))
+       (zerop (aref buf (+ off 2))) (zerop (aref buf (+ off 3)))))
+
+(defun all-zero-p (buf start end)
+  (do ((i start (1+ i))) ((>= i end) t)
+    (unless (zerop (aref buf i)) (return nil))))
+
+(defun wal-zero-region (f from to)
+  "Overwrite the octets [FROM, TO) of F with zeros.  A portable stand-in for a
+real truncate: the stream backend cannot shorten a file, so a retired log
+region is blanked instead of removed and reads as the end of the log."
+  (when (> to from)
+    (let ((z (make-octet-vec (min 65536 (- to from)))))
+      (do ((off from (+ off (length z)))) ((>= off to))
+        (wal-write-file f z off (min (length z) (- to off))))))
+  (values))
+
+;;;; ---------------------------------------------------------------------------
+;;;; WAL handle
+;;;; ---------------------------------------------------------------------------
+
+(defstruct walrec
+  lsn
+  txid
+  rtype
+  page-id
+  payload)
+
+(defstruct (wal (:constructor %make-wal))
+  path
+  file                                  ; os-file handle
+  (lsn 0)                               ; next LSN to hand out
+  (pos 0)                               ; append offset (end of the valid log)
+  (size 0)                              ; physical length of the log file
+  (unsynced 0)                          ; octets appended since the last fsync
+  records)                              ; frames found by the open-time scan
+
+(defun wal-magic-ok-p (buf off)
+  (and (= (aref buf off) (char-code #\A))
+       (= (aref buf (+ off 1)) (char-code #\W))
+       (= (aref buf (+ off 2)) (char-code #\A))
+       (= (aref buf (+ off 3)) (char-code #\L))))
+
+(defun wal-read-all-bytes (f)
+  "The whole content of F as one octet vector (read in 64 KiB chunks)."
+  (let ((chunk-size 65536)
+        (chunks nil)
+        (total 0)
+        (off 0))
+    (loop
+      (let* ((buf (make-octet-vec chunk-size))
+             (n (wal-read-file f buf off chunk-size)))
+        (when (or (null n) (<= n 0))
+          (return))
+        (let ((piece (make-octet-vec n)))
+          (replace piece buf :end2 n)
+          (push piece chunks)
+          (incf total n)
+          (incf off n))
+        (when (< n chunk-size)
+          (return))))
+    (let ((out (make-octet-vec total))
+          (pos 0))
+      (dolist (c (nreverse chunks) out)
+        (replace out c :start1 pos)
+        (incf pos (length c))))))
+
+(defun wal-scan-bytes (bytes)
+  "Parse BYTES into WALREC frames.  Returns (values RECORDS VALID-END) where
+VALID-END is the offset just past the last complete frame: a partial frame at
+EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
+  (let ((len (length bytes))
+        (off 0)
+        (recs nil))
+    (loop
+      (when (>= off len)
+        (return))
+      ;; anything shorter than a minimal frame can only be a torn tail
+      (when (< (- len off) +wal-min-record-size+)
+        (return))
+      (when (wal-zero-magic-p bytes off)
+        ;; the retired tail of the log: zeros all the way out, or damage
+        (unless (all-zero-p bytes off len)
+          (wal-corrupt "damaged WAL record at offset ~D" off))
+        (return))
+      (unless (wal-magic-ok-p bytes off)
+        (wal-corrupt "bad WAL record magic at offset ~D" off))
+      (let ((ver (aref bytes (+ off +wal-off-version+))))
+        (unless (= ver +wal-version+)
+          (wal-corrupt "unsupported WAL record version ~D at offset ~D" ver off)))
+      (let ((plen (u32le-ref bytes (+ off +wal-off-len+))))
+        (when (> plen +wal-max-payload+)
+          (wal-corrupt "WAL payload length ~D exceeds the ~D byte maximum at offset ~D"
+                       plen +wal-max-payload+ off))
+        (let ((total (+ +wal-header-size+ plen +wal-crc-size+)))
+          (when (> total (- len off))
+            ;; torn tail: the frame body never reached the disk
+            (return))
+          (let* ((crc-off (+ off +wal-header-size+ plen))
+                 (stored (u32le-ref bytes crc-off))
+                 (computed (crc32 bytes off crc-off)))
+            (unless (= stored computed)
+              (wal-corrupt "WAL checksum mismatch at offset ~D (stored ~8,'0X, computed ~8,'0X)"
+                           off stored computed))
+            (let ((payload (make-octet-vec plen)))
+              (when (> plen 0)
+                (replace payload bytes
+                         :start2 (+ off +wal-header-size+)
+                         :end2 (+ off +wal-header-size+ plen)))
+              (push (make-walrec
+                     :lsn (u64le-ref bytes (+ off +wal-off-lsn+))
+                     :txid (u64le-ref bytes (+ off +wal-off-txid+))
+                     :rtype (wal-type-from-code (aref bytes (+ off +wal-off-type+)) off)
+                     :page-id (u32le-ref bytes (+ off +wal-off-page+))
+                     :payload payload)
+                    recs))
+            (incf off total)))))
+    (values (nreverse recs) off)))
+
+(defun open-wal (path)
+  "Open (creating when absent) the WAL file at PATH and scan it."
+  (let ((w (%make-wal :path path :file (wal-open-file path))))
+    (let ((bytes (wal-read-all-bytes (wal-file w))))
+      (multiple-value-bind (recs valid-end) (wal-scan-bytes bytes)
+        (setf (wal-records w) recs
+              (wal-pos w) valid-end
+              (wal-size w) (length bytes))
+        ;; a torn tail is dead space: blank it so it can never be misread
+        (when (< valid-end (length bytes))
+          (wal-zero-region (wal-file w) valid-end (length bytes))
+          (ignore-errors (wal-fsync-file (wal-file w))))
+        ;; continue after the highest LSN already present
+        (let ((hi 0))
+          (dolist (r recs)
+            (when (>= (walrec-lsn r) hi)
+              (setq hi (1+ (walrec-lsn r)))))
+          (setf (wal-lsn w) hi))))
+    w))
+
+(defun wal-reset (w)
+  "Retire every record: the whole log region becomes zeros (the end of log)."
+  (when (and w (wal-file w))
+    (wal-zero-region (wal-file w) 0 (wal-size w))
+    (ignore-errors (wal-fsync-file (wal-file w)))
+    (setf (wal-pos w) 0
+          (wal-lsn w) 0
+          (wal-unsynced w) 0
+          (wal-records w) nil))
+  w)
+
+(defun close-wal (w)
+  (when w
+    (ignore-errors (when (wal-file w) (wal-fsync-file (wal-file w))))
+    (when (wal-file w)
+      (ignore-errors (wal-close-file (wal-file w)))
+      (setf (wal-file w) nil)))
+  (values))
+
+(defun wal-append (w rtype tx-id &key (page-id 0) payload)
+  "Frame one record and append it to the log; returns its LSN."
+  (let* ((plen (if payload (length payload) 0))
+         (lsn (wal-lsn w)))
+    (when (> plen +wal-max-payload+)
+      (error 'sql-unsupported-error
+             :message (format nil "WAL payload of ~D octets exceeds the frame limit" plen)))
+    (let* ((total (+ +wal-header-size+ plen +wal-crc-size+))
+           (buf (make-octet-vec total)))
+      (setf (aref buf (+ +wal-off-magic+ 0)) (char-code #\A)
+            (aref buf (+ +wal-off-magic+ 1)) (char-code #\W)
+            (aref buf (+ +wal-off-magic+ 2)) (char-code #\A)
+            (aref buf (+ +wal-off-magic+ 3)) (char-code #\L)
+            (aref buf +wal-off-version+) +wal-version+)
+      (u64le-set buf +wal-off-lsn+ lsn)
+      (u64le-set buf +wal-off-txid+ tx-id)
+      (setf (aref buf +wal-off-type+) (wal-type-code rtype))
+      (u32le-set buf +wal-off-page+ (or page-id 0))
+      (u32le-set buf +wal-off-len+ plen)
+      (when (> plen 0)
+        ;; :END2 is an index into PAYLOAD, :START1 into BUF
+        (replace buf payload :start1 +wal-header-size+ :end2 plen))
+      (u32le-set buf (+ +wal-header-size+ plen)
+                 (crc32 buf 0 (+ +wal-header-size+ plen)))
+      (wal-write-file (wal-file w) buf (wal-pos w) total)
+      (incf (wal-pos w) total)
+      (setf (wal-size w) (max (wal-size w) (wal-pos w)))
+      (incf (wal-unsynced w) total)
+      (setf (wal-lsn w) (1+ lsn))
+      lsn)))
+
+(defun wal-sync (w)
+  "The durability barrier: fsync everything appended so far."
+  (when (and w (wal-file w))
+    (wal-fsync-file (wal-file w))
+    (wal-fdatasync-file (wal-file w))
+    (setf (wal-unsynced w) 0))
+  t)
+
+;;;; ---------------------------------------------------------------------------
+;;;; Checkpoint + recovery
+;;;; ---------------------------------------------------------------------------
+
+(defun wal-checkpoint (w pager)
+  "Write every staged page image of PAGER to the data file (meta page last),
+make the file durable, then note the completed checkpoint in the log and
+retire the log when it has grown large.  The WAL must already be fsynced."
+  (let ((pages (asql.storage::pager-pending-pages pager))
+        (lsn (if w (wal-lsn w) 0)))
+    (dolist (pg pages)
+      (when (> (car pg) 0)
+        (asql.storage::pager-write-disk-image pager (car pg) (cdr pg))))
+    ;; deterministic fault hook: the crash lands between data pages and meta
+    (crash-point "mid-checkpoint")
+    (dolist (pg pages)
+      (when (= (car pg) 0)
+        (asql.storage::pager-write-disk-image pager 0 (cdr pg))))
+    (asql.storage::pager-truncate-file pager
+                                       (* (pager-page-count pager) +page-size+))
+    (asql.storage::pager-fsync-file pager)
+    (asql.storage::pager-clear-pending pager)
+    (when w
+      ;; everything before this record is durable in the data file
+      (wal-append w :checkpoint lsn)
+      (when (> (wal-pos w) *wal-retire-bytes*)
+        (wal-reset w))))
+  (values))
+
+(defun wal-records-after-checkpoint (records)
+  "The records a recovery pass has to consider: everything after the last
+completed CHECKPOINT record (earlier frames are already durable)."
+  (let ((start 0))
+    (loop for r in records
+          for i from 0
+          do (when (eq (walrec-rtype r) :checkpoint)
+               (setq start (1+ i))))
+    (nthcdr start records)))
+
+(defun wal-recover (w pager)
+  "Run crash recovery against PAGER's data file: redo PAGE_AFTER images of
+committed transactions in LSN order, then undo PAGE_BEFORE images of
+uncommitted transactions in reverse LSN order.  Returns the number of
+committed transactions replayed."
+  (let* ((recs (wal-records-after-checkpoint (and w (wal-records w))))
+         (committed (make-hash-table :test 'eql))
+         (images (make-hash-table :test 'eql))
+         (n-tx 0))
+    ;; which transactions reached their COMMIT record?
+    (dolist (r recs)
+      (when (and (eq (walrec-rtype r) :commit)
+                 (not (gethash (walrec-txid r) committed)))
+        (setf (gethash (walrec-txid r) committed) t)
+        (incf n-tx)))
+    ;; 1. redo the PAGE_AFTER images of committed transactions (LSN order)
+    (dolist (r recs)
+      (when (and (eq (walrec-rtype r) :page-after)
+                 (gethash (walrec-txid r) committed))
+        (setf (gethash (walrec-page-id r) images) (walrec-payload r))))
+    ;; 2. undo the PAGE_BEFORE images of every uncommitted transaction,
+    ;;    newest first so the oldest image of a page wins
+    (dolist (r (reverse recs))
+      (when (and (eq (walrec-rtype r) :page-before)
+                 (not (gethash (walrec-txid r) committed)))
+        (setf (gethash (walrec-page-id r) images) (walrec-payload r))))
+    ;; 3. publish the recovered images: data pages first, the meta page last
+    (let ((pids nil))
+      (maphash (lambda (k v) (declare (ignore v)) (push k pids)) images)
+      (dolist (pid (sort pids #'<))
+        (when (> pid 0)
+          (asql.storage::pager-write-disk-image pager pid (gethash pid images))))
+      (let ((meta (gethash 0 images)))
+        (when meta
+          (asql.storage::pager-write-disk-image pager 0 meta))))
+    (when (> (hash-table-count images) 0)
+      (asql.storage::pager-fsync-file pager))
+    (asql.storage::pager-reload-meta pager)
+    (asql.storage::pager-truncate-file pager
+                                       (* (pager-page-count pager) +page-size+))
+    (wal-reset w)
+    n-tx))

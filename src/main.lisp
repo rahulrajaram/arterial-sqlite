@@ -152,6 +152,20 @@
         (vector-push-extend ch out)))))
 
 ;;;; ---------------------------------------------------------------------------
+;;;; ASQL_MODE=recover  (open the DB, replay the WAL, report)
+;;;; ---------------------------------------------------------------------------
+
+(defun recover-main ()
+  "Open ASQL_DB, run WAL recovery, and report the replayed transaction count.
+A corrupt log signals ASQL.UTIL:WAL-CORRUPT-ERROR, which MAIN maps to exit 2."
+  (let* ((db-path (or (get-env "ASQL_DB") ":memory:"))
+         (db (open-db db-path))
+         (n (asql.exec::asql-db-recovered db)))
+    (format *standard-output* "RECOVERED ok=~D~%" n)
+    (finish-output *standard-output*)
+    (exit-process 0)))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; Main dispatch
 ;;;; ---------------------------------------------------------------------------
 
@@ -173,7 +187,7 @@
            (slt-main)
            (exit-process 0))
           ((string= mode "recover")
-           (error 'sql-unsupported-error :message "recovery not yet implemented (M3)"))
+           (recover-main))
           ((string= mode "server")
            (error 'sql-unsupported-error :message "pgwire server not yet implemented (M4)"))
           (t

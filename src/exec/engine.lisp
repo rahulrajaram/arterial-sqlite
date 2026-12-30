@@ -26,7 +26,10 @@
   (tx-active nil)
   (tx-snapshot nil)
   (savepoints nil)
-  pager)                                        ; asql.storage pager, NIL = :memory:
+  pager                                         ; asql.storage pager, NIL = :memory:
+  wal                                           ; asql.wal handle, NIL = :memory:
+  txm                                           ; asql.wal tx manager
+  (recovered 0))                                ; transactions replayed on open
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Open / close
@@ -45,28 +48,51 @@
       (error () 256))))
 
 (defun open-db (&optional path)
-  "Open an embedded database handle.  PATH is \":memory:\" or a file path."
+  "Open an embedded database handle.  PATH is \":memory:\" or a file path.
+A file-backed database replays its write-ahead log before its catalog is read."
   (let ((p (or path :memory))
         (db (%make-asql-db :tables (make-hash-table :test 'equal)
                            :indexes (make-hash-table :test 'equal))))
     (setf (asql-db-path db) (if (memory-path-p p) :memory p))
     (unless (memory-path-p p)
       (handler-case
-          (let ((pager (open-pager p :buffer-pages (buffer-pages-config))))
+          (let ((pager (open-pager p :buffer-pages (buffer-pages-config)))
+                (wal nil))
             (setf (asql-db-pager db) pager)
+            ;; crash recovery runs before any catalog page is read
+            (setq wal (open-wal (wal-path-for p)))
+            (setf (asql-db-wal db) wal)
+            (setf (asql-db-recovered db) (wal-recover wal pager))
+            ;; from here on every page write is logged before it is published
+            (asql.storage::pager-enable-wal pager)
+            (setf (asql-db-txm db) (asql.wal::make-tx-manager :wal wal :pager pager))
             (load-db db pager))
         (asql-error (e) (error e))
         (error (e)
           (error 'io-error :message (format nil "cannot open database ~A: ~A" p e)))))
     db))
 
+(defun wal-path-for (db-path)
+  (concatenate 'string db-path ".wal"))
+
 (defun close-db (db)
   (when db
+    ;; an unfinished transaction is rolled back, never published
+    (when (and (asql-db-tx-active db) (asql-db-tx-snapshot db))
+      (ignore-errors (restore-snapshot db (asql-db-tx-snapshot db)))
+      (ignore-errors (rollback-tx (asql-db-txm db)))
+      (setf (asql-db-tx-active db) nil
+            (asql-db-tx-snapshot db) nil
+            (asql-db-savepoints db) nil))
     (when (asql-db-pager db)
       (unwind-protect
            (persist-db db)
+        (asql.storage::pager-wal-off (asql-db-pager db))
         (ignore-errors (close-pager (asql-db-pager db)))
-        (setf (asql-db-pager db) nil)))
+        (ignore-errors (close-wal (asql-db-wal db)))
+        (setf (asql-db-pager db) nil
+              (asql-db-wal db) nil
+              (asql-db-txm db) nil)))
     (setf (asql-db-tx-active db) nil
           (asql-db-savepoints db) nil))
   (values))
@@ -374,12 +400,15 @@
   (setf (asql-db-tx-active db) t
         (asql-db-tx-snapshot db) (take-snapshot db)
         (asql-db-savepoints db) nil)
+  (begin-tx (asql-db-txm db))
   (make-exec-result :command-p t :tag "BEGIN"))
 
 (defun exec-commit (db)
   (unless (asql-db-tx-active db)
     (error 'sql-runtime-error :code "25P01"
            :message "cannot commit - no transaction is active"))
+  ;; The durable COMMIT happens in PERSIST-DB (see MAYBE-PERSIST), which logs
+  ;; the new page images and fsyncs the log before acknowledging.
   (setf (asql-db-tx-active db) nil
         (asql-db-tx-snapshot db) nil
         (asql-db-savepoints db) nil)
@@ -390,6 +419,7 @@
     (error 'sql-runtime-error :code "25P01"
            :message "cannot rollback - no transaction is active"))
   (restore-snapshot db (asql-db-tx-snapshot db))
+  (rollback-tx (asql-db-txm db))
   (setf (asql-db-tx-active db) nil
         (asql-db-tx-snapshot db) nil
         (asql-db-savepoints db) nil)
@@ -399,6 +429,7 @@
   (unless (asql-db-tx-active db)
     (setf (asql-db-tx-active db) t
           (asql-db-tx-snapshot db) (take-snapshot db)))
+  (savepoint-tx (asql-db-txm db) name)
   (push (cons name (take-snapshot db)) (asql-db-savepoints db))
   (make-exec-result :command-p t :tag "SAVEPOINT"))
 
@@ -410,6 +441,7 @@
   (unless (find-savepoint db name)
     (error 'sql-runtime-error :code "3B001"
            :message (format nil "no such savepoint: ~A" name)))
+  (release-savepoint-tx (asql-db-txm db) name)
   ;; drop NAME and every savepoint created after it
   (setf (asql-db-savepoints db)
         (cdr (member name (asql-db-savepoints db) :key #'car :test #'string=)))
@@ -420,6 +452,7 @@
     (unless sp
       (error 'sql-runtime-error :code "3B001"
              :message (format nil "no such savepoint: ~A" name)))
+    (rollback-to-savepoint-tx (asql-db-txm db) name)
     (restore-snapshot db (cdr sp))
     ;; discard savepoints created after SP, keep SP itself
     (setf (asql-db-savepoints db)
@@ -600,7 +633,9 @@
             ;; 3. catalog chain + meta page
             (asql.storage::catalog-write pager (db->catalog db heap-pages btree-roots))
             (pager-flush-all pager)
-            (pager-sync pager))
+            ;; 4. durably publish: WAL-log and fsync the new image, then
+            ;;    checkpoint the data file behind that durable log record.
+            (commit-tx (asql-db-txm db)))
         (asql-error (e) (error e))
         (error (e)
           (error 'io-error :message (format nil "persistence failed: ~A" e)))))))
@@ -713,14 +748,35 @@
 
 (defun exec-statement-safe (db stmt params)
   "exec-statement with a safety net: no non-ASQL condition escapes."
-  (handler-case (exec-statement db stmt params)
-    (asql-error (e) (error e))
-    (error (e)
-      (error 'sql-runtime-error :message (format nil "~A" e)))))
+  (let ((res (handler-case (exec-statement db stmt params)
+               (asql-error (e) (error e))
+               (error (e)
+                 (error 'sql-runtime-error :message (format nil "~A" e))))))
+    ;; deterministic fault hook: crash while a transaction is still open
+    (when (and (asql-db-tx-active db) (not (stmt-begin-p stmt)))
+      (asql.wal::crash-point "mid-tx"))
+    res))
+
+(defun parse-sql-text (sql)
+  "Parse SQL text holding any number of statements into a list of ASTs.
+A statement ends at \";\" or at end of input; anything else is a syntax error."
+  (asql.sql::with-tokens (sql)
+    (let ((stmts nil)
+          (done nil))
+      (do ()
+          (done (nreverse stmts))
+        (asql.sql::skip-semicolons)
+        (if (eof-p (asql.sql::peek))
+            (setq done t)
+            (progn
+              (push (asql.sql::parse-statement) stmts)
+              (unless (or (eof-p (asql.sql::peek))
+                          (punct-p (asql.sql::peek) ";"))
+                (asql.sql::syntax-err "expected \";\" or end of input"))))))))
 
 (defun execute-sql (db sql &optional params)
   "Execute SQL text (one or more statements); return the last statement's result."
-  (let ((stmts (parse-sql-all sql)))
+  (let ((stmts (parse-sql-text sql)))
     (if (null stmts)
         (make-exec-result :command-p t :tag "")
         (let ((res nil))
@@ -730,7 +786,7 @@
 (defun execute-sql-multi (db sql &optional params)
   "Execute SQL text; return the list of per-statement results."
   (mapcar (lambda (s) (exec-statement-safe db s params))
-          (parse-sql-all sql)))
+          (parse-sql-text sql)))
 
 (defun execute-sql-params (db sql params)
   "Execute SQL with $1..$n parameter values; return the last result."
