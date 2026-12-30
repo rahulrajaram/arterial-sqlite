@@ -226,14 +226,32 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
       (if (and (integerp fd) (>= fd 0)) fd nil)))
 
   (defun %ffi-pread (fd buf off n)
-    (let ((r (arterial:foreign-call (%libc-symbol "pread") :long
-                                    :int fd :pointer buf :long n :long off)))
-      (if (< r 0) (error 'io-error :message (format nil "pread failed (errno ~A)" r)) r)))
+    (if (= n 0)
+        0
+        (let ((ptr (arterial:foreign-alloc n)))
+          (unwind-protect
+               (let ((r (arterial:foreign-call (%libc-symbol "pread") :long
+                                               :int fd :pointer ptr :long n :long off)))
+                 (when (< r 0)
+                   (error 'io-error :message (format nil "pread failed (errno ~A)" r)))
+                 (when (> r 0)
+                   (arterial:foreign-read-bytes ptr buf 0 r))
+                 r)
+            (ignore-errors (arterial:foreign-free ptr))))))
 
   (defun %ffi-pwrite (fd buf off n)
-    (let ((r (arterial:foreign-call (%libc-symbol "pwrite") :long
-                                    :int fd :pointer buf :long n :long off)))
-      (if (< r 0) (error 'io-error :message (format nil "pwrite failed (errno ~A)" r)) r)))
+    (if (= n 0)
+        0
+        (let ((ptr (arterial:foreign-alloc n)))
+          (unwind-protect
+               (progn
+                 (arterial:foreign-write-bytes ptr buf 0 n)
+                 (let ((r (arterial:foreign-call (%libc-symbol "pwrite") :long
+                                                 :int fd :pointer ptr :long n :long off)))
+                   (when (< r 0)
+                     (error 'io-error :message (format nil "pwrite failed (errno ~A)" r)))
+                   r))
+            (ignore-errors (arterial:foreign-free ptr))))))
 
   (defun %ffi-fsync (fd)
     (= 0 (arterial:foreign-call (%libc-symbol "fsync") :int :int fd)))

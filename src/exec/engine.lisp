@@ -717,7 +717,8 @@ A file-backed database replays its write-ahead log before its catalog is read."
 
 (defun exec-statement (db stmt params)
   (prog1 (exec-statement-1 db stmt params)
-    (maybe-persist db)))
+    (unless (or (stmt-select-p stmt) (stmt-begin-p stmt))
+      (maybe-persist db))))
 
 (defun exec-statement-1 (db stmt params)
   (let ((pv (cond ((null params) nil)
