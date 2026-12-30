@@ -121,6 +121,47 @@ def bench_sqlite(n_rows: int = 500):
     }
 
 
+def bench_sqlite_disk(tmpdir: str, n_rows: int = 500, journal_mode: str = "DELETE"):
+    db_path = os.path.join(tmpdir, f"bench_sqlite_{journal_mode.lower()}.db")
+    conn = sqlite3.connect(db_path)
+    conn.isolation_level = None
+    conn.execute(f"PRAGMA journal_mode={journal_mode}")
+    conn.execute("PRAGMA synchronous=FULL")
+    conn.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)")
+    conn.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, w INTEGER)")
+    conn.execute("CREATE INDEX idx_a_k ON a (k)")
+    t0 = time.monotonic()
+    conn.execute("BEGIN")
+    for i in range(1, n_rows + 1):
+        conn.execute(f"INSERT INTO a (id, k, v) VALUES ({i}, {i % 100}, {i * 3})")
+        conn.execute(f"INSERT INTO b (id, k, w) VALUES ({i}, {(i * 7) % 100}, {i * 5})")
+    conn.execute("COMMIT")
+    bulk_insert_ms = (time.monotonic() - t0) * 1000.0
+
+    t0 = time.monotonic()
+    for i in range(1, 201):
+        assert len(conn.execute(f"SELECT id, v FROM a WHERE k = {i % 100}").fetchall()) > 0
+    point_lookup_ms = (time.monotonic() - t0) * 1000.0
+
+    t0 = time.monotonic()
+    for lo in range(0, 80, 4):
+        assert len(conn.execute(f"SELECT id, v FROM a WHERE k >= {lo} AND k < {lo + 20}").fetchall()) > 0
+    range_scan_ms = (time.monotonic() - t0) * 1000.0
+
+    t0 = time.monotonic()
+    assert conn.execute("SELECT COUNT(*), SUM(a.v + b.w) FROM a INNER JOIN b ON a.k = b.k").fetchone()[0] > 0
+    join_ms = (time.monotonic() - t0) * 1000.0
+    conn.close()
+    return {
+        "journal_mode": journal_mode,
+        "synchronous": "FULL",
+        "bulk_insert_ms": round(bulk_insert_ms, 2),
+        "point_lookup_200_ms": round(point_lookup_ms, 2),
+        "range_scan_20_ms": round(range_scan_ms, 2),
+        "hash_join_ms": round(join_ms, 2),
+    }
+
+
 def bench_pgwire(repo: str, tmpdir: str, clients: int = 8, reqs_per_client: int = 100):
     db_path = os.path.join(tmpdir, "bench_pg.db")
     proc, port = start_server(repo, db_path, workers=2)
@@ -185,6 +226,8 @@ def main():
             "arterial_embedded": bench_embedded_engine("arterial", args.repo, tmpdir),
             "sbcl_embedded": bench_embedded_engine("sbcl", args.repo, tmpdir),
             "sqlite3_embedded": bench_sqlite(),
+            "sqlite3_disk_delete": bench_sqlite_disk(tmpdir, journal_mode="DELETE"),
+            "sqlite3_disk_wal": bench_sqlite_disk(tmpdir, journal_mode="WAL"),
             "arterial_pgwire": bench_pgwire(args.repo, tmpdir),
         }
         os.makedirs(os.path.dirname(args.out), exist_ok=True)

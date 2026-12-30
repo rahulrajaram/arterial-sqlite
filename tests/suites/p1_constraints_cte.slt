@@ -1,0 +1,174 @@
+# P1-3b differential SQL completeness suite (flattened one-cell-per-line format)
+# Covers: CHECK constraints, FOREIGN KEY enforcement (PRAGMA foreign_keys = ON),
+# ALTER TABLE DROP COLUMN, and non-recursive WITH CTEs.
+
+statement ok
+PRAGMA foreign_keys = ON
+
+# CHECK constraints (column-level and table-level)
+statement ok
+CREATE TABLE chk_tbl (id INTEGER PRIMARY KEY, age INTEGER CHECK (age >= 0), lo INTEGER, hi INTEGER, CHECK (lo <= hi))
+
+statement ok
+INSERT INTO chk_tbl VALUES (1, 20, 1, 10), (2, NULL, 5, 5), (3, 0, NULL, 10)
+
+statement error
+INSERT INTO chk_tbl VALUES (4, -1, 1, 10)
+
+statement error
+INSERT INTO chk_tbl VALUES (5, 10, 20, 10)
+
+statement error
+UPDATE chk_tbl SET age = -5 WHERE id = 1
+
+statement error
+UPDATE chk_tbl SET lo = 99 WHERE id = 1
+
+statement ok
+UPDATE chk_tbl SET age = 25, hi = 30 WHERE id = 1
+
+query IIII rowsort
+SELECT id, age, lo, hi FROM chk_tbl
+----
+1
+25
+1
+30
+2
+NULL
+5
+5
+3
+0
+NULL
+10
+
+# FOREIGN KEY enforcement
+statement ok
+CREATE TABLE fk_parent (id INTEGER PRIMARY KEY, name TEXT)
+
+statement ok
+CREATE TABLE fk_child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_parent(id), val TEXT)
+
+statement ok
+INSERT INTO fk_parent VALUES (1, 'p1'), (2, 'p2')
+
+statement ok
+INSERT INTO fk_child VALUES (10, 1, 'c1'), (11, NULL, 'cn')
+
+statement error
+INSERT INTO fk_child VALUES (12, 999, 'bad')
+
+statement error
+UPDATE fk_child SET pid = 999 WHERE id = 10
+
+statement error
+DELETE FROM fk_parent WHERE id = 1
+
+statement ok
+DELETE FROM fk_parent WHERE id = 2
+
+query IIT rowsort
+SELECT id, pid, val FROM fk_child
+----
+10
+1
+c1
+11
+NULL
+cn
+
+# Table-level FOREIGN KEY
+statement ok
+CREATE TABLE fk_child2 (id INTEGER PRIMARY KEY, pid INTEGER, FOREIGN KEY (pid) REFERENCES fk_parent(id))
+
+statement ok
+INSERT INTO fk_child2 VALUES (1, 1)
+
+statement error
+INSERT INTO fk_child2 VALUES (2, 2)
+
+# ALTER TABLE DROP COLUMN
+statement ok
+CREATE TABLE drop_tbl (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER)
+
+statement ok
+INSERT INTO drop_tbl VALUES (1, 10, 'x', 100), (2, 20, 'y', 200)
+
+statement ok
+ALTER TABLE drop_tbl DROP COLUMN b
+
+query III rowsort
+SELECT id, a, c FROM drop_tbl
+----
+1
+10
+100
+2
+20
+200
+
+statement ok
+INSERT INTO drop_tbl VALUES (3, 30, 300)
+
+query III rowsort
+SELECT id, a, c FROM drop_tbl
+----
+1
+10
+100
+2
+20
+200
+3
+30
+300
+
+# WITH CTEs (single, chained, joined, aggregated)
+statement ok
+CREATE TABLE cte_sales (id INTEGER PRIMARY KEY, grp TEXT, amt INTEGER)
+
+statement ok
+INSERT INTO cte_sales VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5), (4, 'b', 25), (5, 'c', 3)
+
+query TI rowsort
+WITH big AS (SELECT grp, amt FROM cte_sales WHERE amt >= 10) SELECT grp, SUM(amt) FROM big GROUP BY grp
+----
+a
+30
+b
+25
+
+query TI nosort
+WITH t1 AS (SELECT grp, SUM(amt) AS s FROM cte_sales GROUP BY grp), t2 AS (SELECT grp, s FROM t1 WHERE s >= 30) SELECT grp, s FROM t2 ORDER BY grp ASC
+----
+a
+30
+b
+30
+
+query TI rowsort
+WITH hi AS (SELECT id, grp FROM cte_sales WHERE amt >= 20) SELECT hi.grp, cte_sales.amt FROM hi INNER JOIN cte_sales ON hi.id = cte_sales.id
+----
+a
+20
+b
+25
+
+statement ok
+DROP TABLE fk_child2
+
+statement ok
+DROP TABLE fk_child
+
+statement ok
+DROP TABLE fk_parent
+
+statement ok
+DROP TABLE chk_tbl
+
+statement ok
+DROP TABLE drop_tbl
+
+statement ok
+DROP TABLE cte_sales
