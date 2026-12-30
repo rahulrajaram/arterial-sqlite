@@ -1,0 +1,375 @@
+# Curated M1 sqllogictest suite verified differentially against Python sqlite3.
+
+# --- DDL & Basic DML ---
+statement ok
+CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, score REAL)
+
+statement error
+CREATE TABLE users (id INTEGER)
+
+statement ok
+CREATE TABLE IF NOT EXISTS users (id INTEGER)
+
+statement ok
+INSERT INTO users (id, name, age, score) VALUES (1, 'alice', 30, 9.5), (2, 'bob', 25, 7.25), (3, 'carol', NULL, 8.0), (4, 'dave', 30, NULL)
+
+statement error
+INSERT INTO users (id, name, age, score) VALUES (5, NULL, 20, 1.0)
+
+statement error
+INSERT INTO users (id, name, age, score) VALUES (1, 'dup', 99, 0.0)
+
+query ITIR rowsort
+SELECT id, name, age, score FROM users
+----
+1
+alice
+30
+9.500
+2
+bob
+25
+7.250
+3
+carol
+NULL
+8.000
+4
+dave
+30
+NULL
+
+query IT nosort
+SELECT id, name FROM users WHERE age = 30 ORDER BY id ASC
+----
+1
+alice
+4
+dave
+
+query IT nosort
+SELECT id, name FROM users ORDER BY age ASC, id ASC
+----
+3
+carol
+2
+bob
+1
+alice
+4
+dave
+
+query IT nosort
+SELECT id, name FROM users ORDER BY age DESC, id ASC
+----
+1
+alice
+4
+dave
+2
+bob
+3
+carol
+
+query IT nosort
+SELECT id, name FROM users ORDER BY id ASC LIMIT 2 OFFSET 1
+----
+2
+bob
+3
+carol
+
+# --- Three-Valued Logic & NULL Semantics ---
+query I nosort
+SELECT (NULL = NULL) IS NULL
+
+query I nosort
+SELECT (NULL != 1) IS NULL
+
+query I nosort
+SELECT (NULL AND 0) = 0
+
+query I nosort
+SELECT (NULL AND 1) IS NULL
+
+query I nosort
+SELECT (NULL OR 1) = 1
+
+query I nosort
+SELECT (NULL OR 0) IS NULL
+
+query I nosort
+SELECT (NOT NULL) IS NULL
+
+query I nosort
+SELECT COUNT(*) FROM users WHERE age IS NULL
+
+query I nosort
+SELECT COUNT(*) FROM users WHERE age IS NOT NULL
+
+query I nosort
+SELECT COUNT(*) FROM users WHERE age = NULL
+
+query I nosort
+SELECT COUNT(*) FROM users WHERE age IS NOT DISTINCT FROM NULL
+
+query I nosort
+SELECT COUNT(*) FROM users WHERE age IS DISTINCT FROM 30
+
+# --- Expressions & Builtins ---
+query I nosort
+SELECT 2 + 3 * 4 - (10 / 2)
+
+query I nosort
+SELECT 17 % 5
+
+query I nosort
+SELECT -(-7) + 3
+
+query T nosort
+SELECT 'hello' || ' ' || 'world'
+
+query T nosort
+SELECT UPPER('Arterial') || ':' || LOWER('SQL')
+
+query I nosort
+SELECT LENGTH('hello')
+
+query I nosort
+SELECT ABS(-42)
+
+query T nosort
+SELECT COALESCE(NULL, NULL, 'fallback', 'later')
+
+query I nosort
+SELECT NULLIF(5, 5) IS NULL
+
+query I nosort
+SELECT NULLIF(5, 6)
+
+query T nosort
+SELECT CASE WHEN 1 > 2 THEN 'a' WHEN 3 = 3 THEN 'b' ELSE 'c' END
+
+query T nosort
+SELECT CASE 2 WHEN 1 THEN 'one' WHEN 2 THEN 'two' ELSE 'other' END
+
+query I nosort
+SELECT 5 BETWEEN 3 AND 7
+
+query I nosort
+SELECT 2 BETWEEN 3 AND 7
+
+query I nosort
+SELECT 'arterial' LIKE 'art%'
+
+query I nosort
+SELECT 'arterial' LIKE 'art_rial'
+
+query I nosort
+SELECT 'arterial' NOT LIKE 'zzz%'
+
+# --- UPDATE & DELETE ---
+statement ok
+UPDATE users SET age = 31 WHERE name = 'alice'
+
+query I nosort
+SELECT age FROM users WHERE id = 1
+
+statement ok
+DELETE FROM users WHERE id = 4
+
+query I nosort
+SELECT COUNT(*) FROM users
+
+statement ok
+INSERT INTO users (id, name, age, score) VALUES (4, 'dave', 30, 6.5), (5, 'eve', 25, 10.0)
+
+# --- Aggregates, GROUP BY, HAVING, DISTINCT ---
+query IIR nosort
+SELECT COUNT(*), COUNT(age), SUM(age) FROM users
+
+query II nosort
+SELECT COUNT(DISTINCT age), MIN(age) FROM users
+
+query IR nosort
+SELECT MAX(age), AVG(age) FROM users
+
+query II nosort
+SELECT age, COUNT(*) FROM users WHERE age IS NOT NULL GROUP BY age HAVING COUNT(*) >= 2 ORDER BY age ASC
+----
+25
+2
+
+query I nosort
+SELECT DISTINCT age FROM users ORDER BY age ASC
+----
+NULL
+25
+30
+31
+
+# --- Empty table aggregate behavior ---
+statement ok
+CREATE TABLE empty_t (x INTEGER)
+
+query III nosort
+SELECT COUNT(*), COUNT(x), SUM(x) IS NULL FROM empty_t
+
+query II nosort
+SELECT MIN(x) IS NULL, MAX(x) IS NULL FROM empty_t
+
+# --- Joins ---
+statement ok
+CREATE TABLE orders (oid INTEGER PRIMARY KEY, uid INTEGER, amount INTEGER)
+
+statement ok
+INSERT INTO orders (oid, uid, amount) VALUES (10, 1, 100), (11, 1, 50), (12, 2, 200), (13, 99, 75)
+
+query ITI nosort
+SELECT o.oid, u.name, o.amount FROM orders o INNER JOIN users u ON o.uid = u.id ORDER BY o.oid ASC
+----
+10
+alice
+100
+11
+alice
+50
+12
+bob
+200
+
+query ITI nosort
+SELECT o.oid, u.name, o.amount FROM orders o LEFT JOIN users u ON o.uid = u.id ORDER BY o.oid ASC
+----
+10
+alice
+100
+11
+alice
+50
+12
+bob
+200
+13
+NULL
+75
+
+query TI nosort
+SELECT u.name, COUNT(o.oid) FROM users u LEFT JOIN orders o ON u.id = o.uid GROUP BY u.name ORDER BY u.name ASC
+----
+alice
+2
+bob
+1
+carol
+0
+dave
+0
+eve
+0
+
+query I nosort
+SELECT COUNT(*) FROM users CROSS JOIN empty_t
+
+# --- Subqueries: IN, NOT IN (NULL trap!), EXISTS, NOT EXISTS, Scalar ---
+query T nosort
+SELECT name FROM users WHERE id IN (SELECT uid FROM orders) ORDER BY name ASC
+----
+alice
+bob
+
+query I nosort
+SELECT COUNT(*) FROM users WHERE id NOT IN (SELECT uid FROM orders WHERE uid IS NOT NULL)
+
+statement ok
+CREATE TABLE nul_ids (v INTEGER)
+
+statement ok
+INSERT INTO nul_ids (v) VALUES (1), (NULL)
+
+query I nosort
+SELECT COUNT(*) FROM users WHERE id NOT IN (SELECT v FROM nul_ids)
+
+query T nosort
+SELECT name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.uid = u.id AND o.amount >= 100) ORDER BY name ASC
+----
+alice
+bob
+
+query I nosort
+SELECT COUNT(*) FROM users u WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.uid = u.id)
+
+query I nosort
+SELECT (SELECT MAX(amount) FROM orders) + 1
+
+# --- Transactions & Savepoints ---
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO orders (oid, uid, amount) VALUES (20, 3, 500)
+
+statement ok
+SAVEPOINT sp1
+
+statement ok
+INSERT INTO orders (oid, uid, amount) VALUES (21, 3, 999)
+
+statement ok
+ROLLBACK TO SAVEPOINT sp1
+
+statement ok
+RELEASE SAVEPOINT sp1
+
+statement ok
+COMMIT
+
+query I nosort
+SELECT COUNT(*) FROM orders WHERE oid IN (20, 21)
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM orders
+
+statement ok
+ROLLBACK
+
+query I nosort
+SELECT COUNT(*) FROM orders
+
+# --- Indexes & INSERT ... SELECT ---
+statement ok
+CREATE INDEX idx_orders_uid ON orders (uid)
+
+query I nosort
+SELECT SUM(amount) FROM orders WHERE uid = 1
+
+statement ok
+CREATE TABLE orders_copy (oid INTEGER PRIMARY KEY, uid INTEGER, amount INTEGER)
+
+statement ok
+INSERT INTO orders_copy SELECT oid, uid, amount FROM orders WHERE amount >= 100
+
+query I nosort
+SELECT COUNT(*) FROM orders_copy
+
+# --- Cleanup & Error checks ---
+statement ok
+DROP INDEX idx_orders_uid
+
+statement ok
+DROP TABLE orders_copy
+
+statement error
+SELECT nope FROM users
+
+statement error
+SELECT * FROM no_such_table
+
+statement error
+DROP TABLE no_such_table
+
+statement ok
+DROP TABLE IF EXISTS no_such_table

@@ -1,0 +1,287 @@
+(in-package #:asql.util)
+
+;;; Conditions
+
+(define-condition asql-error (error)
+  ((code :initarg :code :initform "XX000" :reader asql-error-code)
+   (message :initarg :message :initform "database error" :reader asql-error-message))
+  (:report (lambda (c s)
+             (format s "[~A] ~A" (asql-error-code c) (asql-error-message c)))))
+
+(define-condition sql-syntax-error (asql-error)
+  ((code :initform "42601")))
+
+(define-condition sql-runtime-error (asql-error)
+  ((code :initform "XX000")))
+
+(define-condition sql-unsupported-error (asql-error)
+  ((code :initform "0A000")))
+
+(define-condition tx-abort-error (asql-error)
+  ((code :initform "40000")))
+
+(define-condition wal-corrupt-error (asql-error)
+  ((code :initform "58P01")))
+
+(define-condition io-error (asql-error)
+  ((code :initform "58030")))
+
+;;; Octet vectors
+
+(defun make-octet-vec (len &optional (initial-element 0))
+  (make-array len :element-type '(unsigned-byte 8) :initial-element initial-element))
+
+;;; IEEE-754 double bit conversions (Arterial + SBCL)
+
+(defun double-to-u64-bits (x)
+  (let ((d (float x 1.0d0)))
+    #+arterial (arterial:double-float-bits d)
+    #+sbcl (let ((hi (sb-kernel:double-float-high-bits d))
+                 (lo (sb-kernel:double-float-low-bits d)))
+             (logior (ash (logand hi #xffffffff) 32)
+                     (logand lo #xffffffff)))
+    #-(or arterial sbcl) (error 'sql-unsupported-error :message "double-to-u64-bits unsupported on this CL")))
+
+(defun u64-bits-to-double (bits)
+  #+arterial (arterial:bits-double-float (logand bits #xffffffffffffffff))
+  #+sbcl (let* ((u (logand bits #xffffffffffffffff))
+                (hi-u (ash u -32))
+                (hi (if (>= hi-u #x80000000) (- hi-u #x100000000) hi-u))
+                (lo (logand u #xffffffff)))
+           (sb-kernel:make-double-float hi lo))
+  #-(or arterial sbcl) (error 'sql-unsupported-error :message "u64-bits-to-double unsupported on this CL"))
+
+;;; Endian helpers
+
+(defun u16be-ref (buf off)
+  (logior (ash (aref buf off) 8)
+          (aref buf (+ off 1))))
+
+(defun u16be-set (buf off val)
+  (setf (aref buf off) (logand (ash val -8) #xff)
+        (aref buf (+ off 1)) (logand val #xff))
+  val)
+
+(defun u32be-ref (buf off)
+  (logior (ash (aref buf off) 24)
+          (ash (aref buf (+ off 1)) 16)
+          (ash (aref buf (+ off 2)) 8)
+          (aref buf (+ off 3))))
+
+(defun u32be-set (buf off val)
+  (setf (aref buf off) (logand (ash val -24) #xff)
+        (aref buf (+ off 1)) (logand (ash val -16) #xff)
+        (aref buf (+ off 2)) (logand (ash val -8) #xff)
+        (aref buf (+ off 3)) (logand val #xff))
+  val)
+
+(defun u16le-ref (buf off)
+  (logior (aref buf off)
+          (ash (aref buf (+ off 1)) 8)))
+
+(defun u16le-set (buf off val)
+  (setf (aref buf off) (logand val #xff)
+        (aref buf (+ off 1)) (logand (ash val -8) #xff))
+  val)
+
+(defun u32le-ref (buf off)
+  (logior (aref buf off)
+          (ash (aref buf (+ off 1)) 8)
+          (ash (aref buf (+ off 2)) 16)
+          (ash (aref buf (+ off 3)) 24)))
+
+(defun u32le-set (buf off val)
+  (setf (aref buf off) (logand val #xff)
+        (aref buf (+ off 1)) (logand (ash val -8) #xff)
+        (aref buf (+ off 2)) (logand (ash val -16) #xff)
+        (aref buf (+ off 3)) (logand (ash val -24) #xff))
+  val)
+
+(defun u64le-ref (buf off)
+  (logior (u32le-ref buf off)
+          (ash (u32le-ref buf (+ off 4)) 32)))
+
+(defun u64le-set (buf off val)
+  (u32le-set buf off (logand val #xffffffff))
+  (u32le-set buf (+ off 4) (logand (ash val -32) #xffffffff))
+  val)
+
+(defun i64le-ref (buf off)
+  (let ((u (u64le-ref buf off)))
+    (if (>= u #x8000000000000000)
+        (- u #x10000000000000000)
+        u)))
+
+(defun i64le-set (buf off val)
+  (u64le-set buf off (logand val #xffffffffffffffff))
+  val)
+
+;;; CRC32 (ISO 3309 / IEEE 802.3 polynomial #xEDB88320)
+
+(defparameter *crc32-table*
+  (let ((tbl (make-array 256 :initial-element 0)))
+    (dotimes (i 256 tbl)
+      (let ((c i))
+        (dotimes (j 8)
+          (declare (ignorable j))
+          (if (oddp c)
+              (setq c (logxor #xedb88320 (ash c -1)))
+              (setq c (ash c -1))))
+        (setf (aref tbl i) (logand c #xffffffff))))))
+
+(defun crc32-update (crc buf &optional (start 0) end)
+  (let ((stop (or end (length buf)))
+        (c (logand crc #xffffffff))
+        (tbl *crc32-table*))
+    (do ((i start (1+ i)))
+        ((>= i stop) c)
+      (let ((b (aref buf i)))
+        (setq c (logxor (aref tbl (logand (logxor c b) #xff))
+                        (ash c -8)))))))
+
+(defun crc32 (buf &optional (start 0) end)
+  (logand (logxor (crc32-update #xffffffff buf start end) #xffffffff)
+          #xffffffff))
+
+;;; UTF-8 helpers
+
+(defun string-to-utf8 (str)
+  (let* ((len (length str))
+         (out (make-array len :element-type '(unsigned-byte 8) :fill-pointer 0 :adjustable t)))
+    (dotimes (i len)
+      (let ((code (char-code (char str i))))
+        (cond
+          ((< code #x80)
+           (vector-push-extend code out))
+          ((< code #x800)
+           (vector-push-extend (logior #xc0 (ash code -6)) out)
+           (vector-push-extend (logior #x80 (logand code #x3f)) out))
+          ((< code #x10000)
+           (vector-push-extend (logior #xe0 (ash code -12)) out)
+           (vector-push-extend (logior #x80 (logand (ash code -6) #x3f)) out)
+           (vector-push-extend (logior #x80 (logand code #x3f)) out))
+          (t
+           (vector-push-extend (logior #xf0 (ash code -18)) out)
+           (vector-push-extend (logior #x80 (logand (ash code -12) #x3f)) out)
+           (vector-push-extend (logior #x80 (logand (ash code -6) #x3f)) out)
+           (vector-push-extend (logior #x80 (logand code #x3f)) out)))))
+    (let ((res (make-octet-vec (length out))))
+      (replace res out)
+      res)))
+
+(defun utf8-to-string (buf &optional (start 0) end)
+  (let ((stop (or end (length buf)))
+        (i start)
+        (out (make-array 0 :element-type 'character :fill-pointer 0 :adjustable t)))
+    (do ()
+        ((>= i stop)
+         (let ((s (make-string (length out))))
+           (replace s out)
+           s))
+      (let ((b0 (aref buf i)))
+        (cond
+          ((< b0 #x80)
+           (vector-push-extend (code-char b0) out)
+           (incf i 1))
+          ((and (= (logand b0 #xe0) #xc0) (< (1+ i) stop))
+           (let ((b1 (aref buf (1+ i))))
+             (vector-push-extend
+              (code-char (logior (ash (logand b0 #x1f) 6)
+                                 (logand b1 #x3f)))
+              out)
+             (incf i 2)))
+          ((and (= (logand b0 #xf0) #xe0) (< (+ i 2) stop))
+           (let ((b1 (aref buf (+ i 1)))
+                 (b2 (aref buf (+ i 2))))
+             (vector-push-extend
+              (code-char (logior (ash (logand b0 #x0f) 12)
+                                 (ash (logand b1 #x3f) 6)
+                                 (logand b2 #x3f)))
+              out)
+             (incf i 3)))
+          ((and (= (logand b0 #xf8) #xf0) (< (+ i 3) stop))
+           (let ((b1 (aref buf (+ i 1)))
+                 (b2 (aref buf (+ i 2)))
+                 (b3 (aref buf (+ i 3))))
+             (vector-push-extend
+              (code-char (logior (ash (logand b0 #x07) 18)
+                                 (ash (logand b1 #x3f) 12)
+                                 (ash (logand b2 #x3f) 6)
+                                 (logand b3 #x3f)))
+              out)
+             (incf i 4)))
+          (t
+           (error 'sql-runtime-error :code "22021" :message "invalid UTF-8 byte sequence")))))))
+
+;;; Hex helpers
+
+(defparameter *hex-digits* "0123456789abcdef")
+
+(defun bytes-to-hex (buf &optional (start 0) end)
+  (let* ((stop (or end (length buf)))
+         (n (- stop start))
+         (s (make-string (* n 2))))
+    (dotimes (i n s)
+      (let ((b (aref buf (+ start i))))
+        (setf (char s (* i 2)) (char *hex-digits* (ash b -4))
+              (char s (1+ (* i 2))) (char *hex-digits* (logand b #x0f)))))))
+
+(defun hex-digit-val (ch)
+  (let ((c (char-code ch)))
+    (cond ((and (>= c 48) (<= c 57)) (- c 48))
+          ((and (>= c 65) (<= c 70)) (- c 55))
+          ((and (>= c 97) (<= c 102)) (- c 87))
+          (t (error 'sql-syntax-error :message (format nil "invalid hex digit ~S" ch))))))
+
+(defun hex-to-bytes (str)
+  (let ((len (length str)))
+    (when (oddp len)
+      (error 'sql-syntax-error :message "odd-length hex blob literal"))
+    (let ((out (make-octet-vec (/ len 2))))
+      (dotimes (i (/ len 2) out)
+        (setf (aref out i)
+              (logior (ash (hex-digit-val (char str (* i 2))) 4)
+                      (hex-digit-val (char str (1+ (* i 2))))))))))
+
+;;; OS / process helpers
+
+(defun get-env (name)
+  #+arterial (arterial:getenv name)
+  #+sbcl (sb-ext:posix-getenv name)
+  #-(or arterial sbcl) nil)
+
+(defun exit-process (&optional (code 0))
+  (ignore-errors (finish-output *standard-output*))
+  (ignore-errors (finish-output *error-output*))
+  #+arterial
+  (let* ((libc (arterial:foreign-open))
+         (exit-fn (arterial:foreign-symbol "_exit" libc)))
+    (arterial:foreign-call exit-fn :void :int code))
+  #+sbcl (sb-ext:exit :code code)
+  #-(or arterial sbcl) (error "exit-process unsupported"))
+
+;;; String helpers
+
+(defun whitespace-char-p (ch)
+  (or (char= ch #\Space) (char= ch #\Tab)
+      (char= ch #\Newline) (char= ch #\Return)))
+
+(defun string-trim-ws (s)
+  (string-trim '(#\Space #\Tab #\Newline #\Return) s))
+
+(defun string-ci-equal (a b)
+  (and (= (length a) (length b))
+       (string-equal a b)))
+
+(defun string-starts-with-p (s prefix)
+  (and (>= (length s) (length prefix))
+       (string= s prefix :end1 (length prefix))))
+
+(defun split-string-char (s sep)
+  (let ((out nil) (start 0) (len (length s)))
+    (dotimes (i len)
+      (when (char= (char s i) sep)
+        (push (subseq s start i) out)
+        (setq start (1+ i))))
+    (push (subseq s start len) out)
+    (nreverse out)))

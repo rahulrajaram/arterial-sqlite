@@ -1,0 +1,12 @@
+*.db
+*.db-wal
+*.wal
+*.meta
+*.tmp
+*.fasl
+*.lx64fsl
+*.o
+scratch/
+.cache/
+__pycache__/
+*.pyc

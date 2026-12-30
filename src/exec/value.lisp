@@ -1,0 +1,5 @@
+(in-package #:asql.exec)
+;;; SQL runtime values & 3VL semantics (M1)
+(defvar *sql-null* :sql-null)
+(defconstant +sql-null+ :sql-null)
+(defun sql-null-p (v) (eq v :sql-null))
