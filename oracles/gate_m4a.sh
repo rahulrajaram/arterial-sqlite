@@ -5,7 +5,7 @@ ARTERIAL="${ARTERIAL:-/tmp/arterial-c51/arterial}"
 export ASQL_ROOT="$REPO"
 env -u ASQL_MODE timeout 30 "$ARTERIAL" eval -p '
 (load "'"$REPO"'/load.lisp")
-(flet ((u8 (&rest xs)
+(labels ((u8 (&rest xs)
          (make-array (length xs) :element-type (quote (unsigned-byte 8)) :initial-contents xs))
        (cat (&rest vecs)
          (let* ((total (reduce #'\''+ vecs :key #'\''length))
