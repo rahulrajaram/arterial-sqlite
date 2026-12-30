@@ -29,7 +29,7 @@
     "src/exec/operators.lisp"
     "src/exec/engine.lisp"
     "src/server/pgwire.lisp"
-    "src/server/uring-server.lisp"
+    #+arterial "src/server/uring-server.lisp"
     "src/main.lisp"))
 
 (dolist (rel *asql-files*)
