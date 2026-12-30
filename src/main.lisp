@@ -32,29 +32,73 @@
 ;;;; ASQL_MODE=slt  (sqllogictest framed protocol)
 ;;;; ---------------------------------------------------------------------------
 
+(defun slt-string-bytes (s)
+  "UTF-8 byte length of S."
+  (let ((n (length s)))
+    (do ((i 0 (1+ i))
+         (total 0 (+ total (char-utf8-len (char s i)))))
+        ((>= i n) total))))
+
+(defparameter +newline-string+ (string #\Newline))
+
+(defun slt-utf8-prefix (s nbytes)
+  "Longest prefix of S holding at most NBYTES UTF-8 octets."
+  (let ((n (length s))
+        (total 0)
+        (i 0))
+    (do ()
+        ((>= i n) (subseq s 0 i))
+      (let ((w (char-utf8-len (char s i))))
+        (when (> (+ total w) nbytes) (return (subseq s 0 i)))
+        (incf total w)
+        (incf i)))))
+
 (defun slt-read-payload (stream nbytes)
-  "Read exactly NBYTES of UTF-8 payload from STREAM as a string."
-  (let ((out (make-array 0 :element-type 'character :fill-pointer 0 :adjustable t))
-        (got 0))
-    (loop while (< got nbytes)
-          do (let ((ch (read-char stream nil :eof)))
-               (when (eq ch :eof) (return))
-               (vector-push-extend ch out)
-               (incf got (char-utf8-len ch))))
-    (coerce out 'string)))
+  "Read a framed UTF-8 payload of NBYTES bytes from STREAM.
+The payload is newline-terminated on the wire; buffered READ-LINE framing
+replaces per-character reads.  The newline that ends the frame is consumed by
+the final line read, so callers must not read a terminator afterwards."
+  (let ((need nbytes)
+        (parts nil))
+    (loop
+      (let ((line (read-line stream nil :eof)))
+        (when (eq line :eof)
+          (return (if parts
+                      (apply #'concatenate 'string (nreverse parts))
+                      "")))
+        (let ((nb (slt-string-bytes line)))
+          (cond
+            ((= nb need)
+             ;; this line completes the payload; its newline is the frame's
+             (if parts
+                 (progn (push line parts)
+                        (return (apply #'concatenate 'string (nreverse parts))))
+                 (return line)))
+            ((< nb need)
+             ;; the newline after this line belongs to the payload
+             (push line parts)
+             (push +newline-string+ parts)
+             (setq need (- need nb 1)))
+            (t
+             ;; defensive: a line longer than the remaining byte budget
+             (push (slt-utf8-prefix line need) parts)
+             (return (apply #'concatenate 'string (nreverse parts))))))))))
 
 (defun slt-write-cell (v)
   (cond
     ((sql-null-p v)
      (write-line "NULL" *standard-output*))
     ((sql-blob-p v)
-     (format *standard-output* "BLOB ~D~%" (length v))
+     (write-string "BLOB " *standard-output*)
+     (princ (length v) *standard-output*)
+     (terpri *standard-output*)
      (dotimes (i (length v))
        (write-char (code-char (aref v i)) *standard-output*))
      (terpri *standard-output*))
-    (t (let* ((s (if (stringp v) v (format-sql-value v)))
-              (bytes (string-to-utf8 s)))
-         (format *standard-output* "VAL ~D~%" (length bytes))
+    (t (let* ((s (if (stringp v) v (format-sql-value v))))
+         (write-string "VAL " *standard-output*)
+         (princ (asql.util::utf8-byte-length s) *standard-output*)
+         (terpri *standard-output*)
          (write-string s *standard-output*)
          (terpri *standard-output*)))))
 
@@ -71,8 +115,11 @@
               (if (and (null cols) (result-command-p res))
                   (write-line "ROWS 0 0" *standard-output*)
                   (progn
-                    (format *standard-output* "ROWS ~D ~D~%"
-                            (length rows) (length cols))
+                    (write-string "ROWS " *standard-output*)
+                    (princ (length rows) *standard-output*)
+                    (write-char #\Space *standard-output*)
+                    (princ (length cols) *standard-output*)
+                    (terpri *standard-output*)
                     (dolist (r rows) (slt-write-cell-row r)))))
             (write-line "OK" *standard-output*))
         (finish-output *standard-output*))
@@ -99,8 +146,6 @@
                     (rest (string-trim-ws (subseq line (if is-query 6 5))))
                     (n (parse-integer rest))
                     (sql (slt-read-payload in n)))
-               ;; consume the trailing newline that terminates the payload
-               (read-char in nil :eof)
                (slt-handle db is-query sql)))
             (t (slt-error-response "42601"
                                    (format nil "unknown slt request: ~A" line)))))))))

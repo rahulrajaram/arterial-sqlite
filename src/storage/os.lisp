@@ -25,7 +25,9 @@
   path
   (backend :stream)
   stream
-  (fd -1))
+  (fd -1)
+  (stage nil)                             ; reusable foreign I/O staging buffer
+  (stage-len 0))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Octet buffer helpers
@@ -168,7 +170,8 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
                path (logior +o-rdwr+ +o-creat+ +o-cloexec+) +file-mode+)))
       (if (>= fd 0) fd nil)))
 
-  (defun %ffi-pread (fd buf off n)
+  (defun %ffi-pread (fd buf off n &optional f)
+    (declare (ignore f))
     (sb-sys:with-pinned-objects (buf)
       (let ((r (sb-alien:alien-funcall
                 (sb-alien:extern-alien
@@ -177,7 +180,8 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
                 fd (sb-sys:vector-sap buf) n off)))
         (if (< r 0) (error 'io-error :message (format nil "pread failed (errno ~A)" r)) r))))
 
-  (defun %ffi-pwrite (fd buf off n)
+  (defun %ffi-pwrite (fd buf off n &optional f)
+    (declare (ignore f))
     (sb-sys:with-pinned-objects (buf)
       (let ((r (sb-alien:alien-funcall
                 (sb-alien:extern-alien
@@ -225,10 +229,30 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
                                      :int +file-mode+)))
       (if (and (integerp fd) (>= fd 0)) fd nil)))
 
-  (defun %ffi-pread (fd buf off n)
+  (defun %arterial-stage (f n)
+    "A foreign buffer of at least N octets: F's reusable staging buffer when F
+is an OS-FILE (grown as needed), otherwise a fresh allocation the caller frees."
+    (if (null f)
+        (arterial:foreign-alloc (max n 1))
+        (if (>= (os-file-stage-len f) n)
+            (os-file-stage f)
+            (let ((newlen (max n +page-size+)))
+              (when (os-file-stage f)
+                (ignore-errors (arterial:foreign-free (os-file-stage f)))
+                (setf (os-file-stage f) nil (os-file-stage-len f) 0))
+              (let ((ptr (arterial:foreign-alloc newlen)))
+                (setf (os-file-stage f) ptr
+                      (os-file-stage-len f) newlen)
+                ptr)))))
+
+  (defun %arterial-unstage (f ptr)
+    "Release PTR: only foreign when it was a temporary allocation (F is NIL)."
+    (when (null f) (ignore-errors (arterial:foreign-free ptr))))
+
+  (defun %ffi-pread (fd buf off n &optional f)
     (if (= n 0)
         0
-        (let ((ptr (arterial:foreign-alloc n)))
+        (let ((ptr (%arterial-stage f n)))
           (unwind-protect
                (let ((r (arterial:foreign-call (%libc-symbol "pread") :long
                                                :int fd :pointer ptr :long n :long off)))
@@ -237,12 +261,12 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
                  (when (> r 0)
                    (arterial:foreign-read-bytes ptr buf 0 r))
                  r)
-            (ignore-errors (arterial:foreign-free ptr))))))
+            (%arterial-unstage f ptr)))))
 
-  (defun %ffi-pwrite (fd buf off n)
+  (defun %ffi-pwrite (fd buf off n &optional f)
     (if (= n 0)
         0
-        (let ((ptr (arterial:foreign-alloc n)))
+        (let ((ptr (%arterial-stage f n)))
           (unwind-protect
                (progn
                  (arterial:foreign-write-bytes ptr buf 0 n)
@@ -251,7 +275,7 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
                    (when (< r 0)
                      (error 'io-error :message (format nil "pwrite failed (errno ~A)" r)))
                    r))
-            (ignore-errors (arterial:foreign-free ptr))))))
+            (%arterial-unstage f ptr)))))
 
   (defun %ffi-fsync (fd)
     (= 0 (arterial:foreign-call (%libc-symbol "fsync") :int :int fd)))
@@ -268,12 +292,24 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
 #-(or sbcl arterial)
 (progn
   (defun %ffi-open (path) (declare (ignore path)) nil)
-  (defun %ffi-pread (fd buf off n) (declare (ignore fd buf off n)) (error "no ffi"))
-  (defun %ffi-pwrite (fd buf off n) (declare (ignore fd buf off n)) (error "no ffi"))
+  (defun %ffi-pread (fd buf off n &optional f)
+    (declare (ignore fd buf off n f)) (error "no ffi"))
+  (defun %ffi-pwrite (fd buf off n &optional f)
+    (declare (ignore fd buf off n f)) (error "no ffi"))
   (defun %ffi-fsync (fd) (declare (ignore fd)) nil)
   (defun %ffi-fdatasync (fd) (declare (ignore fd)) nil)
   (defun %ffi-ftruncate (fd len) (declare (ignore fd len)) nil)
   (defun %ffi-close (fd) (declare (ignore fd)) nil))
+
+(defun %stage-release (f)
+  "Drop F's reusable staging buffer, if the FFI backend kept one."
+  #+arterial (let ((ptr (os-file-stage f)))
+               (when ptr
+                 (ignore-errors (arterial:foreign-free ptr)))
+               (setf (os-file-stage f) nil
+                     (os-file-stage-len f) 0)
+               t)
+  #-arterial (progn f nil))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Public primitives
@@ -292,13 +328,13 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
 (defun os-pread (f buf off n)
   "Read up to N octets at OFF into BUF; return the number of octets read."
   (if (os-fd-p f)
-      (%ffi-pread (os-file-fd f) buf off n)
+      (%ffi-pread (os-file-fd f) buf off n f)
       (%stream-pread f buf off n)))
 
 (defun os-pwrite (f buf off n)
   "Write the first N octets of BUF at OFF."
   (if (os-fd-p f)
-      (%ffi-pwrite (os-file-fd f) buf off n)
+      (%ffi-pwrite (os-file-fd f) buf off n f)
       (%stream-pwrite f buf off n)))
 
 (defun os-fsync (f)
@@ -322,5 +358,6 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
                     t)
              (%stream-close f))
       (setf (os-file-fd f) -1)
-      (setf (os-file-stream f) nil)))
+      (setf (os-file-stream f) nil)
+      (%stage-release f)))
   t)

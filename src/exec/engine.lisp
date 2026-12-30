@@ -9,7 +9,8 @@
 ;;;; ---------------------------------------------------------------------------
 
 (defstruct colinfo name type not-null primary-key unique default)
-(defstruct asql-table name columns rows)      ; columns: vector of colinfo, rows: list of vectors
+(defstruct asql-table name columns rows      ; columns: vector of colinfo, rows: list of vectors
+  (col-hash nil))                            ; equality index cache, see TABLE-COL-BUCKETS
 (defstruct asql-index name table columns unique entries) ; entries: (key-values . rowid) mirror
 (defstruct exec-result columns rows tag command-p)
 (defstruct snapshot tables indexes)
@@ -142,6 +143,38 @@ A file-backed database replays its write-ahead log before its catalog is read."
     (do ((i (1- n) (1- i)))
         ((< i 0) out)
       (push (colinfo-name (aref cols i)) out))))
+
+;;; ---------------------------------------------------------------------------
+;;; In-memory equality index (point lookup acceleration)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; TABLE-COL-BUCKETS maps every distinct non-NULL value of one column to the
+;;; rows holding it, in table order.  The cache is tagged with the table's
+;;; current row list, so any statement that replaces the rows (INSERT, UPDATE,
+;;; DELETE, ROLLBACK) invalidates it automatically: a cached bucket can never
+;;; disagree with the table it describes.  NULL is never bucketed because
+;;; `col = const` is unknown for NULL.
+
+(defun table-col-buckets (tbl colidx)
+  "Hash table mapping SQL-VALUE-KEY of column COLIDX to that column's rows."
+  (let* ((cache (or (asql-table-col-hash tbl)
+                    (setf (asql-table-col-hash tbl) (make-hash-table :test 'eql))))
+         (rows (asql-table-rows tbl))
+         (entry (gethash colidx cache)))
+    (if (and entry (eq (car entry) rows))
+        (cdr entry)
+        (let ((ht (make-hash-table :test 'equal))
+              (keys nil))
+          (dolist (r rows)
+            (let ((v (aref r colidx)))
+              (unless (sql-null-p v)
+                (push r (gethash (sql-value-key v) ht)))))
+          ;; restore table order inside each bucket (never mutate during maphash)
+          (maphash (lambda (k v) (declare (ignore v)) (push k keys)) ht)
+          (dolist (k keys)
+            (setf (gethash k ht) (nreverse (gethash k ht))))
+          (setf (gethash colidx cache) (cons rows ht))
+          ht))))
 
 (defun make-default-row (tbl db params)
   (let* ((cols (asql-table-columns tbl))

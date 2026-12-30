@@ -446,6 +446,146 @@
 ;;;; FROM clause: sequential scans, sub-queries, joins
 ;;;; ---------------------------------------------------------------------------
 
+;;; --- equi-join analysis (hash join) --------------------------------------
+;;;
+;;; A join whose ON clause is a conjunction containing at least one equality
+;;; between a column of the left source and a column of the right source is
+;;; executed as a hash join: the right side is bucketed on the key values (rows
+;;; holding a NULL key are never bucketed, since NULL = NULL is unknown) and
+;;; every left row probes its bucket.  Buckets keep the right source's order, so
+;;; the emitted row order is identical to the nested-loop join.  Any remaining
+;;; ON conjuncts are still evaluated on the combined row, which keeps three
+;;; valued logic exact.  Non-equi predicates and complex ON clauses keep the
+;;; nested-loop fallback.
+
+(defun expr-column-free-p (e)
+  "True when E mentions no column (and no subquery): it is constant per query."
+  (let ((free t))
+    (walk-expr (lambda (x)
+                 (when (or (col-expr-p x)
+                           (colref-node-p x)
+                           (exists-expr-p x)
+                           (subquery-expr-p x)
+                           (and (in-expr-p x) (in-expr-query x)))
+                   (setq free nil)))
+               e)
+    free))
+
+(defun combined-group-offsets (groups)
+  "Vector of the combined-row offset at which each group of GROUPS starts."
+  (let ((offs (make-array (length groups)))
+        (pos 0)
+        (i 0))
+    (dolist (g groups offs)
+      (setf (aref offs i) pos)
+      (incf pos (length (cdr g)))
+      (incf i))))
+
+(defun col-expr-side (e groups offs width-left)
+  "Locate a plain column expression E inside the join's combined GROUPS.
+Returns (values POS SIDE) with POS an offset into the left/right row vector and
+SIDE :left or :right; (values nil :ambiguous) when several groups match, and
+NIL when E is not a plain column or matches nothing."
+  (unless (col-expr-p e) (return-from col-expr-side nil))
+  (let ((table (col-expr-table e))
+        (name (col-expr-name e))
+        (matches 0)
+        (hit nil)
+        (i 0))
+    (dolist (g groups)
+      (when (or (null table) (and (car g) (string= (car g) table)))
+        (let ((names (cdr g))
+              (found nil))
+          (dotimes (k (length names))
+            (when (string= (aref names k) name)
+              (setq found k)
+              (return)))
+          (when found
+            (incf matches)
+            (when (= matches 1) (setq hit (cons (aref offs i) found))))))
+      (incf i))
+    (cond ((= matches 0) nil)
+          ((> matches 1) (values nil :ambiguous))
+          (t (let ((pos (+ (car hit) (cdr hit))))
+               (if (< pos width-left)
+                   (values pos :left)
+                   (values (- pos width-left) :right)))))))
+
+(defun analyze-join-on (on groups offs width-left)
+  "Decompose ON into hashable equi-join keys plus a residual predicate list.
+Returns (KEYS RESIDUAL) as a two-element list, or NIL when the nested-loop
+join must be used.  A single list value is returned (not multiple values) so
+the result can be destructured safely on every implementation."
+  (when (null on) (return-from analyze-join-on nil))
+  (let ((keys nil)
+        (residual nil))
+    (dolist (c (conjuncts on))
+      (let ((handled nil)
+            (bail nil))
+        (when (and (binary-expr-p c) (eq (binary-expr-op c) :eq))
+          (multiple-value-bind (lpos lside)
+              (col-expr-side (binary-expr-left c) groups offs width-left)
+            (multiple-value-bind (rpos rside)
+                (col-expr-side (binary-expr-right c) groups offs width-left)
+              (if (or (eq lside :ambiguous) (eq rside :ambiguous))
+                  (setq bail t)
+                  (when (and lside rside (not (eq lside rside)))
+                    (push (if (eq lside :left)
+                              (cons lpos rpos)
+                              (cons rpos lpos))
+                          keys)
+                    (setq handled t))))))
+        (when bail (return-from analyze-join-on nil))
+        (unless handled (push c residual))))
+    (when (null keys) (return-from analyze-join-on nil))
+    (list (nreverse keys) (nreverse residual))))
+
+(defun join-key (row keys left-side-p)
+  "Hash key for ROW over KEYS; NIL when any key column holds NULL."
+  (if (null (cdr keys))
+      (let ((v (aref row (if left-side-p
+                             (car (car keys))
+                             (cdr (car keys))))))
+        (unless (sql-null-p v) (list (sql-value-key v))))
+      (let ((vals nil))
+        (dolist (k keys (nreverse vals))
+          (let ((v (aref row (if left-side-p (car k) (cdr k)))))
+            (when (sql-null-p v) (return-from join-key nil))
+            (push (sql-value-key v) vals))))))
+
+(defun hash-join-rows (lrows rrows keys residual groups outers db params jtype rwidth)
+  "Hash equi-join of LROWS and RROWS on KEYS; RESIDUAL conjuncts re-checked."
+  (let* ((ht (make-hash-table :test 'equal :size (max 16 (length rrows))))
+         (null-right (make-null-vector rwidth))
+         (residual-expr (when residual (make-and-list residual)))
+         (acc nil))
+    ;; build side: the right source
+    (dolist (rr rrows)
+      (let ((k (join-key rr keys nil)))
+        (when k (push rr (gethash k ht)))))
+    ;; restore right-source order inside each bucket (never mutate during maphash)
+    (let ((bkeys nil))
+      (maphash (lambda (k v) (declare (ignore v)) (push k bkeys)) ht)
+      (dolist (k bkeys)
+        (setf (gethash k ht) (nreverse (gethash k ht)))))
+    ;; probe side: the left source, in order
+    (dolist (lr lrows)
+      (let ((matched nil)
+            (k (join-key lr keys t)))
+        (when k
+          (dolist (rr (gethash k ht))
+            (let ((combined (concat-rows lr rr)))
+              (when (or (null residual-expr)
+                        (sql-truthy-p
+                         (eval-expr residual-expr
+                                    (make-ectx :frame (row->frame groups combined)
+                                               :outers outers :db db :params params))))
+                (setq matched t)
+                (push combined acc)))))
+        (when (and (eq jtype :left) (not matched))
+          (push (concat-rows lr null-right) acc))))
+    (nreverse acc)))
+
 (defun build-from (ref db params outers)
   (cond
     ((table-ref-p ref)
@@ -478,19 +618,31 @@
             (dolist (rr rrows)
               (push (concat-rows lr rr) acc))))
          (t
-          (let ((null-right (make-null-vector (rsource-width r))))
-            (dolist (lr lrows)
-              (let ((matched nil))
-                (dolist (rr rrows)
-                  (let ((combined (concat-rows lr rr)))
-                    (when (or (null on)
-                              (sql-truthy-p
-                               (eval-expr on (make-ectx :frame (row->frame groups combined)
-                                                        :outers outers :db db :params params))))
-                      (setq matched t)
-                      (push combined acc))))
-                (when (and (eq jtype :left) (not matched))
-                  (push (concat-rows lr null-right) acc)))))))
+          (let* ((lwidth (rsource-width l))
+                 (rwidth (rsource-width r))
+                 (plan (when on
+                         (analyze-join-on on groups
+                                          (combined-group-offsets groups)
+                                          lwidth))))
+            (if plan
+                ;; hash equi-join: bucket the right side, probe with the left
+                (dolist (row (hash-join-rows lrows rrows (car plan) (cadr plan)
+                                             groups outers db params jtype rwidth))
+                  (push row acc))
+                ;; nested-loop fallback for non-equi / complex ON predicates
+                (let ((null-right (make-null-vector rwidth)))
+                  (dolist (lr lrows)
+                    (let ((matched nil))
+                      (dolist (rr rrows)
+                        (let ((combined (concat-rows lr rr)))
+                          (when (or (null on)
+                                    (sql-truthy-p
+                                     (eval-expr on (make-ectx :frame (row->frame groups combined)
+                                                              :outers outers :db db :params params))))
+                            (setq matched t)
+                            (push combined acc))))
+                      (when (and (eq jtype :left) (not matched))
+                        (push (concat-rows lr null-right) acc)))))))))
        (make-rsource :groups groups :rows (nreverse acc))))
     (t (error 'sql-unsupported-error
               :message (format nil "unsupported FROM item ~S" ref)))))
@@ -573,6 +725,72 @@
         (push (car p) out)))))
 
 ;;;; ---------------------------------------------------------------------------
+;;;; Equality-index acceleration for single-table WHERE col = constant
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; The candidate rows come from the value bucket of the compared column (see
+;;; TABLE-COL-BUCKETS), and the full WHERE is still evaluated on them, so the
+;;; result is always identical to a sequential scan -- NULLs never match, and
+;;; cross-type comparisons are decided by the real predicate.
+
+(defun index-col-and-const (col-candidate const-candidate cnames alias)
+  "When COL-CANDIDATE is a column of the table and CONST-CANDIDATE is constant,
+return (values COLUMN-INDEX CONST-CANDIDATE)."
+  (when (and (col-expr-p col-candidate)
+             (expr-column-free-p const-candidate))
+    (let ((table (col-expr-table col-candidate)))
+      (when (or (null table) (and alias (string= table alias)))
+        (let ((name (col-expr-name col-candidate))
+              (n (length cnames)))
+          (dotimes (i n)
+            (when (string= (aref cnames i) name)
+              (return-from index-col-and-const (values i const-candidate))))))))
+  nil)
+
+(defun index-lookup-rows (db tbl alias where params)
+  "Rows of TBL worth testing against WHERE (values ROWS T), or (values NIL NIL)."
+  (let ((cnames (list-to-vec (table-col-names tbl))))
+    (dolist (c (conjuncts where) (values nil nil))
+      (when (and (binary-expr-p c) (eq (binary-expr-op c) :eq))
+        (let ((hit nil))
+          (multiple-value-bind (col const)
+              (index-col-and-const (binary-expr-left c) (binary-expr-right c)
+                                   cnames alias)
+            (when col (setq hit (cons col const))))
+          (unless hit
+            (multiple-value-bind (col const)
+                (index-col-and-const (binary-expr-right c) (binary-expr-left c)
+                                     cnames alias)
+              (when col (setq hit (cons col const)))))
+          (when hit
+            (let ((v (handler-case
+                         (eval-expr (cdr hit)
+                                    (make-ectx :frame (make-rowframe :groups nil)
+                                               :db db :params params))
+                       (error () :asql-index-bail))))
+              ;; a constant that cannot be evaluated here falls back to the scan
+              (when (eq v :asql-index-bail)
+                (return-from index-lookup-rows (values nil nil)))
+              (return-from index-lookup-rows
+                (values (if (sql-null-p v)
+                            nil
+                            (copy-list (gethash (sql-value-key v)
+                                                (table-col-buckets tbl (car hit)))))
+                        t)))))))))
+
+(defun index-source (db ref where params)
+  "An RSOURCE reading single-table REF through an equality lookup, or NIL."
+  (when (and where (table-ref-p ref))
+    (let ((tbl (find-table db (table-ref-name ref))))
+      (when tbl
+        (let ((alias (or (table-ref-alias ref) (table-ref-name ref))))
+          (multiple-value-bind (rows found)
+              (index-lookup-rows db tbl alias where params)
+            (when found
+              (make-rsource :groups (list (cons alias (list-to-vec (table-col-names tbl))))
+                            :rows rows))))))))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; SELECT execution
 ;;;; ---------------------------------------------------------------------------
 
@@ -582,8 +800,10 @@
                      (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
                      nil))
          (from (stmt-select-from stmt))
+         (where (stmt-select-where stmt))
          (rs (if from
-                 (build-from from db params outers)
+                 (or (index-source db from where params)
+                     (build-from from db params outers))
                  (make-rsource :groups nil :rows (list (make-array 0)))))
          (groups (rsource-groups rs))
          (width (rsource-width rs))
@@ -591,7 +811,6 @@
          (proj (expand-projection (stmt-select-columns stmt) groups))
          (outnames (coerce (mapcar #'cdr proj) 'vector))
          (ncols (length proj))
-         (where (stmt-select-where stmt))
          (having (stmt-select-having stmt))
          (group-by (stmt-select-group-by stmt))
          (agg-nodes (collect-agg-nodes stmt))
