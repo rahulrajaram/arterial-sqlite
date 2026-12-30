@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-ARTERIAL="${ARTERIAL:-/tmp/arterial-c52/arterial}"
+ARTERIAL="${ARTERIAL:-/tmp/arterial-c53/arterial}"
 export ASQL_ROOT="$REPO"
 timeout 60 python3 - "$REPO" "$ARTERIAL" << 'EOF'
 import os, subprocess, sys, time
