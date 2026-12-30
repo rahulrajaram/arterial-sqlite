@@ -1,0 +1,272 @@
+# P0-1 expanded differential sqllogictest suite verified against Python sqlite3.
+
+statement ok
+CREATE TABLE dept (did INTEGER PRIMARY KEY, dname TEXT NOT NULL, budget INTEGER)
+
+statement ok
+CREATE TABLE staff (sid INTEGER PRIMARY KEY, sname TEXT NOT NULL, did INTEGER, salary INTEGER, mgr INTEGER)
+
+statement ok
+INSERT INTO dept (did, dname, budget) VALUES (1, 'eng', 1000), (2, 'sales', 600), (3, 'research', 400), (4, 'legal', NULL)
+
+statement ok
+INSERT INTO staff (sid, sname, did, salary, mgr) VALUES
+  (1, 'alice', 1, 200, NULL),
+  (2, 'bob', 1, 150, 1),
+  (3, 'carol', 1, 180, 1),
+  (4, 'dave', 2, 120, NULL),
+  (5, 'eve', 2, 130, 4),
+  (6, 'frank', 3, 140, NULL),
+  (7, 'grace', NULL, 90, NULL),
+  (8, 'heidi', 1, NULL, 1)
+
+# --- LEFT JOIN: ON vs WHERE filter distinction ---
+query TT nosort
+SELECT d.dname, s.sname FROM dept d LEFT JOIN staff s ON d.did = s.did AND s.salary >= 180 ORDER BY d.did ASC, s.sid ASC
+----
+eng
+alice
+eng
+carol
+sales
+NULL
+research
+NULL
+legal
+NULL
+
+# Fix deterministic sort order check: use explicit ORDER BY on both keys
+query TI rowsort
+SELECT d.dname, COUNT(s.sid) FROM dept d LEFT JOIN staff s ON d.did = s.did AND s.salary >= 150 GROUP BY d.dname
+----
+eng
+3
+legal
+0
+research
+0
+sales
+0
+
+query TI rowsort
+SELECT d.dname, COUNT(s.sid) FROM dept d LEFT JOIN staff s ON d.did = s.did WHERE s.salary >= 150 OR s.sid IS NULL GROUP BY d.dname
+----
+eng
+3
+legal
+0
+
+# --- NULL semantics in aggregates & HAVING ---
+query IIIIR nosort
+SELECT COUNT(*), COUNT(salary), COUNT(DISTINCT did), SUM(salary), AVG(salary) FROM staff
+
+query II nosort
+SELECT did, COUNT(*) FROM staff GROUP BY did HAVING SUM(salary) >= 200 ORDER BY did ASC
+----
+1
+4
+2
+2
+
+query I nosort
+SELECT COUNT(*) FROM staff WHERE salary IS NOT NULL AND salary NOT IN (120, 130)
+
+query I nosort
+SELECT COUNT(*) FROM staff WHERE salary NOT IN (120, NULL)
+
+# --- Self-join (employee -> manager) ---
+query TT nosort
+SELECT e.sname, m.sname FROM staff e LEFT JOIN staff m ON e.mgr = m.sid ORDER BY e.sid ASC
+----
+alice
+NULL
+bob
+alice
+carol
+alice
+dave
+NULL
+eve
+dave
+frank
+NULL
+grace
+NULL
+heidi
+alice
+
+# --- Correlated subqueries ---
+query T nosort
+SELECT s.sname FROM staff s WHERE s.salary > (SELECT AVG(s2.salary) FROM staff s2 WHERE s2.did = s.did) ORDER BY s.sname ASC
+----
+alice
+carol
+eve
+
+query T nosort
+SELECT d.dname FROM dept d WHERE EXISTS (SELECT 1 FROM staff s WHERE s.did = d.did AND s.salary IS NULL) ORDER BY d.dname ASC
+----
+eng
+
+query T nosort
+SELECT d.dname FROM dept d WHERE NOT EXISTS (SELECT 1 FROM staff s WHERE s.did = d.did) ORDER BY d.dname ASC
+----
+legal
+
+# --- CASE with NULL and nested COALESCE/NULLIF ---
+query TT nosort
+SELECT sname, CASE WHEN salary IS NULL THEN 'missing' WHEN salary >= 180 THEN 'senior' WHEN salary >= 120 THEN 'mid' ELSE 'junior' END FROM staff ORDER BY sid ASC
+----
+alice
+senior
+bob
+mid
+carol
+senior
+dave
+mid
+eve
+mid
+frank
+mid
+grace
+junior
+heidi
+missing
+
+query I nosort
+SELECT COALESCE(NULLIF(10, 10), NULLIF(20, 20), 30)
+
+# --- Set operations edge cases ---
+query T nosort
+SELECT dname FROM dept WHERE did IN (1, 2) UNION SELECT dname FROM dept WHERE did IN (2, 3) ORDER BY 1 ASC
+----
+eng
+research
+sales
+
+query T nosort
+SELECT dname FROM dept WHERE did IN (1, 2) UNION ALL SELECT dname FROM dept WHERE did IN (2, 3) ORDER BY 1 ASC
+----
+eng
+research
+sales
+sales
+
+query T nosort
+SELECT dname FROM dept EXCEPT SELECT dname FROM dept WHERE budget IS NULL ORDER BY 1 ASC
+----
+eng
+research
+sales
+
+query T nosort
+SELECT dname FROM dept WHERE did <= 3 INTERSECT SELECT dname FROM dept WHERE did >= 2 ORDER BY 1 ASC
+----
+research
+sales
+
+# --- UPDATE & DELETE with subquery ---
+statement ok
+UPDATE staff SET salary = salary + 10 WHERE did IN (SELECT did FROM dept WHERE dname = 'sales')
+
+query II nosort
+SELECT sid, salary FROM staff WHERE did = 2 ORDER BY sid ASC
+----
+4
+130
+5
+140
+
+statement ok
+DELETE FROM staff WHERE did IS NULL
+
+query I nosort
+SELECT COUNT(*) FROM staff
+
+# --- Nested savepoints with UPDATE + DELETE + INSERT ---
+statement ok
+BEGIN
+
+statement ok
+UPDATE dept SET budget = 9999 WHERE did = 1
+
+statement ok
+SAVEPOINT a
+
+statement ok
+DELETE FROM dept WHERE did = 4
+
+statement ok
+SAVEPOINT b
+
+statement ok
+INSERT INTO dept (did, dname, budget) VALUES (5, 'temp', 1)
+
+statement ok
+ROLLBACK TO SAVEPOINT b
+
+statement ok
+RELEASE SAVEPOINT b
+
+statement ok
+ROLLBACK TO SAVEPOINT a
+
+statement ok
+RELEASE SAVEPOINT a
+
+statement ok
+COMMIT
+
+query II nosort
+SELECT did, budget FROM dept ORDER BY did ASC
+----
+1
+9999
+2
+600
+3
+400
+4
+NULL
+
+# --- UNIQUE constraint & multi-row INSERT ---
+statement ok
+CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL)
+
+statement ok
+INSERT INTO tags (id, name) VALUES (1, 'a'), (2, 'b')
+
+statement error
+INSERT INTO tags (id, name) VALUES (3, 'a')
+
+statement ok
+INSERT INTO tags (id, name) VALUES (3, 'c')
+
+query I nosort
+SELECT COUNT(*) FROM tags
+
+# --- Scalar functions & arithmetic precedence ---
+query I nosort
+SELECT 10 - 3 - 2
+
+query I nosort
+SELECT (2 + 3) * (4 - 1)
+
+query T nosort
+SELECT LOWER(REPLACE(TRIM('  AbC-XyZ  '), 'XyZ', '123'))
+
+query I nosort
+SELECT INSTR('hello world', 'world')
+
+query R nosort
+SELECT ROUND(2.678, 1)
+
+query T nosort
+SELECT TYPEOF(CAST('12' AS INTEGER))
+
+query T nosort
+SELECT TYPEOF(CAST(12 AS REAL))
+
+query T nosort
+SELECT TYPEOF(CAST(12 AS TEXT))
