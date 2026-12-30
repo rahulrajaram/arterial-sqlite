@@ -219,7 +219,7 @@
 
 (defun parse-in-tail (left notp)
   (expect-punct "(")
-  (if (kw-p (peek) "select")
+  (if (or (kw-p (peek) "select") (kw-p (peek) "with"))
       (let ((q (parse-select)))
         (expect-punct ")")
         (make-in-expr :arg left :items nil :query q :not-p notp))
@@ -249,7 +249,7 @@
        (next-tok) (make-unary-expr :op :plus :arg (parse-expr *unary-prec*)))
       ((punct-p tok "(")
        (next-tok)
-       (if (kw-p (peek) "select")
+       (if (or (kw-p (peek) "select") (kw-p (peek) "with"))
            (let ((q (parse-select)))
              (expect-punct ")")
              (make-subquery-expr :query q))
@@ -376,7 +376,10 @@
   "Parse a full SELECT query: a select core, any trailing set operations
 (UNION [ALL] / INTERSECT / EXCEPT), then the ORDER BY / LIMIT clauses that
 apply to the whole query (matching SQLite, where a compound select may only
-carry ORDER BY / LIMIT at its outermost level)."
+carry ORDER BY / LIMIT at its outermost level).  A leading WITH clause wraps
+the whole query."
+  (when (kw-p (peek) "with")
+    (return-from parse-select (parse-with)))
   (let ((left (parse-select-core))
         (order-by nil) (limit nil) (offset nil))
     (do ()
@@ -453,7 +456,7 @@ carry ORDER BY / LIMIT at its outermost level)."
 (defun parse-table-factor ()
   (cond
     ((accept-punct "(")
-     (let ((inner (if (kw-p (peek) "select")
+     (let ((inner (if (or (kw-p (peek) "select") (kw-p (peek) "with"))
                       (parse-select)
                       (parse-from-clause))))
        (expect-punct ")")
@@ -484,7 +487,9 @@ carry ORDER BY / LIMIT at its outermost level)."
   (expect-kw "into")
   (let ((table (parse-name "table name"))
         (columns nil) (rows nil) (query nil))
-    (when (and (punct-p (peek) "(") (not (kw-p (peek 1) "select")))
+    (when (and (punct-p (peek) "(")
+               (not (kw-p (peek 1) "select"))
+               (not (kw-p (peek 1) "with")))
       (next-tok)
       (setq columns (parse-name-list))
       (expect-punct ")"))
@@ -498,7 +503,8 @@ carry ORDER BY / LIMIT at its outermost level)."
            (push row rows))
          (setq more (accept-punct ",")))
        (setq rows (nreverse rows)))
-      ((kw-p (peek) "select") (setq query (parse-select)))
+      ((or (kw-p (peek) "select") (kw-p (peek) "with"))
+       (setq query (parse-select)))
       (t (syntax-err "expected VALUES or SELECT in INSERT")))
     (make-stmt-insert :table table :columns columns :rows rows :query query)))
 
@@ -550,10 +556,36 @@ carry ORDER BY / LIMIT at its outermost level)."
        (member (token-val tok) *col-constraint-words* :test #'string=)
        t))
 
+(defun parse-check-expr ()
+  "Parse the parenthesized expression of a CHECK constraint."
+  (expect-punct "(")
+  (let ((e (parse-expr)))
+    (expect-punct ")")
+    e))
+
+(defun parse-references-clause ()
+  "Parse `REFERENCES parent [(col, ...)]'; return (parent-table . parent-columns).
+Referential actions (ON DELETE / ON UPDATE / MATCH / DEFERRABLE) are refused
+loudly instead of being silently ignored."
+  (let ((parent (parse-name "referenced table name"))
+        (pcols nil))
+    (when (accept-punct "(")
+      (setq pcols (parse-name-list))
+      (expect-punct ")"))
+    (let ((tok (peek)))
+      (when (and (eq (token-kind tok) :ident)
+                 (member (token-val tok)
+                         '("on" "match" "deferrable" "not") :test #'string=))
+        (unsupported "FOREIGN KEY referential actions (ON DELETE / ON UPDATE / MATCH / DEFERRABLE) are not supported")))
+    (when (and pcols (/= (length pcols) 1))
+      (unsupported "composite FOREIGN KEY constraints are not supported"))
+    (cons parent pcols)))
+
 (defun parse-col-def ()
   (let ((name (parse-name "column name"))
         (type "BLOB")
-        (notnull nil) (pk nil) (uniq nil) (default nil))
+        (notnull nil) (pk nil) (uniq nil) (default nil)
+        (checks nil) (refs nil))
     (when (and (name-token-p (peek)) (not (col-constraint-start-p (peek))))
       (setq type (parse-type-name)))
     (do ((more t))
@@ -566,14 +598,15 @@ carry ORDER BY / LIMIT at its outermost level)."
         ((accept-kw "default") (setq default (parse-expr)))
         ((accept-kw "constraint") (parse-name "constraint name"))
         ((accept-kw "autoincrement") (unsupported "AUTOINCREMENT is not supported"))
-        ((accept-kw "check") (unsupported "CHECK constraints are not supported"))
-        ((accept-kw "references")
-         (unsupported "FOREIGN KEY references are not supported"))
+        ((accept-kw "check") (push (parse-check-expr) checks))
+        ((accept-kw "references") (push (parse-references-clause) refs))
         ((accept-kw "collate") (unsupported "COLLATE is not supported"))
         ((accept-kw "generated") (unsupported "GENERATED columns are not supported"))
         (t (setq more nil))))
     (make-col-def :name name :type type :not-null (or notnull pk)
-                  :primary-key pk :unique uniq :default default)))
+                  :primary-key pk :unique uniq :default default
+                  :checks (nreverse checks)
+                  :references (nreverse refs))))
 
 (defun parse-single-key-column (cols kind)
   (when (/= (length cols) 1)
@@ -596,12 +629,27 @@ carry ORDER BY / LIMIT at its outermost level)."
        (values mark-pk col)))
     (t (unsupported "table CONSTRAINT form is not supported"))))
 
+(defun parse-table-foreign-key ()
+  "Parse `FOREIGN KEY (col) REFERENCES parent [(pcol)]' after the FOREIGN
+keyword; return (child-column-names parent-table parent-column-names)."
+  (expect-kw "key")
+  (expect-punct "(")
+  (let ((fcols (parse-name-list)))
+    (expect-punct ")")
+    (expect-kw "references")
+    (let ((ref (parse-references-clause)))
+      (when (/= (length fcols) 1)
+        (unsupported "composite FOREIGN KEY constraints are not supported"))
+      (list fcols (car ref) (cdr ref)))))
+
 (defun parse-create-table ()
   (let ((ine (parse-if-not-exists))
         (name nil)
         (cols nil)
         (mark-pk nil)
-        (mark-unique nil))
+        (mark-unique nil)
+        (table-checks nil)
+        (table-fks nil))
     (setq name (parse-name "table name"))
     (when (accept-kw "as")
       ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
@@ -612,6 +660,11 @@ carry ORDER BY / LIMIT at its outermost level)."
     (do ((more t))
         ((not more))
       (let ((tok (peek)))
+        ;; every table-level constraint may carry a CONSTRAINT name prefix
+        (when (kw-p tok "constraint")
+          (next-tok)
+          (parse-name "constraint name")
+          (setq tok (peek)))
         (cond
           ((kw-p tok "primary")
            (multiple-value-setq (mark-pk mark-unique)
@@ -619,14 +672,12 @@ carry ORDER BY / LIMIT at its outermost level)."
           ((kw-p tok "unique")
            (multiple-value-setq (mark-pk mark-unique)
              (parse-table-constraint mark-pk mark-unique)))
-          ((kw-p tok "constraint")
+          ((kw-p tok "check")
            (next-tok)
-           (parse-name "constraint name")
-           (multiple-value-setq (mark-pk mark-unique)
-             (parse-table-constraint mark-pk mark-unique)))
-          ((kw-p tok "check") (unsupported "CHECK constraints are not supported"))
+           (push (parse-check-expr) table-checks))
           ((kw-p tok "foreign")
-           (unsupported "FOREIGN KEY constraints are not supported"))
+           (next-tok)
+           (push (parse-table-foreign-key) table-fks))
           (t (push (parse-col-def) cols))))
       (setq more (accept-punct ",")))
     (expect-punct ")")
@@ -646,7 +697,18 @@ carry ORDER BY / LIMIT at its outermost level)."
         (if col
             (setf (col-def-unique col) t)
             (unsupported "UNIQUE constraint names unknown column ~A" mark-unique))))
-    (make-stmt-create-table :name name :columns cols :if-not-exists ine)))
+    ;; a table-level FOREIGN KEY belongs to its child column, so it is attached
+    ;; to the column definition and enforced exactly like a column-level one
+    (dolist (fk (nreverse table-fks))
+      (let ((col (find (first (first fk)) cols :key #'col-def-name :test #'string=)))
+        (if col
+            (setf (col-def-references col)
+                  (append (col-def-references col)
+                          (list (cons (second fk) (third fk)))))
+            (unsupported "FOREIGN KEY names unknown column ~A" (first (first fk))))))
+    (make-stmt-create-table :name name :columns cols :if-not-exists ine
+                            :checks (nreverse table-checks)
+                            :foreign-keys nil)))
 
 (defun parse-indexed-column ()
   (let ((name (parse-name "column name")))
@@ -699,8 +761,14 @@ carry ORDER BY / LIMIT at its outermost level)."
             (make-stmt-alter-rename-column :table table :old-name old
                                            :new-name (parse-name "new column name"))))
          (t (syntax-err "expected TO or COLUMN after ALTER TABLE ... RENAME"))))
-      ((kw-p (peek) "drop")
-       (unsupported "ALTER TABLE ... DROP COLUMN is not supported"))
+      ((accept-kw "drop")
+       (cond
+         ((kw-p (peek) "constraint")
+          (unsupported "ALTER TABLE ... DROP CONSTRAINT is not supported"))
+         (t
+          (accept-kw "column")
+          (make-stmt-alter-drop-column :table table
+                                       :col (parse-name "column name")))))
       (t (syntax-err "expected ADD COLUMN or RENAME after ALTER TABLE")))))
 
 (defun parse-drop ()
@@ -822,11 +890,100 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
   (make-stmt-reset :name (parse-setting-name)))
 
 ;;;; ---------------------------------------------------------------------------
+;;;; PRAGMA (SQLite compatibility)
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; PRAGMA is written in the two SQLite spellings:
+;;;   PRAGMA name = value        -- set
+;;;   PRAGMA name(value)         -- set
+;;;   PRAGMA name                -- query (returns one row)
+;;; The pragma name is lower-cased like every other identifier; a leading
+;;; "main." schema qualifier is accepted and ignored.
+
+(defun parse-pragma-name ()
+  (let ((name (parse-name "pragma name")))
+    (do ()
+        ((not (accept-punct ".")))
+      (setq name (parse-name "pragma name")))
+    name))
+
+(defun parse-pragma-value ()
+  "One PRAGMA value (a bare word, a signed number or a string) as text."
+  (let ((tok (peek)))
+    (cond
+      ((eof-p tok) (syntax-err "expected a value after PRAGMA"))
+      ((punct-p tok "-")
+       (next-tok)
+       (let ((n (next-tok)))
+         (unless (eq (token-kind n) :int)
+           (syntax-err "expected a number after \"-\" in a PRAGMA value"))
+         (format nil "-~D" (token-val n))))
+      (t
+       (let* ((tk (next-tok))
+              (kind (token-kind tk)))
+         (cond
+           ((eq kind :int) (format nil "~D" (token-val tk)))
+           ((eq kind :float) (format nil "~A" (token-val tk)))
+           ((or (eq kind :ident) (eq kind :qident) (eq kind :str)
+                (eq (token-kind tk) :punct))
+            (token-val tk))
+           (t (syntax-err "unexpected PRAGMA value ~S" (token-val tk)))))))))
+
+(defun parse-pragma ()
+  (expect-kw "pragma")
+  (let ((name (parse-pragma-name)))
+    (cond
+      ((accept-punct "=")
+       (make-stmt-pragma :name name :value (parse-pragma-value)))
+      ((accept-punct "(")
+       (let ((v (if (punct-p (peek) ")") nil (parse-pragma-value))))
+         (expect-punct ")")
+         (make-stmt-pragma :name name :value v)))
+      (t (make-stmt-pragma :name name :value nil)))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; WITH (common table expressions)
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; WITH name [(cols)] AS (query), name2 AS (query) <select>.  Only
+;;; non-recursive CTEs are supported: RECURSIVE is refused loudly rather than
+;;; evaluated as if it were a plain WITH.
+
+(defun parse-cte-def ()
+  (let ((name (parse-name "CTE name"))
+        (cols nil))
+    (when (accept-punct "(")
+      (setq cols (parse-name-list))
+      (expect-punct ")"))
+    (expect-kw "as")
+    (cond ((accept-kw "not") (expect-kw "materialized"))
+          ((accept-kw "materialized") nil))
+    (expect-punct "(")
+    (let ((q (parse-select)))
+      (expect-punct ")")
+      (make-cte-def :name name :columns cols :query q))))
+
+(defun parse-with ()
+  (expect-kw "with")
+  (when (accept-kw "recursive")
+    (unsupported "WITH RECURSIVE is not supported"))
+  (let ((ctes nil))
+    (do ((more t))
+        ((not more))
+      (push (parse-cte-def) ctes)
+      (setq more (accept-punct ",")))
+    (make-stmt-with :ctes (nreverse ctes) :query (parse-select))))
+
+(defun select-start-token-p (tok)
+  "True when TOK starts a query: SELECT or a WITH clause."
+  (or (kw-p tok "select") (kw-p tok "with")))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; Statements / entry points
 ;;;; ---------------------------------------------------------------------------
 
 (defparameter *unsupported-statement-words*
-  '("pragma" "with" "vacuum" "attach" "detach" "explain" "reindex"
+  '("vacuum" "attach" "detach" "explain" "reindex"
     "analyze" "replace" "truncate" "grant" "revoke" "merge" "call" "prepare"
     "execute" "deallocate" "copy" "do" "listen" "notify"))
 
@@ -834,6 +991,8 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
   (let ((tok (peek)))
     (cond
       ((kw-p tok "select") (parse-select))
+      ((kw-p tok "with") (parse-select))
+      ((kw-p tok "pragma") (parse-pragma))
       ((kw-p tok "insert") (parse-insert))
       ((kw-p tok "update") (parse-update))
       ((kw-p tok "delete") (parse-delete))

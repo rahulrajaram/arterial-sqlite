@@ -21,6 +21,23 @@
 (defstruct gbucket rep rows)
 (defstruct orow values base-frame agg)
 
+;;; ---------------------------------------------------------------------------
+;;; Common table expressions (WITH)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; *CTE-ENV* is an alist of (NAME . (COLUMN-NAMES . ROWS)) for the CTEs of the
+;;; statement being executed.  WITH materialises each CTE into it in order, so a
+;;; later CTE (and the main query) can read the earlier ones.  The CTEs live only
+;;; in this dynamic binding: nothing is written to the catalog.
+
+(defvar *cte-env* nil
+  "Alist of (NAME . (COLUMN-NAMES . ROWS)) for the WITH clauses in scope.")
+
+(defun cte-lookup (name)
+  "The materialised CTE named NAME in the current WITH scope, or NIL."
+  (let ((p (assoc name *cte-env* :test #'string=)))
+    (and p (cdr p))))
+
 (defun row->frame (groups row)
   "Build a rowframe from the source GROUPS metadata and a combined ROW vector."
   (let ((off 0)
@@ -817,8 +834,12 @@ the synthetic merged column group."
      (let* ((name (table-ref-name ref))
             (schema (asql.sql::table-ref-schema ref))
             (alias (or (table-ref-alias ref) name))
-            (tbl (and (pg-real-schema-name-p schema) (find-table db name))))
+            (cte (and (pg-real-schema-name-p schema) (cte-lookup name)))
+            (tbl (and (null cte) (pg-real-schema-name-p schema) (find-table db name))))
        (cond
+         (cte
+          (make-rsource :groups (list (cons alias (vec-copy (car cte))))
+                        :rows (copy-list (cdr cte))))
          (tbl
           (make-rsource :groups (list (cons alias (table-col-name-vec tbl)))
                         :rows (copy-list (asql-table-rows tbl))))
@@ -1206,7 +1227,7 @@ has no usable sorted index (the caller then falls back to a sequential scan)."
 
 (defun index-source (db ref where params)
   "An RSOURCE reading single-table REF through the value index, or NIL."
-  (when (and where (table-ref-p ref))
+  (when (and where (table-ref-p ref) (not (cte-lookup (table-ref-name ref))))
     (let ((tbl (find-table db (table-ref-name ref))))
       (when tbl
         (let ((alias (or (table-ref-alias ref) (table-ref-name ref))))
@@ -1320,11 +1341,36 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
 ;;;; ---------------------------------------------------------------------------
 
 (defun exec-select (stmt db params outer-ectx)
-  "Execute a SELECT query, simple or compound (set operations).
+  "Execute a SELECT query, simple, compound (set operations) or WITH.
 Returns (values COLUMN-NAMES ROWS)."
-  (if (stmt-setop-p stmt)
-      (exec-setop stmt db params outer-ectx)
-      (exec-select-simple stmt db params outer-ectx)))
+  (cond
+    ((stmt-with-p stmt) (exec-with stmt db params outer-ectx))
+    ((stmt-setop-p stmt) (exec-setop stmt db params outer-ectx))
+    (t (exec-select-simple stmt db params outer-ectx))))
+
+(defun exec-with (stmt db params outer-ectx)
+  "Execute a WITH query: materialise each CTE in order (so a later CTE sees the
+earlier ones), then run the main query with all of them in scope.  Nothing is
+written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
+  (let ((env *cte-env*))
+    (dolist (c (stmt-with-ctes stmt))
+      (let ((*cte-env* env))
+        (multiple-value-bind (cols rows)
+            (exec-select (cte-def-query c) db params nil)
+          (let ((names (cte-def-columns c)))
+            (when names
+              (let ((nv (list-to-vec names)))
+                (unless (= (length nv) (length cols))
+                  (error 'sql-runtime-error :code "42601"
+                         :message (format nil "table ~A has ~D values for ~D columns"
+                                          (cte-def-name c) (length cols)
+                                          (length nv))))
+                (setq cols nv))))
+          (setq env (acons (cte-def-name c)
+                           (cons (vec-copy cols) (mapcar #'vec-copy rows))
+                           env)))))
+    (let ((*cte-env* env))
+      (exec-select (stmt-with-query stmt) db params outer-ectx))))
 
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.

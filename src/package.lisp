@@ -84,6 +84,7 @@
    #:col-def #:make-col-def #:col-def-p
    #:col-def-name #:col-def-type #:col-def-not-null
    #:col-def-primary-key #:col-def-unique #:col-def-default
+   #:col-def-checks #:col-def-references
    ;; statements
    #:stmt-node-p
    #:stmt-select #:make-stmt-select #:stmt-select-p
@@ -103,6 +104,7 @@
    #:stmt-delete-table #:stmt-delete-alias #:stmt-delete-where
    #:stmt-create-table #:make-stmt-create-table #:stmt-create-table-p
    #:stmt-create-table-name #:stmt-create-table-columns #:stmt-create-table-if-not-exists
+   #:stmt-create-table-checks #:stmt-create-table-foreign-keys
    #:stmt-create-table-as #:make-stmt-create-table-as #:stmt-create-table-as-p
    #:stmt-create-table-as-name #:stmt-create-table-as-if-not-exists
    #:stmt-create-table-as-query
@@ -124,7 +126,16 @@
    #:stmt-rollback #:make-stmt-rollback #:stmt-rollback-p
    #:stmt-rollback-to #:make-stmt-rollback-to #:stmt-rollback-to-p #:stmt-rollback-to-name
    #:stmt-savepoint #:make-stmt-savepoint #:stmt-savepoint-p #:stmt-savepoint-name
-   #:stmt-release #:make-stmt-release #:stmt-release-p #:stmt-release-name))
+   #:stmt-release #:make-stmt-release #:stmt-release-p #:stmt-release-name
+   #:stmt-alter-drop-column #:make-stmt-alter-drop-column
+   #:stmt-alter-drop-column-p #:stmt-alter-drop-column-table
+   #:stmt-alter-drop-column-col
+   #:stmt-pragma #:make-stmt-pragma #:stmt-pragma-p
+   #:stmt-pragma-name #:stmt-pragma-value
+   #:cte-def #:make-cte-def #:cte-def-p
+   #:cte-def-name #:cte-def-columns #:cte-def-query
+   #:stmt-with #:make-stmt-with #:stmt-with-p
+   #:stmt-with-ctes #:stmt-with-query))
 
 (defpackage #:asql.plan
   (:use #:cl #:asql.util #:asql.sql)

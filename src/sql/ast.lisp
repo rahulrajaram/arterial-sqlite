@@ -40,7 +40,11 @@
 ;; expression (ON) or, for `JOIN ... USING (c1, c2)', the list of USING column
 ;; names (USING); the two are mutually exclusive.
 (defstruct join-ref type left right on using)
-(defstruct col-def name type not-null primary-key unique default)
+;; A column definition.  CHECKS holds the column's CHECK constraint expressions
+;; (each must not evaluate to FALSE for any stored row) and REFERENCES holds the
+;; column's FOREIGN KEY specs as (parent-table . parent-column-names) pairs
+;; (PARENT-COLUMN-NAMES is NIL when the parent's PRIMARY KEY is meant).
+(defstruct col-def name type not-null primary-key unique default checks references)
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Statements
@@ -63,7 +67,12 @@
 
 (defstruct stmt-delete table alias where)
 
-(defstruct stmt-create-table name columns if-not-exists)
+(defstruct stmt-create-table name columns if-not-exists
+  ;; table-level CHECK constraint expressions
+  (checks nil)
+  ;; table-level FOREIGN KEY (cols) REFERENCES parent(pcols) specs, each
+  ;; (child-column-names parent-table parent-column-names)
+  (foreign-keys nil))
 
 ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ... : the column definitions come
 ;; from the query's output columns and every returned row is inserted.
@@ -74,6 +83,20 @@
 
 ;; ALTER TABLE tbl RENAME COLUMN old-name TO new-name
 (defstruct stmt-alter-rename-column table old-name new-name)
+
+;; ALTER TABLE tbl DROP COLUMN col
+(defstruct stmt-alter-drop-column table col)
+
+;; PRAGMA name = value / PRAGMA name(value) / PRAGMA name
+;; VALUE is the setting's text, or NIL when the pragma is a query.
+(defstruct stmt-pragma name value)
+
+;; One common table expression of a WITH clause:
+;;   name [(col, ...)] AS (query)
+(defstruct cte-def name columns query)
+
+;; WITH name1 AS (...), name2 AS (...) <query>
+(defstruct stmt-with ctes query)
 
 (defstruct stmt-drop-table name if-exists)
 
@@ -110,7 +133,8 @@
 
 (defun stmt-node-p (x)
   "True when X is any statement AST node."
-  (or (stmt-select-p x) (stmt-setop-p x) (stmt-alter-add-p x)
+  (or (stmt-select-p x) (stmt-setop-p x) (stmt-with-p x) (stmt-alter-add-p x)
+      (stmt-alter-drop-column-p x) (stmt-pragma-p x)
       (stmt-insert-p x) (stmt-update-p x) (stmt-delete-p x)
       (stmt-create-table-p x) (stmt-create-table-as-p x)
       (stmt-alter-rename-table-p x) (stmt-alter-rename-column-p x)

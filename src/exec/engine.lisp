@@ -8,10 +8,13 @@
 ;;;; Catalog structures
 ;;;; ---------------------------------------------------------------------------
 
-(defstruct colinfo name type not-null primary-key unique default)
+(defstruct colinfo name type not-null primary-key unique default
+  (checks nil)                               ; column-level CHECK constraint expressions
+  (fks nil))                                 ; FOREIGN KEYs: (parent-table . parent-column-names)
 (defstruct asql-table name columns rows      ; columns: vector of colinfo, rows: list of vectors
   (col-hash nil)                             ; per-column value index cache, see TABLE-COL-INDEX
-  (col-names-cache nil))                     ; (COLUMNS . NAME-VECTOR), see TABLE-COL-NAME-VEC
+  (col-names-cache nil)                      ; (COLUMNS . NAME-VECTOR), see TABLE-COL-NAME-VEC
+  (checks nil))                              ; table-level CHECK constraint expressions
 (defstruct asql-index name table columns unique entries) ; entries: (key-values . rowid) mirror
 (defstruct exec-result columns rows tag command-p)
 (defstruct snapshot tables indexes)
@@ -40,6 +43,7 @@
   (btree-roots nil)                             ; hash: index name -> B+tree root page on disk
   (persist-valid nil)                           ; T => LAYOUT/BTREE-ROOTS mirror the durable image
   (settings nil)                                ; hash: session GUC name -> value (SET/SHOW/RESET)
+  (foreign-keys nil)                            ; PRAGMA foreign_keys: enforce FOREIGN KEYs?
   ;; --- multi-connection transaction isolation (pgwire sessions) -------------
   (shared nil)                                  ; the committed DB this session view mirrors
   (txlog nil))                                  ; reversed list of (stmt . params) since BEGIN
@@ -124,7 +128,8 @@
 its row list, so appends and deletes stay private to the clone."
   (make-asql-table :name (asql-table-name tbl)
                    :columns (asql-table-columns tbl)
-                   :rows (copy-list (asql-table-rows tbl))))
+                   :rows (copy-list (asql-table-rows tbl))
+                   :checks (asql-table-checks tbl)))
 
 (defun detach-db-view (db)
   "Give the session view DB a private copy of the committed catalog so the
@@ -173,11 +178,13 @@ so views pointing at the shared database keep seeing it."
         (if tbl
             (setf (asql-table-columns tbl) (asql-table-columns (cdr p))
                   (asql-table-rows tbl) (copy-list (asql-table-rows (cdr p)))
-                  (asql-table-col-hash tbl) nil)
+                  (asql-table-col-hash tbl) nil
+                  (asql-table-checks tbl) (asql-table-checks (cdr p)))
             (setf (gethash (car p) tables)
                   (make-asql-table :name (asql-table-name (cdr p))
                                    :columns (asql-table-columns (cdr p))
-                                   :rows (copy-list (asql-table-rows (cdr p))))))))
+                                   :rows (copy-list (asql-table-rows (cdr p)))
+                                   :checks (asql-table-checks (cdr p)))))))
     (maphash (lambda (k v) (declare (ignore v))
                (unless (member k want :test #'equal) (push k dead)))
              tables)
@@ -202,7 +209,7 @@ into the shared database when an isolated transaction commits."
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
-      (stmt-alter-rename-column-p stmt)))
+      (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)))
 
 (defun tx-log-record (db stmt params)
   "Record one data-changing statement of DB's open transaction for replay."
@@ -302,11 +309,101 @@ A file-backed database replays its write-ahead log before its catalog is read."
 ;;;; Constraint validation
 ;;;; ---------------------------------------------------------------------------
 
-(defun validate-rows (tbl rows)
-  "Validate NOT NULL / PRIMARY KEY / UNIQUE constraints for ROWS of TBL."
+(defun table-check-list (tbl)
+  "Every CHECK constraint of TBL as a list of (LABEL . EXPRESSION)."
+  (let* ((cols (asql-table-columns tbl))
+        (ncols (length cols))
+        (out nil))
+    (dotimes (i ncols)
+      (let ((c (aref cols i)))
+        (dolist (e (colinfo-checks c))
+          (push (cons (concatenate 'string (asql-table-name tbl) "."
+                                   (colinfo-name c))
+                      e)
+                out))))
+    (dolist (e (asql-table-checks tbl))
+      (push (cons (asql-table-name tbl) e) out))
+    (nreverse out)))
+
+(defun table-fk-list (tbl)
+  "Every FOREIGN KEY of TBL as (CHILD-COLIDX PARENT-TABLE PARENT-COLS)."
+  (let* ((cols (asql-table-columns tbl))
+        (ncols (length cols))
+        (out nil))
+    (dotimes (i ncols)
+      (let ((c (aref cols i)))
+        (dolist (fk (colinfo-fks c))
+          (push (list i (car fk) (cdr fk)) out))))
+    (nreverse out)))
+
+(defun fk-parent-col-name (db spec)
+  "Parent column of FOREIGN KEY SPEC; the parent's PRIMARY KEY when the
+REFERENCES clause named no column, exactly like SQLite."
+  (let ((pcols (third spec)))
+    (if pcols
+        (first pcols)
+        (let ((ptbl (find-table db (second spec))))
+          (when ptbl
+            (let* ((pcs (asql-table-columns ptbl))
+                   (n (length pcs))
+                   (name nil))
+              (dotimes (i n name)
+                (when (and (null name) (colinfo-primary-key (aref pcs i)))
+                  (setq name (colinfo-name (aref pcs i)))))))))))
+
+(defun validate-checks (tbl rows db params)
+  "Evaluate every CHECK constraint of TBL against ROWS.  A CHECK fails only when
+it evaluates to FALSE: NULL (unknown) passes, as SQL and SQLite require."
+  (let ((checks (table-check-list tbl)))
+    (when checks
+      (let ((groups (list (cons (asql-table-name tbl) (table-col-name-vec tbl)))))
+        (dolist (r rows)
+          (let ((ec (make-ectx :frame (row->frame groups r) :db db :params params)))
+            (dolist (ck checks)
+              (let ((v (eval-expr (cdr ck) ec)))
+                (when (and (not (sql-null-p v)) (not (sql-truthy-p v)))
+                  (error 'sql-runtime-error :code "23514"
+                         :message (format nil "CHECK constraint failed: ~A" (car ck)))))))))))
+  t)
+
+(defun fk-parent-buckets (db parent-table parent-col)
+  "Value buckets of PARENT-TABLE's PARENT-COL, or NIL when it cannot be resolved."
+  (let ((ptbl (find-table db parent-table)))
+    (when ptbl
+      (let ((pos (position parent-col (table-col-names ptbl) :test #'string=)))
+        (when pos (table-col-buckets ptbl pos))))))
+
+(defun validate-foreign-keys (tbl rows db)
+  "Enforce TBL's FOREIGN KEYs on ROWS when PRAGMA foreign_keys is ON.
+A NULL child value always satisfies the constraint (SQL standard)."
+  (when (and db (asql-db-foreign-keys db))
+    (let ((cols (asql-table-columns tbl)))
+      (dolist (spec (table-fk-list tbl))
+        (let* ((cidx (first spec))
+               (ptable (second spec))
+               (pcol (fk-parent-col-name db spec))
+               (buckets (if pcol (fk-parent-buckets db ptable pcol) nil)))
+          (dolist (r rows)
+            (let ((v (aref r cidx)))
+              (unless (sql-null-p v)
+                (when (or (null buckets)
+                          (not (nth-value 1 (gethash (sql-value-key v) buckets))))
+                  (error 'sql-runtime-error :code "23503"
+                         :message (format nil "FOREIGN KEY constraint failed: ~A.~A references ~A(~A)"
+                                          (asql-table-name tbl)
+                                          (colinfo-name (aref cols cidx))
+                                          ptable pcol))))))))))
+  t)
+
+(defun validate-row-set (tbl all-rows check-rows db params)
+  "Validate constraints for a statement whose post-statement rows are ALL-ROWS.
+NOT NULL / CHECK / FOREIGN KEY are evaluated only on CHECK-ROWS (the rows the
+statement actually wrote), so loading N rows stays linear instead of re-checking
+every stored row per statement; PRIMARY KEY / UNIQUE uniqueness still has to
+compare against EVERY row of ALL-ROWS."
   (let* ((cols (asql-table-columns tbl))
          (ncols (length cols)))
-    (dolist (r rows)
+    (dolist (r check-rows)
       (dotimes (i ncols)
         (let ((c (aref cols i)))
           (when (and (colinfo-not-null c) (sql-null-p (aref r i)))
@@ -317,7 +414,7 @@ A file-backed database replays its write-ahead log before its catalog is read."
       (let ((c (aref cols i)))
         (when (or (colinfo-primary-key c) (colinfo-unique c))
           (let ((seen (make-hash-table :test 'equal)))
-            (dolist (r rows)
+            (dolist (r all-rows)
               (let ((v (aref r i)))
                 (unless (sql-null-p v)
                   (let ((k (sql-value-key v)))
@@ -326,7 +423,14 @@ A file-backed database replays its write-ahead log before its catalog is read."
                              :message (format nil "UNIQUE constraint failed: ~A.~A"
                                               (asql-table-name tbl) (colinfo-name c))))
                     (setf (gethash k seen) t))))))))))
+  (validate-checks tbl check-rows db params)
+  (validate-foreign-keys tbl check-rows db)
   t)
+
+(defun validate-rows (tbl rows db params)
+  "Validate NOT NULL / PRIMARY KEY / UNIQUE / CHECK / FOREIGN KEY constraints
+for ROWS of TBL when ROWS is the complete post-statement row set."
+  (validate-row-set tbl rows rows db params))
 
 (defun table-col-names (tbl)
   (let* ((cols (asql-table-columns tbl))
@@ -440,7 +544,8 @@ cannot be binary-searched (the caller then falls back to a full scan)."
                (push (cons k (make-asql-table
                               :name (asql-table-name v)
                               :columns (asql-table-columns v)
-                              :rows (copy-list (asql-table-rows v))))
+                              :rows (copy-list (asql-table-rows v))
+                              :checks (asql-table-checks v)))
                      out))
              (asql-db-tables db))
     out))
@@ -459,7 +564,8 @@ cannot be binary-searched (the caller then falls back to a full scan)."
       (setf (gethash (car p) new)
             (make-asql-table :name (asql-table-name (cdr p))
                              :columns (asql-table-columns (cdr p))
-                             :rows (copy-list (asql-table-rows (cdr p))))))
+                             :rows (copy-list (asql-table-rows (cdr p)))
+                             :checks (asql-table-checks (cdr p)))))
     (setf (asql-db-tables db) new)
     (setf (asql-db-indexes db) (copy-db-indexes-of (snapshot-indexes snap))))
   (values))
@@ -495,12 +601,15 @@ cannot be binary-searched (the caller then falls back to a full scan)."
                               :not-null (col-def-not-null cd)
                               :primary-key (col-def-primary-key cd)
                               :unique (col-def-unique cd)
-                              :default (col-def-default cd))
+                              :default (col-def-default cd)
+                              :checks (col-def-checks cd)
+                              :fks (col-def-references cd))
                 infos)))
       (setf (gethash name (asql-db-tables db))
             (make-asql-table :name name
                              :columns (coerce (nreverse infos) 'vector)
-                             :rows nil))
+                             :rows nil
+                             :checks (stmt-create-table-checks stmt)))
       (db-mark-schema-dirty db)
       (make-exec-result :command-p t :tag "CREATE TABLE"))))
 
@@ -587,9 +696,95 @@ repoint every index built over it."
       (db-mark-schema-dirty db))
     (make-exec-result :command-p t :tag "ALTER TABLE")))
 
+(defun rename-col-in-expr (e old new tname)
+  "A copy of expression E with references to column OLD of table TNAME renamed
+to NEW.  The original AST is left untouched because transaction snapshots share
+it."
+  (cond
+    ((col-expr-p e)
+     (if (and (string= (col-expr-name e) old)
+              (or (null (col-expr-table e))
+                  (string= (col-expr-table e) tname)))
+         (make-col-expr :table (col-expr-table e) :name new)
+         e))
+    ((unary-expr-p e)
+     (make-unary-expr :op (unary-expr-op e)
+                      :arg (rename-col-in-expr (unary-expr-arg e) old new tname)))
+    ((binary-expr-p e)
+     (make-binary-expr :op (binary-expr-op e)
+                       :left (rename-col-in-expr (binary-expr-left e) old new tname)
+                       :right (rename-col-in-expr (binary-expr-right e) old new tname)))
+    ((func-expr-p e)
+     (make-func-expr :name (func-expr-name e)
+                     :args (mapcar (lambda (a) (rename-col-in-expr a old new tname))
+                                   (func-expr-args e))
+                     :distinct (func-expr-distinct e)
+                     :star (func-expr-star e)))
+    ((case-expr-p e)
+     (let ((operand (case-expr-operand e))
+           (els (case-expr-else e)))
+       (make-case-expr
+        :operand (and operand (rename-col-in-expr operand old new tname))
+        :whens (mapcar (lambda (p)
+                         (cons (rename-col-in-expr (car p) old new tname)
+                               (rename-col-in-expr (cdr p) old new tname)))
+                       (case-expr-whens e))
+        :else (and els (rename-col-in-expr els old new tname)))))
+    ((cast-expr-p e)
+     (make-cast-expr :arg (rename-col-in-expr (cast-expr-arg e) old new tname)
+                     :type (cast-expr-type e)))
+    ((between-expr-p e)
+     (make-between-expr :arg (rename-col-in-expr (between-expr-arg e) old new tname)
+                        :low (rename-col-in-expr (between-expr-low e) old new tname)
+                        :high (rename-col-in-expr (between-expr-high e) old new tname)
+                        :not-p (between-expr-not-p e)))
+    ((in-expr-p e)
+     (make-in-expr :arg (rename-col-in-expr (in-expr-arg e) old new tname)
+                   :items (mapcar (lambda (x) (rename-col-in-expr x old new tname))
+                                  (in-expr-items e))
+                   :query (in-expr-query e)
+                   :not-p (in-expr-not-p e)))
+    ((like-expr-p e)
+     (let ((esc (like-expr-escape e)))
+       (make-like-expr :arg (rename-col-in-expr (like-expr-arg e) old new tname)
+                       :pattern (rename-col-in-expr (like-expr-pattern e) old new tname)
+                       :escape (and esc (rename-col-in-expr esc old new tname))
+                       :not-p (like-expr-not-p e))))
+    ((is-null-expr-p e)
+     (make-is-null-expr :arg (rename-col-in-expr (is-null-expr-arg e) old new tname)
+                        :not-p (is-null-expr-not-p e)))
+    ((is-distinct-expr-p e)
+     (make-is-distinct-expr
+      :left (rename-col-in-expr (is-distinct-expr-left e) old new tname)
+      :right (rename-col-in-expr (is-distinct-expr-right e) old new tname)
+      :not-p (is-distinct-expr-not-p e)))
+    (t e)))
+
+(defun rename-parent-col-in-fks (fks old new tname)
+  "Copy FOREIGN KEY specs FKS, renaming parent column OLD to NEW in every spec
+whose parent table is TNAME."
+  (mapcar (lambda (fk)
+            (if (string= (car fk) tname)
+                (cons (car fk)
+                      (mapcar (lambda (cn) (if (string= cn old) new cn))
+                              (cdr fk)))
+                fk))
+          fks))
+
+(defun table-references-parent-col-p (tbl ptable pcol)
+  "T when one of TBL's FOREIGN KEYs explicitly references PTABLE(PCOL)."
+  (let* ((cols (asql-table-columns tbl))
+         (n (length cols)))
+    (dotimes (i n nil)
+      (dolist (fk (colinfo-fks (aref cols i)))
+        (when (and (string= (car fk) ptable)
+                   (member pcol (cdr fk) :test #'string=))
+          (return-from table-references-parent-col-p t))))))
+
 (defun exec-alter-rename-column (db stmt)
-  "ALTER TABLE tbl RENAME COLUMN old TO new: rename the column in the catalog
-and in every index whose column list names it."
+  "ALTER TABLE tbl RENAME COLUMN old TO new: rename the column in the catalog,
+in every CHECK constraint and FOREIGN KEY that names it, and in every index
+whose column list names it."
   (let* ((tname (stmt-alter-rename-column-table stmt))
          (old (stmt-alter-rename-column-old-name stmt))
          (new (stmt-alter-rename-column-new-name stmt))
@@ -606,19 +801,62 @@ and in every index whose column list names it."
       (when (string= (colinfo-name (aref cols i)) new)
         (error 'sql-runtime-error :code "42701"
                :message (format nil "duplicate column name: ~A" new))))
-    ;; install a fresh column vector (and a fresh COLINFO, since transaction
-    ;; snapshots share the old structs and must still see the old name)
-    (let ((newcols (make-array n))
-          (c (aref cols pos)))
-      (dotimes (i n) (setf (aref newcols i) (aref cols i)))
-      (setf (aref newcols pos)
-            (make-colinfo :name new
-                          :type (colinfo-type c)
-                          :not-null (colinfo-not-null c)
-                          :primary-key (colinfo-primary-key c)
-                          :unique (colinfo-unique c)
-                          :default (colinfo-default c)))
-      (setf (asql-table-columns tbl) newcols))
+    ;; install a fresh column vector with fresh COLINFOs: transaction snapshots
+    ;; share the old structs and must still see the old names / constraints.
+    ;; CHECK expressions are rewritten to follow the new name.
+    (let ((newcols (make-array n)))
+      (dotimes (i n)
+        (let ((c (aref cols i)))
+          (setf (aref newcols i)
+                (make-colinfo
+                 :name (if (= i pos) new (colinfo-name c))
+                 :type (colinfo-type c)
+                 :not-null (colinfo-not-null c)
+                 :primary-key (colinfo-primary-key c)
+                 :unique (colinfo-unique c)
+                 :default (colinfo-default c)
+                 :checks (mapcar (lambda (e)
+                                   (rename-col-in-expr e old new tname))
+                                 (colinfo-checks c))
+                 :fks (rename-parent-col-in-fks (colinfo-fks c) old new tname)))))
+      (setf (asql-table-columns tbl) newcols
+            (asql-table-col-names-cache tbl) nil))
+    ;; table-level CHECK expressions mentioning OLD follow the new name too
+    (let ((tchecks (asql-table-checks tbl)))
+      (when tchecks
+        (setf (asql-table-checks tbl)
+              (mapcar (lambda (e) (rename-col-in-expr e old new tname)) tchecks))))
+    ;; every table whose FOREIGN KEY points at TNAME(OLD) now points at TNAME(NEW)
+    (let ((others nil))
+      (maphash (lambda (k v)
+                 (unless (string= k tname)
+                   (when (table-references-parent-col-p v tname old)
+                     (push v others))))
+               (asql-db-tables db))
+      (dolist (otbl others)
+        (let* ((ocols (asql-table-columns otbl))
+               (on (length ocols))
+               (newocols (make-array on)))
+          (dotimes (i on)
+            (let ((c (aref ocols i)))
+              (setf (aref newocols i)
+                    (if (some (lambda (fk)
+                                (and (string= (car fk) tname)
+                                     (member old (cdr fk) :test #'string=)))
+                              (colinfo-fks c))
+                        (make-colinfo
+                         :name (colinfo-name c)
+                         :type (colinfo-type c)
+                         :not-null (colinfo-not-null c)
+                         :primary-key (colinfo-primary-key c)
+                         :unique (colinfo-unique c)
+                         :default (colinfo-default c)
+                         :checks (colinfo-checks c)
+                         :fks (rename-parent-col-in-fks (colinfo-fks c)
+                                                         old new tname))
+                        c))))
+          (setf (asql-table-columns otbl) newocols
+                (asql-table-col-names-cache otbl) nil))))
     ;; repoint every index over TBL that names OLD (fresh structs again)
     (let ((inames nil))
       (maphash (lambda (k v)
@@ -746,9 +984,10 @@ and in every index whose column list names it."
              (push row new-rows)))))
       (t (error 'sql-syntax-error :message "INSERT requires VALUES or SELECT")))
     (setq new-rows (nreverse new-rows))
-    (let ((all (append (asql-table-rows tbl) new-rows)))
-      (validate-rows tbl all)
-      (setf (asql-table-rows tbl) all))
+    (when new-rows
+      (let ((all (append (asql-table-rows tbl) new-rows)))
+        (validate-row-set tbl all new-rows db params)
+        (setf (asql-table-rows tbl) all)))
     (when new-rows (db-mark-table-dirty db name))
     (make-exec-result :command-p t :tag (format nil "INSERT 0 ~D" (length new-rows)))))
 
@@ -762,6 +1001,7 @@ and in every index whose column list names it."
          (sets (stmt-update-sets stmt))
          (where (stmt-update-where stmt))
          (new-rows nil)
+         (changed nil)
          (count 0))
     ;; resolve target columns eagerly
     (let ((resolved
@@ -780,10 +1020,16 @@ and in every index whose column list names it."
                 (dolist (s resolved)
                   (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
                 (incf count)
+                (push nr changed)
                 (push nr new-rows))
               (push r new-rows)))))
     (setq new-rows (nreverse new-rows))
-    (validate-rows tbl new-rows)
+    (when (> count 0)
+      ;; NOT NULL / CHECK / FOREIGN KEY only apply to the rows this UPDATE
+      ;; rewrote; uniqueness is checked against the whole post-update row set
+      (validate-row-set tbl new-rows (nreverse changed) db params)
+      ;; a child row still pointing at a key this UPDATE removes refuses it
+      (fk-enforce-parent-change db tname (asql-table-rows tbl) new-rows))
     (setf (asql-table-rows tbl) new-rows)
     (when (> count 0) (db-mark-table-dirty db tname))
     (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count))))
@@ -804,9 +1050,76 @@ and in every index whose column list names it."
         (if (or (null where) (sql-truthy-p (eval-expr where ec)))
             (incf count)
             (push r new-rows))))
+    ;; a child row still pointing at a deleted parent key refuses the DELETE
+    (when (> count 0)
+      (fk-enforce-parent-change db tname (asql-table-rows tbl)
+                                (nreverse (copy-list new-rows))))
     (setf (asql-table-rows tbl) (nreverse new-rows))
     (when (> count 0) (db-mark-table-dirty db tname))
     (make-exec-result :command-p t :tag (format nil "DELETE ~D" count))))
+
+(defun fk-value-keys (rows colidx)
+  "Hash of the value keys held by ROWS' column COLIDX (NULLs skipped)."
+  (let ((ht (make-hash-table :test 'equal)))
+    (dolist (r rows)
+      (let ((v (aref r colidx)))
+        (unless (sql-null-p v) (setf (gethash (sql-value-key v) ht) t))))
+    ht))
+
+(defun fk-child-specs-referencing (db parent-table)
+  "Every FOREIGN KEY in DB that points at PARENT-TABLE, as
+(CHILD-TABLE CHILD-COLIDX PARENT-COL-NAME)."
+  (let ((out nil))
+    (maphash (lambda (k v)
+               (declare (ignore k))
+               (dolist (spec (table-fk-list v))
+                 (when (string= (second spec) parent-table)
+                   (let ((pcol (fk-parent-col-name db spec)))
+                     (when pcol (push (list v (first spec) pcol) out))))))
+             (asql-db-tables db))
+    (nreverse out)))
+
+(defun fk-enforce-parent-change (db ptable old-rows new-rows)
+  "Refuse a DELETE / UPDATE of PTABLE that removes a parent key some child row
+still references (SQLSTATE 23503).  Only runs when PRAGMA foreign_keys is ON.
+Only the keys actually removed (present before, gone after) are checked, and a
+self-referencing child is matched against the post-statement rows so an UPDATE
+that moves both keys at once is not refused spuriously."
+  (when (and db (asql-db-foreign-keys db) old-rows)
+    (let ((specs (fk-child-specs-referencing db ptable)))
+      (when specs
+        (let ((ptbl (require-table db ptable))
+              (cnames (table-col-names (require-table db ptable))))
+          (dolist (spec specs)
+            (let ((pidx (position (third spec) cnames :test #'string=)))
+              (when pidx
+                (let ((gone (fk-value-keys old-rows pidx))
+                      (live (fk-value-keys new-rows pidx))
+                      (removed (make-hash-table :test 'equal))
+                      (ctbl (first spec))
+                      (cidx (second spec)))
+                  (maphash (lambda (k v)
+                             (declare (ignore v))
+                             (unless (nth-value 1 (gethash k live))
+                               (setf (gethash k removed) t)))
+                           gone)
+                  (when (> (hash-table-count removed) 0)
+                    ;; for a self-referencing foreign key the child rows are the
+                    ;; post-statement rows (EXEC-UPDATE / EXEC-DELETE have not
+                    ;; installed them in the table yet)
+                    (dolist (r (if (eq ctbl ptbl)
+                                   new-rows
+                                   (asql-table-rows ctbl)))
+                      (let ((v (aref r cidx)))
+                        (unless (sql-null-p v)
+                          (let ((k (sql-value-key v)))
+                            (when (nth-value 1 (gethash k removed))
+                              (error 'sql-runtime-error :code "23503"
+                                     :message (format nil "FOREIGN KEY constraint failed: ~A.~A references ~A(~A)"
+                                                      (asql-table-name ctbl)
+                                                      (colinfo-name (aref (asql-table-columns ctbl) cidx))
+                                                      ptable (third spec)))))))))))))))))
+  t)
 
 (defun exec-alter-add-column (db stmt)
   "ALTER TABLE tbl ADD [COLUMN] col type [DEFAULT expr] [NOT NULL].
@@ -835,8 +1148,10 @@ SQLite."
         (error 'sql-runtime-error :code "23502"
                :message (format nil "Cannot add a NOT NULL column with default value NULL: ~A"
                                 cname)))
-      ;; extend the catalog with the new trailing column
-      (let ((newcols (make-array (1+ ncols))))
+      ;; build the extended catalog entry and widened rows first, so a failed
+      ;; CHECK / FOREIGN KEY validation leaves the table untouched
+      (let ((newcols (make-array (1+ ncols)))
+            (newrows nil))
         (dotimes (i ncols) (setf (aref newcols i) (aref cols i)))
         (setf (aref newcols ncols)
               (make-colinfo :name cname
@@ -844,17 +1159,125 @@ SQLite."
                             :not-null (col-def-not-null cd)
                             :primary-key nil
                             :unique nil
-                            :default dflt))
-        (setf (asql-table-columns tbl) newcols))
-      ;; widen every existing row with the default value
-      (let ((newrows nil))
+                            :default dflt
+                            :checks (col-def-checks cd)
+                            :fks (col-def-references cd)))
         (dolist (r (asql-table-rows tbl))
           (let ((nr (make-array (1+ ncols))))
             (dotimes (i ncols) (setf (aref nr i) (aref r i)))
             (setf (aref nr ncols) dval)
             (push nr newrows)))
-        (setf (asql-table-rows tbl) (nreverse newrows))))
+        (setq newrows (nreverse newrows))
+        ;; a CHECK / FOREIGN KEY declared on the added column must hold for the
+        ;; widened rows too (SQLite evaluates constraints after the catalog change)
+        (when (or (col-def-checks cd) (col-def-references cd))
+          (let ((probe (make-asql-table :name name
+                                        :columns newcols
+                                        :rows newrows
+                                        :checks (asql-table-checks tbl))))
+            (validate-checks probe newrows db nil)
+            (validate-foreign-keys probe newrows db)))
+        (setf (asql-table-columns tbl) newcols
+              (asql-table-rows tbl) newrows
+              (asql-table-col-hash tbl) nil
+              (asql-table-col-names-cache tbl) nil)))
     (db-mark-table-dirty db name)
+    (db-mark-schema-dirty db)
+    (make-exec-result :command-p t :tag "ALTER TABLE")))
+
+(defun expr-mentions-column-p (e colname)
+  "T when expression E mentions column COLNAME."
+  (let ((found nil))
+    (walk-expr (lambda (x)
+                 (when (and (col-expr-p x) (string= (col-expr-name x) colname))
+                   (setq found t)))
+               e)
+    found))
+
+(defun exec-alter-drop-column (db stmt)
+  "ALTER TABLE tbl DROP COLUMN col: remove the column from the catalog and project
+every stored row onto the remaining columns.  A column that another part of the
+schema still depends on (PRIMARY KEY / UNIQUE / FOREIGN KEY / CHECK / index) or
+the last remaining column is refused loudly rather than left dangling."
+  (let* ((tname (stmt-alter-drop-column-table stmt))
+         (cname (stmt-alter-drop-column-col stmt))
+         (tbl (require-table db tname))
+         (cols (asql-table-columns tbl))
+         (n (length cols))
+         (pos nil))
+    (dotimes (i n)
+      (when (string= (colinfo-name (aref cols i)) cname) (setq pos i)))
+    (unless pos
+      (error 'sql-runtime-error :code "42703"
+             :message (format nil "no such column: ~A" cname)))
+    (when (= n 1)
+      (error 'sql-unsupported-error
+             :message (format nil "cannot drop column ~S: no other columns exist"
+                              cname)))
+    (let ((c (aref cols pos)))
+      (when (colinfo-primary-key c)
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: it is a PRIMARY KEY" cname)))
+      (when (colinfo-unique c)
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: it is UNIQUE" cname)))
+      (when (colinfo-fks c)
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: it carries a FOREIGN KEY" cname))))
+    ;; a CHECK attached to the dropped column disappears with it, but a CHECK on
+    ;; any remaining column or a table-level CHECK that names it would dangle
+    (dotimes (i n)
+      (unless (= i pos)
+        (dolist (ck (colinfo-checks (aref cols i)))
+          (when (expr-mentions-column-p ck cname)
+            (error 'sql-unsupported-error
+                   :message (format nil "cannot drop column ~S: a CHECK constraint refers to it"
+                                    cname))))))
+    (dolist (ck (asql-table-checks tbl))
+      (when (expr-mentions-column-p ck cname)
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: a CHECK constraint refers to it"
+                                cname))))
+    (dolist (spec (fk-child-specs-referencing db tname))
+      (when (string= (third spec) cname)
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: FOREIGN KEY ~A.~A references it"
+                                cname
+                                (asql-table-name (first spec))
+                                (colinfo-name (aref (asql-table-columns (first spec))
+                                                    (second spec)))))))
+    (let ((inames nil))
+      (maphash (lambda (k v)
+                 (when (and (string= (asql-index-table v) tname)
+                            (member cname (asql-index-columns v) :test #'string=))
+                   (push k inames)))
+               (asql-db-indexes db))
+      (when inames
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: index ~A refers to it"
+                                cname (first inames)))))
+    ;; ---- install the narrower column vector and project every row ----------
+    (let ((newcols (make-array (1- n))))
+      (do ((i 0 (1+ i)) (j 0))
+          ((>= i n) newcols)
+        (unless (= i pos)
+          (setf (aref newcols j) (aref cols i))
+          (incf j)))
+      (setf (asql-table-columns tbl) newcols))
+    (let ((newrows nil))
+      (dolist (r (asql-table-rows tbl))
+        (let ((nr (make-array (1- n))))
+          (do ((i 0 (1+ i)) (j 0))
+              ((>= i n))
+            (unless (= i pos)
+              (setf (aref nr j) (aref r i))
+              (incf j)))
+          (push nr newrows)))
+      (setf (asql-table-rows tbl) (nreverse newrows)))
+    ;; the cached value indexes and column-name vector no longer describe TBL
+    (setf (asql-table-col-hash tbl) nil
+          (asql-table-col-names-cache tbl) nil)
+    (db-mark-table-dirty db tname)
     (db-mark-schema-dirty db)
     (make-exec-result :command-p t :tag "ALTER TABLE")))
 
@@ -1038,15 +1461,50 @@ refused COMMIT publishes nothing at all."
      (if (is-null-expr-not-p e)
          (format nil "(~A IS NOT NULL)" (expr->text (is-null-expr-arg e)))
          (format nil "(~A IS NULL)" (expr->text (is-null-expr-arg e)))))
+    ((col-expr-p e)
+     (if (col-expr-table e)
+         (format nil "~A.~A" (col-expr-table e) (col-expr-name e))
+         (col-expr-name e)))
+    ((between-expr-p e)
+     (format nil "(~A ~ABETWEEN ~A AND ~A)"
+             (expr->text (between-expr-arg e))
+             (if (between-expr-not-p e) "NOT " "")
+             (expr->text (between-expr-low e))
+             (expr->text (between-expr-high e))))
+    ((in-expr-p e)
+     (if (in-expr-query e)
+         (error 'sql-unsupported-error
+                :message "a subquery cannot be persisted in a catalog")
+         (let ((parts nil))
+           (dolist (x (in-expr-items e)) (push (expr->text x) parts))
+           (format nil "(~A ~AIN (~{~A~^, ~}))"
+                   (expr->text (in-expr-arg e))
+                   (if (in-expr-not-p e) "NOT " "")
+                   (nreverse parts)))))
+    ((like-expr-p e)
+     (format nil "(~A ~ALIKE ~A)"
+             (expr->text (like-expr-arg e))
+             (if (like-expr-not-p e) "NOT " "")
+             (expr->text (like-expr-pattern e))))
+    ((is-distinct-expr-p e)
+     (format nil "(~A IS ~ADISTINCT FROM ~A)"
+             (expr->text (is-distinct-expr-left e))
+             (if (is-distinct-expr-not-p e) "NOT " "")
+             (expr->text (is-distinct-expr-right e))))
     (t (error 'sql-unsupported-error
-              :message "this DEFAULT expression cannot be persisted in a catalog"))))
+              :message "this constraint expression cannot be persisted in a catalog"))))
 
-(defun load-default-expr (text)
+(defun load-expr-text (text what)
+  "Re-parse a persisted constraint / DEFAULT expression, refusing a corrupt one."
   (when (and text (> (length text) 0))
     (handler-case (parse-expr-string text)
       (error (e)
         (error 'io-error
-               :message (format nil "corrupt catalog: cannot parse DEFAULT ~S: ~A" text e))))))
+               :message (format nil "corrupt catalog: cannot parse ~A ~S: ~A"
+                                what text e))))))
+
+(defun load-default-expr (text)
+  (load-expr-text text "DEFAULT"))
 
 (defun index-positions (ix tbl)
   "Column indices of index IX inside table TBL."
@@ -1090,10 +1548,16 @@ refused COMMIT publishes nothing at all."
                         :primary-key (colinfo-primary-key c)
                         :unique (colinfo-unique c)
                         :default (let ((d (colinfo-default c)))
-                                   (when d (expr->text d))))
+                                   (when d (expr->text d)))
+                        :checks (mapcar #'expr->text (colinfo-checks c))
+                        :fks (mapcar (lambda (fk)
+                                       (list (car fk)
+                                             (mapcar #'identity (cdr fk))))
+                                     (colinfo-fks c)))
                   colpl)))
         (push (list :name name
                     :columns (nreverse colpl)
+                    :checks (mapcar #'expr->text (asql-table-checks tbl))
                     :heap-first (or (car hp) 0)
                     :heap-last (or (cdr hp) 0))
               tables)))
@@ -1315,12 +1779,20 @@ baseline, so a reopened database keeps them untouched until they change."
                                   :not-null (getf cspec :not-null)
                                   :primary-key (getf cspec :primary-key)
                                   :unique (getf cspec :unique)
-                                  :default (load-default-expr (getf cspec :default)))
+                                  :default (load-default-expr (getf cspec :default))
+                                  :checks (mapcar (lambda (s) (load-expr-text s "CHECK"))
+                                                  (getf cspec :checks))
+                                  :fks (mapcar (lambda (fk)
+                                                 (cons (first fk)
+                                                       (mapcar #'identity (second fk))))
+                                               (getf cspec :fks)))
                     cols))
             (setf (gethash name (asql-db-tables db))
                   (make-asql-table :name name
                                    :columns (coerce (nreverse cols) 'vector)
-                                   :rows (heap-scan heap))
+                                   :rows (heap-scan heap)
+                                   :checks (mapcar (lambda (s) (load-expr-text s "CHECK"))
+                                                   (getf tspec :checks)))
                   (gethash name heaps) heap)
             (when layout
               (setf (gethash name layout)
@@ -1374,7 +1846,8 @@ through the shared database so the whole server keeps one durable baseline."
     ;; inside an isolated session transaction, remember the change so COMMIT
     ;; can merge it into the latest committed catalog
     (tx-log-record db stmt params)
-    (unless (or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-begin-p stmt)
+    (unless (or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt)
+                (stmt-pragma-p stmt) (stmt-begin-p stmt)
                 (asql.sql::stmt-set-p stmt) (asql.sql::stmt-show-p stmt)
                 (asql.sql::stmt-reset-p stmt))
       (maybe-persist db))
@@ -1464,12 +1937,49 @@ through the shared database so the whole server keeps one durable baseline."
                         :command-p nil
                         :tag "SHOW"))))
 
+;;;; ---------------------------------------------------------------------------
+;;;; PRAGMA (SQLite compatibility)
+;;;; ---------------------------------------------------------------------------
+
+(defun pragma-boolean (text name)
+  "Parse a boolean PRAGMA value: ON/OFF, TRUE/FALSE or 1/0."
+  (let ((s (string-downcase (string-trim-ws text))))
+    (cond ((member s '("on" "true" "yes" "1") :test #'string=) t)
+          ((member s '("off" "false" "no" "0") :test #'string=) nil)
+          (t (error 'sql-runtime-error :code "22023"
+                    :message (format nil "invalid value for PRAGMA ~A: ~S"
+                                     name text))))))
+
+(defun exec-pragma (db stmt)
+  "PRAGMA name = value sets, PRAGMA name returns one row.  Only the pragmas this
+engine can honour are accepted; anything else is refused loudly."
+  (let* ((raw (stmt-pragma-name stmt))
+         (dot (position #\. raw :from-end t))
+         (name (if dot (subseq raw (1+ dot)) raw))
+         (value (stmt-pragma-value stmt)))
+    (cond
+      ((string= name "foreign_keys")
+       (if value
+           (let ((on (pragma-boolean value name)))
+             ;; SQLite keeps this setting strictly per connection (never
+             ;; shared with other sessions) and ignores changes made while a
+             ;; transaction is open.
+             (unless (asql-db-tx-active db)
+               (setf (asql-db-foreign-keys db) on))
+             (make-exec-result :command-p t :tag "PRAGMA"))
+           (make-exec-result :columns (list "foreign_keys")
+                             :rows (list (list (if (asql-db-foreign-keys db) 1 0)))
+                             :command-p nil
+                             :tag "PRAGMA")))
+      (t (error 'sql-unsupported-error
+                :message (format nil "PRAGMA ~A is not supported" name))))))
+
 (defun exec-statement-1 (db stmt params)
   (let ((pv (cond ((null params) nil)
                   ((vectorp params) params)
                   (t (coerce params 'vector)))))
     (cond
-      ((or (stmt-select-p stmt) (stmt-setop-p stmt))
+      ((or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt))
        (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
          (make-exec-result :columns (vec-to-list cols)
                            :rows (mapcar (lambda (r) (vec-to-list r)) rows)
@@ -1481,6 +1991,8 @@ through the shared database so the whole server keeps one durable baseline."
       ((stmt-create-table-p stmt) (exec-create-table db stmt))
       ((stmt-create-table-as-p stmt) (exec-create-table-as db stmt pv))
       ((stmt-alter-add-p stmt) (exec-alter-add-column db stmt))
+      ((stmt-alter-drop-column-p stmt) (exec-alter-drop-column db stmt))
+      ((stmt-pragma-p stmt) (exec-pragma db stmt))
       ((stmt-alter-rename-table-p stmt) (exec-alter-rename-table db stmt))
       ((stmt-alter-rename-column-p stmt) (exec-alter-rename-column db stmt))
       ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
