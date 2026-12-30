@@ -1,2 +1,392 @@
 (in-package #:asql.storage)
 ;;; 4 KiB page file & buffer pool (M2)
+;;;
+;;; Page 0 is the meta header:
+;;;   0..7  magic "ASQLDB01"   8..11  format version
+;;;  12..15 page count        16..19  catalog root page
+;;;  20..23 free-list head    24..27  CRC32 over octets 0..23
+;;;
+;;; Every other page starts with a 16 byte header shared by heap, B+tree and
+;;; catalog pages:
+;;;   0  type (u8)    1  flags (u8)   2  slot count (u16le)
+;;;   4  next page (u32le)            8  free-start (u16le)
+;;;  10  free-end (u16le)            12  extra (u32le)
+;;; Slots live at offset 16 (4 octets each: offset u16le, length u16le) and grow
+;;; upward; cell payloads grow downward from the end of the page.
+
+(defconstant +pt-heap+ 1)
+(defconstant +pt-btree-leaf+ 2)
+(defconstant +pt-btree-internal+ 3)
+(defconstant +pt-catalog+ 4)
+(defconstant +pt-free+ 5)
+
+(defconstant +meta-magic+ "ASQLDB01")
+(defconstant +format-version+ 1)
+
+(defconstant +page-header-size+ 16)
+(defconstant +slot-size+ 4)
+
+;;;; ---------------------------------------------------------------------------
+;;;; Page header & slotted-page primitives
+;;;; ---------------------------------------------------------------------------
+
+(defun page-type (buf) (aref buf 0))
+(defun page-set-type (buf v) (setf (aref buf 0) v))
+
+(defun page-nslots (buf) (u16le-ref buf 2))
+(defun page-set-nslots (buf v) (u16le-set buf 2 v))
+(defun page-next (buf) (u32le-ref buf 4))
+(defun page-set-next (buf v) (u32le-set buf 4 v))
+(defun page-free-start (buf) (u16le-ref buf 8))
+(defun page-set-free-start (buf v) (u16le-set buf 8 v))
+(defun page-free-end (buf) (u16le-ref buf 10))
+(defun page-set-free-end (buf v) (u16le-set buf 10 v))
+(defun page-extra (buf) (u32le-ref buf 12))
+(defun page-set-extra (buf v) (u32le-set buf 12 v))
+
+(defun page-init (buf ptype)
+  "Wipe BUF and lay down an empty slotted page of PTYPE."
+  (dotimes (i +page-size+ buf)
+    (setf (aref buf i) 0))
+  (page-set-type buf ptype)
+  (page-set-nslots buf 0)
+  (page-set-next buf 0)
+  (page-set-free-start buf +page-header-size+)
+  (page-set-free-end buf +page-size+)
+  (page-set-extra buf 0)
+  buf)
+
+(defun page-slot-offset (buf i) (u16le-ref buf (+ +page-header-size+ (* +slot-size+ i))))
+(defun page-slot-length (buf i) (u16le-ref buf (+ +page-header-size+ (* +slot-size+ i) 2)))
+
+(defun page-set-slot (buf i off len)
+  (u16le-set buf (+ +page-header-size+ (* +slot-size+ i)) off)
+  (u16le-set buf (+ +page-header-size+ (* +slot-size+ i) 2) len)
+  (values))
+
+(defun page-live-slot-p (buf i)
+  (> (page-slot-length buf i) 0))
+
+(defun page-cell-bytes (buf i)
+  "A fresh octet vector holding slot I's payload, or NIL for a dead slot."
+  (let ((len (page-slot-length buf i)))
+    (when (> len 0)
+      (let ((out (make-octet-vec len))
+            (off (page-slot-offset buf i)))
+        (replace out buf :start1 0 :start2 off :end2 (+ off len))
+        out))))
+
+(defun page-free-bytes (buf)
+  (- (page-free-end buf) (page-free-start buf)))
+
+(defun page-compact (buf)
+  "Reclaim holes left by deleted or relocated cells, preserving slot indices."
+  (let* ((n (page-nslots buf))
+         (tmp (make-octet-vec +page-size+))
+         (pos 0)
+         (locs (make-array n :initial-element nil)))
+    (dotimes (i n)
+      (let ((len (page-slot-length buf i)))
+        (when (> len 0)
+          (let ((off (page-slot-offset buf i)))
+            (replace tmp buf :start1 pos :start2 off :end2 (+ off len))
+            (setf (aref locs i) (cons pos len))
+            (incf pos len)))))
+    (let ((end +page-size+))
+      (dotimes (i n)
+        (let ((loc (aref locs i)))
+          (if (null loc)
+              (page-set-slot buf i 0 0)
+              (let ((off (car loc))
+                    (len (cdr loc)))
+                (decf end len)
+                (replace buf tmp :start1 end :start2 off :end2 (+ off len))
+                (page-set-slot buf i end len)))))
+      (page-set-free-end buf end)
+      (page-set-free-start buf (+ +page-header-size+ (* +slot-size+ n)))))
+  buf)
+
+(defun page-insert-cell (buf data len)
+  "Append a new slot pointing at LEN octets of DATA; NIL when the page is full."
+  (when (> (+ +slot-size+ len) (page-free-bytes buf))
+    (page-compact buf))
+  (when (< (page-free-bytes buf) (+ +slot-size+ len))
+    (return-from page-insert-cell nil))
+  (let* ((n (page-nslots buf))
+         (end (- (page-free-end buf) len)))
+    (replace buf data :start1 end :start2 0 :end2 len)
+    (page-set-slot buf n end len)
+    (page-set-nslots buf (1+ n))
+    (page-set-free-end buf end)
+    (page-set-free-start buf (+ +page-header-size+ (* +slot-size+ (1+ n))))
+    n))
+
+(defun page-delete-cell (buf i)
+  "Mark slot I dead (its bytes are reclaimed by the next compaction)."
+  (page-set-slot buf i 0 0)
+  t)
+
+(defun page-replace-cell (buf i data len)
+  "Overwrite slot I's payload; NIL when the new payload does not fit that slot."
+  (let ((old (page-slot-length buf i)))
+    (when (zerop old)
+      (return-from page-replace-cell nil))
+    (if (<= len old)
+        (let ((off (page-slot-offset buf i)))
+          (replace buf data :start1 off :start2 0 :end2 len)
+          (page-set-slot buf i off len)
+          t)
+        nil)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Buffer pool
+;;;; ---------------------------------------------------------------------------
+
+(defstruct bframe
+  (page-id nil)
+  (data nil)
+  (dirty nil)
+  (pin 0)
+  (ref 0))
+
+(defstruct (pager (:conc-name pg-) (:constructor %make-pager))
+  file                                  ; os-file handle (NIL = memory only)
+  (capacity 256)
+  (n-pages 1)
+  (catalog-root 0)
+  (free-head 0)
+  frames                                ; simple-vector of frames (or NIL)
+  table                                 ; page-id -> frame
+  (clock 0)
+  (meta-dirty nil))
+
+(defun %magic-ok-p (buf)
+  (dotimes (i 8 t)
+    (unless (= (aref buf i) (char-code (char +meta-magic+ i)))
+      (return-from %magic-ok-p nil))))
+
+(defun %pager-write-meta (p)
+  (let ((buf (make-octet-vec +page-size+))
+        (f (pg-file p)))
+    (when f
+      (dotimes (i 8) (setf (aref buf i) (char-code (char +meta-magic+ i))))
+      (u32le-set buf 8 +format-version+)
+      (u32le-set buf 12 (pg-n-pages p))
+      (u32le-set buf 16 (pg-catalog-root p))
+      (u32le-set buf 20 (pg-free-head p))
+      (u32le-set buf 24 (crc32 buf 0 24))
+      (os-pwrite f buf 0 +page-size+)
+      (setf (pg-meta-dirty p) nil))
+    t))
+
+(defun %pager-load-meta (p)
+  (let ((buf (make-octet-vec +page-size+))
+        (f (pg-file p))
+        (got 0))
+    (setq got (os-pread f buf 0 +page-size+))
+    (cond
+      ((or (< got 28) (not (%magic-ok-p buf)))
+       ;; Fresh (or still unused) database file: lay down an empty meta page.
+       (setf (pg-n-pages p) 1
+             (pg-catalog-root p) 0
+             (pg-free-head p) 0)
+       (%pager-write-meta p))
+      (t
+       (let ((ver (u32le-ref buf 8))
+             (crc (u32le-ref buf 24))
+             (want (crc32 buf 0 24)))
+         (unless (= ver +format-version+)
+           (error 'io-error
+                  :message (format nil "unsupported database format version ~D" ver)))
+         (unless (= crc want)
+           (error 'io-error
+                  :message (format nil "meta page CRC32 mismatch (stored ~8,'0X, computed ~8,'0X)"
+                                   crc want)))
+         (setf (pg-n-pages p) (max 1 (u32le-ref buf 12))
+               (pg-catalog-root p) (u32le-ref buf 16)
+               (pg-free-head p) (u32le-ref buf 20))))))
+  p)
+
+(defun open-pager (path &key (buffer-pages 256))
+  "Open the paged database file at PATH (created when absent)."
+  (let* ((cap (max 4 buffer-pages))
+         (p (%make-pager :capacity cap
+                         :frames (make-array cap :initial-element nil)
+                         :table (make-hash-table :test 'eql))))
+    (setf (pg-file p) (os-open path))
+    (%pager-load-meta p)
+    p))
+
+(defun %pager-flush-frame (p f)
+  (let ((pid (bframe-page-id f)))
+    (when (and pid (bframe-dirty f) (< pid (pg-n-pages p)))
+      (when (pg-file p)
+        (os-pwrite (pg-file p) (bframe-data f) (* pid +page-size+) +page-size+))
+      (setf (bframe-dirty f) nil)))
+  (values))
+
+(defun %pager-load-frame (p f)
+  (let ((data (bframe-data f))
+        (pid (bframe-page-id f))
+        (n 0))
+    (when (pg-file p)
+      (setq n (os-pread (pg-file p) data (* pid +page-size+) +page-size+)))
+    (when (< n +page-size+)
+      (do ((i (max 0 n) (1+ i)))
+          ((>= i +page-size+))
+        (setf (aref data i) 0))))
+  (values))
+
+(defun %pager-take-frame (p)
+  "Find a slot for a new page: a free slot, or a clock eviction victim."
+  (let* ((frames (pg-frames p))
+         (cap (length frames)))
+    (dotimes (i cap)
+      (when (null (aref frames i))
+        (let ((f (make-bframe :data (make-octet-vec +page-size+))))
+          (setf (aref frames i) f)
+          (return-from %pager-take-frame f))))
+    (dotimes (sweep (* 4 cap))
+      (let* ((i (pg-clock p))
+             (f (aref frames i)))
+        (setf (pg-clock p) (mod (1+ i) cap))
+        (cond
+          ((> (bframe-pin f) 0) nil)
+          ((> (bframe-ref f) 0) (setf (bframe-ref f) 0))
+          (t
+           (%pager-flush-frame p f)
+           (when (bframe-page-id f)
+             (remhash (bframe-page-id f) (pg-table p)))
+           (setf (bframe-page-id f) nil (bframe-dirty f) nil
+                 (bframe-pin f) 0 (bframe-ref f) 0)
+           (return-from %pager-take-frame f)))))
+    (error 'sql-runtime-error
+           :message (format nil "buffer pool exhausted (~D frames all pinned)" cap))))
+
+(defun pager-pin-frame (p pid)
+  "Pin and return the buffer frame holding page PID."
+  (let ((f (gethash pid (pg-table p))))
+    (when f
+      (setf (bframe-pin f) (1+ (bframe-pin f))
+            (bframe-ref f) 1)
+      (return-from pager-pin-frame f))
+    (let ((nf (%pager-take-frame p)))
+      (setf (bframe-page-id nf) pid
+            (bframe-dirty nf) nil
+            (bframe-pin nf) 1
+            (bframe-ref nf) 1)
+      (setf (gethash pid (pg-table p)) nf)
+      (%pager-load-frame p nf)
+      nf)))
+
+(defun pager-unpin-frame (p f)
+  (when (and f (> (bframe-pin f) 0))
+    (decf (bframe-pin f)))
+  (values))
+
+(defun pager-page-data (p pid)
+  "Pinned, writable page buffer for PID (call PAGER-UNPIN-FRAME when done)."
+  (when (or (null pid) (not (integerp pid)) (<= pid 0))
+    (error 'sql-runtime-error :message (format nil "invalid page id ~S" pid)))
+  (bframe-data (pager-pin-frame p pid)))
+
+(defun pager-mark-dirty (f) (setf (bframe-dirty f) t) f)
+
+;;;; ---------------------------------------------------------------------------
+;;;; Public page-level API
+;;;; ---------------------------------------------------------------------------
+
+(defun pager-page-count (p) (pg-n-pages p))
+
+(defun pager-read-page (p pid)
+  "A fresh copy of page PID's octets."
+  (let* ((f (pager-pin-frame p pid))
+         (copy (make-octet-vec +page-size+)))
+    (replace copy (bframe-data f))
+    (pager-unpin-frame p f)
+    copy))
+
+(defun pager-write-page (p pid data)
+  "Copy DATA into page PID and mark it dirty."
+  (let ((f (pager-pin-frame p pid)))
+    (unless (eq (bframe-data f) data)
+      (replace (bframe-data f) data :end2 (min (length data) +page-size+)))
+    (setf (bframe-dirty f) t)
+    (pager-unpin-frame p f))
+  pid)
+
+(defun pager-allocate-page (p)
+  "Allocate a zeroed page, reusing the free list when possible."
+  (let ((pid nil))
+    (if (> (pg-free-head p) 0)
+        (let ((f (pager-pin-frame p (pg-free-head p))))
+          (setq pid (pg-free-head p))
+          (setf (pg-free-head p) (u32le-ref (bframe-data f) 0))
+          (page-init (bframe-data f) +pt-free+)
+          (setf (bframe-dirty f) t)
+          (pager-unpin-frame p f))
+        (progn
+          (setq pid (pg-n-pages p))
+          (setf (pg-n-pages p) (1+ pid))
+          (let ((f (pager-pin-frame p pid)))
+            (page-init (bframe-data f) +pt-free+)
+            (setf (bframe-dirty f) t)
+            (pager-unpin-frame p f))))
+    pid))
+
+(defun pager-free-page (p pid)
+  "Push PID onto the free list."
+  (when (and pid (> pid 0))
+    (let ((f (pager-pin-frame p pid)))
+      (page-init (bframe-data f) +pt-free+)
+      (u32le-set (bframe-data f) 0 (pg-free-head p))
+      (setf (pg-free-head p) pid
+            (bframe-dirty f) t)
+      (pager-unpin-frame p f)))
+  pid)
+
+(defun pager-reset (p)
+  "Discard every cached page and restart the file layout at page 1.
+Used by whole-database snapshot persistence."
+  (let ((frames (pg-frames p)))
+    (dotimes (i (length frames))
+      (setf (aref frames i) nil)))
+  (clrhash (pg-table p))
+  (setf (pg-n-pages p) 1
+        (pg-catalog-root p) 0
+        (pg-free-head p) 0
+        (pg-clock p) 0
+        (pg-meta-dirty p) t)
+  p)
+
+(defun pager-flush-all (p)
+  "Write every dirty page (and the meta page) without forcing an fsync."
+  (let ((frames (pg-frames p)))
+    (dotimes (i (length frames))
+      (let ((f (aref frames i)))
+        (when (and f (bframe-page-id f) (bframe-dirty f))
+          (%pager-flush-frame p f)))))
+  (%pager-write-meta p)
+  (when (pg-file p)
+    (ignore-errors
+     (os-ftruncate (pg-file p) (* (pg-n-pages p) +page-size+))))
+  (values))
+
+(defun pager-sync (p)
+  "Flush and fsync: the durability barrier."
+  (pager-flush-all p)
+  (when (pg-file p)
+    (os-fsync (pg-file p))
+    (os-fdatasync (pg-file p)))
+  (values))
+
+(defun close-pager (p)
+  (when p
+    (unwind-protect
+         (progn (pager-flush-all p)
+                (when (pg-file p) (os-fsync (pg-file p))))
+      (when (pg-file p)
+        (os-close (pg-file p))
+        (setf (pg-file p) nil))
+      (setf (pg-frames p) nil)))
+  (values))

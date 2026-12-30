@@ -10,7 +10,7 @@
 
 (defstruct colinfo name type not-null primary-key unique default)
 (defstruct asql-table name columns rows)      ; columns: vector of colinfo, rows: list of vectors
-(defstruct asql-index name table columns unique)
+(defstruct asql-index name table columns unique entries) ; entries: (key-values . rowid) mirror
 (defstruct exec-result columns rows tag command-p)
 (defstruct snapshot tables indexes)
 
@@ -25,20 +25,48 @@
   (indexes nil)
   (tx-active nil)
   (tx-snapshot nil)
-  (savepoints nil))
+  (savepoints nil)
+  pager)                                        ; asql.storage pager, NIL = :memory:
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Open / close
 ;;;; ---------------------------------------------------------------------------
 
+(defun memory-path-p (path)
+  (or (null path) (eq path :memory) (and (stringp path) (string= path ":memory:"))))
+
+(defun buffer-pages-config ()
+  "ASQL_BUFFER_PAGES (default 256), clamped to a workable minimum."
+  (let ((env (get-env "ASQL_BUFFER_PAGES")))
+    (handler-case
+        (if (and env (> (length (string-trim-ws env)) 0))
+            (max 4 (parse-integer (string-trim-ws env)))
+            256)
+      (error () 256))))
+
 (defun open-db (&optional path)
   "Open an embedded database handle.  PATH is \":memory:\" or a file path."
-  (%make-asql-db :path (or path :memory)
-                 :tables (make-hash-table :test 'equal)
-                 :indexes (make-hash-table :test 'equal)))
+  (let ((p (or path :memory))
+        (db (%make-asql-db :tables (make-hash-table :test 'equal)
+                           :indexes (make-hash-table :test 'equal))))
+    (setf (asql-db-path db) (if (memory-path-p p) :memory p))
+    (unless (memory-path-p p)
+      (handler-case
+          (let ((pager (open-pager p :buffer-pages (buffer-pages-config))))
+            (setf (asql-db-pager db) pager)
+            (load-db db pager))
+        (asql-error (e) (error e))
+        (error (e)
+          (error 'io-error :message (format nil "cannot open database ~A: ~A" p e)))))
+    db))
 
 (defun close-db (db)
   (when db
+    (when (asql-db-pager db)
+      (unwind-protect
+           (persist-db db)
+        (ignore-errors (close-pager (asql-db-pager db)))
+        (setf (asql-db-pager db) nil)))
     (setf (asql-db-tx-active db) nil
           (asql-db-savepoints db) nil))
   (values))
@@ -399,10 +427,264 @@
   (make-exec-result :command-p t :tag "ROLLBACK"))
 
 ;;;; ---------------------------------------------------------------------------
+;;;; Persistence (file-backed databases)
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; A file-backed database keeps its durable image in 4 KiB pages: every table
+;;; lives in a slotted-page heap, every index in a persistent B+tree, and the
+;;; catalog (tables, columns, constraints, defaults, heap pages, index roots) in
+;;; a catalog page chain rooted at the meta page.  Statements in autocommit mode
+;;; and COMMIT rewrite that image through the pager, so the file always matches
+;;; the last committed state; ROLLBACK simply never publishes memory to disk.
+;;; :memory: databases never touch the pager and keep the in-memory fast path.
+
+(defun string-replace-all (s from to)
+  (let ((out (make-array 0 :element-type 'character :fill-pointer 0 :adjustable t))
+        (flen (length from))
+        (tlen (length to))
+        (i 0)
+        (n (length s)))
+    (loop while (< i n)
+          do (if (and (> flen 0) (<= (+ i flen) n)
+                      (string= from s :start1 0 :end1 flen :start2 i :end2 (+ i flen)))
+                 (progn (dotimes (j tlen) (vector-push-extend (char to j) out))
+                        (incf i flen))
+                 (progn (vector-push-extend (char s i) out)
+                        (incf i))))
+    (let ((res (make-string (length out))))
+      (dotimes (k (length out) res)
+        (setf (char res k) (aref out k))))))
+
+(defun binop-text (op)
+  (case op
+    (:add "+") (:sub "-") (:mul "*") (:div "/") (:mod "%") (:concat "||")
+    (:eq "=") (:ne "<>") (:lt "<") (:le "<=") (:gt ">") (:ge ">=")
+    (:and "AND") (:or "OR")
+    (t nil)))
+
+(defun expr->text (e)
+  "SQL source text for expression E (used to persist column DEFAULTs)."
+  (cond
+    ((lit-expr-p e)
+     (let ((v (lit-expr-value e)))
+       (cond ((eq v :null) "NULL")
+             ((integerp v) (format nil "~D" v))
+             ((floatp v) (format nil "~F" v))
+             ((stringp v) (concatenate 'string "'" (string-replace-all v "'" "''") "'"))
+             ((and (arrayp v) (not (stringp v)))
+              (concatenate 'string "X'" (bytes-to-hex v) "'"))
+             (t (error 'sql-unsupported-error
+                       :message "this DEFAULT literal cannot be persisted in a catalog")))))
+    ((unary-expr-p e)
+     (let ((op (case (unary-expr-op e) (:neg "-") (:plus "+") (:not "NOT ") (t nil))))
+       (unless op
+         (error 'sql-unsupported-error :message "this DEFAULT operator cannot be persisted"))
+       (format nil "(~A~A)" op (expr->text (unary-expr-arg e)))))
+    ((binary-expr-p e)
+     (let ((op (binop-text (binary-expr-op e))))
+       (unless op
+         (error 'sql-unsupported-error :message "this DEFAULT operator cannot be persisted"))
+       (format nil "(~A ~A ~A)"
+               (expr->text (binary-expr-left e)) op (expr->text (binary-expr-right e)))))
+    ((func-expr-p e)
+     (let ((parts nil))
+       (dolist (a (func-expr-args e)) (push (expr->text a) parts))
+       (format nil "~A(~{~A~^, ~})" (func-expr-name e) (nreverse parts))))
+    ((cast-expr-p e)
+     (format nil "CAST(~A AS ~A)" (expr->text (cast-expr-arg e)) (cast-expr-type e)))
+    ((is-null-expr-p e)
+     (if (is-null-expr-not-p e)
+         (format nil "(~A IS NOT NULL)" (expr->text (is-null-expr-arg e)))
+         (format nil "(~A IS NULL)" (expr->text (is-null-expr-arg e)))))
+    (t (error 'sql-unsupported-error
+              :message "this DEFAULT expression cannot be persisted in a catalog"))))
+
+(defun load-default-expr (text)
+  (when (and text (> (length text) 0))
+    (handler-case (parse-expr-string text)
+      (error (e)
+        (error 'io-error
+               :message (format nil "corrupt catalog: cannot parse DEFAULT ~S: ~A" text e))))))
+
+(defun index-positions (ix tbl)
+  "Column indices of index IX inside table TBL."
+  (let ((cnames (table-col-names tbl)))
+    (mapcar (lambda (cn) (position cn cnames :test #'string=))
+            (asql-index-columns ix))))
+
+(defun index-key-for-row (row positions)
+  (let* ((n (length positions))
+         (key (make-array n)))
+    (dotimes (i n key)
+      (setf (aref key i) (aref row (nth i positions))))))
+
+(defun index-entries-for (ix tbl rowids)
+  "The (KEY . ROWID) pairs index IX must hold for TBL's current rows."
+  (let* ((positions (index-positions ix tbl))
+         (entries nil))
+    (do ((rs (asql-table-rows tbl) (cdr rs))
+         (ids rowids (cdr ids)))
+        ((or (null rs) (null ids)))
+      (push (cons (index-key-for-row (car rs) positions) (car ids)) entries))
+    (nreverse entries)))
+
+(defun db->catalog (db heap-pages btree-roots)
+  "The catalog plist (see ASQL.STORAGE::CATALOG-ENCODE) describing DB."
+  (let ((tables nil)
+        (indexes nil)
+        (names nil)
+        (inames nil))
+    (maphash (lambda (k v) (declare (ignore v)) (push k names)) (asql-db-tables db))
+    (dolist (name (sort names #'string<))
+      (let* ((tbl (gethash name (asql-db-tables db)))
+             (cols (asql-table-columns tbl))
+             (colpl nil)
+             (hp (gethash name heap-pages)))
+        (dotimes (i (length cols))
+          (let ((c (aref cols i)))
+            (push (list :name (colinfo-name c)
+                        :type (colinfo-type c)
+                        :not-null (colinfo-not-null c)
+                        :primary-key (colinfo-primary-key c)
+                        :unique (colinfo-unique c)
+                        :default (let ((d (colinfo-default c)))
+                                   (when d (expr->text d))))
+                  colpl)))
+        (push (list :name name
+                    :columns (nreverse colpl)
+                    :heap-first (or (car hp) 0)
+                    :heap-last (or (cdr hp) 0))
+              tables)))
+    (maphash (lambda (k v) (declare (ignore v)) (push k inames)) (asql-db-indexes db))
+    (dolist (iname (sort inames #'string<))
+      (let ((ix (gethash iname (asql-db-indexes db))))
+        (push (list :name iname
+                    :table (asql-index-table ix)
+                    :columns (asql-index-columns ix)
+                    :unique (asql-index-unique ix)
+                    :btree-root (or (gethash iname btree-roots) 0))
+              indexes)))
+    (list :tables (nreverse tables) :indexes (nreverse indexes))))
+
+(defun persist-db (db)
+  "Write the whole database image (heaps, B+trees, catalog, meta page) to disk."
+  (let ((pager (asql-db-pager db)))
+    (when pager
+      (handler-case
+          (let ((heap-pages (make-hash-table :test 'equal))
+                (btree-roots (make-hash-table :test 'equal))
+                (rowids (make-hash-table :test 'equal))
+                (names nil)
+                (inames nil))
+            (asql.storage::pager-reset pager)
+            ;; 1. heaps (they hand out the row ids the indexes refer to)
+            (maphash (lambda (k v) (declare (ignore v)) (push k names)) (asql-db-tables db))
+            (dolist (name (sort names #'string<))
+              (let ((tbl (gethash name (asql-db-tables db))))
+                (multiple-value-bind (heap ids)
+                    (asql.storage::heap-build pager (asql-table-rows tbl))
+                  (setf (gethash name heap-pages)
+                        (cons (asql.storage::heap-first-page heap)
+                              (asql.storage::heap-last-page heap))
+                        (gethash name rowids) ids))))
+            ;; 2. persistent B+tree indexes
+            (maphash (lambda (k v) (declare (ignore v)) (push k inames)) (asql-db-indexes db))
+            (dolist (iname (sort inames #'string<))
+              (let* ((ix (gethash iname (asql-db-indexes db)))
+                     (tname (asql-index-table ix))
+                     (tbl (find-table db tname))
+                     (entries (when tbl
+                                (index-entries-for ix tbl (gethash tname rowids)))))
+                (setf (asql-index-entries ix) entries
+                      (gethash iname btree-roots) (asql.storage::btree-build pager entries))))
+            ;; 3. catalog chain + meta page
+            (asql.storage::catalog-write pager (db->catalog db heap-pages btree-roots))
+            (pager-flush-all pager)
+            (pager-sync pager))
+        (asql-error (e) (error e))
+        (error (e)
+          (error 'io-error :message (format nil "persistence failed: ~A" e)))))))
+
+(defun verify-index (ix tbl heap)
+  "Loudly refuse a reopen when persistent index IX disagrees with its heap."
+  (let ((entries (asql-index-entries ix))
+        (nrows (length (asql-table-rows tbl)))
+        (positions (index-positions ix tbl)))
+    (unless (= (length entries) nrows)
+      (error 'io-error
+             :message (format nil "index ~A holds ~D entries but table ~A has ~D rows"
+                              (asql-index-name ix) (length entries)
+                              (asql-index-table ix) nrows)))
+    (dolist (e entries)
+      (let ((row (heap-get heap (cdr e))))
+        (unless row
+          (error 'io-error
+                 :message (format nil "index ~A references dead row id ~D"
+                                  (asql-index-name ix) (cdr e))))
+        (let ((key (car e)))
+          (dotimes (i (length positions))
+            (unless (sql-null-equal-p (aref key i) (aref row (nth i positions)))
+              (error 'io-error
+                     :message (format nil "index ~A entry disagrees with heap row ~D"
+                                      (asql-index-name ix) (cdr e))))))))
+  t))
+
+(defun load-db (db pager)
+  "Re-populate DB from the on-disk image: catalog, heaps, then B+tree indexes."
+  (let ((catalog (asql.storage::catalog-read pager (asql.storage::pg-catalog-root pager))))
+    (when catalog
+      (let ((heaps (make-hash-table :test 'equal)))
+        (dolist (tspec (getf catalog :tables))
+          (let* ((name (getf tspec :name))
+                 (heap (asql.storage::heap-open pager
+                                                (getf tspec :heap-first)
+                                                (getf tspec :heap-last)))
+                 (cols nil))
+            (dolist (cspec (getf tspec :columns))
+              (push (make-colinfo :name (getf cspec :name)
+                                  :type (getf cspec :type)
+                                  :not-null (getf cspec :not-null)
+                                  :primary-key (getf cspec :primary-key)
+                                  :unique (getf cspec :unique)
+                                  :default (load-default-expr (getf cspec :default)))
+                    cols))
+            (setf (gethash name (asql-db-tables db))
+                  (make-asql-table :name name
+                                   :columns (coerce (nreverse cols) 'vector)
+                                   :rows (heap-scan heap))
+                  (gethash name heaps) heap)))
+        (dolist (ispec (getf catalog :indexes))
+          (let* ((name (getf ispec :name))
+                 (ix (make-asql-index :name name
+                                      :table (getf ispec :table)
+                                      :columns (getf ispec :columns)
+                                      :unique (getf ispec :unique)))
+                 (entries nil))
+            (btree-range-scan pager (getf ispec :btree-root) nil nil
+                              (lambda (k rowid) (push (cons k rowid) entries)))
+            (setf (asql-index-entries ix) (nreverse entries))
+            (let ((tbl (find-table db (asql-index-table ix)))
+                  (heap (gethash (asql-index-table ix) heaps)))
+              (when (and tbl heap)
+                (verify-index ix tbl heap)))
+            (setf (gethash name (asql-db-indexes db)) ix))))))
+  db)
+
+(defun maybe-persist (db)
+  "Publish the in-memory state when the database is file-backed and autocommit."
+  (when (and (asql-db-pager db) (not (asql-db-tx-active db)))
+    (persist-db db))
+  (values))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; Statement dispatch
 ;;;; ---------------------------------------------------------------------------
 
 (defun exec-statement (db stmt params)
+  (prog1 (exec-statement-1 db stmt params)
+    (maybe-persist db)))
+
+(defun exec-statement-1 (db stmt params)
   (let ((pv (cond ((null params) nil)
                   ((vectorp params) params)
                   (t (coerce params 'vector)))))
