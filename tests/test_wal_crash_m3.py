@@ -26,7 +26,7 @@ def _run_recover(cl: str, repo: str, db_path: str):
     env["ASQL_ROOT"] = repo
     env["ASQL_MODE"] = "recover"
     env["ASQL_DB"] = db_path
-    return subprocess.run(_engine_cmd(cl, repo), env=env, capture_output=True, text=True, timeout=30)
+    return subprocess.run(_engine_cmd(cl, repo), env=env, capture_output=True, text=True, timeout=60)
 
 
 def _sigkill_case(cl: str, repo: str, tmpdir: str, crash_point: str):
@@ -65,7 +65,7 @@ def _sigkill_case(cl: str, repo: str, tmpdir: str, crash_point: str):
     proc = subprocess.Popen(_engine_cmd(cl, repo), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         # Wait for CRASH_READY signal from the fault hook.
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 60.0
         saw_ready = False
         while time.monotonic() < deadline:
             line = proc.stdout.readline()

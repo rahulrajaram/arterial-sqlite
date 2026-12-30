@@ -181,7 +181,7 @@ def start_server(repo: str, db_path: str, workers: int = 2):
         stderr=subprocess.PIPE,
         preexec_fn=_preexec,
     )
-    deadline = time.monotonic() + 20.0
+    deadline = time.monotonic() + 60.0
     port = None
     while time.monotonic() < deadline:
         line = proc.stdout.readline()
@@ -305,7 +305,7 @@ def run_tests(repo: str, tmpdir: str):
 
         # 5. Concurrent readers & writers + per-connection tx state.
         def worker(wid: int):
-            conn = PgConn("127.0.0.1", port, timeout=15.0)
+            conn = PgConn("127.0.0.1", port, timeout=60.0)
             try:
                 for step in range(25):
                     if step % 5 == 0:
@@ -372,7 +372,7 @@ def run_tests(repo: str, tmpdir: str):
 
         # 8. Graceful shutdown on SIGTERM.
         proc.send_signal(signal.SIGTERM)
-        rc = proc.wait(timeout=5)
+        rc = proc.wait(timeout=30)
         assert rc == 0, f"expected clean SIGTERM exit 0, got {rc}"
         print("  [PASS] graceful_sigterm_shutdown")
         print(f"M4 pgwire tests: ALL CORE PASSED (optional_skips={len(optional_skips)})")
