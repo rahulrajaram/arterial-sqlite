@@ -18,7 +18,7 @@ import tempfile
 import time
 
 
-DEFAULT_ARTERIAL = os.environ.get("ARTERIAL", "/tmp/arterial-c54/arterial")
+DEFAULT_ARTERIAL = os.environ.get("ARTERIAL", "/tmp/arterial-c55/arterial")
 DEFAULT_SBCL = "sbcl"
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-ARTERIAL="${ARTERIAL:-/tmp/arterial-c54/arterial}"
+ARTERIAL="${ARTERIAL:-/tmp/arterial-c55/arterial}"
 
 # Pre-flight Common Lisp paren-balance check with exact file:line:col
 # (Arterial reports reader errors in loaded files at load.lisp:36:3).
