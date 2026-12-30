@@ -205,20 +205,20 @@ def run_tests(repo: str, tmpdir: str):
         c = PgConn("127.0.0.1", port)
         try:
             assert "server_version" in c.params
-            _, _, tags, err = c.simple_query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)")
+            _, _, tags, err = _parse_rows(c.simple_query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)"))
             assert err is None and any(t.startswith("CREATE") for t in tags), (tags, err)
-            _, _, _, err = c.simple_query("INSERT INTO items (id, name, qty) VALUES (1, 'λ-widget', 10), (2, NULL, 20)")
+            _, _, _, err = _parse_rows(c.simple_query("INSERT INTO items (id, name, qty) VALUES (1, 'λ-widget', 10), (2, NULL, 20)"))
             assert err is None
-            cols, rows, tags, err = c.simple_query("SELECT id, name, qty FROM items ORDER BY id ASC", drip=True)
+            cols, rows, tags, err = _parse_rows(c.simple_query("SELECT id, name, qty FROM items ORDER BY id ASC", drip=True))
             assert err is None and cols == ["id", "name", "qty"]
             assert rows == [["1", "λ-widget", "10"], ["2", None, "20"]], rows
             # Empty query
             msgs = c.simple_query("")
             assert any(t == b"I" for t, _ in msgs), f"expected EmptyQueryResponse, got {msgs}"
             # Error recovery keeps session alive
-            _, _, _, err = c.simple_query("SELECT * FROM does_not_exist")
+            _, _, _, err = _parse_rows(c.simple_query("SELECT * FROM does_not_exist"))
             assert err is not None and c.tx_status == "I"
-            _, rows, _, err = c.simple_query("SELECT 42")
+            _, rows, _, err = _parse_rows(c.simple_query("SELECT 42"))
             assert err is None and rows == [["42"]]
         finally:
             c.close()
