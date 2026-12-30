@@ -1,7 +1,8 @@
 (in-package #:asql.server)
-;;;; P2-2: real io_uring accept/recv/send event loop for the pgwire server.
+;;;; P2-3: direct io_uring enter (IORING_ENTER_EXT_ARG timeout) event loop
+;;;; for the pgwire server.
 ;;;;
-;;;; Verified runtime contract (arterial c53 io_uring)
+;;;; Verified runtime contract (arterial c55 io_uring)
 ;;;; ------------------------------------------------
 ;;;; * (uring-open :entries 256 :max-slots 128 :buf-size 16384) -> ring handle.
 ;;;; * Each ring slot holds 16384 octets: bytes 0..8191 are the recv buffer,
@@ -9,13 +10,20 @@
 ;;;;   chunked across sequential sends).
 ;;;; * uring-exec-batch takes 6-tuples [op slot fd offset len tag] with
 ;;;;   op 1=accept (offset 1 = multishot, 0 = single shot), 2=recv, 3=send,
-;;;;   4=close, and fills cqe-vec with [res tag] pairs.
-;;;; * A completion that arrives after its submitting call is NOT visible to a
-;;;;   later min-complete=0 call: pending ops are only harvested by a call with
-;;;;   min-complete >= 1.  A SIG_BLOCK'ed signalfd never wakes io_uring_enter,
-;;;;   so every batch carries one zero-length "wake" recv on a listener fd
-;;;;   (immediate -ENOTCONN completion) and asks for min-complete=1: the call
-;;;;   returns at once yet drains *every* pending completion.
+;;;;   4=close, and fills cqe-vec with [res tag] pairs.  Its 8-argument form
+;;;;   (arterial:uring-exec-batch ring ops op-count cqe-vec max-cqes
+;;;;   min-complete flags-vec timeout-ms) submits every queued SQE and then
+;;;;   waits up to timeout-ms (IORING_ENTER_EXT_ARG) for at least min-complete
+;;;;   completions, returning the number of CQEs harvested.  An ETIME timeout
+;;;;   is reported cleanly as 0 -- never as an error.
+;;;; * Direct io_uring_enter wakes in ~0.040 ms as soon as ANY accept, recv or
+;;;;   send CQE completes, so no wake operation and no epoll wait is needed:
+;;;;   the batch itself blocks (up to 250 ms) instead of spinning.  No SQE is
+;;;;   spent on a dummy zero-length recv and no listener fd is needed for
+;;;;   waking.  epoll-ctl must never be called on the ring fd itself (Linux
+;;;;   6.12 defers task_work and delays the wakeup to ~25 ms).
+;;;; * A SIG_BLOCK'ed signalfd never wakes io_uring_enter, so the signalfd is
+;;;;   polled non-blockingly (timeout 0) after every batch.
 ;;;; * An accepted descriptor comes back with O_NONBLOCK set, and pending
 ;;;;   recv/send SQEs on a non-blocking fd are dropped with -EAGAIN.  The
 ;;;;   descriptor is therefore switched back to blocking (+ TCP_NODELAY) right
@@ -26,9 +34,9 @@
 ;;;;
 ;;;; Fds are plain (non-fixed) POSIX descriptors closed with close(2); no
 ;;;; close SQE is ever left un-reaped.  Tags are (+ (* fd 4) kind) with
-;;;; 0=accept, 1=recv, 2=send, 3=wake/no-op.  Per-slot pending flags guarantee
-;;;; we never double-submit a recv or a send, and a slot is released only once
-;;;; nothing is in flight on it.
+;;;; 0=accept, 1=recv, 2=send.  Per-slot pending flags guarantee we never
+;;;; double-submit a recv or a send, and a slot is released only once nothing
+;;;; is in flight on it.
 
 #+arterial
 (progn
@@ -46,7 +54,7 @@
   (defconstant +ul-max-batch+ 128)      ; SQEs submitted per iteration
   (defconstant +ul-max-cqes+ 256)
   (defconstant +ul-out-high+ 262144)    ; stop reading above this much queued output
-  (defconstant +ul-idle-ms+ 1)          ; signalfd poll interval when idle
+  (defconstant +ul-ring-timeout-ms+ 250) ; io_uring_enter EXT_ARG wait budget
 
   (defconstant +ul-op-accept+ 1)
   (defconstant +ul-op-recv+ 2)
@@ -55,7 +63,6 @@
   (defconstant +ul-kind-accept+ 0)
   (defconstant +ul-kind-recv+ 1)
   (defconstant +ul-kind-send+ 2)
-  (defconstant +ul-kind-wake+ 3)
 
   (defconstant +ul-cqe-more+ 2)         ; IORING_CQE_F_MORE
   (defconstant +ul-eagain+ -11)
@@ -91,7 +98,6 @@
     slots                    ; vector of uslot / NIL
     fdmap                    ; fd -> uslot
     armed                    ; listener fd -> T while an accept SQE is armed
-    dummy-fd                 ; listener fd used for the batch wake operation
     optbuf                   ; 4-byte foreign block holding TCP_NODELAY=1
     stack                    ; free slot index stack
     (sp 0)
@@ -102,7 +108,6 @@
     (opcount 0)
     (cursor 0)
     (eagain 0)
-    (dummies 0)
     (shutdown nil))
 
   ;;;; -------------------------------------------------------------------------
@@ -277,14 +282,18 @@ the flag must go.  Best effort: a failure here only costs latency."
            (kind (mod tag 4))
            (fd (floor tag 4)))
       (cond
-        ((= kind +ul-kind-wake+) (incf (uloop-dummies ls)))
         ((= kind +ul-kind-accept+)
          (ul-on-accept ls fd res (aref (uloop-flags ls) i)))
-        (t
+        ((= kind +ul-kind-recv+)
          (let ((st (gethash fd (uloop-fdmap ls))))
            (when (and st (eql (uslot-fd st) fd))
-             (cond ((= kind +ul-kind-recv+) (ul-on-recv ls st res))
-                   ((= kind +ul-kind-send+) (ul-on-send ls st res))))))))
+             (ul-on-recv ls st res))))
+        ((= kind +ul-kind-send+)
+         (let ((st (gethash fd (uloop-fdmap ls))))
+           (when (and st (eql (uslot-fd st) fd))
+             (ul-on-send ls st res))))
+        ;; unknown tag kind: ignore, never crash the worker
+        (t nil)))
     t)
 
   ;;;; -------------------------------------------------------------------------
@@ -342,7 +351,10 @@ the flag must go.  Best effort: a failure here only costs latency."
   ;;;; -------------------------------------------------------------------------
 
   (defun ul-signal-ready (ls timeout-ms)
-    "Poll the private epoll fd for the signalfd; NIL means nothing pending."
+    "Poll the private epoll fd for the signalfd; NIL means nothing pending.
+TIMEOUT-MS 0 makes the poll non-blocking, which is how the loop checks for a
+shutdown signal right after every io_uring batch (a SIG_BLOCK'ed signalfd never
+wakes io_uring_enter)."
     (let* ((ev (uloop-eev ls))
            (r (handler-case
                   (progn
@@ -362,21 +374,41 @@ the flag must go.  Best effort: a failure here only costs latency."
         ((consp r) t)
         (t nil))))
 
+  (defun ul-local-work-p (ls)
+    "T when the loop still has work it can submit without waiting for the ring.
+
+True when the batch limit cut off further SQEs, or when an open slot holds
+queued response bytes that no in-flight send covers (a response larger than one
+send chunk).  In that case the batch is issued with min-complete=0 so queued
+output drains immediately instead of sleeping in io_uring_enter."
+    (when (>= (uloop-opcount ls) +ul-max-batch+)
+      (return-from ul-local-work-p t))
+    (let ((slots (uloop-slots ls)))
+      (dotimes (i +ul-slots+ nil)
+        (let ((st (aref slots i)))
+          (when (and st
+                     (eq (uslot-state st) :open)
+                     (not (uslot-pending-send st))
+                     (not (uslot-eof st)))
+            (let ((c (uslot-conn st)))
+              (when (and c (> (conn-outend c) (conn-outstart c)))
+                (return-from ul-local-work-p t))))))))
+
   (defun ul-loop (ls)
-    (let ((slots (uloop-slots ls))
-          (dfd (uloop-dummy-fd ls)))
+    "Serve pgwire sessions until a shutdown signal arrives.
+
+Each iteration queues the accept SQEs plus one send/recv per open slot and
+submits the whole batch through a single direct io_uring_enter carrying an
+EXT_ARG timeout of +ul-ring-timeout-ms+ ms.  The call submits every queued SQE
+and then sleeps until ANY accept/recv/send CQE completes (waking in ~0.040 ms),
+returning 0 on ETIME; with local work pending it asks for min-complete=0 so
+queued output is submitted without waiting at all."
+    (let ((slots (uloop-slots ls)))
       (loop while (not (uloop-shutdown ls))
             do (handler-case
                    (progn
                      (setf (uloop-opcount ls) 0
                            (uloop-eagain ls) 0)
-                     ;; Wake operation first: it completes immediately, so the
-                     ;; min-complete=1 batch below returns at once while still
-                     ;; draining every completion that became ready since the
-                     ;; previous iteration.
-                     (when (integerp dfd)
-                       (ul-submit ls +ul-op-recv+ 0 dfd 0 0
-                                  (+ (* dfd 4) +ul-kind-wake+)))
                      (ul-queue-accepts ls)
                      (let ((n +ul-slots+)
                            (cur (uloop-cursor ls)))
@@ -387,33 +419,31 @@ the flag must go.  Best effort: a failure here only costs latency."
                                (error () (setf (uslot-eof st) t))))))
                        (setf (uloop-cursor ls) (mod (1+ cur) n)))
                      (let* ((ops (uloop-opcount ls))
+                            (wait (if (ul-local-work-p ls) 0 1))
                             (nc (progn
                                   (fill (uloop-flags ls) 0)
                                   (handler-case
                                       (arterial:uring-exec-batch
                                        (uloop-ring ls) (uloop-ops ls) ops
                                        (uloop-cqes ls) +ul-max-cqes+
-                                       (if (> ops 0) 1 0)
-                                       (uloop-flags ls))
+                                       wait (uloop-flags ls)
+                                       +ul-ring-timeout-ms+)
                                     (error () 0))))
-                            (nc (max 0 (min (if (integerp nc) nc 0) +ul-max-cqes+))))
-                       (setf (uloop-dummies ls) 0)
+                            (nc (max 0 (min (if (integerp nc) nc 0)
+                                            +ul-max-cqes+))))
                        (dotimes (i nc)
                          (handler-case (ul-handle-cqe ls i) (error () nil)))
                        (dotimes (i +ul-slots+)
                          (let ((st (aref slots i)))
                            (when st
-                             (handler-case (ul-maybe-close ls st) (error () nil)))))
-                       ;; Sleep only when the only thing that completed was the
-                       ;; wake op: polling is the only way to notice a stop
-                       ;; signal, because a SIG_BLOCK'ed signalfd never wakes
-                       ;; io_uring_enter.
-                       (let ((to (if (or (<= (- nc (uloop-dummies ls)) 0)
-                                         (> (uloop-eagain ls) 0))
-                                     +ul-idle-ms+ 0)))
-                         (when (ul-signal-ready ls to)
-                           (%drain-signalfd (uloop-sfd ls) (uloop-sigbuf ls))
-                           (setf (uloop-shutdown ls) t)))))
+                             (handler-case (ul-maybe-close ls st)
+                               (error () nil)))))
+                       ;; The signalfd is checked non-blockingly after every
+                       ;; batch: zero polling sleep, zero epoll wait on the
+                       ;; ring fd.
+                       (when (ul-signal-ready ls 0)
+                         (%drain-signalfd (uloop-sfd ls) (uloop-sigbuf ls))
+                         (setf (uloop-shutdown ls) t))))
                  (error ()
                    (%drain-signalfd (uloop-sfd ls) (uloop-sigbuf ls))
                    (setf (uloop-shutdown ls) t))))
@@ -444,18 +474,15 @@ caller falls back to the epoll server-event-loop)."
                                          :max-slots +ul-slots+
                                          :buf-size +ul-ring-buf-size+)
                   (error () nil)))
-          (sige nil)
-          (dummy-fd nil))
+          (sige nil))
       (when ring
+        ;; private epoll fd watching ONLY the signalfd: the ring fd itself is
+        ;; never added to an epoll set (Linux 6.12 defers task_work there and
+        ;; delays the wakeup to ~25 ms).
         (setq sige (handler-case (arterial:epoll-create) (error () nil)))
         (when (and sige (integerp sfd) (>= sfd 0))
           (handler-case (arterial:epoll-ctl sige +epoll-add+ sfd +epoll-in+ sfd)
-            (error () nil)))
-        (maphash (lambda (lfd lst)
-                   (declare (ignore lst))
-                   (when (and (integerp lfd) (null dummy-fd))
-                     (setq dummy-fd lfd)))
-                 listener-map))
+            (error () nil))))
       (cond
         ((or (null ring) (null sige))
          (when sige (ignore-errors (%libc-close sige)))
@@ -471,7 +498,6 @@ caller falls back to the epoll server-event-loop)."
                     :shared-db shared-db
                     :sfd sfd
                     :sigbuf sigbuf
-                    :dummy-fd dummy-fd
                     :optbuf (handler-case
                                 (let ((p (arterial:foreign-alloc 4)))
                                   (arterial:foreign-write-bytes
