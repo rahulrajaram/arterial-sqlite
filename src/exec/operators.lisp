@@ -563,17 +563,21 @@ the result can be destructured safely on every implementation."
     (list (nreverse keys) (nreverse residual))))
 
 (defun join-key (row keys left-side-p)
-  "Hash key for ROW over KEYS; NIL when any key column holds NULL."
+  "Hash key for ROW over KEYS.  Returns (values KEY T), or (values NIL NIL) when
+any key column holds NULL (NULL = NULL is unknown, so such a row never joins).
+A single-key join hashes the value key itself, so a numeric key needs no
+wrapper cons at all; multi-key joins hash the list of value keys."
   (if (null (cdr keys))
       (let ((v (aref row (if left-side-p
                              (car (car keys))
                              (cdr (car keys))))))
-        (unless (sql-null-p v) (list (sql-value-key v))))
+        (if (sql-null-p v) (values nil nil) (values (sql-value-key v) t)))
       (let ((vals nil))
-        (dolist (k keys (nreverse vals))
+        (dolist (k keys)
           (let ((v (aref row (if left-side-p (car k) (cdr k)))))
-            (when (sql-null-p v) (return-from join-key nil))
-            (push (sql-value-key v) vals))))))
+            (when (sql-null-p v) (return-from join-key (values nil nil)))
+            (push (sql-value-key v) vals)))
+        (values (nreverse vals) t))))
 
 (defun hash-join-rows (lrows rrows keys residual groups outers db params jtype rwidth)
   "Hash equi-join of LROWS and RROWS on KEYS; RESIDUAL conjuncts re-checked."
@@ -581,10 +585,10 @@ the result can be destructured safely on every implementation."
          (null-right (make-null-vector rwidth))
          (residual-expr (when residual (make-and-list residual)))
          (acc nil))
-    ;; build side: the right source
+    ;; build side: the right source (buckets kept in reverse, fixed up below)
     (dolist (rr rrows)
-      (let ((k (join-key rr keys nil)))
-        (when k (push rr (gethash k ht)))))
+      (multiple-value-bind (k ok) (join-key rr keys nil)
+        (when ok (push rr (gethash k ht)))))
     ;; restore right-source order inside each bucket (never mutate during maphash)
     (let ((bkeys nil))
       (maphash (lambda (k v) (declare (ignore v)) (push k bkeys)) ht)
@@ -592,18 +596,18 @@ the result can be destructured safely on every implementation."
         (setf (gethash k ht) (nreverse (gethash k ht)))))
     ;; probe side: the left source, in order
     (dolist (lr lrows)
-      (let ((matched nil)
-            (k (join-key lr keys t)))
-        (when k
-          (dolist (rr (gethash k ht))
-            (let ((combined (concat-rows lr rr)))
-              (when (or (null residual-expr)
-                        (sql-truthy-p
-                         (eval-expr residual-expr
-                                    (make-ectx :frame (row->frame groups combined)
-                                               :outers outers :db db :params params))))
-                (setq matched t)
-                (push combined acc)))))
+      (let ((matched nil))
+        (multiple-value-bind (k ok) (join-key lr keys t)
+          (when ok
+            (dolist (rr (gethash k ht))
+              (let ((combined (concat-rows lr rr)))
+                (when (or (null residual-expr)
+                          (sql-truthy-p
+                           (eval-expr residual-expr
+                                      (make-ectx :frame (row->frame groups combined)
+                                                 :outers outers :db db :params params))))
+                  (setq matched t)
+                  (push combined acc))))))
         (when (and (eq jtype :left) (not matched))
           (push (concat-rows lr null-right) acc))))
     (nreverse acc)))
@@ -683,7 +687,7 @@ the result can be destructured safely on every implementation."
             (tbl (and (pg-real-schema-name-p schema) (find-table db name))))
        (cond
          (tbl
-          (make-rsource :groups (list (cons alias (list-to-vec (table-col-names tbl))))
+          (make-rsource :groups (list (cons alias (table-col-name-vec tbl)))
                         :rows (copy-list (asql-table-rows tbl))))
          ((pg-catalog-ref-p schema name)
           (multiple-value-bind (cols rows) (pg-catalog-table db name)
@@ -878,61 +882,159 @@ Rows have no underlying scan, so only output columns are visible."
   records)
 
 ;;;; ---------------------------------------------------------------------------
-;;;; Equality-index acceleration for single-table WHERE col = constant
+;;;; Value-index acceleration for single-table WHERE predicates
 ;;;; ---------------------------------------------------------------------------
 ;;;
-;;; The candidate rows come from the value bucket of the compared column (see
-;;; TABLE-COL-BUCKETS), and the full WHERE is still evaluated on them, so the
-;;; result is always identical to a sequential scan -- NULLs never match, and
+;;; Candidate rows come from the per-column value index (TABLE-COL-BUCKETS /
+;;; TABLE-COL-SORTED in the engine): an equality picks the bucket of the
+;;; compared value, a range predicate binary-searches the sorted bucket vector.
+;;; The full WHERE is still evaluated on every candidate, so the rows returned
+;;; are always identical to a sequential scan -- NULLs never match, and
 ;;; cross-type comparisons are decided by the real predicate.
 
-(defun index-col-and-const (col-candidate const-candidate cnames alias)
-  "When COL-CANDIDATE is a column of the table and CONST-CANDIDATE is constant,
-return (values COLUMN-INDEX CONST-CANDIDATE)."
-  (when (and (col-expr-p col-candidate)
-             (expr-column-free-p const-candidate))
-    (let ((table (col-expr-table col-candidate)))
+(defun index-column-index (col-expr cnames alias)
+  "Column position of COL-EXPR when it names a column of this table, else NIL."
+  (when (col-expr-p col-expr)
+    (let ((table (col-expr-table col-expr)))
       (when (or (null table) (and alias (string= table alias)))
-        (let ((name (col-expr-name col-candidate))
+        (let ((name (col-expr-name col-expr))
               (n (length cnames)))
           (dotimes (i n)
             (when (string= (aref cnames i) name)
-              (return-from index-col-and-const (values i const-candidate))))))))
+              (return-from index-column-index i)))))))
   nil)
+
+(defun index-const-value (const db params)
+  "Evaluate an index bound; :asql-index-bail when it cannot be evaluated here."
+  (handler-case
+      (eval-expr const (make-ectx :frame (make-rowframe :groups nil)
+                                  :db db :params params))
+    (error () :asql-index-bail)))
+
+(defun index-flip-op (op)
+  "The comparison OP with its operands swapped."
+  (case op (:lt :gt) (:gt :lt) (:le :ge) (:ge :le) (t op)))
+
+(defun index-eq-rows (tbl colidx v)
+  "Rows of column COLIDX holding the (non-NULL) value V."
+  (if (sql-null-p v)
+      nil
+      (copy-list (gethash (sql-value-key v) (table-col-buckets tbl colidx)))))
+
+(defun sorted-bucket-lower (sv bound strict)
+  "First index of the sorted bucket vector SV whose value is >= BOUND
+(or > BOUND when STRICT)."
+  (let ((lo 0)
+        (hi (length sv)))
+    (do ()
+        ((>= lo hi) lo)
+      (let* ((mid (ash (+ lo hi) -1))
+             (c (sql-value-compare (car (aref sv mid)) bound)))
+        (if (if strict (> c 0) (>= c 0))
+            (setq hi mid)
+            (setq lo (1+ mid)))))))
+
+(defun sorted-bucket-upper (sv bound strict)
+  "First index of the sorted bucket vector SV whose value is > BOUND
+(or >= BOUND when STRICT): the exclusive end of a <= / < range."
+  (let ((lo 0)
+        (hi (length sv)))
+    (do ()
+        ((>= lo hi) lo)
+      (let* ((mid (ash (+ lo hi) -1))
+             (c (sql-value-compare (car (aref sv mid)) bound)))
+        (if (if strict (>= c 0) (> c 0))
+            (setq hi mid)
+            (setq lo (1+ mid)))))))
+
+(defun sorted-bucket-rows (sv start end)
+  "Rows of the sorted bucket entries SV[START..END)."
+  (when (< start end)
+    (let ((acc nil))
+      (do ((i start (1+ i)))
+          ((>= i end) (nreverse acc))
+        (dolist (r (cdr (aref sv i)))
+          (push r acc))))))
+
+(defun index-range-rows (tbl colidx op v)
+  "Rows of column COLIDX satisfying `col OP V' by binary search over the sorted
+bucket vector.  Returns (values ROWS T), or (values NIL NIL) when the column
+has no usable sorted index (the caller then falls back to a sequential scan)."
+  (let ((sv (table-col-sorted tbl colidx)))
+    (when sv
+      (let* ((n (length sv))
+             (start (case op
+                      (:gt (sorted-bucket-lower sv v t))
+                      (:ge (sorted-bucket-lower sv v nil))
+                      (t 0)))
+             (end (case op
+                    (:lt (sorted-bucket-upper sv v t))
+                    (:le (sorted-bucket-upper sv v nil))
+                    (t n))))
+        (values (sorted-bucket-rows sv start end) t)))))
+
+(defun index-cmp-hit (c cnames alias)
+  "When conjunct C compares a column of this table against a constant, return
+(values COLUMN-INDEX OP CONST) with OP oriented column-on-the-left."
+  (let ((op (binary-expr-op c)))
+    (when (member op '(:eq :lt :le :gt :ge))
+      (let ((colidx (index-column-index (binary-expr-left c) cnames alias)))
+        (if (and colidx (expr-column-free-p (binary-expr-right c)))
+            (list colidx op (binary-expr-right c))
+            (let ((colidx (index-column-index (binary-expr-right c) cnames alias)))
+              (when (and colidx (expr-column-free-p (binary-expr-left c)))
+                (list colidx (index-flip-op op) (binary-expr-left c)))))))))
+
+(defun index-between-hit (c cnames alias)
+  "When conjunct C is `col BETWEEN low AND high', return (values COLUMN-INDEX LOW HIGH)."
+  (when (and (between-expr-p c) (not (between-expr-not-p c)))
+    (let ((colidx (index-column-index (between-expr-arg c) cnames alias)))
+      (when (and colidx
+                 (expr-column-free-p (between-expr-low c))
+                 (expr-column-free-p (between-expr-high c)))
+        (values colidx (between-expr-low c) (between-expr-high c))))))
 
 (defun index-lookup-rows (db tbl alias where params)
   "Rows of TBL worth testing against WHERE (values ROWS T), or (values NIL NIL)."
-  (let ((cnames (list-to-vec (table-col-names tbl))))
+  (let ((cnames (table-col-name-vec tbl)))
     (dolist (c (conjuncts where) (values nil nil))
-      (when (and (binary-expr-p c) (eq (binary-expr-op c) :eq))
-        (let ((hit nil))
-          (multiple-value-bind (col const)
-              (index-col-and-const (binary-expr-left c) (binary-expr-right c)
-                                   cnames alias)
-            (when col (setq hit (cons col const))))
-          (unless hit
-            (multiple-value-bind (col const)
-                (index-col-and-const (binary-expr-right c) (binary-expr-left c)
-                                     cnames alias)
-              (when col (setq hit (cons col const)))))
+      ;; --- one comparison against a constant -------------------------------
+      (when (binary-expr-p c)
+        (let ((hit (index-cmp-hit c cnames alias)))
           (when hit
-            (let ((v (handler-case
-                         (eval-expr (cdr hit)
-                                    (make-ectx :frame (make-rowframe :groups nil)
-                                               :db db :params params))
-                       (error () :asql-index-bail))))
+            (let ((v (index-const-value (third hit) db params)))
               ;; a constant that cannot be evaluated here falls back to the scan
               (when (eq v :asql-index-bail)
                 (return-from index-lookup-rows (values nil nil)))
-              (return-from index-lookup-rows
-                (values (if (sql-null-p v)
-                            nil
-                            (copy-list (gethash (sql-value-key v)
-                                                (table-col-buckets tbl (car hit)))))
-                        t)))))))))
+              (if (eq (second hit) :eq)
+                  (return-from index-lookup-rows
+                    (values (index-eq-rows tbl (first hit) v) t))
+                  (multiple-value-bind (rows found)
+                      (index-range-rows tbl (first hit) (second hit) v)
+                    (when found
+                      (return-from index-lookup-rows (values rows t)))))))))
+      ;; --- col BETWEEN low AND high ----------------------------------------
+      (when (between-expr-p c)
+        (multiple-value-bind (colidx lo hi) (index-between-hit c cnames alias)
+          (when colidx
+            (let ((lv (index-const-value lo db params))
+                  (hv (index-const-value hi db params)))
+              (when (or (eq lv :asql-index-bail) (eq hv :asql-index-bail))
+                (return-from index-lookup-rows (values nil nil)))
+              ;; a NULL bound makes every BETWEEN comparison unknown
+              (if (or (sql-null-p lv) (sql-null-p hv))
+                  (return-from index-lookup-rows (values nil t))
+                  (let ((sv (table-col-sorted tbl colidx)))
+                    (when sv
+                      (return-from index-lookup-rows
+                        (values (sorted-bucket-rows
+                                 sv
+                                 (sorted-bucket-lower sv lv nil)
+                                 (sorted-bucket-upper sv hv nil))
+                                t))))))))))))
 
 (defun index-source (db ref where params)
-  "An RSOURCE reading single-table REF through an equality lookup, or NIL."
+  "An RSOURCE reading single-table REF through the value index, or NIL."
   (when (and where (table-ref-p ref))
     (let ((tbl (find-table db (table-ref-name ref))))
       (when tbl
@@ -940,7 +1042,7 @@ return (values COLUMN-INDEX CONST-CANDIDATE)."
           (multiple-value-bind (rows found)
               (index-lookup-rows db tbl alias where params)
             (when found
-              (make-rsource :groups (list (cons alias (list-to-vec (table-col-names tbl))))
+              (make-rsource :groups (list (cons alias (table-col-name-vec tbl)))
                             :rows rows))))))))
 
 (defun expand-group-by (group-by stmt)

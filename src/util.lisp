@@ -130,13 +130,15 @@
         (setf (aref tbl i) (logand c #xffffffff))))))
 
 (defun crc32-update (crc buf &optional (start 0) end)
+  "Fold the octets BUF[START..END) into the running CRC32 value CRC.
+TBL is a local binding so the table access is a plain SVREF and the right
+shift below stays inside the compiler's inline fixnum path."
   (let ((stop (or end (length buf)))
         (c (logand crc #xffffffff))
         (tbl *crc32-table*))
-    (do ((i start (1+ i)))
-        ((>= i stop) c)
-      (let ((b (aref buf i)))
-        (setq c (logxor (aref tbl (logand (logxor c b) #xff))
+    (dotimes (k (- stop start) c)
+      (let ((b (aref buf (+ start k))))
+        (setq c (logxor (svref tbl (logand (logxor c b) #xff))
                         (ash c -8)))))))
 
 (defun crc32 (buf &optional (start 0) end)
@@ -194,49 +196,76 @@ One allocation; a single-pass ASCII fast path avoids the length pre-scan."
             (setf (aref out i) code)
             (return-from string-to-utf8 (%string-to-utf8-wide str)))))))
 
+(defun %utf8-decode-wide (buf start stop)
+  "Exact-size two-pass UTF-8 decoder for BUF[START..STOP).
+The decoded character count is measured first, so the result string is
+allocated once at its final size.  Validation matches UTF8-TO-STRING: a
+lead byte whose continuation octets fall outside BUF signals SQLSTATE 22021."
+  ;; pass 1: number of decoded characters, validating every sequence length
+  (let ((i start)
+        (n 0))
+    (loop while (< i stop)
+          do (let ((b0 (aref buf i)))
+               (cond
+                 ((< b0 #x80) (incf n) (incf i 1))
+                 ((and (= (logand b0 #xe0) #xc0) (< (1+ i) stop))
+                  (incf n) (incf i 2))
+                 ((and (= (logand b0 #xf0) #xe0) (< (+ i 2) stop))
+                  (incf n) (incf i 3))
+                 ((and (= (logand b0 #xf8) #xf0) (< (+ i 3) stop))
+                  (incf n) (incf i 4))
+                 (t (error 'sql-runtime-error :code "22021"
+                           :message "invalid UTF-8 byte sequence")))))
+    ;; pass 2: fill the exact-size string (sequence lengths already validated)
+    (let ((s (make-string n))
+          (pos 0))
+      (setq i start)
+      (loop while (< i stop)
+            do (let ((b0 (aref buf i)))
+                 (cond
+                   ((< b0 #x80)
+                    (setf (char s pos) (code-char b0))
+                    (incf pos) (incf i 1))
+                   ((= (logand b0 #xe0) #xc0)
+                    (setf (char s pos)
+                          (code-char (logior (ash (logand b0 #x1f) 6)
+                                             (logand (aref buf (1+ i)) #x3f))))
+                    (incf pos) (incf i 2))
+                   ((= (logand b0 #xf0) #xe0)
+                    (let ((b1 (aref buf (+ i 1)))
+                          (b2 (aref buf (+ i 2))))
+                      (setf (char s pos)
+                            (code-char (logior (ash (logand b0 #x0f) 12)
+                                               (ash (logand b1 #x3f) 6)
+                                               (logand b2 #x3f)))))
+                    (incf pos) (incf i 3))
+                   (t
+                    (let ((b1 (aref buf (+ i 1)))
+                          (b2 (aref buf (+ i 2)))
+                          (b3 (aref buf (+ i 3))))
+                      (setf (char s pos)
+                            (code-char (logior (ash (logand b0 #x07) 18)
+                                               (ash (logand b1 #x3f) 12)
+                                               (ash (logand b2 #x3f) 6)
+                                               (logand b3 #x3f)))))
+                    (incf pos) (incf i 4)))))
+      s)))
+
 (defun utf8-to-string (buf &optional (start 0) end)
-  (let ((stop (or end (length buf)))
-        (i start)
-        (out (make-array 0 :element-type 'character :fill-pointer 0 :adjustable t)))
-    (do ()
-        ((>= i stop)
-         (let ((s (make-string (length out))))
-           (replace s out)
-           s))
+  "Decode the UTF-8 octets BUF[START..END) into a string.
+The ASCII fast path allocates the result string once at its maximum possible
+size and writes characters directly; the first octet >= #x80 hands the whole
+range to %UTF8-DECODE-WIDE, which sizes the string exactly in two passes."
+  (let* ((stop (or end (length buf)))
+         (n (- stop start))
+         (s (make-string n)))
+    (do ((i start (1+ i))
+         (pos 0 (1+ pos)))
+        ((>= i stop) s)
       (let ((b0 (aref buf i)))
-        (cond
-          ((< b0 #x80)
-           (vector-push-extend (code-char b0) out)
-           (incf i 1))
-          ((and (= (logand b0 #xe0) #xc0) (< (1+ i) stop))
-           (let ((b1 (aref buf (1+ i))))
-             (vector-push-extend
-              (code-char (logior (ash (logand b0 #x1f) 6)
-                                 (logand b1 #x3f)))
-              out)
-             (incf i 2)))
-          ((and (= (logand b0 #xf0) #xe0) (< (+ i 2) stop))
-           (let ((b1 (aref buf (+ i 1)))
-                 (b2 (aref buf (+ i 2))))
-             (vector-push-extend
-              (code-char (logior (ash (logand b0 #x0f) 12)
-                                 (ash (logand b1 #x3f) 6)
-                                 (logand b2 #x3f)))
-              out)
-             (incf i 3)))
-          ((and (= (logand b0 #xf8) #xf0) (< (+ i 3) stop))
-           (let ((b1 (aref buf (+ i 1)))
-                 (b2 (aref buf (+ i 2)))
-                 (b3 (aref buf (+ i 3))))
-             (vector-push-extend
-              (code-char (logior (ash (logand b0 #x07) 18)
-                                 (ash (logand b1 #x3f) 12)
-                                 (ash (logand b2 #x3f) 6)
-                                 (logand b3 #x3f)))
-              out)
-             (incf i 4)))
-          (t
-           (error 'sql-runtime-error :code "22021" :message "invalid UTF-8 byte sequence")))))))
+        (if (< b0 #x80)
+            (setf (char s pos) (code-char b0))
+            (return-from utf8-to-string (%utf8-decode-wide buf start stop)))))))
 
 ;;; Hex helpers
 

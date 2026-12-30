@@ -10,7 +10,8 @@
 
 (defstruct colinfo name type not-null primary-key unique default)
 (defstruct asql-table name columns rows      ; columns: vector of colinfo, rows: list of vectors
-  (col-hash nil))                            ; equality index cache, see TABLE-COL-BUCKETS
+  (col-hash nil)                             ; per-column value index cache, see TABLE-COL-INDEX
+  (col-names-cache nil))                     ; (COLUMNS . NAME-VECTOR), see TABLE-COL-NAME-VEC
 (defstruct asql-index name table columns unique entries) ; entries: (key-values . rowid) mirror
 (defstruct exec-result columns rows tag command-p)
 (defstruct snapshot tables indexes)
@@ -333,25 +334,38 @@ A file-backed database replays its write-ahead log before its catalog is read."
         ((< i 0) out)
       (push (colinfo-name (aref cols i)) out))))
 
+(defun table-col-name-vec (tbl)
+  "Vector of TBL's column names, cached against the live column vector.
+ALTER TABLE installs a fresh column vector, so the cache invalidates itself."
+  (let* ((cols (asql-table-columns tbl))
+         (cache (asql-table-col-names-cache tbl)))
+    (if (and cache (eq (car cache) cols))
+        (cdr cache)
+        (let ((v (list-to-vec (table-col-names tbl))))
+          (setf (asql-table-col-names-cache tbl) (cons cols v))
+          v))))
+
 ;;; ---------------------------------------------------------------------------
-;;; In-memory equality index (point lookup acceleration)
+;;; In-memory per-column value index (lookup / range acceleration)
 ;;; ---------------------------------------------------------------------------
 ;;;
 ;;; TABLE-COL-BUCKETS maps every distinct non-NULL value of one column to the
-;;; rows holding it, in table order.  The cache is tagged with the table's
-;;; current row list, so any statement that replaces the rows (INSERT, UPDATE,
-;;; DELETE, ROLLBACK) invalidates it automatically: a cached bucket can never
-;;; disagree with the table it describes.  NULL is never bucketed because
-;;; `col = const` is unknown for NULL.
+;;; rows holding it, in table order.  TABLE-COL-SORTED returns the same buckets
+;;; as a vector sorted by SQL-VALUE-COMPARE, which supports binary-searched
+;;; range scans.  Both caches are tagged with the table's current row list, so
+;;; any statement that replaces the rows (INSERT, UPDATE, DELETE, ROLLBACK)
+;;; invalidates them automatically: a cached bucket can never disagree with the
+;;; table it describes.  NULL is never bucketed because `col <op> const` is
+;;; unknown for NULL.
 
-(defun table-col-buckets (tbl colidx)
-  "Hash table mapping SQL-VALUE-KEY of column COLIDX to that column's rows."
+(defun table-col-index (tbl colidx)
+  "Cache entry #(ROWS BUCKETS SORTED) for column COLIDX of TBL, built on demand."
   (let* ((cache (or (asql-table-col-hash tbl)
                     (setf (asql-table-col-hash tbl) (make-hash-table :test 'eql))))
          (rows (asql-table-rows tbl))
          (entry (gethash colidx cache)))
-    (if (and entry (eq (car entry) rows))
-        (cdr entry)
+    (if (and entry (eq (aref entry 0) rows))
+        entry
         (let ((ht (make-hash-table :test 'equal))
               (keys nil))
           (dolist (r rows)
@@ -362,8 +376,48 @@ A file-backed database replays its write-ahead log before its catalog is read."
           (maphash (lambda (k v) (declare (ignore v)) (push k keys)) ht)
           (dolist (k keys)
             (setf (gethash k ht) (nreverse (gethash k ht))))
-          (setf (gethash colidx cache) (cons rows ht))
-          ht))))
+          (let ((new (vector rows ht nil)))
+            (setf (gethash colidx cache) new)
+            new)))))
+
+(defun table-col-buckets (tbl colidx)
+  "Hash table mapping SQL-VALUE-KEY of column COLIDX to that column's rows."
+  (aref (table-col-index tbl colidx) 1))
+
+(defun %sorted-buckets-from (ht colidx)
+  "Sorted vector of (VALUE . ROWS) bucket entries for the bucket table HT, or
+the keyword :UNSORTED when the column's values cannot be ordered safely."
+  (handler-case
+      (let ((acc nil)
+            (unordered nil))
+        (maphash (lambda (k rows)
+                   (declare (ignore k))
+                   (let ((v (aref (car rows) colidx)))
+                     ;; NaN compares 0 against every number, which would break
+                     ;; binary search; such a column keeps the sequential scan.
+                     (when (and (floatp v) (not (= v v)))
+                       (setq unordered t))
+                     (push (cons v rows) acc)))
+                 ht)
+        (if unordered
+            :unsorted
+            (list-to-vec
+             (stable-sort acc
+                          (lambda (a b)
+                            (< (sql-value-compare (car a) (car b)) 0))))))
+    (error () :unsorted)))
+
+(defun table-col-sorted (tbl colidx)
+  "Sorted vector of (VALUE . ROWS) for column COLIDX, or NIL when the column
+cannot be binary-searched (the caller then falls back to a full scan)."
+  (let* ((entry (table-col-index tbl colidx))
+         (sv (aref entry 2)))
+    (cond ((vectorp sv) sv)
+          ((eq sv :unsorted) nil)
+          (t (let ((built (%sorted-buckets-from (aref entry 1) colidx)))
+               (if (vectorp built)
+                   (progn (setf (aref entry 2) built) built)
+                   (progn (setf (aref entry 2) :unsorted) nil)))))))
 
 (defun make-default-row (tbl db params)
   (let* ((cols (asql-table-columns tbl))
