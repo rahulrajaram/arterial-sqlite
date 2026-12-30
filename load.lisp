@@ -30,6 +30,7 @@
     "src/exec/engine.lisp"
     "src/server/pgwire.lisp"
     #+arterial "src/server/uring-server.lisp"
+    #+arterial "src/server/uring-loop.lisp"
     "src/main.lisp"))
 
 (dolist (rel *asql-files*)

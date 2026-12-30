@@ -476,6 +476,10 @@ Defaults come from ASQL_HOST / ASQL_PORT / ASQL_WORKERS / ASQL_DB."
                             (let ((lfd (sock-fd-of li)))
                               (when lfd
                                 (setf (gethash lfd listener-map) li))))))
+               ;; 3b. io_uring loop (P2-2); it tears everything down itself
+               (unless (equal (get-env "ASQL_USE_URING") "0")
+                 (when (uring-event-loop listeners listener-map conns shared-db sfd sigbuf)
+                   (return-from run-pgwire-server (values))))
                ;; 4. epoll set: listeners + signalfd
                (setq epfd (arterial:epoll-create))
                (when epfd
