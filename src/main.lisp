@@ -189,7 +189,8 @@ A corrupt log signals ASQL.UTIL:WAL-CORRUPT-ERROR, which MAIN maps to exit 2."
           ((string= mode "recover")
            (recover-main))
           ((string= mode "server")
-           (error 'sql-unsupported-error :message "pgwire server not yet implemented (M4)"))
+           (run-pgwire-server)
+           (exit-process 0))
           (t
            (format *error-output* "ERROR: unknown ASQL_MODE ~S~%" mode)
            (exit-process 2))))
