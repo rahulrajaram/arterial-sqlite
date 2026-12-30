@@ -81,7 +81,8 @@
             :inputs (list (plan-from (join-ref-left ref))
                           (plan-from (join-ref-right ref)))
             :info (list :join-type (join-ref-type ref)
-                        :on (join-ref-on ref))))
+                        :on (join-ref-on ref)
+                        :using (join-ref-using ref))))
     (t (error 'sql-unsupported-error
               :message "unsupported FROM item in plan lowering"))))
 
@@ -183,6 +184,22 @@
                   :info (list :op :create-table
                               :columns (stmt-create-table-columns stmt)
                               :if-not-exists (stmt-create-table-if-not-exists stmt))))
+    ((stmt-create-table-as-p stmt)
+     ;; CREATE TABLE ... AS SELECT: the query is the single input, the DDL node
+     ;; creates the table from its output columns and rows.
+     (pnode :ddl :name (stmt-create-table-as-name stmt)
+                  :inputs (list (build-logical-plan (stmt-create-table-as-query stmt)))
+                  :info (list :op :create-table-as
+                              :if-not-exists (stmt-create-table-as-if-not-exists stmt))))
+    ((stmt-alter-rename-table-p stmt)
+     (pnode :ddl :name (stmt-alter-rename-table-table stmt)
+                  :info (list :op :alter-rename-table
+                              :new-name (stmt-alter-rename-table-new-name stmt))))
+    ((stmt-alter-rename-column-p stmt)
+     (pnode :ddl :name (stmt-alter-rename-column-table stmt)
+                  :info (list :op :alter-rename-column
+                              :old-name (stmt-alter-rename-column-old-name stmt)
+                              :new-name (stmt-alter-rename-column-new-name stmt))))
     ((stmt-drop-table-p stmt)
      (pnode :ddl :name (stmt-drop-table-name stmt)
                   :info (list :op :drop-table

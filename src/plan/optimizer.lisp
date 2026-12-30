@@ -260,7 +260,10 @@
     (nreverse cols)))
 
 (defun pushdown-filter (pred join)
-  "Push the conjuncts of PRED that belong to one join input below the join."
+  "Push the conjuncts of PRED that belong to one join input below the join.
+Only inner and cross joins are transparent to a filter: moving a predicate
+below a LEFT / RIGHT / FULL outer join would change which NULL-padded rows
+survive, so those keep the predicate above the join (SQLite does the same)."
   (let ((jtype (plan-info join :join-type :inner))
         (left (first (plan-node-inputs join)))
         (right (second (plan-node-inputs join))))

@@ -198,9 +198,11 @@ so views pointing at the shared database keep seeing it."
   "T when STMT changes the catalog or the data and must therefore be replayed
 into the shared database when an isolated transaction commits."
   (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)
-      (stmt-create-table-p stmt) (stmt-drop-table-p stmt)
+      (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
+      (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
-      (stmt-alter-add-p stmt)))
+      (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
+      (stmt-alter-rename-column-p stmt)))
 
 (defun tx-log-record (db stmt params)
   "Record one data-changing statement of DB's open transaction for replay."
@@ -501,6 +503,140 @@ cannot be binary-searched (the caller then falls back to a full scan)."
                              :rows nil))
       (db-mark-schema-dirty db)
       (make-exec-result :command-p t :tag "CREATE TABLE"))))
+
+(defun ctas-column-type (rows colidx)
+  "Inferred column type for column COLIDX of a CREATE TABLE ... AS SELECT.
+SQLite leaves the declared type empty; we record the type of the first
+non-NULL value so the catalog stays informative, defaulting to BLOB."
+  (dolist (r rows "BLOB")
+    (let ((v (aref r colidx)))
+      (unless (sql-null-p v)
+        (return-from ctas-column-type
+          (cond ((integerp v) "INTEGER")
+                ((floatp v) "REAL")
+                ((stringp v) "TEXT")
+                ((sql-blob-p v) "BLOB")
+                (t "BLOB")))))))
+
+(defun exec-create-table-as (db stmt params)
+  "CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
+The new table takes its column names (and inferred types) from the query's
+output columns and receives every row the query returns."
+  (let ((name (stmt-create-table-as-name stmt)))
+    (when (find-table db name)
+      (if (stmt-create-table-as-if-not-exists stmt)
+          (return-from exec-create-table-as
+            (make-exec-result :command-p t :tag "CREATE TABLE"))
+          (error 'sql-runtime-error :code "42P07"
+                 :message (format nil "table ~A already exists" name))))
+    (multiple-value-bind (qcols qrows)
+        (exec-select (stmt-create-table-as-query stmt) db params nil)
+      (let ((n (length qcols))
+            (infos nil)
+            (seen (make-hash-table :test 'equal)))
+        (when (zerop n)
+          (error 'sql-unsupported-error
+                 :message "CREATE TABLE ... AS SELECT needs at least one output column"))
+        (dotimes (i n)
+          (let ((cn (aref qcols i)))
+            (when (nth-value 1 (gethash cn seen))
+              (error 'sql-runtime-error :code "42701"
+                     :message (format nil "duplicate column name: ~A" cn)))
+            (setf (gethash cn seen) t)
+            (push (make-colinfo :name cn
+                                :type (ctas-column-type qrows i)
+                                :not-null nil
+                                :primary-key nil
+                                :unique nil
+                                :default nil)
+                  infos)))
+        (setf (gethash name (asql-db-tables db))
+              (make-asql-table :name name
+                               :columns (coerce (nreverse infos) 'vector)
+                               :rows (mapcar #'vec-copy qrows)))
+        (db-mark-schema-dirty db)
+        (make-exec-result :command-p t :tag "CREATE TABLE")))))
+
+(defun exec-alter-rename-table (db stmt)
+  "ALTER TABLE tbl RENAME TO new-name: rename the table in the catalog and
+repoint every index built over it."
+  (let ((old (stmt-alter-rename-table-table stmt))
+        (new (stmt-alter-rename-table-new-name stmt)))
+    (let ((tbl (require-table db old)))
+      (when (or (find-table db new)
+                (nth-value 1 (gethash new (asql-db-indexes db))))
+        (error 'sql-runtime-error :code "42P07"
+               :message (format nil "there is already another table or index with this name: ~A"
+                                new)))
+      (remhash old (asql-db-tables db))
+      (setf (asql-table-name tbl) new)
+      (setf (gethash new (asql-db-tables db)) tbl)
+      (let ((inames nil))
+        (maphash (lambda (k v)
+                   (when (string= (asql-index-table v) old) (push k inames)))
+                 (asql-db-indexes db))
+        (dolist (k inames)
+          (let ((ix (gethash k (asql-db-indexes db))))
+            ;; a fresh struct: transaction snapshots share the old one
+            (setf (gethash k (asql-db-indexes db))
+                  (make-asql-index :name (asql-index-name ix)
+                                   :table new
+                                   :columns (asql-index-columns ix)
+                                   :unique (asql-index-unique ix)
+                                   :entries (asql-index-entries ix))))))
+      (db-mark-schema-dirty db))
+    (make-exec-result :command-p t :tag "ALTER TABLE")))
+
+(defun exec-alter-rename-column (db stmt)
+  "ALTER TABLE tbl RENAME COLUMN old TO new: rename the column in the catalog
+and in every index whose column list names it."
+  (let* ((tname (stmt-alter-rename-column-table stmt))
+         (old (stmt-alter-rename-column-old-name stmt))
+         (new (stmt-alter-rename-column-new-name stmt))
+         (tbl (require-table db tname))
+         (cols (asql-table-columns tbl))
+         (n (length cols))
+         (pos nil))
+    (dotimes (i n)
+      (when (string= (colinfo-name (aref cols i)) old) (setq pos i)))
+    (unless pos
+      (error 'sql-runtime-error :code "42703"
+             :message (format nil "no such column: ~A" old)))
+    (dotimes (i n)
+      (when (string= (colinfo-name (aref cols i)) new)
+        (error 'sql-runtime-error :code "42701"
+               :message (format nil "duplicate column name: ~A" new))))
+    ;; install a fresh column vector (and a fresh COLINFO, since transaction
+    ;; snapshots share the old structs and must still see the old name)
+    (let ((newcols (make-array n))
+          (c (aref cols pos)))
+      (dotimes (i n) (setf (aref newcols i) (aref cols i)))
+      (setf (aref newcols pos)
+            (make-colinfo :name new
+                          :type (colinfo-type c)
+                          :not-null (colinfo-not-null c)
+                          :primary-key (colinfo-primary-key c)
+                          :unique (colinfo-unique c)
+                          :default (colinfo-default c)))
+      (setf (asql-table-columns tbl) newcols))
+    ;; repoint every index over TBL that names OLD (fresh structs again)
+    (let ((inames nil))
+      (maphash (lambda (k v)
+                 (when (and (string= (asql-index-table v) tname)
+                            (member old (asql-index-columns v) :test #'string=))
+                   (push k inames)))
+               (asql-db-indexes db))
+      (dolist (k inames)
+        (let ((ix (gethash k (asql-db-indexes db))))
+          (setf (gethash k (asql-db-indexes db))
+                (make-asql-index :name (asql-index-name ix)
+                                 :table (asql-index-table ix)
+                                 :columns (substitute new old (asql-index-columns ix)
+                                                      :test #'string=)
+                                 :unique (asql-index-unique ix)
+                                 :entries (asql-index-entries ix))))))
+    (db-mark-schema-dirty db)
+    (make-exec-result :command-p t :tag "ALTER TABLE")))
 
 (defun exec-drop-table (db stmt)
   (let ((name (stmt-drop-table-name stmt)))
@@ -1343,7 +1479,10 @@ through the shared database so the whole server keeps one durable baseline."
       ((stmt-update-p stmt) (exec-update db stmt pv))
       ((stmt-delete-p stmt) (exec-delete db stmt pv))
       ((stmt-create-table-p stmt) (exec-create-table db stmt))
+      ((stmt-create-table-as-p stmt) (exec-create-table-as db stmt pv))
       ((stmt-alter-add-p stmt) (exec-alter-add-column db stmt))
+      ((stmt-alter-rename-table-p stmt) (exec-alter-rename-table db stmt))
+      ((stmt-alter-rename-column-p stmt) (exec-alter-rename-column db stmt))
       ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
       ((stmt-create-index-p stmt) (exec-create-index db stmt))
       ((stmt-drop-index-p stmt) (exec-drop-index db stmt))

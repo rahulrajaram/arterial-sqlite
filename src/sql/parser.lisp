@@ -427,20 +427,26 @@ carry ORDER BY / LIMIT at its outermost level)."
     (do ((jtype (parse-join-type) (parse-join-type)))
         ((null jtype) left)
       (let* ((right (parse-table-factor))
-             (on (when (accept-kw "on") (parse-expr))))
-        (when (kw-p (peek) "using")
-          (unsupported "JOIN ... USING is not supported"))
-        (setq left (make-join-ref :type jtype :left left :right right :on on))))))
+             (on nil)
+             (using nil))
+        (cond
+          ((accept-kw "on") (setq on (parse-expr)))
+          ((accept-kw "using")
+           (expect-punct "(")
+           (setq using (parse-name-list))
+           (expect-punct ")")))
+        (setq left (make-join-ref :type jtype :left left :right right
+                                  :on on :using using))))))
 
 (defun parse-join-type ()
-  "Consume a join introducer; return :inner, :left, :cross or NIL."
+  "Consume a join introducer; return :inner, :left, :right, :full, :cross or NIL."
   (cond
     ((accept-kw "cross") (expect-kw "join") :cross)
     ((accept-kw "natural") (unsupported "NATURAL JOIN is not supported"))
     ((accept-kw "inner") (expect-kw "join") :inner)
     ((accept-kw "left") (accept-kw "outer") (expect-kw "join") :left)
-    ((accept-kw "right") (unsupported "RIGHT JOIN is not supported"))
-    ((accept-kw "full") (unsupported "FULL OUTER JOIN is not supported"))
+    ((accept-kw "right") (accept-kw "outer") (expect-kw "join") :right)
+    ((accept-kw "full") (accept-kw "outer") (expect-kw "join") :full)
     ((accept-kw "join") :inner)
     (t nil)))
 
@@ -597,8 +603,11 @@ carry ORDER BY / LIMIT at its outermost level)."
         (mark-pk nil)
         (mark-unique nil))
     (setq name (parse-name "table name"))
-    (when (kw-p (peek) "as")
-      (unsupported "CREATE TABLE ... AS SELECT is not supported"))
+    (when (accept-kw "as")
+      ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
+      (return-from parse-create-table
+        (make-stmt-create-table-as :name name :if-not-exists ine
+                                   :query (parse-select))))
     (expect-punct "(")
     (do ((more t))
         ((not more))
@@ -679,11 +688,20 @@ carry ORDER BY / LIMIT at its outermost level)."
       ((accept-kw "add")
        (accept-kw "column")
        (make-stmt-alter-add :table table :col (parse-col-def)))
-      ((kw-p (peek) "rename")
-       (unsupported "ALTER TABLE ... RENAME is not supported"))
+      ((accept-kw "rename")
+       (cond
+         ((accept-kw "to")
+          (make-stmt-alter-rename-table :table table
+                                        :new-name (parse-name "new table name")))
+         ((accept-kw "column")
+          (let ((old (parse-name "column name")))
+            (expect-kw "to")
+            (make-stmt-alter-rename-column :table table :old-name old
+                                           :new-name (parse-name "new column name"))))
+         (t (syntax-err "expected TO or COLUMN after ALTER TABLE ... RENAME"))))
       ((kw-p (peek) "drop")
        (unsupported "ALTER TABLE ... DROP COLUMN is not supported"))
-      (t (syntax-err "expected ADD COLUMN after ALTER TABLE")))))
+      (t (syntax-err "expected ADD COLUMN or RENAME after ALTER TABLE")))))
 
 (defun parse-drop ()
   (expect-kw "drop")

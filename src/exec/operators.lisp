@@ -61,15 +61,30 @@
     (dotimes (i n nil)
       (when (string= (aref names i) name) (return i)))))
 
+(defparameter *using-group-alias*
+  "$using"
+  "Alias of the synthetic column group holding the merged columns of
+JOIN ... USING.  It is not a legal SQL identifier, so no user table can collide
+with it; a qualified reference can therefore never address the merged values.")
+
 (defun frame-lookup (frame table name)
-  "Return (GROUP . INDEX) for TABLE.NAME in FRAME, or NIL."
-  (let ((matches nil))
+  "Return (GROUP . INDEX) for TABLE.NAME in FRAME, or NIL.
+An unqualified name first resolves to the JOIN ... USING merged column, which
+holds COALESCE(left.c, right.c) as SQLite requires."
+  (let ((matches nil)
+        (merged nil))
     (dolist (g (rowframe-groups frame))
       (when (or (null table)
                 (and (colgroup-alias g) (string= (colgroup-alias g) table)))
         (let ((i (group-find-name g name)))
-          (when i (push (cons g i) matches)))))
-    (cond ((null matches) nil)
+          (when i
+            (if (and (null table)
+                     (stringp (colgroup-alias g))
+                     (string= (colgroup-alias g) *using-group-alias*))
+                (setq merged (cons g i))
+                (push (cons g i) matches))))))
+    (cond (merged merged)
+          ((null matches) nil)
           ((null (cdr matches))
            (car matches))
           ((null table)
@@ -579,16 +594,26 @@ wrapper cons at all; multi-key joins hash the list of value keys."
             (push (sql-value-key v) vals)))
         (values (nreverse vals) t))))
 
-(defun hash-join-rows (lrows rrows keys residual groups outers db params jtype rwidth)
-  "Hash equi-join of LROWS and RROWS on KEYS; RESIDUAL conjuncts re-checked."
-  (let* ((ht (make-hash-table :test 'equal :size (max 16 (length rrows))))
+(defun hash-join-rows (lrows rrows keys residual groups outers db params jtype
+                       lwidth rwidth)
+  "Hash equi-join of LROWS and RROWS on KEYS; RESIDUAL conjuncts re-checked.
+JTYPE is :inner, :left, :right or :full.  Rows of the preserved side that find
+no partner are emitted NULL-padded on the other side, exactly like the
+nested-loop join."
+  (let* ((nr (length rrows))
+         (rrowv (coerce rrows 'vector))
+         (rmatched (make-array nr :initial-element nil))
+         (ht (make-hash-table :test 'equal :size (max 16 nr)))
+         (null-left (make-null-vector lwidth))
          (null-right (make-null-vector rwidth))
          (residual-expr (when residual (make-and-list residual)))
          (acc nil))
-    ;; build side: the right source (buckets kept in reverse, fixed up below)
-    (dolist (rr rrows)
-      (multiple-value-bind (k ok) (join-key rr keys nil)
-        (when ok (push rr (gethash k ht)))))
+    ;; build side: the right rows, bucketed by key (a row with a NULL key is
+    ;; never bucketed: NULL = NULL is unknown, so it can never join)
+    (dotimes (i nr)
+      (let ((rr (aref rrowv i)))
+        (multiple-value-bind (k ok) (join-key rr keys nil)
+          (when ok (push (cons i rr) (gethash k ht))))))
     ;; restore right-source order inside each bucket (never mutate during maphash)
     (let ((bkeys nil))
       (maphash (lambda (k v) (declare (ignore v)) (push k bkeys)) ht)
@@ -599,18 +624,126 @@ wrapper cons at all; multi-key joins hash the list of value keys."
       (let ((matched nil))
         (multiple-value-bind (k ok) (join-key lr keys t)
           (when ok
-            (dolist (rr (gethash k ht))
-              (let ((combined (concat-rows lr rr)))
+            (dolist (pair (gethash k ht))
+              (let ((combined (concat-rows lr (cdr pair))))
                 (when (or (null residual-expr)
                           (sql-truthy-p
                            (eval-expr residual-expr
                                       (make-ectx :frame (row->frame groups combined)
                                                  :outers outers :db db :params params))))
                   (setq matched t)
+                  (setf (aref rmatched (car pair)) t)
                   (push combined acc))))))
-        (when (and (eq jtype :left) (not matched))
+        (when (and (member jtype '(:left :full)) (not matched))
           (push (concat-rows lr null-right) acc))))
+    ;; unmatched right rows, in right-source order (RIGHT / FULL joins)
+    (when (member jtype '(:right :full))
+      (dotimes (i nr)
+        (unless (aref rmatched i)
+          (push (concat-rows null-left (aref rrowv i)) acc))))
     (nreverse acc)))
+
+(defun nested-loop-join (lrows rrows on groups outers db params jtype
+                         lwidth rwidth)
+  "Nested-loop join of LROWS and RROWS testing ON on the combined row.
+Handles inner and outer joins whose ON clause is not an equi-join."
+  (let* ((nr (length rrows))
+         (rrowv (coerce rrows 'vector))
+         (rmatched (make-array nr :initial-element nil))
+         (null-left (make-null-vector lwidth))
+         (null-right (make-null-vector rwidth))
+         (acc nil))
+    (dolist (lr lrows)
+      (let ((matched nil))
+        (dotimes (i nr)
+          (let* ((combined (concat-rows lr (aref rrowv i))))
+            (when (or (null on)
+                      (sql-truthy-p
+                       (eval-expr on (make-ectx :frame (row->frame groups combined)
+                                                :outers outers :db db :params params))))
+              (setq matched t)
+              (setf (aref rmatched i) t)
+              (push combined acc))))
+        (when (and (member jtype '(:left :full)) (not matched))
+          (push (concat-rows lr null-right) acc))))
+    (when (member jtype '(:right :full))
+      (dotimes (i nr)
+        (unless (aref rmatched i)
+          (push (concat-rows null-left (aref rrowv i)) acc))))
+    (nreverse acc)))
+
+;;; --- JOIN ... USING ------------------------------------------------------
+;;;
+;;; USING (c1, c2, ...) is shorthand for the join condition
+;;; `left.c1 = right.c1 AND ...' (NULL never matches NULL, like SQLite).  It
+;;; also merges the joined columns: an unqualified reference to c1 in the
+;;; enclosing query reads COALESCE(left.c1, right.c1), which is why a
+;;; RIGHT JOIN ... USING (k) reports the right row's k when the left side was
+;;; NULL-padded.  The merged values live in one synthetic column group whose
+;;; alias (*USING-GROUP-ALIAS*) no SQL identifier can name, so qualified
+;;; references still address the two original copies.
+
+(defun using-group-p (g)
+  "True when G (an rsource group entry) is a JOIN ... USING merged group."
+  (and (consp g)
+       (stringp (car g))
+       (string= (car g) *using-group-alias*)))
+
+(defun rsource-column-position (groups name)
+  "Absolute column position of NAME inside the rows described by GROUPS.
+A merged USING column wins over the per-table copies.  Returns (values POS T),
+or (values NIL NIL) when NAME is not present exactly once."
+  (let ((pos 0)
+        (merged nil)
+        (matches 0)
+        (hit nil))
+    (dolist (g groups)
+      (let* ((names (cdr g))
+             (n (length names))
+             (found nil))
+        (dotimes (k n)
+          (when (string= (aref names k) name) (setq found k) (return)))
+        (when found
+          (if (using-group-p g)
+              (setq merged (+ pos found))
+              (progn (incf matches)
+                     (when (= matches 1) (setq hit (+ pos found)))))))
+      (incf pos (length (cdr g))))
+    (cond (merged (values merged t))
+          ((= matches 1) (values hit t))
+          (t (values nil nil)))))
+
+(defun using-join-keys (l r using)
+  "Equi-join key positions (LEFT-POS . RIGHT-POS) for JOIN ... USING (USING)."
+  (let ((keys nil))
+    (dolist (c using (nreverse keys))
+      (multiple-value-bind (lp lok) (rsource-column-position (rsource-groups l) c)
+        (multiple-value-bind (rp rok) (rsource-column-position (rsource-groups r) c)
+          (unless (and lok rok)
+            (error 'sql-runtime-error :code "42703"
+                   :message (format nil "cannot join using column ~A - column not present in both tables"
+                                    c)))
+          (push (cons lp rp) keys))))))
+
+(defun add-using-group (rows lwidth lgroups rgroups using keys)
+  "Extend joined ROWS with the COALESCE values of the USING columns.
+KEYS are the (LEFT-POS . RIGHT-POS) column positions of USING.  Returns
+(values NEW-ROWS NEW-GROUPS), NEW-GROUPS being LGROUPS and RGROUPS followed by
+the synthetic merged column group."
+  (let ((names (coerce using 'vector))
+        (n (length using))
+        (positions (coerce keys 'vector))
+        (new-rows nil))
+    (dolist (row rows)
+      (let ((merged (make-array n)))
+        (dotimes (i n)
+          (let* ((lv (aref row (car (aref positions i))))
+                 (rv (aref row (+ lwidth (cdr (aref positions i))))))
+            (setf (aref merged i) (if (sql-null-p lv) rv lv))))
+        (push (concat-rows row merged) new-rows)))
+    (values (nreverse new-rows)
+            (append lgroups rgroups
+                    (list (cons *using-group-alias* names))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; pg_catalog: minimal PostgreSQL introspection tables
@@ -713,43 +846,50 @@ wrapper cons at all; multi-key joins hash the list of value keys."
      (let* ((l (build-from (join-ref-left ref) db params outers))
             (r (build-from (join-ref-right ref) db params outers))
             (jtype (join-ref-type ref))
-            (groups (append (rsource-groups l) (rsource-groups r)))
+            (using (join-ref-using ref))
+            (lgroups (rsource-groups l))
+            (rgroups (rsource-groups r))
+            (groups (append lgroups rgroups))
             (lrows (rsource-rows l))
             (rrows (rsource-rows r))
+            (lwidth (rsource-width l))
+            (rwidth (rsource-width r))
             (on (join-ref-on ref))
-            (acc nil))
+            (keys nil)
+            (residual nil)
+            (plan nil)
+            (rows nil))
        (cond
          ((eq jtype :cross)
-          (dolist (lr lrows)
-            (dolist (rr rrows)
-              (push (concat-rows lr rr) acc))))
+          (let ((acc nil))
+            (dolist (lr lrows)
+              (dolist (rr rrows)
+                (push (concat-rows lr rr) acc)))
+            (setq rows (nreverse acc))))
          (t
-          (let* ((lwidth (rsource-width l))
-                 (rwidth (rsource-width r))
-                 (plan (when on
+          ;; USING supplies the equi-join keys directly; otherwise try to pull
+          ;; hashable key pairs out of the ON clause
+          (when using
+            (setq keys (using-join-keys l r using)))
+          (unless keys
+            (setq plan (when on
                          (analyze-join-on on groups
                                           (combined-group-offsets groups)
-                                          lwidth))))
-            (if plan
-                ;; hash equi-join: bucket the right side, probe with the left
-                (dolist (row (hash-join-rows lrows rrows (car plan) (cadr plan)
-                                             groups outers db params jtype rwidth))
-                  (push row acc))
-                ;; nested-loop fallback for non-equi / complex ON predicates
-                (let ((null-right (make-null-vector rwidth)))
-                  (dolist (lr lrows)
-                    (let ((matched nil))
-                      (dolist (rr rrows)
-                        (let ((combined (concat-rows lr rr)))
-                          (when (or (null on)
-                                    (sql-truthy-p
-                                     (eval-expr on (make-ectx :frame (row->frame groups combined)
-                                                              :outers outers :db db :params params))))
-                            (setq matched t)
-                            (push combined acc))))
-                      (when (and (eq jtype :left) (not matched))
-                        (push (concat-rows lr null-right) acc)))))))))
-       (make-rsource :groups groups :rows (nreverse acc))))
+                                          lwidth))
+                  keys (car plan)
+                  residual (cadr plan)))
+          (setq rows (if keys
+                         ;; hash equi-join: bucket the right side, probe the left
+                         (hash-join-rows lrows rrows keys residual groups
+                                         outers db params jtype lwidth rwidth)
+                         ;; nested-loop fallback for non-equi / complex ON predicates
+                         (nested-loop-join lrows rrows on groups outers db params
+                                           jtype lwidth rwidth)))
+          ;; a USING join also merges the joined columns for unqualified lookups
+          (when using
+            (multiple-value-setq (rows groups)
+              (add-using-group rows lwidth lgroups rgroups using keys)))))
+       (make-rsource :groups groups :rows rows)))
     (t (error 'sql-unsupported-error
               :message (format nil "unsupported FROM item ~S" ref)))))
 
@@ -764,21 +904,52 @@ wrapper cons at all; multi-key joins hash the list of value keys."
               ((func-expr-p e) (func-expr-name e))
               (t "expr")))))
 
+(defun collect-using-merged (groups)
+  "Hash table NAME -> (GROUP-INDEX . COLUMN-INDEX) of the JOIN ... USING
+merged columns in GROUPS (later merges shadow earlier ones)."
+  (let ((ht (make-hash-table :test 'equal))
+        (gi 0))
+    (dolist (g groups ht)
+      (when (using-group-p g)
+        (let ((names (cdr g)))
+          (dotimes (ci (length names))
+            (setf (gethash (aref names ci) ht) (cons gi ci)))))
+      (incf gi))))
+
 (defun expand-projection (items groups)
-  "Expand `*` / `t.*` items.  Returns an alist of (EXPR . OUTPUT-NAME)."
-  (let ((out nil))
+  "Expand `*` / `t.*` items.  Returns an alist of (EXPR . OUTPUT-NAME).
+An unqualified `*` reports each JOIN ... USING merged column once, with the
+merged COALESCE value, at the position of its first copy (like SQLite)."
+  (let ((out nil)
+        (merged (collect-using-merged groups)))
     (dolist (it items (nreverse out))
       (let ((e (select-item-expr it)))
         (if (star-expr-p e)
             (let ((tbl (star-expr-table e))
+                  (emitted (make-hash-table :test 'equal))
                   (gidx 0))
               (dolist (g groups)
-                (when (or (null tbl) (and (car g) (string= (car g) tbl)))
-                  (let* ((names (cdr g))
-                         (n (length names)))
-                    (dotimes (i n)
-                      (push (cons (make-colref-node :gi gidx :ci i) (aref names i)) out))))
-                (incf gidx)))
+                (let* ((names (cdr g))
+                       (n (length names)))
+                  (unless (and (null tbl) (using-group-p g))
+                    (when (or (null tbl)
+                              (and (car g) (string= (car g) tbl)))
+                      (dotimes (i n)
+                        (let ((nm (aref names i)))
+                          (multiple-value-bind (mpm mergep)
+                              (if tbl (values nil nil) (gethash nm merged))
+                            (cond
+                              ((and mergep (nth-value 1 (gethash nm emitted))) nil)
+                              (mergep
+                               (setf (gethash nm emitted) t)
+                               (push (cons (make-colref-node :gi (car mpm)
+                                                             :ci (cdr mpm))
+                                           nm)
+                                     out))
+                              (t
+                               (push (cons (make-colref-node :gi gidx :ci i) nm)
+                                     out))))))))
+                  (incf gidx))))
             (push (cons e (select-item-outname it)) out))))))
 
 ;;;; ---------------------------------------------------------------------------

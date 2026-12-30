@@ -36,7 +36,10 @@
 ;; name of a "schema.table" reference (e.g. "pg_catalog").
 (defstruct table-ref name alias schema)
 (defstruct subquery-ref query alias)
-(defstruct join-ref type left right on)        ; type: :inner :left :cross
+;; TYPE is :inner, :left, :right, :full or :cross.  A join carries either an ON
+;; expression (ON) or, for `JOIN ... USING (c1, c2)', the list of USING column
+;; names (USING); the two are mutually exclusive.
+(defstruct join-ref type left right on using)
 (defstruct col-def name type not-null primary-key unique default)
 
 ;;;; ---------------------------------------------------------------------------
@@ -61,6 +64,16 @@
 (defstruct stmt-delete table alias where)
 
 (defstruct stmt-create-table name columns if-not-exists)
+
+;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ... : the column definitions come
+;; from the query's output columns and every returned row is inserted.
+(defstruct stmt-create-table-as name if-not-exists query)
+
+;; ALTER TABLE tbl RENAME TO new-name
+(defstruct stmt-alter-rename-table table new-name)
+
+;; ALTER TABLE tbl RENAME COLUMN old-name TO new-name
+(defstruct stmt-alter-rename-column table old-name new-name)
 
 (defstruct stmt-drop-table name if-exists)
 
@@ -99,7 +112,9 @@
   "True when X is any statement AST node."
   (or (stmt-select-p x) (stmt-setop-p x) (stmt-alter-add-p x)
       (stmt-insert-p x) (stmt-update-p x) (stmt-delete-p x)
-      (stmt-create-table-p x) (stmt-drop-table-p x) (stmt-create-index-p x)
+      (stmt-create-table-p x) (stmt-create-table-as-p x)
+      (stmt-alter-rename-table-p x) (stmt-alter-rename-column-p x)
+      (stmt-drop-table-p x) (stmt-create-index-p x)
       (stmt-drop-index-p x) (stmt-begin-p x) (stmt-commit-p x)
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
       (stmt-release-p x) (stmt-set-p x) (stmt-show-p x) (stmt-reset-p x)))

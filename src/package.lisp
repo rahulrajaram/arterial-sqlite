@@ -80,7 +80,7 @@
    #:subquery-ref #:make-subquery-ref #:subquery-ref-p
    #:subquery-ref-query #:subquery-ref-alias
    #:join-ref #:make-join-ref #:join-ref-p
-   #:join-ref-type #:join-ref-left #:join-ref-right #:join-ref-on
+   #:join-ref-type #:join-ref-left #:join-ref-right #:join-ref-on #:join-ref-using
    #:col-def #:make-col-def #:col-def-p
    #:col-def-name #:col-def-type #:col-def-not-null
    #:col-def-primary-key #:col-def-unique #:col-def-default
@@ -103,6 +103,15 @@
    #:stmt-delete-table #:stmt-delete-alias #:stmt-delete-where
    #:stmt-create-table #:make-stmt-create-table #:stmt-create-table-p
    #:stmt-create-table-name #:stmt-create-table-columns #:stmt-create-table-if-not-exists
+   #:stmt-create-table-as #:make-stmt-create-table-as #:stmt-create-table-as-p
+   #:stmt-create-table-as-name #:stmt-create-table-as-if-not-exists
+   #:stmt-create-table-as-query
+   #:stmt-alter-rename-table #:make-stmt-alter-rename-table
+   #:stmt-alter-rename-table-p #:stmt-alter-rename-table-table
+   #:stmt-alter-rename-table-new-name
+   #:stmt-alter-rename-column #:make-stmt-alter-rename-column
+   #:stmt-alter-rename-column-p #:stmt-alter-rename-column-table
+   #:stmt-alter-rename-column-old-name #:stmt-alter-rename-column-new-name
    #:stmt-drop-table #:make-stmt-drop-table #:stmt-drop-table-p
    #:stmt-drop-table-name #:stmt-drop-table-if-exists
    #:stmt-create-index #:make-stmt-create-index #:stmt-create-index-p
