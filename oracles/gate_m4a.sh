@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-ARTERIAL="${ARTERIAL:-/tmp/arterial-c51/arterial}"
+ARTERIAL="${ARTERIAL:-/tmp/arterial-c52/arterial}"
 export ASQL_ROOT="$REPO"
 env -u ASQL_MODE timeout 30 "$ARTERIAL" eval -p '
 (load "'"$REPO"'/load.lisp")

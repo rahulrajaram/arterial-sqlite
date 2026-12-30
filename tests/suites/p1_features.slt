@@ -1,0 +1,168 @@
+# P1 SQL feature fullness suite — verified differentially against Python sqlite3.
+
+statement ok
+CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT NOT NULL, dept TEXT, salary INTEGER)
+
+statement ok
+INSERT INTO emp (id, name, dept, salary) VALUES (1, 'alice', 'eng', 120), (2, 'bob', 'eng', 100), (3, 'carol', 'sales', 90), (4, 'dave', 'sales', 110), (5, 'eve', NULL, 80)
+
+# --- Set operations: UNION, UNION ALL, INTERSECT, EXCEPT ---
+query T nosort
+SELECT dept FROM emp WHERE salary >= 100 UNION SELECT dept FROM emp WHERE salary <= 90 ORDER BY 1 ASC
+----
+NULL
+eng
+sales
+
+query T nosort
+SELECT dept FROM emp WHERE salary >= 100 UNION ALL SELECT dept FROM emp WHERE salary <= 90 ORDER BY 1 ASC
+----
+NULL
+eng
+eng
+sales
+sales
+
+query T nosort
+SELECT dept FROM emp WHERE salary >= 100 INTERSECT SELECT dept FROM emp WHERE salary <= 105 ORDER BY 1 ASC
+----
+eng
+sales
+
+query T nosort
+SELECT dept FROM emp WHERE salary >= 100 EXCEPT SELECT dept FROM emp WHERE dept = 'eng' ORDER BY 1 ASC
+----
+sales
+
+# --- ALTER TABLE ADD COLUMN ---
+statement ok
+ALTER TABLE emp ADD COLUMN bonus INTEGER DEFAULT 5
+
+query II nosort
+SELECT id, bonus FROM emp ORDER BY id ASC
+----
+1
+5
+2
+5
+3
+5
+4
+5
+5
+5
+
+statement ok
+INSERT INTO emp (id, name, dept, salary, bonus) VALUES (6, 'frank', 'ops', 95, 10)
+
+query I nosort
+SELECT SUM(bonus) FROM emp
+
+# --- Scalar functions ---
+query T nosort
+SELECT SUBSTR('arterial-sql', 1, 8)
+
+query T nosort
+SELECT SUBSTR('arterial-sql', 10)
+
+query T nosort
+SELECT TRIM('  hi  ')
+
+query T nosort
+SELECT LTRIM('  hi  ')
+
+query T nosort
+SELECT RTRIM('  hi  ')
+
+query T nosort
+SELECT REPLACE('foo-bar-foo', 'foo', 'baz')
+
+query I nosort
+SELECT INSTR('arterial', 'ter')
+
+query I nosort
+SELECT INSTR('arterial', 'zzz')
+
+query T nosort
+SELECT TYPEOF(42)
+
+query T nosort
+SELECT TYPEOF(3.5)
+
+query T nosort
+SELECT TYPEOF('hi')
+
+query T nosort
+SELECT TYPEOF(NULL)
+
+query R nosort
+SELECT ROUND(3.14159, 2)
+
+query I nosort
+SELECT IFNULL(NULL, 99)
+
+query I nosort
+SELECT IFNULL(7, 99)
+
+# --- ORDER BY expressions and GROUP BY positional/expressions ---
+query TI nosort
+SELECT name, salary + bonus AS total FROM emp ORDER BY salary + bonus DESC, name ASC LIMIT 3
+----
+alice
+125
+dave
+115
+bob
+105
+
+query TI nosort
+SELECT dept, COUNT(*) FROM emp WHERE dept IS NOT NULL GROUP BY 1 ORDER BY 1 ASC
+----
+eng
+2
+ops
+1
+sales
+2
+
+query II nosort
+SELECT (salary >= 100) AS high_earner, COUNT(*) FROM emp GROUP BY (salary >= 100) ORDER BY 1 ASC
+----
+0
+3
+1
+3
+
+# --- CAST edge cases ---
+query I nosort
+SELECT CAST('42' AS INTEGER) + 8
+
+query R nosort
+SELECT CAST(7 AS REAL) / 2
+
+query T nosort
+SELECT CAST(123 AS TEXT) || '!'
+
+# --- Subquery edge cases ---
+query T nosort
+SELECT name FROM emp WHERE salary > (SELECT AVG(salary) FROM emp) ORDER BY name ASC
+----
+alice
+bob
+dave
+
+query I nosort
+SELECT COUNT(*) FROM emp WHERE bonus IS NOT NULL AND id IN (1, 3, 5)
+
+# --- Multi-column DISTINCT & ORDER BY NULLS ---
+query TI nosort
+SELECT DISTINCT dept, bonus FROM emp ORDER BY dept ASC, bonus ASC
+----
+NULL
+5
+eng
+5
+ops
+10
+sales
+5
