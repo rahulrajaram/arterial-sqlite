@@ -163,9 +163,12 @@ killing the process."
   ;;;; Per-connection database view
   ;;;; -------------------------------------------------------------------------
   ;;;
-  ;;; The catalog/storage is shared between connections, but each connection
-  ;;; keeps its own transaction flags (tx-active/tx-snapshot/savepoints) so
-  ;;; 16 clients can sit inside BEGIN ... COMMIT concurrently.
+  ;;; The committed catalog/storage is shared between connections.  Each
+  ;;; connection additionally owns its transaction state (tx-active, undo
+  ;;; snapshot, savepoints, replay log); while it is inside BEGIN ... COMMIT it
+  ;;; works on a private copy of the rows so uncommitted writes never leak to
+  ;;; another connection, and COMMIT merges its changes into the latest
+  ;;; committed catalog (see ASQL.EXEC::EXEC-COMMIT).
 
   (defvar *session-tx-seq* 0)
 
@@ -184,12 +187,25 @@ per-session range to keep them distinct in the write-ahead log."
         tm)))
 
   (defun make-session-db (shared)
+    "A per-connection view of SHARED.
+
+Outside a transaction the view shares SHARED's committed catalog directly, so
+autocommit statements are published at once.  BEGIN detaches the view onto a
+private copy of the rows (see ASQL.EXEC::DETACH-DB-VIEW) so the transaction's
+writes stay invisible to every other connection, ROLLBACK drops the copy, and
+COMMIT replays the recorded changes onto SHARED's latest committed catalog
+(see ASQL.EXEC::EXEC-COMMIT) before persisting once through SHARED."
     (let ((db (asql.exec::%make-asql-db
                :tables (asql.exec::asql-db-tables shared)
                :indexes (asql.exec::asql-db-indexes shared)
+               :dirty-tables (make-hash-table :test 'equal)
+               :dirty-indexes (make-hash-table :test 'equal)
+               :layout (make-hash-table :test 'equal)
+               :btree-roots (make-hash-table :test 'equal)
                :path (asql.exec::asql-db-path shared))))
       (setf (asql.exec::asql-db-pager db) (asql.exec::asql-db-pager shared)
             (asql.exec::asql-db-wal db) (asql.exec::asql-db-wal shared)
+            (asql.exec::asql-db-shared db) shared
             (asql.exec::asql-db-txm db)
             (make-session-tx-manager (asql.exec::asql-db-txm shared)))
       db))
@@ -201,26 +217,8 @@ per-session range to keep them distinct in the write-ahead log."
         (ignore-errors
           (setf (asql.exec::asql-db-tx-active sdb) nil
                 (asql.exec::asql-db-tx-snapshot sdb) nil
+                (asql.exec::asql-db-txlog sdb) nil
                 (asql.exec::asql-db-savepoints sdb) nil)))))
-
-  (defun resync-session-db (c shared)
-    "Keep a session sharing the catalog after ROLLBACK swapped its table map."
-    (let ((sdb (conn-sdb c)))
-      (when sdb
-        (let ((sh (asql.exec::asql-db-tables shared))
-              (st (asql.exec::asql-db-tables sdb)))
-          (unless (eq sh st)
-            (maphash (lambda (name rtable)
-                       (let ((stable (gethash name sh)))
-                         (when stable
-                           (setf (asql.exec::asql-table-rows stable)
-                                 (copy-list (asql.exec::asql-table-rows rtable))))))
-                     st)
-            (setf (asql.exec::asql-db-tables sdb) sh)))
-        (let ((si (asql.exec::asql-db-indexes shared))
-              (sti (asql.exec::asql-db-indexes sdb)))
-          (unless (eq si sti)
-            (setf (asql.exec::asql-db-indexes sdb) si))))))
 
   ;;;; -------------------------------------------------------------------------
   ;;;; Output buffering
@@ -332,7 +330,6 @@ per-session range to keep them distinct in the write-ahead log."
               (/= 0 (logand ev (logior +epoll-err+ +epoll-hup+))))
       (conn-read-loop c))
     (conn-drain-session-output c)
-    (resync-session-db c shared-db)
     (conn-flush c)
     (conn-update-epoll c epfd)
     (when (or (conn-eof c) (pg-closed-p (conn-sess c)))

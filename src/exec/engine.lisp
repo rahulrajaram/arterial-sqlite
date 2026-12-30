@@ -38,7 +38,10 @@
   (layout nil)                                  ; hash: table name -> (heap-first . heap-last) on disk
   (btree-roots nil)                             ; hash: index name -> B+tree root page on disk
   (persist-valid nil)                           ; T => LAYOUT/BTREE-ROOTS mirror the durable image
-  (settings nil))                               ; hash: session GUC name -> value (SET/SHOW/RESET)
+  (settings nil)                                ; hash: session GUC name -> value (SET/SHOW/RESET)
+  ;; --- multi-connection transaction isolation (pgwire sessions) -------------
+  (shared nil)                                  ; the committed DB this session view mirrors
+  (txlog nil))                                  ; reversed list of (stmt . params) since BEGIN
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Dirty tracking
@@ -50,21 +53,37 @@
 ;;; untouched heap/B+tree page alone.  The mark set is cleared once the commit
 ;;; that publishes it has succeeded.
 
+(defun db-isolated-p (db)
+  "T when DB is a session view holding its own private catalog copy."
+  (let ((shared (asql-db-shared db)))
+    (and shared (not (eq (asql-db-tables db) (asql-db-tables shared))))))
+
 (defun db-mark-table-dirty (db name)
   "Note that table NAME's rows changed since the last persist."
   (let ((ht (asql-db-dirty-tables db)))
     (when ht (setf (gethash name ht) t)))
+  ;; an autocommit write through a session view lands in the shared database,
+  ;; so the shared incremental baseline has to learn about it as well
+  (let* ((shared (asql-db-shared db))
+         (sht (and shared (not (db-isolated-p db)) (asql-db-dirty-tables shared))))
+    (when sht (setf (gethash name sht) t)))
   name)
 
 (defun db-mark-index-dirty (db name)
   "Note that index NAME must be rebuilt at the next persist."
   (let ((ht (asql-db-dirty-indexes db)))
     (when ht (setf (gethash name ht) t)))
+  (let* ((shared (asql-db-shared db))
+         (sht (and shared (not (db-isolated-p db)) (asql-db-dirty-indexes shared))))
+    (when sht (setf (gethash name sht) t)))
   name)
 
 (defun db-mark-schema-dirty (db)
   "Note a schema change: the next persist rebuilds the whole image."
   (setf (asql-db-schema-dirty db) t)
+  (let ((shared (asql-db-shared db)))
+    (when (and shared (not (db-isolated-p db)))
+      (setf (asql-db-schema-dirty shared) t)))
   db)
 
 (defun db-clear-dirty (db)
@@ -83,6 +102,118 @@
             (di (asql-db-dirty-indexes db)))
         (or (and dt (> (hash-table-count dt) 0))
             (and di (> (hash-table-count di) 0))))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Per-session transaction isolation (pgwire)
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; A pgwire connection works on a session view of the server's shared
+;;; database: normally the view shares the committed catalog directly (so
+;;; autocommit statements are visible to every other connection at once), but
+;;; BEGIN detaches it onto a private copy of the table rows (DETACH-DB-VIEW).
+;;; Inside the transaction only that private copy is read and written, so
+;;; uncommitted rows never leak to other connections and ROLLBACK simply drops
+;;; the copy.  Every data-changing statement of the transaction is recorded,
+;;; and COMMIT replays those statements against the *latest* committed catalog
+;;; (TX-REPLAY-INTO-SHARED) before re-attaching the view -- so concurrent
+;;; transactions touching disjoint rows never lose each other's updates.
+
+(defun clone-table-for-view (tbl)
+  "A fresh table struct sharing TBL's column defs and row vectors but owning
+its row list, so appends and deletes stay private to the clone."
+  (make-asql-table :name (asql-table-name tbl)
+                   :columns (asql-table-columns tbl)
+                   :rows (copy-list (asql-table-rows tbl))))
+
+(defun detach-db-view (db)
+  "Give the session view DB a private copy of the committed catalog so the
+transaction it is about to start stays invisible to every other session."
+  (let ((shared (asql-db-shared db)))
+    (when (and shared (not (db-isolated-p db)))
+      (let ((tables (make-hash-table :test 'equal))
+            (indexes (make-hash-table :test 'equal)))
+        (maphash (lambda (k v) (setf (gethash k tables) (clone-table-for-view v)))
+                 (asql-db-tables db))
+        (maphash (lambda (k v)
+                   (setf (gethash k indexes)
+                         (make-asql-index :name (asql-index-name v)
+                                          :table (asql-index-table v)
+                                          :columns (asql-index-columns v)
+                                          :unique (asql-index-unique v)
+                                          :entries (asql-index-entries v))))
+                 (asql-db-indexes db))
+        (setf (asql-db-tables db) tables
+              (asql-db-indexes db) indexes)
+        (db-clear-dirty db))))
+  (setf (asql-db-txlog db) nil)
+  (values))
+
+(defun attach-db-view (db)
+  "Drop DB's private working copy and re-point it at the shared committed
+catalog.  After this the session sees exactly the committed state."
+  (let ((shared (asql-db-shared db)))
+    (when shared
+      (setf (asql-db-tables db) (asql-db-tables shared)
+            (asql-db-indexes db) (asql-db-indexes shared))))
+  (setf (asql-db-txlog db) nil)
+  (db-clear-dirty db)
+  (values))
+
+(defun restore-snapshot-in-place (db snap)
+  "Restore DB's catalog from SNAP while keeping its tables/indexes hash objects,
+so views pointing at the shared database keep seeing it."
+  (let ((tables (asql-db-tables db))
+        (indexes (asql-db-indexes db))
+        (want nil)
+        (dead nil))
+    (dolist (p (snapshot-tables snap))
+      (push (car p) want)
+      (let ((tbl (gethash (car p) tables)))
+        (if tbl
+            (setf (asql-table-columns tbl) (asql-table-columns (cdr p))
+                  (asql-table-rows tbl) (copy-list (asql-table-rows (cdr p)))
+                  (asql-table-col-hash tbl) nil)
+            (setf (gethash (car p) tables)
+                  (make-asql-table :name (asql-table-name (cdr p))
+                                   :columns (asql-table-columns (cdr p))
+                                   :rows (copy-list (asql-table-rows (cdr p))))))))
+    (maphash (lambda (k v) (declare (ignore v))
+               (unless (member k want :test #'equal) (push k dead)))
+             tables)
+    (dolist (k dead) (remhash k tables))
+    (let ((want-i nil)
+          (dead-i nil))
+      (maphash (lambda (k v)
+                 (setf (gethash k indexes) v)
+                 (push k want-i))
+               (snapshot-indexes snap))
+      (maphash (lambda (k v) (declare (ignore v))
+                 (unless (member k want-i :test #'equal) (push k dead-i)))
+               indexes)
+      (dolist (k dead-i) (remhash k indexes))))
+  (values))
+
+(defun tx-replayable-p (stmt)
+  "T when STMT changes the catalog or the data and must therefore be replayed
+into the shared database when an isolated transaction commits."
+  (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)
+      (stmt-create-table-p stmt) (stmt-drop-table-p stmt)
+      (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
+      (stmt-alter-add-p stmt)))
+
+(defun tx-log-record (db stmt params)
+  "Record one data-changing statement of DB's open transaction for replay."
+  (when (and (db-isolated-p db) (asql-db-tx-active db) (tx-replayable-p stmt))
+    (push (cons stmt params) (asql-db-txlog db)))
+  (values))
+
+(defun tx-log-truncate (db n)
+  "Forget every recorded statement after the first N of the open transaction."
+  (let* ((log (asql-db-txlog db))
+         (len (length log)))
+    (when (and log (> len n))
+      (setf (asql-db-txlog db) (nthcdr (- len n) log))))
+  (values))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Open / close
@@ -545,11 +676,30 @@ SQLite."
   (when (asql-db-tx-active db)
     (error 'sql-runtime-error :code "25001"
            :message "cannot start a transaction within a transaction"))
+  ;; a pgwire session works on its own copy of the committed catalog from here
+  ;; on, so nothing it writes is visible to another connection before COMMIT
+  (detach-db-view db)
   (setf (asql-db-tx-active db) t
         (asql-db-tx-snapshot db) (take-snapshot db)
         (asql-db-savepoints db) nil)
   (begin-tx (asql-db-txm db))
   (make-exec-result :command-p t :tag "BEGIN"))
+
+(defun tx-replay-into-shared (db shared)
+  "Replay the statements DB recorded during its isolated transaction against
+SHARED's latest committed catalog.  SHARED is restored (without replacing its
+hash tables, so other sessions keep sharing it) when any statement fails, so a
+refused COMMIT publishes nothing at all."
+  (let ((log (nreverse (asql-db-txlog db))))
+    (when log
+      (let ((snap (take-snapshot shared)))
+        (handler-case
+            (dolist (entry log)
+              (exec-statement-1 shared (car entry) (cdr entry)))
+          (error (e)
+            (ignore-errors (restore-snapshot-in-place shared snap))
+            (error e))))))
+  (values))
 
 (defun exec-commit (db)
   (unless (asql-db-tx-active db)
@@ -560,6 +710,18 @@ SQLite."
   (setf (asql-db-tx-active db) nil
         (asql-db-tx-snapshot db) nil
         (asql-db-savepoints db) nil)
+  (let ((shared (asql-db-shared db)))
+    (when shared
+      ;; 1. the session's own transaction manager staged no pages: close it
+      (when (asql-db-txm db)
+        (commit-tx (asql-db-txm db)))
+      ;; 2. merge the session's changes into the latest committed catalog
+      (let ((failure nil))
+        (handler-case (tx-replay-into-shared db shared)
+          (error (e) (setq failure e)))
+        ;; 3. either way the session rejoins the shared committed catalog
+        (attach-db-view db)
+        (when failure (error failure)))))
   (make-exec-result :command-p t :tag "COMMIT"))
 
 (defun exec-rollback (db)
@@ -573,14 +735,20 @@ SQLite."
   (setf (asql-db-tx-active db) nil
         (asql-db-tx-snapshot db) nil
         (asql-db-savepoints db) nil)
+  ;; throw the private working copy away: the session sees committed rows again
+  (attach-db-view db)
   (make-exec-result :command-p t :tag "ROLLBACK"))
 
 (defun exec-savepoint (db name)
   (unless (asql-db-tx-active db)
+    (detach-db-view db)
     (setf (asql-db-tx-active db) t
           (asql-db-tx-snapshot db) (take-snapshot db)))
   (savepoint-tx (asql-db-txm db) name)
-  (push (cons name (take-snapshot db)) (asql-db-savepoints db))
+  ;; the savepoint also remembers how many statements had been recorded, so a
+  ;; ROLLBACK TO never replays a statement that was rolled back
+  (push (list name (take-snapshot db) (length (asql-db-txlog db)))
+        (asql-db-savepoints db))
   (make-exec-result :command-p t :tag "SAVEPOINT"))
 
 (defun find-savepoint (db name)
@@ -603,7 +771,8 @@ SQLite."
       (error 'sql-runtime-error :code "3B001"
              :message (format nil "no such savepoint: ~A" name)))
     (rollback-to-savepoint-tx (asql-db-txm db) name)
-    (restore-snapshot db (cdr sp))
+    (restore-snapshot db (second sp))
+    (tx-log-truncate db (third sp))
     ;; discard savepoints created after SP, keep SP itself
     (setf (asql-db-savepoints db)
           (member name (asql-db-savepoints db) :key #'car :test #'string=)))
@@ -992,11 +1161,18 @@ baseline, so a reopened database keeps them untouched until they change."
 (defun maybe-persist (db)
   "Publish the in-memory state when the database is file-backed and autocommit.
 A :memory: database has nothing to publish, but an autocommit statement still
-ends any transaction the statement opened."
+ends any transaction the statement opened.  A pgwire session view publishes
+through the shared database so the whole server keeps one durable baseline."
   (when (not (asql-db-tx-active db))
-    (if (asql-db-pager db)
-        (persist-db db)
-        (db-end-empty-tx db)))
+    (let ((shared (asql-db-shared db)))
+      (cond
+        (shared
+         (when (asql-db-pager shared)
+           (persist-db shared)))
+        ((asql-db-pager db)
+         (persist-db db))
+        (t
+         (db-end-empty-tx db)))))
   (values))
 
 ;;;; ---------------------------------------------------------------------------
@@ -1004,11 +1180,15 @@ ends any transaction the statement opened."
 ;;;; ---------------------------------------------------------------------------
 
 (defun exec-statement (db stmt params)
-  (prog1 (exec-statement-1 db stmt params)
+  (let ((res (exec-statement-1 db stmt params)))
+    ;; inside an isolated session transaction, remember the change so COMMIT
+    ;; can merge it into the latest committed catalog
+    (tx-log-record db stmt params)
     (unless (or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-begin-p stmt)
                 (asql.sql::stmt-set-p stmt) (asql.sql::stmt-show-p stmt)
                 (asql.sql::stmt-reset-p stmt))
-      (maybe-persist db))))
+      (maybe-persist db))
+    res))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Session configuration (SET / SHOW / RESET)
