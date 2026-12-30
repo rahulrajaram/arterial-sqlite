@@ -358,15 +358,164 @@
 ;;;; Bulk build
 ;;;; ---------------------------------------------------------------------------
 
+;;; The bulk loader builds the tree strictly bottom-up: it fills leaf pages in
+;;; key order, chains them through the NEXT pointer, then packs each level's
+;;; children into internal pages until one root page remains.  Every page is
+;;; pinned, filled, marked dirty and unpinned in turn, so the whole build costs
+;;; O(N) page writes and O(1) simultaneous pins regardless of pool capacity.
+
+(defun %bulk-write-page (pager ptype cells extra next)
+  "Allocate a fresh page of PTYPE holding CELLS in slot order, EXTRA in the
+header's extra field and NEXT in its next pointer; returns its page id."
+  (let* ((pid (pager-allocate-page pager))
+         (f (pager-pin-frame pager pid))
+         (buf (bframe-data f)))
+    (page-init buf ptype)
+    (page-set-extra buf extra)
+    (page-set-next buf next)
+    (dolist (c cells)
+      (unless (page-insert-cell buf c (length c))
+        (error 'io-error :message "B+tree page overflow during bulk build")))
+    (setf (bframe-dirty f) t)
+    (pager-unpin-frame pager f)
+    pid))
+
+(defun %bulk-link-chain (pager pids)
+  "Point each page of PIDS at its successor; the last page keeps NEXT = 0."
+  (do ((c pids (cdr c)))
+      ((null (cdr c)) pids)
+    (let ((f (pager-pin-frame pager (car c))))
+      (page-set-next (bframe-data f) (cadr c))
+      (setf (bframe-dirty f) t)
+      (pager-unpin-frame pager f))))
+
+(defun %bulk-key-runs (sorted)
+  "Group SORTED entries into runs of equal key.  Returns a list of
+\(KEY-BYTES CELLS BYTES): the encoded key shared by the run, its leaf cells in
+\(key, rowid) order, and their total slot+payload size on a page."
+  (let ((runs nil)
+        (cur-key nil)
+        (cur-kb nil)
+        (cur-cells nil)
+        (cur-bytes 0))
+    (dolist (e sorted)
+      (let* ((kb (encode-tuple (car e)))
+             (fresh (or (null cur-cells) (/= 0 (key-compare (car e) cur-key)))))
+        (when fresh
+          (when cur-cells
+            (push (list cur-kb (nreverse cur-cells) cur-bytes) runs))
+          (setq cur-key (car e) cur-kb kb cur-cells nil cur-bytes 0))
+        (let ((cell (%leaf-cell kb (cdr e))))
+          (push cell cur-cells)
+          (incf cur-bytes (+ +slot-size+ (length cell))))))
+    (when cur-cells
+      (push (list cur-kb (nreverse cur-cells) cur-bytes) runs))
+    (nreverse runs)))
+
+(defun %bulk-leaf-pages (pager sorted)
+  "Pack SORTED entries into fresh leaf pages, left to right.  Returns a list of
+\(FIRST-KEY-BYTES . PAGE-ID) where FIRST-KEY-BYTES is the encoded key of the
+page's smallest entry (the separator the level above stores for that child)."
+  (let ((budget (- +page-size+ +page-header-size+))
+        (nodes nil)
+        (cells nil)
+        (used 0)
+        (first-key nil))
+    (dolist (run (%bulk-key-runs sorted))
+      (let ((kb (first run))
+            (rcells (second run))
+            (rbytes (third run)))
+        (if (<= rbytes budget)
+            ;; an equal-key run is never split across pages when it fits in one
+            (progn
+              (when (and cells (> (+ used rbytes) budget))
+                (push (cons first-key
+                            (%bulk-write-page pager +pt-btree-leaf+
+                                              (nreverse cells) 0 0))
+                      nodes)
+                (setq cells nil used 0 first-key nil))
+              (unless cells (setq first-key kb))
+              (dolist (c rcells) (push c cells))
+              (incf used rbytes))
+            ;; a run larger than a whole page: fill page by page
+            (dolist (c rcells)
+              (let ((need (+ +slot-size+ (length c))))
+                (when (> need budget)
+                  (error 'io-error
+                         :message "B+tree key too large to fit in a page"))
+                (when (and cells (> (+ used need) budget))
+                  (push (cons first-key
+                              (%bulk-write-page pager +pt-btree-leaf+
+                                                (nreverse cells) 0 0))
+                        nodes)
+                  (setq cells nil used 0 first-key nil))
+                (unless cells (setq first-key kb))
+                (push c cells)
+                (incf used need))))))
+    (when cells
+      (push (cons first-key
+                  (%bulk-write-page pager +pt-btree-leaf+ (nreverse cells) 0 0))
+            nodes))
+    (nreverse nodes)))
+
+(defun %bulk-internal-pages (pager nodes)
+  "Pack NODES, a left-to-right list of (SEP-KEY-BYTES . CHILD-PID), into fresh
+internal pages.  Returns the level above as (FIRST-KEY-BYTES . PAGE-ID) nodes."
+  (let ((budget (- +page-size+ +page-header-size+))
+        (out nil)
+        (cells nil)
+        (used 0)
+        (leftmost nil)
+        (first-key nil))
+    (dolist (n nodes)
+      (let ((kb (car n))
+            (child (cdr n)))
+        (if (null leftmost)
+            ;; the first child of a page lives in the header's extra field
+            (setq leftmost child first-key kb)
+            (let* ((cell (%internal-cell kb child))
+                   (need (+ +slot-size+ (length cell))))
+              (when (> need budget)
+                (error 'io-error :message "B+tree key too large to fit in a page"))
+              (if (<= (+ used need) budget)
+                  (progn (push cell cells) (incf used need))
+                  (progn
+                    (push (cons first-key
+                                (%bulk-write-page pager +pt-btree-internal+
+                                                  (nreverse cells) leftmost 0))
+                          out)
+                    (setq cells nil used 0 leftmost child first-key kb)))))))
+    (when leftmost
+      (push (cons first-key
+                  (%bulk-write-page pager +pt-btree-internal+
+                                    (nreverse cells) leftmost 0))
+            out))
+    (nreverse out)))
+
+(defun %btree-bulk-load (pager sorted)
+  "Lay out the tree over SORTED entries bottom-up; returns the root page id."
+  (let ((level (%bulk-leaf-pages pager sorted)))
+    (%bulk-link-chain pager (mapcar #'cdr level))
+    (loop
+      (when (= (length level) 1)
+        (return (cdar level)))
+      (let ((up (%bulk-internal-pages pager level)))
+        (when (>= (length up) (length level))
+          (error 'io-error
+                 :message "B+tree bulk build cannot shrink a level (keys too large)"))
+        (setq level up)))))
+
 (defun btree-build (pager entries)
   "Build a B+tree from ENTRIES, a list of (key-values . rowid); returns the root."
-  (let* ((sorted (sort (copy-list entries)
-                       (lambda (a b)
-                         (let ((c (key-compare (car a) (car b))))
-                           (if (/= c 0) (< c 0) (< (cdr a) (cdr b)))))))
-         (root (btree-create pager)))
-    (dolist (e sorted root)
-      (setq root (btree-insert pager root (car e) (cdr e))))))
+  (when (null entries)
+    (return-from btree-build (btree-create pager)))
+  (let ((sorted (sort (copy-list entries)
+                      (lambda (a b)
+                        (let ((c (key-compare (car a) (car b))))
+                          (if (/= c 0) (< c 0) (< (cdr a) (cdr b))))))))
+    (when (null sorted)
+      (return-from btree-build (btree-create pager)))
+    (%btree-bulk-load pager sorted)))
 
 (defun btree-collect-pages (pager root)
   "Every page id owned by the B+tree rooted at ROOT, without duplicates."
