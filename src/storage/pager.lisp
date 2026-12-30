@@ -369,6 +369,48 @@
     (os-pwrite (pg-file p) data (* pid +page-size+) +page-size+))
   pid)
 
+;;;; ---------------------------------------------------------------------------
+;;;; Dirty-page filtering (M3 commit optimisation)
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; A staged image only matters when it differs from the byte image already in
+;;; the data file.  PAGER-CHANGED-PAGES compares the two and forgets every
+;;; identical staging entry, so a commit logs (and CRC32s, and rewrites) only
+;;; the pages that really changed.  A page past the end of the file reads back
+;;; as zeros, so allocating a fresh page that ends up all zeros is a change
+;;; only when its content is non-zero.
+
+(defun page-image-equal-p (a b)
+  "T when the page images A and B hold identical octets."
+  (and a b (= (length a) (length b))
+       (dotimes (i (length a) t)
+         (unless (= (aref a i) (aref b i))
+           (return-from page-image-equal-p nil)))))
+
+(defun pager-image-durable-p (p pid image)
+  "T when IMAGE is already exactly what page PID holds in the data file."
+  (page-image-equal-p (pager-disk-image p pid) image))
+
+(defun pager-unstage-page (p pid)
+  "Forget the staged image of page PID: it adds nothing to the data file."
+  (let ((tab (pg-staging p)))
+    (when tab (remhash pid tab)))
+  pid)
+
+(defun pager-changed-pages (p)
+  "The staged page images that really differ from the data file, ascending by
+page id, as (page-id before-image after-image).  Staged images identical to the
+durable page are dropped from the staging table so that an unchanged page is
+never logged, never CRC32'd and never rewritten to disk."
+  (let ((out nil))
+    (dolist (pg (pager-pending-pages p) (nreverse out))
+      (let* ((pid (car pg))
+             (new (cdr pg))
+             (old (pager-disk-image p pid)))
+        (if (page-image-equal-p old new)
+            (pager-unstage-page p pid)
+            (push (list pid old new) out))))))
+
 (defun pager-truncate-file (p len)
   (when (pg-file p)
     (ignore-errors (os-ftruncate (pg-file p) len)))

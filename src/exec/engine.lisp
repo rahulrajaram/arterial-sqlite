@@ -30,7 +30,58 @@
   pager                                         ; asql.storage pager, NIL = :memory:
   wal                                           ; asql.wal handle, NIL = :memory:
   txm                                           ; asql.wal tx manager
-  (recovered 0))                                ; transactions replayed on open
+  (recovered 0)                                 ; transactions replayed on open
+  ;; --- incremental persistence bookkeeping (see PERSIST-DB) -----------------
+  (dirty-tables nil)                            ; hash: table name -> T since last persist
+  (dirty-indexes nil)                           ; hash: index name -> T since last persist
+  (schema-dirty nil)                            ; T => next persist rebuilds the whole image
+  (layout nil)                                  ; hash: table name -> (heap-first . heap-last) on disk
+  (btree-roots nil)                             ; hash: index name -> B+tree root page on disk
+  (persist-valid nil))                          ; T => LAYOUT/BTREE-ROOTS mirror the durable image
+
+;;;; ---------------------------------------------------------------------------
+;;;; Dirty tracking
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; Every statement that changes rows marks its table dirty; every schema change
+;;; marks the whole image dirty.  PERSIST-DB then rebuilds only the dirty heaps,
+;;; the B+trees that depend on them, and rewrites the catalog, leaving every
+;;; untouched heap/B+tree page alone.  The mark set is cleared once the commit
+;;; that publishes it has succeeded.
+
+(defun db-mark-table-dirty (db name)
+  "Note that table NAME's rows changed since the last persist."
+  (let ((ht (asql-db-dirty-tables db)))
+    (when ht (setf (gethash name ht) t)))
+  name)
+
+(defun db-mark-index-dirty (db name)
+  "Note that index NAME must be rebuilt at the next persist."
+  (let ((ht (asql-db-dirty-indexes db)))
+    (when ht (setf (gethash name ht) t)))
+  name)
+
+(defun db-mark-schema-dirty (db)
+  "Note a schema change: the next persist rebuilds the whole image."
+  (setf (asql-db-schema-dirty db) t)
+  db)
+
+(defun db-clear-dirty (db)
+  "Forget every pending change: the durable image now matches memory."
+  (let ((dt (asql-db-dirty-tables db))
+        (di (asql-db-dirty-indexes db)))
+    (when dt (clrhash dt))
+    (when di (clrhash di)))
+  (setf (asql-db-schema-dirty db) nil)
+  db)
+
+(defun db-dirty-p (db)
+  "T when something changed since the last persist."
+  (or (asql-db-schema-dirty db)
+      (let ((dt (asql-db-dirty-tables db))
+            (di (asql-db-dirty-indexes db)))
+        (or (and dt (> (hash-table-count dt) 0))
+            (and di (> (hash-table-count di) 0))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Open / close
@@ -53,7 +104,11 @@
 A file-backed database replays its write-ahead log before its catalog is read."
   (let ((p (or path :memory))
         (db (%make-asql-db :tables (make-hash-table :test 'equal)
-                           :indexes (make-hash-table :test 'equal))))
+                           :indexes (make-hash-table :test 'equal)
+                           :dirty-tables (make-hash-table :test 'equal)
+                           :dirty-indexes (make-hash-table :test 'equal)
+                           :layout (make-hash-table :test 'equal)
+                           :btree-roots (make-hash-table :test 'equal))))
     (setf (asql-db-path db) (if (memory-path-p p) :memory p))
     (unless (memory-path-p p)
       (handler-case
@@ -82,6 +137,8 @@ A file-backed database replays its write-ahead log before its catalog is read."
     (when (and (asql-db-tx-active db) (asql-db-tx-snapshot db))
       (ignore-errors (restore-snapshot db (asql-db-tx-snapshot db)))
       (ignore-errors (rollback-tx (asql-db-txm db)))
+      ;; back at the last published state: nothing left to write out
+      (db-clear-dirty db)
       (setf (asql-db-tx-active db) nil
             (asql-db-tx-snapshot db) nil
             (asql-db-savepoints db) nil))
@@ -256,6 +313,7 @@ A file-backed database replays its write-ahead log before its catalog is read."
             (make-asql-table :name name
                              :columns (coerce (nreverse infos) 'vector)
                              :rows nil))
+      (db-mark-schema-dirty db)
       (make-exec-result :command-p t :tag "CREATE TABLE"))))
 
 (defun exec-drop-table (db stmt)
@@ -268,6 +326,7 @@ A file-backed database replays its write-ahead log before its catalog is read."
                         (when (string= (asql-index-table v) name) (push k dead)))
                       (asql-db-indexes db))
              (dolist (k dead) (remhash k (asql-db-indexes db))))
+           (db-mark-schema-dirty db)
            (make-exec-result :command-p t :tag "DROP TABLE"))
           ((stmt-drop-table-if-exists stmt)
            (make-exec-result :command-p t :tag "DROP TABLE"))
@@ -293,12 +352,14 @@ A file-backed database replays its write-ahead log before its catalog is read."
             (make-asql-index :name iname :table tname
                              :columns (stmt-create-index-columns stmt)
                              :unique (stmt-create-index-unique stmt)))
+      (db-mark-schema-dirty db)
       (make-exec-result :command-p t :tag "CREATE INDEX"))))
 
 (defun exec-drop-index (db stmt)
   (let ((iname (stmt-drop-index-name stmt)))
     (cond ((nth-value 1 (gethash iname (asql-db-indexes db)))
            (remhash iname (asql-db-indexes db))
+           (db-mark-schema-dirty db)
            (make-exec-result :command-p t :tag "DROP INDEX"))
           ((stmt-drop-index-if-exists stmt)
            (make-exec-result :command-p t :tag "DROP INDEX"))
@@ -366,6 +427,7 @@ A file-backed database replays its write-ahead log before its catalog is read."
     (let ((all (append (asql-table-rows tbl) new-rows)))
       (validate-rows tbl all)
       (setf (asql-table-rows tbl) all))
+    (when new-rows (db-mark-table-dirty db name))
     (make-exec-result :command-p t :tag (format nil "INSERT 0 ~D" (length new-rows)))))
 
 (defun exec-update (db stmt params)
@@ -401,6 +463,7 @@ A file-backed database replays its write-ahead log before its catalog is read."
     (setq new-rows (nreverse new-rows))
     (validate-rows tbl new-rows)
     (setf (asql-table-rows tbl) new-rows)
+    (when (> count 0) (db-mark-table-dirty db tname))
     (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count))))
 
 (defun exec-delete (db stmt params)
@@ -420,6 +483,7 @@ A file-backed database replays its write-ahead log before its catalog is read."
             (incf count)
             (push r new-rows))))
     (setf (asql-table-rows tbl) (nreverse new-rows))
+    (when (> count 0) (db-mark-table-dirty db tname))
     (make-exec-result :command-p t :tag (format nil "DELETE ~D" count))))
 
 ;;;; ---------------------------------------------------------------------------
@@ -453,6 +517,8 @@ A file-backed database replays its write-ahead log before its catalog is read."
            :message "cannot rollback - no transaction is active"))
   (restore-snapshot db (asql-db-tx-snapshot db))
   (rollback-tx (asql-db-txm db))
+  ;; the snapshot is the last published state: nothing is dirty any more
+  (db-clear-dirty db)
   (setf (asql-db-tx-active db) nil
         (asql-db-tx-snapshot db) nil
         (asql-db-savepoints db) nil)
@@ -632,43 +698,162 @@ A file-backed database replays its write-ahead log before its catalog is read."
               indexes)))
     (list :tables (nreverse tables) :indexes (nreverse indexes))))
 
+(defun sorted-hash-keys (ht)
+  "Every key of HT in ascending string order."
+  (let ((keys nil))
+    (maphash (lambda (k v) (declare (ignore v)) (push k keys)) ht)
+    (sort keys #'string<)))
+
+(defun persist-db-full (db pager)
+  "Rebuild the whole database image from scratch: every heap, every B+tree and
+the catalog chain, laid out from page 1.  Used for the first schema write (and
+whenever no prior page mapping exists)."
+  (let ((heap-pages (make-hash-table :test 'equal))
+        (btree-roots (make-hash-table :test 'equal))
+        (rowids (make-hash-table :test 'equal)))
+    (asql.storage::pager-reset pager)
+    ;; 1. heaps (they hand out the row ids the indexes refer to)
+    (dolist (name (sorted-hash-keys (asql-db-tables db)))
+      (let ((tbl (gethash name (asql-db-tables db))))
+        (multiple-value-bind (heap ids)
+            (asql.storage::heap-build pager (asql-table-rows tbl))
+          (setf (gethash name heap-pages)
+                (cons (asql.storage::heap-first-page heap)
+                      (asql.storage::heap-last-page heap))
+                (gethash name rowids) ids))))
+    ;; 2. persistent B+tree indexes
+    (dolist (iname (sorted-hash-keys (asql-db-indexes db)))
+      (let* ((ix (gethash iname (asql-db-indexes db)))
+             (tname (asql-index-table ix))
+             (tbl (find-table db tname))
+             (entries (when tbl
+                        (index-entries-for ix tbl (gethash tname rowids)))))
+        (setf (asql-index-entries ix) entries
+              (gethash iname btree-roots) (asql.storage::btree-build pager entries))))
+    ;; 3. catalog chain + meta page
+    (asql.storage::catalog-write pager (db->catalog db heap-pages btree-roots))
+    (pager-flush-all pager)
+    ;; 4. durably publish: WAL-log and fsync the new image, then
+    ;;    checkpoint the data file behind that durable log record.
+    (commit-tx (asql-db-txm db))
+    ;; 5. the layout that was just published becomes the incremental baseline
+    (setf (asql-db-layout db) heap-pages
+          (asql-db-btree-roots db) btree-roots
+          (asql-db-persist-valid db) t)
+    (db-clear-dirty db)
+    t))
+
+(defun persist-db-incremental (db pager)
+  "Publish only what changed since the last persist: the dirty tables get a
+fresh heap (their old chain is recycled onto the free list), the indexes built
+over those tables get a fresh B+tree, the catalog chain is rewritten, and every
+untouched heap/B+tree page is left exactly as it is."
+  (let* ((layout (asql-db-layout db))
+         (roots (asql-db-btree-roots db))
+         (dirty-tables (asql-db-dirty-tables db))
+         (dirty-indexes (asql-db-dirty-indexes db))
+         (names (sorted-hash-keys (asql-db-tables db)))
+         (inames (sorted-hash-keys (asql-db-indexes db)))
+         (new-heaps (make-hash-table :test 'equal))
+         (new-roots (make-hash-table :test 'equal))
+         (rowids (make-hash-table :test 'equal))
+         (rebuild (make-hash-table :test 'equal)))
+    ;; a table needs a fresh heap when its rows changed, when it has no page
+    ;; mapping yet, or when one of its indexes needs a rebuild anyway
+    (dolist (name names)
+      (let ((forced nil))
+        (dolist (iname inames)
+          (let ((ix (gethash iname (asql-db-indexes db))))
+            (when (and (string= (asql-index-table ix) name)
+                       (or (gethash iname dirty-indexes)
+                           (null (gethash iname roots))))
+              (setq forced t))))
+        (when (or (gethash name dirty-tables)
+                  (null (gethash name layout))
+                  forced)
+          (setf (gethash name rebuild) t))))
+    ;; 1. heaps: rebuild the dirty ones, re-attach the rest
+    (dolist (name names)
+      (let* ((tbl (gethash name (asql-db-tables db)))
+             (old (gethash name layout)))
+        (if (gethash name rebuild)
+            (progn
+              (when old
+                (asql.storage::heap-free-chain pager (car old)))
+              (multiple-value-bind (heap ids)
+                  (asql.storage::heap-build pager (asql-table-rows tbl))
+                (setf (gethash name new-heaps)
+                      (cons (asql.storage::heap-first-page heap)
+                            (asql.storage::heap-last-page heap))
+                      (gethash name rowids) ids)))
+            (setf (gethash name new-heaps) old))))
+    ;; 2. indexes: rebuild those over a rebuilt table, reuse every other root
+    (dolist (iname inames)
+      (let* ((ix (gethash iname (asql-db-indexes db)))
+             (tname (asql-index-table ix))
+             (tbl (find-table db tname)))
+        (if (or (gethash tname rebuild)
+                (gethash iname dirty-indexes))
+            (let* ((entries (when tbl
+                              (index-entries-for ix tbl (gethash tname rowids))))
+                   (old-root (gethash iname roots)))
+              (when tbl (setf (asql-index-entries ix) entries))
+              (when old-root
+                (asql.storage::btree-free-tree pager old-root))
+              (setf (gethash iname new-roots)
+                    (asql.storage::btree-build pager entries)))
+            (setf (gethash iname new-roots) (gethash iname roots)))))
+    ;; 3. recycle the old catalog chain and lay down the new one
+    (asql.storage::heap-free-chain pager (asql.storage::pg-catalog-root pager))
+    (asql.storage::catalog-write pager (db->catalog db new-heaps new-roots))
+    (pager-flush-all pager)
+    ;; 4. durably publish (only changed pages are logged and rewritten)
+    (commit-tx (asql-db-txm db))
+    (setf (asql-db-layout db) new-heaps
+          (asql-db-btree-roots db) new-roots
+          (asql-db-persist-valid db) t)
+    (db-clear-dirty db)
+    t))
+
+(defun db-incremental-capable-p (db)
+  "T when DB owns the incremental-persistence bookkeeping: the dirty mark sets,
+the on-disk page layout and the B+tree roots.  A per-connection view built by
+the pgwire server only shares the catalog and the pager, so it has no baseline
+of its own and must always republish the whole image."
+  (and (asql-db-dirty-tables db)
+       (asql-db-dirty-indexes db)
+       (asql-db-layout db)
+       (asql-db-btree-roots db)))
+
+(defun db-end-empty-tx (db)
+  "Close DB's open transaction manager without publishing any page.  A COMMIT
+that changed nothing still has to end its transaction, otherwise the next BEGIN
+would be refused as nested."
+  (let ((tm (asql-db-txm db)))
+    (when (and tm (asql.wal::tx-manager-active tm))
+      (commit-tx tm)))
+  (values))
+
 (defun persist-db (db)
-  "Write the whole database image (heaps, B+trees, catalog, meta page) to disk."
+  "Publish DB's state to the database file.  Only the tables, indexes and pages
+that actually changed since the last commit are rebuilt, WAL-logged and written
+back; a schema change (or a database without a prior page mapping) still
+rebuilds the whole image.  A statement that changed nothing writes nothing."
   (let ((pager (asql-db-pager db)))
     (when pager
       (handler-case
-          (let ((heap-pages (make-hash-table :test 'equal))
-                (btree-roots (make-hash-table :test 'equal))
-                (rowids (make-hash-table :test 'equal))
-                (names nil)
-                (inames nil))
-            (asql.storage::pager-reset pager)
-            ;; 1. heaps (they hand out the row ids the indexes refer to)
-            (maphash (lambda (k v) (declare (ignore v)) (push k names)) (asql-db-tables db))
-            (dolist (name (sort names #'string<))
-              (let ((tbl (gethash name (asql-db-tables db))))
-                (multiple-value-bind (heap ids)
-                    (asql.storage::heap-build pager (asql-table-rows tbl))
-                  (setf (gethash name heap-pages)
-                        (cons (asql.storage::heap-first-page heap)
-                              (asql.storage::heap-last-page heap))
-                        (gethash name rowids) ids))))
-            ;; 2. persistent B+tree indexes
-            (maphash (lambda (k v) (declare (ignore v)) (push k inames)) (asql-db-indexes db))
-            (dolist (iname (sort inames #'string<))
-              (let* ((ix (gethash iname (asql-db-indexes db)))
-                     (tname (asql-index-table ix))
-                     (tbl (find-table db tname))
-                     (entries (when tbl
-                                (index-entries-for ix tbl (gethash tname rowids)))))
-                (setf (asql-index-entries ix) entries
-                      (gethash iname btree-roots) (asql.storage::btree-build pager entries))))
-            ;; 3. catalog chain + meta page
-            (asql.storage::catalog-write pager (db->catalog db heap-pages btree-roots))
-            (pager-flush-all pager)
-            ;; 4. durably publish: WAL-log and fsync the new image, then
-            ;;    checkpoint the data file behind that durable log record.
-            (commit-tx (asql-db-txm db)))
+          (cond
+            ((or (asql-db-schema-dirty db)
+                 (not (asql-db-persist-valid db))
+                 (not (db-incremental-capable-p db)))
+             (persist-db-full db pager))
+            ((not (db-dirty-p db))
+             ;; nothing changed since the last commit: no page is rewritten, no
+             ;; log record appended and nothing is fsynced -- but the open
+             ;; transaction still ends here.
+             (db-end-empty-tx db)
+             nil)
+            (t (persist-db-incremental db pager)))
         (asql-error (e) (error e))
         (error (e)
           (error 'io-error :message (format nil "persistence failed: ~A" e)))))))
@@ -698,10 +883,16 @@ A file-backed database replays its write-ahead log before its catalog is read."
   t))
 
 (defun load-db (db pager)
-  "Re-populate DB from the on-disk image: catalog, heaps, then B+tree indexes."
+  "Re-populate DB from the on-disk image: catalog, heaps, then B+tree indexes.
+The catalog's heap pages and B+tree roots become the incremental persist
+baseline, so a reopened database keeps them untouched until they change."
   (let ((catalog (asql.storage::catalog-read pager (asql.storage::pg-catalog-root pager))))
     (when catalog
-      (let ((heaps (make-hash-table :test 'equal)))
+      (let ((heaps (make-hash-table :test 'equal))
+            (layout (asql-db-layout db))
+            (roots (asql-db-btree-roots db)))
+        (when layout (clrhash layout))
+        (when roots (clrhash roots))
         (dolist (tspec (getf catalog :tables))
           (let* ((name (getf tspec :name))
                  (heap (asql.storage::heap-open pager
@@ -720,7 +911,11 @@ A file-backed database replays its write-ahead log before its catalog is read."
                   (make-asql-table :name name
                                    :columns (coerce (nreverse cols) 'vector)
                                    :rows (heap-scan heap))
-                  (gethash name heaps) heap)))
+                  (gethash name heaps) heap)
+            (when layout
+              (setf (gethash name layout)
+                    (cons (or (getf tspec :heap-first) 0)
+                          (or (getf tspec :heap-last) 0))))))
         (dolist (ispec (getf catalog :indexes))
           (let* ((name (getf ispec :name))
                  (ix (make-asql-index :name name
@@ -735,13 +930,22 @@ A file-backed database replays its write-ahead log before its catalog is read."
                   (heap (gethash (asql-index-table ix) heaps)))
               (when (and tbl heap)
                 (verify-index ix tbl heap)))
-            (setf (gethash name (asql-db-indexes db)) ix))))))
+            (setf (gethash name (asql-db-indexes db)) ix)
+            (when roots
+              (setf (gethash name roots) (or (getf ispec :btree-root) 0)))))
+        ;; the on-disk page mapping is now known: persist incrementally
+        (setf (asql-db-persist-valid db) t)
+        (db-clear-dirty db))))
   db)
 
 (defun maybe-persist (db)
-  "Publish the in-memory state when the database is file-backed and autocommit."
-  (when (and (asql-db-pager db) (not (asql-db-tx-active db)))
-    (persist-db db))
+  "Publish the in-memory state when the database is file-backed and autocommit.
+A :memory: database has nothing to publish, but an autocommit statement still
+ends any transaction the statement opened."
+  (when (not (asql-db-tx-active db))
+    (if (asql-db-pager db)
+        (persist-db db)
+        (db-end-empty-tx db)))
   (values))
 
 ;;;; ---------------------------------------------------------------------------

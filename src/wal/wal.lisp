@@ -324,28 +324,37 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
 ;;;; ---------------------------------------------------------------------------
 
 (defun wal-checkpoint (w pager)
-  "Write every staged page image of PAGER to the data file (meta page last),
+  "Write the staged page images of PAGER to the data file (meta page last),
 make the file durable, then note the completed checkpoint in the log and
-retire the log when it has grown large.  The WAL must already be fsynced."
+retire the log when it has grown large.  The WAL must already be fsynced.
+
+Only changed images reach the staging table (ASQL.STORAGE::PAGER-CHANGED-PAGES
+drops every image that still matches the data file), so an unchanged page is
+never rewritten and never re-fsynced.  A commit that changed nothing does no
+data-file I/O and appends no CHECKPOINT record at all."
   (let ((pages (asql.storage::pager-pending-pages pager))
-        (lsn (if w (wal-lsn w) 0)))
+        (lsn (if w (wal-lsn w) 0))
+        (wrote 0))
     (dolist (pg pages)
       (when (> (car pg) 0)
-        (asql.storage::pager-write-disk-image pager (car pg) (cdr pg))))
+        (asql.storage::pager-write-disk-image pager (car pg) (cdr pg))
+        (incf wrote)))
     ;; deterministic fault hook: the crash lands between data pages and meta
     (crash-point "mid-checkpoint")
     (dolist (pg pages)
       (when (= (car pg) 0)
-        (asql.storage::pager-write-disk-image pager 0 (cdr pg))))
-    (asql.storage::pager-truncate-file pager
-                                       (* (pager-page-count pager) +page-size+))
-    (asql.storage::pager-fsync-file pager)
-    (asql.storage::pager-clear-pending pager)
-    (when w
-      ;; everything before this record is durable in the data file
-      (wal-append w :checkpoint lsn)
-      (when (> (wal-pos w) *wal-retire-bytes*)
-        (wal-reset w))))
+        (asql.storage::pager-write-disk-image pager 0 (cdr pg))
+        (incf wrote)))
+    (when (> wrote 0)
+      (asql.storage::pager-truncate-file pager
+                                         (* (pager-page-count pager) +page-size+))
+      (asql.storage::pager-fsync-file pager)
+      (when w
+        ;; everything before this record is durable in the data file
+        (wal-append w :checkpoint lsn)
+        (when (> (wal-pos w) *wal-retire-bytes*)
+          (wal-reset w))))
+    (asql.storage::pager-clear-pending pager))
   (values))
 
 (defun wal-records-after-checkpoint (records)

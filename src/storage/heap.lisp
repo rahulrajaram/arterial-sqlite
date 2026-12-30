@@ -156,6 +156,25 @@
       (push (heap-insert h r) ids))
     (values h (nreverse ids))))
 
+(defun heap-free-chain (pager first-page)
+  "Recycle every page of the chain that starts at FIRST-PAGE (heap or catalog)
+onto PAGER's free list.  Returns the number of pages released."
+  (let ((pid (if (and first-page (integerp first-page) (> first-page 0)) first-page 0))
+        (guard 0)
+        (pids nil))
+    (loop while (and pid (> pid 0) (< pid (pg-n-pages pager)) (< guard 1000000))
+          do (incf guard)
+             (let* ((f (pager-pin-frame pager pid))
+                    (next (page-next (bframe-data f))))
+               (pager-unpin-frame pager f)
+               (push pid pids)
+               (setq pid next)))
+    ;; collect the whole chain before releasing anything: freeing a page
+    ;; overwrites its NEXT pointer with the free-list link
+    (dolist (p pids)
+      (pager-free-page pager p))
+    (length pids)))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; Catalog encoding
 ;;;; ---------------------------------------------------------------------------

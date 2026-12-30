@@ -88,18 +88,16 @@
 (defun tx-commit-pages (tm)
   "Log and durably checkpoint PAGER's staged page images.  Uses the open
 transaction when there is one, otherwise an implicit single-statement tx.
-Returns the transaction id that was committed."
+Returns the transaction id that was committed.
+
+Only pages whose bytes actually changed are framed into the log: every staged
+image that still matches the data file is dropped first (see
+ASQL.STORAGE::PAGER-CHANGED-PAGES), so a commit that changed nothing appends no
+record, fsyncs nothing and writes no page."
   (let* ((wal (tx-manager-wal tm))
          (pager (tx-manager-pager tm))
          (txid (or (current-tx-id tm) (tx-allocate-id tm)))
-         (pages (and pager (asql.storage::pager-pending-pages pager)))
-         (changed nil))
-    (dolist (pg pages)
-      (let ((old (asql.storage::pager-disk-image pager (car pg)))
-            (new (cdr pg)))
-        (unless (octets-equal-p old new)
-          (push (list (car pg) old new) changed))))
-    (setq changed (nreverse changed))   ; ascending page id
+         (changed (and pager (asql.storage::pager-changed-pages pager))))
     (when changed
       (when wal
         ;; 1. write-ahead: describe the change before touching the data file
@@ -109,13 +107,13 @@ Returns the transaction id that was committed."
           (wal-append wal :page-after txid :page-id (first c) :payload (third c)))
         (wal-append wal :commit txid)
         ;; 2. durability point: fsync the log, then the commit is acknowledged
-        (wal-sync wal))
-      ;; 3. deterministic fault hook: log durable, data pages still untouched
-      (crash-point "mid-flush")
-      ;; 4. checkpoint the data file behind the durable log
-      (if wal
-          (wal-checkpoint wal pager)
-          (pager-sync pager)))
+        (wal-sync wal)))
+    ;; 3. deterministic fault hook: log durable, data pages still untouched
+    (crash-point "mid-flush")
+    ;; 4. checkpoint the data file behind the durable log; the staging table
+    ;;    holds changed pages only, so an unchanged page is never rewritten
+    (cond (wal (wal-checkpoint wal pager))
+          (changed (pager-sync pager)))
     txid))
 
 (defun commit-tx (tm)
