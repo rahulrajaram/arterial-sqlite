@@ -90,6 +90,11 @@
    #:stmt-select-distinct #:stmt-select-columns #:stmt-select-from
    #:stmt-select-where #:stmt-select-group-by #:stmt-select-having
    #:stmt-select-order-by #:stmt-select-limit #:stmt-select-offset
+   #:stmt-setop #:make-stmt-setop #:stmt-setop-p
+   #:stmt-setop-op #:stmt-setop-left #:stmt-setop-right
+   #:stmt-setop-order-by #:stmt-setop-limit #:stmt-setop-offset
+   #:stmt-alter-add #:make-stmt-alter-add #:stmt-alter-add-p
+   #:stmt-alter-add-table #:stmt-alter-add-col
    #:stmt-insert #:make-stmt-insert #:stmt-insert-p
    #:stmt-insert-table #:stmt-insert-columns #:stmt-insert-rows #:stmt-insert-query
    #:stmt-update #:make-stmt-update #:stmt-update-p

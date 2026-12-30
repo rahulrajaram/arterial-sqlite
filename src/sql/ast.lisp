@@ -44,6 +44,14 @@
 (defstruct stmt-select
   distinct columns from where group-by having order-by limit offset)
 
+;; A compound SELECT: OP is :union, :union-all, :intersect or :except; LEFT and
+;; RIGHT are SELECT statements (simple or compound).  ORDER-BY / LIMIT / OFFSET
+;; belong to the compound as a whole, exactly like SQLite.
+(defstruct stmt-setop op left right order-by limit offset)
+
+;; ALTER TABLE tbl ADD [COLUMN] <col-def>
+(defstruct stmt-alter-add table col)
+
 (defstruct stmt-insert table columns rows query)
 
 (defstruct stmt-update table alias sets where)
@@ -79,7 +87,8 @@
 
 (defun stmt-node-p (x)
   "True when X is any statement AST node."
-  (or (stmt-select-p x) (stmt-insert-p x) (stmt-update-p x) (stmt-delete-p x)
+  (or (stmt-select-p x) (stmt-setop-p x) (stmt-alter-add-p x)
+      (stmt-insert-p x) (stmt-update-p x) (stmt-delete-p x)
       (stmt-create-table-p x) (stmt-drop-table-p x) (stmt-create-index-p x)
       (stmt-drop-index-p x) (stmt-begin-p x) (stmt-commit-p x)
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)

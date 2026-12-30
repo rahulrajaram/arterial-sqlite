@@ -292,6 +292,21 @@
            +sql-null+
            (let ((pos (search (sql-to-text b) (sql-to-text a))))
              (if pos (1+ pos) 0)))))
+    ((string= name "replace")
+     (let ((s (first args))
+           (from (second args))
+           (to (third args)))
+       (when (< (length args) 3)
+         (error 'sql-runtime-error
+                :message "wrong number of arguments to replace()"))
+       (if (or (sql-null-p s) (sql-null-p from) (sql-null-p to))
+           +sql-null+
+           (let ((ts (sql-to-text s))
+                 (tf (sql-to-text from))
+                 (tt (sql-to-text to)))
+             (if (= 0 (length tf))
+                 ts
+                 (sql-replace-all ts tf tt))))))
     (t (error 'sql-runtime-error :code "42883"
               :message (format nil "no such function: ~A" name)))))
 
@@ -701,28 +716,79 @@ the result can be destructured safely on every implementation."
                                    (order-item-nulls (car oi)))))
       (unless (= c 0) (return-from compare-key-lists c)))))
 
-(defun order-keys-for (rec outnames groups order-items db params outers)
-  ;; Output column names take precedence over base-table columns, so the
-  ;; projection group forms the innermost frame and the base frame an outer.
-  (let* ((outgroup (make-colgroup :alias nil :names outnames :values (orow-values rec)))
-         (baseframe (orow-base-frame rec))
+(defun order-keys-for (rec outnames order-items db params outers)
+  "ORDER BY key values for one projected row record.
+Output column names take precedence over base-table columns, so the projection
+group forms the innermost frame and the base frame an outer one."
+  (order-key-values (orow-values rec) outnames (orow-base-frame rec)
+                    (orow-agg rec) order-items db params outers))
+
+(defun order-key-values (rowvals outnames baseframe agg order-items db params outers)
+  "ORDER BY key values for one output row (ROWVALS over OUTNAMES).
+BASEFRAME / AGG are NIL for rows that have no underlying scan (compound
+selects).  A bare integer ORDER BY term is a 1-based output column position,
+exactly like SQLite."
+  (let* ((outgroup (make-colgroup :alias nil :names outnames :values rowvals))
          (frame (make-rowframe :groups (list outgroup)))
          (ec (make-ectx :frame frame
-                        :outers (cons baseframe outers)
+                        :outers (if baseframe (cons baseframe outers) outers)
                         :db db :params params
-                        :agg (orow-agg rec))))
-    (mapcar (lambda (oi) (eval-expr (order-item-expr oi) ec)) order-items)))
+                        :agg agg)))
+    (mapcar (lambda (oi)
+              (let* ((e (order-item-expr oi))
+                     (pos (order-positional-index e outnames)))
+                (if pos (aref rowvals pos) (eval-expr e ec))))
+            order-items)))
 
-(defun sort-records (records outnames groups order-items db params outers)
+(defun order-positional-index (e outnames)
+  "0-based output column index when E is a bare integer ORDER BY term.
+Signals a loud error when the position is out of range (SQLite does too)."
+  (when (and (lit-expr-p e) (integerp (lit-expr-value e)))
+    (let ((n (lit-expr-value e)))
+      (when (or (< n 1) (> n (length outnames)))
+        (error 'sql-runtime-error :code "42601"
+               :message (format nil "ORDER BY term out of range: ~D" n)))
+      (1- n))))
+
+(defun sort-pairs-by-keys (pairs order-items)
+  "Stable sort of (ROW . KEYS) PAIRS by KEYS under ORDER-ITEMS."
+  (stable-sort pairs
+               (lambda (x y)
+                 (< (compare-key-lists (cdr x) (cdr y) order-items) 0))))
+
+(defun sort-records (records outnames order-items db params outers)
   (let ((pairs nil))
     (dolist (r records)
-      (push (cons r (order-keys-for r outnames groups order-items db params outers)) pairs))
-    (setq pairs (stable-sort (nreverse pairs)
-                             (lambda (x y)
-                               (< (compare-key-lists (cdr x) (cdr y) order-items) 0))))
+      (push (cons r (order-keys-for r outnames order-items db params outers)) pairs))
     (let ((out nil))
-      (dolist (p pairs (nreverse out))
+      (dolist (p (sort-pairs-by-keys (nreverse pairs) order-items) (nreverse out))
         (push (car p) out)))))
+
+(defun sort-value-rows (rows outnames order-items db params outers)
+  "Sort plain row vectors (compound-select output) with the ORDER BY machinery.
+Rows have no underlying scan, so only output columns are visible."
+  (let ((pairs nil))
+    (dolist (r rows)
+      (push (cons r (order-key-values r outnames nil nil order-items db params outers))
+            pairs))
+    (let ((out nil))
+      (dolist (p (sort-pairs-by-keys (nreverse pairs) order-items) (nreverse out))
+        (push (car p) out)))))
+
+(defun apply-limit-offset (records limit offset db params outers)
+  "Restrict RECORDS by the LIMIT / OFFSET expressions (evaluated as constants)."
+  (when (or limit offset)
+    (let* ((empty-ec (make-ectx :frame (make-rowframe :groups nil) :outers outers
+                                :db db :params params))
+           (lv (if limit (eval-expr limit empty-ec) +sql-null+))
+           (ov (if offset (eval-expr offset empty-ec) +sql-null+))
+           (off (if (sql-null-p ov) 0 (max 0 (sql-to-integer ov))))
+           (lim (if (sql-null-p lv) nil (max 0 (sql-to-integer lv)))))
+      (when (> off 0)
+        (setq records (if (>= off (length records)) nil (nthcdr off records))))
+      (when (and lim (< lim (length records)))
+        (setq records (subseq records 0 lim)))))
+  records)
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Equality-index acceleration for single-table WHERE col = constant
@@ -790,12 +856,119 @@ return (values COLUMN-INDEX CONST-CANDIDATE)."
               (make-rsource :groups (list (cons alias (list-to-vec (table-col-names tbl))))
                             :rows rows))))))))
 
+(defun expand-group-by (group-by stmt)
+  "Resolve positional GROUP BY terms (GROUP BY 1) to their select-list
+expression, matching SQLite.  Non-positional terms pass through unchanged."
+  (let ((items (stmt-select-columns stmt)))
+    (mapcar (lambda (e)
+              (if (and (lit-expr-p e) (integerp (lit-expr-value e)))
+                  (let ((n (lit-expr-value e)))
+                    (when (or (< n 1) (> n (length items)))
+                      (error 'sql-runtime-error :code "42601"
+                             :message (format nil "GROUP BY term out of range: ~D" n)))
+                    (let ((inner (select-item-expr (nth (1- n) items))))
+                      (when (star-expr-p inner)
+                        (error 'sql-unsupported-error
+                               :message "GROUP BY positional reference to a * item is not supported"))
+                      inner))
+                  e))
+            group-by)))
+
+(defun row-value-key (row)
+  "Deduplication key for an output row vector (NULLs compare equal)."
+  (vec-map-to-list #'sql-value-key row))
+
+;;; ---------------------------------------------------------------------------
+;;; Set operations (UNION [ALL] / INTERSECT / EXCEPT)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; Both branches are executed and their rows combined with SQLite's NULLS-equal
+;;; duplicate semantics: every set operation except UNION ALL removes duplicate
+;;; rows, and NULL is treated as equal to NULL for that purpose.  The combined
+;;; rows are then ordered / limited by the compound's own ORDER BY / LIMIT,
+;;; where only the output columns are visible.
+
+(defun setop-name (op)
+  (case op
+    (:union-all "UNION ALL")
+    (:union "UNION")
+    (:intersect "INTERSECT")
+    (:except "EXCEPT")
+    (t (symbol-name op))))
+
+(defun setop-dedup (rows)
+  "ROWS with duplicate rows (NULLs equal) removed, first occurrence kept."
+  (let ((seen (make-hash-table :test 'equal))
+        (acc nil))
+    (dolist (r rows)
+      (let ((k (row-value-key r)))
+        (unless (nth-value 1 (gethash k seen))
+          (setf (gethash k seen) t)
+          (push r acc))))
+    (nreverse acc)))
+
+(defun setop-combine (op lrows rrows)
+  "Combine left and right row lists under set operation OP."
+  (cond
+    ((eq op :union-all) (append lrows rrows))
+    ((eq op :union) (setop-dedup (append lrows rrows)))
+    ((eq op :intersect)
+     (let ((rset (make-hash-table :test 'equal))
+           (acc nil))
+       (dolist (r rrows) (setf (gethash (row-value-key r) rset) t))
+       (dolist (r (setop-dedup lrows))
+         (when (nth-value 1 (gethash (row-value-key r) rset))
+           (push r acc)))
+       (nreverse acc)))
+    ((eq op :except)
+     (let ((rset (make-hash-table :test 'equal))
+           (acc nil))
+       (dolist (r rrows) (setf (gethash (row-value-key r) rset) t))
+       (dolist (r (setop-dedup lrows))
+         (unless (nth-value 1 (gethash (row-value-key r) rset))
+           (push r acc)))
+       (nreverse acc)))
+    (t (error 'sql-unsupported-error
+              :message (format nil "unsupported set operation ~A" op)))))
+
+(defun exec-setop (stmt db params outer-ectx)
+  "Execute a compound SELECT.  Returns (values COLUMN-NAMES ROWS)."
+  (let ((outers (if outer-ectx
+                    (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
+                    nil)))
+    (multiple-value-bind (lcols lrows)
+        (exec-select (stmt-setop-left stmt) db params outer-ectx)
+      (multiple-value-bind (rcols rrows)
+          (exec-select (stmt-setop-right stmt) db params outer-ectx)
+        (unless (= (length lcols) (length rcols))
+          (error 'sql-runtime-error :code "42601"
+                 :message (format nil "SELECTs to the left and right of ~A do not have the same number of result columns"
+                                  (setop-name (stmt-setop-op stmt)))))
+        (let ((rows (setop-combine (stmt-setop-op stmt) lrows rrows))
+              (outnames (coerce lcols 'vector)))
+          (when (stmt-setop-order-by stmt)
+            (setq rows (sort-value-rows rows outnames (stmt-setop-order-by stmt)
+                                        db params outers)))
+          (setq rows (apply-limit-offset rows
+                                         (stmt-setop-limit stmt)
+                                         (stmt-setop-offset stmt)
+                                         db params outers))
+          (values outnames rows))))))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; SELECT execution
 ;;;; ---------------------------------------------------------------------------
 
 (defun exec-select (stmt db params outer-ectx)
-  "Execute a SELECT statement.  Returns (values COLUMN-NAMES ROWS)."
+  "Execute a SELECT query, simple or compound (set operations).
+Returns (values COLUMN-NAMES ROWS)."
+  (if (stmt-setop-p stmt)
+      (exec-setop stmt db params outer-ectx)
+      (exec-select-simple stmt db params outer-ectx)))
+
+(defun exec-select-simple (stmt db params outer-ectx)
+  "Execute a single (non-compound) SELECT statement.
+Returns (values COLUMN-NAMES ROWS)."
   (let* ((outers (if outer-ectx
                      (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
                      nil))
@@ -812,7 +985,7 @@ return (values COLUMN-INDEX CONST-CANDIDATE)."
          (outnames (coerce (mapcar #'cdr proj) 'vector))
          (ncols (length proj))
          (having (stmt-select-having stmt))
-         (group-by (stmt-select-group-by stmt))
+         (group-by (expand-group-by (stmt-select-group-by stmt) stmt))
          (agg-nodes (collect-agg-nodes stmt))
          (is-agg (or group-by agg-nodes))
          (records nil))
@@ -883,22 +1056,11 @@ return (values COLUMN-INDEX CONST-CANDIDATE)."
         (setq records (nreverse acc))))
     ;; ---- ORDER BY ----------------------------------------------------------
     (when (stmt-select-order-by stmt)
-      (setq records (sort-records records outnames groups
+      (setq records (sort-records records outnames
                                   (stmt-select-order-by stmt) db params outers)))
     ;; ---- LIMIT / OFFSET ----------------------------------------------------
-    (let ((limit (stmt-select-limit stmt))
-          (offset (stmt-select-offset stmt)))
-      (when (or limit offset)
-        (let* ((empty-ec (make-ectx :frame (make-rowframe :groups nil) :outers outers
-                                    :db db :params params))
-               (lv (if limit (eval-expr limit empty-ec) +sql-null+))
-               (ov (if offset (eval-expr offset empty-ec) +sql-null+))
-               (off (if (sql-null-p ov) 0 (max 0 (sql-to-integer ov))))
-               (lim (if (sql-null-p lv) nil (max 0 (sql-to-integer lv)))))
-          (when (> off 0)
-            (if (>= off (length records))
-                (setq records nil)
-                (setq records (nthcdr off records))))
-          (when (and lim (< lim (length records)))
-            (setq records (subseq records 0 lim))))))
+    (setq records (apply-limit-offset records
+                                      (stmt-select-limit stmt)
+                                      (stmt-select-offset stmt)
+                                      db params outers))
     (values outnames (mapcar #'orow-values records))))

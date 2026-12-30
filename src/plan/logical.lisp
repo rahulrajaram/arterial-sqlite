@@ -142,6 +142,21 @@
 (defun plan-statement (stmt)
   (cond
     ((stmt-select-p stmt) (plan-select stmt))
+    ((stmt-setop-p stmt)
+     ;; A compound select: the two branches are the inputs, ORDER BY / LIMIT
+     ;; apply to the combined result.
+     (pnode :setop
+            :name (symbol-name (stmt-setop-op stmt))
+            :inputs (list (build-logical-plan (stmt-setop-left stmt))
+                          (build-logical-plan (stmt-setop-right stmt)))
+            :info (list :op (stmt-setop-op stmt)
+                        :order (stmt-setop-order-by stmt)
+                        :limit (stmt-setop-limit stmt)
+                        :offset (stmt-setop-offset stmt))))
+    ((stmt-alter-add-p stmt)
+     (pnode :ddl :name (stmt-alter-add-table stmt)
+                  :info (list :op :alter-add-column
+                              :column (stmt-alter-add-col stmt))))
     ((stmt-insert-p stmt)
      (pnode :insert
             :name (stmt-insert-table stmt)

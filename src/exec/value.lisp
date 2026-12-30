@@ -71,6 +71,28 @@
         ((< i 0) out)
       (push (char s i) out))))
 
+(defun sql-replace-all (s from to)
+  "Replace every non-overlapping occurrence of FROM in S with TO."
+  (let ((flen (length from))
+        (tlen (length to))
+        (n (length s))
+        (acc nil))
+    (do ((i 0))
+        ((>= i n))
+      (if (and (> flen 0)
+               (<= (+ i flen) n)
+               (string= from s :start1 0 :end1 flen :start2 i :end2 (+ i flen)))
+          (progn (dotimes (j tlen) (push (char to j) acc))
+                 (incf i flen))
+          (progn (push (char s i) acc)
+                 (incf i))))
+    (let* ((chars (nreverse acc))
+           (res (make-string (length chars))))
+      (do ((l chars (cdr l))
+           (k 0 (1+ k)))
+          ((null l) res)
+        (setf (char res k) (car l))))))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; Float / numeric formatting
 ;;;; ---------------------------------------------------------------------------

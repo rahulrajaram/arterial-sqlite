@@ -349,11 +349,17 @@
 (defun parse-order-list ()
   (parse-comma-list #'parse-order-item))
 
-(defun parse-select ()
+(defun setop-word-p (tok)
+  "True when TOK is the UNION / INTERSECT / EXCEPT introducer keyword."
+  (and (eq (token-kind tok) :ident)
+       (member (token-val tok) '("union" "intersect" "except") :test #'string=)
+       t))
+
+(defun parse-select-core ()
+  "Parse a single SELECT without set operations or ORDER BY / LIMIT."
   (expect-kw "select")
   (let ((distinct nil)
-        (columns nil) (from nil) (where nil) (group-by nil) (having nil)
-        (order-by nil) (limit nil) (offset nil))
+        (columns nil) (from nil) (where nil) (group-by nil) (having nil))
     (cond ((accept-kw "distinct") (setq distinct t))
           ((accept-kw "all") nil))
     (setq columns (parse-select-list))
@@ -363,6 +369,25 @@
       (expect-kw "by")
       (setq group-by (parse-expr-list)))
     (when (accept-kw "having") (setq having (parse-expr)))
+    (make-stmt-select :distinct distinct :columns columns :from from :where where
+                      :group-by group-by :having having)))
+
+(defun parse-select ()
+  "Parse a full SELECT query: a select core, any trailing set operations
+(UNION [ALL] / INTERSECT / EXCEPT), then the ORDER BY / LIMIT clauses that
+apply to the whole query (matching SQLite, where a compound select may only
+carry ORDER BY / LIMIT at its outermost level)."
+  (let ((left (parse-select-core))
+        (order-by nil) (limit nil) (offset nil))
+    (do ()
+        ((not (setop-word-p (peek))))
+      (let* ((word (token-val (next-tok)))
+             (op (cond ((string= word "intersect") :intersect)
+                       ((string= word "except") :except)
+                       ((accept-kw "all") :union-all)
+                       (t :union))))
+        (setq left (make-stmt-setop :op op :left left
+                                    :right (parse-select-core)))))
     (when (accept-kw "order")
       (expect-kw "by")
       (setq order-by (parse-order-list)))
@@ -376,14 +401,15 @@
                (setq limit e))))
         ((accept-kw "offset") (setq offset (parse-expr)))
         (t nil)))
-    (when (let ((tok (peek)))
-            (and (eq (token-kind tok) :ident)
-                 (member (token-val tok) '("union" "intersect" "except")
-                         :test #'string=)))
-      (unsupported "set operations (UNION/INTERSECT/EXCEPT) are not supported"))
-    (make-stmt-select :distinct distinct :columns columns :from from :where where
-                      :group-by group-by :having having :order-by order-by
-                      :limit limit :offset offset)))
+    (if (stmt-setop-p left)
+        (progn (setf (stmt-setop-order-by left) order-by
+                     (stmt-setop-limit left) limit
+                     (stmt-setop-offset left) offset)
+               left)
+        (progn (setf (stmt-select-order-by left) order-by
+                     (stmt-select-limit left) limit
+                     (stmt-select-offset left) offset)
+               left))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; FROM / JOIN
@@ -639,6 +665,20 @@
       ((kw-p (peek) "virtual") (unsupported "CREATE VIRTUAL TABLE is not supported"))
       (t (syntax-err "expected TABLE or INDEX after CREATE")))))
 
+(defun parse-alter ()
+  (expect-kw "alter")
+  (expect-kw "table")
+  (let ((table (parse-name "table name")))
+    (cond
+      ((accept-kw "add")
+       (accept-kw "column")
+       (make-stmt-alter-add :table table :col (parse-col-def)))
+      ((kw-p (peek) "rename")
+       (unsupported "ALTER TABLE ... RENAME is not supported"))
+      ((kw-p (peek) "drop")
+       (unsupported "ALTER TABLE ... DROP COLUMN is not supported"))
+      (t (syntax-err "expected ADD COLUMN after ALTER TABLE")))))
+
 (defun parse-drop ()
   (expect-kw "drop")
   (cond
@@ -683,7 +723,7 @@
 ;;;; ---------------------------------------------------------------------------
 
 (defparameter *unsupported-statement-words*
-  '("alter" "pragma" "with" "vacuum" "attach" "detach" "explain" "reindex"
+  '("pragma" "with" "vacuum" "attach" "detach" "explain" "reindex"
     "analyze" "replace" "truncate" "grant" "revoke" "merge" "call" "prepare"
     "execute" "deallocate" "copy" "do" "show" "reset" "listen" "notify"))
 
@@ -695,6 +735,7 @@
       ((kw-p tok "update") (parse-update))
       ((kw-p tok "delete") (parse-delete))
       ((kw-p tok "create") (parse-create))
+      ((kw-p tok "alter") (parse-alter))
       ((kw-p tok "drop") (parse-drop))
       ((and (eq (token-kind tok) :ident)
             (member (token-val tok)

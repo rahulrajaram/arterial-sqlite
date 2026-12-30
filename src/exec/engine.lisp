@@ -486,6 +486,56 @@ A file-backed database replays its write-ahead log before its catalog is read."
     (when (> count 0) (db-mark-table-dirty db tname))
     (make-exec-result :command-p t :tag (format nil "DELETE ~D" count))))
 
+(defun exec-alter-add-column (db stmt)
+  "ALTER TABLE tbl ADD [COLUMN] col type [DEFAULT expr] [NOT NULL].
+Existing rows are populated with the evaluated DEFAULT (or NULL), matching
+SQLite."
+  (let* ((name (stmt-alter-add-table stmt))
+         (tbl (require-table db name))
+         (cd (stmt-alter-add-col stmt))
+         (cname (col-def-name cd))
+         (cols (asql-table-columns tbl))
+         (ncols (length cols))
+         (cnames (table-col-names tbl)))
+    (when (member cname cnames :test #'string=)
+      (error 'sql-runtime-error :code "42701"
+             :message (format nil "duplicate column name: ~A" cname)))
+    (when (col-def-primary-key cd)
+      (error 'sql-unsupported-error
+             :message "ALTER TABLE ADD COLUMN ... PRIMARY KEY is not supported"))
+    (when (col-def-unique cd)
+      (error 'sql-unsupported-error
+             :message "ALTER TABLE ADD COLUMN ... UNIQUE is not supported"))
+    (let* ((dflt (col-def-default cd))
+           (ec (make-ectx :frame (make-rowframe :groups nil) :db db :params nil))
+           (dval (if dflt (eval-expr dflt ec) +sql-null+)))
+      (when (and (col-def-not-null cd) (sql-null-p dval))
+        (error 'sql-runtime-error :code "23502"
+               :message (format nil "Cannot add a NOT NULL column with default value NULL: ~A"
+                                cname)))
+      ;; extend the catalog with the new trailing column
+      (let ((newcols (make-array (1+ ncols))))
+        (dotimes (i ncols) (setf (aref newcols i) (aref cols i)))
+        (setf (aref newcols ncols)
+              (make-colinfo :name cname
+                            :type (col-def-type cd)
+                            :not-null (col-def-not-null cd)
+                            :primary-key nil
+                            :unique nil
+                            :default dflt))
+        (setf (asql-table-columns tbl) newcols))
+      ;; widen every existing row with the default value
+      (let ((newrows nil))
+        (dolist (r (asql-table-rows tbl))
+          (let ((nr (make-array (1+ ncols))))
+            (dotimes (i ncols) (setf (aref nr i) (aref r i)))
+            (setf (aref nr ncols) dval)
+            (push nr newrows)))
+        (setf (asql-table-rows tbl) (nreverse newrows))))
+    (db-mark-table-dirty db name)
+    (db-mark-schema-dirty db)
+    (make-exec-result :command-p t :tag "ALTER TABLE")))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; Transactions
 ;;;; ---------------------------------------------------------------------------
@@ -954,7 +1004,7 @@ ends any transaction the statement opened."
 
 (defun exec-statement (db stmt params)
   (prog1 (exec-statement-1 db stmt params)
-    (unless (or (stmt-select-p stmt) (stmt-begin-p stmt))
+    (unless (or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-begin-p stmt))
       (maybe-persist db))))
 
 (defun exec-statement-1 (db stmt params)
@@ -962,7 +1012,7 @@ ends any transaction the statement opened."
                   ((vectorp params) params)
                   (t (coerce params 'vector)))))
     (cond
-      ((stmt-select-p stmt)
+      ((or (stmt-select-p stmt) (stmt-setop-p stmt))
        (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
          (make-exec-result :columns (vec-to-list cols)
                            :rows (mapcar (lambda (r) (vec-to-list r)) rows)
@@ -972,6 +1022,7 @@ ends any transaction the statement opened."
       ((stmt-update-p stmt) (exec-update db stmt pv))
       ((stmt-delete-p stmt) (exec-delete db stmt pv))
       ((stmt-create-table-p stmt) (exec-create-table db stmt))
+      ((stmt-alter-add-p stmt) (exec-alter-add-column db stmt))
       ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
       ((stmt-create-index-p stmt) (exec-create-index db stmt))
       ((stmt-drop-index-p stmt) (exec-drop-index db stmt))
