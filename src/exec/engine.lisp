@@ -72,6 +72,8 @@
   ;; --- incremental persistence bookkeeping (see PERSIST-DB) -----------------
   (dirty-tables nil)                            ; hash: table name -> T since last persist
   (dirty-indexes nil)                           ; hash: index name -> T since last persist
+  (dirty-rows nil)                              ; fast-path dirty rows: NIL, list of (tname . cell), or :overflow
+  (dirty-rows-count 0)                          ; number of entries in DIRTY-ROWS
   (schema-dirty nil)                            ; T => next persist rebuilds the whole image
   (layout nil)                                  ; hash: table name -> (heap-first . heap-last) on disk
   (btree-roots nil)                             ; hash: index name -> B+tree root page on disk
@@ -172,9 +174,55 @@
     (when sht (setf (gethash name sht) t)))
   name)
 
+(defparameter *dirty-rows-max* 64
+  "Maximum fast-path dirty-row entries tracked before falling back to full scan.")
+
+(defvar *exec-update-pk-fast-hit* nil
+  "Dynamic flag bound in EXEC-STATEMENT; T when %EXEC-UPDATE-PK-FAST handled the statement.")
+
+(defun db-invalidate-dirty-rows (db)
+  "Force the next in-place persistence attempt to fall back to full row scan."
+  (setf (asql-db-dirty-rows db) :overflow
+        (asql-db-dirty-rows-count db) 0)
+  (let ((shared (asql-db-shared db)))
+    (when (and shared (not (db-isolated-p db)))
+      (setf (asql-db-dirty-rows shared) :overflow
+            (asql-db-dirty-rows-count shared) 0)))
+  db)
+
+(defun db-clear-dirty-rows (db)
+  "Clear tracked fast-path dirty rows after commit, rollback, reload, or close."
+  (setf (asql-db-dirty-rows db) nil
+        (asql-db-dirty-rows-count db) 0)
+  db)
+
+(defun db-record-dirty-row (db tname cell)
+  "Record a fast-path row mutation (TNAME . CELL) for file-backed databases.
+Overflows cleanly to :OVERFLOW when > *DIRTY-ROWS-MAX* entries are tracked."
+  (let* ((shared (asql-db-shared db))
+         (shared-ok (and shared (not (db-isolated-p db)))))
+    (when (or (asql-db-pager db) (and shared-ok (asql-db-pager shared)))
+      (when (not (eq (asql-db-dirty-rows db) :overflow))
+        (let ((cnt (asql-db-dirty-rows-count db)))
+          (if (>= cnt *dirty-rows-max*)
+              (db-invalidate-dirty-rows db)
+              (progn
+                (push (cons tname cell) (asql-db-dirty-rows db))
+                (setf (asql-db-dirty-rows-count db) (1+ cnt))
+                (when (and shared-ok (not (eq (asql-db-dirty-rows shared) :overflow)))
+                  (let ((scnt (asql-db-dirty-rows-count shared)))
+                    (if (>= scnt *dirty-rows-max*)
+                        (setf (asql-db-dirty-rows shared) :overflow
+                              (asql-db-dirty-rows-count shared) 0)
+                        (progn
+                          (push (cons tname cell) (asql-db-dirty-rows shared))
+                          (setf (asql-db-dirty-rows-count shared) (1+ scnt))))))))))))
+  cell)
+
 (defun db-mark-schema-dirty (db)
   "Note a schema change: the next persist rebuilds the whole image."
   (setf (asql-db-schema-dirty db) t)
+  (db-invalidate-dirty-rows db)
   (let ((shared (asql-db-shared db)))
     (when (and shared (not (db-isolated-p db)))
       (setf (asql-db-schema-dirty shared) t)))
@@ -186,6 +234,7 @@
         (di (asql-db-dirty-indexes db)))
     (when dt (clrhash dt))
     (when di (clrhash di)))
+  (db-clear-dirty-rows db)
   (setf (asql-db-schema-dirty db) nil)
   db)
 
@@ -2363,6 +2412,7 @@ through to general EXEC-UPDATE with zero mutation."
                  (ht nil)
                  (last-cell nil))
             (unless rows
+              (setq *exec-update-pk-fast-hit* t)
               (return-from %exec-update-pk-fast *update-0-0-result*))
             (if (and ent
                      (eq (svref ent 0) rows)
@@ -2390,7 +2440,9 @@ through to general EXEC-UPDATE with zero mutation."
                 ;; If nothing was appended since HT was built, row is absent.
                 (return-from %exec-update-pk-fast
                   (if (and last-cell (null (cdr last-cell)))
-                      *update-0-0-result*
+                      (progn
+                        (setq *exec-update-pk-fast-hit* t)
+                        *update-0-0-result*)
                       nil)))
               ;; Evaluate all RHS expressions against OLD row before mutating.
               ;; Copy-on-write row vector preserves SAVEPOINT / ROLLBACK TO
@@ -2413,6 +2465,8 @@ through to general EXEC-UPDATE with zero mutation."
                 (when (asql-table-col-hash tbl)
                   (setf (asql-table-col-hash tbl) nil))
                 (db-mark-table-dirty db tname)
+                (db-record-dirty-row db tname cell)
+                (setq *exec-update-pk-fast-hit* t)
                 *update-0-1-result*))))))))
 
 (defun exec-update (db stmt params)
@@ -3130,6 +3184,7 @@ refused COMMIT publishes nothing at all."
              :message (format nil "no such savepoint: ~A" name)))
     (rollback-to-savepoint-tx (asql-db-txm db) name)
     (restore-snapshot db (second sp))
+    (db-invalidate-dirty-rows db)
     (tx-log-truncate db (third sp))
     ;; deferred-constraint state returns to what it was at the savepoint;
     ;; PRAGMA defer_foreign_keys is left alone by ROLLBACK TO
@@ -3633,7 +3688,10 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
         (when (and (not autocommit)
                    (null file-backed)
                    (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)))
-          (let ((res (exec-statement-1 db stmt params)))
+          (let* ((*exec-update-pk-fast-hit* nil)
+                 (res (exec-statement-1 db stmt params)))
+            (unless *exec-update-pk-fast-hit*
+              (db-invalidate-dirty-rows db))
             (when (asql-db-shared db)
               (tx-log-record db stmt params))
             (return-from exec-statement res)))
@@ -3647,7 +3705,10 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                    (eq (funcall 'tx-lock-level db) :exclusive))
           (return-from exec-statement
             (unwind-protect
-                 (let ((res (exec-statement-1 db stmt params)))
+                 (let* ((*exec-update-pk-fast-hit* nil)
+                        (res (exec-statement-1 db stmt params)))
+                   (unless *exec-update-pk-fast-hit*
+                     (db-invalidate-dirty-rows db))
                    (tx-log-record db stmt params)
                    res)
               (unless (asql-db-tx-active db)
@@ -3821,7 +3882,14 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                        (when (/= g (asql-db-lock-gen db))
                          (db-reload-from-disk db)))))))
                (handler-case
-                   (let ((res (exec-statement-1 db stmt params)))
+                   (let* ((*exec-update-pk-fast-hit* nil)
+                          (res (exec-statement-1 db stmt params)))
+                     ;; Any non-fast-path mutating statement invalidates dirty-row tracking
+                     ;; so persistence falls back to the full row-scan in-place path.
+                     (when (and (not *exec-update-pk-fast-hit*)
+                                (not read-only)
+                                (not is-tx-ctrl))
+                       (db-invalidate-dirty-rows db))
                      ;; inside an isolated session transaction, remember the change so COMMIT
                      ;; can merge it into the latest committed catalog
                      (tx-log-record db stmt params)
