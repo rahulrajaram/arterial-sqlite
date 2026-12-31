@@ -1,5 +1,22 @@
 (in-package #:asql.exec)
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(fk-spec-child-col-idxs
+            fk-spec-on-delete
+            fk-spec-on-update
+            fk-parent-col-names
+            fk-resolve-parent-cols
+            fk-action-for-event
+            fk-validate-action
+            fk-default-values-for-cols
+            fk-key-change-map
+            fk-apply-set-null-rows
+            fk-apply-set-default-rows
+            fk-apply-cascade-update-rows
+            fk-validate-restrict-or-no-action
+            clear-generated-column-order-cache)
+          '#:asql.exec))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; Constraint validation
 ;;;; ---------------------------------------------------------------------------
@@ -20,38 +37,124 @@
       (push (cons (asql-table-name tbl) e) out))
     (nreverse out)))
 
+(defun fk-spec-child-col-idxs (spec)
+  "List of child column indices referenced by FK SPEC (single integer or list/vector)."
+  (let ((c (first spec)))
+    (cond ((listp c) c)
+          ((vectorp c) (coerce c 'list))
+          (t (list c)))))
+
+(defun fk-spec-on-delete (spec)
+  "ON DELETE referential action keyword of FK SPEC."
+  (or (fourth spec) :no-action))
+
+(defun fk-spec-on-update (spec)
+  "ON UPDATE referential action keyword of FK SPEC."
+  (or (seventh spec) :no-action))
+
+(defun fk-action-for-event (spec event)
+  "Effective referential action keyword of FK SPEC for parent EVENT (:DELETE or :UPDATE)."
+  (case event
+    (:update (fk-spec-on-update spec))
+    (t (fk-spec-on-delete spec))))
+
+(defun fk-validate-action (action what)
+  "Verify ACTION is a supported SQLite referential action for ON WHAT."
+  (unless (member action '(:no-action :restrict :set-null :set-default :cascade))
+    (error 'sql-runtime-error :code "42000"
+           :message (format nil "unsupported ON ~A action: ~A" what action)))
+  action)
+
 (defun table-fk-list (tbl)
-  "Every FOREIGN KEY of TBL as (CHILD-COLIDX PARENT-TABLE PARENT-COLS)."
+  "Every FOREIGN KEY of TBL as
+(CHILD-COLIDX PARENT-TABLE PARENT-COLS ON-DELETE DEFERRABLE INITIALLY-DEFERRED ON-UPDATE).
+Includes single-column FKs from COLINFO-FKS and composite table-level FKs from
+(ASQL-TABLE-FOREIGN-KEYS TBL) when that slot is present on the table struct.
+For composite FKs, CHILD-COLIDX is a list of column indices."
   (let* ((cols (asql-table-columns tbl))
-        (ncols (length cols))
-        (out nil))
+         (ncols (length cols))
+         (out nil))
     (dotimes (i ncols)
       (let ((c (aref cols i)))
         (dolist (fk (colinfo-fks c))
           (push (list i (fk-def-parent fk) (fk-def-cols fk)
                       (fk-def-on-delete fk)
                       (fk-def-deferrable fk)
-                      (fk-def-initially-deferred fk))
+                      (fk-def-initially-deferred fk)
+                      (fk-def-on-update fk))
                 out))))
+    (when (fboundp 'asql-table-foreign-keys)
+      (let ((tfks (funcall 'asql-table-foreign-keys tbl)))
+        (when tfks
+          (let ((cnames (table-col-names tbl)))
+            (dolist (entry tfks)
+              (unless (and (consp entry)
+                           (consp (cdr entry))
+                           (null (cddr entry))
+                           (let ((cn (first entry)))
+                             (and (listp cn) cn (every #'stringp cn)))
+                           (fk-def-p (second entry)))
+                (fk-foreign-key-mismatch
+                 (asql-table-name tbl)
+                 (if (and (consp entry) (consp (cdr entry)) (fk-def-p (second entry)))
+                     (fk-def-parent (second entry))
+                     "<invalid>")))
+              (let* ((child-names (first entry))
+                     (fk (second entry))
+                     (cidxs (mapcar (lambda (cn)
+                                      (let ((pos (position cn cnames :test #'string=)))
+                                        (unless pos
+                                          (fk-foreign-key-mismatch (asql-table-name tbl)
+                                                                   (fk-def-parent fk)))
+                                        pos))
+                                    child-names)))
+                (push (list (if (and cidxs (null (cdr cidxs))) (first cidxs) cidxs)
+                            (fk-def-parent fk)
+                            (fk-def-cols fk)
+                            (fk-def-on-delete fk)
+                            (fk-def-deferrable fk)
+                            (fk-def-initially-deferred fk)
+                            (fk-def-on-update fk))
+                      out)))))))
     (nreverse out)))
 
-(defun fk-parent-col-name (db spec)
-  "Parent column of FOREIGN KEY SPEC; the parent's single-column PRIMARY KEY
-when the REFERENCES clause named no column, matching SQLite.  Returns NIL when
-the parent has a composite PRIMARY KEY."
+(defun %fk-parent-pk-cols (ptbl)
+  "Parent table PTBL's PRIMARY KEY column names in PK-ORDINAL order (or table
+order if ordinals are unset)."
+  (let* ((pcs (asql-table-columns ptbl))
+         (n (length pcs))
+         (entries nil)
+         (has-ord nil))
+    (dotimes (i n)
+      (let ((c (aref pcs i)))
+        (when (colinfo-primary-key c)
+          (let ((ord (colinfo-pk-ordinal c)))
+            (when (and ord (> ord 0)) (setq has-ord t))
+            (push (cons (or ord 0) (colinfo-name c)) entries)))))
+    (setq entries (nreverse entries))
+    (when has-ord
+      (setq entries (stable-sort entries #'< :key #'car)))
+    (mapcar #'cdr entries)))
+
+(defun fk-parent-col-names (db spec)
+  "List of parent column names of FOREIGN KEY SPEC; resolves to the parent's
+PRIMARY KEY (single or composite, in PK-ORDINAL order) when REFERENCES named
+no columns, matching SQLite."
   (let ((pcols (third spec)))
     (if pcols
-        (first pcols)
+        (if (listp pcols)
+            pcols
+            (if (vectorp pcols) (coerce pcols 'list) (list pcols)))
         (let ((ptbl (find-table db (second spec))))
-          (when ptbl
-            (let* ((pcs (asql-table-columns ptbl))
-                   (n (length pcs))
-                   (name nil)
-                   (pk-count 0))
-              (dotimes (i n (when (= pk-count 1) name))
-                (when (colinfo-primary-key (aref pcs i))
-                  (incf pk-count)
-                  (setq name (colinfo-name (aref pcs i)))))))))))
+          (when ptbl (%fk-parent-pk-cols ptbl))))))
+
+(defun fk-parent-col-name (db spec)
+  "Single parent column of FOREIGN KEY SPEC; the parent's single-column PRIMARY
+KEY when the REFERENCES clause named no column, matching SQLite.  Returns NIL
+when the parent key is composite or cannot be resolved."
+  (let ((names (fk-parent-col-names db spec)))
+    (when (and names (null (cdr names)))
+      (first names))))
 
 (defun fk-foreign-key-mismatch (child parent)
   "Signal SQLite's clean 'foreign key mismatch' error (never 23503 with NIL)."
@@ -59,56 +162,92 @@ the parent has a composite PRIMARY KEY."
          :message (format nil "foreign key mismatch - \"~A\" referencing \"~A\""
                           child parent)))
 
+(defun %same-col-set-p (a b)
+  "T when column name lists A and B contain the exact same distinct names."
+  (and (= (length a) (length b))
+       (let ((seen nil))
+         (every (lambda (x)
+                  (and (not (member x seen :test #'string=))
+                       (progn (push x seen)
+                              (member x b :test #'string=))))
+                a))))
+
 (defun fk-parent-key-ok-p (db ptbl pos)
-  "T when PTBL's column at POS may be the target of a FOREIGN KEY: it must be
-a single-column PRIMARY KEY, a single-column UNIQUE constraint, or covered by
-a non-partial, non-expression single-column UNIQUE index on PTBL."
+  "T when PTBL's column index POS (integer for single-column FK, or list/vector
+of indices for a composite FK) may be the target of a FOREIGN KEY: it must match
+the full PRIMARY KEY, a full UNIQUE constraint, or a full non-partial,
+non-expression UNIQUE index on PTBL (column order may differ, matching SQLite)."
   (let* ((cols (asql-table-columns ptbl))
-         (c (aref cols pos))
-         (pk-count 0))
-    (dotimes (i (length cols))
-      (when (colinfo-primary-key (aref cols i))
-        (incf pk-count)))
-    (or (and (colinfo-primary-key c) (= pk-count 1))
-        (colinfo-unique c)
-        (when db
-          (let ((cname (colinfo-name c))
-                (found nil))
-            (dolist (ix (table-indexes db ptbl) found)
-              (when (and (asql-index-unique ix)
-                         (null (asql-index-predicate ix))
-                         (null (asql-index-key-exprs ix))
-                         (equal (asql-index-columns ix) (list cname)))
-                (setq found t))))))))
+         (ncols (length cols))
+         (positions (cond ((listp pos) pos)
+                          ((vectorp pos) (coerce pos 'list))
+                          (t (list pos)))))
+    (when (and positions
+               (every (lambda (p) (and (integerp p) (>= p 0) (< p ncols)))
+                      positions))
+      (let* ((req-names (mapcar (lambda (p) (colinfo-name (aref cols p))) positions))
+             (pk-names (%fk-parent-pk-cols ptbl)))
+        (or (and pk-names (%same-col-set-p req-names pk-names))
+            (and (null (cdr positions))
+                 (colinfo-unique (aref cols (first positions))))
+            (some (lambda (uc) (%same-col-set-p req-names uc))
+                  (asql-table-uniques ptbl))
+            (when db
+              (let ((found nil))
+                (dolist (ix (table-indexes db ptbl) found)
+                  (when (and (asql-index-unique ix)
+                             (null (asql-index-predicate ix))
+                             (null (asql-index-key-exprs ix))
+                             (%same-col-set-p req-names (asql-index-columns ix)))
+                    (setq found t))))))))))
 
 (defun fk-parent-target-error (db child-name spec)
   "NIL when SPEC's referenced parent key resolves to a PRIMARY KEY or UNIQUE
-key of an existing parent table, else the foreign key mismatch message."
+key of an existing parent table (single or composite), else the foreign key
+mismatch message."
   (let* ((ptable (second spec))
          (ptbl (find-table db ptable)))
     (if ptbl
-        (let* ((pcol (fk-parent-col-name db spec))
-               (pos (and pcol
-                         (position pcol (table-col-names ptbl) :test #'string=))))
-          (if (and pos (fk-parent-key-ok-p db ptbl pos))
+        (let* ((cidxs (fk-spec-child-col-idxs spec))
+               (pcols (fk-parent-col-names db spec))
+               (cnames (table-col-names ptbl))
+               (positions (and pcols
+                               (= (length pcols) (length cidxs))
+                               (mapcar (lambda (cn) (position cn cnames :test #'string=))
+                                       pcols))))
+          (if (and positions
+                   (every #'identity positions)
+                   (fk-parent-key-ok-p db ptbl positions))
               nil
               (format nil "foreign key mismatch - \"~A\" referencing \"~A\""
                       child-name (asql-table-name ptbl))))
         (format nil "foreign key mismatch - \"~A\" referencing \"~A\""
                 child-name ptable))))
 
-(defun fk-resolve-parent (db child-name spec)
+(defun fk-resolve-parent-cols (db child-name spec)
   "Resolve SPEC's referenced parent key for a foreign key of CHILD-NAME.
-Returns (values PARENT-TABLE PARENT-COLUMN-NAME); signals a clean foreign key
-mismatch error when the parent table or key cannot be resolved."
+Returns (values PARENT-TABLE PARENT-COLUMN-NAME-LIST); signals a clean
+foreign key mismatch error when the parent table or key cannot be resolved."
   (let ((err (fk-parent-target-error db child-name spec)))
     (when err
       (error 'sql-runtime-error :code "XX000" :message err))
     (let* ((ptbl (find-table db (second spec)))
-           (pcol (fk-parent-col-name db spec))
-           (pos (position pcol (table-col-names ptbl) :test #'string=)))
+           (cnames (table-col-names ptbl))
+           (cols (asql-table-columns ptbl))
+           (pcols (fk-parent-col-names db spec)))
       (values (asql-table-name ptbl)
-              (colinfo-name (aref (asql-table-columns ptbl) pos))))))
+              (mapcar (lambda (cn)
+                        (colinfo-name (aref cols (position cn cnames :test #'string=))))
+                      pcols)))))
+
+(defun fk-resolve-parent (db child-name spec)
+  "Resolve SPEC's referenced parent key for a foreign key of CHILD-NAME.
+Returns (values PARENT-TABLE PARENT-COLUMN-NAME) for single-column FKs and
+(values PARENT-TABLE PARENT-COLUMN-NAME-LIST) for composite FKs; signals a
+clean foreign key mismatch error when the parent table or key cannot be resolved."
+  (multiple-value-bind (ptable pcols)
+      (fk-resolve-parent-cols db child-name spec)
+    (values ptable (if (null (cdr pcols)) (first pcols) pcols))))
 
 (defun validate-checks (tbl rows db params)
   "Evaluate every CHECK constraint of TBL against ROWS.  A CHECK fails only when
@@ -126,34 +265,227 @@ it evaluates to FALSE: NULL (unknown) passes, as SQL and SQLite require."
   t)
 
 (defun fk-parent-buckets (db parent-table parent-col)
-  "Value buckets of PARENT-TABLE's PARENT-COL, or NIL when it cannot be resolved."
+  "Value buckets of PARENT-TABLE's PARENT-COL (a column name string for a
+single-column FK, or a list/vector of column names for a composite FK), or NIL
+when it cannot be resolved.  Parent rows with a NULL in any key column are
+omitted (MATCH SIMPLE)."
   (let ((ptbl (find-table db parent-table)))
     (when ptbl
-      (let ((pos (position parent-col (table-col-names ptbl) :test #'string=)))
-        (when pos (table-col-buckets ptbl pos))))))
+      (let ((pcols (cond ((listp parent-col) parent-col)
+                         ((vectorp parent-col) (coerce parent-col 'list))
+                         (t (list parent-col))))
+            (cnames (table-col-names ptbl)))
+        (cond
+          ((null pcols) nil)
+          ((null (cdr pcols))
+           (let ((pos (position (first pcols) cnames :test #'string=)))
+             (when pos (table-col-buckets ptbl pos))))
+          (t
+           (let ((positions (mapcar (lambda (cn) (position cn cnames :test #'string=))
+                                    pcols)))
+             (when (every #'identity positions)
+               (let ((ht (make-hash-table :test 'equal)))
+                 (dolist (r (asql-table-rows ptbl) ht)
+                   (let ((has-null nil)
+                         (key nil))
+                     (dolist (p positions)
+                       (let ((v (aref r p)))
+                         (if (sql-null-p v)
+                             (setq has-null t)
+                             (push (sql-value-key v) key))))
+                     (unless has-null
+                       (push r (gethash (nreverse key) ht))))))))))))))
+
+(defun %fk-row-key (row col-idxs)
+  "Lookup key for ROW at COL-IDXS (string for single col, list of strings for
+composite), or NIL when any key column is SQL NULL (MATCH SIMPLE)."
+  (if (null (cdr col-idxs))
+      (let ((v (aref row (first col-idxs))))
+        (unless (sql-null-p v)
+          (sql-value-key v)))
+      (let ((key nil))
+        (dolist (ci col-idxs (nreverse key))
+          (let ((v (aref row ci)))
+            (when (sql-null-p v)
+              (return-from %fk-row-key nil))
+            (push (sql-value-key v) key))))))
+
+(defun %fk-format-cols (names)
+  (format nil "~{~A~^, ~}" names))
 
 (defun %fk-child-deferred-p (db spec)
   "True when a child-side FOREIGN KEY check (INSERT/UPDATE of child) must be
-deferred to COMMIT.  ON DELETE RESTRICT governs parent DELETE/UPDATE, not
+deferred to COMMIT.  ON DELETE/UPDATE RESTRICT governs parent DELETE/UPDATE, not
 child INSERT/UPDATE."
   (and (or (asql-db-defer-fk-all db)
            (and (fifth spec) (sixth spec)))
        t))
 
-(defun fk-deferred-p (db spec)
+(defun fk-deferred-p (db spec &optional (event :delete))
   "True when FOREIGN KEY SPEC must be checked at COMMIT, not per statement.
-ON DELETE RESTRICT always fires immediately on parent change, even when the
-constraint is declared DEFERRABLE INITIALLY DEFERRED or defer_foreign_keys
+ON DELETE/UPDATE RESTRICT always fires immediately on parent change, even when
+the constraint is declared DEFERRABLE INITIALLY DEFERRED or defer_foreign_keys
 is ON (matching SQLite)."
-  (and (not (eq (fourth spec) :restrict))
+  (and (not (eq (fk-action-for-event spec event) :restrict))
        (%fk-child-deferred-p db spec)))
 
+(defun fk-default-values-for-cols (tbl col-idxs db params)
+  "Evaluate the declared DEFAULT expression (or +SQL-NULL+ when none) for each
+column index in COL-IDXS of TBL."
+  (let ((cols (asql-table-columns tbl))
+        (ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
+    (mapcar (lambda (ci)
+              (let ((d (colinfo-default (aref cols ci))))
+                (if d (eval-expr d ec) +sql-null+)))
+            col-idxs)))
+
+(defun fk-key-change-map (old-rows new-rows pidxs)
+  "Compare OLD-ROWS and NEW-ROWS across parent key indices PIDXS.
+Returns (values REMOVED-HT UPDATED-HT) where:
+- REMOVED-HT maps each non-NULL key present in OLD-ROWS but absent in NEW-ROWS to T.
+- UPDATED-HT maps each old non-NULL key to the list of new column values when
+  OLD-ROWS and NEW-ROWS have equal length and pair positionally with a changed
+  non-NULL key.
+Note: callers performing UPDATE must pass OLD-ROWS and NEW-ROWS in matching
+positional row order (as EXEC-UPDATE does); when row counts differ (e.g. DELETE
+or INSERT), UPDATED-HT is empty and only REMOVED-HT is populated."
+  (let ((idx-list (cond ((listp pidxs) pidxs)
+                        ((vectorp pidxs) (coerce pidxs 'list))
+                        (t (list pidxs))))
+        (gone (make-hash-table :test 'equal))
+        (live (make-hash-table :test 'equal))
+        (removed (make-hash-table :test 'equal))
+        (updated (make-hash-table :test 'equal)))
+    (dolist (r old-rows)
+      (let ((k (%fk-row-key r idx-list)))
+        (when k (setf (gethash k gone) t))))
+    (dolist (r new-rows)
+      (let ((k (%fk-row-key r idx-list)))
+        (when k (setf (gethash k live) t))))
+    (maphash (lambda (k v)
+               (declare (ignore v))
+               (unless (nth-value 1 (gethash k live))
+                 (setf (gethash k removed) t)))
+             gone)
+    (when (and old-rows new-rows (= (length old-rows) (length new-rows)))
+      (mapc (lambda (orow nrow)
+              (let ((ok (%fk-row-key orow idx-list))
+                    (nk (%fk-row-key nrow idx-list)))
+                (when (and ok nk (not (equal ok nk)))
+                  (setf (gethash ok updated)
+                        (mapcar (lambda (pidx) (aref nrow pidx)) idx-list)))))
+            old-rows new-rows))
+    (values removed updated)))
+
+(defun fk-apply-set-null-rows (ctbl cidxs match-fn db params)
+  "Return (values NEW-ROWS CHANGED-ROWS) with every column in CIDXS set to SQL
+NULL for rows matching MATCH-FN, generated columns recomputed, and validated
+via VALIDATE-ROW-SET without mutating CTBL."
+  (let ((idx-list (cond ((listp cidxs) cidxs)
+                        ((vectorp cidxs) (coerce cidxs 'list))
+                        (t (list cidxs))))
+        (newrows nil)
+        (changed nil))
+    (dolist (r (asql-table-rows ctbl))
+      (if (funcall match-fn r)
+          (let ((nr (vec-copy r)))
+            (dolist (ci idx-list)
+              (setf (aref nr ci) +sql-null+))
+            (compute-generated-columns ctbl nr db params)
+            (push nr changed)
+            (push nr newrows))
+          (push r newrows)))
+    (setq newrows (nreverse newrows)
+          changed (nreverse changed))
+    (when changed
+      (validate-row-set ctbl newrows changed db params))
+    (values newrows changed)))
+
+(defun fk-apply-set-default-rows (ctbl cidxs match-fn db params)
+  "Return (values NEW-ROWS CHANGED-ROWS) with every column in CIDXS reset to its
+declared DEFAULT (or SQL NULL when omitted, evaluated lazily on the first
+matching row) for rows matching MATCH-FN, generated columns recomputed, and
+validated via VALIDATE-ROW-SET without mutating CTBL."
+  (let ((idx-list (cond ((listp cidxs) cidxs)
+                        ((vectorp cidxs) (coerce cidxs 'list))
+                        (t (list cidxs))))
+        (defaults nil)
+        (defaults-ready nil)
+        (newrows nil)
+        (changed nil))
+    (dolist (r (asql-table-rows ctbl))
+      (if (funcall match-fn r)
+          (progn
+            (unless defaults-ready
+              (setq defaults (fk-default-values-for-cols ctbl idx-list db params)
+                    defaults-ready t))
+            (let ((nr (vec-copy r)))
+              (mapc (lambda (ci dv) (setf (aref nr ci) dv)) idx-list defaults)
+              (compute-generated-columns ctbl nr db params)
+              (push nr changed)
+              (push nr newrows)))
+          (push r newrows)))
+    (setq newrows (nreverse newrows)
+          changed (nreverse changed))
+    (when changed
+      (validate-row-set ctbl newrows changed db params))
+    (values newrows changed)))
+
+(defun fk-apply-cascade-update-rows (ctbl cidxs updated-ht db params)
+  "Return (values NEW-ROWS CHANGED-ROWS) with child key columns CIDXS updated
+using UPDATED-HT (mapping old key -> list of new column values), generated
+columns recomputed, and validated via VALIDATE-ROW-SET without mutating CTBL."
+  (let ((idx-list (cond ((listp cidxs) cidxs)
+                        ((vectorp cidxs) (coerce cidxs 'list))
+                        (t (list cidxs))))
+        (newrows nil)
+        (changed nil))
+    (dolist (r (asql-table-rows ctbl))
+      (let* ((k (%fk-row-key r idx-list))
+             (nvals (and k (gethash k updated-ht))))
+        (if nvals
+            (let ((nr (vec-copy r)))
+              (mapc (lambda (ci nv) (setf (aref nr ci) nv)) idx-list nvals)
+              (compute-generated-columns ctbl nr db params)
+              (push nr changed)
+              (push nr newrows))
+            (push r newrows))))
+    (setq newrows (nreverse newrows)
+          changed (nreverse changed))
+    (when changed
+      (validate-row-set ctbl newrows changed db params))
+    (values newrows changed)))
+
+(defun fk-validate-restrict-or-no-action (db ctname ctbl cidxs ptable pcols
+                                          fkspec &optional (event :delete))
+  "Enforce RESTRICT (always immediate) or NO ACTION (deferrable at COMMIT)
+for a referencing child violation."
+  (if (fk-deferred-p db fkspec event)
+      (progn
+        (setf (asql-db-deferred-fk-pending db) t)
+        :deferred)
+      (let* ((cols (asql-table-columns ctbl))
+             (idx-list (cond ((listp cidxs) cidxs)
+                             ((vectorp cidxs) (coerce cidxs 'list))
+                             (t (list cidxs))))
+             (pcol-list (cond ((listp pcols) pcols)
+                              ((vectorp pcols) (coerce pcols 'list))
+                              (t (list pcols))))
+             (cnames (mapcar (lambda (ci) (colinfo-name (aref cols ci))) idx-list)))
+        (error 'sql-runtime-error :code "23503"
+               :message (format nil "FOREIGN KEY constraint failed: ~A.~A references ~A(~A)"
+                                ctname
+                                (%fk-format-cols cnames)
+                                ptable
+                                (%fk-format-cols pcol-list))))))
+
 (defun validate-foreign-keys (tbl rows db &optional force-deferred self-mode self-rows)
-  "Enforce TBL's FOREIGN KEYs on ROWS when PRAGMA foreign_keys is ON.
-A NULL child value always satisfies the constraint (SQL standard).  A
-DEFERRABLE INITIALLY DEFERRED foreign key is skipped here (recording that a
-COMMIT-time check is due) unless FORCE-DEFERRED is true, as it is for the
-COMMIT-time sweep run by VALIDATE-ALL-FOREIGN-KEYS.
+  "Enforce TBL's FOREIGN KEYs (single-column and composite) on ROWS when PRAGMA
+foreign_keys is ON.  A NULL in any child key column always satisfies the
+constraint (MATCH SIMPLE, SQL standard).  A DEFERRABLE INITIALLY DEFERRED
+foreign key is skipped here (recording that a COMMIT-time check is due) unless
+FORCE-DEFERRED is true, as it is for the COMMIT-time sweep run by
+VALIDATE-ALL-FOREIGN-KEYS.
 When SELF-MODE is :APPEND or :REPLACE, self-referencing FKs validate parent
 keys against SELF-ROWS (combined with existing buckets for :APPEND, or
 replacing them for :REPLACE) so multi-row self-referencing INSERT/UPDATE
@@ -164,31 +496,36 @@ matches SQLite."
       (dolist (spec (table-fk-list tbl))
         (if (and (not force-deferred) (%fk-child-deferred-p db spec))
             (setf (asql-db-deferred-fk-pending db) t)
-            (multiple-value-bind (ptable pcol)
-                (fk-resolve-parent db tname spec)
-              (let* ((cidx (first spec))
+            (multiple-value-bind (ptable pcols)
+                (fk-resolve-parent-cols db tname spec)
+              (let* ((cidxs (fk-spec-child-col-idxs spec))
                      (self-p (and self-mode (string= ptable tname)))
                      (buckets (unless (and self-p (eq self-mode :replace))
-                                (fk-parent-buckets db ptable pcol)))
+                                (fk-parent-buckets db ptable pcols)))
                      (extra-keys (when self-p
-                                   (let ((pidx (position pcol (table-col-names tbl) :test #'string=)))
-                                     (when pidx
+                                   (let* ((tcnames (table-col-names tbl))
+                                          (pidxs (mapcar (lambda (pn)
+                                                           (position pn tcnames :test #'string=))
+                                                         pcols)))
+                                     (when (every #'identity pidxs)
                                        (let ((ht (make-hash-table :test 'equal)))
                                          (dolist (sr self-rows ht)
-                                           (let ((sv (aref sr pidx)))
-                                             (unless (sql-null-p sv)
-                                               (setf (gethash (sql-value-key sv) ht) t))))))))))
+                                           (let ((sk (%fk-row-key sr pidxs)))
+                                             (when sk
+                                               (setf (gethash sk ht) t))))))))))
                 (dolist (r rows)
-                  (let ((v (aref r cidx)))
-                    (unless (sql-null-p v)
-                      (let ((k (sql-value-key v)))
-                        (unless (or (and buckets (nth-value 1 (gethash k buckets)))
-                                    (and extra-keys (nth-value 1 (gethash k extra-keys))))
+                  (let ((k (%fk-row-key r cidxs)))
+                    (when k
+                      (unless (or (and buckets (nth-value 1 (gethash k buckets)))
+                                  (and extra-keys (nth-value 1 (gethash k extra-keys))))
+                        (let ((child-names (mapcar (lambda (ci) (colinfo-name (aref cols ci)))
+                                                   cidxs)))
                           (error 'sql-runtime-error :code "23503"
                                  :message (format nil "FOREIGN KEY constraint failed: ~A.~A references ~A(~A)"
                                                   tname
-                                                  (colinfo-name (aref cols cidx))
-                                                  ptable pcol)))))))))))))
+                                                  (%fk-format-cols child-names)
+                                                  ptable
+                                                  (%fk-format-cols pcols))))))))))))))
   t)
 
 (defun validate-all-foreign-keys (db)
@@ -353,10 +690,27 @@ tables and unknown columns."
      expr)
     (nreverse deps)))
 
+(defvar *gencol-order-cache* (make-hash-table :test 'eq)
+  "Bounded cache mapping a table's column vector (EQ identity) to its cached
+topological generated-column evaluation order list (or NIL when the table has
+no generated columns).  ALTER TABLE installs a fresh column vector, so entries
+invalidate automatically.")
+
+(defun clear-generated-column-order-cache ()
+  "Clear the cached generated-column topological evaluation order table."
+  (clrhash *gencol-order-cache*)
+  t)
+
 (defun %generated-column-order (tname cols)
   "Return generated column indices of COLS in topological dependency order
-(dependencies before dependents).  Signals SQLSTATE 42000 on self-references
-or circular dependencies."
+(dependencies before dependents).  Caches results keyed by COLS (EQ identity)
+when COLS is a vector.  Signals SQLSTATE 42000 on self-references or circular
+dependencies."
+  (when (vectorp cols)
+    (multiple-value-bind (cached hit)
+        (gethash cols *gencol-order-cache*)
+      (when hit
+        (return-from %generated-column-order cached))))
   (let* ((cvec (if (vectorp cols) cols (coerce cols 'vector)))
          (n (length cvec))
          (cnames (make-array n))
@@ -386,7 +740,12 @@ or circular dependencies."
       (dotimes (i n)
         (when (= (aref state i) 0)
           (visit i))))
-    (nreverse post)))
+    (let ((order (nreverse post)))
+      (when (vectorp cols)
+        (when (>= (hash-table-count *gencol-order-cache*) 4096)
+          (clrhash *gencol-order-cache*))
+        (setf (gethash cols *gencol-order-cache*) order))
+      order)))
 
 (defun validate-generated-columns (tname infos)
   "Refuse an ill-formed generated column definition at CREATE TABLE time."
@@ -404,18 +763,13 @@ or circular dependencies."
   t)
 
 (defun compute-generated-columns (tbl row db params)
-  "Fill in every generated column of ROW in topological dependency order."
+  "Fill in every generated column of ROW in topological dependency order,
+using the cached schema-keyed order to avoid re-running DFS per row."
   (let* ((cols (asql-table-columns tbl))
-         (n (length cols))
-         (has-gen nil))
-    (dotimes (i n)
-      (when (colinfo-generated-expr (aref cols i))
-        (setq has-gen t)
-        (return)))
-    (when has-gen
-      (let* ((tname (asql-table-name tbl))
-             (order (%generated-column-order tname cols))
-             (groups (list (cons tname (table-col-name-vec tbl)))))
+         (tname (asql-table-name tbl))
+         (order (%generated-column-order tname cols)))
+    (when order
+      (let ((groups (list (cons tname (table-col-name-vec tbl)))))
         (dolist (i order)
           (let ((ec (make-ectx :frame (row->frame groups row)
                                :outers nil :db db :params params)))
