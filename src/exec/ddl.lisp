@@ -249,7 +249,7 @@ to NEW (quoted when needed), with per-SELECT/subquery alias shadowing so
                              (setf (third cur-scope) t)
                              (setf (aref tok-table-replace i) t))
                            (setf (cdr top-from) :after-table))
-                          ((and prev2 (punct-p prev "."))
+                          ((and prev (punct-p prev "."))
                            (setf (cdr top-from) :after-table))
                           (is-ident
                            (let ((next (and (< (1+ i) n) (aref toks (1+ i)))))
@@ -315,6 +315,7 @@ to NEW (quoted when needed), with per-SELECT/subquery alias shadowing so
                      (end (token-pos tok)))
                 (when (eq (token-kind tok) :eof) (return))
                 (let* ((prev (and (> i 0) (aref toks (1- i))))
+                       (prev2 (and (> i 1) (aref toks (- i 2))))
                        (next (and (< (1+ i) n) (aref toks (1+ i))))
                        (sc (aref tok-scope i))
                        (is-ident (or (eq (token-kind tok) :ident)
@@ -323,7 +324,8 @@ to NEW (quoted when needed), with per-SELECT/subquery alias shadowing so
                          (or (aref tok-table-replace i)
                              (and is-ident
                                   (string= (token-val tok) old-l)
-                                  (not (and prev (punct-p prev ".")))
+                                  (or (not (and prev (punct-p prev ".")))
+                                      (%sql-main-schema-tok-p prev2))
                                   next (punct-p next ".")
                                   (scope-resolves-to-old-p sc))))
                        (seg (subseq sql prev-pos end)))
