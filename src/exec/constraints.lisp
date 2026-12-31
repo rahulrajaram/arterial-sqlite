@@ -125,37 +125,63 @@ it evaluates to FALSE: NULL (unknown) passes, as SQL and SQLite require."
       (let ((pos (position parent-col (table-col-names ptbl) :test #'string=)))
         (when pos (table-col-buckets ptbl pos))))))
 
-(defun fk-deferred-p (db spec)
-  "True when FOREIGN KEY SPEC must be checked at COMMIT, not per statement."
+(defun %fk-child-deferred-p (db spec)
+  "True when a child-side FOREIGN KEY check (INSERT/UPDATE of child) must be
+deferred to COMMIT.  ON DELETE RESTRICT governs parent DELETE/UPDATE, not
+child INSERT/UPDATE."
   (and (or (asql-db-defer-fk-all db)
            (and (fifth spec) (sixth spec)))
        t))
 
-(defun validate-foreign-keys (tbl rows db &optional force-deferred)
+(defun fk-deferred-p (db spec)
+  "True when FOREIGN KEY SPEC must be checked at COMMIT, not per statement.
+ON DELETE RESTRICT always fires immediately on parent change, even when the
+constraint is declared DEFERRABLE INITIALLY DEFERRED or defer_foreign_keys
+is ON (matching SQLite)."
+  (and (not (eq (fourth spec) :restrict))
+       (%fk-child-deferred-p db spec)))
+
+(defun validate-foreign-keys (tbl rows db &optional force-deferred self-mode self-rows)
   "Enforce TBL's FOREIGN KEYs on ROWS when PRAGMA foreign_keys is ON.
 A NULL child value always satisfies the constraint (SQL standard).  A
 DEFERRABLE INITIALLY DEFERRED foreign key is skipped here (recording that a
 COMMIT-time check is due) unless FORCE-DEFERRED is true, as it is for the
-COMMIT-time sweep run by VALIDATE-ALL-FOREIGN-KEYS."
+COMMIT-time sweep run by VALIDATE-ALL-FOREIGN-KEYS.
+When SELF-MODE is :APPEND or :REPLACE, self-referencing FKs validate parent
+keys against SELF-ROWS (combined with existing buckets for :APPEND, or
+replacing them for :REPLACE) so multi-row self-referencing INSERT/UPDATE
+matches SQLite."
   (when (and db (asql-db-foreign-keys db))
-    (let ((cols (asql-table-columns tbl)))
+    (let ((cols (asql-table-columns tbl))
+          (tname (asql-table-name tbl)))
       (dolist (spec (table-fk-list tbl))
-        (if (and (not force-deferred) (fk-deferred-p db spec))
+        (if (and (not force-deferred) (%fk-child-deferred-p db spec))
             (setf (asql-db-deferred-fk-pending db) t)
             (multiple-value-bind (ptable pcol)
-                (fk-resolve-parent db (asql-table-name tbl) spec)
+                (fk-resolve-parent db tname spec)
               (let* ((cidx (first spec))
-                     (buckets (fk-parent-buckets db ptable pcol)))
+                     (self-p (and self-mode (string= ptable tname)))
+                     (buckets (unless (and self-p (eq self-mode :replace))
+                                (fk-parent-buckets db ptable pcol)))
+                     (extra-keys (when self-p
+                                   (let ((pidx (position pcol (table-col-names tbl) :test #'string=)))
+                                     (when pidx
+                                       (let ((ht (make-hash-table :test 'equal)))
+                                         (dolist (sr self-rows ht)
+                                           (let ((sv (aref sr pidx)))
+                                             (unless (sql-null-p sv)
+                                               (setf (gethash (sql-value-key sv) ht) t))))))))))
                 (dolist (r rows)
                   (let ((v (aref r cidx)))
                     (unless (sql-null-p v)
-                      (when (or (null buckets)
-                                (not (nth-value 1 (gethash (sql-value-key v) buckets))))
-                        (error 'sql-runtime-error :code "23503"
-                               :message (format nil "FOREIGN KEY constraint failed: ~A.~A references ~A(~A)"
-                                                (asql-table-name tbl)
-                                                (colinfo-name (aref cols cidx))
-                                                ptable pcol))))))))))))
+                      (let ((k (sql-value-key v)))
+                        (unless (or (and buckets (nth-value 1 (gethash k buckets)))
+                                    (and extra-keys (nth-value 1 (gethash k extra-keys))))
+                          (error 'sql-runtime-error :code "23503"
+                                 :message (format nil "FOREIGN KEY constraint failed: ~A.~A references ~A(~A)"
+                                                  tname
+                                                  (colinfo-name (aref cols cidx))
+                                                  ptable pcol)))))))))))))
   t)
 
 (defun validate-all-foreign-keys (db)
@@ -430,16 +456,26 @@ every check succeeds.  Leaves TBL untouched on any error."
   (let* ((cols (asql-table-columns tbl))
          (ncols (length cols))
          (tname (asql-table-name tbl)))
-    ;; 1. STRICT / NOT NULL on new rows
-    (dolist (r new-rows)
-      (dotimes (i ncols)
-        (let ((c (aref cols i)))
-          (when (asql-table-strict tbl)
-            (setf (aref r i) (strict-check-value tname c (aref r i))))
-          (when (and (colinfo-not-null c) (sql-null-p (aref r i)))
-            (error 'sql-runtime-error :code "23502"
-                   :message (format nil "NOT NULL constraint failed: ~A.~A"
-                                    tname (colinfo-name c)))))))
+    ;; 1. STRICT / column affinity / NOT NULL on new rows
+    (let ((strict-p (asql-table-strict tbl))
+          (affs (unless (asql-table-strict tbl)
+                  (let ((v (make-array ncols)))
+                    (dotimes (i ncols v)
+                      (setf (aref v i) (sql-type-affinity (colinfo-type (aref cols i)))))))))
+      (dolist (r new-rows)
+        (dotimes (i ncols)
+          (let ((c (aref cols i)))
+            (if strict-p
+                (setf (aref r i) (strict-check-value tname c (aref r i)))
+                (let ((aff (aref affs i)))
+                  (unless (eq aff :blob)
+                    (let* ((ov (aref r i))
+                           (nv (sql-apply-affinity ov aff)))
+                      (unless (eq nv ov) (setf (aref r i) nv))))))
+            (when (and (colinfo-not-null c) (sql-null-p (aref r i)))
+              (error 'sql-runtime-error :code "23502"
+                     :message (format nil "NOT NULL constraint failed: ~A.~A"
+                                      tname (colinfo-name c))))))))
     ;; 2. PK / UNIQUE check against cached hash tables (no mutation yet)
     (let ((entries (ensure-table-unique-cache tbl))
           (pending-keys nil))
@@ -476,7 +512,7 @@ every check succeeds.  Leaves TBL untouched on any error."
             (when has-expr-ix (check-expression-indexes tbl all db params)))))
       ;; 4. CHECK & FOREIGN KEY on new rows only
       (validate-checks tbl new-rows db params)
-      (validate-foreign-keys tbl new-rows db)
+      (validate-foreign-keys tbl new-rows db nil :append new-rows)
       ;; 5. Commit in-memory mutations atomically in O(1)
       (dolist (pe pending-keys)
         (let ((ht (car pe)))
@@ -499,12 +535,22 @@ statement actually wrote), so loading N rows stays linear instead of re-checking
 every stored row per statement; PRIMARY KEY / UNIQUE uniqueness still has to
 compare against EVERY row of ALL-ROWS."
   (let* ((cols (asql-table-columns tbl))
-         (ncols (length cols)))
+         (ncols (length cols))
+         (strict-p (asql-table-strict tbl))
+         (affs (unless strict-p
+                 (let ((v (make-array ncols)))
+                   (dotimes (i ncols v)
+                     (setf (aref v i) (sql-type-affinity (colinfo-type (aref cols i)))))))))
     (dolist (r check-rows)
       (dotimes (i ncols)
         (let ((c (aref cols i)))
-          (when (asql-table-strict tbl)
-            (setf (aref r i) (strict-check-value (asql-table-name tbl) c (aref r i))))
+          (if strict-p
+              (setf (aref r i) (strict-check-value (asql-table-name tbl) c (aref r i)))
+              (let ((aff (aref affs i)))
+                (unless (eq aff :blob)
+                  (let* ((ov (aref r i))
+                         (nv (sql-apply-affinity ov aff)))
+                    (unless (eq nv ov) (setf (aref r i) nv))))))
           (when (and (colinfo-not-null c) (sql-null-p (aref r i)))
             (error 'sql-runtime-error :code "23502"
                    :message (format nil "NOT NULL constraint failed: ~A.~A"
@@ -525,7 +571,7 @@ compare against EVERY row of ALL-ROWS."
     (validate-unique-indexes tbl all-rows db params)
     (check-expression-indexes tbl all-rows db params)
   (validate-checks tbl check-rows db params)
-  (validate-foreign-keys tbl check-rows db)
+  (validate-foreign-keys tbl check-rows db nil :replace all-rows)
   t)
 
 (defun validate-rows (tbl rows db params)
