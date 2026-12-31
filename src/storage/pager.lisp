@@ -33,15 +33,15 @@
 (defun page-type (buf) (aref buf 0))
 (defun page-set-type (buf v) (setf (aref buf 0) v))
 
-(defun page-nslots (buf) (u16le-ref buf 2))
+(defun page-nslots (buf) (+ (aref buf 2) (* (aref buf 3) 256)))
 (defun page-set-nslots (buf v) (u16le-set buf 2 v))
-(defun page-next (buf) (u32le-ref buf 4))
+(defun page-next (buf) (%decode-u32le buf 4))
 (defun page-set-next (buf v) (u32le-set buf 4 v))
-(defun page-free-start (buf) (u16le-ref buf 8))
+(defun page-free-start (buf) (+ (aref buf 8) (* (aref buf 9) 256)))
 (defun page-set-free-start (buf v) (u16le-set buf 8 v))
-(defun page-free-end (buf) (u16le-ref buf 10))
+(defun page-free-end (buf) (+ (aref buf 10) (* (aref buf 11) 256)))
 (defun page-set-free-end (buf v) (u16le-set buf 10 v))
-(defun page-extra (buf) (u32le-ref buf 12))
+(defun page-extra (buf) (%decode-u32le buf 12))
 (defun page-set-extra (buf v) (u32le-set buf 12 v))
 
 (defun %copy-octets (dst s1 src s2 n)
@@ -71,8 +71,12 @@
   (page-set-extra buf 0)
   buf)
 
-(defun page-slot-offset (buf i) (u16le-ref buf (+ +page-header-size+ (* +slot-size+ i))))
-(defun page-slot-length (buf i) (u16le-ref buf (+ +page-header-size+ (* +slot-size+ i) 2)))
+(defun page-slot-offset (buf i)
+  (let ((off (+ +page-header-size+ (* i 4))))
+    (+ (aref buf off) (* (aref buf (1+ off)) 256))))
+(defun page-slot-length (buf i)
+  (let ((off (+ +page-header-size+ (* i 4) 2)))
+    (+ (aref buf off) (* (aref buf (1+ off)) 256))))
 
 (defun page-set-slot (buf i off len)
   (u16le-set buf (+ +page-header-size+ (* +slot-size+ i)) off)
@@ -222,8 +226,8 @@
              (pg-free-head p) 0)
        (%pager-write-meta p))
       (t
-       (let ((ver (u32le-ref buf 8))
-             (crc (u32le-ref buf 24))
+       (let ((ver (%decode-u32le buf 8))
+             (crc (%decode-u32le buf 24))
              (want (crc32 buf 0 24)))
          (unless (= ver +format-version+)
            (error 'io-error
@@ -232,9 +236,9 @@
            (error 'io-error
                   :message (format nil "meta page CRC32 mismatch (stored ~8,'0X, computed ~8,'0X)"
                                    crc want)))
-         (setf (pg-n-pages p) (max 1 (u32le-ref buf 12))
-               (pg-catalog-root p) (u32le-ref buf 16)
-               (pg-free-head p) (u32le-ref buf 20))))))
+         (setf (pg-n-pages p) (max 1 (%decode-u32le buf 12))
+               (pg-catalog-root p) (%decode-u32le buf 16)
+               (pg-free-head p) (%decode-u32le buf 20))))))
   p)
 
 (defun open-pager (path &key (buffer-pages 256))
@@ -563,7 +567,7 @@ Skips os-pread and redundant zero-fills for brand-new pages past EOF."
              (ok nil))
         (unwind-protect
              (let ((buf (bframe-data f)))
-               (setf (pg-free-head p) (u32le-ref buf 0))
+               (setf (pg-free-head p) (%decode-u32le buf 0))
                (page-init buf ptype)
                (setf (bframe-dirty f) t
                      ok t)
