@@ -415,7 +415,9 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
            (setq nth-k
                  (cond ((sql-null-p nv) 0)
                        ((integerp nv) nv)
-                       ((and (floatp nv) (finite-double-p nv)) (truncate nv))
+                       ((and (floatp nv) (finite-double-p nv)
+                             (= nv (float (truncate nv) 1.0d0)))
+                        (truncate nv))
                        (t 0)))
            (unless (> nth-k 0)
              (error 'sql-runtime-error :code "22023"
