@@ -1206,7 +1206,7 @@ constraint.  A target that names no unique constraint is refused like SQLite."
 
 (defstruct ins-state
   db tbl name alias cnames params or-clause upsert-action target-cols sets uwhere
-  ret-plan rows tail updated tally (ret-rows nil))
+  ret-plan rows tail tally (ret-rows nil))
 
 (defun record-returning-row (st row)
   "Remember the RETURNING projection of the post-statement ROW."
@@ -1320,8 +1320,6 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
               (fk-enforce-parent-change db (ins-state-name st) rows post)
               (setf (ins-state-rows st) post
                     (ins-state-tail st) (last post)))
-            (setf (gethash existing (ins-state-updated st)) t
-                  (gethash nr (ins-state-updated st)) t)
             (incf (ins-state-tally st))
             (record-returning-row st nr)
             (fire-trigger-phase db tkey :after :update setcols params
@@ -1351,9 +1349,6 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
                ((eq or-clause :fail) :stop)
                (t (signal-violation v)))))
       ((eq (ins-state-upsert-action st) :nothing) nil)
-      ((gethash hit (ins-state-updated st))
-       (error 'sql-runtime-error :code "21000"
-              :message "ON CONFLICT DO UPDATE command cannot affect row a second time"))
       (t (upsert-do-update st cand hit)))))
 
 (defun insert-apply-row (st cand)
@@ -1376,31 +1371,40 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
   "Row-by-row INSERT for OR IGNORE / OR REPLACE / OR FAIL and ON CONFLICT: the
 conflict resolution of one row changes the row set the next row sees.  The
 statement is atomic: an error restores the pre-statement rows."
-  (let* ((cnames (table-col-name-vec tbl))
+  (let* ((tkey (asql-table-name tbl))
+         (cnames (table-col-name-vec tbl))
+         (or-clause (stmt-insert-or-clause stmt))
          (action (stmt-insert-upsert-action stmt))
          (returning (stmt-insert-returning stmt))
+         (sets (resolve-assignment-columns tbl (stmt-insert-upsert-sets stmt)))
+         (setcols (when (eq action :update) (set-column-names tbl sets)))
          (snap (when (or (asql-db-foreign-keys db)
-                         (triggers-present-p db (asql-table-name tbl) :insert))
+                         (triggers-present-p db tkey :insert)
+                         (triggers-present-p db tkey :update)
+                         (triggers-present-p db tkey :delete))
                  (snapshot-trigger-state db)))
          (orig (asql-table-rows tbl))
          (rows (copy-list orig))
          (st (make-ins-state :db db :tbl tbl :name name :alias name :cnames cnames
                              :params params
-                             :or-clause (stmt-insert-or-clause stmt)
+                             :or-clause or-clause
                              :upsert-action action
                              :target-cols (if action
                                               (resolve-upsert-target
                                                tbl (stmt-insert-upsert-target stmt))
                                               nil)
-                             :sets (resolve-assignment-columns
-                                    tbl (stmt-insert-upsert-sets stmt))
+                             :sets sets
                              :uwhere (stmt-insert-upsert-where stmt)
                              :ret-plan (when returning
                                          (returning-plan returning name cnames))
                              :rows rows
                              :tail (last rows)
-                             :updated (make-hash-table :test 'eq)
                              :tally 0)))
+    (validate-active-triggers db tbl :insert nil)
+    (when (eq action :update)
+      (validate-active-triggers db tbl :update setcols))
+    (when (and (eq or-clause :replace) (asql-db-recursive-triggers db))
+      (validate-active-triggers db tbl :delete nil))
     (handler-case
         (let ((stop nil))
           (dolist (cand (insert-candidate-rows db stmt tbl idxs params))
