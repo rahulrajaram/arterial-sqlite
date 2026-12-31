@@ -130,6 +130,8 @@ DELETE has changed its rows."
          (key (and name (db-catalog-key db name)))
          (ht (db-fts-tables db))
          (ft (and key ht (gethash key ht))))
+    (when (and ft (rtree-module-p (fts-table-module ft)))
+      (return-from fts5-sync-statement (values)))
     (when ft (fts5-sync db ft)))
   (values))
 
@@ -181,12 +183,15 @@ Only the fts5 module is supported; any other module is refused loudly."
         (cols (stmt-create-virtual-table-columns stmt))
         (opts (stmt-create-virtual-table-options stmt))
         (ine (stmt-create-virtual-table-if-not-exists stmt)))
-    (unless (string= module "fts5")
-      (error 'sql-unsupported-error
-             :message (format nil "no such module: ~A" module)))
     (when (stmt-create-virtual-table-temp stmt)
       (error 'sql-unsupported-error
              :message "CREATE TEMP VIRTUAL TABLE is not supported"))
+    (when (rtree-module-p module)
+      (return-from exec-create-virtual-table
+        (exec-create-rtree-table db name module cols ine)))
+    (unless (string= module "fts5")
+      (error 'sql-unsupported-error
+             :message (format nil "no such module: ~A" module)))
     (when (position #\. name)
       (error 'sql-unsupported-error
              :message "schema-qualified virtual table names are not supported"))
@@ -449,16 +454,19 @@ match to one column (a column-filtered MATCH)."
       (return g))))
 
 (defun fts5-group-fts-table (db group)
-  "The FTS5 metadata record describing colgroup GROUP, or NIL."
+  "The FTS5 metadata record describing colgroup GROUP, or NIL (excludes R-Tree)."
   (let ((ht (db-fts-tables db)))
     (when ht
-      (let ((alias (colgroup-alias group))
-            (names (colgroup-names group)))
-        (or (and alias (stringp alias) (gethash alias ht))
+      (let* ((alias (colgroup-alias group))
+             (names (colgroup-names group))
+             (direct (and alias (stringp alias) (gethash alias ht))))
+        (if (and direct (string-equal (fts-table-module direct) "fts5"))
+            direct
             (let ((found nil))
               (maphash (lambda (k v)
                          (declare (ignore k))
                          (when (and (null found)
+                                    (string-equal (fts-table-module v) "fts5")
                                     (equalp (fts-table-columns v) names))
                            (setq found v)))
                        ht)
