@@ -2164,14 +2164,20 @@ without releasing the lock in between."
         (tx-log-record db stmt params)
         (return-from exec-statement res)))
     ;; Fast path 2: active transaction already holds :exclusive lock for DML.
+    ;; Still unwind-protect tx-lock-end in case a trigger RAISE(ROLLBACK)
+    ;; terminates the transaction inside exec-statement-1.
     (when (and (not autocommit)
                file-backed
                (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt))
                (%tx-lock-api-ready-p)
                (eq (funcall 'tx-lock-level db) :exclusive))
-      (let ((res (exec-statement-1 db stmt params)))
-        (tx-log-record db stmt params)
-        (return-from exec-statement res)))
+      (return-from exec-statement
+        (unwind-protect
+             (let ((res (exec-statement-1 db stmt params)))
+               (tx-log-record db stmt params)
+               res)
+          (unless (asql-db-tx-active db)
+            (funcall 'tx-lock-end db)))))
     (let* ((is-pragma (stmt-pragma-p stmt))
            (pname (if is-pragma (pragma-base-name stmt) ""))
            (is-busy-pragma (and is-pragma (string= pname "busy_timeout")))
@@ -2223,18 +2229,19 @@ without releasing the lock in between."
                      (if (and (null (funcall 'tx-lock-level db))
                               (asql.storage::os-flock
                                lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+)))
-                         (multiple-value-bind (g pid) (db-read-lock-stamp lf)
-                           (declare (ignore pid))
-                           (if (= g (asql-db-lock-gen db))
-                               (setq fast-sh-locked t)
-                               (progn
-                                 (asql.storage::os-flock lf asql.storage::+lock-un+)
-                                 (db-acquire-lock db)
-                                 (setq locked t)
-                                 (multiple-value-bind (g2 pid2) (db-read-lock-stamp lf)
-                                   (declare (ignore pid2))
-                                   (when (/= g2 (asql-db-lock-gen db))
-                                     (db-reload-from-disk db))))))
+                         (progn
+                           (setq fast-sh-locked t)
+                           (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+                             (declare (ignore pid))
+                             (unless (= g (or (asql-db-lock-gen db) 0))
+                               (setq fast-sh-locked nil)
+                               (asql.storage::os-flock lf asql.storage::+lock-un+)
+                               (db-acquire-lock db)
+                               (setq locked t)
+                               (multiple-value-bind (g2 pid2) (db-read-lock-stamp lf)
+                                 (declare (ignore pid2))
+                                 (when (/= g2 (or (asql-db-lock-gen db) 0))
+                                   (db-reload-from-disk db))))))
                          (progn
                            (setq end-tx-lock t)
                            (multiple-value-bind (lvl stale) (funcall 'tx-lock-on-read db)
