@@ -108,6 +108,8 @@
   (busy-timeout 0)                              ; PRAGMA busy_timeout (ms)
   (lock-file nil)                               ; os-file handle for <db>.lock
   (lock-gen 0)                                  ; last observed cross-process commit gen
+  (locking-mode :normal)                        ; PRAGMA locking_mode (:normal | :exclusive)
+  (exclusive-held nil)                          ; T when exclusive .lock flock is retained
   ;; --- extra PRAGMAs (P1-PRAGMAS-CORE) --------------------------------------
   (cache-size -2000)                            ; PRAGMA cache_size (per-connection)
   (application-id 0)                            ; PRAGMA application_id
@@ -469,6 +471,47 @@ A file-backed database replays its write-ahead log before its catalog is read."
       (ignore-errors (asql.storage::os-flock lf asql.storage::+lock-un+))))
   (values))
 
+(defun db-acquire-exclusive-hold (db)
+  "Acquire and retain an exclusive flock on DB's lock file until released by
+PRAGMA locking_mode=NORMAL (on subsequent statement/tx end) or CLOSE-DB.
+Refreshes from disk once if another process bumped the lock stamp.
+If DB previously held a NORMAL-mode entry in *TX-LOCK-STATES* (mid-tx switch
+to EXCLUSIVE), releases its .wlock sidecar and removes the entry WITHOUT
+unlocking <db>.lock so the retained LOCK_EX is never dropped."
+  (let ((lf (asql-db-lock-file db)))
+    (when (null lf) (return-from db-acquire-exclusive-hold nil))
+    (when (asql-db-exclusive-held db)
+      (return-from db-acquire-exclusive-hold t))
+    (db-acquire-lock db)
+    (let ((ok nil))
+      (unwind-protect
+           (progn
+             (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+               (declare (ignore pid))
+               (when (/= g (or (asql-db-lock-gen db) 0))
+                 (db-reload-from-disk db)))
+             ;; Drop any stale NORMAL-mode tx-lock record & .wlock without
+             ;; calling %tx-lock-unlock-main so LOCK_EX stays held.
+             (when (and (boundp '*tx-lock-states*)
+                        (fboundp '%tx-lock-close-wlock))
+               (let* ((tbl (symbol-value '*tx-lock-states*))
+                      (st (and tbl (gethash db tbl))))
+                 (when st
+                   (ignore-errors (funcall '%tx-lock-close-wlock st))
+                   (remhash db tbl))))
+             (setf (asql-db-exclusive-held db) t
+                   ok t))
+        (unless ok
+          (db-release-lock db))))
+    t))
+
+(defun db-release-exclusive-hold (db)
+  "Release a retained exclusive flock held by DB, if any."
+  (when (and db (asql-db-exclusive-held db))
+    (setf (asql-db-exclusive-held db) nil)
+    (db-release-lock db))
+  (values))
+
 (defun db-reload-from-disk (db)
   "Replay WAL and reload catalog/tables/indexes from disk under exclusive lock."
   (let ((p (asql-db-path db))
@@ -556,9 +599,19 @@ another process may have advanced the WAL."
             (asql-db-tx-snapshot db) nil
             (asql-db-savepoints db) nil))
     ;; Release any cross-process tx locks BEFORE acquiring close-db's lock
-    ;; and BEFORE closing lock-file.
-    (when (fboundp 'tx-lock-end)
-      (ignore-errors (funcall 'tx-lock-end db)))
+    ;; and BEFORE closing lock-file.  If we already retain an exclusive hold,
+    ;; drop any lingering *tx-lock-states*/.wlock WITHOUT unlocking <db>.lock
+    ;; so the flush below stays protected by LOCK_EX.
+    (if (asql-db-exclusive-held db)
+        (when (and (boundp '*tx-lock-states*)
+                   (fboundp '%tx-lock-close-wlock))
+          (let* ((tbl (symbol-value '*tx-lock-states*))
+                 (st (and tbl (gethash db tbl))))
+            (when st
+              (ignore-errors (funcall '%tx-lock-close-wlock st))
+              (remhash db tbl))))
+        (when (fboundp 'tx-lock-end)
+          (ignore-errors (funcall 'tx-lock-end db))))
     (close-attached-dbs db)
     (when (asql-db-pager db)
       (let ((lf (asql-db-lock-file db))
@@ -567,8 +620,10 @@ another process may have advanced the WAL."
         (unwind-protect
              (progn
                (when lf
-                 (setq held (handler-case (db-acquire-lock db)
-                              (error () nil)))
+                 (if (asql-db-exclusive-held db)
+                     (setq held t)
+                     (setq held (handler-case (db-acquire-lock db)
+                                  (error () nil))))
                  (if (not held)
                      ;; Never flush or append to the WAL without holding the lock.
                      (setq stale t)
@@ -596,10 +651,13 @@ another process may have advanced the WAL."
                 (asql.storage::pager-wal-off (asql-db-pager db))
                 (ignore-errors (close-pager (asql-db-pager db)))
                 (ignore-errors (close-wal (asql-db-wal db)))))
+          (setf (asql-db-exclusive-held db) nil)
           (when held (db-release-lock db))
           (setf (asql-db-pager db) nil
                 (asql-db-wal db) nil
                 (asql-db-txm db) nil))))
+    (when (asql-db-exclusive-held db)
+      (db-release-exclusive-hold db))
     (when (asql-db-lock-file db)
       (ignore-errors (asql.storage::os-close (asql-db-lock-file db)))
       (setf (asql-db-lock-file db) nil))
@@ -2894,6 +2952,17 @@ without releasing the lock in between."
         (when (asql-db-shared db)
           (tx-log-record db stmt params))
         (return-from exec-statement res)))
+    ;; Hot path A2: file-backed EXCLUSIVE-held autocommit SELECT skips lock/stamp syscalls,
+    ;; stmt-read-only-p, query_only, and tx-lock-level hash lookup entirely.
+    (when (and file-backed
+               (asql-db-exclusive-held db)
+               (not (asql-db-tx-active db))
+               (stmt-select-p stmt))
+      (return-from exec-statement
+        (unwind-protect
+             (exec-statement-1 db stmt params)
+          (when (eq (asql-db-locking-mode db) :normal)
+            (db-release-exclusive-hold db)))))
     ;; Hot path B: non-file-backed active-transaction INSERT skips stmt-read-only-p/stmt-mutating-p.
     (when (and (null file-backed) (asql-db-tx-active db) (stmt-insert-p stmt))
       (when (%tier-b-query-only-p db)
@@ -2939,10 +3008,12 @@ without releasing the lock in between."
                    res)
               (unless (asql-db-tx-active db)
                 (funcall 'tx-lock-end db)))))
-        ;; Fast path 4: file-backed autocommit non-PRAGMA read-only SELECT.
+        ;; Fast path 4: file-backed autocommit non-PRAGMA read-only SELECT (NORMAL mode only).
         (when (and autocommit
                    read-only
                    file-backed
+                   (eq (asql-db-locking-mode db) :normal)
+                   (not (asql-db-exclusive-held db))
                    (not (stmt-pragma-p stmt))
                    (%tx-lock-api-ready-p)
                    (null (funcall 'tx-lock-level db)))
@@ -2973,16 +3044,27 @@ without releasing the lock in between."
              (pname (if is-pragma (pragma-base-name stmt) ""))
              (is-busy-pragma (and is-pragma (string= pname "busy_timeout")))
              (is-wal-ckpt-pragma (and is-pragma (string= pname "wal_checkpoint")))
+             (is-locking-mode-pragma (and is-pragma (string= pname "locking_mode")))
              (is-commit (stmt-commit-p stmt))
              (is-rollback (stmt-rollback-p stmt))
              (is-tx-ctrl (or (stmt-begin-p stmt) is-commit is-rollback
                              (stmt-rollback-to-p stmt) (stmt-savepoint-p stmt)
                              (stmt-release-p stmt)))
+             (excl-active (and file-backed
+                               (not is-busy-pragma)
+                               (not is-locking-mode-pragma)
+                               (not (and autocommit is-wal-ckpt-pragma))
+                               (or (eq (asql-db-locking-mode db) :exclusive)
+                                   (asql-db-exclusive-held db))))
              (use-tx-lock (and file-backed
+                               (not excl-active)
+                               (not is-locking-mode-pragma)
                                (%tx-lock-api-ready-p)
                                (not is-busy-pragma)
                                (not (and autocommit is-wal-ckpt-pragma))))
              (use-lock (and (not use-tx-lock)
+                            (not excl-active)
+                            (not is-locking-mode-pragma)
                             file-backed
                             (not is-busy-pragma)
                             (not (and autocommit is-wal-ckpt-pragma))
@@ -2999,6 +3081,9 @@ without releasing the lock in between."
         (unwind-protect
              (progn
                (cond
+                 (excl-active
+                  (unless (asql-db-exclusive-held db)
+                    (db-acquire-exclusive-hold db)))
                  (use-tx-lock
                   (cond
                     ;; --- Autocommit statements ---
@@ -3126,7 +3211,7 @@ without releasing the lock in between."
                        (let ((had-dirty (db-dirty-p db))
                              (need-persist-full (not (asql-db-persist-valid db))))
                          (maybe-persist db)
-                         (when (and (or locked tx-write-locked)
+                         (when (and (or locked tx-write-locked excl-active)
                                     (not (asql-db-tx-active db))
                                     (or had-dirty need-persist-full (and locked (not is-commit))))
                            (%db-bump-lock-gen db))))
@@ -3143,7 +3228,11 @@ without releasing the lock in between."
           (when (and use-tx-lock
                      (or end-tx-lock
                          (and release-on-no-tx (not (asql-db-tx-active db)))))
-            (funcall 'tx-lock-end db))))))))
+            (funcall 'tx-lock-end db))
+          (when (and excl-active
+                     (eq (asql-db-locking-mode db) :normal)
+                     (not (asql-db-tx-active db)))
+            (db-release-exclusive-hold db))))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Session configuration (SET / SHOW / RESET)

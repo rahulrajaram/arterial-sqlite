@@ -445,20 +445,25 @@ Never falls back to MAIN's index hash when checking TEMP or attached schemas."
                       :command-p nil :tag "PRAGMA")))
 
 (defun exec-pragma-locking-mode (db schema value)
-  "PRAGMA [schema.]locking_mode [= mode]: only NORMAL is supported."
+  "PRAGMA [schema.]locking_mode [= NORMAL | EXCLUSIVE]: get or set lock retention mode.
+In EXCLUSIVE mode, a file-backed connection retains its exclusive flock across
+statements and transactions until PRAGMA locking_mode=NORMAL is followed by a
+subsequent statement/transaction completion, or CLOSE-DB."
   (pragma-resolve-schema db schema)
   (when value
     (let ((m (string-downcase (string-trim-ws value))))
       (cond
-        ((string= m "normal") nil)
+        ((string= m "normal")
+         (setf (asql-db-locking-mode db) :normal))
         ((string= m "exclusive")
-         (error 'sql-unsupported-error
-                :message "PRAGMA locking_mode=EXCLUSIVE is not supported"))
+         (setf (asql-db-locking-mode db) :exclusive))
         (t
          (error 'sql-runtime-error :code "22023"
                 :message (format nil "invalid value for PRAGMA locking_mode: ~S" value))))))
   (make-exec-result :columns '("locking_mode")
-                    :rows '(("normal"))
+                    :rows (list (list (if (eq (asql-db-locking-mode db) :exclusive)
+                                          "exclusive"
+                                          "normal")))
                     :command-p nil :tag "PRAGMA"))
 
 (defun exec-pragma-max-page-count (db schema value)
