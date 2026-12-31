@@ -1982,7 +1982,7 @@ form otherwise."
 (defun %catalog-col-sql (ci &optional suppress-pk-p)
   "Reconstruct one column definition fragment for sqlite_schema.sql."
   (with-output-to-string (s)
-    (write-string (colinfo-name ci) s)
+    (write-string (%sql-quote-ident (colinfo-name ci)) s)
     (when (and (colinfo-type-given ci) (colinfo-type ci) (> (length (colinfo-type ci)) 0))
       (write-char #\Space s)
       (write-string (colinfo-type ci) s))
@@ -2002,7 +2002,7 @@ form otherwise."
       (write-string " COLLATE " s)
       (write-string (colinfo-collation ci) s))
     (when (colinfo-generated-text ci)
-      (write-string " AS (" s)
+      (write-string " GENERATED ALWAYS AS (" s)
       (write-string (colinfo-generated-text ci) s)
       (write-string (if (colinfo-generated-stored-p ci) ") STORED" ") VIRTUAL") s))))
 
