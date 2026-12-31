@@ -421,7 +421,7 @@ multi-way joins like SQLite's 17-table select5.test queries."
                    (residual (cadr plan))
                    (rows (cond
                            ((or (null lrows) (null rrows)) nil)
-                           (keys
+                           ((and keys (not (nocase-join-p on-expr nil db)))
                             (hash-join-rows lrows rrows keys residual groups outers db params
                                             :inner lwidth rwidth))
                            (on-expr

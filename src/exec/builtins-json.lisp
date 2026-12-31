@@ -450,3 +450,322 @@ arguments propagate to NULL before any parsing."
         (error (e) (error 'sql-runtime-error
                           :message (format nil "json_extract(): ~A" e))))))
 
+
+;;;; ---------------------------------------------------------------------------
+;;;; Full SQLite 3.53.1 JSON suite (P1-JSON-RTRIM)
+;;;; ---------------------------------------------------------------------------
+
+(defun %json-write-string (s out)
+  (write-char #\" out)
+  (dotimes (i (length s))
+    (let* ((ch (char s i))
+           (code (char-code ch)))
+      (cond
+        ((char= ch #\") (write-string "\\\"" out))
+        ((char= ch #\\) (write-string "\\\\" out))
+        ((= code 8) (write-string "\\b" out))
+        ((= code 12) (write-string "\\f" out))
+        ((char= ch #\Newline) (write-string "\\n" out))
+        ((char= ch #\Return) (write-string "\\r" out))
+        ((char= ch #\Tab) (write-string "\\t" out))
+        ((< code #x20) (format out "\\u~4,'0x" code))
+        (t (write-char ch out)))))
+  (write-char #\" out))
+
+(defun %json-write-node (node out &optional indent depth)
+  (let ((d (or depth 0)))
+    (case (jnode-kind node)
+      (:null (write-string "null" out))
+      (:true (write-string "true" out))
+      (:false (write-string "false" out))
+      (:int (format out "~D" (jnode-val node)))
+      (:real (write-string (format-sql-float (jnode-val node)) out))
+      (:string (%json-write-string (jnode-val node) out))
+      (:array
+       (let ((items (jnode-items node)))
+         (if (null items)
+             (write-string "[]" out)
+             (progn
+               (write-char #\[ out)
+               (when indent (write-char #\Newline out))
+               (let ((firstp t))
+                 (dolist (it items)
+                   (unless firstp
+                     (write-char #\, out)
+                     (when indent (write-char #\Newline out)))
+                   (setq firstp nil)
+                   (when indent
+                     (dotimes (k (1+ d)) (write-string indent out)))
+                   (%json-write-node it out indent (1+ d))))
+               (when indent
+                 (write-char #\Newline out)
+                 (dotimes (k d) (write-string indent out)))
+               (write-char #\] out)))))
+      (:object
+       (let ((items (jnode-items node)))
+         (if (null items)
+             (write-string "{}" out)
+             (progn
+               (write-char #\{ out)
+               (when indent (write-char #\Newline out))
+               (let ((firstp t))
+                 (dolist (kv items)
+                   (unless firstp
+                     (write-char #\, out)
+                     (when indent (write-char #\Newline out)))
+                   (setq firstp nil)
+                   (when indent
+                     (dotimes (k (1+ d)) (write-string indent out)))
+                   (%json-write-string (car kv) out)
+                   (write-string (if indent ": " ":") out)
+                   (%json-write-node (cdr kv) out indent (1+ d))))
+               (when indent
+                 (write-char #\Newline out)
+                 (dotimes (k d) (write-string indent out)))
+               (write-char #\} out))))))))
+
+(defun %json-render (node &optional indent)
+  (with-output-to-string (out)
+    (%json-write-node node out indent 0)))
+
+(defun %sql->jnode (v)
+  (cond
+    ((sql-null-p v) (make-jnode :kind :null))
+    ((integerp v) (make-jnode :kind :int :val v))
+    ((floatp v)
+     (if (finite-double-p v)
+         (make-jnode :kind :real :val v)
+         (make-jnode :kind :null)))
+    ((sql-blob-p v)
+     (error 'sql-runtime-error :message "JSON cannot hold BLOB values"))
+    (t (make-jnode :kind :string :val (sql-to-text v)))))
+
+(defun %jnode-type-name (node)
+  (case (jnode-kind node)
+    (:object "object")
+    (:array "array")
+    (:string "text")
+    (:int "integer")
+    (:real "real")
+    (:true "true")
+    (:false "false")
+    (:null "null")
+    (t "null")))
+
+(defun fn-json (args)
+  (require-exact-args "json" args 1)
+  (if (sql-null-p (first args))
+      +sql-null+
+      (%json-render (json-parse-document (sql-to-text (first args))))))
+
+(defun fn-json-valid (args)
+  (let ((n (length args)))
+    (unless (= n 1)
+      (if (= n 2)
+          (error 'sql-unsupported-error :message "json_valid() flags argument is not supported")
+          (wrong-arg-count "json_valid")))
+    (if (sql-null-p (first args))
+        +sql-null+
+        (handler-case
+            (progn (json-parse-document (sql-to-text (first args))) 1)
+          (error () 0)))))
+
+(defun fn-json-error-position (args)
+  (require-exact-args "json_error_position" args 1)
+  (if (sql-null-p (first args))
+      +sql-null+
+      (let* ((s (sql-to-text (first args)))
+             (p (make-jparse :src s :pos 0 :len (length s))))
+        (jp-skip-ws p)
+        (when (>= (jparse-pos p) (jparse-len p))
+          (return-from fn-json-error-position 1))
+        (handler-case
+            (progn
+              (jp-parse-value p 0)
+              (jp-skip-ws p)
+              (if (< (jparse-pos p) (jparse-len p))
+                  (1+ (jparse-pos p))
+                  0))
+          (error () (1+ (min (jparse-pos p) (length s))))))))
+
+(defun fn-json-quote (args)
+  (require-exact-args "json_quote" args 1)
+  (%json-render (%sql->jnode (first args))))
+
+(defun fn-json-array (args)
+  (let ((items nil))
+    (dolist (a args) (push (%sql->jnode a) items))
+    (%json-render (make-jnode :kind :array :items (nreverse items)))))
+
+(defun fn-json-object (args)
+  (when (oddp (length args))
+    (error 'sql-runtime-error :code "42725"
+           :message "json_object() requires an even number of arguments"))
+  (let ((items nil) (cur args))
+    (loop while cur do
+      (let ((k (first cur))
+            (v (second cur)))
+        (when (sql-null-p k)
+          (error 'sql-runtime-error :code "22004"
+                 :message "json_object() labels must be TEXT"))
+        (push (cons (sql-to-text k) (%sql->jnode v)) items)
+        (setq cur (cddr cur))))
+    (%json-render (make-jnode :kind :object :items (nreverse items)))))
+
+(defun fn-json-type (args)
+  (let ((n (length args)))
+    (unless (or (= n 1) (= n 2)) (wrong-arg-count "json_type"))
+    (if (builtin-null-arg-p args)
+        +sql-null+
+        (let ((root (json-parse-document (sql-to-text (first args)))))
+          (if (= n 1)
+              (%jnode-type-name root)
+              (let ((node (jp-eval-path root (jp-parse-path (sql-to-text (second args))))))
+                (if node (%jnode-type-name node) +sql-null+)))))))
+
+(defun fn-json-array-length (args)
+  (let ((n (length args)))
+    (unless (or (= n 1) (= n 2)) (wrong-arg-count "json_array_length"))
+    (if (builtin-null-arg-p args)
+        +sql-null+
+        (let* ((root (json-parse-document (sql-to-text (first args))))
+               (node (if (= n 1) root
+                         (jp-eval-path root (jp-parse-path (sql-to-text (second args)))))))
+          (cond ((null node) +sql-null+)
+                ((eq (jnode-kind node) :array) (length (jnode-items node)))
+                (t 0))))))
+
+(defun %json-pretty-indent (v)
+  (if (or (null v) (sql-null-p v))
+      "    "
+      (sql-to-text v)))
+
+(defun fn-json-pretty (args)
+  (let ((n (length args)))
+    (unless (or (= n 1) (= n 2)) (wrong-arg-count "json_pretty"))
+    (if (sql-null-p (first args))
+        +sql-null+
+        (%json-render (json-parse-document (sql-to-text (first args)))
+                      (if (= n 2) (%json-pretty-indent (second args)) "    ")))))
+
+(defun %json-mutate (node steps mode val)
+  "Apply MODE (:set, :insert, :replace, :remove) at STEPS on NODE."
+  (when (null steps)
+    (return-from %json-mutate
+      (cond ((eq mode :remove) nil)
+            ((or (eq mode :replace) (eq mode :set)) val)
+            (t node))))
+  (let ((st (first steps))
+        (rest-steps (rest steps)))
+    (cond
+      ((and (eq (car st) :key) (eq (jnode-kind node) :object))
+       (let* ((key (cdr st))
+              (items (jnode-items node))
+              (hit (assoc key items :test #'string=)))
+         (cond
+           ((null rest-steps)
+            (cond
+              ((eq mode :remove)
+               (make-jnode :kind :object
+                           :items (remove key items :key #'car :test #'string=)))
+              (hit
+               (when (or (eq mode :set) (eq mode :replace))
+                 (setf (cdr hit) val))
+               node)
+              (t
+               (if (or (eq mode :set) (eq mode :insert))
+                   (make-jnode :kind :object
+                               :items (append items (list (cons key val))))
+                   node))))
+           (hit
+            (setf (cdr hit) (%json-mutate (cdr hit) rest-steps mode val))
+            node)
+           ((and (or (eq mode :set) (eq mode :insert))
+                 (eq (car (first rest-steps)) :key))
+            (let ((child (%json-mutate (make-jnode :kind :object :items nil)
+                                       rest-steps mode val)))
+              (make-jnode :kind :object
+                          :items (append items (list (cons key child))))))
+           (t node))))
+      ((and (eq (car st) :count) (eq (jnode-kind node) :array) (null rest-steps))
+       (if (or (eq mode :set) (eq mode :insert))
+           (make-jnode :kind :array
+                       :items (append (jnode-items node) (list val)))
+           node))
+      ((and (or (eq (car st) :index) (eq (car st) :last))
+            (eq (jnode-kind node) :array))
+       (let* ((items (jnode-items node))
+              (len (length items))
+              (idx (if (eq (car st) :index) (cdr st) (- len (cdr st)))))
+         (cond
+           ((and (>= idx 0) (< idx len))
+            (if (null rest-steps)
+                (cond
+                  ((eq mode :remove)
+                   (make-jnode :kind :array
+                               :items (append (subseq items 0 idx) (subseq items (1+ idx)))))
+                  ((or (eq mode :set) (eq mode :replace))
+                   (setf (nth idx items) val)
+                   node)
+                  (t node))
+                (progn
+                  (setf (nth idx items) (%json-mutate (nth idx items) rest-steps mode val))
+                  node)))
+           (t node))))
+      (t node))))
+
+(defun %fn-json-edit (name args mode)
+  (require-min-args name args 1)
+  (when (sql-null-p (first args)) (return-from %fn-json-edit +sql-null+))
+  (let* ((root (json-parse-document (sql-to-text (first args))))
+         (pairs (rest args)))
+    (when (oddp (length pairs))
+      (error 'sql-runtime-error :code "42725"
+             :message (format nil "~A() requires path/value pairs" name)))
+    (loop while pairs do
+      (let ((p (first pairs))
+            (v (second pairs)))
+        (unless (sql-null-p p)
+          (setq root (%json-mutate root (jp-parse-path (sql-to-text p)) mode (%sql->jnode v))))
+        (setq pairs (cddr pairs))))
+    (%json-render root)))
+
+(defun fn-json-set (args) (%fn-json-edit "json_set" args :set))
+(defun fn-json-insert (args) (%fn-json-edit "json_insert" args :insert))
+(defun fn-json-replace (args) (%fn-json-edit "json_replace" args :replace))
+
+(defun fn-json-remove (args)
+  (require-min-args "json_remove" args 1)
+  (when (sql-null-p (first args)) (return-from fn-json-remove +sql-null+))
+  (let ((root (json-parse-document (sql-to-text (first args)))))
+    (dolist (p (rest args))
+      (when (sql-null-p p)
+        (return-from fn-json-remove +sql-null+))
+      (setq root (%json-mutate root (jp-parse-path (sql-to-text p)) :remove nil))
+      (when (null root)
+        (return-from fn-json-remove +sql-null+)))
+    (%json-render root)))
+
+(defun %json-merge-patch (target patch)
+  (if (not (eq (jnode-kind patch) :object))
+      patch
+      (let ((base (if (eq (jnode-kind target) :object)
+                      (copy-list (jnode-items target))
+                      nil)))
+        (dolist (kv (jnode-items patch))
+          (let ((k (car kv))
+                (pv (cdr kv)))
+            (if (eq (jnode-kind pv) :null)
+                (setq base (remove k base :key #'car :test #'string=))
+                (let ((hit (assoc k base :test #'string=)))
+                  (if hit
+                      (setf (cdr hit) (%json-merge-patch (cdr hit) pv))
+                      (setq base (append base (list (cons k (%json-merge-patch (make-jnode :kind :object) pv))))))))))
+        (make-jnode :kind :object :items base))))
+
+(defun fn-json-patch (args)
+  (require-exact-args "json_patch" args 2)
+  (if (builtin-null-arg-p args)
+      +sql-null+
+      (%json-render (%json-merge-patch (json-parse-document (sql-to-text (first args)))
+                                       (json-parse-document (sql-to-text (second args)))))))

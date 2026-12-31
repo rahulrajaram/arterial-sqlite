@@ -293,7 +293,7 @@ instead of the normalized type name that CAST uses."
 (defun parse-collation-name ()
   "Parse the collation name after COLLATE; unknown names are refused loudly."
   (let ((name (string-upcase (parse-name "collation name"))))
-    (unless (member name '("BINARY" "NOCASE") :test #'string=)
+    (unless (member name '("BINARY" "NOCASE" "RTRIM") :test #'string=)
       (error 'sql-runtime-error :code "42704"
              :message (format nil "no such collation sequence: ~A" name)))
     name))
