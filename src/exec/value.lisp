@@ -252,8 +252,8 @@ Non-numeric text yields 0."
 ;;; NOCASE folds only the ASCII letters A-Z to a-z; every other character is
 ;;; compared unchanged.  No locale or Unicode-aware case mapping is ever used.
 
-(defparameter *supported-collations* '("BINARY" "NOCASE")
-  "Collation names this engine understands (SQLite's built-in set, minus RTRIM).")
+(defparameter *supported-collations* '("BINARY" "NOCASE" "RTRIM")
+  "Collation names this engine understands (SQLite's full built-in set).")
 
 (defun sql-collation-name (name)
   "Canonical upper-case collation name; NIL becomes BINARY.  An unknown name is
@@ -278,13 +278,26 @@ refused loudly instead of silently behaving like BINARY."
                     (code-char (+ code 32))
                     c)))))))
 
+(defun sql-rtrim-spaces (s)
+  "Copy of S with trailing ASCII space characters (0x20) removed (SQLite RTRIM)."
+  (let ((end (length s)))
+    (loop while (and (> end 0) (char= (char s (1- end)) #\Space))
+          do (decf end))
+    (if (= end (length s)) s (subseq s 0 end))))
+
 (defun sql-text-compare (a b coll)
   "Compare two strings under collation COLL (-1, 0, 1)."
-  (if (and coll (string-equal coll "NOCASE"))
-      (let ((fa (sql-nocase-fold a))
-            (fb (sql-nocase-fold b)))
-        (cond ((string< fa fb) -1) ((string> fa fb) 1) (t 0)))
-      (cond ((string< a b) -1) ((string> a b) 1) (t 0))))
+  (cond
+    ((and coll (string-equal coll "NOCASE"))
+     (let ((fa (sql-nocase-fold a))
+           (fb (sql-nocase-fold b)))
+       (cond ((string< fa fb) -1) ((string> fa fb) 1) (t 0))))
+    ((and coll (string-equal coll "RTRIM"))
+     (let ((fa (sql-rtrim-spaces a))
+           (fb (sql-rtrim-spaces b)))
+       (cond ((string< fa fb) -1) ((string> fa fb) 1) (t 0))))
+    (t
+     (cond ((string< a b) -1) ((string> a b) 1) (t 0)))))
 
 (defun sql-value-compare (a b &optional coll)
   "Total order comparison of two SQL values (-1, 0, 1).
@@ -316,12 +329,13 @@ collation used when both values are TEXT (NIL = BINARY)."
             1 0))))
 
 (defun sql-collate-key (v coll)
-  "Hash key for V under collation COLL: a NOCASE key folds ASCII case in TEXT
-values, every other value keeps its ordinary SQL-VALUE-KEY identity."
+  "Hash key for V under collation COLL: NOCASE folds ASCII case in TEXT, RTRIM
+strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
   (let ((k (sql-value-key v)))
-    (if (and coll (string-equal coll "NOCASE") (stringp k))
-        (sql-nocase-fold k)
-        k)))
+    (cond
+      ((and coll (string-equal coll "NOCASE") (stringp k)) (sql-nocase-fold k))
+      ((and coll (string-equal coll "RTRIM") (stringp k)) (sql-rtrim-spaces k))
+      (t k))))
 
 (defun sql-null-equal-p (a b)
   "Equality treating NULL as equal to NULL (GROUP BY / IS NOT DISTINCT FROM)."
