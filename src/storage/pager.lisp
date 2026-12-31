@@ -44,10 +44,25 @@
 (defun page-extra (buf) (u32le-ref buf 12))
 (defun page-set-extra (buf v) (u32le-set buf 12 v))
 
+(defun %copy-octets (dst s1 src s2 n)
+  "Copy N octets from SRC[S2..S2+N) into distinct DST[S1..S1+N)."
+  (let ((i 0)
+        (lim (- n 3)))
+    (do () ((>= i lim))
+      (let ((d (+ s1 i))
+            (s (+ s2 i)))
+        (setf (aref dst d) (aref src s)
+              (aref dst (+ d 1)) (aref src (+ s 1))
+              (aref dst (+ d 2)) (aref src (+ s 2))
+              (aref dst (+ d 3)) (aref src (+ s 3))))
+      (incf i 4))
+    (do () ((>= i n) dst)
+      (setf (aref dst (+ s1 i)) (aref src (+ s2 i)))
+      (incf i))))
+
 (defun page-init (buf ptype)
   "Wipe BUF and lay down an empty slotted page of PTYPE."
-  (dotimes (i +page-size+ buf)
-    (setf (aref buf i) 0))
+  (fill buf 0)
   (page-set-type buf ptype)
   (page-set-nslots buf 0)
   (page-set-next buf 0)
@@ -73,8 +88,7 @@
     (when (> len 0)
       (let ((out (make-octet-vec len))
             (off (page-slot-offset buf i)))
-        (replace out buf :start1 0 :start2 off :end2 (+ off len))
-        out))))
+        (%copy-octets out 0 buf off len)))))
 
 (defun page-free-bytes (buf)
   (- (page-free-end buf) (page-free-start buf)))
@@ -89,7 +103,7 @@
       (let ((len (page-slot-length buf i)))
         (when (> len 0)
           (let ((off (page-slot-offset buf i)))
-            (replace tmp buf :start1 pos :start2 off :end2 (+ off len))
+            (%copy-octets tmp pos buf off len)
             (setf (aref locs i) (cons pos len))
             (incf pos len)))))
     (let ((end +page-size+))
@@ -100,7 +114,7 @@
               (let ((off (car loc))
                     (len (cdr loc)))
                 (decf end len)
-                (replace buf tmp :start1 end :start2 off :end2 (+ off len))
+                (%copy-octets buf end tmp off len)
                 (page-set-slot buf i end len)))))
       (page-set-free-end buf end)
       (page-set-free-start buf (+ +page-header-size+ (* +slot-size+ n)))))
@@ -108,18 +122,26 @@
 
 (defun page-insert-cell (buf data len)
   "Append a new slot pointing at LEN octets of DATA; NIL when the page is full."
-  (when (> (+ +slot-size+ len) (page-free-bytes buf))
-    (page-compact buf))
-  (when (< (page-free-bytes buf) (+ +slot-size+ len))
-    (return-from page-insert-cell nil))
-  (let* ((n (page-nslots buf))
-         (end (- (page-free-end buf) len)))
-    (replace buf data :start1 end :start2 0 :end2 len)
-    (page-set-slot buf n end len)
-    (page-set-nslots buf (1+ n))
-    (page-set-free-end buf end)
-    (page-set-free-start buf (+ +page-header-size+ (* +slot-size+ (1+ n))))
-    n))
+  (let ((n (page-nslots buf))
+        (need (+ +slot-size+ len)))
+    (when (> need (page-free-bytes buf))
+      ;; Avoid allocating a compaction scratch buffer if even reclaiming every
+      ;; hole cannot fit the new slot + payload.
+      (let ((live 0))
+        (dotimes (i n)
+          (incf live (page-slot-length buf i)))
+        (when (< (- +page-size+ (+ +page-header-size+ (* +slot-size+ n) live)) need)
+          (return-from page-insert-cell nil)))
+      (page-compact buf))
+    (when (< (page-free-bytes buf) need)
+      (return-from page-insert-cell nil))
+    (let ((end (- (page-free-end buf) len)))
+      (%copy-octets buf end data 0 len)
+      (page-set-slot buf n end len)
+      (page-set-nslots buf (1+ n))
+      (page-set-free-end buf end)
+      (page-set-free-start buf (+ +page-header-size+ (* +slot-size+ (1+ n))))
+      n)))
 
 (defun page-delete-cell (buf i)
   "Mark slot I dead (its bytes are reclaimed by the next compaction)."
@@ -133,7 +155,7 @@
       (return-from page-replace-cell nil))
     (if (<= len old)
         (let ((off (page-slot-offset buf i)))
-          (replace buf data :start1 off :start2 0 :end2 len)
+          (%copy-octets buf off data 0 len)
           (page-set-slot buf i off len)
           t)
         nil)))
@@ -242,14 +264,12 @@
                      (and (pg-committed-staging p) (gethash pid (pg-committed-staging p)))))
          (n 0))
     (if staged
-        (replace data staged)
+        (%copy-octets data 0 staged 0 +page-size+)
         (progn
           (when (pg-file p)
             (setq n (os-pread (pg-file p) data (* pid +page-size+) +page-size+)))
           (when (< n +page-size+)
-            (do ((i (max 0 n) (1+ i)))
-                ((>= i +page-size+))
-              (setf (aref data i) 0))))))
+            (fill data 0 :start (max 0 n) :end +page-size+)))))
   (values))
 
 (defun %pager-take-frame (p)
@@ -335,12 +355,19 @@
 
 (defun pager-stage-page (p pid data)
   "Remember DATA as the pending new image of page PID."
-  (let* ((tab (pg-staging p))
-         (copy (make-octet-vec +page-size+)))
+  (let ((tab (pg-staging p)))
     (when tab
-      (replace copy data :end2 (min (length data) +page-size+))
-      (setf (gethash pid tab) copy))
-    pid))
+      (let* ((n (min (length data) +page-size+))
+             (copy (gethash pid tab)))
+        (cond (copy
+               (%copy-octets copy 0 data 0 n)
+               (when (< n +page-size+)
+                 (fill copy 0 :start n :end +page-size+)))
+              (t
+               (setq copy (make-octet-vec +page-size+))
+               (%copy-octets copy 0 data 0 n)
+               (setf (gethash pid tab) copy))))))
+  pid)
 
 (defun pager-clear-pending (p)
   "Forget every uncommitted staged page image."
@@ -395,14 +422,9 @@
 
 (defun pager-disk-image (p pid)
   "A fresh copy of page PID as it currently sits in the data file."
-  (let ((buf (make-octet-vec +page-size+))
-        (n 0))
+  (let ((buf (make-octet-vec +page-size+)))
     (when (pg-file p)
-      (setq n (os-pread (pg-file p) buf (* pid +page-size+) +page-size+)))
-    (when (< n +page-size+)
-      (do ((i (max 0 n) (1+ i)))
-          ((>= i +page-size+))
-        (setf (aref buf i) 0)))
+      (os-pread (pg-file p) buf (* pid +page-size+) +page-size+))
     buf))
 
 (defun pager-write-disk-image (p pid data)
@@ -424,10 +446,24 @@
 
 (defun page-image-equal-p (a b)
   "T when the page images A and B hold identical octets."
-  (and a b (= (length a) (length b))
-       (dotimes (i (length a) t)
-         (unless (= (aref a i) (aref b i))
-           (return-from page-image-equal-p nil)))))
+  (cond
+    ((eq a b) (and a t))
+    ((or (null a) (null b)) nil)
+    (t (let ((len (length a)))
+         (and (= len (length b))
+              (let ((i 0)
+                    (lim (- len 3)))
+                (do () ((>= i lim))
+                  (unless (and (= (aref a i) (aref b i))
+                               (= (aref a (+ i 1)) (aref b (+ i 1)))
+                               (= (aref a (+ i 2)) (aref b (+ i 2)))
+                               (= (aref a (+ i 3)) (aref b (+ i 3))))
+                    (return-from page-image-equal-p nil))
+                  (incf i 4))
+                (do () ((>= i len) t)
+                  (unless (= (aref a i) (aref b i))
+                    (return-from page-image-equal-p nil))
+                  (incf i))))))))
 
 (defun pager-image-durable-p (p pid image)
   "T when IMAGE is already exactly what page PID holds in the data file."
@@ -445,16 +481,20 @@ baseline (committed-staging when uncheckpointed, otherwise the data file),
 ascending by page id, as (page-id before-image after-image).  Staged images
 identical to the baseline are dropped from staging so an unchanged page is
 never logged, never CRC32'd and never rewritten to disk."
-  (let ((out nil)
-        (ctab (pg-committed-staging p)))
-    (dolist (pg (pager-pending-pages p) (nreverse out))
-      (let* ((pid (car pg))
-             (new (cdr pg))
-             (old (or (and ctab (gethash pid ctab))
-                      (pager-disk-image p pid))))
-        (if (page-image-equal-p old new)
-            (pager-unstage-page p pid)
-            (push (list pid old new) out))))))
+  (let ((tab (pg-staging p)))
+    (when (or (null tab) (zerop (hash-table-count tab)))
+      (return-from pager-changed-pages nil))
+    (let ((ctab (pg-committed-staging p))
+          (ids nil)
+          (out nil))
+      (maphash (lambda (k v) (declare (ignore v)) (push k ids)) tab)
+      (dolist (pid (sort ids #'<) (nreverse out))
+        (let* ((new (gethash pid tab))
+               (old (or (and ctab (gethash pid ctab))
+                        (pager-disk-image p pid))))
+          (if (page-image-equal-p old new)
+              (remhash pid tab)
+              (push (list pid old new) out)))))))
 
 (defun pager-truncate-file (p len)
   (when (pg-file p)
@@ -492,7 +532,7 @@ never logged, never CRC32'd and never rewritten to disk."
   "A fresh copy of page PID's octets."
   (let* ((f (pager-pin-frame p pid))
          (copy (make-octet-vec +page-size+)))
-    (replace copy (bframe-data f))
+    (%copy-octets copy 0 (bframe-data f) 0 +page-size+)
     (pager-unpin-frame p f)
     copy))
 
@@ -500,7 +540,7 @@ never logged, never CRC32'd and never rewritten to disk."
   "Copy DATA into page PID and mark it dirty."
   (let ((f (pager-pin-frame p pid)))
     (unless (eq (bframe-data f) data)
-      (replace (bframe-data f) data :end2 (min (length data) +page-size+)))
+      (%copy-octets (bframe-data f) 0 data 0 (min (length data) +page-size+)))
     (setf (bframe-dirty f) t)
     (pager-unpin-frame p f))
   pid)

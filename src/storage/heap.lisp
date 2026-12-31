@@ -80,13 +80,17 @@
   "The value vector stored at ROWID, or NIL when the slot is dead."
   (let ((pid (rowid-page rowid))
         (slot (rowid-slot rowid)))
-    (when (or (<= pid 0) (< pid (heap-first-page heap)) )
+    (when (or (<= pid 0) (< pid (heap-first-page heap)))
       (return-from heap-get nil))
     (let* ((pager (heap-pager heap))
-           (f (pager-pin-frame pager pid))
-           (cell (page-cell-bytes (bframe-data f) slot)))
-      (pager-unpin-frame pager f)
-      (when cell (decode-tuple cell)))))
+           (f (pager-pin-frame pager pid)))
+      (unwind-protect
+           (let* ((buf (bframe-data f))
+                  (len (page-slot-length buf slot)))
+             (when (> len 0)
+               (let ((off (page-slot-offset buf slot)))
+                 (decode-tuple buf off (+ off len)))))
+        (pager-unpin-frame pager f)))))
 
 (defun heap-update (heap rowid values)
   "Overwrite ROWID with VALUES; returns the (possibly relocated) row id."
@@ -128,17 +132,20 @@
         (out nil))
     (loop while (and pid (> pid 0) (< guard 1000000))
           do (incf guard)
-             (let* ((f (pager-pin-frame pager pid))
-                    (buf (bframe-data f))
-                    (n (page-nslots buf))
-                    (next (page-next buf))
-                    (cells nil))
-               (dotimes (i n)
-                 (let ((cell (page-cell-bytes buf i)))
-                   (when cell (push (cons i cell) cells))))
-               (pager-unpin-frame pager f)
-               (dolist (c (nreverse cells))
-                 (push (cons (make-rowid pid (car c)) (decode-tuple (cdr c))) out))
+             (let ((f (pager-pin-frame pager pid))
+                   (next 0))
+               (unwind-protect
+                    (let* ((buf (bframe-data f))
+                           (n (page-nslots buf)))
+                      (setq next (page-next buf))
+                      (dotimes (i n)
+                        (let ((len (page-slot-length buf i)))
+                          (when (> len 0)
+                            (let ((off (page-slot-offset buf i)))
+                              (push (cons (make-rowid pid i)
+                                          (decode-tuple buf off (+ off len)))
+                                    out))))))
+                 (pager-unpin-frame pager f))
                (setq pid next)))
     (nreverse out)))
 
@@ -151,9 +158,42 @@
 (defun heap-build (pager rows)
   "Build a fresh heap holding ROWS; returns (values heap row-ids)."
   (let ((h (heap-create pager))
-        (ids nil))
-    (dolist (r rows)
-      (push (heap-insert h r) ids))
+        (ids nil)
+        (max-cell (- +page-size+ +page-header-size+)))
+    (when (null rows)
+      (return-from heap-build (values h nil)))
+    (let* ((pid (heap-last-page h))
+           (f (pager-pin-frame pager pid))
+           (buf (bframe-data f))
+           (dirty nil))
+      (unwind-protect
+           (dolist (r rows)
+             (let* ((bytes (encode-tuple r))
+                    (len (length bytes)))
+               (when (> (+ len +slot-size+) max-cell)
+                 (error 'sql-runtime-error
+                        :message (format nil "row of ~D bytes does not fit a ~D byte page"
+                                         len +page-size+)))
+               (let ((slot (page-insert-cell buf bytes len)))
+                 (unless slot
+                   (when dirty
+                     (setf (bframe-dirty f) t)
+                     (setq dirty nil))
+                   (pager-unpin-frame pager f)
+                   (setq f nil)
+                   (setq pid (%heap-append-page h pid))
+                   (setq f (pager-pin-frame pager pid)
+                         buf (bframe-data f))
+                   (setq slot (page-insert-cell buf bytes len))
+                   (unless slot
+                     (error 'sql-runtime-error
+                            :message (format nil "row of ~D bytes does not fit a ~D byte page"
+                                             len +page-size+))))
+                 (setq dirty t)
+                 (push (make-rowid pid slot) ids))))
+        (when f
+          (when dirty (setf (bframe-dirty f) t))
+          (pager-unpin-frame pager f))))
     (values h (nreverse ids))))
 
 (defun heap-free-chain (pager first-page)
