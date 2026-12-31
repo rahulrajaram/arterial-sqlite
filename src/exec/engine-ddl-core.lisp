@@ -31,7 +31,7 @@
          (temp (table-temp-p db tbl))
          (ih (if temp (db-temp-indexes db) (db-index-hash-for-table db key)))
          (out nil))
-    (when ih
+    (when (and ih (> (hash-table-count ih) 0))
       (maphash (lambda (k v) (declare (ignore k))
                  (when (string= (asql-index-table v) key) (push v out)))
                ih))
@@ -544,6 +544,57 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                            :message "fts5_locale() requires locale=1"))))))))))
   t)
 
+(defvar *insert-0-0-tag* "INSERT 0 0")
+(defvar *insert-0-1-tag* "INSERT 0 1")
+(defvar *select-0-tag* "SELECT 0")
+(defvar *select-1-tag* "SELECT 1")
+
+(defun %insert-tag (n)
+  (cond ((= n 1) *insert-0-1-tag*)
+        ((= n 0) *insert-0-0-tag*)
+        (t (format nil "INSERT 0 ~D" n))))
+
+(defun %select-tag (n)
+  (cond ((= n 1) *select-1-tag*)
+        ((= n 0) *select-0-tag*)
+        (t (format nil "SELECT ~D" n))))
+
+(defun %db-has-fts-tables-p (db)
+  (let* ((shared (asql-db-shared db))
+         (ht (if (and shared (not (db-isolated-p db)))
+                 (asql-db-fts-tables shared)
+                 (asql-db-fts-tables db))))
+    (and ht (> (hash-table-count ht) 0))))
+
+(defun %db-has-triggers-p (db)
+  (let* ((shared (asql-db-shared db))
+         (mh (if (and shared (not (db-isolated-p db)))
+                 (asql-db-triggers shared)
+                 (asql-db-triggers db)))
+         (th (asql-db-temp-triggers db)))
+    (or (and mh (> (hash-table-count mh) 0))
+        (and th (> (hash-table-count th) 0)))))
+
+(defun %table-rowid-col-info (tbl)
+  "Return (values AUTO-IDX PK-IDX) scanning TBL's columns at most once."
+  (let* ((cols (asql-table-columns tbl))
+         (n (length cols))
+         (auto-idx nil)
+         (pk-idx nil)
+         (pk-count 0))
+    (dotimes (i n)
+      (let ((c (aref cols i)))
+        (when (colinfo-autoincrement c)
+          (setq auto-idx i))
+        (when (colinfo-primary-key c)
+          (incf pk-count)
+          (setq pk-idx i))))
+    (values auto-idx
+            (or auto-idx
+                (when (and (= pk-count 1)
+                           (string-equal (colinfo-type (aref cols pk-idx)) "INTEGER"))
+                  pk-idx)))))
+
 (defun exec-insert (db stmt params)
   (let* ((name (stmt-insert-table stmt))
          (tbl (or (find-table-for-query db name) (find-table db name))))
@@ -558,68 +609,86 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
            (upsert-action (stmt-insert-upsert-action stmt))
            (returning (stmt-insert-returning stmt))
            (idxs (resolve-insert-columns tbl stmt-cols)))
-    (validate-insert-values-arity stmt (length idxs))
-    (let ((is-fts-p (gethash (asql-table-name tbl) (db-fts-tables db)))
-          (triggered-p (and (member or-clause '(nil :abort))
-                            (null upsert-action)
-                            (trigger-fire-enabled-p db (asql-table-name tbl) :insert)))
-          (conflict-p (or (not (member or-clause '(nil :abort))) upsert-action)))
-      ;; Pre-check FTS5 inserts before side effects (triggers, OR IGNORE/REPLACE,
-      ;; UPSERT); fts5-reject-locale-blob checks *fts5-locale-magic* AFTER
-      ;; insert-candidate-rows evaluates fts5_locale() (which initializes it).
-      (when (and is-fts-p (or triggered-p conflict-p))
-        (fts5-reject-locale-blob db tbl (insert-candidate-rows db stmt tbl idxs params)))
-      (when triggered-p
-        (return-from exec-insert (exec-insert-triggered db stmt params)))
-      (if conflict-p
-          (exec-insert-conflicts db stmt tbl name idxs params)
-          (let ((new-rows (insert-candidate-rows db stmt tbl idxs params)))
-            (when is-fts-p
-              (fts5-reject-locale-blob db tbl new-rows))
-          (when new-rows
-            (let ((h (db-main-or-temp-autoinc db tbl))
-                  (nm (asql-table-name tbl))
-                  (auto-idx (table-autoincrement-colidx tbl))
-                  (idx (or (table-autoincrement-colidx tbl)
-                           (table-integer-pk-colidx tbl))))
-              (when idx
-                (let ((need-max (or auto-idx
-                                    (some (lambda (r) (sql-null-p (aref r idx)))
-                                          new-rows))))
-                  (if need-max
-                      (let ((next (max (if auto-idx (or (gethash nm h) 0) 0)
-                                       (current-max-col-int tbl idx)))
-                            (newmark nil))
-                        (dolist (r new-rows)
-                          (let ((v (aref r idx)))
-                            (cond ((sql-null-p v)
-                                   (when (and auto-idx (>= next +sqlite-max-rowid+))
-                                     (error 'sql-runtime-error :code "53000"
-                                            :message "database or disk is full"))
-                                   (incf next) (setf (aref r idx) next)
-                                   (when auto-idx (setq newmark next)))
-                                  ((integerp v) (when (> v next) (setq next v))
-                                   (when auto-idx (setq newmark next))))))
-                        (insert-append-rows-fast tbl new-rows db params)
-                        (when (and auto-idx newmark (> newmark (or (gethash nm h) 0)))
-                          (setf (gethash nm h) newmark)))
-                      (insert-append-rows-fast tbl new-rows db params))))
-              (unless idx
-                (insert-append-rows-fast tbl new-rows db params))
-              (when (fboundp 'sort-without-rowid-rows)
-                (funcall 'sort-without-rowid-rows tbl))
-              (%record-inserted-rowid db tbl (first (last new-rows)) (length new-rows))))
-          (when (and new-rows (not (table-temp-p db tbl)))
-            (db-mark-table-dirty db name))
-          (if returning
-              (let* ((cnamev (table-col-name-vec tbl))
-                     (plan (returning-plan returning name cnamev)))
-                (multiple-value-bind (rcnames rrows)
-                    (returning-result plan name cnamev new-rows db params)
-                  (make-exec-result :columns rcnames :rows rrows :command-p t
-                                    :tag (format nil "INSERT 0 ~D" (length new-rows)))))
-              (make-exec-result :command-p t
-                                :tag (format nil "INSERT 0 ~D" (length new-rows))))))))))
+      (validate-insert-values-arity stmt (length idxs))
+      (let* ((has-fts-ht (%db-has-fts-tables-p db))
+             (is-fts-p (and has-fts-ht
+                            (gethash (asql-table-name tbl) (db-fts-tables db))))
+             (conflict-p (or (not (or (null or-clause) (eq or-clause :abort)))
+                             upsert-action))
+             (triggered-p (and (not conflict-p)
+                               (%db-has-triggers-p db)
+                               (trigger-fire-enabled-p db (asql-table-name tbl) :insert))))
+        ;; Pre-check FTS5 inserts before side effects (triggers, OR IGNORE/REPLACE,
+        ;; UPSERT); fts5-reject-locale-blob checks *fts5-locale-magic* AFTER
+        ;; insert-candidate-rows evaluates fts5_locale() (which initializes it).
+        (when (and is-fts-p (or triggered-p conflict-p))
+          (fts5-reject-locale-blob db tbl (insert-candidate-rows db stmt tbl idxs params)))
+        (when triggered-p
+          (return-from exec-insert (exec-insert-triggered db stmt params)))
+        (if conflict-p
+            (exec-insert-conflicts db stmt tbl name idxs params)
+            (let ((new-rows (insert-candidate-rows db stmt tbl idxs params)))
+              (when is-fts-p
+                (fts5-reject-locale-blob db tbl new-rows))
+              (let ((nrows (if (null new-rows)
+                               0
+                               (if (null (cdr new-rows))
+                                   1
+                                   (length new-rows)))))
+                (when (> nrows 0)
+                  (multiple-value-bind (auto-idx idx) (%table-rowid-col-info tbl)
+                    (if idx
+                        (let ((need-max (or auto-idx
+                                            (if (= nrows 1)
+                                                (sql-null-p (aref (car new-rows) idx))
+                                                (some (lambda (r) (sql-null-p (aref r idx)))
+                                                      new-rows)))))
+                          (if need-max
+                              (let* ((h (db-main-or-temp-autoinc db tbl))
+                                     (nm (asql-table-name tbl))
+                                     (next (max (if auto-idx (or (gethash nm h) 0) 0)
+                                                (current-max-col-int tbl idx)))
+                                     (newmark nil))
+                                (dolist (r new-rows)
+                                  (let ((v (aref r idx)))
+                                    (cond ((sql-null-p v)
+                                           (when (and auto-idx (>= next +sqlite-max-rowid+))
+                                             (error 'sql-runtime-error :code "53000"
+                                                    :message "database or disk is full"))
+                                           (incf next) (setf (aref r idx) next)
+                                           (when auto-idx (setq newmark next)))
+                                          ((integerp v) (when (> v next) (setq next v))
+                                           (when auto-idx (setq newmark next))))))
+                                (insert-append-rows-fast tbl new-rows db params)
+                                (when (and auto-idx newmark (> newmark (or (gethash nm h) 0)))
+                                  (setf (gethash nm h) newmark)))
+                              (insert-append-rows-fast tbl new-rows db params)))
+                        (insert-append-rows-fast tbl new-rows db params))
+                    (when (and (asql-table-without-rowid tbl)
+                               (fboundp 'sort-without-rowid-rows))
+                      (funcall 'sort-without-rowid-rows tbl))
+                    (let ((last-row (if (= nrows 1) (car new-rows) (first (last new-rows)))))
+                      (cond
+                        ((and idx (integerp (aref last-row idx)))
+                         (setf (asql-db-last-insert-rowid db) (aref last-row idx)))
+                        (t
+                         (let* ((mx (asql-table-max-rowid tbl))
+                                (rid (if (> mx 0)
+                                         (+ mx nrows)
+                                         (length (asql-table-rows tbl)))))
+                           (setf (asql-table-max-rowid tbl) rid
+                                 (asql-db-last-insert-rowid db) rid))))))
+                  (unless (table-temp-p db tbl)
+                    (db-mark-table-dirty db name)))
+                (if returning
+                    (let* ((cnamev (table-col-name-vec tbl))
+                           (plan (returning-plan returning name cnamev)))
+                      (multiple-value-bind (rcnames rrows)
+                          (returning-result plan name cnamev new-rows db params)
+                        (make-exec-result :columns rcnames :rows rrows :command-p t
+                                          :tag (%insert-tag nrows))))
+                    (make-exec-result :command-p t
+                                      :tag (%insert-tag nrows))))))))))
 
 (defun %reindex-owner-info (db ih tname)
   "Resolve index hash IH and table TNAME to (values SCHEMA-KIND SCHEMA-NAME TBL)."
@@ -737,7 +806,10 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                         :default (let ((d (colinfo-default c))) (when d (expr->text d)))
                         :default-text (colinfo-default-text c)
                         :checks (mapcar #'expr->text (colinfo-checks c))
-                        :fks (mapcar (lambda (fk) (list (car fk) (mapcar #'identity (cdr fk))))
+                        :fks (mapcar (lambda (fk)
+                                       (if (fk-def-p fk)
+                                           (list (fk-def-parent fk) (copy-list (fk-def-cols fk)))
+                                           (list (car fk) (mapcar #'identity (cdr fk)))))
                                      (colinfo-fks c)))
                   colpl)))
         (push (list :name name
@@ -1057,7 +1129,11 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                                   :checks (mapcar (lambda (s) (load-expr-text s "CHECK"))
                                                   (getf cspec :checks))
                                   :fks (mapcar (lambda (fk)
-                                                 (cons (first fk) (mapcar #'identity (second fk))))
+                                                 (if (fk-def-p fk)
+                                                     fk
+                                                     (asql.sql::make-fk-def
+                                                      :parent (first fk)
+                                                      :cols (copy-list (second fk)))))
                                                (getf cspec :fks)))
                     cols))
             (setf (gethash name (asql-db-tables db))
@@ -1208,10 +1284,13 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
   (values))
 
 (defun %parse-dml-count (tag)
-  (let ((sp (and (stringp tag) (position #\Space tag :from-end t))))
-    (if sp
-        (handler-case (parse-integer tag :start (1+ sp)) (error () 0))
-        0)))
+  (cond ((or (eq tag *insert-0-1-tag*) (equal tag "INSERT 0 1")) 1)
+        ((or (eq tag *insert-0-0-tag*) (equal tag "INSERT 0 0")) 0)
+        (t
+         (let ((sp (and (stringp tag) (position #\Space tag :from-end t))))
+           (if sp
+               (handler-case (parse-integer tag :start (1+ sp)) (error () 0))
+               0)))))
 
 (defun %record-dml-counters (db stmt res)
   (declare (ignore stmt))
@@ -1254,129 +1333,154 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
           (funcall fn)))))
 
 (defun exec-statement-1 (db stmt params)
-  (let ((*current-exec-db* db)
-        (was-tx-active (asql-db-tx-active db))
-        (has-att (and (asql-db-attached db)
-                      (> (hash-table-count (asql-db-attached db)) 0))))
-    (when (and has-att
-               (not was-tx-active)
-               (not (asql.sql::stmt-attach-p stmt))
-               (not (asql.sql::stmt-detach-p stmt))
-               (fboundp 'attach-refresh-attached-dbs))
-      (funcall 'attach-refresh-attached-dbs db))
-    (unwind-protect
-         (let* ((pv (cond ((null params) nil)
-                          ((vectorp params) params)
-                          (t (coerce params 'vector))))
-                (res
-                  (cond
-                    ((or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt)
-                         (stmt-values-p stmt))
-                     (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
-                       (make-exec-result :columns (vec-to-list cols)
-                                         :rows (mapcar (lambda (r) (vec-to-list r)) rows)
-                                         :command-p nil
-                                         :tag (format nil "SELECT ~D" (length rows)))))
-                    ((stmt-insert-p stmt)
-                     (%exec-dml-with-counters
-                      db stmt
-                      (lambda ()
-                        (%call-with-ctes
-                         (asql.sql::stmt-insert-ctes stmt) db pv
-                         (lambda ()
-                           (exec-with-rtree-check db (stmt-insert-table stmt)
-                                                  (lambda () (exec-insert db stmt pv))))))))
-                    ((stmt-update-p stmt)
-                     (%exec-dml-with-counters
-                      db stmt
-                      (lambda ()
-                        (%call-with-ctes
-                         (asql.sql::stmt-update-ctes stmt) db pv
-                         (lambda ()
-                           (exec-with-rtree-check db (stmt-update-table stmt)
-                                                  (lambda () (exec-update db stmt pv))))))))
-                    ((stmt-delete-p stmt)
-                     (%exec-dml-with-counters
-                      db stmt
-                      (lambda ()
-                        (%call-with-ctes
-                         (asql.sql::stmt-delete-ctes stmt) db pv
-                         (lambda () (exec-delete db stmt pv))))))
-                    ((stmt-create-table-p stmt) (exec-create-table db stmt))
-                    ((stmt-create-table-as-p stmt) (exec-create-table-as db stmt pv))
-                    ((stmt-create-virtual-table-p stmt) (exec-create-virtual-table db stmt))
-                    ((stmt-create-view-p stmt) (exec-create-view db stmt))
-                    ((stmt-drop-view-p stmt) (exec-drop-view db stmt))
-                    ((stmt-create-trigger-p stmt) (exec-create-trigger db stmt))
-                    ((stmt-drop-trigger-p stmt) (exec-drop-trigger db stmt))
-                    ((stmt-alter-add-p stmt) (exec-alter-add-column db stmt))
-                    ((stmt-alter-drop-column-p stmt) (exec-alter-drop-column db stmt))
-                    ((stmt-pragma-p stmt) (exec-pragma db stmt))
-                    ((asql.sql::stmt-explain-p stmt) (exec-explain db stmt pv))
-                    ((asql.sql::stmt-vacuum-p stmt) (exec-vacuum db stmt))
-                    ((asql.sql::stmt-reindex-p stmt) (exec-reindex db stmt))
-                    ((asql.sql::stmt-analyze-p stmt)
-                     (exec-analyze db (asql.sql::stmt-analyze-schema stmt)
-                                   (asql.sql::stmt-analyze-name stmt)))
-                    ((asql.sql::stmt-attach-p stmt) (exec-attach db stmt pv))
-                    ((asql.sql::stmt-detach-p stmt) (exec-detach db stmt))
-                    ((stmt-alter-rename-table-p stmt) (exec-alter-rename-table db stmt))
-                    ((stmt-alter-rename-column-p stmt) (exec-alter-rename-column db stmt))
-                    ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
-                    ((stmt-create-index-p stmt) (exec-create-index db stmt))
-                    ((stmt-drop-index-p stmt) (exec-drop-index db stmt))
-                    ((stmt-begin-p stmt) (exec-begin db))
-                    ((stmt-commit-p stmt)
-                     ;; Persist attached dirty DBs BEFORE exec-commit clears tx-active /
-                     ;; tx-snapshot, so a 40001/55P03/I/O failure on aux leaves main
-                     ;; rollbackable (no 2PC super-journal if main later fails).
-                     (when (and has-att was-tx-active
-                                (fboundp 'attach-persist-attached-dbs))
-                       (funcall 'attach-persist-attached-dbs db))
-                     (exec-commit db))
-                    ((stmt-rollback-p stmt) (exec-rollback db))
-                    ((stmt-rollback-to-p stmt) (exec-rollback-to db (stmt-rollback-to-name stmt)))
-                    ((stmt-savepoint-p stmt) (exec-savepoint db (stmt-savepoint-name stmt)))
-                    ((stmt-release-p stmt) (exec-release db (stmt-release-name stmt)))
-                    ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
-                    ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
-                    ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
-                    (t (error 'sql-unsupported-error
-                              :message (format nil "unsupported statement ~S" stmt))))))
-           (when has-att
-             (cond
-               ((stmt-begin-p stmt)
-                (when (fboundp 'attach-begin-snapshot)
-                  (funcall 'attach-begin-snapshot db)))
-               ((stmt-savepoint-p stmt)
-                (when (and (not was-tx-active) (asql-db-tx-active db)
-                           (fboundp 'attach-begin-snapshot))
-                  (funcall 'attach-begin-snapshot db))
-                (when (fboundp 'attach-savepoint)
-                  (funcall 'attach-savepoint db (stmt-savepoint-name stmt))))
-               ((stmt-release-p stmt)
-                (when (fboundp 'attach-release-savepoint)
-                  (funcall 'attach-release-savepoint db (stmt-release-name stmt))))
-               ((stmt-rollback-to-p stmt)
-                (when (fboundp 'attach-rollback-to-savepoint)
-                  (funcall 'attach-rollback-to-savepoint db (stmt-rollback-to-name stmt))))
-               ((stmt-rollback-p stmt)
-                (when (fboundp 'attach-rollback-attached-dbs)
-                  (funcall 'attach-rollback-attached-dbs db)))
-               ((stmt-commit-p stmt)
-                nil)
-               ((and (not (asql.sql::stmt-attach-p stmt))
-                     (not (asql.sql::stmt-detach-p stmt)))
-                (when (fboundp 'attach-record-stmt-dirty)
-                  (funcall 'attach-record-stmt-dirty db stmt))
-                (when (and (not (asql-db-tx-active db))
-                           (fboundp 'attach-persist-attached-dbs))
-                  (funcall 'attach-persist-attached-dbs db)))))
-           res)
-      (when (stmt-schema-mutating-p stmt)
-        (db-clear-parse-cache db))
-      ;; keep the FTS5 inverted index of a virtual table in sync with its rows
-      (fts5-sync-statement db stmt))))
+  (let* ((*current-exec-db* db)
+         (att (asql-db-attached db))
+         (has-att (and att (> (hash-table-count att) 0)))
+         (pv (cond ((null params) nil)
+                   ((vectorp params) params)
+                   (t (coerce params 'vector)))))
+    ;; Zero-closure, zero-unwind-protect fast path for read-only queries
+    ;; when no ATTACHed databases are active.
+    (when (and (not has-att)
+               (or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt)
+                   (stmt-values-p stmt)))
+      (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
+        (return-from exec-statement-1
+          (make-exec-result :columns (vec-to-list cols)
+                            :rows (mapcar #'vec-to-list rows)
+                            :command-p nil
+                            :tag (%select-tag (length rows))))))
+    ;; Zero-closure fast path for INSERT when no ATTACH, no CTEs, and no FTS/R-Tree.
+    (when (and (not has-att)
+               (stmt-insert-p stmt)
+               (null (asql.sql::stmt-insert-ctes stmt))
+               (not (%db-has-fts-tables-p db)))
+      (handler-case
+          (let ((res (exec-insert db stmt pv)))
+            (%record-dml-counters db stmt res)
+            (return-from exec-statement-1 res))
+        (error (e)
+          (when (= *trigger-depth* 0)
+            (setf (asql-db-last-changes db) 0))
+          (error e))))
+    (let ((was-tx-active (asql-db-tx-active db)))
+      (when (and has-att
+                 (not was-tx-active)
+                 (not (asql.sql::stmt-attach-p stmt))
+                 (not (asql.sql::stmt-detach-p stmt))
+                 (fboundp 'attach-refresh-attached-dbs))
+        (funcall 'attach-refresh-attached-dbs db))
+      (unwind-protect
+           (let ((res
+                   (cond
+                     ((or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt)
+                          (stmt-values-p stmt))
+                      (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
+                        (make-exec-result :columns (vec-to-list cols)
+                                          :rows (mapcar #'vec-to-list rows)
+                                          :command-p nil
+                                          :tag (%select-tag (length rows)))))
+                     ((stmt-insert-p stmt)
+                      (%exec-dml-with-counters
+                       db stmt
+                       (lambda ()
+                         (%call-with-ctes
+                          (asql.sql::stmt-insert-ctes stmt) db pv
+                          (lambda ()
+                            (exec-with-rtree-check db (stmt-insert-table stmt)
+                                                   (lambda () (exec-insert db stmt pv))))))))
+                     ((stmt-update-p stmt)
+                      (%exec-dml-with-counters
+                       db stmt
+                       (lambda ()
+                         (%call-with-ctes
+                          (asql.sql::stmt-update-ctes stmt) db pv
+                          (lambda ()
+                            (exec-with-rtree-check db (stmt-update-table stmt)
+                                                   (lambda () (exec-update db stmt pv))))))))
+                     ((stmt-delete-p stmt)
+                      (%exec-dml-with-counters
+                       db stmt
+                       (lambda ()
+                         (%call-with-ctes
+                          (asql.sql::stmt-delete-ctes stmt) db pv
+                          (lambda () (exec-delete db stmt pv))))))
+                     ((stmt-create-table-p stmt) (exec-create-table db stmt))
+                     ((stmt-create-table-as-p stmt) (exec-create-table-as db stmt pv))
+                     ((stmt-create-virtual-table-p stmt) (exec-create-virtual-table db stmt))
+                     ((stmt-create-view-p stmt) (exec-create-view db stmt))
+                     ((stmt-drop-view-p stmt) (exec-drop-view db stmt))
+                     ((stmt-create-trigger-p stmt) (exec-create-trigger db stmt))
+                     ((stmt-drop-trigger-p stmt) (exec-drop-trigger db stmt))
+                     ((stmt-alter-add-p stmt) (exec-alter-add-column db stmt))
+                     ((stmt-alter-drop-column-p stmt) (exec-alter-drop-column db stmt))
+                     ((stmt-pragma-p stmt) (exec-pragma db stmt))
+                     ((asql.sql::stmt-explain-p stmt) (exec-explain db stmt pv))
+                     ((asql.sql::stmt-vacuum-p stmt) (exec-vacuum db stmt))
+                     ((asql.sql::stmt-reindex-p stmt) (exec-reindex db stmt))
+                     ((asql.sql::stmt-analyze-p stmt)
+                      (exec-analyze db (asql.sql::stmt-analyze-schema stmt)
+                                    (asql.sql::stmt-analyze-name stmt)))
+                     ((asql.sql::stmt-attach-p stmt) (exec-attach db stmt pv))
+                     ((asql.sql::stmt-detach-p stmt) (exec-detach db stmt))
+                     ((stmt-alter-rename-table-p stmt) (exec-alter-rename-table db stmt))
+                     ((stmt-alter-rename-column-p stmt) (exec-alter-rename-column db stmt))
+                     ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
+                     ((stmt-create-index-p stmt) (exec-create-index db stmt))
+                     ((stmt-drop-index-p stmt) (exec-drop-index db stmt))
+                     ((stmt-begin-p stmt) (exec-begin db))
+                     ((stmt-commit-p stmt)
+                      ;; Persist attached dirty DBs BEFORE exec-commit clears tx-active /
+                      ;; tx-snapshot, so a 40001/55P03/I/O failure on aux leaves main
+                      ;; rollbackable (no 2PC super-journal if main later fails).
+                      (when (and has-att was-tx-active
+                                 (fboundp 'attach-persist-attached-dbs))
+                        (funcall 'attach-persist-attached-dbs db))
+                      (exec-commit db))
+                     ((stmt-rollback-p stmt) (exec-rollback db))
+                     ((stmt-rollback-to-p stmt) (exec-rollback-to db (stmt-rollback-to-name stmt)))
+                     ((stmt-savepoint-p stmt) (exec-savepoint db (stmt-savepoint-name stmt)))
+                     ((stmt-release-p stmt) (exec-release db (stmt-release-name stmt)))
+                     ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
+                     ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
+                     ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
+                     (t (error 'sql-unsupported-error
+                               :message (format nil "unsupported statement ~S" stmt))))))
+             (when has-att
+               (cond
+                 ((stmt-begin-p stmt)
+                  (when (fboundp 'attach-begin-snapshot)
+                    (funcall 'attach-begin-snapshot db)))
+                 ((stmt-savepoint-p stmt)
+                  (when (and (not was-tx-active) (asql-db-tx-active db)
+                             (fboundp 'attach-begin-snapshot))
+                    (funcall 'attach-begin-snapshot db))
+                  (when (fboundp 'attach-savepoint)
+                    (funcall 'attach-savepoint db (stmt-savepoint-name stmt))))
+                 ((stmt-release-p stmt)
+                  (when (fboundp 'attach-release-savepoint)
+                    (funcall 'attach-release-savepoint db (stmt-release-name stmt))))
+                 ((stmt-rollback-to-p stmt)
+                  (when (fboundp 'attach-rollback-to-savepoint)
+                    (funcall 'attach-rollback-to-savepoint db (stmt-rollback-to-name stmt))))
+                 ((stmt-rollback-p stmt)
+                  (when (fboundp 'attach-rollback-attached-dbs)
+                    (funcall 'attach-rollback-attached-dbs db)))
+                 ((stmt-commit-p stmt)
+                  nil)
+                 ((and (not (asql.sql::stmt-attach-p stmt))
+                       (not (asql.sql::stmt-detach-p stmt)))
+                  (when (fboundp 'attach-record-stmt-dirty)
+                    (funcall 'attach-record-stmt-dirty db stmt))
+                  (when (and (not (asql-db-tx-active db))
+                             (fboundp 'attach-persist-attached-dbs))
+                    (funcall 'attach-persist-attached-dbs db)))))
+             res)
+        (when (stmt-schema-mutating-p stmt)
+          (db-clear-parse-cache db))
+        ;; keep the FTS5 inverted index of a virtual table in sync with its rows
+        (when (%db-has-fts-tables-p db)
+          (fts5-sync-statement db stmt))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Catalog virtual tables (sqlite_master/sqlite_schema/sqlite_sequence/
