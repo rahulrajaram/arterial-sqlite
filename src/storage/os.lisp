@@ -269,17 +269,14 @@ is an OS-FILE (grown as needed), otherwise a fresh allocation the caller frees."
                       (os-file-stage-len f) newlen)
                 ptr)))))
 
-  (defun %arterial-unstage (f ptr)
-    "Release PTR: only foreign when it was a temporary allocation (F is NIL)."
-    (when (null f) (ignore-errors (arterial:foreign-free ptr))))
-
   (defun %ffi-pread (fd buf off n &optional f)
     (if (= n 0)
         0
         (let ((sym (or *libc-sym-pread* (setq *libc-sym-pread* (%libc-symbol "pread")))))
           (if f
-              (let* ((ptr (if (>= (os-file-stage-len f) n)
-                              (os-file-stage f)
+              (let* ((stage (os-file-stage f))
+                     (ptr (if (and stage (>= (os-file-stage-len f) n))
+                              stage
                               (%arterial-stage f n)))
                      (r (arterial:foreign-call sym :long
                                                :int fd :pointer ptr :long n :long off)))
@@ -304,9 +301,10 @@ is an OS-FILE (grown as needed), otherwise a fresh allocation the caller frees."
         0
         (let ((sym (or *libc-sym-pwrite* (setq *libc-sym-pwrite* (%libc-symbol "pwrite")))))
           (if f
-              (let ((ptr (if (>= (os-file-stage-len f) n)
-                             (os-file-stage f)
-                             (%arterial-stage f n))))
+              (let* ((stage (os-file-stage f))
+                     (ptr (if (and stage (>= (os-file-stage-len f) n))
+                              stage
+                              (%arterial-stage f n))))
                 (arterial:foreign-write-bytes ptr buf 0 n)
                 (let ((r (arterial:foreign-call sym :long
                                                 :int fd :pointer ptr :long n :long off)))
