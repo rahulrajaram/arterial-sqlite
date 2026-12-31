@@ -397,10 +397,9 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
        (if (sql-null-p rv)
            (error 'sql-runtime-error :code "22023"
                   :message "argument of ntile() must be a positive integer")
-           (let ((k (if (integerp rv) rv
-                        (if (and (floatp rv) (finite-double-p rv) (= rv (float (truncate rv) 1.0d0)))
-                            (truncate rv)
-                            0))))
+           (let ((k (cond ((integerp rv) rv)
+                          ((and (floatp rv) (finite-double-p rv)) (truncate rv))
+                          (t 0))))
              (unless (> k 0)
                (error 'sql-runtime-error :code "22023"
                       :message "argument of ntile() must be a positive integer"))
@@ -410,28 +409,28 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
                          (floor p (1+ q))
                          (+ r (floor (- p big) q))))))))))
     ((or (eq kind :first-value) (eq kind :last-value) (eq kind :nth-value))
-     (multiple-value-bind (s e)
-         (window-frame-bounds p n pstart pend fkind skind ekind soff eoff has-order)
-       (cond
-         ((> s e) +sql-null+)
-         ((eq kind :first-value) (aref (first argvecs) (aref perm s)))
-         ((eq kind :last-value) (aref (first argvecs) (aref perm e)))
-         (t
-          (let ((nv (aref (second argvecs) (aref perm p))))
-            (if (sql-null-p nv)
-                +sql-null+
-                (let ((k (if (integerp nv) nv
-                             (if (and (floatp nv) (finite-double-p nv)
-                                      (= nv (float (truncate nv) 1.0d0)))
-                                 (truncate nv)
-                                 0))))
-                  (unless (> k 0)
-                    (error 'sql-runtime-error :code "22023"
-                           :message "second argument to nth_value() must be a positive integer"))
-                  (let ((pos (+ s (1- k))))
-                    (if (<= pos e)
-                        (aref (first argvecs) (aref perm pos))
-                        +sql-null+)))))))))
+     (let ((nth-k nil))
+       (when (eq kind :nth-value)
+         (let ((nv (aref (second argvecs) (aref perm p))))
+           (setq nth-k
+                 (cond ((sql-null-p nv) 0)
+                       ((integerp nv) nv)
+                       ((and (floatp nv) (finite-double-p nv)) (truncate nv))
+                       (t 0)))
+           (unless (> nth-k 0)
+             (error 'sql-runtime-error :code "22023"
+                    :message "second argument to nth_value() must be a positive integer"))))
+       (multiple-value-bind (s e)
+           (window-frame-bounds p n pstart pend fkind skind ekind soff eoff has-order)
+         (cond
+           ((> s e) +sql-null+)
+           ((eq kind :first-value) (aref (first argvecs) (aref perm s)))
+           ((eq kind :last-value) (aref (first argvecs) (aref perm e)))
+           (t
+            (let ((pos (+ s (1- nth-k))))
+              (if (<= pos e)
+                  (aref (first argvecs) (aref perm pos))
+                  +sql-null+)))))))
     ((or (eq kind :lag) (eq kind :lead))
      (let* ((args (func-expr-args node))
             (off (if offvec (aref offvec (aref perm p)) 1))
