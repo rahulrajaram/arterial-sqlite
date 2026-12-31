@@ -225,25 +225,37 @@ collation (NOCASE / RTRIM / BINARY).  Returns :NULL if any key part is NULL."
             (error 'sql-runtime-error :code "42P01"
                    :message (format nil "no such table: ~A" name))))))
 
+(defun %sql-name-has-dot-p (s)
+  (and (stringp s)
+       (let ((len (length s)))
+         (dotimes (i len nil)
+           (when (char= (char s i) #\.)
+             (return t))))))
+
 (defun db-mark-table-dirty (db name)
   (let ((tt (asql-db-temp-tables db)))
     (if (and tt (> (hash-table-count tt) 0) (stringp name) (gethash name tt))
         name
-        (progn
+        (let ((has-dot (%sql-name-has-dot-p name)))
+          (when (and (not has-dot)
+                     (null (asql-db-pager db))
+                     (null (asql-db-shared db)))
+            (return-from db-mark-table-dirty name))
           (let ((n name))
-            (let ((dot (position #\. n)))
-              (when dot
-                (let ((s (string-downcase (subseq n 0 dot)))
-                      (b (subseq n (1+ dot))))
-                  (if (or (string= s "main") (string= s "public"))
-                      (setq n b)
-                      (progn
-                        (when (attached-schema db s)
-                          (when (fboundp 'attach-mark-table-dirty)
-                            (funcall 'attach-mark-table-dirty db s b))
-                          ;; Attached schema tables live in the child DB, never in main's dirty-tables.
-                          (return-from db-mark-table-dirty name))
-                        (setq n (concatenate 'string s "." b)))))))
+            (when has-dot
+              (let ((dot (position #\. n)))
+                (when dot
+                  (let ((s (string-downcase (subseq n 0 dot)))
+                        (b (subseq n (1+ dot))))
+                    (if (or (string= s "main") (string= s "public"))
+                        (setq n b)
+                        (progn
+                          (when (attached-schema db s)
+                            (when (fboundp 'attach-mark-table-dirty)
+                              (funcall 'attach-mark-table-dirty db s b))
+                            ;; Attached schema tables live in the child DB, never in main's dirty-tables.
+                            (return-from db-mark-table-dirty name))
+                          (setq n (concatenate 'string s "." b))))))))
             (let ((ht (asql-db-dirty-tables db)))
               (when (and ht (not (gethash n ht)))
                 (setf (gethash n ht) t)))
@@ -618,7 +630,7 @@ invalidate automatically.")
          (has-tt (and tt (> (hash-table-count tt) 0)))
          (att (asql-db-attached db))
          (has-att (and att (> (hash-table-count att) 0)))
-         (has-dot (and (stringp name) (position #\. name)))
+         (has-dot (%sql-name-has-dot-p name))
          (simple-name-p (and (not has-tt) (not has-att) (not has-dot)))
          (tbl (if simple-name-p
                   (gethash name (asql-db-tables db))
@@ -711,13 +723,14 @@ invalidate automatically.")
                            (setf (asql-table-max-rowid tbl) rid
                                  (asql-db-last-insert-rowid db) rid))))))
                   (if simple-name-p
-                      (let ((dt (asql-db-dirty-tables db)))
-                        (when (and dt (not (gethash name dt)))
-                          (setf (gethash name dt) t))
-                        (let* ((shared (asql-db-shared db))
-                               (sht (and shared (not (db-isolated-p db)) (asql-db-dirty-tables shared))))
-                          (when (and sht (not (gethash name sht)))
-                            (setf (gethash name sht) t))))
+                      (when (or (asql-db-pager db) (asql-db-shared db))
+                        (let ((dt (asql-db-dirty-tables db)))
+                          (when (and dt (not (gethash name dt)))
+                            (setf (gethash name dt) t))
+                          (let* ((shared (asql-db-shared db))
+                                 (sht (and shared (not (db-isolated-p db)) (asql-db-dirty-tables shared))))
+                            (when (and sht (not (gethash name sht)))
+                              (setf (gethash name sht) t)))))
                       (unless (table-temp-p db tbl)
                         (db-mark-table-dirty db name))))
                 (if returning
@@ -1546,17 +1559,20 @@ form otherwise."
          (pv (cond ((null params) nil)
                    ((vectorp params) params)
                    (t (coerce params 'vector)))))
-    ;; Zero-closure, zero-unwind-protect fast path for read-only queries
+    ;; Zero-closure, zero-unwind-protect fast path for read-only SELECT
     ;; when no ATTACHed databases are active.
-    (when (and (not has-att)
-               (or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt)
-                   (stmt-values-p stmt)))
+    (when (and (not has-att) (stmt-select-p stmt))
       (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
-        (return-from exec-statement-1
-          (make-exec-result :columns (vec-to-list cols)
-                            :rows (mapcar #'vec-to-list rows)
-                            :command-p nil
-                            :tag (%select-tag (length rows))))))
+        (let ((rlist nil)
+              (nrows 0))
+          (dolist (r rows)
+            (incf nrows)
+            (push (vec-to-list r) rlist))
+          (return-from exec-statement-1
+            (make-exec-result :columns (vec-to-list cols)
+                              :rows (nreverse rlist)
+                              :command-p nil
+                              :tag (%select-tag nrows))))))
     ;; Zero-closure fast path for INSERT when no ATTACH, no CTEs, and no FTS/R-Tree.
     (when (and (not has-att)
                (stmt-insert-p stmt)
@@ -1570,6 +1586,22 @@ form otherwise."
           (when (= *trigger-depth* 0)
             (setf (asql-db-last-changes db) 0))
           (error e))))
+    ;; Zero-closure, zero-unwind-protect fast path for other read-only queries
+    ;; when no ATTACHed databases are active.
+    (when (and (not has-att)
+               (or (stmt-setop-p stmt) (stmt-with-p stmt)
+                   (stmt-values-p stmt)))
+      (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
+        (let ((rlist nil)
+              (nrows 0))
+          (dolist (r rows)
+            (incf nrows)
+            (push (vec-to-list r) rlist))
+          (return-from exec-statement-1
+            (make-exec-result :columns (vec-to-list cols)
+                              :rows (nreverse rlist)
+                              :command-p nil
+                              :tag (%select-tag nrows))))))
     (let ((was-tx-active (asql-db-tx-active db)))
       (when (and has-att
                  (not was-tx-active)
