@@ -19,7 +19,7 @@
 (defstruct cast-expr arg type)
 (defstruct between-expr arg low high not-p)
 (defstruct in-expr arg items query not-p)
-(defstruct like-expr arg pattern escape not-p)
+(defstruct like-expr arg pattern escape not-p glob-p)
 (defstruct is-null-expr arg not-p)
 (defstruct is-distinct-expr left right not-p)
 (defstruct exists-expr query not-p)

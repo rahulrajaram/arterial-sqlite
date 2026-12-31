@@ -24,7 +24,7 @@
                  "left" "outer" "cross" "right" "full" "natural" "using" "union"
                  "intersect" "except" "distinct" "all" "insert" "into" "values"
                  "update" "set" "delete" "create" "table" "index" "unique" "if" "not"
-                 "exists" "primary" "key" "default" "null" "is" "between" "in" "like"
+                 "exists" "primary" "key" "default" "null" "is" "between" "in" "like" "glob"
                  "escape" "case" "when" "then" "else" "end" "cast" "and" "or" "true"
                  "false" "begin" "transaction" "commit" "rollback" "savepoint"
                  "release" "to" "drop" "view" "integer" "text" "real" "blob" "int"

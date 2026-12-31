@@ -388,6 +388,61 @@ NULL sorts lowest, then numerics, then TEXT, then BLOB."
                                 (char es 0))))))
         (if (sql-like-match-p ttext tpat esc-ch) 1 0))))
 
+(defun sql-glob-match-p (text pattern)
+  "Case-sensitive SQLite GLOB matcher supporting *, ?, and [...] classes."
+  (let ((slen (length text))
+        (plen (length pattern)))
+    (labels ((match-class (tc pj)
+               (let ((j (1+ pj)))
+                 (when (>= j plen) (return-from match-class nil))
+                 (let ((negated nil)
+                       (matched nil)
+                       (first-p t))
+                   (when (char= (char pattern j) #\^)
+                     (setq negated t)
+                     (incf j))
+                   (loop while (< j plen) do
+                     (let ((c1 (char pattern j)))
+                       (when (and (not first-p) (char= c1 #\]))
+                         (return-from match-class
+                           (cons (if negated (not matched) matched) (1+ j))))
+                       (setq first-p nil)
+                       (if (and (< (+ j 2) plen)
+                                (char= (char pattern (1+ j)) #\-)
+                                (not (char= (char pattern (+ j 2)) #\])))
+                           (let ((c2 (char pattern (+ j 2))))
+                             (when (and (char>= tc c1) (char<= tc c2))
+                               (setq matched t))
+                             (incf j 3))
+                           (progn
+                             (when (char= tc c1) (setq matched t))
+                             (incf j)))))
+                   nil)))
+             (rec (si pj)
+               (cond
+                 ((>= pj plen) (>= si slen))
+                 (t (let ((pc (char pattern pj)))
+                      (cond
+                        ((char= pc #\*)
+                         (or (rec si (1+ pj))
+                             (and (< si slen) (rec (1+ si) pj))))
+                        ((char= pc #\?)
+                         (and (< si slen) (rec (1+ si) (1+ pj))))
+                        ((char= pc #\[)
+                         (and (< si slen)
+                              (let ((res (match-class (char text si) pj)))
+                                (and res (car res) (rec (1+ si) (cdr res))))))
+                        (t (and (< si slen)
+                                (char= (char text si) pc)
+                                (rec (1+ si) (1+ pj))))))))))
+      (rec 0 0))))
+
+(defun sql-glob (text pattern)
+  "NULL-propagating case-sensitive GLOB. Returns 1/0/NULL."
+  (if (or (sql-null-p text) (sql-null-p pattern))
+      +sql-null+
+      (if (sql-glob-match-p (sql-to-text text) (sql-to-text pattern)) 1 0)))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; CAST
 ;;;; ---------------------------------------------------------------------------

@@ -60,6 +60,7 @@
    #:in-expr-arg #:in-expr-items #:in-expr-query #:in-expr-not-p
    #:like-expr #:make-like-expr #:like-expr-p
    #:like-expr-arg #:like-expr-pattern #:like-expr-escape #:like-expr-not-p
+   #:like-expr-glob-p
    #:is-null-expr #:make-is-null-expr #:is-null-expr-p
    #:is-null-expr-arg #:is-null-expr-not-p
    #:is-distinct-expr #:make-is-distinct-expr #:is-distinct-expr-p

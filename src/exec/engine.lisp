@@ -787,7 +787,8 @@ it."
        (make-like-expr :arg (rename-col-in-expr (like-expr-arg e) old new tname)
                        :pattern (rename-col-in-expr (like-expr-pattern e) old new tname)
                        :escape (and esc (rename-col-in-expr esc old new tname))
-                       :not-p (like-expr-not-p e))))
+                       :not-p (like-expr-not-p e)
+                       :glob-p (like-expr-glob-p e))))
     ((is-null-expr-p e)
      (make-is-null-expr :arg (rename-col-in-expr (is-null-expr-arg e) old new tname)
                         :not-p (is-null-expr-not-p e)))
@@ -1520,9 +1521,10 @@ refused COMMIT publishes nothing at all."
                    (if (in-expr-not-p e) "NOT " "")
                    (nreverse parts)))))
     ((like-expr-p e)
-     (format nil "(~A ~ALIKE ~A)"
+     (format nil "(~A ~A~A ~A)"
              (expr->text (like-expr-arg e))
              (if (like-expr-not-p e) "NOT " "")
+             (if (like-expr-glob-p e) "GLOB" "LIKE")
              (expr->text (like-expr-pattern e))))
     ((is-distinct-expr-p e)
      (format nil "(~A IS ~ADISTINCT FROM ~A)"
