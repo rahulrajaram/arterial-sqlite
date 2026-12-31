@@ -44,7 +44,11 @@
 ;; and includes TOTAL): any divergence would make a plan-level aggregate
 ;; detection (GROUP BY / FILTER / aggregate collection) miss a real aggregate.
 (defparameter *aggregate-names*
-  '("count" "sum" "avg" "total" "min" "max" "group_concat"))
+  '("count" "sum" "avg" "total" "min" "max" "group_concat"
+    "geopoly_group_bbox"
+    "string_agg" "json_group_array" "json_group_object"
+    "jsonb_group_array" "jsonb_group_object"
+    "median" "percentile" "percentile_cont" "percentile_disc"))
 
 (defun aggregate-name-p (name)
   (and (stringp name)
