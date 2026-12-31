@@ -1,0 +1,115 @@
+/* Arterial docs — design tokens (Light).
+   Deep arterial red (rgba(138, 13, 13, 0.9)) + slate-teal accents on warm neutral surfaces.
+   Contrast ratios are against #FAFAFA unless noted.
+   "brand" values are for lines, fills, and graphics; "-text" values are for words (WCAG AA >= 4.5:1). */
+
+:root {
+  /* Surfaces and text */
+  --ar-bg: #FAFAFA;
+  --ar-surface: #FFFFFF;
+  --ar-subtle: #F5F3F3;          /* search field, table header, output blocks */
+  --ar-ink: #171212;             /* headings, ~18:1 */
+  --ar-body: #2E2828;            /* body copy, ~13.8:1 */
+  --ar-text-2: #4A4242;          /* lede, secondary copy */
+  --ar-muted: #645B5B;           /* captions, labels, ~6.1:1 */
+  --ar-rule: #E8E3E3;            /* dividers */
+  --ar-border: #E2DCDC;          /* cards, tables */
+  --ar-border-strong: #D4CCCC;
+
+  /* Primary: arterial red (#8A0D0D / rgba(138, 13, 13, 0.9)) */
+  --ar-primary: #A61414;         /* graphics, chart bars, outlines */
+  --ar-primary-text: #8A0D0D;    /* links, primary button, focus ring (~9.4:1; white on it ~9.7:1) */
+  --ar-primary-strong: #690909;  /* hover, current page (~12.6:1) */
+  --ar-primary-on-dark: #FCA5A5; /* flags in code blocks, top-bar underline (~9.4:1 on code bg) */
+  --ar-primary-50: #FEF2F2;
+  --ar-primary-100: #FEE2E2;
+  --ar-primary-150: #FCE8E8;     /* inline code background */
+  --ar-primary-200: #FECACA;
+  --ar-primary-300: #FCA5A5;
+
+  /* Top bar: sticky translucent arterial red */
+  /* Sibling palette: steel-blue top bar + shadowless arterial red buttons */
+  --ar-bar-bg: rgba(13, 74, 138, 0.9);
+  --ar-bar-blur: blur(14px) saturate(150%);
+  --ar-bar-border: rgba(255, 255, 255, 0.18);
+
+  /* Primary buttons: deep steel blue */
+  --ar-btn: rgba(138, 13, 13, 0.9);
+  --ar-btn-hover: #0A3B70;
+
+  /* Secondary: slate-teal */
+  --ar-secondary: #0D9488;       /* accent fills, "faster than SBCL" markers */
+  --ar-secondary-line: #0F766E;  /* lines and outlines (~5.3:1) */
+  --ar-secondary-text: #0F766E;  /* text (~5.3:1) */
+  --ar-secondary-strong: #115E59;/* text on teal tints (~7.3:1) */
+  --ar-secondary-on-dark: #5EEAD4;/* `--` separator and numbers in code blocks (~11.5:1 on code bg) */
+  --ar-secondary-50: #F0FDFA;
+  --ar-secondary-100: #CCFBF1;
+  --ar-secondary-300: #5EEAD4;
+
+  /* Benchmark comparison slate */
+  --ar-sbcl: #64748B;
+  --ar-sbcl-track: #ECE9E9;
+
+  /* Warning / caution (amber, distinct from arterial red brand) */
+  --ar-warn: #B45309;
+  --ar-warn-bg: #FFFBEB;
+  --ar-warn-border: #FDE68A;
+  --ar-warn-text: #451A03;
+
+  /* Code blocks */
+  --ar-code-bg: #151213;
+  --ar-code-bar: #211B1D;
+  --ar-code-text: #F5F2F2;
+  --ar-code-caption: #B8AEAF;
+  --ar-code-prompt: #968B8D;
+  --ar-code-button-border: #43373A;
+  --ar-tok-comment: #A89FA1;     /* ~7.5:1 on code bg */
+  --ar-tok-paren: #A89FA1;       /* ~7.5:1 on code bg */
+  --ar-tok-env: #FCD34D;         /* ~13.0:1 on code bg */
+  --ar-tok-cmd: #FFFFFF;         /* ~18.6:1 on code bg */
+  --ar-tok-str: #86EFAC;         /* ~13.5:1 on code bg */
+  --ar-tok-url: #93C5FD;         /* ~10.8:1 on code bg */
+
+  /* Type */
+  --ar-font-display: 'Roboto', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --ar-font-body: 'Roboto', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --ar-font-mono: 'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --ar-text-display: 700 50px/56px var(--ar-font-display);
+  --ar-text-h1: 700 38px/46px var(--ar-font-display);
+  --ar-text-h2: 600 25px/34px var(--ar-font-display);
+  --ar-text-h3: 600 18px/26px var(--ar-font-display);
+  --ar-text-lede: 400 18px/29px var(--ar-font-body);
+  --ar-text-body: 400 16px/27px var(--ar-font-body);
+  --ar-text-small: 400 13px/20px var(--ar-font-body);
+  --ar-text-code: 400 13.5px/22px var(--ar-font-mono);
+  --ar-text-label: 500 11px/16px var(--ar-font-mono);
+
+  /* Space (4px base) */
+  --ar-space-1: 4px;  --ar-space-2: 8px;  --ar-space-3: 12px; --ar-space-4: 16px;
+  --ar-space-6: 24px; --ar-space-8: 32px; --ar-space-10: 40px; --ar-space-12: 48px; --ar-space-16: 64px;
+
+  /* Layout */
+  --ar-page-max: 1360px;
+  --ar-page-pad: 32px;
+  --ar-sidebar: 238px;
+  --ar-column-gap: 48px;
+  --ar-content-max: 740px;
+  --ar-toc: 204px;
+
+  /* Shape */
+  --ar-radius-sm: 6px;
+  --ar-radius: 10px;
+  --ar-radius-lg: 12px;
+
+  /* Focus */
+  --ar-focus: 2px solid var(--ar-primary-text);
+  --ar-focus-offset: 2px;
+}
+
+:focus-visible { outline: var(--ar-focus); outline-offset: var(--ar-focus-offset); border-radius: 4px; }
+.ar-topbar :focus-visible { outline-color: #FFFFFF; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}

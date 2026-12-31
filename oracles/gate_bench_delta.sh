@@ -2,7 +2,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 BASELINE="${ASQL_BENCH_BASELINE:-results-baseline.json}"
-OUT="/tmp/asql_bench_delta_$$.json"
+OUT="${TMPDIR:-/tmp}/asql_bench_delta_$$.json"
 trap 'rm -f "$OUT"' EXIT
 
 timeout 90 python3 "$REPO/tests/bench_m5.py" --repo "$REPO" --out "$OUT" >/dev/null

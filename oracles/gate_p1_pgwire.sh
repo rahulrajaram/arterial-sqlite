@@ -8,7 +8,7 @@ repo = sys.argv[1]
 sys.path.insert(0, os.path.join(repo, "tests"))
 from test_pgwire_m4 import PgConn, _parse_rows, start_server
 
-tmp = tempfile.mkdtemp(prefix="asql_p1pg_", dir="/tmp")
+tmp = tempfile.mkdtemp(prefix="asql_p1pg_", dir=os.environ.get("TMPDIR", "/tmp"))
 proc = None
 try:
     proc, port = start_server(repo, os.path.join(tmp, "p1pg.db"), workers=2)

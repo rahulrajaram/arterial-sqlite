@@ -125,7 +125,7 @@ def test_pgwire_tx_rollback_isolation(repo: str, tmpdir: str):
 
 
 def main():
-    tmpdir = tempfile.mkdtemp(prefix="asql_p03_", dir="/tmp")
+    tmpdir = tempfile.mkdtemp(prefix="asql_p03_", dir=os.environ.get("TMPDIR", "/tmp"))
     try:
         repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         test_10k_storage_and_index(repo, tmpdir, n=10000)

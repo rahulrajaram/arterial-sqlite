@@ -220,7 +220,7 @@ def main():
     ap.add_argument("--repo", default=".")
     ap.add_argument("--out", default="results.json")
     args = ap.parse_args()
-    tmpdir = tempfile.mkdtemp(prefix="asql_m5_", dir="/tmp")
+    tmpdir = tempfile.mkdtemp(prefix="asql_m5_", dir=os.environ.get("TMPDIR", "/tmp"))
     try:
         results = {
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

@@ -386,7 +386,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default=".")
     args = ap.parse_args()
-    tmpdir = tempfile.mkdtemp(prefix="asql_m4_", dir="/tmp")
+    tmpdir = tempfile.mkdtemp(prefix="asql_m4_", dir=os.environ.get("TMPDIR", "/tmp"))
     try:
         run_tests(args.repo, tmpdir)
     finally:

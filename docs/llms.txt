@@ -1,0 +1,15 @@
+# arterial-sql
+
+> Standalone relational SQL database engine written in Arterial Common Lisp speaking the PostgreSQL v3 wire protocol (pgwire), with SQLite 3.53.1 compatibility and CRC32 WAL crash recovery.
+
+## Docs
+
+- [Home]({{BASE_URL}}/index.md): Overview and start-here links.
+- [Getting started]({{BASE_URL}}/getting-started.md): Prerequisites, running queries, and verification.
+- [PostgreSQL wire server]({{BASE_URL}}/guides/pgwire.md): Starting the concurrent io_uring pgwire v3 server.
+- [WAL and crash recovery]({{BASE_URL}}/guides/wal-and-recovery.md): AWAL frame format, compact row-patch records, checkpointing, and SIGKILL recovery.
+- [Benchmarks vs SQLite 3.53.1 and SBCL 2.7.0]({{BASE_URL}}/guides/benchmarks.md): Honest latency tables, system parameters, and methodology.
+- [Automation and diagnostics]({{BASE_URL}}/guides/agents.md): Environment protocol, exit codes, and fault-injection hooks.
+- [CLI reference]({{BASE_URL}}/reference/cli.md): Environment variables, modes, and exit codes.
+- [Compatibility & limits]({{BASE_URL}}/reference/compatibility.md): SQLite 3.53.1 parity results and links to LIMITS.md.
+- [Architecture & source map]({{BASE_URL}}/reference/architecture.md): Module layout, planner, storage engine, WAL, and server.

@@ -1,42 +1,55 @@
 # arterial-sql
 
-A standalone relational SQL database engine written in **Arterial Common Lisp** speaking the **PostgreSQL v3 wire protocol (pgwire)**. It runs both as an embedded Common Lisp library and as a concurrent multi-worker `SO_REUSEPORT` `io_uring` TCP server.
+> [!WARNING] arterial-sql is early pre-alpha software and will change significantly, with no backward compatibility guarantees before 1.0. It is built in [Arterial Common Lisp](https://rahulrajaram.github.io/arterial/) on Linux x86-64. Review [LIMITS.md](LIMITS.md) and [SECURITY.md](SECURITY.md) before deploying.
+
+A standalone relational SQL database engine written in **Arterial Common Lisp** speaking the **PostgreSQL v3 wire protocol (`pgwire`)**. It runs both as an embedded Common Lisp library and as a concurrent multi-worker `SO_REUSEPORT` `io_uring` TCP server.
+
+- **Documentation:** [https://rahulrajaram.github.io/arterial-sql/](https://rahulrajaram.github.io/arterial-sql/)
+- **Compatibility:** Full SQLite 3.53.1 parity across 621/621 upstream `sqllogictest` files, 169/169 DDL and semantics checks, 66/66 PRAGMAs, 10/10 modules, and 3/3 collations.
+- **Durability:** CRC32-protected write-ahead log (`AWAL`) with compact row-patch frames, checkpointing, savepoints, and SIGKILL redo/undo crash recovery.
+- **License:** [MIT](LICENSE) (see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for bundled documentation fonts and runtime dependencies).
 
 ## Architecture
 
 - `src/package.lisp` — package definitions (`asql.util`, `asql.sql`, `asql.plan`, `asql.storage`, `asql.wal`, `asql.exec`, `asql.pgwire`, `asql.server`, `asql`).
-- `src/util.lisp` — conditions, IEEE-754 float bit conversion (Arterial + SBCL), CRC32, binary endian helpers, byte/UTF-8 helpers.
-- `src/sql/` — SQL lexer, AST nodes, recursive-descent + Pratt expression parser.
-- `src/plan/` — logical plan nodes, CLOS/generic lowering, rule-based optimizer (constant folding, predicate pushdown, index scan selection, hash join choice).
-- `src/storage/` — POSIX file I/O wrapper (`open`/`pread`/`pwrite`/`fsync`/`fdatasync`/`ftruncate`/`close`), 4 KiB page file + buffer pool, typed tuple codec, slotted-page heap, persistent B+tree primary/secondary indexes.
-- `src/wal/` — CRC32-protected Write-Ahead Log, LSNs, checkpointing, transactions (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`), CL condition/restart rollback handling, redo/undo crash recovery.
-- `src/exec/` — runtime SQL values & 3VL (`NULL`), Volcano iterator operators, embedded DB engine API.
-- `src/server/` — PostgreSQL v3 wire codec/state machine (simple `Q` + extended `P`/`B`/`D`/`E`/`S`, `trust` auth, `ErrorResponse`, `ReadyForQuery`) and multi-worker `SO_REUSEPORT` `io_uring` server.
-- `src/main.lisp` — entry point driven by environment variables (`ASQL_MODE`, `ASQL_DB`, `ASQL_SQL`, `ASQL_SQL_FILE`, `ASQL_HOST`, `ASQL_PORT`, `ASQL_WORKERS`, `ASQL_FORMAT`, `ASQL_CRASH_POINT`, `ASQL_BUFFER_PAGES`).
+- `src/util.lisp` — conditions, IEEE-754 float bit conversion, CRC32, binary endian helpers, byte/UTF-8 helpers.
+- `src/sql/` — SQL lexer, AST nodes, recursive-descent and Pratt expression parser.
+- `src/plan/` — logical plan nodes, CLOS/generic lowering, rule-based optimizer (constant folding, predicate pushdown, index scan selection, hash join choice, bounded Top-K pushdown).
+- `src/storage/` — POSIX file I/O wrapper, 4 KiB page file and buffer pool, typed tuple codec, slotted-page heap, persistent B+tree primary and secondary indexes.
+- `src/wal/` — CRC32-protected write-ahead log, compact row-patch frames, LSNs, checkpointing, transactions, savepoints, and crash recovery.
+- `src/exec/` — runtime SQL values and 3VL (`NULL`), Volcano iterator operators, PRAGMAs, DDL, window functions, JSON/JSONB, FTS3/4/5, R-tree, Geopoly, locking, and persistence.
+- `src/server/` — PostgreSQL v3 wire codec/state machine (simple `Q` and extended `P`/`B`/`D`/`E`/`S` flows) and multi-worker `SO_REUSEPORT` `io_uring` server.
+- `src/main.lisp` — environment-driven CLI entry point (`ASQL_MODE`, `ASQL_DB`, `ASQL_SQL`, `ASQL_SQL_FILE`, `ASQL_HOST`, `ASQL_PORT`, `ASQL_WORKERS`, `ASQL_FORMAT`, `ASQL_CRASH_POINT`, `ASQL_BUFFER_PAGES`).
 
-## Toolchain
+## Prerequisites
 
-- **Arterial:** `/tmp/arterial-c51/arterial` (built from `arterial` main `fa3715f`, Blood 0.0.24, `--lto full`).
-- **Reference CL (differential/benchmarks):** `sbcl`.
+- [Arterial](https://rahulrajaram.github.io/arterial/) (Linux x86-64) or SBCL 2.7.0
+- Python 3.12+ (for running tests and building documentation)
 
-## Known Arterial Caveats
+## Quick start
 
-- An unhandled `(error ...)` inside deep `let*/flet/tagbody` frames can crash with `SIGSEGV addr=0xb` (pre-existing on c49/c50/c51). Wrap top-level worker/connection loops and SQL entrypoints in `handler-case` so errors return clean PostgreSQL `ErrorResponse` frames or non-zero exit codes.
-- For `io_uring` fixed-file rings with >1024 slots, launch with `ulimit -n 65536`.
-- Secondary threads cannot lazily compile standard functions or mutate package tables; warm required helpers on the main thread before spawning workers.
+```sh
+export ARTERIAL_BIN=arterial
+arterial-sql --help
+python3 tests/sqllogictest.py --suite tests/suites/m1_core.slt --cl arterial --repo . --db ":memory:"
+```
 
-## Environment Protocol (`src/main.lisp`)
+For full build instructions, pgwire server setup, benchmarks vs SQLite 3.53.1 and SBCL 2.7.0, and CLI reference, see the [documentation site](docs/index.md).
 
-- `ASQL_MODE`: `eval` (single SQL string or batch), `batch` (newline/semicolon SQL script on stdin or `ASQL_SQL_FILE`), `slt` (sqllogictest protocol mode over stdin/stdout), `server` (concurrent pgwire TCP server), `recover` (open DB, run recovery, optionally dump diagnostics).
-- `ASQL_DB`: `:memory:` or path to database file (WAL stored at `<ASQL_DB>.wal`).
-- `ASQL_HOST` / `ASQL_PORT` / `ASQL_WORKERS`: pgwire server listen address, port (`0` prints `READY <port>` on stdout), and worker count.
-- `ASQL_CRASH_POINT`: optional deterministic fault-injection hook for `SIGKILL` crash tests (`mid-tx`, `mid-flush`, `mid-checkpoint`).
+## Environment protocol (`src/main.lisp`)
+
+- `ASQL_MODE`: `eval`, `batch`, `slt`, `server`, or `recover`.
+- `ASQL_DB`: `:memory:` or path to a database file (WAL stored at `<ASQL_DB>.wal`).
+- `ASQL_HOST` / `ASQL_PORT` / `ASQL_WORKERS`: TCP listen address, port (`0` prints `READY <port>`), and worker count.
+- `ASQL_CRASH_POINT`: optional deterministic fault-injection hook for SIGKILL crash tests (`mid-tx`, `mid-flush`, `mid-checkpoint`).
 - Exit codes: `0` success, `1` SQL/runtime error, `2` usage/I/O/corruption error, `3` unsupported feature.
 
-## Sealed Oracles
+## Verification
 
-- M1: `oracles/gate_m1.sh` -> `tests/sqllogictest.py` (differential vs Python `sqlite3`).
-- M2: `oracles/gate_m2.sh` -> `tests/test_storage_m2.py` (persistence, index-vs-seqscan parity, randomized fuzz vs oracle & `sqlite3`).
-- M3: `oracles/gate_m3.sh` -> `tests/test_wal_crash_m3.py` (`SIGKILL` mid-tx/mid-flush/mid-checkpoint + WAL CRC32 corruption).
-- M4: `oracles/gate_m4.sh` -> `tests/test_pgwire_m4.py` (pgwire v3 protocol, pipelining, partial I/O, malformed frames, concurrent clients, fd leaks, optional `psql`/`psycopg`).
-- M5: `oracles/gate_m5.sh` -> `tests/bench_m5.py` (point lookup, range scan, bulk insert, hash join, concurrent pgwire vs `sqlite3` and SBCL 2.7.0).
+- SQL logic and parity: `python3 tests/sqllogictest.py --suite tests/suites/m1_core.slt --cl arterial --repo . --db ":memory:"`
+- Storage engine: `python3 tests/test_storage_m2.py --cl arterial --repo .`
+- WAL and SIGKILL crash recovery: `python3 tests/test_wal_crash_m3.py --cl arterial --repo .`
+- PostgreSQL v3 wire server: `python3 tests/test_pgwire_m4.py --cl arterial --repo .`
+- Documentation site: `python3 scripts/build_docs.py --base-url "/arterial-sql" --out _site`
+
+For underlying runtime limits and compiler notes, see [Arterial's documentation](https://rahulrajaram.github.io/arterial/reference/compatibility/).

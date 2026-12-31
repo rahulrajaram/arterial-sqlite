@@ -190,7 +190,7 @@ def main():
     ap.add_argument("--cl", default="arterial", choices=("arterial", "sbcl"))
     ap.add_argument("--repo", default=".")
     args = ap.parse_args()
-    tmpdir = tempfile.mkdtemp(prefix="asql_m3_", dir="/tmp")
+    tmpdir = tempfile.mkdtemp(prefix="asql_m3_", dir=os.environ.get("TMPDIR", "/tmp"))
     try:
         print(f"M3 WAL & crash-recovery tests ({args.cl}):")
         _sigkill_case(args.cl, args.repo, tmpdir, "mid-tx")

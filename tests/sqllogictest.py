@@ -19,8 +19,8 @@ import tempfile
 import time
 
 
-DEFAULT_ARTERIAL = os.environ.get("ARTERIAL", "/tmp/arterial-c55/arterial")
-DEFAULT_SBCL = "sbcl"
+DEFAULT_ARTERIAL = os.environ.get("ARTERIAL", os.environ.get("ARTERIAL_BIN", "arterial"))
+DEFAULT_SBCL = os.environ.get("SBCL", "sbcl")
 _ASCII_HEX_RE = re.compile(rb"[0-9a-fA-F]*")
 
 
