@@ -343,13 +343,23 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
            ((accept-kw "distinct")
             (expect-kw "from")
             (make-is-distinct-expr :left left :right (parse-expr prec) :not-p neg))
-           ((accept-kw "true")
-            (make-binary-expr :op (if neg :ne :eq)
-                              :left left :right (make-lit-expr :value 1)))
-           ((accept-kw "false")
-            (make-binary-expr :op (if neg :ne :eq)
-                              :left left :right (make-lit-expr :value 0)))
-           (t (syntax-err "expected NULL or DISTINCT FROM after IS")))))
+           ((and (or (kw-p (peek) "true") (kw-p (peek) "false"))
+                 (not (let ((*tpos* (1+ *tpos*)))
+                        (let ((ninfo (peek-infix)))
+                          (and ninfo (>= (cdr ninfo) prec))))))
+            (let* ((want-true (accept-kw "true"))
+                   (cond-expr (if want-true
+                                  left
+                                  (progn (expect-kw "false")
+                                         (make-unary-expr :op :not :arg left))))
+                   (then-v (make-lit-expr :value (if neg 0 1)))
+                   (else-v (make-lit-expr :value (if neg 1 0))))
+              (make-case-expr :operand nil
+                              :whens (list (cons cond-expr then-v))
+                              :else else-v)))
+           (t
+            (make-is-distinct-expr :left left :right (parse-expr prec)
+                                   :not-p (not neg))))))
       ((eq class :shift)
        (let ((text (token-val (next-tok))))
          (make-binary-expr :op (if (string= text "<<") :lshift :rshift)
@@ -496,7 +506,11 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
        (let ((v (token-val tok)))
          (cond
            ((string= v "-")
-            (next-tok) (make-unary-expr :op :neg :arg (parse-expr *unary-prec*)))
+            (next-tok)
+            (if (and (eq (token-kind (peek)) :int)
+                     (= (token-val (peek)) 9223372036854775808))
+                (progn (next-tok) (make-lit-expr :value -9223372036854775808))
+                (make-unary-expr :op :neg :arg (parse-expr *unary-prec*))))
            ((string= v "+")
             (next-tok) (make-unary-expr :op :plus :arg (parse-expr *unary-prec*)))
            ((string= v "(")
@@ -509,7 +523,15 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
                   (expect-punct ")")
                   e)))
            (t (syntax-err "expected an expression")))))
-      ((or (eq kind :int) (eq kind :float) (eq kind :str) (eq kind :blob))
+      ((eq kind :int)
+       (next-tok)
+       (let ((v (token-val tok)))
+         (make-lit-expr :value (if (> v 9223372036854775807)
+                                   (handler-case (float v 1.0d0)
+                                     (arithmetic-error ()
+                                       (unsupported "integer literal overflows double-float")))
+                                   v))))
+      ((or (eq kind :float) (eq kind :str) (eq kind :blob))
        (next-tok) (make-lit-expr :value (token-val tok)))
       ((eq kind :param)
        (next-tok) (make-param-expr :index (token-val tok)))
@@ -626,15 +648,14 @@ UNBOUNDED PRECEDING | N PRECEDING | CURRENT ROW | N FOLLOWING | UNBOUNDED FOLLOW
              (t (syntax-err "expected PRECEDING or FOLLOWING in window frame")))))))
 
 (defun parse-frame-clause ()
-  "Parse the optional `ROWS|RANGE [BETWEEN] <bound> [AND <bound>]' frame
+  "Parse the optional `ROWS|RANGE|GROUPS [BETWEEN] <bound> [AND <bound>]' frame
 specification of a window.  Returns (values FRAME-KIND START-BOUND END-BOUND),
 all NIL when no frame clause is present.  The single-bound shorthand
 `ROWS <bound>' means `BETWEEN <bound> AND CURRENT ROW'."
   (let ((kind nil))
     (cond ((kw-p (peek) "rows") (next-tok) (setq kind :rows))
           ((kw-p (peek) "range") (next-tok) (setq kind :range))
-          ((kw-p (peek) "groups")
-           (unsupported "GROUPS window frames are not supported")))
+          ((kw-p (peek) "groups") (next-tok) (setq kind :groups)))
     (unless kind (return-from parse-frame-clause (values nil nil nil)))
     (if (accept-kw "between")
         (let* ((start (parse-frame-bound)))
@@ -654,7 +675,7 @@ FILTER idiom, so `SELECT count(*) over FROM t' keeps parsing OVER as an alias."
   (let ((tok (peek)))
     (when (and (name-token-p tok)
                (not (member (token-val tok)
-                            '("partition" "order" "rows" "range")
+                            '("partition" "order" "rows" "range" "groups")
                             :test #'string=)))
       ;; a bare window name (OVER w) or a base window specification
       (unsupported "named window specifications are not supported")))
@@ -706,9 +727,15 @@ FILTER idiom, so `SELECT count(*) over FROM t' keeps parsing OVER as an alias."
   (expect-punct "(")
   (let ((e (parse-expr)))
     (expect-kw "as")
-    (let ((ty (parse-type-name)))
+    (let* ((raw-name (and (name-token-p (peek))
+                          (string-downcase (token-val (peek)))))
+           (ty (parse-type-name)))
       (expect-punct ")")
-      (make-cast-expr :arg e :type ty))))
+      (if (and raw-name
+               (or (string= raw-name "numeric")
+                   (string= raw-name "decimal")))
+          (make-binary-expr :op :add :left e :right (make-lit-expr :value 0))
+          (make-cast-expr :arg e :type ty)))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; SELECT
@@ -1468,24 +1495,30 @@ statement's source text can be captured for the catalog."
 
 (defun parse-virtual-table-arg ()
   "Parse one argument of a virtual table module call: either a column name
-(optionally followed by UNINDEXED) or a `key = value' module option.  Returns
-(:column . NAME) or (:option . (KEY . VALUE))."
+(optionally followed by UNINDEXED), a single-quoted literal argument (e.g.
+fts3tokenize('unicode61') or fts5vocab('docs', 'row')), or a `key = value'
+module option.  Returns (:column . NAME) or (:option . (KEY . VALUE))."
   (let ((tok (peek)))
-    (unless (name-token-p tok)
-      (syntax-err "expected a virtual table argument"))
-    (let ((nm (parse-name "virtual table argument")))
-      (cond
-        ((accept-punct "=")
-         (let ((v (peek)))
-           (cond ((eq (token-kind v) :str) (next-tok)
-                  (cons :option (cons nm (token-val v))))
-                 ((name-token-p v) (next-tok)
-                  (cons :option (cons nm (token-val v))))
-                 ((eq (token-kind v) :int) (next-tok)
-                  (cons :option (cons nm (format nil "~D" (token-val v)))))
-                 (t (syntax-err "expected a virtual table option value")))))
-        ((accept-kw "unindexed") (cons :column nm))
-        (t (cons :column nm))))))
+    (cond
+      ((eq (token-kind tok) :str)
+       (next-tok)
+       (accept-kw "unindexed")
+       (cons :column (token-val tok)))
+      ((name-token-p tok)
+       (let ((nm (parse-name "virtual table argument")))
+         (cond
+           ((accept-punct "=")
+            (let ((v (peek)))
+              (cond ((eq (token-kind v) :str) (next-tok)
+                     (cons :option (cons nm (token-val v))))
+                    ((name-token-p v) (next-tok)
+                     (cons :option (cons nm (token-val v))))
+                    ((eq (token-kind v) :int) (next-tok)
+                     (cons :option (cons nm (format nil "~D" (token-val v)))))
+                    (t (syntax-err "expected a virtual table option value")))))
+           ((accept-kw "unindexed") (cons :column nm))
+           (t (cons :column nm)))))
+      (t (syntax-err "expected a virtual table argument")))))
 
 (defun parse-create-virtual-table (temp)
   "Parse `VIRTUAL TABLE [IF NOT EXISTS] name USING module[(args)]' after
@@ -1502,14 +1535,15 @@ CREATE [TEMP] VIRTUAL."
     (expect-kw "using")
     (setq module (string-downcase (parse-name "module name")))
     (when (accept-punct "(")
-      (do ((more t))
-          ((not more))
-        (let ((arg (parse-virtual-table-arg)))
-          (if (eq (car arg)
-                  :option)
-              (push (cdr arg) opts)
-              (push (cdr arg) cols)))
-        (setq more (accept-punct ",")))
+      (unless (punct-p (peek) ")")
+        (do ((more t))
+            ((not more))
+          (let ((arg (parse-virtual-table-arg)))
+            (if (eq (car arg)
+                    :option)
+                (push (cdr arg) opts)
+                (push (cdr arg) cols)))
+          (setq more (accept-punct ","))))
       (expect-punct ")"))
     (make-stmt-create-virtual-table :name name :module module
                                     :columns (nreverse cols)
