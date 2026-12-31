@@ -65,18 +65,47 @@
             tx-lock-mode
             tx-lock-level
             tx-lock-observed-gen
-            tx-lock-wlock-path)
+            tx-lock-wlock-path
+            tx-lock-release-cached-wlock)
           '#:asql.exec))
 
 (defstruct tx-lock-state
   (mode :deferred)          ; :deferred | :immediate | :exclusive
   (level :none)             ; :none | :shared | :reserved | :exclusive
   (wlock-file nil)          ; os-file for <db>.wlock when held
+  (wlock-cached nil)        ; T when wlock-file is owned by *tx-wlock-fds*
   (observed-gen nil))       ; frozen lock-gen once verified fresh, or NIL
 
 ;; Keyed by ASQL-DB identity; cleared unconditionally by TX-LOCK-END.
 ;; Avoids adding slots to ASQL-DB (keeps engine.lisp untouched in Wave 2).
 (defvar *tx-lock-states* (make-hash-table :test #'eq))
+
+;; Cached open `<db>.wlock` os-file handles keyed by ASQL-DB identity.
+;; Avoids open(2)/close(2) on every autocommit write in NORMAL mode while
+;; keeping full POSIX flock(2) LOCK_EX/LOCK_UN semantics on the open fd.
+;; Closed and removed by TX-LOCK-RELEASE-CACHED-WLOCK (called from CLOSE-DB).
+(defvar *tx-wlock-fds* (make-hash-table :test #'eq))
+
+(defun %tx-flock (file op)
+  "Fast POSIX flock(2) wrapper calling libc directly on Arterial :fd handles."
+  #+arterial
+  (let ((sym asql.storage::*libc-sym-flock*))
+    (when (and sym (eq (asql.storage::os-file-backend file) :fd))
+      (let ((fd (asql.storage::os-file-fd file)))
+        (when (>= fd 0)
+          (return-from %tx-flock
+            (= 0 (arterial:foreign-call sym :int :int fd :int op)))))))
+  (asql.storage::os-flock file op))
+
+(defun tx-lock-release-cached-wlock (db)
+  "Unlock, close, and evict DB's cached `<db>.wlock` fd handle, if any."
+  (when db
+    (let ((wf (gethash db *tx-wlock-fds*)))
+      (when wf
+        (remhash db *tx-wlock-fds*)
+        (ignore-errors (%tx-flock wf asql.storage::+lock-un+))
+        (ignore-errors (asql.storage::os-close wf)))))
+  (values))
 
 (defun tx-lock-wlock-path (db-path)
   "Path of the writer-reservation sidecar lock file for DB-PATH."
@@ -102,36 +131,52 @@ Signals SQL-RUNTIME-ERROR 55P03 on timeout."
   (let ((op (logior lock-op asql.storage::+lock-nb+))
         (delay 0.0005))
     (loop
-      (when (asql.storage::os-flock file op)
+      (when (%tx-flock file op)
         (return t))
       (when (>= (get-internal-real-time) deadline)
         (error 'sql-runtime-error :code "55P03" :message "database is locked"))
       (sleep delay)
       (setq delay (min 0.005 (* delay 2.0))))))
 
+(defun %tx-lock-flock-wait-db (db file lock-op)
+  "Try non-blocking flock LOCK-OP once before computing busy_timeout deadline."
+  (let ((op (logior lock-op asql.storage::+lock-nb+)))
+    (if (%tx-flock file op)
+        t
+        (%tx-lock-flock-wait file lock-op (%tx-lock-deadline db)))))
+
 (defun %tx-lock-open-wlock (db)
-  "Open the `<db>.wlock` sidecar file as a POSIX fd handle."
+  "Return the cached `<db>.wlock` POSIX fd handle for DB, opening it once."
+  (let ((cached (gethash db *tx-wlock-fds*)))
+    (when (and cached
+               (asql.storage::os-fd-p cached)
+               (>= (asql.storage::os-file-fd cached) 0))
+      (return-from %tx-lock-open-wlock cached)))
   (let* ((path (tx-lock-wlock-path (asql-db-path db)))
          (wf (asql.storage::os-open path)))
     (unless (and wf (asql.storage::os-fd-p wf))
       (when wf (ignore-errors (asql.storage::os-close wf)))
       (error 'io-error :message (format nil "cannot open writer lock file ~A" path)))
+    (setf (gethash db *tx-wlock-fds*) wf)
     wf))
 
 (defun %tx-lock-close-wlock (st)
-  "Unlock and close ST's writer sidecar lock file if open."
+  "Unlock ST's writer sidecar lock file if held.
+Keeps cached `<db>.wlock` fds open across transactions (they are closed on CLOSE-DB)."
   (let ((wf (tx-lock-state-wlock-file st)))
     (when wf
-      (ignore-errors (asql.storage::os-flock wf asql.storage::+lock-un+))
-      (ignore-errors (asql.storage::os-close wf))
-      (setf (tx-lock-state-wlock-file st) nil)))
+      (ignore-errors (%tx-flock wf asql.storage::+lock-un+))
+      (unless (tx-lock-state-wlock-cached st)
+        (ignore-errors (asql.storage::os-close wf)))
+      (setf (tx-lock-state-wlock-file st) nil
+            (tx-lock-state-wlock-cached st) nil)))
   (values))
 
 (defun %tx-lock-unlock-main (db)
   "Release any flock held on DB's main `<db>.lock` file."
   (let ((lf (and db (asql-db-lock-file db))))
     (when lf
-      (ignore-errors (asql.storage::os-flock lf asql.storage::+lock-un+))))
+      (ignore-errors (%tx-flock lf asql.storage::+lock-un+))))
   (values))
 
 (defun %tx-lock-validate-mode (mode)
@@ -143,14 +188,13 @@ Signals SQL-RUNTIME-ERROR 55P03 on timeout."
 (defun %tx-lock-check-stamp (db st)
   "Read disk lock-gen and update ST-OBSERVED-GEN if DB matches disk.
 Returns T when disk generation differs from `(asql-db-lock-gen db)`."
-  (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
-    (declare (ignore pid))
-    (let ((cur (or (asql-db-lock-gen db) 0)))
-      (if (= g cur)
-          (progn
-            (setf (tx-lock-state-observed-gen st) cur)
-            nil)
-          t))))
+  (let ((g (%db-read-lock-gen-fast db (asql-db-lock-file db)))
+        (cur (or (asql-db-lock-gen db) 0)))
+    (if (= g cur)
+        (progn
+          (setf (tx-lock-state-observed-gen st) cur)
+          nil)
+        t)))
 
 (defun %tx-lock-try-restore-sh (lf)
   "Best-effort re-acquisition of LOCK_SH after a failed Linux flock conversion."
@@ -201,30 +245,30 @@ Returns (values level stale-p).  Safe no-op returning (values :none nil) on
       ((eq mode :deferred)
        (values :none nil))
       ((eq mode :immediate)
-       (let ((deadline (%tx-lock-deadline db))
-             (lf (asql-db-lock-file db))
+       (let ((lf (asql-db-lock-file db))
              (ok nil))
          (unwind-protect
               (progn
                 (let ((wf (%tx-lock-open-wlock db)))
-                  (setf (tx-lock-state-wlock-file st) wf)
-                  (%tx-lock-flock-wait wf asql.storage::+lock-ex+ deadline))
-                (%tx-lock-flock-wait lf asql.storage::+lock-sh+ deadline)
+                  (setf (tx-lock-state-wlock-file st) wf
+                        (tx-lock-state-wlock-cached st) t)
+                  (%tx-lock-flock-wait-db db wf asql.storage::+lock-ex+))
+                (%tx-lock-flock-wait-db db lf asql.storage::+lock-sh+)
                 (setf (tx-lock-state-level st) :reserved)
                 (setq ok t))
            (unless ok
              (tx-lock-end db)))
          (values :reserved (%tx-lock-check-stamp db st))))
       ((eq mode :exclusive)
-       (let ((deadline (%tx-lock-deadline db))
-             (lf (asql-db-lock-file db))
+       (let ((lf (asql-db-lock-file db))
              (ok nil))
          (unwind-protect
               (progn
                 (let ((wf (%tx-lock-open-wlock db)))
-                  (setf (tx-lock-state-wlock-file st) wf)
-                  (%tx-lock-flock-wait wf asql.storage::+lock-ex+ deadline))
-                (%tx-lock-flock-wait lf asql.storage::+lock-ex+ deadline)
+                  (setf (tx-lock-state-wlock-file st) wf
+                        (tx-lock-state-wlock-cached st) t)
+                  (%tx-lock-flock-wait-db db wf asql.storage::+lock-ex+))
+                (%tx-lock-flock-wait-db db lf asql.storage::+lock-ex+)
                 (setf (tx-lock-state-level st) :exclusive)
                 (setq ok t))
            (unless ok
@@ -245,12 +289,11 @@ DEFERRED transactions acquire LOCK_SH on first read.  Returns (values level stal
     (let ((lvl (tx-lock-state-level st)))
       (unless (eq lvl :none)
         (return-from tx-lock-on-read (values lvl nil)))
-      (let ((deadline (%tx-lock-deadline db))
-            (lf (asql-db-lock-file db))
+      (let ((lf (asql-db-lock-file db))
             (ok nil))
         (unwind-protect
              (progn
-               (%tx-lock-flock-wait lf asql.storage::+lock-sh+ deadline)
+               (%tx-lock-flock-wait-db db lf asql.storage::+lock-sh+)
                (setf (tx-lock-state-level st) :shared)
                (setq ok t))
           (when (and (not ok) created)
@@ -271,17 +314,17 @@ Returns (values :exclusive nil) on success (or (values :none nil) on :memory:)."
             created t)
       (setf (gethash db *tx-lock-states*) st))
     (let ((lvl (tx-lock-state-level st))
-          (lf (asql-db-lock-file db))
-          (deadline (%tx-lock-deadline db)))
+          (lf (asql-db-lock-file db)))
       (cond
         ((eq lvl :none)
          (let ((ok nil))
            (unwind-protect
                 (progn
                   (let ((wf (%tx-lock-open-wlock db)))
-                    (setf (tx-lock-state-wlock-file st) wf)
-                    (%tx-lock-flock-wait wf asql.storage::+lock-ex+ deadline))
-                  (%tx-lock-flock-wait lf asql.storage::+lock-ex+ deadline)
+                    (setf (tx-lock-state-wlock-file st) wf
+                          (tx-lock-state-wlock-cached st) t)
+                    (%tx-lock-flock-wait-db db wf asql.storage::+lock-ex+))
+                  (%tx-lock-flock-wait-db db lf asql.storage::+lock-ex+)
                   (setf (tx-lock-state-level st) :exclusive)
                   (setq ok t))
              (unless ok
@@ -298,16 +341,17 @@ Returns (values :exclusive nil) on success (or (values :none nil) on :memory:)."
                   (unless wf
                     (setq wf (%tx-lock-open-wlock db))
                     (setf (tx-lock-state-wlock-file st) wf
+                          (tx-lock-state-wlock-cached st) t
                           got-wlock t))
                   ;; Fail fast on .wlock contention to match SQLite's SQLITE_BUSY
                   ;; upgrade-deadlock rule instead of stalling for busy_timeout.
                   (when got-wlock
-                    (unless (asql.storage::os-flock
+                    (unless (%tx-flock
                              wf
                              (logior asql.storage::+lock-ex+ asql.storage::+lock-nb+))
                       (error 'sql-runtime-error :code "55P03" :message "database is locked")))
                   (setq attempted-lf-upgrade t)
-                  (%tx-lock-flock-wait lf asql.storage::+lock-ex+ deadline)
+                  (%tx-lock-flock-wait-db db lf asql.storage::+lock-ex+)
                   (setf (tx-lock-state-level st) :exclusive)
                   (setq ok t))
              (unless ok
@@ -321,7 +365,7 @@ Returns (values :exclusive nil) on success (or (values :none nil) on :memory:)."
          (let ((ok nil))
            (unwind-protect
                 (progn
-                  (%tx-lock-flock-wait lf asql.storage::+lock-ex+ deadline)
+                  (%tx-lock-flock-wait-db db lf asql.storage::+lock-ex+)
                   (setf (tx-lock-state-level st) :exclusive)
                   (setq ok t))
              (unless ok
@@ -334,14 +378,13 @@ Returns (values :exclusive nil) on success (or (values :none nil) on :memory:)."
         ((eq lvl :exclusive)
          nil))
       ;; Verify lock-gen freshness under the exclusive lock.
-      (multiple-value-bind (g pid) (db-read-lock-stamp lf)
-        (declare (ignore pid))
-        (let ((expected (or (tx-lock-state-observed-gen st)
-                            (asql-db-lock-gen db)
-                            0)))
-          (when (/= g expected)
-            (tx-lock-end db)
-            (error 'sql-runtime-error :code "40001"
-                   :message "database changed by another process during transaction"))
-          (setf (tx-lock-state-observed-gen st) g)))
+      (let ((g (%db-read-lock-gen-fast db lf))
+            (expected (or (tx-lock-state-observed-gen st)
+                          (asql-db-lock-gen db)
+                          0)))
+        (when (/= g expected)
+          (tx-lock-end db)
+          (error 'sql-runtime-error :code "40001"
+                 :message "database changed by another process during transaction"))
+        (setf (tx-lock-state-observed-gen st) g))
       (values :exclusive nil))))
