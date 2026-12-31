@@ -108,6 +108,7 @@
   ;; --- multi-process locking (P1-LOCKING) -----------------------------------
   (busy-timeout 0)                              ; PRAGMA busy_timeout (ms)
   (lock-file nil)                               ; os-file handle for <db>.lock
+  (lock-stamp-ptr nil)                          ; read-only MAP_SHARED page of <db>.lock (Arterial)
   (lock-gen 0)                                  ; last observed cross-process commit gen
   (locking-mode :normal)                        ; PRAGMA locking_mode (:normal | :exclusive)
   (exclusive-held nil)                          ; T when exclusive .lock flock is retained
@@ -696,6 +697,7 @@ another process may have advanced the WAL."
     (when (asql-db-exclusive-held db)
       (db-release-exclusive-hold db))
     (when (asql-db-lock-file db)
+      #+arterial (%release-lock-stamp-mmap db)
       (ignore-errors (asql.storage::os-close (asql-db-lock-file db)))
       (setf (asql-db-lock-file db) nil))
     (when (fboundp 'pragma-clear-db-state)
@@ -2973,7 +2975,59 @@ without releasing the lock in between."
 (defvar *sh-flock-contention* (list :sh-flock-contention)
   "Sentinel returned by %EXEC-NORMAL-SH-READ on non-blocking flock contention.")
 
-(defun %exec-normal-sh-read (db lf stmt params)
+#+arterial
+(defparameter *lock-sh-nb-op* (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
+
+#+arterial
+(defvar *libc-sym-mmap* nil)
+#+arterial
+(defvar *libc-sym-munmap* nil)
+#+arterial
+(defvar *libc-mmap-probed* nil)
+
+#+arterial
+(defun %ensure-lock-stamp-mmap (db fd)
+  "Map the first page of lock FD read-only MAP_SHARED for zero-syscall lock-gen
+reads on Arterial.  Call only after a pread has confirmed FD holds >= 16 bytes."
+  (let ((cur (asql-db-lock-stamp-ptr db)))
+    (when cur
+      (return-from %ensure-lock-stamp-mmap (if (eq cur :disabled) nil cur))))
+  (unless *libc-mmap-probed*
+    (setq *libc-mmap-probed* t)
+    (let ((h asql.storage::*libc-handle*))
+      (when h
+        (setq *libc-sym-mmap* (ignore-errors (arterial:foreign-symbol "mmap" h))
+              *libc-sym-munmap* (ignore-errors (arterial:foreign-symbol "munmap" h))))))
+  (if (and *libc-sym-mmap* *libc-sym-munmap*)
+      (let* ((ptr (ignore-errors
+                    (arterial:foreign-call *libc-sym-mmap* :pointer
+                                           :long 0 :long 4096
+                                           :int 1 :int 1
+                                           :int fd :long 0)))
+             (addr (and ptr (vectorp ptr) (>= (length ptr) 2) (svref ptr 1))))
+        (if (and (integerp addr) (/= addr 0) (/= addr 18446744073709551615))
+            (progn
+              (setf (asql-db-lock-stamp-ptr db) ptr)
+              ptr)
+            (progn
+              (setf (asql-db-lock-stamp-ptr db) :disabled)
+              nil)))
+      (progn
+        (setf (asql-db-lock-stamp-ptr db) :disabled)
+        nil)))
+
+#+arterial
+(defun %release-lock-stamp-mmap (db)
+  "Release DB's read-only MAP_SHARED lock-stamp mapping, if any."
+  (let ((ptr (asql-db-lock-stamp-ptr db)))
+    (when (and ptr (not (eq ptr :disabled)))
+      (when *libc-sym-munmap*
+        (ignore-errors
+          (arterial:foreign-call *libc-sym-munmap* :int :pointer ptr :long 4096))))
+    (setf (asql-db-lock-stamp-ptr db) nil))
+  (values))
+
+(defun %exec-normal-sh-read (db lf stmt params &optional select-p)
   "Execute read-only STMT under a non-blocking shared flock on LF in NORMAL mode.
 Returns the statement result, or *SH-FLOCK-CONTENTION* on lock contention so
 the caller can fall back to TX-LOCK-ON-READ."
@@ -2983,7 +3037,7 @@ the caller can fall back to TX-LOCK-ON-READ."
                 -1))
         (fsym asql.storage::*libc-sym-flock*))
     (when (and (>= fd 0) fsym)
-      (let ((sh-op (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
+      (let ((sh-op *lock-sh-nb-op*)
             (un-op asql.storage::+lock-un+))
         (if (= 0 (arterial:foreign-call fsym :int :int fd :int sh-op))
             (let ((fast-sh-locked t)
@@ -2992,19 +3046,25 @@ the caller can fall back to TX-LOCK-ON-READ."
                 (unwind-protect
                      (progn
                        (let ((expected-gen (or (asql-db-lock-gen db) 0))
-                             (stage (asql.storage::os-file-stage lf))
-                             (psym asql.storage::*libc-sym-pread*))
-                         (let ((g (if (and stage
-                                           (>= (asql.storage::os-file-stage-len lf) 16)
-                                           psym)
-                                      (let ((r (arterial:foreign-call
-                                                psym :long
-                                                :int fd :pointer stage
-                                                :long 16 :long 0)))
-                                        (if (< r 16)
-                                            0
-                                            (arterial:foreign-ref stage :uint64 0)))
-                                      (db-read-lock-gen lf))))
+                             (mptr (asql-db-lock-stamp-ptr db)))
+                         (let ((g (if (and mptr (not (eq mptr :disabled)))
+                                      (arterial:foreign-ref mptr :uint64 0)
+                                      (let ((stage (asql.storage::os-file-stage lf))
+                                            (psym asql.storage::*libc-sym-pread*))
+                                        (if (and stage
+                                                 (>= (asql.storage::os-file-stage-len lf) 16)
+                                                 psym)
+                                            (let ((r (arterial:foreign-call
+                                                      psym :long
+                                                      :int fd :pointer stage
+                                                      :long 16 :long 0)))
+                                              (if (< r 16)
+                                                  0
+                                                  (progn
+                                                    (unless mptr
+                                                      (%ensure-lock-stamp-mmap db fd))
+                                                    (arterial:foreign-ref stage :uint64 0))))
+                                            (db-read-lock-gen lf))))))
                            (unless (= g expected-gen)
                              (setq fast-sh-locked nil)
                              (arterial:foreign-call fsym :int :int fd :int un-op)
@@ -3012,7 +3072,7 @@ the caller can fall back to TX-LOCK-ON-READ."
                              (setq locked t)
                              (when (/= (db-read-lock-gen lf) (or (asql-db-lock-gen db) 0))
                                (db-reload-from-disk db)))))
-                       (if (stmt-select-p stmt)
+                       (if (or select-p (stmt-select-p stmt))
                            (%exec-select-fast db stmt params)
                            (exec-statement-1 db stmt params)))
                   (when fast-sh-locked
@@ -3033,7 +3093,7 @@ the caller can fall back to TX-LOCK-ON-READ."
                    (setq locked t)
                    (when (/= (db-read-lock-gen lf) (or (asql-db-lock-gen db) 0))
                      (db-reload-from-disk db))))
-               (if (stmt-select-p stmt)
+               (if (or select-p (stmt-select-p stmt))
                    (%exec-select-fast db stmt params)
                    (exec-statement-1 db stmt params)))
           (when fast-sh-locked
@@ -3232,7 +3292,7 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                 (or (not (and (boundp '*tx-lock-states*)
                               (> (hash-table-count (symbol-value '*tx-lock-states*)) 0)))
                     (null (funcall 'tx-lock-level db))))
-           (let ((res (%exec-normal-sh-read db file-backed stmt params)))
+           (let ((res (%exec-normal-sh-read db file-backed stmt params t)))
              (if (eq res *sh-flock-contention*)
                  (setq sh-flock-failed t)
                  (return-from exec-statement res)))))))
