@@ -1,0 +1,409 @@
+(in-package #:asql.exec)
+
+;;;; ---------------------------------------------------------------------------
+;;;; Extra SQLite 3.53.1 aggregate functions (Wave-2 slice: tierb-agg-gap-audit)
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; Implements all 9 missing aggregate functions identified by Lane D:
+;;;   1-arg: json_group_array(x), jsonb_group_array(x), median(x)
+;;;   2-arg: string_agg(x, sep), json_group_object(k, v), jsonb_group_object(k, v),
+;;;          percentile(x, p), percentile_cont(x, p), percentile_disc(x, p)
+;;;
+;;; Load order dependency (Wave 3 wiring in load.lisp):
+;;;   Requires value.lisp, builtins-json.lisp, and builtins-jsonb.lisp.
+;;;
+;;; Exported API in #:asql.exec:
+;;;   (extra-agg-name-p name) -> boolean
+;;;     Case-insensitive check whether NAME is one of the 9 aggregate functions.
+;;;
+;;;   (extra-agg-arity-p name nargs) -> boolean
+;;;     Case-insensitive check whether NARGS matches SQLite 3.53.1 arity:
+;;;       1 arg:  json_group_array, jsonb_group_array, median
+;;;       2 args: string_agg, json_group_object, jsonb_group_object,
+;;;               percentile, percentile_cont, percentile_disc
+;;;
+;;;   (compute-extra-aggregate name vals &optional arg2) -> sql-value
+;;;     Evaluates 1-arg aggregates (json_group_array, jsonb_group_array, median)
+;;;     and 2-arg aggregates where ARG2 is either a constant SQL value or a
+;;;     list of per-row SQL values aligned with VALS (string_agg, percentile,
+;;;     percentile_cont, percentile_disc).
+;;;     Note: string_agg requires ARG2 (matching SQLite 3.53.1; 1-arg raises
+;;;     "wrong number of arguments to function string_agg()").
+;;;
+;;;   (compute-extra-aggregate-2 name pairs) -> sql-value
+;;;     Evaluates 2-arg aggregates from a list of (ARG1 . ARG2) cons pairs in
+;;;     row order: json_group_object, jsonb_group_object, string_agg,
+;;;     percentile, percentile_cont, percentile_disc.
+;;;
+;;; Notes on SQLite 3.53.1 semantics verified live:
+;;;   - string_agg(x, sep): skips NULL x; empty/all-NULL -> NULL; NULL sep
+;;;     contributes empty string; uses current row's sep between previous
+;;;     non-NULL value and current non-NULL value (same as group_concat).
+;;;     1-arg string_agg(x) is rejected by SQLite 3.53.1.
+;;;   - json_group_array(x) / jsonb_group_array(x): empty -> "[]" / #x0B;
+;;;     SQL NULL -> JSON null; valid JSONB blobs embed as JSON values;
+;;;     non-JSONB blobs raise "JSON cannot hold BLOB values".
+;;;   - json_group_object(k, v) / jsonb_group_object(k, v): empty -> "{}" / #x0C;
+;;;     rows with NULL key are skipped (before checking value for BLOB error);
+;;;     non-NULL keys coerced via sql-to-text; duplicate keys kept in order.
+;;;   - median(x): alias for percentile(x, 50.0).
+;;;   - percentile(x, p): p in [0.0, 100.0]; linear interpolation
+;;;     ix = (p/100) * (n - 1); i = floor(ix); f = ix - i; a[i] + f*(a[i+1]-a[i]).
+;;;   - percentile_cont(x, p): p in [0.0, 1.0]; same linear interpolation with
+;;;     ix = p * (n - 1).
+;;;   - percentile_disc(x, p): p in [0.0, 1.0]; discrete index
+;;;     i = floor(p * (n - 1)), returns sorted[i] as SQL REAL (double-float).
+;;;   - All 4 percentile/median functions: 0 input rows -> NULL (without checking
+;;;     p); all-NULL non-empty rows validate p then return NULL; non-numeric x
+;;;     raises "input to <fn>() is not numeric"; non-finite x raises
+;;;     "Inf input to <fn>()"; varying p across rows raises
+;;;     "the fraction argument to <fn>() is not the same for all input rows".
+;;;   - Non-finite intermediate result on Arterial (which traps IEEE-754 overflow
+;;;     rather than returning Inf) raises sql-unsupported-error (SQLSTATE 0A000).
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(extra-agg-name-p
+            extra-agg-arity-p
+            compute-extra-aggregate
+            compute-extra-aggregate-2)
+          '#:asql.exec))
+
+(defparameter *extra-agg-1-names*
+  '("json_group_array" "jsonb_group_array" "median"))
+
+(defparameter *extra-agg-2-names*
+  '("string_agg" "json_group_object" "jsonb_group_object"
+    "percentile" "percentile_cont" "percentile_disc"))
+
+(defun extra-agg-name-p (name)
+  "True when NAME (case-insensitive string) is one of the 9 extra aggregates."
+  (when (stringp name)
+    (let ((nm (string-downcase name)))
+      (or (and (member nm *extra-agg-1-names* :test #'string=) t)
+          (and (member nm *extra-agg-2-names* :test #'string=) t)))))
+
+(defun extra-agg-arity-p (name nargs)
+  "True when NAME (case-insensitive) accepts exactly NARGS arguments in SQLite 3.53.1."
+  (when (stringp name)
+    (let ((nm (string-downcase name)))
+      (cond
+        ((member nm *extra-agg-1-names* :test #'string=) (= nargs 1))
+        ((member nm *extra-agg-2-names* :test #'string=) (= nargs 2))
+        (t nil)))))
+
+;;; --- Shared JSON/JSONB value conversion & rendering ------------------------
+
+(defun %agg-sql->jnode (v)
+  "Convert SQL value V to a JNODE for json_group_*/jsonb_group_*.
+Valid JSONB blobs embed directly; non-JSONB blobs raise 'JSON cannot hold BLOB values'.
+Infinite floats are preserved as :real so encoders emit 9.0e+999/-9.0e+999; NaN -> :null."
+  (cond
+    ((sql-null-p v) (make-jnode :kind :null))
+    ((integerp v) (make-jnode :kind :int :val v))
+    ((floatp v)
+     (let ((d (float v 1.0d0)))
+       (if (/= d d)
+           (make-jnode :kind :null)
+           (make-jnode :kind :real :val d))))
+    ((sql-blob-p v)
+     (multiple-value-bind (node ok) (%jsonb-try-decode v)
+       (if ok
+           node
+           (error 'sql-runtime-error :message "JSON cannot hold BLOB values"))))
+    (t (make-jnode :kind :string :val (sql-to-text v)))))
+
+(defun %agg-json-write-node (node out)
+  "Render JNODE as compact RFC 8259 JSON matching SQLite 3.53.1 float formatting."
+  (case (jnode-kind node)
+    (:null (write-string "null" out))
+    (:true (write-string "true" out))
+    (:false (write-string "false" out))
+    (:int (format out "~D" (jnode-val node)))
+    (:real (write-string (%jsonb-format-float (jnode-val node)) out))
+    (:string (%json-write-string (jnode-val node) out))
+    (:array
+     (write-char #\[ out)
+     (let ((firstp t))
+       (dolist (it (jnode-items node))
+         (unless firstp (write-char #\, out))
+         (setq firstp nil)
+         (%agg-json-write-node it out)))
+     (write-char #\] out))
+    (:object
+     (write-char #\{ out)
+     (let ((firstp t))
+       (dolist (kv (jnode-items node))
+         (unless firstp (write-char #\, out))
+         (setq firstp nil)
+         (%json-write-string (car kv) out)
+         (write-char #\: out)
+         (%agg-json-write-node (cdr kv) out)))
+     (write-char #\} out))))
+
+(defun %agg-json-render (node)
+  (with-output-to-string (out)
+    (%agg-json-write-node node out)))
+
+(defun %agg-group-array-node (vals)
+  (let ((items nil))
+    (dolist (v vals)
+      (push (%agg-sql->jnode v) items))
+    (make-jnode :kind :array :items (nreverse items))))
+
+(defun %agg-group-object-node (pairs)
+  (let ((items nil))
+    (dolist (kv pairs)
+      (let ((k (car kv))
+            (v (cdr kv)))
+        ;; Skip NULL keys before checking V (matches SQLite: json_group_object(NULL, X'01') -> '{}')
+        (unless (sql-null-p k)
+          (push (cons (sql-to-text k) (%agg-sql->jnode v)) items))))
+    (make-jnode :kind :object :items (nreverse items))))
+
+;;; --- string_agg(x, sep) ----------------------------------------------------
+
+(defun %agg-string-agg-pairs (pairs)
+  "Compute string_agg(x, sep) over (VAL . SEP) pairs."
+  (let ((cnt 0)
+        (parts nil))
+    (dolist (kv pairs)
+      (let ((v (car kv))
+            (sep (cdr kv)))
+        (unless (sql-null-p v)
+          (when (> cnt 0)
+            (unless (sql-null-p sep)
+              (push (sql-to-text sep) parts)))
+          (push (sql-to-text v) parts)
+          (incf cnt))))
+    (if (= cnt 0)
+        +sql-null+
+        (apply #'concatenate 'string (nreverse parts)))))
+
+(defun %agg-string-agg (vals sep-arg)
+  (if (listp sep-arg)
+      (progn
+        (unless (= (length vals) (length sep-arg))
+          (error 'sql-runtime-error
+                 :message "string_agg() separator list length must match values length"))
+        (%agg-string-agg-pairs (mapcar #'cons vals sep-arg)))
+      (let ((cnt 0)
+            (parts nil)
+            (sep-str (if (sql-null-p sep-arg) nil (sql-to-text sep-arg))))
+        (dolist (v vals)
+          (unless (sql-null-p v)
+            (when (and (> cnt 0) sep-str)
+              (push sep-str parts))
+            (push (sql-to-text v) parts)
+            (incf cnt)))
+        (if (= cnt 0)
+            +sql-null+
+            (apply #'concatenate 'string (nreverse parts))))))
+
+;;; --- median / percentile / percentile_cont / percentile_disc ---------------
+
+(defun %agg-fraction-err (fn-name max-val)
+  (error 'sql-runtime-error
+         :message (format nil "the fraction argument to ~A() is not between 0.0 and ~A"
+                          fn-name (if (= max-val 100.0d0) "100.0" "1.0"))))
+
+(defun %agg-strict-parse-number-string (s)
+  "Parse S as a complete decimal/scientific number (optional surrounding ASCII whitespace).
+Returns double-float on success, or NIL if S is empty or has trailing garbage."
+  (let* ((n (length s))
+         (i 0)
+         (digits 0))
+    (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+    (let ((start i))
+      (when (and (< i n) (or (char= (char s i) #\+) (char= (char s i) #\-)))
+        (incf i))
+      (loop while (and (< i n) (digit-char-p (char s i))) do (incf i) (incf digits))
+      (when (and (< i n) (char= (char s i) #\.))
+        (incf i)
+        (loop while (and (< i n) (digit-char-p (char s i))) do (incf i) (incf digits)))
+      (when (= digits 0) (return-from %agg-strict-parse-number-string nil))
+      (when (and (< i n) (let ((c (char s i))) (or (char= c #\e) (char= c #\E))))
+        (incf i)
+        (when (and (< i n) (or (char= (char s i) #\+) (char= (char s i) #\-)))
+          (incf i))
+        (let ((edig 0))
+          (loop while (and (< i n) (digit-char-p (char s i))) do (incf i) (incf edig))
+          (when (= edig 0) (return-from %agg-strict-parse-number-string nil))))
+      (let ((end i))
+        (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+        (when (/= i n) (return-from %agg-strict-parse-number-string nil))
+        (let* ((tok (subseq s start end))
+               (*read-default-float-format* 'double-float))
+          (handler-case
+              ;; Ensure decimal point or float coercion handles '50', '+50', '1e1', '-0.0'
+              (let ((parsed (read-from-string tok)))
+                (if (realp parsed)
+                    (float parsed 1.0d0)
+                    nil))
+            (error () nil)))))))
+
+(defun %agg-parse-fraction (fn-name raw max-val)
+  "Validate and return RAW as a double-float in [0.0, MAX-VAL]."
+  (let ((d (cond
+             ((sql-null-p raw) (%agg-fraction-err fn-name max-val))
+             ((integerp raw)
+              (handler-case (float raw 1.0d0)
+                (error () (%agg-fraction-err fn-name max-val))))
+             ((floatp raw) (float raw 1.0d0))
+             ((stringp raw)
+              (or (%agg-strict-parse-number-string raw)
+                  (%agg-fraction-err fn-name max-val)))
+             (t (%agg-fraction-err fn-name max-val)))))
+    (when (or (not (finite-double-p d)) (< d 0.0d0) (> d max-val))
+      (%agg-fraction-err fn-name max-val))
+    ;; Normalize -0.0 to 0.0
+    (if (= d 0.0d0) 0.0d0 d)))
+
+(defun %agg-check-consistent-fraction (fn-name p-arg max-val n-rows)
+  "Validate constant or per-row fraction argument across N-ROWS.
+Returns the validated fraction as double-float in [0.0, MAX-VAL]."
+  (if (listp p-arg)
+      (progn
+        (unless (= (length p-arg) n-rows)
+          (error 'sql-runtime-error
+                 :message (format nil "~A() fraction list length must match values length" fn-name)))
+        (let ((first-p nil)
+              (seen nil))
+          (dolist (raw p-arg first-p)
+            (let ((cur (%agg-parse-fraction fn-name raw max-val)))
+              (if (not seen)
+                  (setq first-p cur seen t)
+                  (when (/= cur first-p)
+                    (error 'sql-runtime-error
+                           :message (format nil "the fraction argument to ~A() is not the same for all input rows"
+                                            fn-name))))))))
+      (%agg-parse-fraction fn-name p-arg max-val)))
+
+(defun %agg-collect-numeric-sorted (fn-name vals)
+  "Filter out NULLs, verify every non-NULL value is numeric and finite, and return
+a sorted vector of double-floats (or NIL when all rows were NULL)."
+  (let ((acc nil)
+        (cnt 0))
+    (dolist (v vals)
+      (unless (sql-null-p v)
+        (unless (sql-number-p v)
+          (error 'sql-runtime-error
+                 :message (format nil "input to ~A() is not numeric" fn-name)))
+        (let ((d (handler-case (float v 1.0d0)
+                   (arithmetic-error ()
+                     (error 'sql-runtime-error
+                            :message (format nil "Inf input to ~A()" fn-name))))))
+          (unless (finite-double-p d)
+            (error 'sql-runtime-error
+                   :message (format nil "Inf input to ~A()" fn-name)))
+          (push d acc)
+          (incf cnt))))
+    (when (= cnt 0)
+      (return-from %agg-collect-numeric-sorted nil))
+    (let ((vec (make-array cnt))
+          (i 0))
+      (dolist (d acc)
+        (setf (aref vec i) d)
+        (incf i))
+      (sort vec #'<))))
+
+(defun %agg-compute-percentile (fn-name vals p-arg max-val discrete-p)
+  "Compute median/percentile/percentile_cont/percentile_disc matching SQLite 3.53.1."
+  (when (null vals)
+    (return-from %agg-compute-percentile +sql-null+))
+  (let* ((p (%agg-check-consistent-fraction fn-name p-arg max-val (length vals)))
+         (sorted (%agg-collect-numeric-sorted fn-name vals)))
+    (when (null sorted)
+      (return-from %agg-compute-percentile +sql-null+))
+    (let ((n (length sorted)))
+      (when (= n 1)
+        (return-from %agg-compute-percentile (aref sorted 0)))
+      (let* ((frac (if (= max-val 100.0d0) (/ p 100.0d0) p))
+             (ix (* frac (float (1- n) 1.0d0)))
+             (idx (floor ix)))
+        (cond
+          (discrete-p
+           (aref sorted (min idx (1- n))))
+          ((or (>= idx (1- n)) (= ix (float idx 1.0d0)))
+           (aref sorted (min idx (1- n))))
+          (t
+           (let ((lo (aref sorted idx))
+                 (hi (aref sorted (1+ idx)))
+                 (f (- ix (float idx 1.0d0))))
+             (handler-case
+                 (+ lo (* f (- hi lo)))
+               (arithmetic-error ()
+                 (error 'sql-unsupported-error :code "0A000"
+                        :message (format nil "non-finite result in ~A()" fn-name)))))))))))
+
+;;; --- Public dispatchers ----------------------------------------------------
+
+(defun compute-extra-aggregate (name vals &optional (arg2 nil arg2-supplied-p))
+  "Evaluate one of the extra aggregate functions over VALS (a list of SQL values).
+For 2-arg aggregates (string_agg, percentile, percentile_cont, percentile_disc),
+ARG2 is either a single constant SQL value or a list of per-row SQL values."
+  (let ((nm (string-downcase name)))
+    (cond
+      ((string= nm "json_group_array")
+       (when arg2-supplied-p
+         (error 'sql-runtime-error
+                :message "wrong number of arguments to function json_group_array()"))
+       (%agg-json-render (%agg-group-array-node vals)))
+      ((string= nm "jsonb_group_array")
+       (when arg2-supplied-p
+         (error 'sql-runtime-error
+                :message "wrong number of arguments to function jsonb_group_array()"))
+       (jnode->jsonb-blob (%agg-group-array-node vals)))
+      ((string= nm "median")
+       (when arg2-supplied-p
+         (error 'sql-runtime-error
+                :message "wrong number of arguments to function median()"))
+       (%agg-compute-percentile "median" vals 50.0d0 100.0d0 nil))
+      ((string= nm "string_agg")
+       (unless arg2-supplied-p
+         (error 'sql-runtime-error
+                :message "wrong number of arguments to function string_agg()"))
+       (%agg-string-agg vals arg2))
+      ((string= nm "percentile")
+       (unless arg2-supplied-p
+         (error 'sql-runtime-error
+                :message "wrong number of arguments to function percentile()"))
+       (%agg-compute-percentile "percentile" vals arg2 100.0d0 nil))
+      ((string= nm "percentile_cont")
+       (unless arg2-supplied-p
+         (error 'sql-runtime-error
+                :message "wrong number of arguments to function percentile_cont()"))
+       (%agg-compute-percentile "percentile_cont" vals arg2 1.0d0 nil))
+      ((string= nm "percentile_disc")
+       (unless arg2-supplied-p
+         (error 'sql-runtime-error
+                :message "wrong number of arguments to function percentile_disc()"))
+       (%agg-compute-percentile "percentile_disc" vals arg2 1.0d0 t))
+      ((or (string= nm "json_group_object") (string= nm "jsonb_group_object"))
+       (error 'sql-runtime-error
+              :message (format nil "use compute-extra-aggregate-2 for ~A()" nm)))
+      (t
+       (error 'sql-runtime-error
+              :message (format nil "no such aggregate function: ~A" name))))))
+
+(defun compute-extra-aggregate-2 (name pairs)
+  "Evaluate a 2-arg extra aggregate function over PAIRS (list of (ARG1 . ARG2) conses)."
+  (let ((nm (string-downcase name)))
+    (cond
+      ((string= nm "json_group_object")
+       (%agg-json-render (%agg-group-object-node pairs)))
+      ((string= nm "jsonb_group_object")
+       (jnode->jsonb-blob (%agg-group-object-node pairs)))
+      ((string= nm "string_agg")
+       (%agg-string-agg-pairs pairs))
+      ((string= nm "percentile")
+       (%agg-compute-percentile "percentile" (mapcar #'car pairs) (mapcar #'cdr pairs) 100.0d0 nil))
+      ((string= nm "percentile_cont")
+       (%agg-compute-percentile "percentile_cont" (mapcar #'car pairs) (mapcar #'cdr pairs) 1.0d0 nil))
+      ((string= nm "percentile_disc")
+       (%agg-compute-percentile "percentile_disc" (mapcar #'car pairs) (mapcar #'cdr pairs) 1.0d0 t))
+      ((member nm *extra-agg-1-names* :test #'string=)
+       (error 'sql-runtime-error
+              :message (format nil "wrong number of arguments to function ~A()" nm)))
+      (t
+       (error 'sql-runtime-error
+              :message (format nil "no such aggregate function: ~A" name))))))
