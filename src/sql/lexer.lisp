@@ -93,125 +93,283 @@
 ;;;; Tokenizer
 ;;;; ---------------------------------------------------------------------------
 
+(defparameter *punct-table*
+  (let ((tbl (make-array 128 :initial-element nil)))
+    (dolist (p '((#\( . "(") (#\) . ")") (#\, . ",") (#\; . ";") (#\. . ".")
+                 (#\* . "*") (#\+ . "+") (#\- . "-") (#\/ . "/") (#\% . "%")
+                 (#\= . "=") (#\< . "<") (#\> . ">") (#\& . "&") (#\| . "|")
+                 (#\~ . "~")))
+      (setf (aref tbl (char-code (car p))) (cdr p)))
+    tbl))
+
+(defun %ascii-digit-p (code)
+  (and (>= code 48) (<= code 57)))
+
+(defun %ascii-upper-p (code)
+  (and (>= code 65) (<= code 90)))
+
+(defun %ascii-lower-p (code)
+  (and (>= code 97) (<= code 122)))
+
+(defun %ascii-ident-start-p (code)
+  (or (%ascii-lower-p code) (%ascii-upper-p code) (= code 95) (>= code 128)))
+
+(defun %ascii-ident-char-p (code)
+  (or (%ascii-lower-p code) (%ascii-upper-p code) (%ascii-digit-p code)
+      (= code 95) (= code 36) (>= code 128)))
+
+(defun %downcase-slice (sql start end has-upper)
+  (if (not has-upper)
+      (subseq sql start end)
+      (let* ((len (- end start))
+             (out (make-string len)))
+        (dotimes (k len out)
+          (let* ((ch (char sql (+ start k)))
+                 (code (char-code ch)))
+            (setf (char out k)
+                  (cond ((and (>= code 65) (<= code 90)) (code-char (+ code 32)))
+                        ((>= code 128) (char-downcase ch))
+                        (t ch))))))))
+
+(defun %scan-sql-string (sql start n)
+  "Scan a single-quoted SQL string starting at the opening quote at START.
+Returns (values STRING NEXT-INDEX)."
+  (let ((i (1+ start))
+        (cstart (1+ start)))
+    (loop
+      (when (>= i n)
+        (error 'sql-syntax-error
+               :message (format nil "unterminated string literal (at offset ~D)" i)))
+      (when (char= (char sql i) #\')
+        (if (and (< (1+ i) n) (char= (char sql (1+ i)) #\'))
+            ;; Escaped quote: switch to buffer path preserving prefix.
+            (let ((buf (make-array (+ (- i cstart) 16)
+                                   :element-type 'character :fill-pointer 0 :adjustable t)))
+              (do ((k cstart (1+ k))) ((>= k i))
+                (vector-push-extend (char sql k) buf))
+              (vector-push-extend #\' buf)
+              (incf i 2)
+              (loop
+                (when (>= i n)
+                  (error 'sql-syntax-error
+                         :message (format nil "unterminated string literal (at offset ~D)" i)))
+                (let ((ch (char sql i)))
+                  (if (char= ch #\')
+                      (if (and (< (1+ i) n) (char= (char sql (1+ i)) #\'))
+                          (progn (vector-push-extend #\' buf) (incf i 2))
+                          (return-from %scan-sql-string (values (vec-to-string buf) (1+ i))))
+                      (progn (vector-push-extend ch buf) (incf i))))))
+            (return-from %scan-sql-string (values (subseq sql cstart i) (1+ i)))))
+      (incf i))))
+
+(defun %scan-delimited-ident (sql start n close doubling)
+  "Scan a quoted identifier starting at START. Returns (values LOWER-STRING NEXT-INDEX)."
+  (let ((i (1+ start))
+        (cstart (1+ start))
+        (has-upper nil))
+    (loop
+      (when (>= i n)
+        (error 'sql-syntax-error
+               :message (format nil "unterminated quoted identifier (at offset ~D)" i)))
+      (let* ((ch (char sql i))
+             (code (char-code ch)))
+        (cond
+          ((char= ch close)
+           (if (and doubling (< (1+ i) n) (char= (char sql (1+ i)) close))
+               (let ((buf (make-array (+ (- i cstart) 16)
+                                      :element-type 'character :fill-pointer 0 :adjustable t)))
+                 (do ((k cstart (1+ k))) ((>= k i))
+                   (vector-push-extend (char sql k) buf))
+                 (vector-push-extend close buf)
+                 (incf i 2)
+                 (loop
+                   (when (>= i n)
+                     (error 'sql-syntax-error
+                            :message (format nil "unterminated quoted identifier (at offset ~D)" i)))
+                   (let ((c2 (char sql i)))
+                     (if (char= c2 close)
+                         (if (and (< (1+ i) n) (char= (char sql (1+ i)) close))
+                             (progn (vector-push-extend close buf) (incf i 2))
+                             (return-from %scan-delimited-ident
+                               (values (string-downcase (vec-to-string buf)) (1+ i))))
+                         (progn (vector-push-extend c2 buf) (incf i))))))
+               (return-from %scan-delimited-ident
+                 (values (%downcase-slice sql cstart i has-upper) (1+ i)))))
+          (t
+           (when (or (%ascii-upper-p code) (>= code 128))
+             (setq has-upper t))
+           (incf i)))))))
+
 (defun tokenize (sql)
   "Lex SQL into a list of TOKEN structs terminated by a :eof token."
   (check-type sql string)
   (let ((i 0)
         (n (length sql))
+        (ptbl *punct-table*)
         (out nil))
-    (labels
-        ((cur () (if (< i n) (char sql i) nil))
-         (at (k) (let ((j (+ i k))) (if (< j n) (char sql j) nil)))
-         (emit (kind val) (push (make-token kind val i) out))
-         (bad (fmt &rest args)
-           (error 'sql-syntax-error
-                  :message (format nil "~? (at offset ~D)" fmt args i)))
-         (scan-string ()
-           ;; assumes (cur) is the opening quote
-           (incf i)
-           (let ((buf (make-array 16 :element-type 'character :fill-pointer 0 :adjustable t)))
-             (loop
-               (let ((c (cur)))
-                 (cond
-                   ((null c) (bad "unterminated string literal"))
-                   ((char= c #\')
-                    (if (eql (at 1) #\')
-                        (progn (vector-push-extend #\' buf) (incf i 2))
-                        (progn (incf i) (return (vec-to-string buf)))))
-                   (t (vector-push-extend c buf) (incf i)))))))
-         (scan-delimited (close doubling)
-           ;; assumes (cur) is the opening delimiter
-           (incf i)
-           (let ((buf (make-array 16 :element-type 'character :fill-pointer 0 :adjustable t)))
-             (loop
-               (let ((c (cur)))
-                 (cond
-                   ((null c) (bad "unterminated quoted identifier"))
-                   ((char= c close)
-                    (if (and doubling (eql (at 1) close))
-                        (progn (vector-push-extend close buf) (incf i 2))
-                        (progn (incf i) (return (vec-to-string buf)))))
-                   (t (vector-push-extend c buf) (incf i)))))))
-         (scan-word ()
+    (loop while (< i n) do
+      (let* ((c (char sql i))
+             (code (char-code c)))
+        (cond
+          ;; Fast whitespace check (space=32, tab=9, nl=10, ff=12, cr=13)
+          ((or (= code 32) (= code 9) (= code 10) (= code 13) (= code 12))
+           (incf i))
+          ;; Identifiers / keywords (most frequent token class)
+          ((%ascii-ident-start-p code)
+           (let ((start i)
+                 (has-upper (or (%ascii-upper-p code) (>= code 128))))
+             (incf i)
+             (loop while (< i n) do
+               (let ((k (char-code (char sql i))))
+                 (if (%ascii-ident-char-p k)
+                     (progn
+                       (when (or (%ascii-upper-p k) (>= k 128))
+                         (setq has-upper t))
+                       (incf i))
+                     (return))))
+             (if (and (= (- i start) 1)
+                      (or (= code 120) (= code 88))
+                      (< i n)
+                      (char= (char sql i) #\'))
+                 ;; blob literal X'deadbeef'
+                 (multiple-value-bind (s next) (%scan-sql-string sql i n)
+                   (push (make-token :blob (hex-to-bytes s) start) out)
+                   (setq i next))
+                 (push (make-token :ident (%downcase-slice sql start i has-upper) start) out))))
+          ;; Numbers (fast fixnum accumulator for <=15-digit integers)
+          ((or (%ascii-digit-p code)
+               (and (= code 46) (< (1+ i) n) (%ascii-digit-p (char-code (char sql (1+ i))))))
            (let ((start i))
-             (loop while (ident-char-p (cur)) do (incf i))
-             (let ((w (string-downcase (subseq sql start i))))
-               (if (and (string= w "x") (eql (cur) #\'))
-                   ;; blob literal X'deadbeef'
-                   (emit :blob (hex-to-bytes (scan-string)))
-                   (emit :ident w)))))
-         (scan-number ()
-           (let ((start i))
-             (if (and (char= (cur) #\0)
-                      (let ((c1 (at 1))) (or (eql c1 #\x) (eql c1 #\X))))
+             (if (and (= code 48) (< (1+ i) n)
+                      (let ((c1 (char-code (char sql (1+ i))))) (or (= c1 120) (= c1 88))))
                  (progn
                    (incf i 2)
                    (let ((hs i))
-                     (loop while (and (cur) (digit-char-p (cur) 16)) do (incf i))
-                     (when (= hs i) (bad "malformed hexadecimal literal"))
-                     (emit :int (parse-integer (subseq sql hs i) :radix 16))))
-                 (let ((is-float nil))
-                   (loop while (dchar-p (cur)) do (incf i))
-                   (when (eql (cur) #\.)
+                     (loop while (and (< i n) (digit-char-p (char sql i) 16)) do (incf i))
+                     (when (= hs i)
+                       (error 'sql-syntax-error
+                              :message (format nil "malformed hexadecimal literal (at offset ~D)" i)))
+                     (push (make-token :int (parse-integer (subseq sql hs i) :radix 16) start) out)))
+                 (let ((is-float nil)
+                       (acc 0)
+                       (ndig 0))
+                   (loop while (< i n) do
+                     (let ((k (char-code (char sql i))))
+                       (if (%ascii-digit-p k)
+                           (progn
+                             (when (< ndig 15)
+                               (setq acc (+ (* acc 10) (- k 48))))
+                             (incf ndig)
+                             (incf i))
+                           (return))))
+                   (when (and (< i n) (char= (char sql i) #\.))
                      (setq is-float t)
                      (incf i)
-                     (loop while (dchar-p (cur)) do (incf i)))
-                   (when (let ((c (cur))) (or (eql c #\e) (eql c #\E)))
+                     (loop while (and (< i n) (%ascii-digit-p (char-code (char sql i)))) do (incf i)))
+                   (when (and (< i n) (let ((ch (char sql i))) (or (char= ch #\e) (char= ch #\E))))
                      (let ((save i))
                        (incf i)
-                       (let ((c (cur))) (when (or (eql c #\+) (eql c #\-)) (incf i)))
-                       (if (dchar-p (cur))
-                           (progn (setq is-float t)
-                                  (loop while (dchar-p (cur)) do (incf i)))
+                       (when (and (< i n) (let ((ch (char sql i))) (or (char= ch #\+) (char= ch #\-))))
+                         (incf i))
+                       (if (and (< i n) (%ascii-digit-p (char-code (char sql i))))
+                           (progn
+                             (setq is-float t)
+                             (loop while (and (< i n) (%ascii-digit-p (char-code (char sql i)))) do (incf i)))
                            (setq i save))))
-                   (let ((text (subseq sql start i)))
-                     (if is-float
-                         (emit :float (let ((*read-default-float-format* 'double-float))
-                                        (handler-case (float (read-from-string text) 1.0d0)
-                                          (error () (bad "malformed numeric literal ~A" text)))))
-                         (emit :int (parse-integer text))))))))
-         (scan-punct ()
-           (let* ((c (cur))
-                  (c1 (at 1))
-                  (two (and c1 (concatenate 'string (string c) (string c1)))))
-             (cond
-               ((and two (member two '("||" "<=" ">=" "<>" "!=" "==" "<<" ">>") :test #'string=))
-                (incf i 2)
-                (emit :punct (if (string= two "==") "=" two)))
-               ((member c '(#\( #\) #\, #\; #\. #\* #\+ #\- #\/ #\% #\= #\< #\>
-                            #\& #\| #\~))
-                (incf i)
-                (emit :punct (string c)))
-               (t (bad "unexpected character ~S" c))))))
-      (loop
-        (let ((c (cur)))
-          (cond
-            ((null c) (return))
-            ((sql-whitespace-p c) (incf i))
-            ;; -- line comment
-            ((and (char= c #\-) (eql (at 1) #\-))
-             (loop while (let ((k (cur))) (and k (not (char= k #\Newline)))) do (incf i)))
-            ;; /* block comment */
-            ((and (char= c #\/) (eql (at 1) #\*))
+                   (cond
+                     (is-float
+                      (let ((text (subseq sql start i)))
+                        (push (make-token
+                               :float
+                               (let ((*read-default-float-format* 'double-float))
+                                 (handler-case (float (read-from-string text) 1.0d0)
+                                   (error ()
+                                     (error 'sql-syntax-error
+                                            :message (format nil "malformed numeric literal ~A (at offset ~D)" text start)))))
+                               start)
+                              out)))
+                     ((<= ndig 15)
+                      (push (make-token :int acc start) out))
+                     (t
+                      (push (make-token :int (parse-integer (subseq sql start i)) start) out)))))))
+          ;; Single-quoted string
+          ((= code 39)
+           (let ((start i))
+             (multiple-value-bind (s next) (%scan-sql-string sql i n)
+               (push (make-token :str s start) out)
+               (setq i next))))
+          ;; Quoted identifiers
+          ((= code 34)
+           (let ((start i))
+             (multiple-value-bind (s next) (%scan-delimited-ident sql i n #\" t)
+               (push (make-token :qident s start) out)
+               (setq i next))))
+          ((= code 96)
+           (let ((start i))
+             (multiple-value-bind (s next) (%scan-delimited-ident sql i n #\` t)
+               (push (make-token :qident s start) out)
+               (setq i next))))
+          ((= code 91)
+           (let ((start i))
+             (multiple-value-bind (s next) (%scan-delimited-ident sql i n #\] nil)
+               (push (make-token :qident s start) out)
+               (setq i next))))
+          ;; Parameters
+          ((= code 63)
+           (push (make-token :param nil i) out)
+           (incf i))
+          ((and (= code 36) (< (1+ i) n) (%ascii-digit-p (char-code (char sql (1+ i)))))
+           (let ((start i)
+                 (acc 0)
+                 (ndig 0))
+             (incf i)
+             (let ((ds i))
+               (loop while (< i n) do
+                 (let ((k (char-code (char sql i))))
+                   (if (%ascii-digit-p k)
+                       (progn
+                         (when (< ndig 15) (setq acc (+ (* acc 10) (- k 48))))
+                         (incf ndig)
+                         (incf i))
+                       (return))))
+               (push (make-token :param (if (<= ndig 15) acc (parse-integer (subseq sql ds i))) start) out))))
+          ;; -- line comment
+          ((and (= code 45) (< (1+ i) n) (char= (char sql (1+ i)) #\-))
+           (incf i 2)
+           (loop while (and (< i n) (not (char= (char sql i) #\Newline))) do (incf i)))
+          ;; /* block comment */
+          ((and (= code 47) (< (1+ i) n) (char= (char sql (1+ i)) #\*))
+           (let ((start i))
              (incf i 2)
              (loop
-               (let ((k (cur)))
-                 (cond ((null k) (bad "unterminated block comment"))
-                       ((and (char= k #\*) (eql (at 1) #\/)) (incf i 2) (return))
-                       (t (incf i))))))
-            ((char= c #\') (emit :str (scan-string)))
-            ((char= c #\") (emit :qident (string-downcase (scan-delimited #\" t))))
-            ((char= c #\`) (emit :qident (string-downcase (scan-delimited #\` t))))
-            ((char= c #\[) (emit :qident (string-downcase (scan-delimited #\] nil))))
-            ((char= c #\?) (incf i) (emit :param nil))
-            ((and (char= c #\$) (dchar-p (at 1)))
-             (incf i)
-             (let ((start i))
-               (loop while (dchar-p (cur)) do (incf i))
-               (emit :param (parse-integer (subseq sql start i)))))
-            ((or (dchar-p c)
-                 (and (char= c #\.) (dchar-p (at 1))))
-             (scan-number))
-            ((ident-start-p c) (scan-word))
-            (t (scan-punct))))))
+               (when (>= i n)
+                 (error 'sql-syntax-error
+                        :message (format nil "unterminated block comment (at offset ~D)" start)))
+               (if (and (char= (char sql i) #\*) (< (1+ i) n) (char= (char sql (1+ i)) #\/))
+                   (progn (incf i 2) (return))
+                   (incf i)))))
+          ;; Two-character operators and single-character punctuation (zero alloc!)
+          (t
+           (let ((c1 (if (< (1+ i) n) (char sql (1+ i)) nil))
+                 (two nil))
+             (when c1
+               (cond
+                 ((and (= code 124) (char= c1 #\|)) (setq two "||"))
+                 ((and (= code 60)  (char= c1 #\=)) (setq two "<="))
+                 ((and (= code 62)  (char= c1 #\=)) (setq two ">="))
+                 ((and (= code 60)  (char= c1 #\>)) (setq two "<>"))
+                 ((and (= code 33)  (char= c1 #\=)) (setq two "!="))
+                 ((and (= code 61)  (char= c1 #\=)) (setq two "="))
+                 ((and (= code 60)  (char= c1 #\<)) (setq two "<<"))
+                 ((and (= code 62)  (char= c1 #\>)) (setq two ">>"))))
+             (cond
+               (two
+                (push (make-token :punct two i) out)
+                (incf i 2))
+               ((and (< code 128) (aref ptbl code))
+                (push (make-token :punct (aref ptbl code) i) out)
+                (incf i))
+               (t
+                (error 'sql-syntax-error
+                       :message (format nil "unexpected character ~S (at offset ~D)" c i)))))))))
     (nreverse (cons (make-token :eof nil n) out))))
