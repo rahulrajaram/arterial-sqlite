@@ -149,7 +149,8 @@
   row-vecs
   row-pids
   row-slots
-  row-lens)
+  row-lens
+  cell-idx)
 
 (defvar *persist-heap-cache* (make-hash-table :test 'eq))
 
@@ -627,6 +628,126 @@ Sorts ENTRIES in place (caller supplies a fresh list) and returns
                  (equal (aref old-row p) (aref new-row p)))
       (return-from %index-columns-unchanged-p nil))))
 
+(defun %ensure-heap-snap-cell-idx (snap)
+  "Lazily populate SNAP's EQ hash table mapping row cons cell -> row index."
+  (or (hs-cell-idx snap)
+      (let ((ht (make-hash-table :test 'eq))
+            (i 0))
+        (do ((cell (hs-rows-head snap) (cdr cell)))
+            ((null cell))
+          (setf (gethash cell ht) i)
+          (incf i))
+        (setf (hs-cell-idx snap) ht))))
+
+(defun %persist-try-dirty-rows-fast (db pager layout roots dirty-tables dirty-indexes)
+  "O(K) fast path for in-place UPDATE commits tracked by %EXEC-UPDATE-PK-FAST.
+Avoids calling SORTED-HASH-KEYS and walking every row of a dirty table when
+dirty-rows holds the exact mutated (table-name . row-cons) pairs and no secondary
+indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
+  (declare (ignore roots))
+  (let ((dirty-rows (asql-db-dirty-rows db)))
+    (when (or (not (consp dirty-rows))
+              (asql.storage::pg-meta-dirty pager)
+              (> (hash-table-count dirty-indexes) 0)
+              (> (hash-table-count (asql-db-indexes db)) 0))
+      (return-from %persist-try-dirty-rows-fast nil))
+    (let ((dt-count (hash-table-count dirty-tables)))
+      (when (zerop dt-count)
+        (return-from %persist-try-dirty-rows-fast nil))
+      (let ((cat-root (asql.storage::pg-catalog-root pager))
+            (n-pages (asql.storage::pg-n-pages pager))
+            (free-head (asql.storage::pg-free-head pager))
+            (patches nil)
+            (first-tname nil)
+            (covered-tables nil)
+            (covered-count 0)
+            (tables (asql-db-tables db)))
+        ;; Preflight every recorded dirty row before mutating any page buffer.
+        (dolist (entry dirty-rows)
+          (let ((tname (car entry))
+                (cell (cdr entry)))
+            (unless (gethash tname dirty-tables)
+              (return-from %persist-try-dirty-rows-fast nil))
+            (cond
+              ((null first-tname)
+               (setq first-tname tname
+                     covered-count 1))
+              ((string= tname first-tname) nil)
+              ((and covered-tables (member tname covered-tables :test #'string=)) nil)
+              (t
+               (push tname covered-tables)
+               (incf covered-count)))
+            (let ((old (gethash tname layout))
+                  (tbl (gethash tname tables))
+                  (snap (%get-heap-snap pager tname)))
+              (unless (and old tbl snap
+                           (let ((rows (asql-table-rows tbl)))
+                             (and rows
+                                  (eq (hs-pager snap) pager)
+                                  (eq (hs-rows-head snap) rows)
+                                  (equal (hs-layout snap) old)
+                                  (eql (hs-catalog-root snap) cat-root)
+                                  (eql (hs-n-pages snap) n-pages)
+                                  (eql (hs-free-head snap) free-head))))
+                (return-from %persist-try-dirty-rows-fast nil))
+              (let* ((cell-idx (%ensure-heap-snap-cell-idx snap))
+                     (idx (gethash cell cell-idx)))
+                (unless (and idx (< idx (hs-count snap)))
+                  (return-from %persist-try-dirty-rows-fast nil))
+                (let ((r (car cell))
+                      (old-r (aref (hs-row-vecs snap) idx)))
+                  (unless (eq r old-r)
+                    (let ((nlen (%fast-row-encoded-length r)))
+                      (when (> nlen (aref (hs-row-lens snap) idx))
+                        (return-from %persist-try-dirty-rows-fast nil))
+                      (push (list snap idx r nlen) patches))))))))
+        ;; Every dirty table must be covered by the recorded dirty rows.
+        (unless (= covered-count dt-count)
+          (return-from %persist-try-dirty-rows-fast nil))
+        (when (null patches)
+          (return-from %persist-try-dirty-rows-fast nil))
+        ;; Apply patches directly into pinned page buffers, then flush only those frames.
+        (let ((ok nil)
+              (patched-any nil))
+          (unwind-protect
+               (progn
+                 (dolist (p patches)
+                   (let* ((snap (first p))
+                          (idx (second p))
+                          (new-row (third p))
+                          (new-len (fourth p))
+                          (rvecs (hs-row-vecs snap)))
+                     ;; Skip duplicate entries for the same cell in one transaction.
+                     (unless (eq new-row (aref rvecs idx))
+                       (let* ((pid (aref (hs-row-pids snap) idx))
+                              (slot (aref (hs-row-slots snap) idx))
+                              (rlens (hs-row-lens snap))
+                              (f (asql.storage::pager-pin-frame pager pid)))
+                         (unwind-protect
+                              (let* ((buf (asql.storage::bframe-data f))
+                                     (old-slot-len (asql.storage::page-slot-length buf slot)))
+                                (when (or (zerop old-slot-len) (> new-len old-slot-len))
+                                  (error "in-place heap patch slot mismatch"))
+                                (let ((off (asql.storage::page-slot-offset buf slot)))
+                                  (%fast-encode-row-into buf off new-row)
+                                  (when (< new-len old-slot-len)
+                                    (asql.storage::page-set-slot buf slot off new-len))
+                                  (setf (asql.storage::bframe-dirty f) t)
+                                  (asql.storage::%pager-flush-frame pager f)
+                                  (setf (aref rvecs idx) new-row
+                                        (aref rlens idx) new-len
+                                        patched-any t)))
+                           (asql.storage::pager-unpin-frame pager f))))))
+                 (commit-tx (asql-db-txm db))
+                 (when (and patched-any (null (asql-db-wal db)))
+                   (asql.storage::pager-fsync-file pager))
+                 (setf (asql-db-persist-valid db) t)
+                 (db-clear-dirty db)
+                 (setq ok t))
+            (unless ok
+              (%clear-heap-snaps pager)))
+          ok)))))
+
 (defun %persist-try-inplace-fast (db pager layout roots dirty-tables dirty-indexes names inames)
   "Fast path for in-place single/small-row UPDATE commits: when every dirty table
 retains its exact row-list spine and row count, every modified row vector fits
@@ -758,13 +879,15 @@ only the modified heap page(s) directly without rebuilding the table or catalog.
   (let* ((layout (asql-db-layout db))
          (roots (asql-db-btree-roots db))
          (dirty-tables (asql-db-dirty-tables db))
-         (dirty-indexes (asql-db-dirty-indexes db))
-         (names (sorted-hash-keys (asql-db-tables db)))
-         (inames (if (> (hash-table-count (asql-db-indexes db)) 0)
-                     (sorted-hash-keys (asql-db-indexes db))
-                     nil)))
-    (when (%persist-try-inplace-fast db pager layout roots dirty-tables dirty-indexes names inames)
+         (dirty-indexes (asql-db-dirty-indexes db)))
+    (when (%persist-try-dirty-rows-fast db pager layout roots dirty-tables dirty-indexes)
       (return-from persist-db-incremental t))
+    (let ((names (sorted-hash-keys (asql-db-tables db)))
+          (inames (if (> (hash-table-count (asql-db-indexes db)) 0)
+                      (sorted-hash-keys (asql-db-indexes db))
+                      nil)))
+      (when (%persist-try-inplace-fast db pager layout roots dirty-tables dirty-indexes names inames)
+        (return-from persist-db-incremental t))
     (let ((new-heaps (make-hash-table :test 'equal))
           (new-roots (make-hash-table :test 'equal))
           (rowids (make-hash-table :test 'equal))
@@ -847,7 +970,7 @@ only the modified heap page(s) directly without rebuilding the table or catalog.
              (setq ok t))
         (unless ok
           (%clear-heap-snaps pager)))
-      ok)))
+      ok))))
 
 (defun db-incremental-capable-p (db)
   "T when DB owns the incremental-persistence bookkeeping: the dirty mark sets,
