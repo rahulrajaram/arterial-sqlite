@@ -473,6 +473,18 @@ A file-backed database replays its write-ahead log before its catalog is read."
       (ignore-errors (asql.storage::os-flock lf asql.storage::+lock-un+))))
   (values))
 
+(defun %drop-tx-lock-without-unlock (db)
+  "Close DB's .wlock sidecar and remove its *TX-LOCK-STATES* entry WITHOUT
+calling %tx-lock-unlock-main so a retained LOCK_EX on <db>.lock stays held."
+  (when (and (boundp '*tx-lock-states*)
+             (fboundp '%tx-lock-close-wlock))
+    (let* ((tbl (symbol-value '*tx-lock-states*))
+           (st (and tbl (gethash db tbl))))
+      (when st
+        (ignore-errors (funcall '%tx-lock-close-wlock st))
+        (remhash db tbl))))
+  (values))
+
 (defun db-acquire-exclusive-hold (db)
   "Acquire and retain an exclusive flock on DB's lock file until released by
 PRAGMA locking_mode=NORMAL (on subsequent statement/tx end) or CLOSE-DB.
@@ -494,13 +506,7 @@ unlocking <db>.lock so the retained LOCK_EX is never dropped."
                  (db-reload-from-disk db)))
              ;; Drop any stale NORMAL-mode tx-lock record & .wlock without
              ;; calling %tx-lock-unlock-main so LOCK_EX stays held.
-             (when (and (boundp '*tx-lock-states*)
-                        (fboundp '%tx-lock-close-wlock))
-               (let* ((tbl (symbol-value '*tx-lock-states*))
-                      (st (and tbl (gethash db tbl))))
-                 (when st
-                   (ignore-errors (funcall '%tx-lock-close-wlock st))
-                   (remhash db tbl))))
+             (%drop-tx-lock-without-unlock db)
              (setf (asql-db-exclusive-held db) t
                    ok t))
         (unless ok
@@ -605,13 +611,7 @@ another process may have advanced the WAL."
     ;; drop any lingering *tx-lock-states*/.wlock WITHOUT unlocking <db>.lock
     ;; so the flush below stays protected by LOCK_EX.
     (if (asql-db-exclusive-held db)
-        (when (and (boundp '*tx-lock-states*)
-                   (fboundp '%tx-lock-close-wlock))
-          (let* ((tbl (symbol-value '*tx-lock-states*))
-                 (st (and tbl (gethash db tbl))))
-            (when st
-              (ignore-errors (funcall '%tx-lock-close-wlock st))
-              (remhash db tbl))))
+        (%drop-tx-lock-without-unlock db)
         (when (fboundp 'tx-lock-end)
           (ignore-errors (funcall 'tx-lock-end db))))
     (close-attached-dbs db)
@@ -2954,17 +2954,47 @@ without releasing the lock in between."
         (when (asql-db-shared db)
           (tx-log-record db stmt params))
         (return-from exec-statement res)))
-    ;; Hot path A2: file-backed EXCLUSIVE-held autocommit SELECT skips lock/stamp syscalls,
-    ;; stmt-read-only-p, query_only, and tx-lock-level hash lookup entirely.
+    ;; Hot path A2/A3: file-backed autocommit SELECT skips 9-way stmt-read-only-p,
+    ;; stmt-pragma-p, and query_only check in both EXCLUSIVE-held and NORMAL modes,
+    ;; and skips tx-lock-level hash lookup when *tx-lock-states* is empty.
     (when (and file-backed
-               (asql-db-exclusive-held db)
                (not (asql-db-tx-active db))
                (stmt-select-p stmt))
-      (return-from exec-statement
-        (unwind-protect
-             (exec-statement-1 db stmt params)
-          (when (eq (asql-db-locking-mode db) :normal)
-            (db-release-exclusive-hold db)))))
+      (cond
+        ((asql-db-exclusive-held db)
+         (return-from exec-statement
+           (unwind-protect
+                (exec-statement-1 db stmt params)
+             (when (eq (asql-db-locking-mode db) :normal)
+               (db-release-exclusive-hold db)))))
+        ((and (eq (asql-db-locking-mode db) :normal)
+              (%tx-lock-api-ready-p)
+              (or (not (and (boundp '*tx-lock-states*)
+                            (> (hash-table-count (symbol-value '*tx-lock-states*)) 0)))
+                  (null (funcall 'tx-lock-level db))))
+         (let ((lf file-backed))
+           (when (asql.storage::os-flock
+                  lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
+             (let ((fast-sh-locked t)
+                   (locked nil))
+               (return-from exec-statement
+                 (unwind-protect
+                      (progn
+                        (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+                          (declare (ignore pid))
+                          (unless (= g (or (asql-db-lock-gen db) 0))
+                            (setq fast-sh-locked nil)
+                            (asql.storage::os-flock lf asql.storage::+lock-un+)
+                            (db-acquire-lock db)
+                            (setq locked t)
+                            (multiple-value-bind (g2 pid2) (db-read-lock-stamp lf)
+                              (declare (ignore pid2))
+                              (when (/= g2 (or (asql-db-lock-gen db) 0))
+                                (db-reload-from-disk db)))))
+                        (exec-statement-1 db stmt params))
+                   (when fast-sh-locked
+                     (asql.storage::os-flock lf asql.storage::+lock-un+))
+                   (when locked (db-release-lock db))))))))))
     ;; Hot path B: non-file-backed active-transaction INSERT skips stmt-read-only-p/stmt-mutating-p.
     (when (and (null file-backed) (asql-db-tx-active db) (stmt-insert-p stmt))
       (when (%tier-b-query-only-p db)
@@ -3010,7 +3040,7 @@ without releasing the lock in between."
                    res)
               (unless (asql-db-tx-active db)
                 (funcall 'tx-lock-end db)))))
-        ;; Fast path 4: file-backed autocommit non-PRAGMA read-only SELECT (NORMAL mode only).
+        ;; Fast path 4: file-backed autocommit non-PRAGMA read-only statement (NORMAL mode only).
         (when (and autocommit
                    read-only
                    file-backed
@@ -3018,7 +3048,9 @@ without releasing the lock in between."
                    (not (asql-db-exclusive-held db))
                    (not (stmt-pragma-p stmt))
                    (%tx-lock-api-ready-p)
-                   (null (funcall 'tx-lock-level db)))
+                   (or (not (and (boundp '*tx-lock-states*)
+                                 (> (hash-table-count (symbol-value '*tx-lock-states*)) 0)))
+                       (null (funcall 'tx-lock-level db))))
           (let ((lf (asql-db-lock-file db)))
             (when (asql.storage::os-flock
                    lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
