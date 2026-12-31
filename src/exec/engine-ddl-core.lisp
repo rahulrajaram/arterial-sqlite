@@ -529,14 +529,23 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
          (returning (stmt-insert-returning stmt))
          (idxs (resolve-insert-columns tbl stmt-cols)))
     (validate-insert-values-arity stmt (length idxs))
-    (when (and (member or-clause '(nil :abort))
-               (null upsert-action)
-               (trigger-fire-enabled-p db (asql-table-name tbl) :insert))
-      (return-from exec-insert (exec-insert-triggered db stmt params)))
-    (if (or (not (member or-clause '(nil :abort))) upsert-action)
-        (exec-insert-conflicts db stmt tbl name idxs params)
-        (let ((new-rows (insert-candidate-rows db stmt tbl idxs params)))
-          (fts5-reject-locale-blob db tbl new-rows)
+    (let ((is-fts-p (gethash (asql-table-name tbl) (db-fts-tables db)))
+          (triggered-p (and (member or-clause '(nil :abort))
+                            (null upsert-action)
+                            (trigger-fire-enabled-p db (asql-table-name tbl) :insert)))
+          (conflict-p (or (not (member or-clause '(nil :abort))) upsert-action)))
+      ;; Pre-check FTS5 inserts before side effects (triggers, OR IGNORE/REPLACE,
+      ;; UPSERT); fts5-reject-locale-blob checks *fts5-locale-magic* AFTER
+      ;; insert-candidate-rows evaluates fts5_locale() (which initializes it).
+      (when (and is-fts-p (or triggered-p conflict-p))
+        (fts5-reject-locale-blob db tbl (insert-candidate-rows db stmt tbl idxs params)))
+      (when triggered-p
+        (return-from exec-insert (exec-insert-triggered db stmt params)))
+      (if conflict-p
+          (exec-insert-conflicts db stmt tbl name idxs params)
+          (let ((new-rows (insert-candidate-rows db stmt tbl idxs params)))
+            (when is-fts-p
+              (fts5-reject-locale-blob db tbl new-rows))
           (when new-rows
             (let ((h (db-main-or-temp-autoinc db tbl))
                   (nm (asql-table-name tbl))
@@ -578,7 +587,7 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                   (make-exec-result :columns rcnames :rows rrows :command-p t
                                     :tag (format nil "INSERT 0 ~D" (length new-rows)))))
               (make-exec-result :command-p t
-                                :tag (format nil "INSERT 0 ~D" (length new-rows))))))))
+                                :tag (format nil "INSERT 0 ~D" (length new-rows)))))))))
 
 (defun reindex-index-in (db ih key ix)
   (let* ((tname (asql-index-table ix))
@@ -1566,10 +1575,12 @@ referenced by a constraint, generated column, index, trigger, or view."
       (dolist (ix (table-indexes db tbl))
         (when (or (member cname (asql-index-columns ix) :test #'string=)
                   (some (lambda (e) (expr-mentions-column-p e cname))
-                        (asql-index-key-exprs ix)))
+                        (asql-index-key-exprs ix))
+                  (let ((p (asql-index-predicate ix)))
+                    (and p (expr-mentions-column-p p cname))))
           (push (asql-index-name ix) inames)))
       (when inames
-        (error 'sql-unsupported-error
+        (error 'sql-runtime-error :code "42000"
                :message (format nil "cannot drop column ~S: index ~A refers to it"
                                 cname (first inames)))))
     (check-trigger-column-drop db tname cname)
