@@ -95,11 +95,26 @@
            iv)
          (float val 1.0d0)))
     ((stringp val)
-     (let ((parsed (handler-case (read-from-string val) (error () nil))))
-       (if (numberp parsed)
-           (rtree-coerce-coord parsed i32p)
-           (error 'sql-runtime-error :code "22P02"
-                  :message (format nil "invalid rtree coordinate: ~S" val)))))
+     (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) val))
+            (len (length trimmed))
+            (chars-ok (and (> len 0)
+                           (every (lambda (ch)
+                                    (or (digit-char-p ch)
+                                        (find ch "+-.eE")))
+                                  trimmed))))
+       (unless chars-ok
+         (error 'sql-runtime-error :code "22P02"
+                :message (format nil "invalid rtree coordinate: ~S" val)))
+       (multiple-value-bind (parsed end)
+           (handler-case
+               (let ((*read-eval* nil)
+                     (*read-default-float-format* 'double-float))
+                 (read-from-string trimmed nil nil))
+             (error () (values nil 0)))
+         (if (and (realp parsed) (= end len))
+             (rtree-coerce-coord parsed i32p)
+             (error 'sql-runtime-error :code "22P02"
+                    :message (format nil "invalid rtree coordinate: ~S" val))))))
     (t (error 'sql-runtime-error :code "22P02"
               :message (format nil "invalid rtree coordinate: ~S" val)))))
 
