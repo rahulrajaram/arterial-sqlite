@@ -115,12 +115,14 @@ with the argument count it was written with."
         (error 'sql-runtime-error :code "42803"
                :message "RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression"))
       (when (or (and (eq skind :following) (eq ekind :current-row))
-                (and (eq skind :current-row) (eq ekind :preceding)))
+                (and (eq skind :current-row) (eq ekind :preceding))
+                (and (eq skind :following) (eq ekind :preceding)))
         (error 'sql-runtime-error :code "42803"
                :message "unsupported frame specification")))
     (when (eq kind :groups)
       (when (or (and (eq skind :following) (eq ekind :current-row))
-                (and (eq skind :current-row) (eq ekind :preceding)))
+                (and (eq skind :current-row) (eq ekind :preceding))
+                (and (eq skind :following) (eq ekind :preceding)))
         (error 'sql-runtime-error :code "42803"
                :message "unsupported frame specification")))
     nil))
@@ -190,56 +192,114 @@ that SQLite forbids them in.  Returns the select list's window call nodes."
          (truncate v))
         (t (window-frame-offset-error start-p))))
 
+(defun window-ws-p (ch)
+  "ASCII whitespace accepted around numeric RANGE offset strings, including
+vertical tab (0x0B) and form feed (0x0C) per SQLite."
+  (or (sql-ws-p ch)
+      (= (char-code ch) 11)
+      (= (char-code ch) 12)))
+
 (defun window-parse-strict-number (s)
-  "Parse S as a complete finite SQL numeric literal (surrounding ASCII
-whitespace allowed).  Returns an integer or finite double-float, or NIL."
+  "Parse S as a complete SQL numeric literal (surrounding ASCII whitespace
+allowed).  Returns an integer, finite double-float, :pos-inf, :neg-inf, or NIL.
+Preserves sign on overflow and maps underflow / zero mantissa to 0.0d0."
   (let* ((n (length s))
          (i 0)
          (end n)
          (digits 0)
-         (isfloat nil))
-    (do () ((or (>= i end) (not (sql-ws-p (char s i))))) (incf i))
-    (do () ((or (<= end i) (not (sql-ws-p (char s (1- end)))))) (decf end))
+         (isfloat nil)
+         (neg-p nil)
+         (nonzero-p nil)
+         (int-nz-len 0)
+         (frac-lead 0)
+         (exp-start nil)
+         (exp-end nil)
+         (exp-neg-p nil)
+         (exp-nz-p nil))
+    (do () ((or (>= i end) (not (window-ws-p (char s i))))) (incf i))
+    (do () ((or (<= end i) (not (window-ws-p (char s (1- end)))))) (decf end))
     (when (>= i end) (return-from window-parse-strict-number nil))
     (let ((start i))
-      (when (or (char= (char s i) #\+) (char= (char s i) #\-))
-        (incf i))
+      (cond ((char= (char s i) #\-) (setq neg-p t) (incf i))
+            ((char= (char s i) #\+) (incf i)))
       (do () ((or (>= i end) (not (digit-char-p (char s i)))))
+        (let ((ch (char s i)))
+          (when (or nonzero-p (char/= ch #\0))
+            (setq nonzero-p t)
+            (incf int-nz-len)))
         (incf i)
         (incf digits))
       (when (and (< i end) (char= (char s i) #\.))
         (setq isfloat t)
         (incf i)
         (do () ((or (>= i end) (not (digit-char-p (char s i)))))
+          (let ((ch (char s i)))
+            (when (not nonzero-p)
+              (decf frac-lead)
+              (when (char/= ch #\0) (setq nonzero-p t))))
           (incf i)
           (incf digits)))
       (when (and (> digits 0) (< i end)
                  (let ((c (char s i))) (or (char= c #\e) (char= c #\E))))
         (setq isfloat t)
         (incf i)
-        (when (and (< i end) (or (char= (char s i) #\+) (char= (char s i) #\-)))
-          (incf i))
+        (when (< i end)
+          (cond ((char= (char s i) #\-) (setq exp-neg-p t) (incf i))
+                ((char= (char s i) #\+) (incf i))))
+        (setq exp-start i)
         (let ((edig 0))
           (do () ((or (>= i end) (not (digit-char-p (char s i)))))
+            (when (char/= (char s i) #\0) (setq exp-nz-p t))
             (incf i)
             (incf edig))
+          (setq exp-end i)
           (when (= edig 0) (return-from window-parse-strict-number nil))))
       (when (or (= digits 0) (/= i end))
         (return-from window-parse-strict-number nil))
-      (let ((val (numeric-text-to-number (subseq s start end) isfloat)))
-        (cond ((integerp val) val)
-              ((and (floatp val) (finite-double-p val)) val)
-              (t nil))))))
+      (let ((text (subseq s start end)))
+        (if isfloat
+            (let ((*read-default-float-format* 'double-float))
+              (handler-case
+                  (let ((val (float (read-from-string text) 1.0d0)))
+                    (cond ((finite-double-p val) val)
+                          ((or (< val 0.0d0) neg-p) :neg-inf)
+                          (t :pos-inf)))
+                (error ()
+                  (cond ((not nonzero-p) 0.0d0)
+                        ((null exp-start)
+                         (if neg-p :neg-inf :pos-inf))
+                        ((not exp-nz-p)
+                         (if neg-p :neg-inf :pos-inf))
+                        (t
+                         (let* ((base-mag (if (> int-nz-len 0)
+                                              (1- int-nz-len)
+                                              frac-lead))
+                                (exp-mag (handler-case
+                                             (let ((ev (parse-integer
+                                                        (subseq s exp-start exp-end))))
+                                               (if exp-neg-p (- ev) ev))
+                                           (error () nil))))
+                           (cond ((null exp-mag)
+                                  (if exp-neg-p 0.0d0 (if neg-p :neg-inf :pos-inf)))
+                                 ((< (+ base-mag exp-mag) 0) 0.0d0)
+                                 (t (if neg-p :neg-inf :pos-inf)))))))))
+            (handler-case (parse-integer text)
+              (error ()
+                (if (not nonzero-p) 0 (if neg-p :neg-inf :pos-inf)))))))))
 
 (defun window-range-arg (v start-p)
-  "V as a non-negative finite number for a RANGE frame offset, or a loud error."
+  "V as a non-negative number (or :pos-inf) for a RANGE frame offset, or a loud error."
   (let ((num (cond ((integerp v) v)
-                   ((and (floatp v) (finite-double-p v)) v)
+                   ((floatp v)
+                    (cond ((finite-double-p v) v)
+                          ((> v 0.0d0) :pos-inf)
+                          ((< v 0.0d0) :neg-inf)
+                          (t nil)))
                    ((stringp v) (window-parse-strict-number v))
                    (t nil))))
-    (if (and num (>= num 0))
-        num
-        (window-range-offset-error start-p))))
+    (cond ((eq num :pos-inf) :pos-inf)
+          ((and (numberp num) (>= num 0)) num)
+          (t (window-range-offset-error start-p)))))
 
 (defun window-bound-offset (bound fkind start-p db params)
   "The non-negative offset of an `N PRECEDING' / `N FOLLOWING' bound.
@@ -353,29 +413,64 @@ position in the sorted partition."
     (values (list-to-vec (nreverse gs))
             (list-to-vec (nreverse ge)))))
 
+(defun window-safe-double (x)
+  "Convert numeric X to a double-float, mapping overflow to :pos-inf / :neg-inf."
+  (cond ((eq x :pos-inf) :pos-inf)
+        ((eq x :neg-inf) :neg-inf)
+        ((floatp x)
+         (cond ((finite-double-p x) x)
+               ((> x 0.0d0) :pos-inf)
+               ((< x 0.0d0) :neg-inf)
+               (t 0.0d0)))
+        (t
+         (handler-case
+             (let ((f (float x 1.0d0)))
+               (cond ((finite-double-p f) f)
+                     ((> x 0) :pos-inf)
+                     ((< x 0) :neg-inf)
+                     (t 0.0d0)))
+           (error ()
+             (if (>= x 0) :pos-inf :neg-inf))))))
+
 (defun window-range-add (a b)
-  "Compute A + B for finite numeric SQL values, returning :pos-inf / :neg-inf on
-double overflow (or an exact integer / finite double-float)."
-  (if (and (integerp a) (integerp b))
-      (+ a b)
-      (let ((fa (float a 1.0d0))
-            (fb (float b 1.0d0)))
-        (handler-case
-            (let ((r (+ fa fb)))
-              (cond ((finite-double-p r) r)
-                    ((> r 0.0d0) :pos-inf)
-                    ((< r 0.0d0) :neg-inf)
-                    (t 0.0d0)))
-          (error ()
-            (if (or (> fa 0.0d0) (> fb 0.0d0)) :pos-inf :neg-inf))))))
+  "Compute A + B for numeric SQL values (including :pos-inf / :neg-inf),
+mapping bignum-to-double and double overflow to :pos-inf / :neg-inf."
+  (cond ((or (eq a :pos-inf) (eq b :pos-inf)) :pos-inf)
+        ((or (eq a :neg-inf) (eq b :neg-inf)) :neg-inf)
+        ((and (integerp a) (integerp b)) (+ a b))
+        (t
+         (let ((fa (window-safe-double a))
+               (fb (window-safe-double b)))
+           (cond ((or (eq fa :pos-inf) (eq fb :pos-inf)) :pos-inf)
+                 ((or (eq fa :neg-inf) (eq fb :neg-inf)) :neg-inf)
+                 (t
+                  (handler-case
+                      (let ((r (+ fa fb)))
+                        (cond ((finite-double-p r) r)
+                              ((> r 0.0d0) :pos-inf)
+                              ((< r 0.0d0) :neg-inf)
+                              (t 0.0d0)))
+                    (error ()
+                      (if (or (> fa 0.0d0) (> fb 0.0d0)) :pos-inf :neg-inf)))))))))
 
 (defun window-range-sub (a b)
-  (window-range-add a (- b)))
+  (cond ((eq b :pos-inf) :neg-inf)
+        ((eq b :neg-inf) :pos-inf)
+        (t (window-range-add a (- b)))))
 
 (defun window-range-cmp-num (v tgt)
-  "Compare finite numeric value V with target TGT (number, :neg-inf, :pos-inf)."
+  "Compare finite numeric value V with target TGT (number, :neg-inf, :pos-inf).
+When TGT is a double-float, compare in double so large integers (> 2^53) paired
+with float offsets never drop the current row."
   (cond ((eq tgt :neg-inf) 1)
         ((eq tgt :pos-inf) -1)
+        ((floatp tgt)
+         (let ((fv (window-safe-double v)))
+           (cond ((eq fv :neg-inf) -1)
+                 ((eq fv :pos-inf) 1)
+                 ((< fv tgt) -1)
+                 ((> fv tgt) 1)
+                 (t 0))))
         (t (sql-value-compare v tgt))))
 
 (defun window-range-numeric-slice (perm okeys)
