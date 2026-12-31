@@ -44,8 +44,30 @@
 (defun page-extra (buf) (u32le-ref buf 12))
 (defun page-set-extra (buf v) (u32le-set buf 12 v))
 
+#+arterial
+(defvar *pager-copy-buf* nil)
+
+#+arterial
+(defun %pager-copy-buf ()
+  (or *pager-copy-buf*
+      (setq *pager-copy-buf* (arterial:foreign-alloc +page-size+))))
+
 (defun %copy-octets (dst s1 src s2 n)
   "Copy N octets from SRC[S2..S2+N) into distinct DST[S1..S1+N)."
+  #+arterial
+  (when (>= n 64)
+    (let ((buf (%pager-copy-buf)))
+      (if (<= n +page-size+)
+          (progn
+            (arterial:foreign-write-bytes buf src s2 (+ s2 n))
+            (arterial:foreign-read-bytes buf dst s1 (+ s1 n)))
+          (let ((off 0))
+            (loop while (< off n) do
+              (let ((chunk (min (- n off) +page-size+)))
+                (arterial:foreign-write-bytes buf src (+ s2 off) (+ s2 off chunk))
+                (arterial:foreign-read-bytes buf dst (+ s1 off) (+ s1 off chunk))
+                (incf off chunk)))))
+      (return-from %copy-octets dst)))
   (let ((i 0)
         (lim (- n 3)))
     (do () ((>= i lim))
@@ -208,9 +230,12 @@
 
 (defun %pager-write-meta (p)
   (when (pg-file p)
-    (let ((buf (%meta-image p)))
-      (if (pg-staging p)
-          (pager-stage-page p 0 buf)
+    (let ((buf (%meta-image p))
+          (tab (pg-staging p)))
+      (if tab
+          ;; BUF is freshly allocated by %META-IMAGE and unshared, so stage it
+          ;; directly without allocating and copying a second 4 KiB vector.
+          (setf (gethash 0 tab) buf)
           (progn
             (os-pwrite (pg-file p) buf 0 +page-size+)
             (when (zerop (pg-disk-n-pages p))
