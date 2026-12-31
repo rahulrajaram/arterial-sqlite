@@ -307,14 +307,15 @@
       (return-from pager-pin-frame f))
     (let ((nf (%pager-take-frame p))
           (ok nil))
-      (setf (bframe-page-id nf) pid
-            (bframe-dirty nf) nil
-            (bframe-pin nf) 1
-            (bframe-ref nf) 1)
-      (setf (gethash pid (pg-table p)) nf)
       (unwind-protect
-           (progn (%pager-load-frame p nf)
-                  (setq ok t))
+           (progn
+             (setf (bframe-page-id nf) pid
+                   (bframe-dirty nf) nil
+                   (bframe-pin nf) 1
+                   (bframe-ref nf) 1)
+             (setf (gethash pid (pg-table p)) nf)
+             (%pager-load-frame p nf)
+             (setq ok t))
         (unless ok
           (remhash pid (pg-table p))
           (setf (bframe-page-id nf) nil (bframe-dirty nf) nil
@@ -571,33 +572,36 @@ Skips os-pread and redundant zero-fills for brand-new pages past EOF."
             (pager-unpin-frame p f))))
       (let* ((pid (pg-n-pages p))
              (existing (gethash pid (pg-table p))))
-        (setf (pg-n-pages p) (1+ pid))
         (if existing
             (let ((ok nil))
               (setf (bframe-pin existing) (1+ (bframe-pin existing))
                     (bframe-ref existing) 1)
               (unwind-protect
                    (progn
+                     (setf (pg-n-pages p) (1+ pid))
                      (page-init (bframe-data existing) ptype)
                      (setf (bframe-dirty existing) t
                            ok t)
                      (values existing pid))
                 (unless ok
+                  (setf (pg-n-pages p) pid)
                   (pager-unpin-frame p existing))))
             (let ((nf (%pager-take-frame p))
                   (ok nil))
-              (setf (bframe-page-id nf) pid
-                    (bframe-dirty nf) t
-                    (bframe-pin nf) 1
-                    (bframe-ref nf) 1)
-              (setf (gethash pid (pg-table p)) nf)
               (unwind-protect
                    (progn
+                     (setf (bframe-page-id nf) pid
+                           (bframe-dirty nf) t
+                           (bframe-pin nf) 1
+                           (bframe-ref nf) 1)
+                     (setf (gethash pid (pg-table p)) nf)
+                     (setf (pg-n-pages p) (1+ pid))
                      (page-init (bframe-data nf) ptype)
                      (setq ok t)
                      (values nf pid))
                 (unless ok
                   (remhash pid (pg-table p))
+                  (setf (pg-n-pages p) pid)
                   (setf (bframe-page-id nf) nil (bframe-dirty nf) nil
                         (bframe-pin nf) 0 (bframe-ref nf) 0))))))))
 
