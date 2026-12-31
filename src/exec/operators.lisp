@@ -883,35 +883,42 @@ per-query cache tagged with :AFF (and owner-table mappings tagged with :CVEC).")
 
 (defun %cvec-owner-table (db alias cnames)
   "Return the catalog table in DB whose cached column-name vector is EQ to
-CNAMES, or NIL when CNAMES belongs to a derived subquery, CTE, view, or USING
-merged group.  Resolves table aliases (e.g. `FROM leak a') cleanly and caches
-results per query inside *QUERY-COLLATION-CACHE* when bound."
+CNAMES (unwrapping implicit-rowid augmented vectors through
+*IMPLICIT-ROWID-ORIG-COLS* when active), or NIL when CNAMES belongs to a
+derived subquery, CTE, view, or USING merged group.  Resolves table aliases
+(e.g. `FROM leak a') cleanly and caches results per query inside
+*QUERY-COLLATION-CACHE* when bound."
   (when (and db cnames)
-    (when (and (stringp alias) (not (cte-lookup alias)))
-      (let ((tbl (find-table db alias)))
-        (when (and tbl (eq cnames (table-col-name-vec tbl)))
-          (return-from %cvec-owner-table tbl))))
-    (let ((cache *query-collation-cache*))
-      (when (and cache (eq (car cache) db))
-        (dolist (e (cdr cache))
-          (when (and (eq (car e) :cvec) (eq (cadr e) cnames))
-            (return-from %cvec-owner-table (caddr e))))))
-    (let ((hit nil))
-      (maphash (lambda (k tbl)
-                 (declare (ignore k))
-                 (when (and (null hit) (eq cnames (table-col-name-vec tbl)))
-                   (setq hit tbl)))
-               (asql-db-tables db))
-      (when (and (null hit) (asql-db-temp-tables db))
-        (maphash (lambda (k tbl)
-                   (declare (ignore k))
-                   (when (and (null hit) (eq cnames (table-col-name-vec tbl)))
-                     (setq hit tbl)))
-                 (asql-db-temp-tables db)))
+    (let* ((raw-map (and (boundp '*implicit-rowid-orig-cols*)
+                         (symbol-value '*implicit-rowid-orig-cols*)))
+           (key-cnames (or (and raw-map (> (hash-table-count raw-map) 0)
+                                (gethash cnames raw-map))
+                           cnames)))
+      (when (and (stringp alias) (not (cte-lookup alias)))
+        (let ((tbl (find-table db alias)))
+          (when (and tbl (eq key-cnames (table-col-name-vec tbl)))
+            (return-from %cvec-owner-table tbl))))
       (let ((cache *query-collation-cache*))
         (when (and cache (eq (car cache) db))
-          (setf (cdr cache) (cons (list :cvec cnames hit) (cdr cache)))))
-      hit)))
+          (dolist (e (cdr cache))
+            (when (and (eq (car e) :cvec) (eq (cadr e) key-cnames))
+              (return-from %cvec-owner-table (caddr e))))))
+      (let ((hit nil))
+        (maphash (lambda (k tbl)
+                   (declare (ignore k))
+                   (when (and (null hit) (eq key-cnames (table-col-name-vec tbl)))
+                     (setq hit tbl)))
+                 (asql-db-tables db))
+        (when (and (null hit) (asql-db-temp-tables db))
+          (maphash (lambda (k tbl)
+                     (declare (ignore k))
+                     (when (and (null hit) (eq key-cnames (table-col-name-vec tbl)))
+                       (setq hit tbl)))
+                   (asql-db-temp-tables db)))
+        (let ((cache *query-collation-cache*))
+          (when (and cache (eq (car cache) db))
+            (setf (cdr cache) (cons (list :cvec key-cnames hit) (cdr cache)))))
+        hit))))
 
 (defun %groups-colinfo (db groups table name)
   "Unambiguous COLINFO for TABLE.NAME within GROUPS (list of (ALIAS . NAMES-VEC))
@@ -933,7 +940,9 @@ catalog tables)."
                   (when (= count 1)
                     (let ((tbl (%cvec-owner-table db alias cnames)))
                       (when tbl
-                        (setq found (aref (asql-table-columns tbl) i)))))
+                        (let ((tcols (asql-table-columns tbl)))
+                          (when (< i (length tcols))
+                            (setq found (aref tcols i)))))))
                   (return)))))))
       (cond ((= count 1) (values found t))
             ((> count 1) (values nil t))
@@ -958,7 +967,9 @@ Returns (values COLINFO RESOLVED-P)."
                     (when (= count 1)
                       (let ((tbl (%cvec-owner-table db alias cnames)))
                         (when tbl
-                          (setq found (aref (asql-table-columns tbl) i)))))
+                          (let ((tcols (asql-table-columns tbl)))
+                            (when (< i (length tcols))
+                              (setq found (aref tcols i)))))))
                     (return)))))))
         (cond ((= count 1) (values found t))
               ((> count 1) (values nil t))
@@ -1432,13 +1443,29 @@ subqueries."
   "Extract context-free element metadata (explicit COLLATE / CAST) from a
 simple SELECT's output columns, returning NIL for columns whose affinity or
 collation depends on the subquery's own FROM scope (since EXEC-SELECT does not
-yet return per-column affinity/collation metadata)."
+yet return per-column affinity/collation metadata).
+Strip inner expression args (keeping only an immediate CAST type, if any) so
+EXPR-AFFINITY cannot unwrap COLLATE and leak outer-table column affinity."
   (when (stmt-select-p stmt)
     (let ((cols (stmt-select-columns stmt)))
       (unless (some (lambda (it) (star-expr-p (select-item-expr it))) cols)
         (mapcar (lambda (it)
                   (let ((e (select-item-expr it)))
-                    (if (or (collate-expr-p e) (cast-expr-p e)) e nil)))
+                    (cond
+                      ((collate-expr-p e)
+                       (let ((base (collate-expr-arg e)))
+                         (do () ((not (collate-expr-p base)))
+                           (setq base (collate-expr-arg base)))
+                         (make-collate-expr
+                          :arg (if (cast-expr-p base)
+                                   (make-cast-expr :arg (make-lit-expr :value :null)
+                                                   :type (cast-expr-type base))
+                                   (make-lit-expr :value :null))
+                          :collation (collate-expr-collation e))))
+                      ((cast-expr-p e)
+                       (make-cast-expr :arg (make-lit-expr :value :null)
+                                       :type (cast-expr-type e)))
+                      (t nil))))
                 cols)))))
 
 (defun %row-operand-elems (e &optional (row-idx 0))
@@ -2333,20 +2360,24 @@ Handles inner and outer joins whose ON clause is not an equi-join."
        (stringp (car g))
        (string= (car g) *using-group-alias*)))
 
-(defun rsource-column-position (groups name)
+(defun rsource-column-position (groups name &optional orig-map)
   "Absolute column position of NAME inside the rows described by GROUPS.
-A merged USING column wins over the per-table copies.  Returns (values POS T),
-or (values NIL NIL) when NAME is not present exactly once."
+A merged USING column wins over the per-table copies.  When ORIG-MAP is
+supplied, synthetic implicit rowid/_rowid_/oid columns absent from ORIG-MAP
+are ignored.  Returns (values POS T), or (values NIL NIL) when NAME is not
+present exactly once."
   (let ((pos 0)
         (merged nil)
         (matches 0)
         (hit nil))
     (dolist (g groups)
       (let* ((names (cdr g))
-             (n (length names))
+             (orig (and orig-map (gethash names orig-map)))
+             (search-names (or orig names))
+             (n (length search-names))
              (found nil))
         (dotimes (k n)
-          (when (string= (aref names k) name) (setq found k) (return)))
+          (when (string= (aref search-names k) name) (setq found k) (return)))
         (when found
           (if (using-group-p g)
               (setq merged (+ pos found))
@@ -2358,11 +2389,16 @@ or (values NIL NIL) when NAME is not present exactly once."
           (t (values nil nil)))))
 
 (defun using-join-keys (l r using)
-  "Equi-join key positions (LEFT-POS . RIGHT-POS) for JOIN ... USING (USING)."
-  (let ((keys nil))
+  "Equi-join key positions (LEFT-POS . RIGHT-POS) for JOIN ... USING (USING).
+Excludes synthetic implicit rowid/_rowid_/oid columns recorded in
+*IMPLICIT-ROWID-ORIG-COLS* so JOIN ... USING (rowid) matches SQLite."
+  (let* ((keys nil)
+         (raw-map (and (boundp '*implicit-rowid-orig-cols*)
+                       (symbol-value '*implicit-rowid-orig-cols*)))
+         (orig-map (and raw-map (> (hash-table-count raw-map) 0) raw-map)))
     (dolist (c using (nreverse keys))
-      (multiple-value-bind (lp lok) (rsource-column-position (rsource-groups l) c)
-        (multiple-value-bind (rp rok) (rsource-column-position (rsource-groups r) c)
+      (multiple-value-bind (lp lok) (rsource-column-position (rsource-groups l) c orig-map)
+        (multiple-value-bind (rp rok) (rsource-column-position (rsource-groups r) c orig-map)
           (unless (and lok rok)
             (error 'sql-runtime-error :code "42703"
                    :message (format nil "cannot join using column ~A - column not present in both tables"
@@ -2616,9 +2652,9 @@ Signals a loud error when the position is out of range (SQLite does too)."
                (lambda (x y)
                  (< (compare-key-lists (cdr x) (cdr y) order-items colls) 0))))
 
-(defun sort-records (records outnames order-items db params outers)
+(defun sort-records (records outnames order-items db params outers &optional groups)
   (let ((pairs nil)
-        (colls (mapcar (lambda (oi) (expr-collation-name (order-item-expr oi) db))
+        (colls (mapcar (lambda (oi) (expr-collation-name (order-item-expr oi) db groups))
                        order-items)))
     (dolist (r records)
       (push (cons r (order-keys-for r outnames order-items db params outers)) pairs))
