@@ -563,6 +563,8 @@ unlocking <db>.lock so the retained LOCK_EX is never dropped."
     (when (or (null p) (eq p :memory)) (return-from db-reload-from-disk nil))
     ;; Discard stale handles WITHOUT flushing meta page 0 or truncating!
     (when (asql-db-pager db)
+      (when (fboundp '%clear-heap-snaps)
+        (funcall '%clear-heap-snaps (asql-db-pager db)))
       (asql.storage::discard-and-close-pager (asql-db-pager db))
       (asql.wal::discard-and-close-wal (asql-db-wal db))
       (setf (asql-db-pager db) nil
@@ -681,6 +683,8 @@ another process may have advanced the WAL."
                      (multiple-value-bind (g pid) (db-read-lock-stamp lf)
                        (declare (ignore pid))
                        (db-write-lock-stamp lf (1+ g) (asql.storage::os-getpid)))))))
+          (when (fboundp '%clear-heap-snaps)
+            (funcall '%clear-heap-snaps (asql-db-pager db)))
           (if stale
               (progn
                 (asql.storage::discard-and-close-pager (asql-db-pager db))
