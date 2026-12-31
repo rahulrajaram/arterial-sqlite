@@ -558,7 +558,9 @@ Used by whole-database snapshot persistence."
         (when (and f (bframe-page-id f) (bframe-dirty f))
           (%pager-flush-frame p f)))))
   (%pager-write-meta p)
-  (when (pg-file p)
+  ;; Never truncate the live data file while WAL staging is active: prior durable
+  ;; tail pages must stay intact until wal-sync + wal-checkpoint finishes.
+  (when (and (pg-file p) (null (pg-staging p)))
     (ignore-errors
      (os-ftruncate (pg-file p) (* (pg-n-pages p) +page-size+))))
   (values))

@@ -145,6 +145,11 @@ whenever no prior page mapping exists)."
   (let ((heap-pages (make-hash-table :test 'equal))
         (btree-roots (make-hash-table :test 'equal))
         (rowids (make-hash-table :test 'equal)))
+    ;; Checkpoint any uncheckpointed lazy-WAL pages before resetting layout to page 1,
+    ;; so pg-committed-staging never leaves stale baseline images across a shrink.
+    (when (and (asql-db-wal db)
+               (asql.storage::pager-has-pending-p pager))
+      (asql.wal::wal-checkpoint (asql-db-wal db) pager))
     (asql.storage::pager-reset pager)
     ;; 1. heaps (they hand out the row ids the indexes refer to)
     (dolist (name (sorted-hash-keys (asql-db-tables db)))

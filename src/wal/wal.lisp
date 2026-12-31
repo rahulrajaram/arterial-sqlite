@@ -324,9 +324,10 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
       lsn)))
 
 (defun wal-sync (w)
-  "The durability barrier: fsync everything appended so far."
+  "The durability barrier: fdatasync everything appended so far (POSIX guarantees
+file-size metadata required to read written data is flushed, matching SQLite WAL)."
   (when (and w (wal-file w))
-    (wal-fsync-file (wal-file w))
+    (wal-fdatasync-file (wal-file w))
     (setf (wal-unsynced w) 0))
   t)
 
