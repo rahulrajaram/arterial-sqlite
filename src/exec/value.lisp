@@ -14,6 +14,20 @@
 
 (defvar *sql-null* :sql-null)
 (defconstant +sql-null+ :sql-null)
+(defconstant +sql-int64-min+ -9223372036854775808)
+(defconstant +sql-int64-max+ 9223372036854775807)
+
+(defun sql-int64-or-real (n)
+  "Return integer N when it fits in signed 64-bit range, else double-float."
+  (if (and (>= n +sql-int64-min+) (<= n +sql-int64-max+))
+      n
+      (float n 1.0d0)))
+
+(defun sql-clamp-int64 (n)
+  "Clamp integer N to the signed 64-bit range."
+  (cond ((> n +sql-int64-max+) +sql-int64-max+)
+        ((< n +sql-int64-min+) +sql-int64-min+)
+        (t n)))
 
 (defun sql-null-p (v) (eq v :sql-null))
 (defun sql-integer-p (v) (integerp v))
@@ -130,7 +144,37 @@
 ;;;; ---------------------------------------------------------------------------
 
 (defun sql-ws-p (ch)
-  (or (char= ch #\Space) (char= ch #\Tab) (char= ch #\Newline) (char= ch #\Return)))
+  (let ((code (char-code ch)))
+    (or (= code 32) (= code 9) (= code 10) (= code 13) (= code 11) (= code 12))))
+
+(defun sql-blob-ascii-prefix (buf)
+  "Leading bytes < 128 of byte vector BUF (preserves NUL for numeric checks)."
+  (let ((n (length buf))
+        (len 0))
+    (do () ((or (>= len n) (>= (aref buf len) 128)))
+      (incf len))
+    (let ((s (make-string len)))
+      (dotimes (i len s)
+        (setf (char s i) (code-char (aref buf i)))))))
+
+(defun parse-integer-prefix (s)
+  "Parse the leading signed decimal integer prefix of S (SQLite CAST AS INTEGER).
+Stops at '.', 'e'/'E', or any non-digit; clamps to signed 64-bit range."
+  (let* ((n (length s))
+         (i 0)
+         (digits 0))
+    (do () ((or (>= i n) (not (sql-ws-p (char s i))))) (incf i))
+    (let ((start i))
+      (when (and (< i n) (or (char= (char s i) #\-) (char= (char s i) #\+)))
+        (incf i))
+      (do () ((or (>= i n) (not (digit-char-p (char s i)))))
+        (incf i)
+        (incf digits))
+      (if (= digits 0)
+          0
+          (let ((val (handler-case (parse-integer (subseq s start i))
+                       (error () 0))))
+            (sql-clamp-int64 val))))))
 
 (defun parse-numeric-prefix (s)
   "Parse the leading numeric prefix of S (SQLite semantics).
@@ -167,6 +211,11 @@ Non-numeric text yields 0."
                 (do () ((or (>= j n) (not (digit-char-p (char s j))))) (incf j))
                 (setq i j))
               (setq i save))))
+      (when (and (> digits 0) (not isfloat))
+        (let ((j i))
+          (do () ((or (>= j n) (not (sql-ws-p (char s j))))) (incf j))
+          (when (and (< j n) (= (char-code (char s j)) 0))
+            (setq isfloat t))))
       (if (= digits 0)
           0
           (numeric-text-to-number (subseq s start i) isfloat)))))
@@ -176,7 +225,7 @@ Non-numeric text yields 0."
       (let ((*read-default-float-format* 'double-float))
         (handler-case (float (read-from-string text) 1.0d0)
           (error () 0.0d0)))
-      (handler-case (parse-integer text)
+      (handler-case (sql-int64-or-real (parse-integer text))
         (error () 0))))
 
 (defun sql-to-number (v)
@@ -184,19 +233,25 @@ Non-numeric text yields 0."
   (cond ((integerp v) v)
         ((floatp v) v)
         ((stringp v) (parse-numeric-prefix v))
+        ((sql-blob-p v) (parse-numeric-prefix (sql-blob-ascii-prefix v)))
         (t 0)))
 
 (defun sql-to-integer (v)
-  (cond ((integerp v) v)
-        ((floatp v) (truncate v))
-        ((stringp v) (let ((n (parse-numeric-prefix v)))
-                       (if (integerp n) n (truncate n))))
+  (cond ((integerp v) (sql-clamp-int64 v))
+        ((floatp v)
+         (cond ((/= v v) 0)
+               ((>= v 9223372036854775808.0d0) +sql-int64-max+)
+               ((<= v -9223372036854775808.0d0) +sql-int64-min+)
+               (t (truncate v))))
+        ((stringp v) (parse-integer-prefix v))
+        ((sql-blob-p v) (parse-integer-prefix (sql-blob-ascii-prefix v)))
         (t 0)))
 
 (defun sql-to-float (v)
   (cond ((floatp v) v)
         ((integerp v) (float v 1.0d0))
         ((stringp v) (float (parse-numeric-prefix v) 1.0d0))
+        ((sql-blob-p v) (float (parse-numeric-prefix (sql-blob-ascii-prefix v)) 1.0d0))
         (t 0.0d0)))
 
 ;;;; ---------------------------------------------------------------------------
@@ -210,6 +265,8 @@ Non-numeric text yields 0."
         ((floatp v) (/= v 0.0d0))
         ((stringp v) (let ((n (parse-numeric-prefix v)))
                        (if (floatp n) (/= n 0.0d0) (/= n 0))))
+        ((sql-blob-p v) (let ((n (parse-numeric-prefix (sql-blob-ascii-prefix v))))
+                          (if (floatp n) (/= n 0.0d0) (/= n 0))))
         (t nil)))
 
 (defun sql-and (a b)
@@ -368,27 +425,27 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
         (cond
           ((eq op :add)
            (if (and (integerp x) (integerp y))
-               (+ x y)
+               (sql-int64-or-real (+ x y))
                (+ (sql-to-float x) (sql-to-float y))))
           ((eq op :sub)
            (if (and (integerp x) (integerp y))
-               (- x y)
+               (sql-int64-or-real (- x y))
                (- (sql-to-float x) (sql-to-float y))))
           ((eq op :mul)
            (if (and (integerp x) (integerp y))
-               (* x y)
+               (sql-int64-or-real (* x y))
                (* (sql-to-float x) (sql-to-float y))))
           ((eq op :div)
            (if (and (integerp x) (integerp y))
-               (if (zerop y) +sql-null+ (truncate x y))
+               (if (zerop y) +sql-null+ (sql-int64-or-real (truncate x y)))
                (let ((fy (sql-to-float y)))
                  (if (= fy 0.0d0) +sql-null+ (/ (sql-to-float x) fy)))))
           ((eq op :mod)
            (if (and (integerp x) (integerp y))
-               (if (zerop y) +sql-null+ (rem x y))
-               (let ((ix (truncate (sql-to-float x)))
-                     (iy (truncate (sql-to-float y))))
-                 (if (zerop iy) +sql-null+ (rem ix iy)))))
+               (if (zerop y) +sql-null+ (sql-int64-or-real (rem x y)))
+               (let ((ix (sql-to-integer x))
+                     (iy (sql-to-integer y)))
+                 (if (zerop iy) +sql-null+ (float (rem ix iy) 1.0d0)))))
           (t (error 'sql-runtime-error
                     :message (format nil "unknown arithmetic operator ~S" op)))))))
 
@@ -396,7 +453,7 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
   (if (sql-null-p a)
       +sql-null+
       (let ((n (sql-to-number a)))
-        (if (integerp n) (- n) (- (sql-to-float n))))))
+        (if (integerp n) (sql-int64-or-real (- n)) (- (sql-to-float n))))))
 
 (defun sql-concat (a b)
   (if (or (sql-null-p a) (sql-null-p b))
