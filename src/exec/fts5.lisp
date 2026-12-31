@@ -130,6 +130,9 @@ DELETE has changed its rows."
          (key (and name (db-catalog-key db name)))
          (ht (db-fts-tables db))
          (ft (and key ht (gethash key ht))))
+    (when (and ft (rtree-module-p (fts-table-module ft)))
+      (rtree-validate-table db key ft)
+      (return-from fts5-sync-statement (values)))
     (when ft (fts5-sync db ft)))
   (values))
 
@@ -181,6 +184,9 @@ Only the fts5 module is supported; any other module is refused loudly."
         (cols (stmt-create-virtual-table-columns stmt))
         (opts (stmt-create-virtual-table-options stmt))
         (ine (stmt-create-virtual-table-if-not-exists stmt)))
+    (when (rtree-module-p module)
+      (return-from exec-create-virtual-table
+        (exec-create-rtree-table db name module cols ine)))
     (unless (string= module "fts5")
       (error 'sql-unsupported-error
              :message (format nil "no such module: ~A" module)))

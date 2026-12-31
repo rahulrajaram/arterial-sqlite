@@ -37,6 +37,7 @@
     "src/exec/ddl.lisp"
     "src/exec/triggers.lisp"
     "src/exec/fts5.lisp"
+    "src/exec/rtree.lisp"
     "src/exec/persistence.lisp"
     "src/exec/pragmas.lisp"
     "src/exec/explain.lisp"

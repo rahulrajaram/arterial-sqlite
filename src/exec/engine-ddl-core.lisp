@@ -896,7 +896,9 @@
                 (vmod (getf vspec :module))
                 (vcols (getf vspec :columns)))
             (when (find-table db vname)
-              (fts5-register-table db vname vmod vcols))))
+              (if (rtree-module-p vmod)
+                  (rtree-register-table db vname vmod vcols)
+                  (fts5-register-table db vname vmod vcols)))))
         (setf (asql-db-persist-valid db) t)
         (db-clear-dirty db))))
   db)
@@ -997,8 +999,14 @@
                      :message (format nil "unsupported statement ~S" stmt)))))
     (when (stmt-schema-mutating-p stmt)
       (db-clear-parse-cache db))
-    ;; keep the FTS5 inverted index of a virtual table in sync with its rows
-    (fts5-sync-statement db stmt)))
+    ;; keep the FTS5 inverted index in sync and validate R-Tree constraints
+    (let* ((rt-name (cond ((stmt-insert-p stmt) (stmt-insert-table stmt))
+                          ((stmt-update-p stmt) (stmt-update-table stmt))
+                          (t nil)))
+           (rt-key (and rt-name (db-catalog-key db rt-name)))
+           (rt-ft (and rt-key (db-fts-tables db) (gethash rt-key (db-fts-tables db)))))
+      (declare (ignore rt-ft))
+      (fts5-sync-statement db stmt))))
 
 (defun build-from (ref db params outers)
   (cond
