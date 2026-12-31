@@ -842,37 +842,72 @@ once and kept in sync across O(1) EXEC-INSERT appends."
           (setf (asql-table-unique-cache tbl) (cons rows entries))
           entries))))
 
-(defvar *table-affs-cache* (make-hash-table :test 'eq)
-  "Bounded cache mapping a table's column vector (EQ identity) to its cached
-affinity keyword vector.  ALTER TABLE installs a fresh column vector, so entries
-invalidate automatically.")
-
 (defun %cached-table-affs (cols)
   (svref (%cached-table-col-meta cols) 0))
 
+(defvar *index-flags-gen* 0
+  "Monotonic generation counter incremented whenever any index hash may have
+changed (CREATE/DROP INDEX, DROP TABLE, ALTER TABLE, REINDEX, ATTACH/DETACH,
+ROLLBACK).  Guarantees zero stale entries in *INDEX-FLAGS-CACHE*.")
+
+(defvar *index-flags-cache* (make-hash-table :test 'eq)
+  "Bounded cache mapping an index hash table IH (EQ identity) to
+#(GEN COUNT TABLE-BITS-HT), where TABLE-BITS-HT maps table name to a bitmask:
+bit 0 = has-unique-index, bit 1 = has-expression-index.")
+
+(defun %invalidate-index-flags-cache ()
+  (incf *index-flags-gen*)
+  (when (>= (hash-table-count *index-flags-cache*) 256)
+    (clrhash *index-flags-cache*))
+  (values))
+
 (defun %table-has-unique-or-expr-index-p (db tbl)
-  "Zero-list-allocation check returning (values HAS-UNIQ-IX HAS-EXPR-IX) for TBL."
+  "Cached zero-list-allocation check returning (values HAS-UNIQ-IX HAS-EXPR-IX) for TBL."
   (let* ((tname (asql-table-name tbl))
-         (tt (db-temp-tables db))
+         (tt (asql-db-temp-tables db))
          (temp (and tt (> (hash-table-count tt) 0)
                     (eq tbl (gethash tname tt))))
          (att (unless temp (asql-db-attached db)))
-         (ih (cond (temp (db-temp-indexes db))
+         (ih (cond (temp (asql-db-temp-indexes db))
                    ((and att (> (hash-table-count att) 0))
                     (db-index-hash-for-table db tname))
                    (t (asql-db-indexes db))))
-         (has-uniq-ix nil)
-         (has-expr-ix nil))
-    (when (and ih (> (hash-table-count ih) 0))
-      (maphash (lambda (k ix)
-                 (declare (ignore k))
-                 (when (and (asql-index-unique ix)
-                            (string= (asql-index-table ix) tname))
-                   (if (asql-index-key-exprs ix)
-                       (setq has-expr-ix t)
-                       (setq has-uniq-ix t))))
-               ih))
-    (values has-uniq-ix has-expr-ix)))
+         (icount (if ih (hash-table-count ih) 0)))
+    (when (= icount 0)
+      (return-from %table-has-unique-or-expr-index-p (values nil nil)))
+    (let ((entry (gethash ih *index-flags-cache*))
+          (gen *index-flags-gen*))
+      (when (and entry
+                 (= (svref entry 0) gen)
+                 (= (svref entry 1) icount))
+        (let ((bits (gethash tname (svref entry 2))))
+          (when bits
+            (return-from %table-has-unique-or-expr-index-p
+              (values (logtest bits 1) (logtest bits 2))))))
+      (let ((has-uniq-ix nil)
+            (has-expr-ix nil))
+        (maphash (lambda (k ix)
+                   (declare (ignore k))
+                   (when (and (asql-index-unique ix)
+                              (string= (asql-index-table ix) tname))
+                     (if (asql-index-key-exprs ix)
+                         (setq has-expr-ix t)
+                         (setq has-uniq-ix t))))
+                 ih)
+        (let ((inner (if (and entry
+                              (= (svref entry 0) gen)
+                              (= (svref entry 1) icount))
+                         (svref entry 2)
+                         (let ((new-inner (make-hash-table :test 'equal)))
+                           (when (>= (hash-table-count *index-flags-cache*) 256)
+                             (clrhash *index-flags-cache*))
+                           (setf (gethash ih *index-flags-cache*)
+                                 (vector gen icount new-inner))
+                           new-inner))))
+          (when (< (hash-table-count inner) 1024)
+            (setf (gethash tname inner)
+                  (logior (if has-uniq-ix 1 0) (if has-expr-ix 2 0)))))
+        (values has-uniq-ix has-expr-ix)))))
 
 (defun insert-append-rows-fast (tbl new-rows db params)
   "Validate NEW-ROWS against TBL in O(|NEW-ROWS|) amortized time using the
