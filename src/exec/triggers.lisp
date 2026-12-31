@@ -146,27 +146,71 @@ Returns (VALUES-VECTOR . INDEX), NIL when TABLE is not a trigger pseudo-table."
 ;;;; Firing
 ;;;; ---------------------------------------------------------------------------
 
-(defun %trigger-lookup-view (db name)
-  "Look up a view by NAME, honoring an optional main./temp. schema prefix."
+(defun %split-schema-name (name)
+  "Return (values SCHEMA BARE-NAME) where SCHEMA is lowercased or NIL."
   (let ((dot (and (stringp name) (position #\. name))))
     (if dot
-        (db-lookup-view db (subseq name 0 dot) (subseq name (1+ dot)))
-        (db-lookup-view db nil name))))
+        (values (string-downcase (subseq name 0 dot)) (subseq name (1+ dot)))
+        (values nil name))))
+
+(defun %trigger-target-view-key (vw)
+  "Canonical trigger target key for view VW: \"temp.<name>\" for TEMP views,
+bare \"<name>\" for main views, so main.v and temp.v triggers never collide."
+  (if (asql-view-temp vw)
+      (concatenate 'string "temp." (asql-view-name vw))
+      (asql-view-name vw)))
+
+(defun %trigger-lookup-view (db name)
+  "Look up a view by NAME, honoring an optional main./temp. schema prefix."
+  (multiple-value-bind (schema bare) (%split-schema-name name)
+    (db-lookup-view db schema bare)))
 
 (defun %trigger-view-key (db view-name)
   "Canonical stored trigger target key for VIEW-NAME."
   (let ((vw (%trigger-lookup-view db view-name)))
-    (if vw (asql-view-name vw) view-name)))
+    (if vw (%trigger-target-view-key vw) view-name)))
+
+(defun %trigger-resolve-target (db name)
+  "Resolve trigger target NAME to (values KIND OBJ) where KIND is :table,
+:view, or NIL.  Explicit temp.<name> checks TEMP views before main tables, and
+unqualified names honor SQLite resolution order: temp table, temp view, main
+table, main view."
+  (multiple-value-bind (schema bare) (%split-schema-name name)
+    (cond
+      ((and schema (string= schema "temp"))
+       (let ((tvw (db-lookup-view db "temp" bare)))
+         (if tvw
+             (values :view tvw)
+             (let ((ttbl (find-table-for-query db name)))
+               (if ttbl (values :table ttbl) (values nil nil))))))
+      ((null schema)
+       (let ((ttbl (and (asql-db-temp-tables db)
+                        (gethash bare (asql-db-temp-tables db)))))
+         (if ttbl
+             (values :table ttbl)
+             (let ((tvw (db-lookup-view db "temp" bare)))
+               (if tvw
+                   (values :view tvw)
+                   (let ((mtbl (find-table-for-query db bare)))
+                     (if mtbl
+                         (values :table mtbl)
+                         (let ((mvw (db-lookup-view db "main" bare)))
+                           (if mvw (values :view mvw) (values nil nil))))))))))
+      (t
+       (let ((tbl (find-table-for-query db name)))
+         (if tbl
+             (values :table tbl)
+             (let ((vw (db-lookup-view db schema bare)))
+               (if vw (values :view vw) (values nil nil)))))))))
 
 (defun %trigger-target-cnames (db name)
   "Column-name vector for trigger target NAME (table or view), or NIL."
-  (let ((tbl (or (find-table-for-query db name) (find-table db name))))
-    (if tbl
-        (table-col-name-vec tbl)
-        (let ((vw (%trigger-lookup-view db name)))
-          (when vw
-            (let ((cols (prepare-view-cols db vw)))
-              (when cols (list-to-vec cols))))))))
+  (multiple-value-bind (kind obj) (%trigger-resolve-target db name)
+    (case kind
+      (:table (table-col-name-vec obj))
+      (:view (let ((cols (prepare-view-cols db obj)))
+               (when cols (list-to-vec cols))))
+      (t nil))))
 
 (defun has-instead-of-triggers-p (db view-name event)
   "Return T iff any :INSTEAD-OF trigger matches (VIEW-NAME, EVENT)."
@@ -190,6 +234,7 @@ Returns (VALUES-VECTOR . INDEX), NIL when TABLE is not a trigger pseudo-table."
                      :message "too many levels of trigger recursion"))
             (let ((*trigger-depth* (1+ *trigger-depth*))
                   (*trigger-source-table* table)
+                  (*cte-env* nil)
                   (saved-rowid (asql-db-last-insert-rowid db))
                   (saved-changes (asql-db-last-changes db)))
               (unwind-protect
@@ -211,36 +256,38 @@ Returns T if any :INSTEAD-OF trigger existed for (VIEW-NAME, EVENT), else NIL."
     (when (and (null (asql-db-recursive-triggers db))
                (equal vkey *trigger-source-table*))
       (return-from exec-instead-of-triggers t))
-    (let* ((vw (%trigger-lookup-view db view-name))
-           (col-list (when vw (prepare-view-cols db vw)))
-           (cnames (when col-list (list-to-vec col-list)))
-           (old-v (if (and old-row (not (vectorp old-row)))
-                      (list-to-vec old-row)
-                      old-row))
-           (new-v (if (and new-row (not (vectorp new-row)))
-                      (list-to-vec new-row)
-                      new-row))
-           (matching (collect-triggers db vkey event :instead-of set-cols)))
-      (call-triggered-statement
-       db
-       (lambda ()
-         (when (and col-list
-                    (not (%validated-trigger-key-covers-p
-                          *validated-trigger-key* vkey event set-cols)))
-           (dolist (tr matching)
-             (%validate-trigger-spec-cols (asql-trigger-event tr)
-                                          (asql-trigger-when tr)
-                                          (asql-trigger-body-stmts tr)
-                                          col-list)))
-         (let ((*validated-trigger-key*
-                 (list vkey event (if (eq event :update) (or set-cols t) t))))
-           (dolist (tr matching)
-             (let ((ignored nil))
-               (handler-case
-                   (fire-one-trigger db tr old-v new-v params cnames)
-                 (trigger-ignore () (setq ignored t)))
-               (when ignored
-                 (return-from exec-instead-of-triggers t))))))))
+    (let ((matching (collect-triggers db vkey event :instead-of set-cols)))
+      (unless matching
+        (return-from exec-instead-of-triggers t))
+      (let* ((vw (%trigger-lookup-view db view-name))
+             (col-list (when vw (prepare-view-cols db vw)))
+             (cnames (when col-list (list-to-vec col-list)))
+             (old-v (if (and old-row (not (vectorp old-row)))
+                        (list-to-vec old-row)
+                        old-row))
+             (new-v (if (and new-row (not (vectorp new-row)))
+                        (list-to-vec new-row)
+                        new-row)))
+        (call-triggered-statement
+         db
+         (lambda ()
+           (when (and col-list
+                      (not (%validated-trigger-key-covers-p
+                            *validated-trigger-key* vkey event set-cols)))
+             (dolist (tr matching)
+               (%validate-trigger-spec-cols (asql-trigger-event tr)
+                                            (asql-trigger-when tr)
+                                            (asql-trigger-body-stmts tr)
+                                            col-list)))
+           (let ((*validated-trigger-key*
+                   (list vkey event (if (eq event :update) (or set-cols t) t))))
+             (dolist (tr matching)
+               (let ((ignored nil))
+                 (handler-case
+                     (fire-one-trigger db tr old-v new-v params cnames)
+                   (trigger-ignore () (setq ignored t)))
+                 (when ignored
+                   (return-from exec-instead-of-triggers t)))))))))
     t))
 
 (defun fire-trigger-phase (db table timing event set-cols params old-row new-row)
@@ -599,15 +646,14 @@ DML executes, matching SQLite 3.53.1 prepare-time trigger validation even for
            (gethash name (db-temp-indexes db)))
        (error 'sql-runtime-error :code "42P07"
               :message (format nil "there is already an index named ~A" name))))
-    ;; target table / view resolution
-    (let* ((tbl (find-table-for-query db table))
-           (vw (and (null tbl) (%trigger-lookup-view db table))))
+    ;; target table / view resolution (explicit temp. view wins over main table)
+    (multiple-value-bind (kind obj) (%trigger-resolve-target db table)
       (cond
-        (tbl
+        ((eq kind :table)
          (when (eq timing :instead-of)
            (error 'sql-runtime-error :code "42000"
                   :message (format nil "cannot create INSTEAD OF trigger on table: ~A" table))))
-        (vw
+        ((eq kind :view)
          (unless (eq timing :instead-of)
            (error 'sql-runtime-error :code "42000"
                   :message (format nil "cannot create ~A trigger on view: ~A"
@@ -618,7 +664,9 @@ DML executes, matching SQLite 3.53.1 prepare-time trigger validation even for
       ;; SQLite 3.53.1 defers NEW/OLD column validation until a triggering
       ;; DML statement is prepared/executed rather than rejecting CREATE TRIGGER.
       (let ((seq (incf (asql-db-trigger-seq db)))
-            (target-name (if tbl (asql-table-name tbl) (asql-view-name vw))))
+            (target-name (if (eq kind :table)
+                             (asql-table-name obj)
+                             (%trigger-target-view-key obj))))
         (setf (gethash name th)
               (make-asql-trigger :name name
                                  :table target-name
@@ -862,7 +910,10 @@ per inserted row with autoincrement values already assigned."
              (incf count)
              (push r inserted)
              (fire-trigger-phase db tkey :after :insert nil params nil r))))
-       (when (> count 0) (db-mark-table-dirty db name))
+       (when (> count 0)
+         (when (fboundp 'sort-without-rowid-rows)
+           (funcall 'sort-without-rowid-rows tbl))
+         (db-mark-table-dirty db name))
        (let ((inserted (nreverse inserted)))
          (if returning
              (let* ((cnamev (table-col-name-vec tbl))
@@ -942,6 +993,9 @@ per inserted row with autoincrement values already assigned."
                (fire-trigger-phase db tkey :after :update setcols params
                                    r newrow)))))
        (when (> count 0)
+         (when (fboundp 'sort-without-rowid-rows)
+           (funcall 'sort-without-rowid-rows tbl))
+         #| Wave-7 merge: pass :update once p1-w7-exec-core extends fk-enforce-parent-change with (&optional params (event :delete)). |#
          (fk-enforce-parent-change db tname orig (asql-table-rows tbl) params)
          (db-mark-table-dirty db tname))
        (let ((changed (nreverse changed)))

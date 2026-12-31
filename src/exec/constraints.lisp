@@ -88,6 +88,17 @@ For composite FKs, CHILD-COLIDX is a list of column indices."
         (when tfks
           (let ((cnames (table-col-names tbl)))
             (dolist (entry tfks)
+              (unless (and (consp entry)
+                           (consp (cdr entry))
+                           (null (cddr entry))
+                           (let ((cn (first entry)))
+                             (and (listp cn) cn (every #'stringp cn)))
+                           (fk-def-p (second entry)))
+                (fk-foreign-key-mismatch
+                 (asql-table-name tbl)
+                 (if (and (consp entry) (consp (cdr entry)) (fk-def-p (second entry)))
+                     (fk-def-parent (second entry))
+                     "<invalid>")))
               (let* ((child-names (first entry))
                      (fk (second entry))
                      (cidxs (mapcar (lambda (cn)
@@ -334,7 +345,10 @@ Returns (values REMOVED-HT UPDATED-HT) where:
 - REMOVED-HT maps each non-NULL key present in OLD-ROWS but absent in NEW-ROWS to T.
 - UPDATED-HT maps each old non-NULL key to the list of new column values when
   OLD-ROWS and NEW-ROWS have equal length and pair positionally with a changed
-  non-NULL key."
+  non-NULL key.
+Note: callers performing UPDATE must pass OLD-ROWS and NEW-ROWS in matching
+positional row order (as EXEC-UPDATE does); when row counts differ (e.g. DELETE
+or INSERT), UPDATED-HT is empty and only REMOVED-HT is populated."
   (let ((idx-list (cond ((listp pidxs) pidxs)
                         ((vectorp pidxs) (coerce pidxs 'list))
                         (t (list pidxs))))
@@ -365,8 +379,8 @@ Returns (values REMOVED-HT UPDATED-HT) where:
 
 (defun fk-apply-set-null-rows (ctbl cidxs match-fn db params)
   "Return (values NEW-ROWS CHANGED-ROWS) with every column in CIDXS set to SQL
-NULL for rows matching MATCH-FN, validated via VALIDATE-ROW-SET without mutating
-CTBL."
+NULL for rows matching MATCH-FN, generated columns recomputed, and validated
+via VALIDATE-ROW-SET without mutating CTBL."
   (let ((idx-list (cond ((listp cidxs) cidxs)
                         ((vectorp cidxs) (coerce cidxs 'list))
                         (t (list cidxs))))
@@ -377,6 +391,7 @@ CTBL."
           (let ((nr (vec-copy r)))
             (dolist (ci idx-list)
               (setf (aref nr ci) +sql-null+))
+            (compute-generated-columns ctbl nr db params)
             (push nr changed)
             (push nr newrows))
           (push r newrows)))
@@ -388,20 +403,27 @@ CTBL."
 
 (defun fk-apply-set-default-rows (ctbl cidxs match-fn db params)
   "Return (values NEW-ROWS CHANGED-ROWS) with every column in CIDXS reset to its
-declared DEFAULT (or SQL NULL when omitted) for rows matching MATCH-FN,
+declared DEFAULT (or SQL NULL when omitted, evaluated lazily on the first
+matching row) for rows matching MATCH-FN, generated columns recomputed, and
 validated via VALIDATE-ROW-SET without mutating CTBL."
-  (let* ((idx-list (cond ((listp cidxs) cidxs)
-                         ((vectorp cidxs) (coerce cidxs 'list))
-                         (t (list cidxs))))
-         (defaults (fk-default-values-for-cols ctbl idx-list db params))
-         (newrows nil)
-         (changed nil))
+  (let ((idx-list (cond ((listp cidxs) cidxs)
+                        ((vectorp cidxs) (coerce cidxs 'list))
+                        (t (list cidxs))))
+        (defaults nil)
+        (defaults-ready nil)
+        (newrows nil)
+        (changed nil))
     (dolist (r (asql-table-rows ctbl))
       (if (funcall match-fn r)
-          (let ((nr (vec-copy r)))
-            (mapc (lambda (ci dv) (setf (aref nr ci) dv)) idx-list defaults)
-            (push nr changed)
-            (push nr newrows))
+          (progn
+            (unless defaults-ready
+              (setq defaults (fk-default-values-for-cols ctbl idx-list db params)
+                    defaults-ready t))
+            (let ((nr (vec-copy r)))
+              (mapc (lambda (ci dv) (setf (aref nr ci) dv)) idx-list defaults)
+              (compute-generated-columns ctbl nr db params)
+              (push nr changed)
+              (push nr newrows)))
           (push r newrows)))
     (setq newrows (nreverse newrows)
           changed (nreverse changed))
@@ -411,8 +433,8 @@ validated via VALIDATE-ROW-SET without mutating CTBL."
 
 (defun fk-apply-cascade-update-rows (ctbl cidxs updated-ht db params)
   "Return (values NEW-ROWS CHANGED-ROWS) with child key columns CIDXS updated
-using UPDATED-HT (mapping old key -> list of new column values), validated via
-VALIDATE-ROW-SET without mutating CTBL."
+using UPDATED-HT (mapping old key -> list of new column values), generated
+columns recomputed, and validated via VALIDATE-ROW-SET without mutating CTBL."
   (let ((idx-list (cond ((listp cidxs) cidxs)
                         ((vectorp cidxs) (coerce cidxs 'list))
                         (t (list cidxs))))
@@ -424,6 +446,7 @@ VALIDATE-ROW-SET without mutating CTBL."
         (if nvals
             (let ((nr (vec-copy r)))
               (mapc (lambda (ci nv) (setf (aref nr ci) nv)) idx-list nvals)
+              (compute-generated-columns ctbl nr db params)
               (push nr changed)
               (push nr newrows))
             (push r newrows))))
