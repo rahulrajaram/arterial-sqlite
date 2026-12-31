@@ -929,7 +929,11 @@ applying declared view column aliases when ASQL-VIEW-COLUMNS is non-nil."
 (defun eval-row-values (exprs ec)
   (let ((out nil))
     (dolist (e exprs (nreverse out))
-      (push (eval-expr e ec) out))))
+      (push (if (lit-expr-p e)
+                (let ((v (lit-expr-value e)))
+                  (if (eq v :null) +sql-null+ v))
+                (eval-expr e ec))
+            out))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Per-row constraint checks (INSERT OR IGNORE / REPLACE / ON CONFLICT)
@@ -1009,12 +1013,18 @@ when TBL is a WITHOUT ROWID table; otherwise return ROWS unchanged."
   tbl)
 
 (defun unique-key-values (row cols colls)
-  "Collation-aware hash key of ROW over the key columns COLS."
-  (let ((acc nil))
-    (do ((cs cols (cdr cs))
-         (co colls (cdr co)))
-        ((null cs) (nreverse acc))
-      (push (sql-collate-key (aref row (car cs)) (car co)) acc))))
+  "Collation-aware hash key of ROW over the key columns COLS.
+Single-column keys return the scalar value key directly (no wrapper cons);
+multi-column keys return a list."
+  (if (null (cdr cols))
+      (let ((v (aref row (car cols))))
+        (if (integerp v) v (sql-collate-key v (car colls))))
+      (let ((acc nil))
+        (do ((cs cols (cdr cs))
+             (co colls (cdr co)))
+            ((null cs) (nreverse acc))
+          (let ((v (aref row (car cs))))
+            (push (if (integerp v) v (sql-collate-key v (car co))) acc))))))
 
 (defun row-conflict-on-cols (tbl row others cols)
   "The first row of OTHERS that ROW collides with on the key columns COLS, or
@@ -1333,27 +1343,55 @@ matching SQLite 3.53.1 (the last assignment wins)."
 (defun resolve-insert-columns (tbl stmt-cols)
   "Column indices of INSERT target STMT-COLS (all columns when NIL), refusing
 unknown or duplicate target columns (shared by execution and EXPLAIN)."
-  (let ((cnames (table-col-names tbl)))
+  (let* ((cols (asql-table-columns tbl))
+         (ncols (length cols)))
     (if stmt-cols
-        (let ((seen (make-hash-table :test 'equal))
-              (out nil))
-          (dolist (cn stmt-cols)
-            (when (nth-value 1 (gethash cn seen))
-              (error 'sql-runtime-error :code "42701"
-                     :message (format nil "duplicate column name: ~A" cn)))
-            (setf (gethash cn seen) t)
-            (let ((pos (position cn cnames :test #'string=)))
-              (unless pos
-                (error 'sql-runtime-error :code "42703"
-                       :message (format nil "no such column: ~A" cn)))
-              (when (colinfo-generated-expr (aref (asql-table-columns tbl) pos))
-                (error 'sql-runtime-error :code "42000"
-                       :message (format nil "cannot INSERT into generated column \"~A\"" cn)))
-              (push pos out)))
+        (let ((out nil)
+              (use-ht (> (length stmt-cols) 16)))
+          (if use-ht
+              (let ((seen (make-hash-table :test 'equal)))
+                (dolist (cn stmt-cols)
+                  (when (nth-value 1 (gethash cn seen))
+                    (error 'sql-runtime-error :code "42701"
+                           :message (format nil "duplicate column name: ~A" cn)))
+                  (setf (gethash cn seen) t)
+                  (let ((pos nil))
+                    (dotimes (i ncols)
+                      (when (string= cn (colinfo-name (aref cols i)))
+                        (setq pos i)
+                        (return)))
+                    (unless pos
+                      (error 'sql-runtime-error :code "42703"
+                             :message (format nil "no such column: ~A" cn)))
+                    (when (colinfo-generated-expr (aref cols pos))
+                      (error 'sql-runtime-error :code "42000"
+                             :message (format nil "cannot INSERT into generated column \"~A\"" cn)))
+                    (push pos out))))
+              ;; Zero-allocation path for typical INSERT column lists (<= 16 cols).
+              (do ((rem stmt-cols (cdr rem)))
+                  ((null rem))
+                (let ((cn (car rem)))
+                  ;; Check duplicate against earlier elements BEFORE unknown check.
+                  (do ((prev stmt-cols (cdr prev)))
+                      ((eq prev rem))
+                    (when (string= cn (car prev))
+                      (error 'sql-runtime-error :code "42701"
+                             :message (format nil "duplicate column name: ~A" cn))))
+                  (let ((pos nil))
+                    (dotimes (i ncols)
+                      (when (string= cn (colinfo-name (aref cols i)))
+                        (setq pos i)
+                        (return)))
+                    (unless pos
+                      (error 'sql-runtime-error :code "42703"
+                             :message (format nil "no such column: ~A" cn)))
+                    (when (colinfo-generated-expr (aref cols pos))
+                      (error 'sql-runtime-error :code "42000"
+                             :message (format nil "cannot INSERT into generated column \"~A\"" cn)))
+                    (push pos out)))))
           (nreverse out))
-        (let ((l nil) (n (length cnames))
-              (cols (asql-table-columns tbl)))
-          (dotimes (i n (nreverse l))
+        (let ((l nil))
+          (dotimes (i ncols (nreverse l))
             ;; generated columns are excluded from the implicit column list
             (unless (colinfo-generated-expr (aref cols i)) (push i l)))))))
 
@@ -1371,6 +1409,15 @@ unknown or duplicate target columns (shared by execution and EXPLAIN)."
                               (length rexprs) nidxs))))
   t)
 
+(defun %table-has-default-or-gen-p (tbl)
+  "T when any column of TBL has a DEFAULT expression or generated-column expression."
+  (let* ((cols (asql-table-columns tbl))
+         (n (length cols)))
+    (dotimes (i n nil)
+      (let ((c (aref cols i)))
+        (when (or (colinfo-default c) (colinfo-generated-expr c))
+          (return t))))))
+
 (defun insert-candidate-rows (db stmt tbl idxs params)
   "Evaluate the VALUES / SELECT / DEFAULT VALUES source of STMT into the list of
 proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritten)."
@@ -1381,20 +1428,51 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
          (compute-generated-columns tbl row db params)
          (return-from insert-candidate-rows (list row))))
       ((stmt-insert-rows stmt)
-       (let ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
-         (dolist (rexprs (stmt-insert-rows stmt))
-           (unless (= (length rexprs) (length idxs))
-             (error 'sql-runtime-error :code "42601"
-                    :message (format nil "INSERT has ~D values for ~D columns"
-                                     (length rexprs) (length idxs))))
-           (let ((vals (eval-row-values rexprs ec))
-                 (row (make-default-row tbl db params)))
-             (do ((is idxs (cdr is))
-                  (vs vals (cdr vs)))
-                 ((null is))
-               (setf (aref row (car is)) (car vs)))
-             (compute-generated-columns tbl row db params)
-             (push row rows)))))
+       (let ((srows (stmt-insert-rows stmt))
+             (has-def-gen (%table-has-default-or-gen-p tbl)))
+         ;; Fast path: single-row literal VALUES into a table with no DEFAULT/generated cols.
+         (when (and (null (cdr srows)) (not has-def-gen))
+           (let* ((rexprs (car srows))
+                  (cols (asql-table-columns tbl))
+                  (ncols (length cols)))
+             (when (dolist (e rexprs t)
+                     (unless (lit-expr-p e) (return nil)))
+               (let ((row (make-array ncols :initial-element +sql-null+))
+                     (is idxs)
+                     (es rexprs))
+                 (do ()
+                     ((null is))
+                   (when (null es)
+                     (error 'sql-runtime-error :code "42601"
+                            :message (format nil "INSERT has ~D values for ~D columns"
+                                             (length rexprs) (length idxs))))
+                   (if (eq (lit-expr-value (car es)) :null)
+                       (setf (aref row (car is)) +sql-null+)
+                       (setf (aref row (car is)) (lit-expr-value (car es))))
+                   (setq is (cdr is) es (cdr es)))
+                 (when es
+                   (error 'sql-runtime-error :code "42601"
+                          :message (format nil "INSERT has ~D values for ~D columns"
+                                           (length rexprs) (length idxs))))
+                 (return-from insert-candidate-rows (list row))))))
+         (let ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
+           (dolist (rexprs srows)
+             (unless (= (length rexprs) (length idxs))
+               (error 'sql-runtime-error :code "42601"
+                      :message (format nil "INSERT has ~D values for ~D columns"
+                                       (length rexprs) (length idxs))))
+             (let ((vals (eval-row-values rexprs ec))
+                   (row (if has-def-gen
+                            (make-default-row tbl db params)
+                            (make-array (length (asql-table-columns tbl))
+                                        :initial-element +sql-null+))))
+               (do ((is idxs (cdr is))
+                    (vs vals (cdr vs)))
+                   ((null is))
+                 (setf (aref row (car is)) (car vs)))
+               (when has-def-gen
+                 (compute-generated-columns tbl row db params))
+               (push row rows))))))
       ((stmt-insert-query stmt)
        (multiple-value-bind (qcols qrows)
            (exec-select (stmt-insert-query stmt) db params nil)
@@ -2761,35 +2839,75 @@ without releasing the lock in between."
   (values))
 
 (defun exec-statement (db stmt params)
-  (when (and (%tier-b-query-only-p db)
-             (stmt-mutating-p stmt))
-    (error 'sql-runtime-error :code "25006"
-           :message "read-only transaction"))
-  (let* ((autocommit (not (asql-db-tx-active db)))
-         (file-backed (and (asql-db-pager db)
-                           (null (asql-db-shared db))
-                           (asql-db-lock-file db)))
-         (read-only (stmt-read-only-p stmt)))
-    ;; Fast path 1: non-file-backed read-only (:memory: / pgwire session view).
-    (when (and read-only (null file-backed))
-      (let ((res (exec-statement-1 db stmt params)))
-        (tx-log-record db stmt params)
-        (return-from exec-statement res)))
-    ;; Fast path 2: active transaction already holds :exclusive lock for DML.
-    ;; Still unwind-protect tx-lock-end in case a trigger RAISE(ROLLBACK)
-    ;; terminates the transaction inside exec-statement-1.
-    (when (and (not autocommit)
-               file-backed
-               (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt))
-               (%tx-lock-api-ready-p)
-               (eq (funcall 'tx-lock-level db) :exclusive))
-      (return-from exec-statement
-        (unwind-protect
-             (let ((res (exec-statement-1 db stmt params)))
-               (tx-log-record db stmt params)
-               res)
-          (unless (asql-db-tx-active db)
-            (funcall 'tx-lock-end db)))))
+  (let* ((read-only (stmt-read-only-p stmt)))
+    (when (and (or (not read-only) (stmt-pragma-p stmt))
+               (%tier-b-query-only-p db)
+               (stmt-mutating-p stmt))
+      (error 'sql-runtime-error :code "25006"
+             :message "read-only transaction"))
+    (let* ((autocommit (not (asql-db-tx-active db)))
+           (file-backed (and (asql-db-pager db)
+                             (null (asql-db-shared db))
+                             (asql-db-lock-file db))))
+      ;; Fast path 1: non-file-backed read-only (:memory: / pgwire session view).
+      (when (and read-only (null file-backed))
+        (let ((res (exec-statement-1 db stmt params)))
+          (when (asql-db-shared db)
+            (tx-log-record db stmt params))
+          (return-from exec-statement res)))
+      ;; Fast path 2: non-file-backed active transaction DML (:memory: / pgwire session view).
+      (when (and (not autocommit)
+                 (null file-backed)
+                 (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)))
+        (let ((res (exec-statement-1 db stmt params)))
+          (when (asql-db-shared db)
+            (tx-log-record db stmt params))
+          (return-from exec-statement res)))
+      ;; Fast path 3: active transaction already holds :exclusive lock for DML.
+      ;; Still unwind-protect tx-lock-end in case a trigger RAISE(ROLLBACK)
+      ;; terminates the transaction inside exec-statement-1.
+      (when (and (not autocommit)
+                 file-backed
+                 (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt))
+                 (%tx-lock-api-ready-p)
+                 (eq (funcall 'tx-lock-level db) :exclusive))
+        (return-from exec-statement
+          (unwind-protect
+               (let ((res (exec-statement-1 db stmt params)))
+                 (tx-log-record db stmt params)
+                 res)
+            (unless (asql-db-tx-active db)
+              (funcall 'tx-lock-end db)))))
+      ;; Fast path 4: file-backed autocommit non-PRAGMA read-only SELECT.
+      (when (and autocommit
+                 read-only
+                 file-backed
+                 (not (stmt-pragma-p stmt))
+                 (%tx-lock-api-ready-p)
+                 (null (funcall 'tx-lock-level db)))
+        (let ((lf (asql-db-lock-file db)))
+          (when (asql.storage::os-flock
+                 lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
+            (let ((fast-sh-locked t)
+                  (locked nil))
+              (return-from exec-statement
+                (unwind-protect
+                     (progn
+                       (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+                         (declare (ignore pid))
+                         (unless (= g (or (asql-db-lock-gen db) 0))
+                           (setq fast-sh-locked nil)
+                           (asql.storage::os-flock lf asql.storage::+lock-un+)
+                           (db-acquire-lock db)
+                           (setq locked t)
+                           (multiple-value-bind (g2 pid2) (db-read-lock-stamp lf)
+                             (declare (ignore pid2))
+                             (when (/= g2 (or (asql-db-lock-gen db) 0))
+                               (db-reload-from-disk db)))))
+                       (exec-statement-1 db stmt params))
+                  (when fast-sh-locked
+                    (asql.storage::os-flock lf asql.storage::+lock-un+))
+                  (when locked (db-release-lock db))))))))
     (let* ((is-pragma (stmt-pragma-p stmt))
            (pname (if is-pragma (pragma-base-name stmt) ""))
            (is-busy-pragma (and is-pragma (string= pname "busy_timeout")))
@@ -2964,7 +3082,7 @@ without releasing the lock in between."
         (when (and use-tx-lock
                    (or end-tx-lock
                        (and release-on-no-tx (not (asql-db-tx-active db)))))
-          (funcall 'tx-lock-end db))))))
+          (funcall 'tx-lock-end db)))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Session configuration (SET / SHOW / RESET)
