@@ -528,6 +528,13 @@ Returns 0 on missing/short/unreadable lock file, matching DB-READ-LOCK-STAMP."
           (declare (ignore pid))
           g))))
 
+(defvar *cached-pid* nil
+  "Lazily cached OS PID for lock-stamp writes.")
+
+(defun %cached-os-pid ()
+  (or *cached-pid*
+      (setq *cached-pid* (asql.storage::os-getpid))))
+
 (defun db-write-lock-stamp (lf gen pid)
   "Write (gen writer-pid) into the first 16 bytes of lock file LF.
 Signals IO-ERROR if the write fails or is short, so other handles can never
@@ -796,7 +803,7 @@ process-global caches so closed or reloaded databases can be garbage collected."
                    (when (and held flushed lf)
                      (multiple-value-bind (g pid) (db-read-lock-stamp lf)
                        (declare (ignore pid))
-                       (db-write-lock-stamp lf (1+ g) (asql.storage::os-getpid)))))))
+                       (db-write-lock-stamp lf (1+ g) (%cached-os-pid)))))))
           (when (fboundp '%clear-heap-snaps)
             (funcall '%clear-heap-snaps (asql-db-pager db)))
           (if stale
@@ -815,6 +822,8 @@ process-global caches so closed or reloaded databases can be garbage collected."
     (when (asql-db-exclusive-held db)
       (db-release-exclusive-hold db))
     (when (asql-db-lock-file db)
+      (when (fboundp 'tx-lock-release-cached-wlock)
+        (ignore-errors (funcall 'tx-lock-release-cached-wlock db)))
       #+arterial (%release-lock-stamp-mmap db)
       (ignore-errors (asql.storage::os-close (asql-db-lock-file db)))
       (setf (asql-db-lock-file db) nil))
@@ -3309,23 +3318,6 @@ without releasing the lock in between."
         (funcall 'tx-lock-end db))))
   (values))
 
-(defun %db-bump-lock-gen (db)
-  "Increment DB's on-disk lock-stamp generation and mirror it in memory."
-  (let ((lf (asql-db-lock-file db)))
-    (when lf
-      (multiple-value-bind (g pid) (db-read-lock-stamp lf)
-        (declare (ignore pid))
-        (let ((ng (1+ g)))
-          (db-write-lock-stamp lf ng (asql.storage::os-getpid))
-          (setf (asql-db-lock-gen db) ng)))))
-  (values))
-
-(defvar *sh-flock-contention* (list :sh-flock-contention)
-  "Sentinel returned by %EXEC-NORMAL-SH-READ on non-blocking flock contention.")
-
-#+arterial
-(defparameter *lock-sh-nb-op* (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
-
 #+arterial
 (defvar *libc-sym-mmap* nil)
 #+arterial
@@ -3374,6 +3366,50 @@ reads on Arterial.  Call only after a pread has confirmed FD holds >= 16 bytes."
           (arterial:foreign-call *libc-sym-munmap* :int :pointer ptr :long 4096))))
     (setf (asql-db-lock-stamp-ptr db) nil))
   (values))
+
+(defun %db-read-lock-gen-fast (db lf)
+  "Read lock generation from LF, using DB's MAP_SHARED mmap on Arterial when available."
+  (if (null lf)
+      0
+      (progn
+        #+arterial
+        (let ((mptr (asql-db-lock-stamp-ptr db)))
+          (when (and mptr (not (eq mptr :disabled)))
+            (return-from %db-read-lock-gen-fast
+              (arterial:foreign-ref mptr :uint64 0)))
+          (when (and (null mptr) (eq (asql.storage::os-file-backend lf) :fd))
+            (let ((fd (asql.storage::os-file-fd lf))
+                  (stage (asql.storage::os-file-stage lf))
+                  (psym asql.storage::*libc-sym-pread*))
+              (when (and (>= fd 0)
+                         stage
+                         (>= (asql.storage::os-file-stage-len lf) 16)
+                         psym)
+                (let ((r (arterial:foreign-call psym :long
+                                                :int fd :pointer stage
+                                                :long 16 :long 0)))
+                  (return-from %db-read-lock-gen-fast
+                    (if (< r 16)
+                        0
+                        (progn
+                          (%ensure-lock-stamp-mmap db fd)
+                          (arterial:foreign-ref stage :uint64 0)))))))))
+        (db-read-lock-gen lf))))
+
+(defun %db-bump-lock-gen (db)
+  "Increment DB's on-disk lock-stamp generation and mirror it in memory."
+  (let ((lf (asql-db-lock-file db)))
+    (when lf
+      (let ((ng (1+ (%db-read-lock-gen-fast db lf))))
+        (db-write-lock-stamp lf ng (%cached-os-pid))
+        (setf (asql-db-lock-gen db) ng))))
+  (values))
+
+(defvar *sh-flock-contention* (list :sh-flock-contention)
+  "Sentinel returned by %EXEC-NORMAL-SH-READ on non-blocking flock contention.")
+
+#+arterial
+(defparameter *lock-sh-nb-op* (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
 
 (defun %exec-normal-sh-read (db lf stmt params &optional select-p)
   "Execute read-only STMT under a non-blocking shared flock on LF in NORMAL mode.
