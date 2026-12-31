@@ -1038,14 +1038,157 @@ COLIDX -1 selects the column with the most matches."
               +sql-null+
               (fts5-snippet-build text leaves ci open close ellipsis maxtok)))))))
 
+(defparameter *fts5-source-id*
+  "fts5: arterial-sql (sqlite 3.53.1 compat)"
+  "Source identifier returned by fts5_source_id(), mirroring sqlite_source_id().")
+
+(defvar *fts5-locale-magic* nil
+  "Per-process 16-byte magic header prefixed to fts5_locale() tagged blobs,
+matching SQLite 3.53.1's connection-scoped locale blob tag.")
+
+(defun fts5-locale-magic ()
+  "Return the 16-byte magic header for fts5_locale() blobs, initializing once."
+  (or *fts5-locale-magic*
+      (let ((m (make-octet-vec 16)))
+        (dotimes (i 16)
+          (setf (aref m i) (random 256)))
+        (setq *fts5-locale-magic* m))))
+
+(defun fts5-value-bytes (v)
+  "Raw UTF-8/binary byte vector for an fts5_locale() argument: NULL is empty,
+BLOB stays raw bytes, everything else is converted via SQL-TO-TEXT to UTF-8."
+  (cond ((sql-null-p v) (make-octet-vec 0))
+        ((sql-blob-p v) v)
+        (t (string-to-utf8 (sql-to-text v)))))
+
+(defun fts5-parse-strict-int (v)
+  "Parse V as a strict SQLite integer argument for fts5_get_locale(): accepts
+integers and integer-only strings with optional surrounding ASCII whitespace,
+and rejects NULL, floats, blobs, empty strings, and trailing junk."
+  (cond
+    ((integerp v) v)
+    ((stringp v)
+     (let* ((s (string-trim '(#\Space #\Tab #\Newline #\Return) v))
+            (n (length s))
+            (i 0))
+       (when (zerop n) (return-from fts5-parse-strict-int nil))
+       (when (or (char= (char s 0) #\+) (char= (char s 0) #\-))
+         (setq i 1))
+       (when (>= i n) (return-from fts5-parse-strict-int nil))
+       (do ((j i (1+ j)))
+           ((>= j n) (parse-integer s))
+         (unless (digit-char-p (char s j))
+           (return-from fts5-parse-strict-int nil)))))
+    (t nil)))
+
+(defun fts5-eval-source-id (e)
+  "fts5_source_id(): version/source identifier string."
+  (unless (null (func-expr-args e))
+    (error 'sql-runtime-error :code "42725"
+           :message "wrong number of arguments to function fts5_source_id()"))
+  *fts5-source-id*)
+
+(defun fts5-eval-fts5-ctor (e ec)
+  "fts5(X): SQLite 3.53.1 takes 1 argument and returns NULL to SQL callers
+(the pointer-binding overload is C-API only)."
+  (let ((args (func-expr-args e)))
+    (unless (= (length args) 1)
+      (error 'sql-runtime-error :code "42725"
+             :message "wrong number of arguments to function fts5()"))
+    (eval-expr (first args) ec)
+    +sql-null+))
+
+(defun fts5-eval-locale (e ec)
+  "fts5_locale(LOCALE, VALUE): matches SQLite 3.53.1.
+When LOCALE is NULL or empty, returns VALUE as TEXT (or NULL if VALUE is NULL).
+Otherwise returns a BLOB: [16-byte tag][utf8(LOCALE)][0x00][bytes(VALUE)].
+Note: FTS5 virtual-table option locale=1 remains refused with 0A000."
+  (let ((args (func-expr-args e)))
+    (unless (= (length args) 2)
+      (error 'sql-runtime-error :code "42725"
+             :message "wrong number of arguments to function fts5_locale()"))
+    (let* ((loc-val (eval-expr (first args) ec))
+           (txt-val (eval-expr (second args) ec))
+           (loc-bytes (fts5-value-bytes loc-val))
+           (loc-len (length loc-bytes)))
+      (if (zerop loc-len)
+          (if (sql-null-p txt-val)
+              +sql-null+
+              (sql-to-text txt-val))
+          (let* ((magic (fts5-locale-magic))
+                 (val-bytes (fts5-value-bytes txt-val))
+                 (val-len (length val-bytes))
+                 (out (make-octet-vec (+ 16 loc-len 1 val-len))))
+            (dotimes (i 16)
+              (setf (aref out i) (aref magic i)))
+            (dotimes (i loc-len)
+              (setf (aref out (+ 16 i)) (aref loc-bytes i)))
+            (setf (aref out (+ 16 loc-len)) 0)
+            (dotimes (i val-len)
+              (setf (aref out (+ 17 loc-len i)) (aref val-bytes i)))
+            out)))))
+
+(defun fts5-eval-get-locale (e ec)
+  "fts5_get_locale(TABLE, COLIDX): matches SQLite 3.53.1 on non-locale FTS5
+tables. Validates FTS5 table context, strict integer COLIDX, and column bounds,
+and returns NULL (since locale=1 is refused with 0A000 on CREATE VIRTUAL TABLE)."
+  (let ((args (func-expr-args e)))
+    (unless (= (length args) 2)
+      (error 'sql-runtime-error :code "42725"
+             :message "wrong number of arguments to function fts5_get_locale()"))
+    (let* ((targ (first args))
+           (tname (and (col-expr-p targ)
+                       (null (col-expr-table targ))
+                       (col-expr-name targ)))
+           (group (and tname (fts5-row-group ec tname))))
+      (unless group
+        (error 'sql-runtime-error :code "42703"
+               :message "unable to use function fts5_get_locale in the requested context"))
+      (let* ((civ (eval-expr (second args) ec))
+             (ci (fts5-parse-strict-int civ)))
+        (unless ci
+          (error 'sql-runtime-error :code "22P02"
+                 :message "non-integer argument passed to function fts5_get_locale()"))
+        (let ((ncols (length (colgroup-values group))))
+          (when (or (< ci 0) (>= ci ncols))
+            (error 'sql-runtime-error :code "22003"
+                   :message "column index out of range")))
+        +sql-null+))))
+
+(defun fts5-eval-insttoken (e ec)
+  "fts5_insttoken(X): SQLite 3.53.1 takes 1 argument and returns it unchanged
+at the SQL level (the insttoken cursor flag is C-API extension only)."
+  (let ((args (func-expr-args e)))
+    (unless (= (length args) 1)
+      (error 'sql-runtime-error :code "42725"
+             :message "wrong number of arguments to function fts5_insttoken()"))
+    (eval-expr (first args) ec)))
+
 (defun fts5-scalar-function (name e ec)
-  "Evaluate the FTS5 auxiliary function call E when NAME (the function name as
-written) is bm25/highlight/snippet.  Returns (values VALUE T) when handled and
-(values NIL NIL) otherwise, so EVAL-FUNC falls through to the ordinary scalar
+  "Evaluate FTS5 scalar/auxiliary function calls and refuse legacy FTS3/FTS4
+functions with SQLSTATE 0A000.  Returns (values VALUE T) when handled and
+(values NIL NIL) otherwise, so EVAL-FUNC falls through to ordinary scalar
 functions for every other name."
   (let ((nm (string-downcase (string name))))
     (cond
       ((string= nm "bm25") (values (fts5-eval-bm25 e ec) t))
       ((string= nm "highlight") (values (fts5-eval-highlight e ec) t))
       ((string= nm "snippet") (values (fts5-eval-snippet e ec) t))
+      ((string= nm "fts5_source_id") (values (fts5-eval-source-id e) t))
+      ((string= nm "fts5") (values (fts5-eval-fts5-ctor e ec) t))
+      ((string= nm "fts5_locale") (values (fts5-eval-locale e ec) t))
+      ((string= nm "fts5_get_locale") (values (fts5-eval-get-locale e ec) t))
+      ((string= nm "fts5_insttoken") (values (fts5-eval-insttoken e ec) t))
+      ((string= nm "offsets")
+       (error 'sql-unsupported-error
+              :message "offsets() is an FTS3/FTS4 function and is not supported; use FTS5 highlight() or snippet()"))
+      ((string= nm "matchinfo")
+       (error 'sql-unsupported-error
+              :message "matchinfo() is an FTS3/FTS4 function and is not supported; use FTS5 bm25()"))
+      ((string= nm "fts3_tokenizer")
+       (error 'sql-unsupported-error
+              :message "fts3_tokenizer() is an FTS3/FTS4 function and is not supported"))
+      ((string= nm "optimize")
+       (error 'sql-unsupported-error
+              :message "optimize() is an FTS3/FTS4 function and is not supported"))
       (t (values nil nil)))))
