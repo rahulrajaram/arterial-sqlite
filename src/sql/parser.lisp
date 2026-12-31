@@ -687,7 +687,10 @@ The single-bound shorthand `ROWS <bound>' means `BETWEEN <bound> AND CURRENT ROW
     (cond ((kw-p (peek) "rows") (next-tok) (setq kind :rows))
           ((kw-p (peek) "range") (next-tok) (setq kind :range))
           ((kw-p (peek) "groups") (next-tok) (setq kind :groups)))
-    (unless kind (return-from parse-frame-clause (values nil nil nil nil)))
+    (unless kind
+      (when (kw-p (peek) "exclude")
+        (syntax-err "EXCLUDE clause requires a frame specification"))
+      (return-from parse-frame-clause (values nil nil nil nil)))
     (let (start end)
       (if (accept-kw "between")
           (progn
@@ -792,10 +795,27 @@ inheritance and override rules and returning a fresh resolved WINDOW-SPEC."
      :base-name nil
      :paren-p nil)))
 
+(defun reject-nested-window-exprs (spec)
+  "Refuse any window call embedded inside SPEC's PARTITION BY, ORDER BY, or
+frame-bound offset expressions before SPEC is stored or inlined."
+  (flet ((check-expr (e)
+           (when e
+             (walk-expr (lambda (y)
+                          (when (and (func-expr-p y) (func-expr-over y))
+                            (error 'sql-runtime-error :code "42803"
+                                   :message "misuse of window function: nested window call")))
+                        e))))
+    (dolist (e (window-spec-partition spec)) (check-expr e))
+    (dolist (oi (window-spec-order-by spec)) (check-expr (order-item-expr oi)))
+    (let ((sb (window-spec-start spec))
+          (eb (window-spec-end spec)))
+      (when sb (check-expr (window-bound-expr sb)))
+      (when eb (check-expr (window-bound-expr eb))))))
+
 (defun resolve-named-windows (columns windows)
   "Resolve every named window definition in WINDOWS (validating duplicates,
-circular/forward/unknown references, and override conflicts) and inline every
-named window reference in COLUMNS' expressions."
+nested window calls, circular/forward/unknown references, and override
+conflicts) and inline every named window reference in COLUMNS' expressions."
   (let ((all-names (mapcar #'car windows))
         (resolved nil))
     (dolist (entry windows)
@@ -804,6 +824,7 @@ named window reference in COLUMNS' expressions."
         (when (assoc name resolved :test #'string-equal)
           (error 'sql-syntax-error
                  :message (format nil "window ~A is already defined" name)))
+        (reject-nested-window-exprs spec)
         (let ((base-name (window-spec-base-name spec)))
           (if base-name
               (let ((pair (assoc base-name resolved :test #'string-equal)))
