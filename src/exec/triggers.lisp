@@ -181,7 +181,8 @@ table, main view."
        (let ((tvw (db-lookup-view db "temp" bare)))
          (if tvw
              (values :view tvw)
-             (let ((ttbl (find-table-for-query db name)))
+             (let ((ttbl (and (asql-db-temp-tables db)
+                              (gethash bare (asql-db-temp-tables db)))))
                (if ttbl (values :table ttbl) (values nil nil))))))
       ((null schema)
        (let ((ttbl (and (asql-db-temp-tables db)
@@ -993,10 +994,10 @@ per inserted row with autoincrement values already assigned."
                (fire-trigger-phase db tkey :after :update setcols params
                                    r newrow)))))
        (when (> count 0)
-         (when (fboundp 'sort-without-rowid-rows)
-           (funcall 'sort-without-rowid-rows tbl))
          #| Wave-7 merge: pass :update once p1-w7-exec-core extends fk-enforce-parent-change with (&optional params (event :delete)). |#
          (fk-enforce-parent-change db tname orig (asql-table-rows tbl) params)
+         (when (fboundp 'sort-without-rowid-rows)
+           (funcall 'sort-without-rowid-rows tbl))
          (db-mark-table-dirty db tname))
        (let ((changed (nreverse changed)))
          (if rplan
