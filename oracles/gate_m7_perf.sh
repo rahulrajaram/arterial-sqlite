@@ -40,16 +40,21 @@ code = f'''
 '''
 env = os.environ.copy()
 env.pop("ASQL_MODE", None)
-r = subprocess.run([arterial, "eval", "-p", code], env=env, capture_output=True, text=True, timeout=45)
-if os.path.exists("/tmp/asql-m7-probe.db"):
-    os.remove("/tmp/asql-m7-probe.db")
-assert r.returncode == 0, f"inproc failed rc={r.returncode}\nstdout={r.stdout}\nstderr={r.stderr}"
-line = next((l for l in r.stdout.splitlines() if l.startswith("M7_INPROC ")), None)
-assert line, f"missing M7_INPROC line:\n{r.stdout}"
-parts = dict(kv.split("=") for kv in line.split()[1:])
-utf8_ms = float(parts["utf8"])
-pt_inproc_ms = float(parts["pt200"])
-join_ms = float(parts["join1"])
+utf8_samples, pt_samples, join_samples = [], [], []
+for _ in range(3):
+    r = subprocess.run([arterial, "eval", "-p", code], env=env, capture_output=True, text=True, timeout=45)
+    if os.path.exists("/tmp/asql-m7-probe.db"):
+        os.remove("/tmp/asql-m7-probe.db")
+    assert r.returncode == 0, f"inproc failed rc={r.returncode}\nstdout={r.stdout}\nstderr={r.stderr}"
+    line = next((l for l in r.stdout.splitlines() if l.startswith("M7_INPROC ")), None)
+    assert line, f"missing M7_INPROC line:\n{r.stdout}"
+    parts = dict(kv.split("=") for kv in line.split()[1:])
+    utf8_samples.append(float(parts["utf8"]))
+    pt_samples.append(float(parts["pt200"]))
+    join_samples.append(float(parts["join1"]))
+utf8_ms = sorted(utf8_samples)[1]
+pt_inproc_ms = sorted(pt_samples)[1]
+join_ms = sorted(join_samples)[1]
 
 # 2. In-memory SLT pipe benchmark (tests buffered SLT reader/writer + index lookup)
 c = SltClient(cl="arterial", repo=repo, db_path=":memory:", buf_pages=256)
