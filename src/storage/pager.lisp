@@ -231,7 +231,44 @@
   staging                               ; NIL = write-through; hash = current-tx WAL staging
   committed-staging                     ; hash = committed-but-uncheckpointed WAL images
   (disk-n-pages 0)                      ; high-water mark of pages known to exist on disk
-  cmp-buf)                              ; reusable 4 KiB scratch buffer for disk comparisons
+  cmp-buf                               ; reusable 4 KiB scratch buffer for disk comparisons
+  (dirty-since-commit-pid nil)          ; NIL, single integer pid, or :MANY
+  (dirty-since-commit nil)              ; hash-table of pids flushed since last commit (when :MANY)
+  (staging-last-pid nil)                ; single-entry cache for pg-staging (NIL if unset/stale)
+  (staging-last-img nil))               ; image corresponding to staging-last-pid
+
+(defun %pager-mark-dirty-since-commit (p pid)
+  (let ((dp (pg-dirty-since-commit-pid p)))
+    (cond
+      ((null dp)
+       (setf (pg-dirty-since-commit-pid p) pid))
+      ((eql dp pid) nil)
+      ((eq dp :many)
+       (setf (gethash pid (pg-dirty-since-commit p)) t))
+      (t
+       (let ((ht (or (pg-dirty-since-commit p)
+                     (setf (pg-dirty-since-commit p) (make-hash-table :test 'eql)))))
+         (setf (gethash dp ht) t
+               (gethash pid ht) t
+               (pg-dirty-since-commit-pid p) :many))))))
+
+(defun %pager-dirty-since-commit-p (p pid)
+  (let ((dp (pg-dirty-since-commit-pid p)))
+    (cond
+      ((null dp) nil)
+      ((eq dp :many)
+       (let ((ht (pg-dirty-since-commit p)))
+         (and ht (gethash pid ht) t)))
+      (t (eql dp pid)))))
+
+(defun %pager-clear-dirty-since-commit (p)
+  (let ((dp (pg-dirty-since-commit-pid p)))
+    (when (eq dp :many)
+      (let ((ht (pg-dirty-since-commit p)))
+        (when ht (clrhash ht))))
+    (setf (pg-dirty-since-commit-pid p) nil
+          (pg-staging-last-pid p) nil
+          (pg-staging-last-img p) nil)))
 
 (defun %magic-ok-p (buf)
   (dotimes (i 8 t)
@@ -256,7 +293,10 @@
       (if tab
           ;; BUF is freshly allocated by %META-IMAGE and unshared, so stage it
           ;; directly without allocating and copying a second 4 KiB vector.
-          (setf (gethash 0 tab) buf)
+          (progn
+            (setf (gethash 0 tab) buf)
+            (setf (pg-staging-last-pid p) nil
+                  (pg-staging-last-img p) nil))
           (progn
             (os-pwrite (pg-file p) buf 0 +page-size+)
             (when (zerop (pg-disk-n-pages p))
@@ -418,6 +458,7 @@
   "Back to write-through (used once the last commit has been checkpointed)."
   (setf (pg-staging p) nil
         (pg-committed-staging p) nil)
+  (%pager-clear-dirty-since-commit p)
   p)
 
 (defun pager-stage-page (p pid data)
@@ -433,13 +474,20 @@
               (t
                (setq copy (make-octet-vec +page-size+))
                (%copy-octets copy 0 data 0 n)
-               (setf (gethash pid tab) copy))))))
+               (setf (gethash pid tab) copy)))
+        (%pager-mark-dirty-since-commit p pid)
+        (if (eql (hash-table-count tab) 1)
+            (setf (pg-staging-last-pid p) pid
+                  (pg-staging-last-img p) copy)
+            (setf (pg-staging-last-pid p) nil
+                  (pg-staging-last-img p) nil)))))
   pid)
 
 (defun pager-clear-pending (p)
   "Forget every uncommitted staged page image."
   (when (pg-staging p)
     (clrhash (pg-staging p)))
+  (%pager-clear-dirty-since-commit p)
   p)
 
 (defun pager-clear-all-pending (p)
@@ -448,6 +496,7 @@
     (clrhash (pg-staging p)))
   (when (pg-committed-staging p)
     (clrhash (pg-committed-staging p)))
+  (%pager-clear-dirty-since-commit p)
   p)
 
 (defun pager-commit-staging (p)
@@ -455,10 +504,14 @@
   (let ((tab (pg-staging p))
         (ctab (pg-committed-staging p)))
     (when (and tab ctab (> (hash-table-count tab) 0))
-      (maphash (lambda (pid img)
-                 (setf (gethash pid ctab) img))
-               tab)
+      (let ((lpid (pg-staging-last-pid p)))
+        (if (and lpid (eql (hash-table-count tab) 1))
+            (setf (gethash lpid ctab) (pg-staging-last-img p))
+            (maphash (lambda (pid img)
+                       (setf (gethash pid ctab) img))
+                     tab)))
       (clrhash tab)))
+  (%pager-clear-dirty-since-commit p)
   p)
 
 (defun pager-has-pending-p (p)
@@ -556,6 +609,15 @@
   "Forget the staged image of page PID: it adds nothing to the data file."
   (let ((tab (pg-staging p)))
     (when tab (remhash pid tab)))
+  (when (eql (pg-staging-last-pid p) pid)
+    (setf (pg-staging-last-pid p) nil
+          (pg-staging-last-img p) nil))
+  (let ((dp (pg-dirty-since-commit-pid p)))
+    (cond ((eql dp pid)
+           (setf (pg-dirty-since-commit-pid p) nil))
+          ((eq dp :many)
+           (let ((ht (pg-dirty-since-commit p)))
+             (when ht (remhash pid ht))))))
   pid)
 
 (defun pager-changed-pages (p)
@@ -643,9 +705,14 @@ high-water mark (PG-DISK-N-PAGES)."
     (let ((ctab (pg-committed-staging p))
           (disk-n (pg-disk-n-pages p)))
       (when (= (hash-table-count tab) 1)
-        (let ((only-pid nil)
-              (only-new nil))
-          (maphash (lambda (k v) (setq only-pid k only-new v)) tab)
+        (let ((only-pid (pg-staging-last-pid p))
+              (only-new (pg-staging-last-img p)))
+          (unless only-pid
+            (maphash (lambda (k v) (setq only-pid k only-new v)) tab))
+          ;; Fast path: frames flushed via %pager-flush-frame/pager-stage-page
+          ;; since the last commit are known dirty — skip the 4 KiB memcmp/pread.
+          (when (%pager-dirty-since-commit-p p only-pid)
+            (return-from pager-changed-after-images (list (cons only-pid only-new))))
           (let* ((cimg (and ctab (gethash only-pid ctab)))
                  (same (cond
                          (cimg (page-image-equal-p cimg only-new))
@@ -653,6 +720,9 @@ high-water mark (PG-DISK-N-PAGES)."
                          (t (%pager-cmp-disk-equal-p p only-pid only-new)))))
             (if same
                 (progn (remhash only-pid tab)
+                       (when (eql (pg-staging-last-pid p) only-pid)
+                         (setf (pg-staging-last-pid p) nil
+                               (pg-staging-last-img p) nil))
                        (return-from pager-changed-after-images nil))
                 (return-from pager-changed-after-images (list (cons only-pid only-new)))))))
       (let ((ids nil)
@@ -660,11 +730,13 @@ high-water mark (PG-DISK-N-PAGES)."
         (maphash (lambda (k v) (declare (ignore v)) (push k ids)) tab)
         (dolist (pid (sort ids #'<) (nreverse out))
           (let* ((new (gethash pid tab))
-                 (cimg (and ctab (gethash pid ctab)))
-                 (same (cond
-                         (cimg (page-image-equal-p cimg new))
-                         ((>= pid disk-n) (%page-all-zero-p new))
-                         (t (%pager-cmp-disk-equal-p p pid new)))))
+                 (same (if (%pager-dirty-since-commit-p p pid)
+                           nil
+                           (let ((cimg (and ctab (gethash pid ctab))))
+                             (cond
+                               (cimg (page-image-equal-p cimg new))
+                               ((>= pid disk-n) (%page-all-zero-p new))
+                               (t (%pager-cmp-disk-equal-p p pid new)))))))
             (if same
                 (remhash pid tab)
                 (push (cons pid new) out))))))))
@@ -845,6 +917,7 @@ Used when reloading a database after another process committed."
   (when p
     (setf (pg-staging p) nil
           (pg-committed-staging p) nil)
+    (%pager-clear-dirty-since-commit p)
     (when (pg-file p)
       (ignore-errors (os-close (pg-file p)))
       (setf (pg-file p) nil))
