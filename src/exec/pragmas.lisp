@@ -241,6 +241,8 @@ Stored separately from ASQL-DB-SETTINGS so SHOW/RESET ALL cannot disturb it.")
   (remhash db *pragma-temp-store*)
   (when (fboundp 'clear-db-tier-b-settings)
     (funcall 'clear-db-tier-b-settings db))
+  (when (fboundp 'attach-clear-db-state)
+    (funcall 'attach-clear-db-state db))
   (values))
 
 (export 'pragma-clear-db-state)
@@ -660,8 +662,7 @@ engine can honour are accepted; anything else is refused loudly."
                (seq 1))
            (when (asql-db-attached db)
              (maphash (lambda (k v)
-                        (declare (ignore v))
-                        (push (list seq k "") rows)
+                        (push (list seq k (or (attached-schema-path v) "")) rows)
                         (incf seq))
                       (asql-db-attached db)))
            (make-exec-result :columns '("seq" "name" "file")
@@ -959,8 +960,10 @@ Bare REINDEX touches the main schema only; an attached schema is addressed as
   (make-exec-result :command-p t :tag "REINDEX"))
 
 (defun exec-attach (db stmt params)
-  "ATTACH [DATABASE] ':memory:' AS name: register one attached schema.
-Schema names are case-insensitive; `main' and `temp' are always in use."
+  "ATTACH [DATABASE] target AS name: delegates to EXEC-ATTACH-IMPL when loaded;
+otherwise falls back to `:memory:'-only attach."
+  (when (fboundp 'exec-attach-impl)
+    (return-from exec-attach (funcall 'exec-attach-impl db stmt params)))
   (let* ((raw-name (asql.sql::stmt-attach-name stmt))
          (name (string-downcase raw-name))
          (target (eval-expr (asql.sql::stmt-attach-target stmt)
@@ -987,12 +990,18 @@ Schema names are case-insensitive; `main' and `temp' are always in use."
          (make-exec-result :command-p t :tag "ATTACH"))))))
 
 (defun exec-detach (db stmt)
-  "DETACH [DATABASE] name: drop an attached schema and everything in it."
+  "DETACH [DATABASE] name: delegates to EXEC-DETACH-IMPL when loaded;
+otherwise drops an attached schema and everything in it."
+  (when (fboundp 'exec-detach-impl)
+    (return-from exec-detach (funcall 'exec-detach-impl db stmt)))
   (let* ((raw-name (asql.sql::stmt-detach-name stmt))
          (name (string-downcase raw-name)))
     (when (asql-db-tx-active db)
       (error 'sql-runtime-error :code "25001"
              :message "cannot DETACH database within transaction"))
+    (when (member name '("main" "temp") :test #'string=)
+      (error 'sql-runtime-error :code "HY000"
+             :message (format nil "cannot detach database ~A" raw-name)))
     (unless (attached-schema db name)
       (error 'sql-runtime-error :code "HY000"
              :message (format nil "no such database: ~A" raw-name)))
