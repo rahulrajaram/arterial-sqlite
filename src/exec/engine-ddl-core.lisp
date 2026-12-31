@@ -389,6 +389,7 @@ Restores all table rows if any constraint fails."
        (drop-triggers-for-table (asql-db-temp-triggers db) name)
        (fts5-drop-table db name)
        (%invalidate-index-flags-cache)
+       (clrhash *prepared-insert-cache*)
        (make-exec-result :command-p t :tag "DROP TABLE"))
       ((find-table db name)
        (fk-enforce-drop-table db key (find-table db name))
@@ -564,8 +565,177 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
 
 (defvar *insert-0-0-tag* "INSERT 0 0")
 (defvar *insert-0-1-tag* "INSERT 0 1")
+(defvar *insert-0-1-result* (make-exec-result :command-p t :tag *insert-0-1-tag*))
 (defvar *select-0-tag* "SELECT 0")
 (defvar *select-1-tag* "SELECT 1")
+
+(defvar *prepared-insert-cache* (make-hash-table :test 'eq)
+  "Bounded cache mapping a single-row prepared INSERT stmt (EQ identity) to a
+plan vector when all columns are simple $1..$N params, single-column INTEGER
+PK (no AUTOINCREMENT/UNIQUE extras/NOT NULL/CHECK/DEFAULT/generated/STRICT/
+WITHOUT ROWID/unique or expression indexes).
+  0: tbl       (asql-table struct, EQ checked)
+  1: cols      (column vector, EQ checked; ALTER TABLE replaces it)
+  2: ih        (db-indexes hash table, EQ checked)
+  3: idx-gen   (*index-flags-gen* value checked)
+  4: icount    (hash-table-count of ih checked)
+  5: ncols     (column count 1..4)
+  6: pk-col    (single INTEGER PRIMARY KEY column index)
+  7: affs      (affinity vector from %cached-table-col-meta)")
+
+(defun %val-matches-aff-fast-p (v aff)
+  (or (eq aff :blob)
+      (and (integerp v) (or (eq aff :integer) (eq aff :numeric)))
+      (and (stringp v) (eq aff :text))
+      (and (floatp v) (eq aff :real))))
+
+(defun %try-build-prepared-insert-plan (db stmt tbl cols)
+  "Build and cache a fast-path plan for simple single-row $1..$N INSERT into a
+single-column INTEGER PRIMARY KEY table, or return NIL if not eligible."
+  (let* ((srows (stmt-insert-rows stmt))
+         (or-clause (stmt-insert-or-clause stmt)))
+    (when (and srows (null (cdr srows))
+               (not (stmt-insert-default-values stmt))
+               (or (null or-clause) (eq or-clause :abort))
+               (null (stmt-insert-upsert-action stmt))
+               (null (stmt-insert-returning stmt))
+               (not (asql-table-strict tbl))
+               (not (asql-table-without-rowid tbl)))
+      (let* ((ncols (length cols))
+             (rexprs (car srows)))
+        (when (and (>= ncols 1) (<= ncols 4) (= (length rexprs) ncols))
+          (let* ((meta (%cached-table-col-meta cols))
+                 (affs (svref meta 0))
+                 (any-nn (svref meta 1))
+                 (has-chk (svref meta 2))
+                 (has-dg (svref meta 3)))
+            (when (and (not has-chk) (not has-dg))
+              (multiple-value-bind (auto-idx pk-idx) (%table-rowid-col-info tbl)
+                (when (and (null auto-idx) pk-idx)
+                  ;; Allow NOT NULL on pk-col (guaranteed integerp in fast path),
+                  ;; reject NOT NULL on any other column.
+                  (let ((other-nn nil))
+                    (when any-nn
+                      (dotimes (i ncols)
+                        (when (and (/= i pk-idx) (colinfo-not-null (aref cols i)))
+                          (setq other-nn t)
+                          (return))))
+                    (when (not other-nn)
+                      (let ((idxs (resolve-insert-columns tbl (stmt-insert-columns stmt)))
+                            (ok t)
+                            (k 0))
+                        ;; Require identity column order 0..ncols-1 and params $1..$ncols.
+                        (do ((is idxs (cdr is))
+                             (es rexprs (cdr es)))
+                            ((null is) (when es (setq ok nil)))
+                          (when (or (null es)
+                                    (/= (car is) k)
+                                    (not (param-expr-p (car es)))
+                                    (not (eql (param-expr-index (car es)) (1+ k))))
+                            (setq ok nil)
+                            (return))
+                          (incf k))
+                        (when (and ok (= k ncols))
+                          (let ((ucs (unique-constraint-columns tbl)))
+                            (when (and ucs (null (cdr ucs))
+                                       (consp (car ucs)) (null (cdar ucs))
+                                       (= (caar ucs) pk-idx))
+                              (multiple-value-bind (has-uniq-ix has-expr-ix)
+                                  (%table-has-unique-or-expr-index-p db tbl)
+                                (when (and (not has-uniq-ix) (not has-expr-ix))
+                                  (let* ((ih (asql-db-indexes db))
+                                         (icount (if ih (hash-table-count ih) 0))
+                                         (plan (make-array 8)))
+                                    (setf (aref plan 0) tbl
+                                          (aref plan 1) cols
+                                          (aref plan 2) ih
+                                          (aref plan 3) *index-flags-gen*
+                                          (aref plan 4) icount
+                                          (aref plan 5) ncols
+                                          (aref plan 6) pk-idx
+                                          (aref plan 7) affs)
+                                    (when (>= (hash-table-count *prepared-insert-cache*) 1024)
+                                      (clrhash *prepared-insert-cache*))
+                                    (setf (gethash stmt *prepared-insert-cache*) plan)
+                                    plan))))))))))))))))))
+
+(defun %exec-prepared-insert-fast (db plan tbl name params)
+  "Execute a cached single-row $1..$N INSERT with zero closure/list/struct
+overhead.  Returns *INSERT-0-1-RESULT* on success, or NIL to fall back to the
+general EXEC-INSERT path without mutating TBL."
+  (let* ((ncols (svref plan 5))
+         (pk-col (svref plan 6))
+         (affs (svref plan 7)))
+    (when (and params (>= (length params) ncols))
+      (let ((pk-val (aref params pk-col)))
+        (when (integerp pk-val)
+          (let ((aff-ok nil)
+                (v0 nil) (v1 nil) (v2 nil) (v3 nil))
+            (cond
+              ((= ncols 3)
+               (setq v0 (aref params 0) v1 (aref params 1) v2 (aref params 2))
+               (setq aff-ok (and (%val-matches-aff-fast-p v0 (aref affs 0))
+                                 (%val-matches-aff-fast-p v1 (aref affs 1))
+                                 (%val-matches-aff-fast-p v2 (aref affs 2)))))
+              ((= ncols 2)
+               (setq v0 (aref params 0) v1 (aref params 1))
+               (setq aff-ok (and (%val-matches-aff-fast-p v0 (aref affs 0))
+                                 (%val-matches-aff-fast-p v1 (aref affs 1)))))
+              ((= ncols 1)
+               (setq v0 (aref params 0))
+               (setq aff-ok (%val-matches-aff-fast-p v0 (aref affs 0))))
+              ((= ncols 4)
+               (setq v0 (aref params 0) v1 (aref params 1)
+                     v2 (aref params 2) v3 (aref params 3))
+               (setq aff-ok (and (%val-matches-aff-fast-p v0 (aref affs 0))
+                                 (%val-matches-aff-fast-p v1 (aref affs 1))
+                                 (%val-matches-aff-fast-p v2 (aref affs 2))
+                                 (%val-matches-aff-fast-p v3 (aref affs 3))))))
+            (when aff-ok
+              (let ((uc (asql-table-unique-cache tbl))
+                    (old (asql-table-rows tbl)))
+                (when (and uc old (eq (car uc) old)
+                           (consp (cdr uc)) (null (cddr uc)))
+                  (let* ((ent (cadr uc))
+                         (cs (first ent))
+                         (ht (third ent)))
+                    (when (and (consp cs) (null (cdr cs)) (= (car cs) pk-col))
+                      (when (nth-value 1 (gethash pk-val ht))
+                        (error 'sql-runtime-error :code "23505"
+                               :message (unique-violation-message tbl cs)))
+                      (let ((row (make-array ncols)))
+                        (cond
+                          ((= ncols 3)
+                           (setf (aref row 0) v0 (aref row 1) v1 (aref row 2) v2))
+                          ((= ncols 2)
+                           (setf (aref row 0) v0 (aref row 1) v1))
+                          ((= ncols 1)
+                           (setf (aref row 0) v0))
+                          ((= ncols 4)
+                           (setf (aref row 0) v0 (aref row 1) v1
+                                 (aref row 2) v2 (aref row 3) v3)))
+                        (setf (gethash pk-val ht) t)
+                        (let ((cell (cons row nil))
+                              (rt (asql-table-rows-tail tbl)))
+                          (if (and rt (eq (car rt) old))
+                              (setf (cdr (cdr rt)) cell
+                                    (cdr rt) cell)
+                              (let ((tail (last old)))
+                                (setf (cdr tail) cell
+                                      (asql-table-rows-tail tbl) (cons old cell)))))
+                        (when (asql-table-col-hash tbl)
+                          (setf (asql-table-col-hash tbl) nil))
+                        (setf (asql-db-last-insert-rowid db) pk-val)
+                        (when (or (asql-db-pager db) (asql-db-shared db))
+                          (let ((dt (asql-db-dirty-tables db)))
+                            (when (and dt (not (gethash name dt)))
+                              (setf (gethash name dt) t))
+                            (let* ((shared (asql-db-shared db))
+                                   (sht (and shared (not (db-isolated-p db))
+                                             (asql-db-dirty-tables shared))))
+                              (when (and sht (not (gethash name sht)))
+                                (setf (gethash name sht) t)))))
+                        (return-from %exec-prepared-insert-fast *insert-0-1-result*)))))))))))))
 
 (defun %insert-tag (n)
   (cond ((= n 1) *insert-0-1-tag*)
@@ -635,7 +805,25 @@ invalidate automatically.")
          (tbl (if simple-name-p
                   (gethash name (asql-db-tables db))
                   (or (find-table-for-query db name) (find-table db name)))))
-    (unless tbl
+    (let ((plan-valid-p nil))
+      ;; Ultra-fast cached path for simple single-row $1..$N prepared INSERT.
+      (when (and simple-name-p tbl
+                 (null (asql-db-foreign-keys db))
+                 (not (%db-has-fts-tables-p db))
+                 (not (%db-has-triggers-p db)))
+        (let ((plan (gethash stmt *prepared-insert-cache*)))
+          (when plan
+            (let ((ih (asql-db-indexes db)))
+              (when (and (eq tbl (svref plan 0))
+                         (eq (asql-table-columns tbl) (svref plan 1))
+                         (eq ih (svref plan 2))
+                         (= *index-flags-gen* (svref plan 3))
+                         (= (if ih (hash-table-count ih) 0) (svref plan 4)))
+                (setq plan-valid-p t)
+                (let ((fast-res (%exec-prepared-insert-fast db plan tbl name params)))
+                  (when fast-res
+                    (return-from exec-insert fast-res))))))))
+      (unless tbl
       (multiple-value-bind (schema base) (db-schema-qualifier name)
         (let ((view (db-lookup-view db schema base)))
           (when view
@@ -740,8 +928,17 @@ invalidate automatically.")
                           (returning-result plan name cnamev new-rows db params)
                         (make-exec-result :columns rcnames :rows rrows :command-p t
                                           :tag (%insert-tag nrows))))
-                    (make-exec-result :command-p t
-                                      :tag (%insert-tag nrows))))))))))
+                    (progn
+                      (when (and simple-name-p (= nrows 1)
+                                 (not plan-valid-p)
+                                 (null (asql-db-foreign-keys db))
+                                 (not has-fts-ht)
+                                 (not (%db-has-triggers-p db)))
+                        (%try-build-prepared-insert-plan db stmt tbl (asql-table-columns tbl)))
+                      (if (= nrows 1)
+                          *insert-0-1-result*
+                          (make-exec-result :command-p t
+                                            :tag (%insert-tag nrows)))))))))))))
 
 (defun %reindex-owner-info (db ih tname)
   "Resolve index hash IH and table TNAME to (values SCHEMA-KIND SCHEMA-NAME TBL)."
@@ -1580,7 +1777,10 @@ form otherwise."
                (not (%db-has-fts-tables-p db)))
       (handler-case
           (let ((res (exec-insert db stmt pv)))
-            (%record-dml-counters db stmt res)
+            (if (eq res *insert-0-1-result*)
+                (setf (asql-db-last-changes db) 1
+                      (asql-db-total-changes db) (+ (or (asql-db-total-changes db) 0) 1))
+                (%record-dml-counters db stmt res))
             (return-from exec-statement-1 res))
         (error (e)
           (when (= *trigger-depth* 0)
