@@ -75,9 +75,21 @@ parent delivers SIGKILL.  Never returns."
 (defconstant +rec-abort+ 5)
 (defconstant +rec-checkpoint+ 6)
 
+;;; Checkpoint the data file automatically once the WAL reaches this size.
+;;; Smaller commits stay durable in the fsynced WAL (1 fsync per COMMIT) and
+;;; are checkpointed lazily on threshold, explicit checkpoint, or close-db.
+(defparameter *wal-checkpoint-bytes* (* 1 1024 1024))
+
 ;;; Retire the log (truncate it back to zero) once it grows past this size and
 ;;; the data file has been checkpointed.
 (defparameter *wal-retire-bytes* (* 4 1024 1024))
+
+(defun wal-should-checkpoint-p (w)
+  "T when a commit must checkpoint immediately rather than deferring to threshold/close."
+  (or (null w)
+      (>= (wal-pos w) *wal-checkpoint-bytes*)
+      (let ((cp (crash-point-configured)))
+        (and cp (string= cp "mid-checkpoint")))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; POSIX primitives (borrowed from the storage layer's OS wrapper)
@@ -367,19 +379,16 @@ calling WAL-APPEND for each record."
 ;;;; ---------------------------------------------------------------------------
 
 (defun wal-checkpoint (w pager)
-  "Write the staged page images of PAGER to the data file (meta page last),
-make the file durable, then note the completed checkpoint in the log and
-retire the log when it has grown large.  The WAL must already be fsynced.
-
-Only changed images reach the staging table (ASQL.STORAGE::PAGER-CHANGED-PAGES
-drops every image that still matches the data file), so an unchanged page is
-never rewritten and never re-fsynced.  A commit that changed nothing does no
-data-file I/O and appends no CHECKPOINT record at all."
-  (let ((pages (asql.storage::pager-pending-pages pager))
+  "Write the staged and committed-uncheckpointed page images of PAGER to the
+data file (meta page last), make the file durable, then note the completed
+checkpoint in the log and retire the log when it has grown large.  The WAL must
+already be fsynced."
+  (let ((pages (asql.storage::pager-all-pending-pages pager))
+        (n-pages (pager-page-count pager))
         (lsn (if w (wal-lsn w) 0))
         (wrote 0))
     (dolist (pg pages)
-      (when (> (car pg) 0)
+      (when (and (> (car pg) 0) (< (car pg) n-pages))
         (asql.storage::pager-write-disk-image pager (car pg) (cdr pg))
         (incf wrote)))
     ;; deterministic fault hook: the crash lands between data pages and meta
@@ -389,15 +398,14 @@ data-file I/O and appends no CHECKPOINT record at all."
         (asql.storage::pager-write-disk-image pager 0 (cdr pg))
         (incf wrote)))
     (when (> wrote 0)
-      (asql.storage::pager-truncate-file pager
-                                         (* (pager-page-count pager) +page-size+))
+      (asql.storage::pager-truncate-file pager (* n-pages +page-size+))
       (asql.storage::pager-fsync-file pager)
       (when w
         ;; everything before this record is durable in the data file
         (wal-append w :checkpoint lsn)
         (when (> (wal-pos w) *wal-retire-bytes*)
           (wal-reset w))))
-    (asql.storage::pager-clear-pending pager))
+    (asql.storage::pager-clear-all-pending pager))
   (values))
 
 (defun wal-records-after-checkpoint (records)

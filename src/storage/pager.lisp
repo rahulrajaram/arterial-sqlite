@@ -159,7 +159,8 @@
   table                                 ; page-id -> frame
   (clock 0)
   (meta-dirty nil)
-  staging)                              ; NIL = write-through; hash = WAL write-back
+  staging                               ; NIL = write-through; hash = current-tx WAL staging
+  committed-staging)                    ; hash = committed-but-uncheckpointed WAL images
 
 (defun %magic-ok-p (buf)
   (dotimes (i 8 t)
@@ -237,7 +238,8 @@
 (defun %pager-load-frame (p f)
   (let* ((data (bframe-data f))
          (pid (bframe-page-id f))
-         (staged (and (pg-staging p) (gethash pid (pg-staging p))))
+         (staged (or (and (pg-staging p) (gethash pid (pg-staging p)))
+                     (and (pg-committed-staging p) (gethash pid (pg-committed-staging p)))))
          (n 0))
     (if staged
         (replace data staged)
@@ -319,13 +321,16 @@
   "Route every page write through the write-back staging table."
   (unless (pg-staging p)
     (setf (pg-staging p) (make-hash-table :test 'eql)))
+  (unless (pg-committed-staging p)
+    (setf (pg-committed-staging p) (make-hash-table :test 'eql)))
   p)
 
 (defun pager-wal-active-p (p) (and (pg-staging p) t))
 
 (defun pager-wal-off (p)
   "Back to write-through (used once the last commit has been checkpointed)."
-  (setf (pg-staging p) nil)
+  (setf (pg-staging p) nil
+        (pg-committed-staging p) nil)
   p)
 
 (defun pager-stage-page (p pid data)
@@ -338,18 +343,55 @@
     pid))
 
 (defun pager-clear-pending (p)
-  "Forget every staged page image (they are durable in the data file)."
+  "Forget every uncommitted staged page image."
   (when (pg-staging p)
     (clrhash (pg-staging p)))
   p)
 
+(defun pager-clear-all-pending (p)
+  "Forget every staged and committed-uncheckpointed page image (all are durable in the data file)."
+  (when (pg-staging p)
+    (clrhash (pg-staging p)))
+  (when (pg-committed-staging p)
+    (clrhash (pg-committed-staging p)))
+  p)
+
+(defun pager-commit-staging (p)
+  "Promote current-tx staged images into committed-staging (durable in WAL, not yet checkpointed)."
+  (let ((tab (pg-staging p))
+        (ctab (pg-committed-staging p)))
+    (when (and tab ctab (> (hash-table-count tab) 0))
+      (maphash (lambda (pid img)
+                 (setf (gethash pid ctab) img))
+               tab)
+      (clrhash tab)))
+  p)
+
+(defun pager-has-pending-p (p)
+  "T when any staged or committed-uncheckpointed page image awaits checkpoint."
+  (or (and (pg-staging p) (> (hash-table-count (pg-staging p)) 0))
+      (and (pg-committed-staging p) (> (hash-table-count (pg-committed-staging p)) 0))))
+
 (defun pager-pending-pages (p)
-  "The staged page images as an ascending list of (page-id . octets)."
+  "The current-tx staged page images as an ascending list of (page-id . octets)."
   (let ((tab (pg-staging p))
         (ids nil))
     (when tab
       (maphash (lambda (k v) (declare (ignore v)) (push k ids)) tab)
       (mapcar (lambda (id) (cons id (gethash id tab))) (sort ids #'<)))))
+
+(defun pager-all-pending-pages (p)
+  "All committed-uncheckpointed plus current-tx staged pages, ascending by page-id."
+  (let ((tab (pg-staging p))
+        (ctab (pg-committed-staging p))
+        (merged (make-hash-table :test 'eql))
+        (ids nil))
+    (when ctab
+      (maphash (lambda (k v) (setf (gethash k merged) v)) ctab))
+    (when tab
+      (maphash (lambda (k v) (setf (gethash k merged) v)) tab))
+    (maphash (lambda (k v) (declare (ignore v)) (push k ids)) merged)
+    (mapcar (lambda (id) (cons id (gethash id merged))) (sort ids #'<))))
 
 (defun pager-disk-image (p pid)
   "A fresh copy of page PID as it currently sits in the data file."
@@ -398,15 +440,18 @@
   pid)
 
 (defun pager-changed-pages (p)
-  "The staged page images that really differ from the data file, ascending by
-page id, as (page-id before-image after-image).  Staged images identical to the
-durable page are dropped from the staging table so that an unchanged page is
+  "The current-tx staged page images that really differ from the committed
+baseline (committed-staging when uncheckpointed, otherwise the data file),
+ascending by page id, as (page-id before-image after-image).  Staged images
+identical to the baseline are dropped from staging so an unchanged page is
 never logged, never CRC32'd and never rewritten to disk."
-  (let ((out nil))
+  (let ((out nil)
+        (ctab (pg-committed-staging p)))
     (dolist (pg (pager-pending-pages p) (nreverse out))
       (let* ((pid (car pg))
              (new (cdr pg))
-             (old (pager-disk-image p pid)))
+             (old (or (and ctab (gethash pid ctab))
+                      (pager-disk-image p pid))))
         (if (page-image-equal-p old new)
             (pager-unstage-page p pid)
             (push (list pid old new) out))))))
@@ -418,8 +463,7 @@ never logged, never CRC32'd and never rewritten to disk."
 
 (defun pager-fsync-file (p)
   (when (pg-file p)
-    (os-fsync (pg-file p))
-    (os-fdatasync (pg-file p)))
+    (os-fsync (pg-file p)))
   (values))
 
 (defun pager-drop-cache (p)
@@ -523,8 +567,7 @@ Used by whole-database snapshot persistence."
   "Flush and fsync: the durability barrier."
   (pager-flush-all p)
   (when (pg-file p)
-    (os-fsync (pg-file p))
-    (os-fdatasync (pg-file p)))
+    (os-fsync (pg-file p)))
   (values))
 
 (defun close-pager (p)

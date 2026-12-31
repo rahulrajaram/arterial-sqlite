@@ -378,7 +378,11 @@ A file-backed database replays its write-ahead log before its catalog is read."
             (asql-db-savepoints db) nil))
     (when (asql-db-pager db)
       (unwind-protect
-           (persist-db db)
+           (progn
+             (persist-db db)
+             (when (and (asql-db-wal db)
+                        (asql.storage::pager-has-pending-p (asql-db-pager db)))
+               (asql.wal::wal-checkpoint (asql-db-wal db) (asql-db-pager db))))
         (asql.storage::pager-wal-off (asql-db-pager db))
         (ignore-errors (close-pager (asql-db-pager db)))
         (ignore-errors (close-wal (asql-db-wal db)))

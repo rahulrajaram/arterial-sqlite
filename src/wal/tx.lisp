@@ -111,9 +111,12 @@ record, fsyncs nothing and writes no page."
         (wal-sync wal)))
     ;; 3. deterministic fault hook: log durable, data pages still untouched
     (crash-point "mid-flush")
-    ;; 4. checkpoint the data file behind the durable log; the staging table
-    ;;    holds changed pages only, so an unchanged page is never rewritten
-    (cond (wal (wal-checkpoint wal pager))
+    ;; 4. defer checkpointing the data file behind the durable fsynced WAL until
+    ;;    threshold, explicit checkpoint, close-db, or mid-checkpoint fault hook.
+    (cond ((and wal (not (wal-should-checkpoint-p wal)))
+           (when changed
+             (asql.storage::pager-commit-staging pager)))
+          (wal (wal-checkpoint wal pager))
           (changed (pager-sync pager)))
     txid))
 
