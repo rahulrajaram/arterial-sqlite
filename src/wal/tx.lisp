@@ -275,6 +275,131 @@ Returns the new LSN, or NIL if any precondition is not met."
           (setf (wal-lsn w) new-lsn)
           new-lsn)))))
 
+#+arterial
+(defvar *wal-multi-patch-buf* (make-octet-vec 8192))
+
+#+arterial
+(defun %wal-append-row-patches-tx (w txid patches)
+  "Compact WAL commit for multi-row same-size in-place updates:
+  (:begin txid 0 nil) (:row-patch txid pid [u16le off, u16le len, bytes])* (:commit txid 0 nil).
+PATCHES is a list of (pid patch-off patch-len buf).
+Returns the new LSN, or NIL if any precondition is not met."
+  (let ((f (wal-file w)))
+    (when (and f (asql.storage::os-fd-p f) (consp patches))
+      (let ((total-bytes (* 2 +wal-min-record-size+)))
+        (dolist (p patches)
+          (let ((patch-off (cadr p))
+                (patch-len (caddr p))
+                (buf (cadddr p)))
+            (unless (and buf patch-off patch-len
+                         (>= patch-off 0)
+                         (> patch-len 0)
+                         (<= patch-len +wal-row-patch-max-len+)
+                         (<= (+ patch-off patch-len) (length buf))
+                         (<= (+ patch-off patch-len) +page-size+))
+              (return-from %wal-append-row-patches-tx nil))
+            (incf total-bytes (+ +wal-min-record-size+ 4 patch-len))))
+        (let* ((rb (if (<= total-bytes (length *wal-multi-patch-buf*))
+                       *wal-multi-patch-buf*
+                       (make-octet-vec total-bytes)))
+               (lsn (wal-lsn w))
+               (rec-lsn (1+ lsn))
+               (off +wal-min-record-size+)
+               (pos (wal-pos w))
+               (need-end (+ pos total-bytes)))
+          ;; :begin (34B) at offset 0.
+          (%wal-write-header-into rb 0 lsn txid :begin 0 0)
+          (u32le-set rb +wal-header-size+ (%wal-crc32-s8-hdr-tail rb 0))
+          ;; :row-patch records.
+          (dolist (p patches)
+            (let* ((pid (car p))
+                   (patch-off (cadr p))
+                   (patch-len (caddr p))
+                   (buf (cadddr p))
+                   (plen (+ 4 patch-len))
+                   (pl-off (+ off +wal-header-size+))
+                   (crc-off (+ pl-off plen)))
+              (%wal-write-header-into rb off rec-lsn txid :row-patch pid plen)
+              (u16le-set rb pl-off patch-off)
+              (u16le-set rb (+ pl-off 2) patch-len)
+              (asql.storage::%copy-octets rb (+ pl-off 4) buf patch-off patch-len)
+              (let ((c (%wal-crc32-s8 #xffffffff rb off (+ +wal-header-size+ plen))))
+                (u32le-set rb crc-off (logand (logxor c #xffffffff) #xffffffff)))
+              (incf off (+ +wal-header-size+ plen +wal-crc-size+))
+              (incf rec-lsn)))
+          ;; :commit (34B) at off.
+          (%wal-write-header-into rb off rec-lsn txid :commit 0 0)
+          (u32le-set rb (+ off +wal-header-size+) (%wal-crc32-s8-hdr-tail rb off))
+          ;; One foreign write + one pwrite.
+          (let ((ptr (asql.storage::%arterial-stage f total-bytes)))
+            (arterial:foreign-write-bytes ptr rb 0 total-bytes)
+            (when (> need-end (wal-size w))
+              (%wal-ensure-prealloc w need-end))
+            (%wal-pwrite-foreign-all (asql.storage::os-file-fd f) ptr pos total-bytes))
+          (setf (wal-pos w) need-end)
+          (when (> need-end (wal-size w))
+            (setf (wal-size w) need-end))
+          (incf (wal-unsynced w) total-bytes)
+          (let ((new-lsn (1+ rec-lsn)))
+            (setf (wal-lsn w) new-lsn)
+            new-lsn))))))
+
+#+arterial
+(defun tx-commit-row-patches (tm touched-pages patches)
+  "Compact multi-row WAL commit for same-size in-place updates.
+TOUCHED-PAGES is an alist of unique (pid . buf) entries (where buf is a pinned
+4 KiB page vector containing all applied patches).  PATCHES is a list of
+(pid patch-off patch-len buf).
+Returns TXID on success, or NIL if any precondition fails (no WAL/state mutated)."
+  (when (null tm)
+    (return-from tx-commit-row-patches nil))
+  (let* ((wal (tx-manager-wal tm))
+         (pager (tx-manager-pager tm))
+         (tab (and pager (asql.storage::pg-staging pager)))
+         (ctab (and pager (asql.storage::pg-committed-staging pager))))
+    (when (or (null wal) (null pager) (null tab) (null ctab)
+              (not (zerop (hash-table-count tab)))
+              (asql.storage::pg-meta-dirty pager)
+              (null patches)
+              (null touched-pages))
+      (return-from tx-commit-row-patches nil))
+    (let ((txid (or (current-tx-id tm) (tx-allocate-id tm))))
+      (unless (%wal-append-row-patches-tx wal txid patches)
+        (return-from tx-commit-row-patches nil))
+      (wal-sync wal)
+      (crash-point "mid-flush")
+      (cond
+        ((not (wal-should-checkpoint-p wal))
+         (dolist (tp touched-pages)
+           (let ((pid (car tp))
+                 (buf (cdr tp)))
+             (unless (gethash pid ctab)
+               (let ((copy (make-octet-vec asql.storage::+page-size+)))
+                 (asql.storage::%copy-octets copy 0 buf 0 asql.storage::+page-size+)
+                 (setf (gethash pid ctab) copy)))))
+         (dolist (p patches)
+           (let* ((pid (car p))
+                  (patch-off (cadr p))
+                  (patch-len (caddr p))
+                  (buf (cadddr p))
+                  (existing (gethash pid ctab)))
+             (when existing
+               (asql.storage::%copy-octets existing patch-off buf patch-off patch-len)))))
+        (t
+         (dolist (tp touched-pages)
+           (let* ((pid (car tp))
+                  (buf (cdr tp))
+                  (copy (make-octet-vec asql.storage::+page-size+)))
+             (asql.storage::%copy-octets copy 0 buf 0 asql.storage::+page-size+)
+             (setf (gethash pid tab) copy)))
+         (wal-checkpoint wal pager)))
+      (setf (tx-manager-current tm) nil
+            (tx-manager-active tm) nil
+            (tx-manager-undo-entries tm) nil
+            (tx-manager-undo-count tm) 0
+            (tx-manager-savepoints tm) nil)
+      txid)))
+
 (defun tx-commit-single-frame (tm pid data dst &optional patch-off patch-len)
   "Zero-cons single-page WAL commit for autocommit in-place updates.
 Caller guarantees: TM has non-nil WAL and PAGER, PAGER's pg-staging is empty,

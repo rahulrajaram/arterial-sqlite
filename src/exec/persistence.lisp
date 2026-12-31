@@ -853,16 +853,27 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                               (%clear-heap-snaps pager)))
                           (return-from %persist-try-dirty-rows-fast ok))))))
                 ;; Multi-row single-table path.
-                (let ((cell-idx (cond
-                                  ((hash-table-p cell-idx-raw) cell-idx-raw)
-                                  ((eq cell-idx-raw :deferred)
-                                   (%ensure-heap-snap-cell-idx snap))
-                                  (t
-                                   (setf (hs-cell-idx snap) :deferred)
-                                   (let ((cells nil))
-                                     (dolist (e dirty-rows) (push (cdr e) cells))
-                                     (%single-pass-cell-indices snap cells)))))
-                      (patches nil))
+                (let* ((cell-idx (cond
+                                   ((hash-table-p cell-idx-raw) cell-idx-raw)
+                                   ((eq cell-idx-raw :deferred)
+                                    (%ensure-heap-snap-cell-idx snap))
+                                   (t
+                                    (setf (hs-cell-idx snap) :deferred)
+                                    (let ((cells nil))
+                                      (dolist (e dirty-rows) (push (cdr e) cells))
+                                      (%single-pass-cell-indices snap cells)))))
+                       (tm (asql-db-txm db))
+                       (wal (asql-db-wal db))
+                       (tab (asql.storage::pg-staging pager))
+                       (ctab (asql.storage::pg-committed-staging pager))
+                       (all-same-size (and #+arterial t #-arterial nil
+                                           wal tm ctab tab
+                                           (eq (asql.wal::tx-manager-wal tm) wal)
+                                           (eq (asql.wal::tx-manager-pager tm) pager)
+                                           (zerop (hash-table-count tab))
+                                           (not (asql.storage::pg-meta-dirty pager))
+                                           (asql.storage::pg-file pager)))
+                       (patches nil))
                 ;; Preflight every dirty row before mutating any page buffer.
                 (dolist (entry dirty-rows)
                   (let* ((cell (cdr entry))
@@ -872,9 +883,16 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                     (let ((r (car cell))
                           (old-r (aref rvecs idx)))
                       (unless (eq r old-r)
-                        (let ((nlen (%fast-row-encoded-length r)))
-                          (when (> nlen (aref rlens idx))
+                        (let ((nlen (%fast-row-encoded-length r))
+                              (old-len (aref rlens idx)))
+                          (when (> nlen old-len)
                             (return-from %persist-try-dirty-rows-fast nil))
+                          (when (and all-same-size
+                                     (or (not (= nlen old-len))
+                                         (<= nlen 0)
+                                         (> nlen 512)
+                                         (>= (aref rpids idx) n-pages)))
+                            (setq all-same-size nil))
                           (push (list idx r nlen) patches))))))
                 (when (null patches)
                   (return-from %persist-try-dirty-rows-fast nil))
@@ -882,9 +900,13 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                 (let ((ok nil)
                       (patch-ok nil)
                       (patched-any nil)
+                      (row-patch-committed nil)
+                      (fallback-stage nil)
                       (last-pid nil)
                       (last-frame nil)
                       (dirty-frames nil)
+                      (touched-pages nil)
+                      (row-patches nil)
                       (recyclable nil))
                   (unwind-protect
                        (progn
@@ -907,7 +929,10 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                                                          (return)))
                                                      (unless found
                                                        (setq found (asql.storage::pager-pin-frame pager pid))
-                                                       (push found dirty-frames))
+                                                       (push found dirty-frames)
+                                                       (when all-same-size
+                                                         (push (cons pid (asql.storage::bframe-data found))
+                                                               touched-pages)))
                                                      (setq last-pid pid
                                                            last-frame found)
                                                      found))))
@@ -917,32 +942,47 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                                           (error "in-place heap patch slot mismatch"))
                                         (let ((off (asql.storage::page-slot-offset buf slot)))
                                           (%fast-encode-row-into buf off new-row)
-                                          (when (< new-len old-slot-len)
-                                            (asql.storage::page-set-slot buf slot off new-len))
+                                          (if (< new-len old-slot-len)
+                                              (progn
+                                                (asql.storage::page-set-slot buf slot off new-len)
+                                                (setq all-same-size nil))
+                                              (when all-same-size
+                                                (push (list pid off new-len buf) row-patches)))
                                           (setf (asql.storage::bframe-dirty f) t
                                                 (aref rvecs idx) new-row
                                                 (aref rlens idx) new-len
                                                 patched-any t))))))
-                                (setq patch-ok t))
-                           ;; Flush each dirty frame once on success, always unpin all frames.
+                                (setq patch-ok t)
+                                #+arterial
+                                (when (and all-same-size row-patches touched-pages)
+                                  (if (asql.wal::tx-commit-row-patches tm touched-pages (nreverse row-patches))
+                                      (progn
+                                        (dolist (df dirty-frames)
+                                          (setf (asql.storage::bframe-dirty df) nil))
+                                        (setq row-patch-committed t))
+                                      (setq fallback-stage t)))
+                                (when (and patch-ok (not row-patch-committed))
+                                  (setq fallback-stage t)))
+                           ;; Flush each dirty frame once on fallback, always unpin all frames.
                            (dolist (df dirty-frames)
                              (unwind-protect
-                                  (when patch-ok
+                                  (when fallback-stage
                                     (let ((rec (%fast-stage-frame pager df)))
                                       (when rec (push rec recyclable))))
                                (asql.storage::pager-unpin-frame pager df))))
-                         (commit-tx (asql-db-txm db))
-                         (when (and patched-any (null (asql-db-wal db)))
-                           (asql.storage::pager-fsync-file pager))
-                         ;; Recycle evicted committed-staging buffers after successful commit.
-                         (when recyclable
-                           (let ((ctab (asql.storage::pg-committed-staging pager)))
-                             (dolist (rec recyclable)
-                               (let ((rpid (car rec))
-                                     (old-buf (cdr rec)))
-                                 (when (or (null ctab)
-                                           (not (eq old-buf (gethash rpid ctab))))
-                                   (%push-stage-buf old-buf))))))
+                         (unless row-patch-committed
+                           (commit-tx tm)
+                           (when (and patched-any (null wal))
+                             (asql.storage::pager-fsync-file pager))
+                           ;; Recycle evicted committed-staging buffers after successful commit.
+                           (when recyclable
+                             (let ((cur-ctab (asql.storage::pg-committed-staging pager)))
+                               (dolist (rec recyclable)
+                                 (let ((rpid (car rec))
+                                       (old-buf (cdr rec)))
+                                   (when (or (null cur-ctab)
+                                             (not (eq old-buf (gethash rpid cur-ctab))))
+                                     (%push-stage-buf old-buf)))))))
                          (setf (asql-db-persist-valid db) t)
                          (db-clear-dirty db)
                          (setq ok t))
