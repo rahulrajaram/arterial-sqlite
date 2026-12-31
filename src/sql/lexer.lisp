@@ -318,7 +318,8 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
       ((>= j len) t)
     (let ((sc (char-code (char sql (+ start j))))
           (kc (char-code (char str j))))
-      (unless (or (= sc kc) (and (>= sc 65) (<= sc 90) (= (+ sc 32) kc)))
+      (unless (or (= sc kc)
+                  (and (>= kc 97) (<= kc 122) (= (logior sc 32) kc)))
         (return nil)))))
 
 (defun %lookup-kw-slice (sql start end c0)
