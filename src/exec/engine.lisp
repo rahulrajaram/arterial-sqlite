@@ -3012,7 +3012,9 @@ the caller can fall back to TX-LOCK-ON-READ."
                              (setq locked t)
                              (when (/= (db-read-lock-gen lf) (or (asql-db-lock-gen db) 0))
                                (db-reload-from-disk db)))))
-                       (exec-statement-1 db stmt params))
+                       (if (stmt-select-p stmt)
+                           (%exec-select-fast db stmt params)
+                           (exec-statement-1 db stmt params)))
                   (when fast-sh-locked
                     (arterial:foreign-call fsym :int :int fd :int un-op))
                   (when locked (db-release-lock db)))))
@@ -3031,7 +3033,9 @@ the caller can fall back to TX-LOCK-ON-READ."
                    (setq locked t)
                    (when (/= (db-read-lock-gen lf) (or (asql-db-lock-gen db) 0))
                      (db-reload-from-disk db))))
-               (exec-statement-1 db stmt params))
+               (if (stmt-select-p stmt)
+                   (%exec-select-fast db stmt params)
+                   (exec-statement-1 db stmt params)))
           (when fast-sh-locked
             (asql.storage::os-flock lf asql.storage::+lock-un+))
           (when locked (db-release-lock db))))
@@ -3136,66 +3140,129 @@ on duplicate PK so EXEC-STATEMENT-1 resets LAST_CHANGES and signals 23505)."
                                       (return-from %exec-mem-insert-fast
                                         *insert-0-1-result*))))))))))))))))))))
 
+(defparameter *select-small-tags*
+  (vector "SELECT 0" "SELECT 1" "SELECT 2" "SELECT 3"
+          "SELECT 4" "SELECT 5" "SELECT 6" "SELECT 7"
+          "SELECT 8" "SELECT 9" "SELECT 10" "SELECT 11"
+          "SELECT 12" "SELECT 13" "SELECT 14" "SELECT 15"
+          "SELECT 16")
+  "Pre-allocated SELECT N result tags to avoid FORMAT allocation on small results.")
+
+(defun %select-tag-fast (n)
+  (if (and (>= n 0) (< n (length *select-small-tags*)))
+      (svref *select-small-tags* n)
+      (format nil "SELECT ~D" n)))
+
+(defun %exec-select-fast (db stmt params)
+  "Direct SELECT fast path when no ATTACHed databases are active.
+Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
+1/2/3-column rows, and FORMAT allocation for small result tags."
+  (let ((att (asql-db-attached db)))
+    (when (and att (> (hash-table-count att) 0))
+      (return-from %exec-select-fast (exec-statement-1 db stmt params))))
+  (let ((*current-exec-db* db)
+        (pv (cond ((null params) nil)
+                  ((vectorp params) params)
+                  (t (coerce params 'vector)))))
+    (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
+      (let ((ncols (length cols))
+            (rlist nil)
+            (nrows 0))
+        (cond
+          ((= ncols 2)
+           (dolist (r rows)
+             (incf nrows)
+             (push (list (aref r 0) (aref r 1)) rlist))
+           (make-exec-result :columns (list (aref cols 0) (aref cols 1))
+                             :rows (nreverse rlist)
+                             :command-p nil
+                             :tag (%select-tag-fast nrows)))
+          ((= ncols 1)
+           (dolist (r rows)
+             (incf nrows)
+             (push (list (aref r 0)) rlist))
+           (make-exec-result :columns (list (aref cols 0))
+                             :rows (nreverse rlist)
+                             :command-p nil
+                             :tag (%select-tag-fast nrows)))
+          ((= ncols 3)
+           (dolist (r rows)
+             (incf nrows)
+             (push (list (aref r 0) (aref r 1) (aref r 2)) rlist))
+           (make-exec-result :columns (list (aref cols 0) (aref cols 1) (aref cols 2))
+                             :rows (nreverse rlist)
+                             :command-p nil
+                             :tag (%select-tag-fast nrows)))
+          (t
+           (dolist (r rows)
+             (incf nrows)
+             (push (vec-to-list r) rlist))
+           (make-exec-result :columns (vec-to-list cols)
+                             :rows (nreverse rlist)
+                             :command-p nil
+                             :tag (%select-tag-fast nrows))))))))
+
 (defun exec-statement (db stmt params)
   (let* ((file-backed (and (asql-db-pager db)
                            (null (asql-db-shared db))
                            (asql-db-lock-file db)))
          (sh-flock-failed nil))
-    ;; Hot path A: non-file-backed SELECT skips 9-way stmt-read-only-p and query_only check.
-    (when (and (null file-backed) (stmt-select-p stmt))
-      (let ((res (exec-statement-1 db stmt params)))
-        (when (asql-db-shared db)
-          (tx-log-record db stmt params))
-        (return-from exec-statement res)))
-    ;; Hot path A2/A3: file-backed autocommit SELECT skips 9-way stmt-read-only-p,
-    ;; stmt-pragma-p, and query_only check in both EXCLUSIVE-held and NORMAL modes,
-    ;; and skips tx-lock-level hash lookup when *tx-lock-states* is empty.
-    (when (and file-backed
-               (not (asql-db-tx-active db))
-               (stmt-select-p stmt))
-      (cond
-        ((asql-db-exclusive-held db)
-         (return-from exec-statement
-           (unwind-protect
-                (exec-statement-1 db stmt params)
-             (when (eq (asql-db-locking-mode db) :normal)
-               (db-release-exclusive-hold db)))))
-        ((and (eq (asql-db-locking-mode db) :normal)
-              (%tx-lock-api-ready-p)
-              (or (not (and (boundp '*tx-lock-states*)
-                            (> (hash-table-count (symbol-value '*tx-lock-states*)) 0)))
-                  (null (funcall 'tx-lock-level db))))
-         (let ((res (%exec-normal-sh-read db file-backed stmt params)))
-           (if (eq res *sh-flock-contention*)
-               (setq sh-flock-failed t)
-               (return-from exec-statement res))))))
+    ;; Hot path A / A2 / A3: check STMT-SELECT-P once.
+    ;; Skips 9-way stmt-read-only-p, stmt-pragma-p, and query_only check;
+    ;; avoids unwind-protect when EXCLUSIVE hold is permanent (:exclusive mode);
+    ;; and skips exec-statement-1 dispatch + FORMAT tag allocation via %exec-select-fast.
+    (when (stmt-select-p stmt)
+      (when (null file-backed)
+        (let ((res (%exec-select-fast db stmt params)))
+          (when (asql-db-shared db)
+            (tx-log-record db stmt params))
+          (return-from exec-statement res)))
+      (when (not (asql-db-tx-active db))
+        (cond
+          ((asql-db-exclusive-held db)
+           (if (eq (asql-db-locking-mode db) :exclusive)
+               (return-from exec-statement (%exec-select-fast db stmt params))
+               (return-from exec-statement
+                 (unwind-protect
+                      (%exec-select-fast db stmt params)
+                   (when (eq (asql-db-locking-mode db) :normal)
+                     (db-release-exclusive-hold db))))))
+          ((and (eq (asql-db-locking-mode db) :normal)
+                (%tx-lock-api-ready-p)
+                (or (not (and (boundp '*tx-lock-states*)
+                              (> (hash-table-count (symbol-value '*tx-lock-states*)) 0)))
+                    (null (funcall 'tx-lock-level db))))
+           (let ((res (%exec-normal-sh-read db file-backed stmt params)))
+             (if (eq res *sh-flock-contention*)
+                 (setq sh-flock-failed t)
+                 (return-from exec-statement res)))))))
     ;; Hot path B: non-file-backed INSERT skips stmt-read-only-p/stmt-mutating-p.
     ;; Pure :memory: DBs (no pager, no shared) try %exec-mem-insert-fast first,
     ;; bypassing exec-statement-1 and exec-insert wrapper overhead for cached plans.
     (when (and (null file-backed) (stmt-insert-p stmt))
       (let ((pure-mem (and (null (asql-db-pager db))
-                           (null (asql-db-shared db)))))
-        (when (or (asql-db-tx-active db) pure-mem)
+                           (null (asql-db-shared db))))
+            (tx-active (asql-db-tx-active db)))
+        (when (or tx-active pure-mem)
           (when (asql-db-query-only db)
             (error 'sql-runtime-error :code "25006"
                    :message "read-only transaction"))
-          (when (and pure-mem
-                     (or (asql-db-tx-active db)
-                         (let ((tm (asql-db-txm db)))
-                           (not (and tm (asql.wal::tx-manager-active tm))))))
-            (let ((fast-res (%exec-mem-insert-fast db stmt params)))
-              (when fast-res
-                (return-from exec-statement fast-res))))
-          (when (or (asql-db-tx-active db)
-                    (and pure-mem
-                         (null (asql-db-foreign-keys db))
-                         (null (asql-db-deferred-fk-pending db))
-                         (let ((tm (asql-db-txm db)))
-                           (not (and tm (asql.wal::tx-manager-active tm))))))
-            (let ((res (exec-statement-1 db stmt params)))
-              (when (asql-db-shared db)
-                (tx-log-record db stmt params))
-              (return-from exec-statement res))))))
+          (let ((no-active-tx (or tx-active
+                                  (let ((tm (asql-db-txm db)))
+                                    (not (and tm (asql.wal::tx-manager-active tm)))))))
+            (when (and pure-mem no-active-tx)
+              (let ((fast-res (%exec-mem-insert-fast db stmt params)))
+                (when fast-res
+                  (return-from exec-statement fast-res))))
+            (when (or tx-active
+                      (and pure-mem
+                           no-active-tx
+                           (null (asql-db-foreign-keys db))
+                           (null (asql-db-deferred-fk-pending db))))
+              (let ((res (exec-statement-1 db stmt params)))
+                (when (asql-db-shared db)
+                  (tx-log-record db stmt params))
+                (return-from exec-statement res)))))))
     (let* ((read-only (stmt-read-only-p stmt)))
       (when (and (or (not read-only) (stmt-pragma-p stmt))
                  (asql-db-query-only db)
