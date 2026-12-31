@@ -27,6 +27,21 @@ as `RETURNING a + 1' (the column is named after the expression's own text)."
                      (subseq text st en))
         "")))
 
+(defun token-span-full-text (start-idx)
+  "Source text of the tokens from START-IDX through the last consumed token,
+including the characters of the final token itself.  Used to echo a declared
+DEFAULT verbatim (e.g. `0', `'x'', `CURRENT_TIMESTAMP') and a column's declared
+type name.  The lexer records each token's END offset, so the span starts at
+the end of the token preceding START-IDX and ends at the end of the last token
+consumed (*TPOS* - 1)."
+  (let* ((st (if (> start-idx 0) (token-pos (aref *tokens* (1- start-idx))) 0))
+         (end-idx (1- *tpos*))
+         (en (if (>= end-idx 0) (token-pos (aref *tokens* end-idx)) 0))
+         (text *sql-text*))
+    (if (and (stringp text) (<= 0 st en) (<= en (length text)))
+        (string-trim '(#\Space #\Tab #\Newline #\Return) (subseq text st en))
+        "")))
+
 (defun peek (&optional (k 0))
   "The token K positions ahead (clamped to the trailing :eof token)."
   (let ((idx (+ *tpos* k))
@@ -77,6 +92,15 @@ as `RETURNING a + 1' (the column is named after the expression's own text)."
 (defun parse-name-list ()
   (parse-comma-list #'parse-name))
 
+(defun parse-table-name (&optional (what "table name"))
+  "Parse an optionally schema-qualified table name.  An attached schema keeps
+its qualifier in the returned name (`aux.t'), while a plain name is returned
+unchanged."
+  (let ((name (parse-name what)))
+    (if (accept-punct ".")
+        (concatenate 'string name "." (parse-name what))
+        name)))
+
 (defun parse-expr-list ()
   (parse-comma-list #'parse-expr))
 
@@ -126,6 +150,15 @@ out of the alias position).")
         (setq more (accept-punct ",")))
       (expect-punct ")"))
     (normalize-type-name name)))
+
+(defun parse-type-name-raw ()
+  "Like PARSE-TYPE-NAME, but return the declared type's own source text (so
+PRAGMA table_info echoes what the DDL wrote, e.g. `INTEGER' or `VARCHAR(20)')
+instead of the normalized type name that CAST uses."
+  (let* ((start *tpos*)
+         (norm (parse-type-name))
+         (raw (token-span-full-text start)))
+    (if (and (stringp raw) (> (length raw) 0)) raw norm)))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Expressions (precedence climbing)
@@ -708,7 +741,7 @@ SETS is a list of (COLUMN . EXPRESSION) pairs."
   "Parse `INTO tbl [(cols)] VALUES ... | SELECT ... [ON CONFLICT ...]
 [RETURNING ...]' after the INSERT [OR ...] / REPLACE introducer."
   (expect-kw "into")
-  (let ((table (parse-name "table name"))
+  (let ((table (parse-table-name "table name"))
         (columns nil) (rows nil) (query nil)
         (target nil) (action nil) (sets nil) (uwhere nil) (returning nil))
     (when (and (punct-p (peek) "(")
@@ -756,7 +789,7 @@ SETS is a list of (COLUMN . EXPRESSION) pairs."
 
 (defun parse-update ()
   (expect-kw "update")
-  (let ((table (parse-name "table name"))
+  (let ((table (parse-table-name "table name"))
         (alias nil) (sets nil) (from nil) (where nil) (returning nil))
     (setq alias (parse-opt-alias))
     (expect-kw "set")
@@ -770,7 +803,7 @@ SETS is a list of (COLUMN . EXPRESSION) pairs."
 (defun parse-delete ()
   (expect-kw "delete")
   (expect-kw "from")
-  (let ((table (parse-name "table name"))
+  (let ((table (parse-table-name "table name"))
         (alias nil) (where nil) (returning nil))
     (setq alias (parse-opt-alias))
     (when (accept-kw "where") (setq where (parse-expr)))
@@ -828,7 +861,7 @@ have the same number of terms (checked where the rows are evaluated)."
   "Parse `REFERENCES parent [(col, ...)]'; return (parent-table . parent-columns).
 Referential actions (ON DELETE / ON UPDATE / MATCH / DEFERRABLE) are refused
 loudly instead of being silently ignored."
-  (let ((parent (parse-name "referenced table name"))
+  (let ((parent (parse-table-name "referenced table name"))
         (pcols nil))
     (when (accept-punct "(")
       (setq pcols (parse-name-list))
@@ -845,10 +878,13 @@ loudly instead of being silently ignored."
 (defun parse-col-def ()
   (let ((name (parse-name "column name"))
         (type "BLOB")
+        (type-given nil)
         (notnull nil) (pk nil) (uniq nil) (default nil)
+        (default-text nil)
         (checks nil) (refs nil))
     (when (and (name-token-p (peek)) (not (col-constraint-start-p (peek))))
-      (setq type (parse-type-name)))
+      (setq type (parse-type-name-raw)
+            type-given t))
     (do ((more t))
         ((not more))
       (cond
@@ -856,7 +892,11 @@ loudly instead of being silently ignored."
         ((accept-kw "not") (expect-kw "null") (setq notnull t))
         ((accept-kw "null") nil)
         ((accept-kw "unique") (setq uniq t))
-        ((accept-kw "default") (setq default (parse-expr)))
+        ((accept-kw "default")
+         ;; keep the DEFAULT's own source text: PRAGMA table_info echoes it
+         (let ((start *tpos*))
+           (setq default (parse-expr)
+                 default-text (token-span-full-text start))))
         ((accept-kw "constraint") (parse-name "constraint name"))
         ((accept-kw "autoincrement") (unsupported "AUTOINCREMENT is not supported"))
         ((accept-kw "check") (push (parse-check-expr) checks))
@@ -866,6 +906,10 @@ loudly instead of being silently ignored."
         (t (setq more nil))))
     (make-col-def :name name :type type :not-null (or notnull pk)
                   :primary-key pk :unique uniq :default default
+                  :default-text default-text
+                  :not-null-declared notnull
+                  :type-given type-given
+                  :pk-ordinal (if pk 1 nil)
                   :checks (nreverse checks)
                   :references (nreverse refs))))
 
@@ -875,14 +919,16 @@ loudly instead of being silently ignored."
   (first cols))
 
 (defun parse-table-constraint (mark-pk mark-unique)
-  "Parse a table level PRIMARY KEY / UNIQUE constraint; return updated marks."
+  "Parse a table level PRIMARY KEY / UNIQUE constraint; return updated marks.
+MARK-PK is the list of PRIMARY KEY column names (in key order), MARK-UNIQUE
+the single UNIQUE column name."
   (cond
     ((accept-kw "primary")
      (expect-kw "key")
      (expect-punct "(")
-     (let ((col (parse-single-key-column (parse-name-list) "PRIMARY KEY")))
+     (let ((cols (parse-name-list)))
        (expect-punct ")")
-       (values col mark-unique)))
+       (values cols mark-unique)))
     ((accept-kw "unique")
      (expect-punct "(")
      (let ((col (parse-single-key-column (parse-name-list) "UNIQUE")))
@@ -911,7 +957,7 @@ keyword; return (child-column-names parent-table parent-column-names)."
         (mark-unique nil)
         (table-checks nil)
         (table-fks nil))
-    (setq name (parse-name "table name"))
+    (setq name (parse-table-name "table name"))
     (when (accept-kw "as")
       ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
       (return-from parse-create-table
@@ -948,11 +994,22 @@ keyword; return (child-column-names parent-table parent-column-names)."
       (unsupported "table options (WITHOUT ROWID / STRICT) are not supported"))
     (setq cols (nreverse cols))
     (when mark-pk
-      (let ((col (find mark-pk cols :key #'col-def-name :test #'string=)))
-        (if col
-            (setf (col-def-primary-key col) t
-                  (col-def-not-null col) t)
-            (unsupported "PRIMARY KEY names unknown column ~A" mark-pk))))
+      (let ((seen (make-hash-table :test 'equal))
+            (ord 0))
+        (dolist (nm mark-pk)
+          (incf ord)
+          (when (nth-value 1 (gethash nm seen))
+            (error 'sql-runtime-error :code "42701"
+                   :message (format nil "duplicate column name: ~A" nm)))
+          (setf (gethash nm seen) t)
+          (let ((col (find nm cols :key #'col-def-name :test #'string=)))
+            (cond ((null col)
+                   (unsupported "PRIMARY KEY names unknown column ~A" nm))
+                  ((col-def-primary-key col)
+                   (unsupported "table ~A has more than one primary key" name))
+                  (t (setf (col-def-primary-key col) t
+                           (col-def-not-null col) t
+                           (col-def-pk-ordinal col) ord)))))))
     (when mark-unique
       (let ((col (find mark-unique cols :key #'col-def-name :test #'string=)))
         (if col
@@ -990,7 +1047,7 @@ keyword; return (child-column-names parent-table parent-column-names)."
              (name nil) (table nil) (cols nil))
          (setq name (parse-name "index name"))
          (expect-kw "on")
-         (setq table (parse-name "table name"))
+         (setq table (parse-table-name "table name"))
          (expect-punct "(")
          (setq cols (parse-comma-list #'parse-indexed-column))
          (expect-punct ")")
@@ -1006,7 +1063,7 @@ keyword; return (child-column-names parent-table parent-column-names)."
 (defun parse-alter ()
   (expect-kw "alter")
   (expect-kw "table")
-  (let ((table (parse-name "table name")))
+  (let ((table (parse-table-name "table name")))
     (cond
       ((accept-kw "add")
        (accept-kw "column")
@@ -1037,10 +1094,10 @@ keyword; return (child-column-names parent-table parent-column-names)."
   (cond
     ((accept-kw "table")
      (let ((ie (parse-if-exists)))
-       (make-stmt-drop-table :name (parse-name "table name") :if-exists ie)))
+       (make-stmt-drop-table :name (parse-table-name "table name") :if-exists ie)))
     ((accept-kw "index")
      (let ((ie (parse-if-exists)))
-       (make-stmt-drop-index :name (parse-name "index name") :if-exists ie)))
+       (make-stmt-drop-index :name (parse-table-name "index name") :if-exists ie)))
     ((kw-p (peek) "view") (unsupported "DROP VIEW is not supported"))
     ((kw-p (peek) "trigger") (unsupported "DROP TRIGGER is not supported"))
     (t (syntax-err "expected TABLE or INDEX after DROP"))))
@@ -1162,10 +1219,12 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
 ;;; "main." schema qualifier is accepted and ignored.
 
 (defun parse-pragma-name ()
+  "A pragma name, keeping any `schema.' prefix (e.g. \"aux.table_info\")."
   (let ((name (parse-name "pragma name")))
     (do ()
         ((not (accept-punct ".")))
-      (setq name (parse-name "pragma name")))
+      (setq name (concatenate 'string name "."
+                              (parse-name "pragma name"))))
     name))
 
 (defun parse-pragma-value ()
@@ -1185,10 +1244,18 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
          (cond
            ((eq kind :int) (format nil "~D" (token-val tk)))
            ((eq kind :float) (format nil "~A" (token-val tk)))
-           ((or (eq kind :ident) (eq kind :qident) (eq kind :str)
-                (eq (token-kind tk) :punct))
+           ((or (eq kind :ident) (eq kind :qident) (eq kind :str))
             (token-val tk))
            (t (syntax-err "unexpected PRAGMA value ~S" (token-val tk)))))))))
+
+(defun parse-pragma-arg ()
+  "The parenthesised PRAGMA argument: a possibly dotted object name
+(`PRAGMA table_info(aux.t)') or any other single PRAGMA value."
+  (if (and (name-token-p (peek))
+           (punct-p (peek 1) ".")
+           (name-token-p (peek 2)))
+      (parse-table-name "pragma argument")
+      (parse-pragma-value)))
 
 (defun parse-pragma ()
   (expect-kw "pragma")
@@ -1197,7 +1264,7 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
       ((accept-punct "=")
        (make-stmt-pragma :name name :value (parse-pragma-value)))
       ((accept-punct "(")
-       (let ((v (if (punct-p (peek) ")") nil (parse-pragma-value))))
+       (let ((v (if (punct-p (peek) ")") nil (parse-pragma-arg))))
          (expect-punct ")")
          (make-stmt-pragma :name name :value v)))
       (t (make-stmt-pragma :name name :value nil)))))
@@ -1246,12 +1313,80 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
   (or (kw-p tok "select") (kw-p tok "with")))
 
 ;;;; ---------------------------------------------------------------------------
+;;;; SQLite administrative statements: EXPLAIN / VACUUM / REINDEX / ATTACH
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; None of these words is a reserved keyword: each is matched only in the
+;;; statement-start position (or right after EXPLAIN), so a table, column or
+;;; alias may still be called `vacuum', `explain', and so on.
+
+(defun parse-explain ()
+  "EXPLAIN [QUERY PLAN] <statement>.  The inner statement is parsed by the real
+statement parser, so an invalid or unsupported inner statement is refused
+exactly as it would be on its own."
+  (expect-kw "explain")
+  (let ((qp nil))
+    (when (accept-kw "query")
+      (expect-kw "plan")
+      (setq qp t))
+    (cond
+      ((or (eof-p (peek)) (punct-p (peek) ";"))
+       (syntax-err "expected a statement after EXPLAIN"))
+      ((kw-p (peek) "explain")
+       (syntax-err "nested EXPLAIN is not allowed")))
+    (let ((inner (parse-statement)))
+      (unless (or (eof-p (peek)) (punct-p (peek) ";"))
+        (syntax-err "EXPLAIN takes exactly one statement"))
+      (make-stmt-explain :inner inner :query-plan qp))))
+
+(defun parse-vacuum ()
+  "VACUUM [schema] [INTO expr]."
+  (expect-kw "vacuum")
+  (let ((schema nil)
+        (into nil))
+    (cond
+      ((kw-p (peek) "into")
+       (next-tok)
+       (setq into (parse-expr)))
+      ((name-token-p (peek))
+       (setq schema (parse-name "schema name"))
+       (when (accept-kw "into")
+         (setq into (parse-expr)))))
+    (make-stmt-vacuum :schema schema :into into)))
+
+(defun parse-reindex ()
+  "REINDEX [[schema.]name]."
+  (expect-kw "reindex")
+  (cond
+    ((or (eof-p (peek)) (punct-p (peek) ";"))
+     (make-stmt-reindex))
+    ((name-token-p (peek))
+     (let ((name (parse-name "object name")))
+       (if (accept-punct ".")
+           (make-stmt-reindex :schema name :name (parse-name "object name"))
+           (make-stmt-reindex :name name))))
+    (t (syntax-err "expected an object name after REINDEX"))))
+
+(defun parse-attach ()
+  "ATTACH [DATABASE] expr AS name."
+  (expect-kw "attach")
+  (accept-kw "database")
+  (let ((target (parse-expr)))
+    (expect-kw "as")
+    (make-stmt-attach :target target :name (parse-name "database name"))))
+
+(defun parse-detach ()
+  "DETACH [DATABASE] name."
+  (expect-kw "detach")
+  (accept-kw "database")
+  (make-stmt-detach :name (parse-name "database name")))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; Statements / entry points
 ;;;; ---------------------------------------------------------------------------
 
 (defparameter *unsupported-statement-words*
-  '("vacuum" "attach" "detach" "explain" "reindex"
-    "analyze" "truncate" "grant" "revoke" "merge" "call" "prepare"
+  '("analyze" "truncate" "grant" "revoke" "merge" "call" "prepare"
     "execute" "deallocate" "copy" "do" "listen" "notify"))
 
 (defun parse-statement ()
@@ -1270,6 +1405,11 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
       ((kw-p tok "set") (parse-set))
       ((kw-p tok "show") (parse-show))
       ((kw-p tok "reset") (parse-reset))
+      ((kw-p tok "explain") (parse-explain))
+      ((kw-p tok "vacuum") (parse-vacuum))
+      ((kw-p tok "reindex") (parse-reindex))
+      ((kw-p tok "attach") (parse-attach))
+      ((kw-p tok "detach") (parse-detach))
       ((and (eq (token-kind tok) :ident)
             (member (token-val tok)
                     '("begin" "commit" "rollback" "savepoint" "release")

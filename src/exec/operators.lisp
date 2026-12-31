@@ -2324,7 +2324,8 @@ column order; an empty list means the join degenerates to a cross join."
             (schema (asql.sql::table-ref-schema ref))
             (alias (or (table-ref-alias ref) name))
             (cte (and (pg-real-schema-name-p schema) (cte-lookup name)))
-            (tbl (and (null cte) (pg-real-schema-name-p schema) (find-table db name))))
+            (tbl (and (null cte) (db-schema-visible-p db schema)
+                      (find-table db (db-qual-name schema name)))))
        (cond
          (cte
           (make-rsource :groups (list (cons alias (vec-copy (car cte))))
@@ -3223,7 +3224,8 @@ has no usable sorted index (the caller then falls back to a sequential scan)."
 (defun index-source (db ref where params)
   "An RSOURCE reading single-table REF through the value index, or NIL."
   (when (and where (table-ref-p ref) (not (cte-lookup (table-ref-name ref))))
-    (let ((tbl (find-table db (table-ref-name ref))))
+    (let ((tbl (find-table db (db-qual-name (asql.sql::table-ref-schema ref)
+                                            (table-ref-name ref)))))
       (when tbl
         (let ((alias (or (table-ref-alias ref) (table-ref-name ref))))
           (multiple-value-bind (rows found)
@@ -3356,9 +3358,9 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
     (let ((name (table-ref-name ref))
           (schema (asql.sql::table-ref-schema ref))
           (alias (or (table-ref-alias ref) (table-ref-name ref))))
-      (when (and (pg-real-schema-name-p schema)
+      (when (and (db-schema-visible-p db schema)
                  (null (cte-lookup name)))
-        (let ((tbl (find-table db name)))
+        (let ((tbl (find-table db (db-qual-name schema name))))
           (when tbl (values tbl alias)))))))
 
 (defun fused-agg-arg-clean-p (e)
