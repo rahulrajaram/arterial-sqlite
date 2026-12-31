@@ -2030,7 +2030,9 @@ form otherwise."
 (defun %catalog-vtab-sql (name ft)
   "Reconstruct CREATE VIRTUAL TABLE SQL for sqlite_schema.sql."
   (format nil "CREATE VIRTUAL TABLE ~A USING ~A(~{~A~^, ~})"
-          name (fts-table-module ft) (vec-to-list (fts-table-columns ft))))
+          (%sql-quote-ident name)
+          (%sql-quote-ident (fts-table-module ft))
+          (mapcar #'%sql-quote-ident (vec-to-list (fts-table-columns ft)))))
 
 (defun %catalog-index-sql (ix)
   "Reconstruct CREATE [UNIQUE ]INDEX SQL for sqlite_schema.sql."
