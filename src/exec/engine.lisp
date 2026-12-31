@@ -753,33 +753,34 @@ process-global caches so closed or reloaded databases can be garbage collected."
 
 (defun close-db (db)
   (when db
-    ;; an unfinished transaction is rolled back, never published
-    (when (and (asql-db-tx-active db) (asql-db-tx-snapshot db))
-      (ignore-errors (restore-snapshot db (asql-db-tx-snapshot db)))
-      (let ((tm (asql-db-txm db)))
-        (if (and tm (> (asql.wal::tx-manager-undo-count tm) 0))
-            (ignore-errors (rollback-tx tm))
-            (%db-reset-tx-manager db)))
-      ;; back at the last published state: nothing left to write out
-      (db-clear-dirty db)
-      (setf (asql-db-tx-active db) nil
-            (asql-db-tx-snapshot db) nil
-            (asql-db-savepoints db) nil))
-    ;; Release any cross-process tx locks BEFORE acquiring close-db's lock
-    ;; and BEFORE closing lock-file.  If we already retain an exclusive hold,
-    ;; drop any lingering *tx-lock-states*/.wlock WITHOUT unlocking <db>.lock
-    ;; so the flush below stays protected by LOCK_EX.
-    (if (asql-db-exclusive-held db)
-        (%drop-tx-lock-without-unlock db)
-        (when (fboundp 'tx-lock-end)
-          (ignore-errors (funcall 'tx-lock-end db))))
-    (close-attached-dbs db)
-    (when (asql-db-pager db)
-      (let ((lf (asql-db-lock-file db))
-            (held nil)
-            (stale nil))
-        (unwind-protect
-             (progn
+    (let ((lf nil)
+          (held nil)
+          (stale nil))
+      (unwind-protect
+           (progn
+             ;; an unfinished transaction is rolled back, never published
+             (when (and (asql-db-tx-active db) (asql-db-tx-snapshot db))
+               (ignore-errors (restore-snapshot db (asql-db-tx-snapshot db)))
+               (let ((tm (asql-db-txm db)))
+                 (if (and tm (> (asql.wal::tx-manager-undo-count tm) 0))
+                     (ignore-errors (rollback-tx tm))
+                     (%db-reset-tx-manager db)))
+               ;; back at the last published state: nothing left to write out
+               (db-clear-dirty db)
+               (setf (asql-db-tx-active db) nil
+                     (asql-db-tx-snapshot db) nil
+                     (asql-db-savepoints db) nil))
+             ;; Release any cross-process tx locks BEFORE acquiring close-db's lock
+             ;; and BEFORE closing lock-file.  If we already retain an exclusive hold,
+             ;; drop any lingering *tx-lock-states*/.wlock WITHOUT unlocking <db>.lock
+             ;; so the flush below stays protected by LOCK_EX.
+             (if (asql-db-exclusive-held db)
+                 (%drop-tx-lock-without-unlock db)
+                 (when (fboundp 'tx-lock-end)
+                   (ignore-errors (funcall 'tx-lock-end db))))
+             (close-attached-dbs db)
+             (when (asql-db-pager db)
+               (setq lf (asql-db-lock-file db))
                (when lf
                  (if (asql-db-exclusive-held db)
                      (setq held t)
@@ -803,38 +804,41 @@ process-global caches so closed or reloaded databases can be garbage collected."
                    (when (and held flushed lf)
                      (multiple-value-bind (g pid) (db-read-lock-stamp lf)
                        (declare (ignore pid))
-                       (db-write-lock-stamp lf (1+ g) (%cached-os-pid)))))))
-          (when (fboundp '%clear-heap-snaps)
-            (funcall '%clear-heap-snaps (asql-db-pager db)))
-          (if stale
-              (progn
-                (asql.storage::discard-and-close-pager (asql-db-pager db))
-                (asql.wal::discard-and-close-wal (asql-db-wal db)))
-              (progn
-                (asql.storage::pager-wal-off (asql-db-pager db))
-                (ignore-errors (close-pager (asql-db-pager db)))
-                (ignore-errors (close-wal (asql-db-wal db)))))
+                       (db-write-lock-stamp lf (1+ g) (%cached-os-pid))))))))
+        (let ((p (asql-db-pager db))
+              (w (asql-db-wal db)))
+          (when p
+            (when (fboundp '%clear-heap-snaps)
+              (ignore-errors (funcall '%clear-heap-snaps p)))
+            (if stale
+                (progn
+                  (ignore-errors (asql.storage::discard-and-close-pager p))
+                  (when w (ignore-errors (asql.wal::discard-and-close-wal w))))
+                (progn
+                  (ignore-errors (asql.storage::pager-wal-off p))
+                  (ignore-errors (close-pager p))
+                  (when w (ignore-errors (close-wal w)))))
+            (setf (asql-db-pager db) nil
+                  (asql-db-wal db) nil
+                  (asql-db-txm db) nil)))
+        (when (or held (asql-db-exclusive-held db))
           (setf (asql-db-exclusive-held db) nil)
-          (when held (db-release-lock db))
-          (setf (asql-db-pager db) nil
-                (asql-db-wal db) nil
-                (asql-db-txm db) nil))))
-    (when (asql-db-exclusive-held db)
-      (db-release-exclusive-hold db))
-    (when (asql-db-lock-file db)
-      (when (fboundp 'tx-lock-release-cached-wlock)
-        (ignore-errors (funcall 'tx-lock-release-cached-wlock db)))
-      #+arterial (%release-lock-stamp-mmap db)
-      (ignore-errors (asql.storage::os-close (asql-db-lock-file db)))
-      (setf (asql-db-lock-file db) nil))
-    (when (fboundp 'pragma-clear-db-state)
-      (ignore-errors (funcall 'pragma-clear-db-state db)))
-    (when (fboundp 'clear-db-tier-b-settings)
-      (ignore-errors (funcall 'clear-db-tier-b-settings db)))
-    (%evict-db-global-caches db)
-    (when (asql-db-stmt-cache db) (clrhash (asql-db-stmt-cache db)))
-    (setf (asql-db-tx-active db) nil
-          (asql-db-savepoints db) nil))
+          (ignore-errors (db-release-lock db)))
+        (when (asql-db-lock-file db)
+          (when (fboundp 'tx-lock-release-cached-wlock)
+            (ignore-errors (funcall 'tx-lock-release-cached-wlock db)))
+          #+arterial (ignore-errors (%release-lock-stamp-mmap db))
+          (ignore-errors (asql.storage::os-close (asql-db-lock-file db)))
+          (setf (asql-db-lock-file db) nil))
+        (when (fboundp 'pragma-clear-db-state)
+          (ignore-errors (funcall 'pragma-clear-db-state db)))
+        (when (fboundp 'clear-db-tier-b-settings)
+          (ignore-errors (funcall 'clear-db-tier-b-settings db)))
+        (ignore-errors (%evict-db-global-caches db))
+        (when (asql-db-stmt-cache db)
+          (ignore-errors (clrhash (asql-db-stmt-cache db))))
+        (setf (asql-db-tx-active db) nil
+              (asql-db-savepoints db) nil))))
   (values))
 
 (defun attached-schema (db name)
@@ -2473,10 +2477,40 @@ through to general EXEC-UPDATE with zero mutation."
                 (setf (car cell) new-row)
                 (when (asql-table-col-hash tbl)
                   (setf (asql-table-col-hash tbl) nil))
-                (db-mark-table-dirty db tname)
+                (if (asql-db-shared db)
+                    (db-mark-table-dirty db tname)
+                    (when (asql-db-pager db)
+                      (let ((ht (asql-db-dirty-tables db)))
+                        (when (and ht (not (gethash tname ht)))
+                          (setf (gethash tname ht) t)))))
                 (db-record-dirty-row db tname cell)
                 (setq *exec-update-pk-fast-hit* t)
                 *update-0-1-result*))))))))
+
+(defun %try-exec-update-pk-fast-direct (db stmt params)
+  "Invoke %EXEC-UPDATE-PK-FAST directly from EXEC-STATEMENT, bypassing
+EXEC-STATEMENT-1, EXEC-UPDATE, and closure wrappers (%EXEC-DML-WITH-COUNTERS,
+%CALL-WITH-CTES, EXEC-WITH-RTREE-CHECK) when safe.  Returns the exec-result
+and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
+  (when (and (null (stmt-update-ctes stmt))
+             (let ((att (asql-db-attached db)))
+               (or (null att) (= (hash-table-count att) 0))))
+    (let* ((tname (stmt-update-table stmt))
+           (tbl (and tname (gethash tname (asql-db-tables db)))))
+      (when tbl
+        (let* ((pv (cond ((null params) nil)
+                         ((vectorp params) params)
+                         (t (coerce params 'vector))))
+               (res (%exec-update-pk-fast db stmt pv tname tbl
+                                          (or (stmt-update-alias stmt) tname))))
+          (when res
+            (when (= *trigger-depth* 0)
+              (if (eq res *update-0-1-result*)
+                  (setf (asql-db-last-changes db) 1
+                        (asql-db-total-changes db)
+                        (+ (or (asql-db-total-changes db) 0) 1))
+                  (setf (asql-db-last-changes db) 0)))
+            res))))))
 
 (defun exec-update (db stmt params)
   (let ((tname (stmt-update-table stmt)))
@@ -3725,20 +3759,28 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                    (null file-backed)
                    (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)))
           (let* ((*exec-update-pk-fast-hit* nil)
-                 (res (exec-statement-1 db stmt params)))
+                 (res (or (and (stmt-update-p stmt)
+                               (%try-exec-update-pk-fast-direct db stmt params))
+                          (exec-statement-1 db stmt params))))
             (unless *exec-update-pk-fast-hit*
               (db-invalidate-dirty-rows db))
             (when (asql-db-shared db)
               (tx-log-record db stmt params))
             (return-from exec-statement res)))
         ;; Fast path 3: active transaction already holds :exclusive lock for DML.
-        ;; Still unwind-protect tx-lock-end in case a trigger RAISE(ROLLBACK)
+        ;; Try direct PK UPDATE fast path first (no triggers possible, no unwind-protect).
+        ;; Otherwise unwind-protect tx-lock-end in case a trigger RAISE(ROLLBACK)
         ;; terminates the transaction inside exec-statement-1.
         (when (and (not autocommit)
                    file-backed
                    (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt))
                    (%tx-lock-api-ready-p)
                    (eq (funcall 'tx-lock-level db) :exclusive))
+          (when (stmt-update-p stmt)
+            (let* ((*exec-update-pk-fast-hit* nil)
+                   (fast-res (%try-exec-update-pk-fast-direct db stmt params)))
+              (when fast-res
+                (return-from exec-statement fast-res))))
           (return-from exec-statement
             (unwind-protect
                  (let* ((*exec-update-pk-fast-hit* nil)
@@ -3919,7 +3961,9 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                          (db-reload-from-disk db)))))))
                (handler-case
                    (let* ((*exec-update-pk-fast-hit* nil)
-                          (res (exec-statement-1 db stmt params)))
+                          (res (or (and (stmt-update-p stmt)
+                                        (%try-exec-update-pk-fast-direct db stmt params))
+                                   (exec-statement-1 db stmt params))))
                      ;; Any non-fast-path mutating statement invalidates dirty-row tracking
                      ;; so persistence falls back to the full row-scan in-place path.
                      (when (and (not *exec-update-pk-fast-hit*)
