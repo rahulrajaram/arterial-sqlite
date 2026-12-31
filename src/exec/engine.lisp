@@ -28,7 +28,8 @@
   (uniques nil)
   (checks nil)                               ; table-level CHECK constraint expressions
   (strict nil)                               ; STRICT table option
-  (without-rowid nil))                       ; WITHOUT ROWID table option
+  (without-rowid nil)                        ; WITHOUT ROWID table option
+  (max-rowid 0))                             ; high-water implicit rowid for non-PK tables
 (defstruct asql-index name table columns unique entries ; entries: (key-values . rowid) mirror
   (predicate nil) (predicate-text nil)
   (seq 0)                                    ; creation order (PRAGMA index_list ordering)
@@ -105,7 +106,11 @@
   (lock-gen 0)                                  ; last observed cross-process commit gen
   ;; --- extra PRAGMAs (P1-PRAGMAS-CORE) --------------------------------------
   (cache-size -2000)                            ; PRAGMA cache_size (per-connection)
-  (application-id 0))                           ; PRAGMA application_id
+  (application-id 0)                            ; PRAGMA application_id
+  ;; --- DML session counters (P1-SESSION-MISC) -------------------------------
+  (last-changes 0)
+  (total-changes 0)
+  (last-insert-rowid 0))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Dirty tracking
@@ -1179,6 +1184,7 @@ raising RAISE(IGNORE) skips the row."
           (setf (ins-state-rows st) (list row)
                 (ins-state-tail st) (ins-state-rows st))))
     (incf (ins-state-tally st))
+    (%record-inserted-rowid db tbl row 1 (length (ins-state-rows st)))
     (record-returning-row st row)
     (fire-trigger-phase db tkey :after :insert nil (ins-state-params st) nil row)
     nil))
@@ -1480,6 +1486,8 @@ statement is atomic: an error restores the pre-statement rows."
         (handler-case (fk-enforce-parent-change db tname old new-rows params)
           (error (e) (when snap (restore-table-rows-snapshot snap)) (error e)))))
     (setf (asql-table-rows tbl) new-rows)
+    (when (null new-rows)
+      (setf (asql-table-max-rowid tbl) 0))
     (clear-table-row-caches tbl)
     (when (> count 0) (db-mark-table-dirty db tname))
     (if rplan

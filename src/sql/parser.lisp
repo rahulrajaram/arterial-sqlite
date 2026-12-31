@@ -215,6 +215,8 @@ instead of the normalized type name that CAST uses."
          (cond
            ((assoc v *compare-ops* :test #'string=) (cons :cmp *cmp-prec*))
            ((string= v "||") (cons :concat *concat-prec*))
+           ((string= v "->") (cons :json-arrow *concat-prec*))
+           ((string= v "->>") (cons :json-arrow2 *concat-prec*))
            ((or (string= v "<<") (string= v ">>")) (cons :shift 55))
            ((or (string= v "+") (string= v "-")) (cons :add *add-prec*))
            ((or (string= v "*") (string= v "/") (string= v "%")) (cons :mul *mul-prec*))
@@ -237,6 +239,10 @@ instead of the normalized type name that CAST uses."
        (make-binary-expr :op :and :left left :right (parse-expr prec)))
       ((eq class :concat) (next-tok)
        (make-binary-expr :op :concat :left left :right (parse-expr prec)))
+      ((eq class :json-arrow) (next-tok)
+       (make-binary-expr :op :json-arrow :left left :right (parse-expr prec)))
+      ((eq class :json-arrow2) (next-tok)
+       (make-binary-expr :op :json-arrow2 :left left :right (parse-expr prec)))
       ((eq class :add)
        (let ((text (token-val (next-tok))))
          (make-binary-expr :op (if (string= text "+") :add :sub)
@@ -423,7 +429,8 @@ program, exactly like SQLite."
     (make-raise-expr :kind kind :message-expr msg)))
 
 (defun parse-ident-expr ()
-  (let ((name (token-val (next-tok))))
+  (let* ((tok (next-tok))
+         (name (token-val tok)))
     (cond
       ((punct-p (peek) "(") (parse-func-call name))
       ((punct-p (peek) ".")
@@ -442,6 +449,13 @@ program, exactly like SQLite."
                         (make-col-expr :table second :name (parse-name "column name"))))
                   (make-col-expr :table name :name second))))
            (t (syntax-err "expected a column name after \".\"")))))
+      ((and (eq (token-kind tok) :ident)
+            (not (punct-p (peek) "("))
+            (not (punct-p (peek) "."))
+            (member (string-downcase name)
+                    '("current_date" "current_time" "current_timestamp")
+                    :test #'string=))
+       (make-func-expr :name (string-downcase name) :args nil))
       (t (make-col-expr :table nil :name name)))))
 
 (defun filter-applicable-p (name args star)

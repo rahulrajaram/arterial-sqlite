@@ -356,8 +356,16 @@ Returns (values STRING NEXT-INDEX)."
                  ((and (= code 33)  (char= c1 #\=)) (setq two "!="))
                  ((and (= code 61)  (char= c1 #\=)) (setq two "="))
                  ((and (= code 60)  (char= c1 #\<)) (setq two "<<"))
-                 ((and (= code 62)  (char= c1 #\>)) (setq two ">>"))))
+                 ((and (= code 62)  (char= c1 #\>)) (setq two ">>"))
+                 ((and (= code 45)  (char= c1 #\>))
+                  (if (and (< (+ i 2) n) (char= (char sql (+ i 2)) #\>))
+                      (progn
+                        (incf i 3)
+                        (push (make-token :punct "->>" i) out)
+                        (setq two :emitted3))
+                      (setq two "->")))))
              (cond
+               ((eq two :emitted3) nil)
                (two
                 (incf i 2)
                 (push (make-token :punct two i) out))

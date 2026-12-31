@@ -579,3 +579,91 @@ conversion is copied through verbatim."
         (error (e) (error 'sql-runtime-error
                           :message (format nil "unixepoch(): ~A" e))))))
 
+
+(defun dt-days-in-month (y m)
+  "Number of days in month M (1..12) of proleptic Gregorian year Y."
+  (cond ((= m 2)
+         (if (and (= (mod y 4) 0)
+                  (or (/= (mod y 100) 0) (= (mod y 400) 0)))
+             29
+             28))
+        ((member m '(4 6 9 11)) 30)
+        (t 31)))
+
+(defun dt-timediff-add-ym (y m d dy dm)
+  "Shift (Y M D) by (DY DM) months with SQLite's day-overflow normalization."
+  (let* ((mtot (+ (* y 12) (1- m) (* dy 12) dm))
+         (ny (floor mtot 12))
+         (nm (1+ (mod mtot 12)))
+         (dim (dt-days-in-month ny nm))
+         (nd d))
+    (when (> nd dim)
+      (decf nd dim)
+      (incf nm)
+      (when (> nm 12)
+        (setq nm 1)
+        (incf ny)))
+    (values ny nm nd)))
+
+(defun dt-ms-of-day (secs)
+  "Convert seconds-of-day SECS to integer milliseconds matching SQLite's 3-digit
+fractional truncation/rounding (e.g. .5005 -> 500, .5006 -> 501, .9999 -> 999)."
+  (let* ((isec (floor secs))
+         (ms (min 999 (round (* (- secs isec) 1000.0d0)))))
+    (+ (* isec 1000) ms)))
+
+(defun dt-ymd-ms-after-p (y1 m1 d1 ms1 y2 m2 d2 ms2)
+  (or (> y1 y2)
+      (and (= y1 y2)
+           (or (> m1 m2)
+               (and (= m1 m2)
+                    (or (> d1 d2)
+                        (and (= d1 d2) (> ms1 ms2))))))))
+
+(defun fn-timediff (args)
+  "TIMEDIFF(a, b) -> '±YYYY-MM-DD HH:MM:SS.SSS' TEXT, or NULL (SQLite 3.53.1)."
+  (require-exact-args "timediff" args 2)
+  (if (builtin-null-arg-p args)
+      +sql-null+
+      (handler-case
+          (let ((sa (dt-resolve (first args) nil))
+                (sb (dt-resolve (second args) nil)))
+            (if (or (null sa) (null sb))
+                +sql-null+
+                (multiple-value-bind (ya ma da) (dt-civil-from-days (car sa))
+                  (multiple-value-bind (yb mb db) (dt-civil-from-days (car sb))
+                    (let* ((msa (dt-ms-of-day (cdr sa)))
+                           (msb (dt-ms-of-day (cdr sb)))
+                           (neg (dt-ymd-ms-after-p yb mb db msb ya ma da msa))
+                           (sign (if neg "-" "+"))
+                           (dy (if neg (- yb ya) (- ya yb)))
+                           (dm (if neg (- mb ma) (- ma mb))))
+                      (when (< dm 0)
+                        (incf dm 12)
+                        (decf dy))
+                      (let ((ay yb) (am mb) (ad db))
+                        (loop
+                          (multiple-value-setq (ay am ad)
+                            (dt-timediff-add-ym yb mb db (if neg (- dy) dy) (if neg (- dm) dm)))
+                          (unless (if neg
+                                      (dt-ymd-ms-after-p ya ma da msa ay am ad msb)
+                                      (dt-ymd-ms-after-p ay am ad msb ya ma da msa))
+                            (return))
+                          (if (> dm 0)
+                              (decf dm)
+                              (progn (decf dy) (setq dm 11))))
+                        (let* ((day-a (dt-days-from-civil ya ma da))
+                               (day-adj (dt-days-from-civil ay am ad))
+                               (dd (if neg (- day-adj day-a) (- day-a day-adj)))
+                               (dms (if neg (- msb msa) (- msa msb))))
+                          (when (< dms 0)
+                            (incf dms 86400000)
+                            (decf dd))
+                          (multiple-value-bind (hrs r1) (floor dms 3600000)
+                            (multiple-value-bind (mins r2) (floor r1 60000)
+                              (multiple-value-bind (isec ms) (floor r2 1000)
+                                (format nil "~A~4,'0D-~2,'0D-~2,'0D ~2,'0D:~2,'0D:~2,'0D.~3,'0D"
+                                        sign dy dm dd hrs mins isec ms)))))))))))
+        (asql-error (c) (error c))
+        (error (e) (error 'sql-runtime-error
+                          :message (format nil "timediff(): ~A" e))))))
