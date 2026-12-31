@@ -212,6 +212,41 @@ parent delivers SIGKILL.  Never returns."
   (u32le-set buf (+ off +wal-off-len+) plen))
 
 #+arterial
+(defvar *wal-zlib-crc32-state* :unknown) ; :unknown | :ok | :disabled
+#+arterial
+(defvar *wal-zlib-crc32-sym* nil)
+
+#+arterial
+(defun %wal-probe-zlib-crc32 ()
+  "Verify once per process that foreign symbol \"crc32\" implements IEEE 802.3
+CRC-32 (matching ASQL.UTIL:CRC32 on \"123456789\" -> #xCBF43926)."
+  (when (eq *wal-zlib-crc32-state* :unknown)
+    (setq *wal-zlib-crc32-state*
+          (handler-case
+              (let* ((h (or asql.storage::*libc-handle*
+                            (setq asql.storage::*libc-handle* (arterial:foreign-open))))
+                     (sym (and h (arterial:foreign-symbol "crc32" h))))
+                (if (null sym)
+                    :disabled
+                    (let ((ptr (arterial:foreign-alloc 16))
+                          (vec (asql.util:string-to-utf8 "123456789")))
+                      (unwind-protect
+                           (progn
+                             (arterial:foreign-write-bytes ptr vec 0 9)
+                             (let ((got (logand (arterial:foreign-call
+                                                 sym :ulong
+                                                 :ulong 0
+                                                 :pointer ptr
+                                                 :uint 9)
+                                                #xffffffff)))
+                               (if (= got #xcbf43926)
+                                   (progn (setq *wal-zlib-crc32-sym* sym) :ok)
+                                   :disabled)))
+                        (ignore-errors (arterial:foreign-free ptr))))))
+            (error () :disabled))))
+  (eq *wal-zlib-crc32-state* :ok))
+
+#+arterial
 (defun %wal-pwrite-foreign-all (fd ptr off total-bytes)
   "Write all TOTAL-BYTES from foreign PTR to FD starting at OFF, retrying short writes."
   (let ((sym (asql.storage::%libc-symbol "pwrite"))
@@ -503,8 +538,11 @@ calling WAL-APPEND for each record."
       (when (asql.storage::os-fd-p f)
         ;; Fast path: frame directly into F's reusable foreign staging buffer
         ;; (eliminating the Lisp 115KB octet-vec allocation & byte-by-byte copy),
-        ;; computing CRC32 in place with slicing-by-8, then emit one pwrite.
-        (let* ((ptr (asql.storage::%arterial-stage f total-bytes))
+        ;; computing IEEE 802.3 CRC32 via verified foreign crc32 when available
+        ;; (falling back to slicing-by-8), then emit one pwrite.
+        (let* ((use-zlib (%wal-probe-zlib-crc32))
+               (zsym *wal-zlib-crc32-sym*)
+               (ptr (asql.storage::%arterial-stage f total-bytes))
                (base (arterial:foreign-address ptr))
                (hdr *wal-hdr-buf*)
                (crcb *wal-crc-buf*)
@@ -520,14 +558,23 @@ calling WAL-APPEND for each record."
                              ptr
                              (arterial:make-foreign-pointer (+ base off)))))
               (%wal-write-header-into hdr 0 lsn tx-id rtype page-id plen)
-              (let ((c (%wal-crc32-s8 #xffffffff hdr 0 +wal-header-size+)))
-                (arterial:foreign-write-bytes hptr hdr 0 +wal-header-size+)
-                (when (> plen 0)
-                  (setq c (%wal-crc32-s8 c payload 0 plen))
-                  (arterial:foreign-write-bytes
-                   (arterial:make-foreign-pointer (+ base off +wal-header-size+))
-                   payload 0 plen))
-                (u32le-set crcb 0 (logand (logxor c #xffffffff) #xffffffff))
+              (arterial:foreign-write-bytes hptr hdr 0 +wal-header-size+)
+              (when (> plen 0)
+                (arterial:foreign-write-bytes
+                 (arterial:make-foreign-pointer (+ base off +wal-header-size+))
+                 payload 0 plen))
+              (let ((crc-val (if use-zlib
+                                 (logand (arterial:foreign-call
+                                          zsym :ulong
+                                          :ulong 0
+                                          :pointer hptr
+                                          :uint (+ +wal-header-size+ plen))
+                                         #xffffffff)
+                                 (let ((c (%wal-crc32-s8 #xffffffff hdr 0 +wal-header-size+)))
+                                   (when (> plen 0)
+                                     (setq c (%wal-crc32-s8 c payload 0 plen)))
+                                   (logand (logxor c #xffffffff) #xffffffff)))))
+                (u32le-set crcb 0 crc-val)
                 (arterial:foreign-write-bytes
                  (arterial:make-foreign-pointer (+ base off +wal-header-size+ plen))
                  crcb 0 +wal-crc-size+))
