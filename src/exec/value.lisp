@@ -245,23 +245,65 @@ Non-numeric text yields 0."
       (cond ((< (aref a i) (aref b i)) (return-from sql-blob-compare -1))
             ((> (aref a i) (aref b i)) (return-from sql-blob-compare 1))))))
 
-(defun sql-value-compare (a b)
+;;;; ---------------------------------------------------------------------------
+;;;; Collations (BINARY and ASCII-case-insensitive NOCASE)
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; NOCASE folds only the ASCII letters A-Z to a-z; every other character is
+;;; compared unchanged.  No locale or Unicode-aware case mapping is ever used.
+
+(defparameter *supported-collations* '("BINARY" "NOCASE")
+  "Collation names this engine understands (SQLite's built-in set, minus RTRIM).")
+
+(defun sql-collation-name (name)
+  "Canonical upper-case collation name; NIL becomes BINARY.  An unknown name is
+refused loudly instead of silently behaving like BINARY."
+  (let ((s (cond ((null name) "BINARY")
+                 ((stringp name) (string-upcase name))
+                 (t (string-upcase (format nil "~A" name))))))
+    (if (member s *supported-collations* :test #'string=)
+        s
+        (error 'sql-runtime-error :code "42704"
+               :message (format nil "no such collation sequence: ~A" name)))))
+
+(defun sql-nocase-fold (s)
+  "ASCII-lower-case copy of S (A-Z only; all other characters unchanged)."
+  (let* ((n (length s))
+         (out (make-string n)))
+    (dotimes (i n out)
+      (let ((c (char s i)))
+        (setf (char out i)
+              (let ((code (char-code c)))
+                (if (and (>= code 65) (<= code 90))
+                    (code-char (+ code 32))
+                    c)))))))
+
+(defun sql-text-compare (a b coll)
+  "Compare two strings under collation COLL (-1, 0, 1)."
+  (if (and coll (string-equal coll "NOCASE"))
+      (let ((fa (sql-nocase-fold a))
+            (fb (sql-nocase-fold b)))
+        (cond ((string< fa fb) -1) ((string> fa fb) 1) (t 0)))
+      (cond ((string< a b) -1) ((string> a b) 1) (t 0))))
+
+(defun sql-value-compare (a b &optional coll)
   "Total order comparison of two SQL values (-1, 0, 1).
-NULL sorts lowest, then numerics, then TEXT, then BLOB."
+NULL sorts lowest, then numerics, then TEXT, then BLOB.  COLL selects the
+collation used when both values are TEXT (NIL = BINARY)."
   (let ((ra (sql-value-rank a))
         (rb (sql-value-rank b)))
     (cond ((< ra rb) -1)
           ((> ra rb) 1)
           ((= ra 0) 0)
           ((= ra 1) (cond ((< a b) -1) ((> a b) 1) (t 0)))
-          ((= ra 2) (cond ((string< a b) -1) ((string> a b) 1) (t 0)))
+          ((= ra 2) (sql-text-compare a b coll))
           (t (sql-blob-compare a b)))))
 
-(defun sql-compare-op (op a b)
+(defun sql-compare-op (op a b &optional coll)
   "SQL comparison operator with NULL propagation. Returns 1, 0 or NULL."
   (if (or (sql-null-p a) (sql-null-p b))
       +sql-null+
-      (let ((c (sql-value-compare a b)))
+      (let ((c (sql-value-compare a b coll)))
         (if (case op
               (:eq (= c 0))
               (:ne (/= c 0))
@@ -272,6 +314,14 @@ NULL sorts lowest, then numerics, then TEXT, then BLOB."
               (t (error 'sql-runtime-error
                         :message (format nil "unknown comparison operator ~S" op))))
             1 0))))
+
+(defun sql-collate-key (v coll)
+  "Hash key for V under collation COLL: a NOCASE key folds ASCII case in TEXT
+values, every other value keeps its ordinary SQL-VALUE-KEY identity."
+  (let ((k (sql-value-key v)))
+    (if (and coll (string-equal coll "NOCASE") (stringp k))
+        (sql-nocase-fold k)
+        k)))
 
 (defun sql-null-equal-p (a b)
   "Equality treating NULL as equal to NULL (GROUP BY / IS NOT DISTINCT FROM)."
@@ -290,6 +340,7 @@ NULL sorts lowest, then numerics, then TEXT, then BLOB."
         ((stringp v) v)
         ((sql-blob-p v) (cons :asql-key-blob (vec-to-list v)))
         (t v)))
+
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Arithmetic & concatenation

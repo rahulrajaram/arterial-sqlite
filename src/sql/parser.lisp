@@ -7,6 +7,8 @@
 (defvar *tokens* nil "Current token vector.")
 (defvar *tpos* 0 "Index of the current token.")
 (defvar *sql-text* "" "Text of the SQL string currently being parsed.")
+(defvar *index-key-context* nil
+  "T while parsing the key list of CREATE INDEX (see PARSE-PREFIX).")
 
 (defmacro with-tokens ((sql) &body body)
   `(let* ((*tokens* (coerce (tokenize ,sql) 'simple-vector))
@@ -176,6 +178,7 @@ instead of the normalized type name that CAST uses."
 (defparameter *mul-prec* 70)
 (defparameter *concat-prec* 80)
 (defparameter *unary-prec* 90)
+(defparameter *collate-prec* 95)
 
 (defun peek-infix ()
   "If the current token starts an infix operator, return (CLASS . PREC)."
@@ -191,6 +194,7 @@ instead of the normalized type name that CAST uses."
            ((string= w "like") (cons :like *cmp-prec*))
            ((string= w "glob") (cons :glob *cmp-prec*))
            ((string= w "between") (cons :between *cmp-prec*))
+           ((string= w "collate") (cons :collate *collate-prec*))
            ((string= w "not")
             (let ((tok2 (peek 1)))
               (cond ((kw-p tok2 "in") (cons :not-in *cmp-prec*))
@@ -263,7 +267,18 @@ instead of the normalized type name that CAST uses."
       ((eq class :between) (next-tok) (parse-between-tail left nil (1+ (cdr info))))
       ((eq class :not-between)
        (next-tok) (expect-kw "between") (parse-between-tail left t (1+ (cdr info))))
+      ((eq class :collate)
+       (next-tok)
+       (make-collate-expr :arg left :collation (parse-collation-name)))
       (t (syntax-err "unexpected infix operator")))))
+
+(defun parse-collation-name ()
+  "Parse the collation name after COLLATE; unknown names are refused loudly."
+  (let ((name (string-upcase (parse-name "collation name"))))
+    (unless (member name '("BINARY" "NOCASE") :test #'string=)
+      (error 'sql-runtime-error :code "42704"
+             :message (format nil "no such collation sequence: ~A" name)))
+    name))
 
 (defun parse-between-tail (left notp min-prec)
   (let ((low (parse-expr min-prec)))
@@ -333,6 +348,16 @@ instead of the normalized type name that CAST uses."
       ;; NATURAL is a join keyword but stays usable as a column / function name
       ;; inside expressions (it can never start an expression otherwise).
       ((or (ident-token-p tok) (kw-p tok "natural")) (parse-ident-expr))
+      ;; Inside a CREATE INDEX key list a reserved word may still name a column
+      ;; (`CREATE INDEX i ON t(key)`): allow it when the following token can only
+      ;; continue the key list.
+      ((and *index-key-context*
+            (eq (token-kind tok) :ident)
+            (keyword-p (token-val tok))
+            (let ((n (peek 1)))
+              (or (punct-p n ",") (punct-p n ")")
+                  (kw-p n "asc") (kw-p n "desc") (kw-p n "collate"))))
+       (parse-ident-expr))
       (t (syntax-err "expected an expression")))))
 
 (defun parse-ident-expr ()
@@ -843,7 +868,8 @@ have the same number of terms (checked where the rows are evaluated)."
 
 (defparameter *col-constraint-words*
   '("primary" "not" "null" "unique" "default" "check" "references" "collate"
-    "constraint" "autoincrement" "generated"))
+    "constraint" "autoincrement" "generated" "as" "always" "stored" "virtual"
+    "deferrable" "initially" "on" "match" "references"))
 
 (defun col-constraint-start-p (tok)
   (and (eq (token-kind tok) :ident)
@@ -858,22 +884,73 @@ have the same number of terms (checked where the rows are evaluated)."
     e))
 
 (defun parse-references-clause ()
-  "Parse `REFERENCES parent [(col, ...)]'; return (parent-table . parent-columns).
-Referential actions (ON DELETE / ON UPDATE / MATCH / DEFERRABLE) are refused
-loudly instead of being silently ignored."
+  "Parse `REFERENCES parent [(col, ...)] [MATCH name] [ON DELETE action]
+[ON UPDATE action] [[NOT] DEFERRABLE [INITIALLY DEFERRED|IMMEDIATE]]'.
+Returns an FK-DEF describing the reference.  Referential actions that cannot be
+honoured (SET DEFAULT, ON UPDATE CASCADE) are refused loudly instead of being
+silently ignored."
   (let ((parent (parse-table-name "referenced table name"))
-        (pcols nil))
+        (pcols nil)
+        (on-delete :no-action)
+        (deferrable nil)
+        (initially-deferred nil))
     (when (accept-punct "(")
       (setq pcols (parse-name-list))
       (expect-punct ")"))
-    (let ((tok (peek)))
-      (when (and (eq (token-kind tok) :ident)
-                 (member (token-val tok)
-                         '("on" "match" "deferrable" "not") :test #'string=))
-        (unsupported "FOREIGN KEY referential actions (ON DELETE / ON UPDATE / MATCH / DEFERRABLE) are not supported")))
+    (do ((more t))
+        ((not more))
+      (cond
+        ((accept-kw "on")
+         (cond
+           ((accept-kw "delete")
+            (setq on-delete (parse-fk-action "DELETE")))
+           ((accept-kw "update")
+            (let ((act (parse-fk-action "UPDATE")))
+              ;; ON UPDATE referential actions are not implemented: say so
+              ;; loudly rather than silently treating them as NO ACTION.
+              (unless (eq act :no-action)
+                (unsupported "ON UPDATE referential actions are not supported"))))
+           (t (syntax-err "expected DELETE or UPDATE after ON"))))
+        ((accept-kw "match")
+         ;; SQLite parses MATCH <name> and ignores the name
+         (parse-name "MATCH name"))
+        ((accept-kw "not")
+         (expect-kw "deferrable")
+         (setq deferrable nil initially-deferred nil))
+        ((accept-kw "deferrable")
+         (setq deferrable t)
+         (when (accept-kw "initially")
+           (cond ((accept-kw "deferred") (setq initially-deferred t))
+                 ((accept-kw "immediate") (setq initially-deferred nil))
+                 (t (syntax-err "expected DEFERRED or IMMEDIATE after INITIALLY")))))
+        (t (setq more nil))))
     (when (and pcols (/= (length pcols) 1))
       (unsupported "composite FOREIGN KEY constraints are not supported"))
-    (cons parent pcols)))
+    (make-fk-def :parent parent :cols pcols :on-delete on-delete
+                 :deferrable deferrable
+                 :initially-deferred (and deferrable initially-deferred))))
+
+(defun parse-fk-action (what)
+  "Parse the referential action of an ON DELETE / ON UPDATE clause."
+  (cond
+    ((accept-kw "cascade") :cascade)
+    ((accept-kw "restrict") :no-action)
+    ((accept-kw "set")
+     (cond ((accept-kw "null") :set-null)
+           ((accept-kw "default")
+            (unsupported "ON ~A SET DEFAULT is not supported" what))
+           (t (syntax-err "expected NULL or DEFAULT after SET"))))
+    ((accept-kw "no") (expect-kw "action") :no-action)
+    (t (syntax-err "expected a referential action after ON ~A" what))))
+
+(defun parse-generated-column-tail ()
+  "Parse the `( <expr> )' of a generated column; returns (values EXPR TEXT)."
+  (expect-punct "(")
+  (let* ((start *tpos*)
+         (e (parse-expr))
+         (txt (token-span-full-text start)))
+    (expect-punct ")")
+    (values e txt)))
 
 (defun parse-col-def ()
   (let ((name (parse-name "column name"))
@@ -881,7 +958,9 @@ loudly instead of being silently ignored."
         (type-given nil)
         (notnull nil) (pk nil) (uniq nil) (default nil)
         (default-text nil) (autoincrement nil)
-        (checks nil) (refs nil))
+        (checks nil) (refs nil)
+        (collation "BINARY")
+        (gen-expr nil) (gen-text nil) (gen-stored nil))
     (when (and (name-token-p (peek)) (not (col-constraint-start-p (peek))))
       (setq type (parse-type-name-raw)
             type-given t))
@@ -901,18 +980,31 @@ loudly instead of being silently ignored."
         ((accept-kw "autoincrement") (setq autoincrement t))
         ((accept-kw "check") (push (parse-check-expr) checks))
         ((accept-kw "references") (push (parse-references-clause) refs))
-        ((accept-kw "collate") (unsupported "COLLATE is not supported"))
-        ((accept-kw "generated") (unsupported "GENERATED columns are not supported"))
+        ((accept-kw "collate") (setq collation (parse-collation-name)))
+        ((accept-kw "generated")
+         (accept-kw "always")
+         (expect-kw "as")
+         (multiple-value-setq (gen-expr gen-text) (parse-generated-column-tail)))
+        ((accept-kw "as")
+         (multiple-value-setq (gen-expr gen-text) (parse-generated-column-tail)))
+        ((accept-kw "stored") (setq gen-stored t))
+        ((accept-kw "virtual") (setq gen-stored nil))
         (t (setq more nil))))
     (when autoincrement
       (unless (and pk (string-equal type "INTEGER"))
         (error 'sql-runtime-error :code "42601"
                :message "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")))
+    (when (and gen-expr (null gen-text))
+      (setq gen-text ""))
     (make-col-def :name name :type type :not-null (or notnull pk)
                   :primary-key pk :unique uniq :default default
                   :default-text default-text
                   :not-null-declared notnull
                   :type-given type-given
+                  :collation collation
+                  :generated-expr gen-expr
+                  :generated-text gen-text
+                  :generated-stored-p gen-stored
                   :pk-ordinal (if pk 1 nil)
                   :autoincrement autoincrement
                   :checks (nreverse checks)
@@ -942,8 +1034,8 @@ the accumulated list of UNIQUE column-name lists."
     (t (unsupported "table CONSTRAINT form is not supported"))))
 
 (defun parse-table-foreign-key ()
-  "Parse `FOREIGN KEY (col) REFERENCES parent [(pcol)]' after the FOREIGN
-keyword; return (child-column-names parent-table parent-column-names)."
+  "Parse `FOREIGN KEY (col) REFERENCES parent [(pcol)] [actions]' after the
+FOREIGN keyword; return (child-column-names . FK-DEF)."
   (expect-kw "key")
   (expect-punct "(")
   (let ((fcols (parse-name-list)))
@@ -952,7 +1044,7 @@ keyword; return (child-column-names parent-table parent-column-names)."
     (let ((ref (parse-references-clause)))
       (when (/= (length fcols) 1)
         (unsupported "composite FOREIGN KEY constraints are not supported"))
-      (list fcols (car ref) (cdr ref)))))
+      (list fcols ref))))
 
 (defun parse-create-table (temp)
   (let ((ine (parse-if-not-exists))
@@ -962,7 +1054,9 @@ keyword; return (child-column-names parent-table parent-column-names)."
         (mark-uniques nil)
         (uniques nil)
         (table-checks nil)
-        (table-fks nil))
+        (table-fks nil)
+        (strict nil)
+        (without-rowid nil))
     (setq name (parse-table-name "table name"))
     (when (and temp (position #\. name))
       (unsupported "schema-qualified temporary table names are not supported"))
@@ -996,10 +1090,21 @@ keyword; return (child-column-names parent-table parent-column-names)."
           (t (push (parse-col-def) cols))))
       (setq more (accept-punct ",")))
     (expect-punct ")")
-    (when (let ((tok (peek)))
-            (and (eq (token-kind tok) :ident)
-                 (member (token-val tok) '("without" "strict") :test #'string=)))
-      (unsupported "table options (WITHOUT ROWID / STRICT) are not supported"))
+    ;; table options after the column list: STRICT / WITHOUT ROWID, comma
+    ;; separated in either order
+    (let ((go-on t))
+      (do ()
+          ((not go-on))
+        (cond
+          ((and (kw-p (peek) "without") (kw-p (peek 1) "rowid"))
+           (next-tok) (next-tok)
+           (setq without-rowid t)
+           (unless (accept-punct ",") (setq go-on nil)))
+          ((kw-p (peek) "strict")
+           (next-tok)
+           (setq strict t)
+           (unless (accept-punct ",") (setq go-on nil)))
+          (t (setq go-on nil)))))
     (setq cols (nreverse cols))
     (when mark-pk
       (let ((seen (make-hash-table :test 'equal))
@@ -1046,19 +1151,41 @@ keyword; return (child-column-names parent-table parent-column-names)."
         (if col
             (setf (col-def-references col)
                   (append (col-def-references col)
-                          (list (cons (second fk) (third fk)))))
+                          (list (second fk))))
             (unsupported "FOREIGN KEY names unknown column ~A" (first (first fk))))))
     (make-stmt-create-table :name name :columns cols :if-not-exists ine
                             :temp temp
                             :uniques (nreverse uniques)
                             :checks (nreverse table-checks)
+                            :strict strict
+                            :without-rowid without-rowid
                             :foreign-keys nil)))
 
-(defun parse-indexed-column ()
-  (let ((name (parse-name "column name")))
-    (cond ((accept-kw "asc") name)
-          ((accept-kw "desc") name)
-          (t name))))
+(defvar *index-key-context* nil
+  "T while parsing the key list of CREATE INDEX (see PARSE-PREFIX).")
+
+(defun parse-index-key ()
+  "Parse one CREATE INDEX key: an expression optionally followed by ASC/DESC.
+Returns (values EXPRESSION SOURCE-TEXT)."
+  (let* ((start *tpos*)
+         (e (let ((*index-key-context* t)) (parse-expr)))
+         (txt (token-span-full-text start)))
+    (cond ((accept-kw "asc") nil)
+          ((accept-kw "desc") nil))
+    (values e txt)))
+
+(defun parse-index-key-list ()
+  "Parse the comma separated key list of CREATE INDEX into (EXPRS . TEXTS)."
+  (let ((exprs nil)
+        (texts nil)
+        (go-on t))
+    (do ()
+        ((not go-on))
+      (multiple-value-bind (e txt) (parse-index-key)
+        (push e exprs)
+        (push txt texts))
+      (setq go-on (accept-punct ",")))
+    (cons (nreverse exprs) (nreverse texts))))
 
 (defun parse-create-view (temp)
   "Parse `VIEW [IF NOT EXISTS] name AS <select>' after CREATE [TEMP] VIEW."
@@ -1092,20 +1219,32 @@ keyword; return (child-column-names parent-table parent-column-names)."
        (when temp (unsupported "temporary indexes are not supported"))
        (let ((ine (parse-if-not-exists))
              (name nil) (table nil) (cols nil)
-             (pred nil) (ptext nil))
+             (pred nil) (ptext nil)
+             (key-exprs nil) (key-texts nil))
          (setq name (parse-name "index name"))
          (expect-kw "on")
          (setq table (parse-table-name "table name"))
          (expect-punct "(")
-         (setq cols (parse-comma-list #'parse-indexed-column))
+         (let ((kl (parse-index-key-list)))
+           (setq key-exprs (car kl) key-texts (cdr kl)))
          (expect-punct ")")
          (when (accept-kw "where")
            (let ((start *tpos*))
              (setq pred (parse-expr)
                    ptext (token-span-full-text start))))
+         ;; a key list made only of plain column names keeps the simple-column
+         ;; index representation; anything else becomes an expression index
+         (if (every (lambda (e) (and (col-expr-p e) (null (col-expr-table e))))
+                    key-exprs)
+             (setq cols (mapcar #'col-expr-name key-exprs)
+                   key-exprs nil
+                   key-texts nil)
+             (setq cols nil))
          (make-stmt-create-index :name name :table table :columns cols
                                  :unique unique :if-not-exists ine
-                                 :predicate pred :predicate-text ptext)))
+                                 :predicate pred :predicate-text ptext
+                                 :key-exprs key-exprs
+                                 :key-texts key-texts)))
       ((accept-kw "view")
        (when unique (unsupported "UNIQUE is not valid for VIEW"))
        (parse-create-view temp))

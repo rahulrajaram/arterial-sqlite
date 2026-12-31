@@ -41,6 +41,9 @@
 (defstruct exists-expr query not-p)
 (defstruct subquery-expr query)
 (defstruct param-expr index)
+;; `expr COLLATE <name>': the postfix collation operator.  COLLATION is an
+;; upper-case collation name ("BINARY", "NOCASE").
+(defstruct collate-expr arg collation)
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Query clauses
@@ -68,10 +71,24 @@
 ;; NULL was written in the DDL, which is what PRAGMA table_info reports.
 ;; DEFAULT-TEXT is the declared DEFAULT's own source text, which SQLite echoes
 ;; verbatim from PRAGMA table_info.
+;; A FOREIGN KEY reference: PARENT is the referenced table, COLS the referenced
+;; column list (NIL = the parent's PRIMARY KEY).  ON-DELETE is :no-action,
+;; :cascade or :set-null; DEFERRABLE / INITIALLY-DEFERRED record the SQLite
+;; DEFERRABLE clause (a deferred FK is checked at COMMIT, not per statement).
+(defstruct fk-def parent cols (on-delete :no-action) deferrable initially-deferred)
+
 (defstruct col-def name type not-null primary-key unique default checks references
   (default-text nil)
   (not-null-declared nil)
   (type-given nil)
+  ;; COLLATE clause of the column: "BINARY" (the default) or "NOCASE".
+  (collation "BINARY")
+  ;; generated column: GENERATED-EXPR is the value expression (NIL = ordinary
+  ;; column), GENERATED-TEXT its source text, GENERATED-STORED-P the storage
+  ;; class (T = STORED, NIL = VIRTUAL, the default).
+  (generated-expr nil)
+  (generated-text nil)
+  (generated-stored-p nil)
   ;; 1-based position of this column inside the table's PRIMARY KEY, or NIL
   ;; when the column is not part of it (PRAGMA table_info's `pk' column).
   (pk-ordinal nil)
@@ -131,7 +148,10 @@
   ;; T for CREATE TEMP / TEMPORARY TABLE (per-connection, never persisted)
   (temp nil)
   ;; table-level composite UNIQUE constraints: list of column-name lists
-  (uniques nil))
+  (uniques nil)
+  ;; table options written after the column list
+  (strict nil)
+  (without-rowid nil))
 
 ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ... : the column definitions come
 ;; from the query's output columns and every returned row is inserted.
@@ -171,7 +191,14 @@
 
 (defstruct stmt-create-index name table columns unique if-not-exists
   ;; partial index predicate: AST and verbatim source text (persisted)
-  (predicate nil) (predicate-text nil))
+  (predicate nil) (predicate-text nil)
+  ;; expression indexes: KEY-EXPRS holds one expression AST per key (NIL for a
+  ;; plain column index, where COLUMNS names the indexed columns), KEY-COLLS the
+  ;; per-key collation name (or NIL), KEY-TEXTS the source text of each key so
+  ;; the catalog can persist and re-parse it.
+  (key-exprs nil)
+  (key-colls nil)
+  (key-texts nil))
 
 (defstruct stmt-drop-index name if-exists)
 
@@ -214,7 +241,7 @@
       (binary-expr-p x) (func-expr-p x) (case-expr-p x) (cast-expr-p x)
       (between-expr-p x) (in-expr-p x) (like-expr-p x) (is-null-expr-p x)
       (is-distinct-expr-p x) (exists-expr-p x) (subquery-expr-p x)
-      (param-expr-p x)))
+      (param-expr-p x) (collate-expr-p x)))
 
 (defun stmt-node-p (x)
   "True when X is any statement AST node."
@@ -262,6 +289,7 @@ BY term and every window ORDER BY term (frame offsets are kept as bounds)."
     ((is-null-expr-p e) (list (is-null-expr-arg e)))
     ((is-distinct-expr-p e) (list (is-distinct-expr-left e)
                                   (is-distinct-expr-right e)))
+    ((collate-expr-p e) (list (collate-expr-arg e)))
     (t nil)))
 
 (defun walk-expr (fn e)
