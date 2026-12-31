@@ -578,12 +578,15 @@ and caches one context per query node so multiple MATCH clauses never thrash."
   (let ((cache *fts5-match-ctx-cache*))
     (if (null cache)
         nil
-        (let* ((key (list (fts-table-name ft) cidx node))
-               (existing (gethash key cache)))
+        (let* ((ht (if (eq cache :lazy)
+                       (setf *fts5-match-ctx-cache* (make-hash-table :test 'equal))
+                       cache))
+               (key (list (fts-table-name ft) cidx node))
+               (existing (gethash key ht)))
           (if existing
               (setf *fts5-match-context* existing)
               (setf *fts5-match-context*
-                    (setf (gethash key cache)
+                    (setf (gethash key ht)
                           (make-fts5-query-ctx :ft ft :node node :cidx cidx
                                                :cnames cnames :db db))))))))
 
@@ -770,15 +773,18 @@ MATCH query is active for that table."
 bm25(TABLE), exactly as in SQLite.  Returns (values VALUE T) when E references
 the hidden column and (values NIL NIL) otherwise; a real column called `rank'
 always wins."
-  (when (and (col-expr-p e)
-             (string-equal (col-expr-name e) "rank"))
-    (let ((table (col-expr-table e))
-          (name (col-expr-name e)))
-      (unless (or (frame-lookup (ectx-frame ec) table name)
-                  (some (lambda (f) (frame-lookup f table name))
-                        (ectx-outers ec)))
-        (when (fts5-row-group ec table)
-          (values (fts5-bm25-value ec table *fts5-bm25-k1* *fts5-bm25-b*) t))))))
+  (when (col-expr-p e)
+    (let ((name (col-expr-name e)))
+      (when (and (= (length name) 4)
+                 (let ((c0 (char name 0)))
+                   (or (char= c0 #\r) (char= c0 #\R)))
+                 (string-equal name "rank"))
+        (let ((table (col-expr-table e)))
+          (unless (or (frame-lookup (ectx-frame ec) table name)
+                      (some (lambda (f) (frame-lookup f table name))
+                            (ectx-outers ec)))
+            (when (fts5-row-group ec table)
+              (values (fts5-bm25-value ec table *fts5-bm25-k1* *fts5-bm25-b*) t))))))))
 
 ;;;; --- highlighting ---------------------------------------------------------
 

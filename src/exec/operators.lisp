@@ -24,6 +24,8 @@
 (defstruct ectx frame outers db params agg excluded win)
 (defstruct rsource groups rows)
 (defstruct colref-node gi ci)          ; (group index, column index) inside a frame
+(defstruct cmp-node op left right coll) ; comparison with pre-resolved collation
+(defstruct between-node arg low high not-p coll) ; BETWEEN with pre-resolved collation
 (defstruct gbucket rep rows)
 (defstruct orow values base-frame agg)
 
@@ -654,7 +656,12 @@ evaluated, so IIF(1,'a',no_such_col) does not resolve the untaken column."
 ;;;; Expression evaluation
 ;;;; ---------------------------------------------------------------------------
 
-(defun db-column-collation (db name table)
+(defvar *query-collation-cache* nil
+  "Optional per-query cache (DB . ENTRIES) for DB-COLUMN-COLLATION.
+Each entry is (TABLE NAME COLLATION-OR-NIL); bound fresh per SELECT so DDL
+changes between statements can never observe stale collations.")
+
+(defun %db-column-collation-uncached (db name table)
   "Declared collation of column NAME (of TABLE when qualified) in DB, or NIL
 when it cannot be determined unambiguously."
   (when db
@@ -679,6 +686,21 @@ when it cannot be determined unambiguously."
        (asql-db-tables db))
       (if (or ambiguous (zerop count)) nil found))))
 
+(defun db-column-collation (db name table)
+  "Declared collation of column NAME (of TABLE when qualified) in DB, or NIL
+when it cannot be determined unambiguously.  Uses the per-query cache when bound."
+  (when db
+    (let ((cache *query-collation-cache*))
+      (if (and cache (eq (car cache) db))
+          (let ((entries (cdr cache)))
+            (dolist (e entries
+                     (let ((v (%db-column-collation-uncached db name table)))
+                       (setf (cdr cache) (cons (list table name v) entries))
+                       v))
+              (when (and (equal (car e) table) (string= (cadr e) name))
+                (return (caddr e)))))
+          (%db-column-collation-uncached db name table)))))
+
 (defun expr-collation-name (e db)
   "The collation expression E uses: an explicit COLLATE, else the declared
 collation of the column it names, else BINARY."
@@ -697,12 +719,156 @@ the declared collation of a named column, else BINARY."
   (or (expr-explicit-collation left)
       (expr-explicit-collation right)
       (let ((lc (and (col-expr-p left)
-                     (db-column-collation db (col-expr-name left) (col-expr-table left))))
-            (rc (and (col-expr-p right)
-                     (db-column-collation db (col-expr-name right) (col-expr-table right)))))
-        (cond ((and lc (not (string= lc "BINARY"))) lc)
-              ((and rc (not (string= rc "BINARY"))) rc)
-              (t "BINARY")))))
+                     (db-column-collation db (col-expr-name left) (col-expr-table left)))))
+        (if (and lc (not (string= lc "BINARY")))
+            lc
+            (let ((rc (and (col-expr-p right)
+                           (db-column-collation db (col-expr-name right) (col-expr-table right)))))
+              (if (and rc (not (string= rc "BINARY")))
+                  rc
+                  "BINARY"))))))
+
+(defun %normalize-coll (coll)
+  "Represent default BINARY collation as NIL so SQL-VALUE-COMPARE skips collation checks."
+  (if (and coll (string= coll "BINARY")) nil coll))
+
+(defun %resolve-col-gi-ci (groups table name)
+  "Resolve TABLE.NAME against RSource GROUPS (list of (ALIAS . NAMES-VEC))
+using FRAME-LOOKUP rules, returning (values GI CI) or NIL when missing,
+ambiguous, excluded, or shadowed by trigger NEW/OLD."
+  (when (null groups) (return-from %resolve-col-gi-ci nil))
+  (when (and table (string-equal table "excluded"))
+    (return-from %resolve-col-gi-ci nil))
+  (when (and table (trigger-resolve-column table name))
+    (return-from %resolve-col-gi-ci nil))
+  (let ((merged-gi nil) (merged-ci nil)
+        (hit-gi nil) (hit-ci nil)
+        (matches 0)
+        (gi 0))
+    (dolist (g groups)
+      (let ((alias (car g))
+            (names (cdr g)))
+        (when (or (null table)
+                  (and alias (stringp alias) (string= alias table)))
+          (let ((n (length names)))
+            (dotimes (ci n)
+              (when (string= (aref names ci) name)
+                (if (and (null table)
+                         (stringp alias)
+                         (string= alias *using-group-alias*))
+                    (setq merged-gi gi merged-ci ci)
+                    (progn
+                      (incf matches)
+                      (when (= matches 1)
+                        (setq hit-gi gi hit-ci ci))))
+                (return))))))
+      (incf gi))
+    (cond (merged-gi (values merged-gi merged-ci))
+          ((= matches 1) (values hit-gi hit-ci))
+          (t nil))))
+
+(defparameter *fts5-aux-func-names*
+  '("bm25" "highlight" "snippet" "fts5" "fts5_locale" "fts5_get_locale" "fts5_insttoken")
+  "FTS5 functions that inspect raw COL-EXPR AST nodes for table names.")
+
+(defun compile-query-expr (e groups db)
+  "Produce a query-local copy of expression E with unambiguous column refs
+pre-resolved to COLREF-NODE and comparison/BETWEEN collations hoisted into
+CMP-NODE / BETWEEN-NODE.  Never mutates cached AST nodes."
+  (cond
+    ((null e) nil)
+    ((col-expr-p e)
+     (multiple-value-bind (gi ci)
+         (%resolve-col-gi-ci groups (col-expr-table e) (col-expr-name e))
+       (if gi (make-colref-node :gi gi :ci ci) e)))
+    ((lit-expr-p e) e)
+    ((colref-node-p e) e)
+    ((cmp-node-p e) e)
+    ((between-node-p e) e)
+    ((binary-expr-p e)
+     (let* ((op (binary-expr-op e))
+            (orig-l (binary-expr-left e))
+            (orig-r (binary-expr-right e)))
+       (if (member op '(:eq :ne :lt :le :gt :ge))
+           (let ((coll (%normalize-coll (compare-collation db orig-l orig-r)))
+                 (nl (compile-query-expr orig-l groups db))
+                 (nr (compile-query-expr orig-r groups db)))
+             (make-cmp-node :op op :left nl :right nr :coll coll))
+           (let ((nl (compile-query-expr orig-l groups db))
+                 (nr (compile-query-expr orig-r groups db)))
+             (if (and (eq nl orig-l) (eq nr orig-r))
+                 e
+                 (make-binary-expr :op op :left nl :right nr))))))
+    ((unary-expr-p e)
+     (let* ((orig (unary-expr-arg e))
+            (na (compile-query-expr orig groups db)))
+       (if (eq na orig) e (make-unary-expr :op (unary-expr-op e) :arg na))))
+    ((collate-expr-p e)
+     (let* ((orig (collate-expr-arg e))
+            (na (compile-query-expr orig groups db)))
+       (if (eq na orig) e (make-collate-expr :arg na :collation (collate-expr-collation e)))))
+    ((between-expr-p e)
+     (let* ((oa (between-expr-arg e))
+            (ol (between-expr-low e))
+            (oh (between-expr-high e))
+            (coll (%normalize-coll (compare-collation db oa ol)))
+            (na (compile-query-expr oa groups db))
+            (nl (compile-query-expr ol groups db))
+            (nh (compile-query-expr oh groups db)))
+       (make-between-node :arg na :low nl :high nh
+                          :not-p (between-expr-not-p e) :coll coll)))
+    ((is-null-expr-p e)
+     (let* ((orig (is-null-expr-arg e))
+            (na (compile-query-expr orig groups db)))
+       (if (eq na orig) e (make-is-null-expr :arg na :not-p (is-null-expr-not-p e)))))
+    ((is-distinct-expr-p e)
+     (let* ((ol (is-distinct-expr-left e))
+            (or- (is-distinct-expr-right e))
+            (nl (compile-query-expr ol groups db))
+            (nr (compile-query-expr or- groups db)))
+       (if (and (eq nl ol) (eq nr or-))
+           e
+           (make-is-distinct-expr :left nl :right nr :not-p (is-distinct-expr-not-p e)))))
+    ((cast-expr-p e)
+     (let* ((orig (cast-expr-arg e))
+            (na (compile-query-expr orig groups db)))
+       (if (eq na orig) e (make-cast-expr :arg na :type (cast-expr-type e)))))
+    ((like-expr-p e)
+     (let* ((oa (like-expr-arg e))
+            (op (like-expr-pattern e))
+            (oe (like-expr-escape e))
+            (na (compile-query-expr oa groups db))
+            (np (compile-query-expr op groups db))
+            (ne (compile-query-expr oe groups db)))
+       (if (and (eq na oa) (eq np op) (eq ne oe))
+           e
+           (make-like-expr :arg na :pattern np :escape ne
+                           :not-p (like-expr-not-p e) :glob-p (like-expr-glob-p e)))))
+    ((func-expr-p e)
+     (if (or (func-expr-over e)
+             (func-expr-filter e)
+             (member (string-downcase (func-expr-name e))
+                     *fts5-aux-func-names* :test #'string=))
+         e
+         (let* ((orig-args (func-expr-args e))
+                (changed nil)
+                (new-args nil))
+           (dolist (a orig-args)
+             (let ((na (compile-query-expr a groups db)))
+               (unless (eq na a) (setq changed t))
+               (push na new-args)))
+           (if changed
+               (make-func-expr :name (func-expr-name e)
+                               :args (nreverse new-args)
+                               :distinct (func-expr-distinct e)
+                               :star (func-expr-star e)
+                               :filter nil
+                               :over nil)
+               e))))
+    ;; Keep in-expr, case-expr, match-expr, exists-expr, subquery-expr, param-expr,
+    ;; raise-expr, star-expr untouched (they either inspect col-expr directly for
+    ;; collations/table names or run their own SELECT compilation).
+    (t e)))
 
 (defun nocase-join-p (on using db)
   "True when a hash join under this ON / USING clause would compare a NOCASE
@@ -732,20 +898,38 @@ collated column through a collation-blind hash key."
   (cond
     ((lit-expr-p e)
      (let ((v (lit-expr-value e))) (if (eq v :null) +sql-null+ v)))
+    ((colref-node-p e)
+     (let* ((gi (colref-node-gi e))
+            (gs (rowframe-groups (ectx-frame ec)))
+            (g (if (= gi 0) (car gs) (nth gi gs))))
+       (aref (colgroup-values g) (colref-node-ci e))))
+    ((cmp-node-p e)
+     (sql-compare-op (cmp-node-op e)
+                     (eval-expr (cmp-node-left e) ec)
+                     (eval-expr (cmp-node-right e) ec)
+                     (cmp-node-coll e)))
+    ((between-node-p e)
+     (let* ((v (eval-expr (between-node-arg e) ec))
+            (lo (eval-expr (between-node-low e) ec))
+            (hi (eval-expr (between-node-high e) ec))
+            (coll (between-node-coll e))
+            (r (sql-and (sql-compare-op :ge v lo coll) (sql-compare-op :le v hi coll))))
+       (if (between-node-not-p e) (sql-not r) r)))
     ((collate-expr-p e) (eval-expr (collate-expr-arg e) ec))
     ((raise-expr-p e) (eval-raise-expr e ec))
     ((match-expr-p e) (fts5-eval-match e ec))
     ((col-expr-p e)
      ;; the hidden `rank' column of an FTS5 virtual table carries bm25(TABLE)
-     (multiple-value-bind (hv hidden) (fts5-hidden-column-value e ec)
-       (if hidden
-           hv
-           (multiple-value-bind (vals idx)
-               (resolve-column ec (col-expr-table e) (col-expr-name e))
-             (aref vals idx)))))
-    ((colref-node-p e)
-     (let ((g (nth (colref-node-gi e) (rowframe-groups (ectx-frame ec)))))
-       (aref (colgroup-values g) (colref-node-ci e))))
+     (let ((name (col-expr-name e)))
+       (when (and (= (length name) 4)
+                  (let ((c0 (char name 0)))
+                    (or (char= c0 #\r) (char= c0 #\R))))
+         (multiple-value-bind (hv hidden) (fts5-hidden-column-value e ec)
+           (when hidden
+             (return-from eval-expr hv))))
+       (multiple-value-bind (vals idx)
+           (resolve-column ec (col-expr-table e) name)
+         (aref vals idx))))
     ((unary-expr-p e)
      (let ((v (eval-expr (unary-expr-arg e) ec)))
        (case (unary-expr-op e)
@@ -1031,14 +1215,15 @@ and no non-deterministic functions (any nested subquery is checked recursively).
   "Evaluate uncorrelated IN subquery Q once per statement and cache an O(1) hash set."
   (declare (ignore ec))
   (let* ((cache *in-subquery-cache*)
+         (ht-cache (if (or (null cache) (eq cache :lazy)) nil cache))
          (ckw (cond ((and coll (string-equal coll "NOCASE")) :nocase)
                     ((and coll (string-equal coll "RTRIM")) :rtrim)
                     (t :binary)))
          (ckey (cons q ckw))
-         (entry (and cache (gethash ckey cache))))
+         (entry (and ht-cache (gethash ckey ht-cache))))
     (unless entry
       (multiple-value-bind (cols rows)
-          (let ((*in-subquery-cache* (make-hash-table :test 'equal)))
+          (let ((*in-subquery-cache* :lazy))
             (exec-select q db params nil))
         (unless (= (length cols) 1)
           (error 'sql-runtime-error :code "21000"
@@ -1053,7 +1238,11 @@ and no non-deterministic functions (any nested subquery is checked recursively).
                   (setq has-null t)
                   (setf (gethash (sql-collate-key rv coll) ht) t))))
           (setq entry (list empty has-null ht))
-          (when cache (setf (gethash ckey cache) entry)))))
+          (when cache
+            (let ((ht-store (if (eq cache :lazy)
+                                (setf *in-subquery-cache* (make-hash-table :test 'equal))
+                                cache)))
+              (setf (gethash ckey ht-store) entry))))))
     entry))
 
 (defun eval-in (e ec)
@@ -2047,24 +2236,25 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
                              (kind (fused-agg-kind e)))
                         (if (null kind)
                             (setq ok nil)
-                            (progn
+                            (let ((arg (first (func-expr-args e))))
                               (push (make-facc :kind kind
-                                               :arg (first (func-expr-args e))
+                                               :arg (when arg (compile-query-expr arg groups db))
                                                :count 0
                                                :total +sql-null+
                                                :best +sql-null+)
                                     accs)
                               (push (select-item-outname it) outnames)))))
                     (when (and ok accs)
-                      (make-jagg-plan
-                       :ltable ltbl :rtable rtbl
-                       :lalias lalias :ralias ralias
-                       :lwidth lwidth :rwidth rwidth
-                       :key-left (car (car keys))
-                       :key-right (cdr (car keys))
-                       :accs (nreverse accs)
-                       :outnames (coerce (nreverse outnames) 'vector)
-                       :where (stmt-select-where stmt)))))))))))))
+                      (let ((w (stmt-select-where stmt)))
+                        (make-jagg-plan
+                         :ltable ltbl :rtable rtbl
+                         :lalias lalias :ralias ralias
+                         :lwidth lwidth :rwidth rwidth
+                         :key-left (car (car keys))
+                         :key-right (cdr (car keys))
+                         :accs (nreverse accs)
+                         :outnames (coerce (nreverse outnames) 'vector)
+                         :where (when w (compile-query-expr w groups db)))))))))))))))
 
 (defun facc-update (a ec)
   "Fold one joined row (visible through EC) into accumulator A."
