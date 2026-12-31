@@ -31,6 +31,32 @@
 ;;;   (fts3tokenize-rows tok input)
 
 ;;;; ---------------------------------------------------------------------------
+;;;; Per-DB tokenizer side table for fts3/fts4 (survives fts5-sync)
+;;;; ---------------------------------------------------------------------------
+
+(defvar *fts34-tokenizers* (make-hash-table :test 'eq)
+  "Weak-free side table mapping DB -> (hash catalog-key -> tokenizer-name)
+for fts3/fts4 virtual tables, kept outside fts-table-index so FTS5-SYNC never
+overwrites the declared tokenizer.")
+
+(defun fts34-key (db name)
+  "Canonical lower-case catalog key for virtual table NAME in DB."
+  (db-catalog-key db (string-downcase name)))
+
+(defun fts34-set-table-tokenizer (db key tok)
+  "Record tokenizer TOK for fts3/fts4 table KEY in DB."
+  (let ((tbl (gethash db *fts34-tokenizers*)))
+    (unless tbl
+      (setq tbl (make-hash-table :test 'equal))
+      (setf (gethash db *fts34-tokenizers*) tbl))
+    (setf (gethash key tbl) tok)))
+
+(defun fts34-get-table-tokenizer (db key)
+  "Return the recorded tokenizer for fts3/fts4 table KEY in DB, defaulting to \"simple\"."
+  (let ((tbl (gethash db *fts34-tokenizers*)))
+    (or (and tbl (gethash key tbl)) "simple")))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; Module predicates and argument normalization
 ;;;; ---------------------------------------------------------------------------
 
@@ -59,13 +85,17 @@
              (string= m "fts4aux")
              (string= m "fts3tokenize")))))
 
-(defun fts34-fts-source-module-p (mod)
-  "True when MOD can serve as the source table of fts5vocab or fts4aux."
-  (and (stringp mod)
-       (let ((m (string-downcase mod)))
-         (or (string= m "fts5")
-             (string= m "fts3")
-             (string= m "fts4")))))
+(defun fts34-source-compatible-p (caller-mod src-mod)
+  "True when SRC-MOD is a valid source table module for CALLER-MOD, matching
+SQLite 3.53.1: fts5vocab accepts only fts5; fts4aux accepts only fts3 or fts4."
+  (and (stringp caller-mod)
+       (stringp src-mod)
+       (let ((c (string-downcase caller-mod))
+             (s (string-downcase src-mod)))
+         (cond
+           ((string= c "fts5vocab") (string= s "fts5"))
+           ((string= c "fts4aux") (or (string= s "fts3") (string= s "fts4")))
+           (t nil)))))
 
 (defun fts34-strip-quotes (s)
   "Trim ASCII whitespace and strip one matching outer pair of single or double quotes."
@@ -102,21 +132,22 @@ Accepts simple, unicode61, and ascii; refuses all others with SQLSTATE 0A000."
 
 (defun fts34-check-option (module key value)
   "Validate one CREATE VIRTUAL TABLE option for fts3 or fts4.
-Refuses legacy custom options (compress, uncompress, matchinfo, custom SQL
-callbacks, and unsupported tokenizers/options) loudly with SQLSTATE 0A000."
-  (let ((k (string-downcase (fts5-trimmed key)))
+Accepts only tokenize=simple or tokenize=unicode61; refuses legacy custom
+options (compress, uncompress, matchinfo, columnsize, ascii, custom SQL
+callbacks, and all other options) loudly with SQLSTATE 0A000 naming MODULE."
+  (let ((mod (string-downcase (or module "fts3")))
+        (k (string-downcase (fts5-trimmed key)))
         (v (string-downcase (fts34-strip-quotes (or value "")))))
     (cond
-      ((or (string= k "compress")
-           (string= k "uncompress")
-           (string= k "matchinfo"))
-       (error 'sql-unsupported-error
-              :message (format nil "~A option ~A is not supported" module k)))
       ((string= k "tokenize")
-       (fts34-normalize-tokenizer v)
-       t)
+       (cond
+         ((or (string= v "simple") (string= v "unicode61")) v)
+         (t (error 'sql-unsupported-error
+                   :message (format nil "~A tokenizer ~A is not supported"
+                                    mod (fts34-strip-quotes (or value "")))))))
       (t
-       (fts5-check-option k v)))))
+       (error 'sql-unsupported-error
+              :message (format nil "~A option ~A is not supported" mod k))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Table installation helpers
@@ -128,10 +159,11 @@ Returns T when creation should proceed, or NIL when IF NOT EXISTS is a no-op."
   (when (position #\. name)
     (error 'sql-unsupported-error
            :message "schema-qualified virtual table names are not supported"))
-  (let ((existing (or (find-table db name)
-                      (gethash name (db-temp-tables db))
-                      (gethash name (db-main-views db))
-                      (gethash name (db-temp-views db)))))
+  (let* ((lname (string-downcase name))
+         (existing (or (find-table db lname)
+                       (gethash lname (db-temp-tables db))
+                       (gethash lname (db-main-views db))
+                       (gethash lname (db-temp-views db)))))
     (when existing
       (if ine
           (return-from fts34-check-table-target nil)
@@ -163,14 +195,16 @@ table PRAGMA table_info output."
           (make-asql-table :name key :columns infos :rows nil))))
 
 (defun fts34-lookup-source-fts (db raw-name caller-mod)
-  "Resolve RAW-NAME to an existing fts5/fts3/fts4 FTS-TABLE record in DB."
-  (let* ((clean (fts34-strip-quotes (or raw-name "")))
-         (key (db-catalog-key db clean))
+  "Resolve RAW-NAME to a compatible source FTS-TABLE record for CALLER-MOD."
+  (let* ((clean (string-downcase (fts34-strip-quotes (or raw-name ""))))
+         (key (fts34-key db clean))
          (ht (db-fts-tables db))
          (ft (and ht (gethash key ht))))
-    (unless (and ft (fts34-fts-source-module-p (fts-table-module ft)))
+    (unless (and ft (fts34-source-compatible-p caller-mod (fts-table-module ft)))
       (error 'sql-runtime-error :code "42P01"
-             :message (format nil "no such fts table for ~A: ~A" caller-mod clean)))
+             :message (if (string-equal caller-mod "fts5vocab")
+                          (format nil "no such fts5 table: ~A" clean)
+                          (format nil "no such fts3/fts4 table: ~A" clean))))
     (values key ft)))
 
 ;;;; ---------------------------------------------------------------------------
@@ -178,19 +212,24 @@ table PRAGMA table_info output."
 ;;;; ---------------------------------------------------------------------------
 
 (defun fts34-create-text-table (db name module cols opts)
-  "Create an fts3 or fts4 virtual table delegating storage and sync to FTS5."
-  (dolist (o opts)
-    (fts34-check-option module (car o) (cdr o)))
-  (when (null cols)
-    (error 'sql-runtime-error :code "42601"
-           :message (format nil "~A virtual table ~A needs at least one column"
-                            module name)))
-  (let* ((names (mapcar #'string-downcase cols))
-         (key (db-catalog-key db name)))
-    (fts34-install-asql-table db key names)
-    (fts5-register-table db key module names)
-    (db-mark-schema-dirty db)
-    (make-exec-result :command-p t :tag "CREATE VIRTUAL TABLE")))
+  "Create an fts3 or fts4 virtual table delegating storage and sync to FTS5,
+and record the declared tokenizer (default \"simple\") in *FTS34-TOKENIZERS*."
+  (let ((tok "simple"))
+    (dolist (o opts)
+      (let ((res (fts34-check-option module (car o) (cdr o))))
+        (when (string-equal (fts5-trimmed (car o)) "tokenize")
+          (setq tok res))))
+    (when (null cols)
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "~A virtual table ~A needs at least one column"
+                              module name)))
+    (let* ((names (mapcar #'string-downcase cols))
+           (key (fts34-key db name)))
+      (fts34-install-asql-table db key names)
+      (fts5-register-table db key module names)
+      (fts34-set-table-tokenizer db key tok)
+      (db-mark-schema-dirty db)
+      (make-exec-result :command-p t :tag "CREATE VIRTUAL TABLE"))))
 
 (defun fts34-create-fts5vocab-table (db name cols opts)
   "Create an fts5vocab(tab, row|col|instance) virtual table."
@@ -211,7 +250,7 @@ table PRAGMA table_info output."
     (multiple-value-bind (src-key src-ft)
         (fts34-lookup-source-fts db (first cols) "fts5vocab")
       (declare (ignore src-ft))
-      (let* ((key (db-catalog-key db name))
+      (let* ((key (fts34-key db name))
              (ft (make-fts-table :name key
                                  :module "fts5vocab"
                                  :columns (coerce schema 'vector)
@@ -236,7 +275,7 @@ table PRAGMA table_info output."
       (fts34-lookup-source-fts db (first cols) "fts4aux")
     (declare (ignore src-ft))
     (let* ((schema '("term" "col" "documents" "occurrences"))
-           (key (db-catalog-key db name))
+           (key (fts34-key db name))
            (ft (make-fts-table :name key
                                :module "fts4aux"
                                :columns (coerce schema 'vector)
@@ -261,7 +300,7 @@ table PRAGMA table_info output."
                     "simple"
                     (fts34-normalize-tokenizer (first cols))))
            (schema '("input" "token" "start" "end" "position"))
-           (key (db-catalog-key db name))
+           (key (fts34-key db name))
            (ft (make-fts-table :name key
                                :module "fts3tokenize"
                                :columns (coerce schema 'vector)
@@ -296,8 +335,20 @@ for fts3, fts4, fts5vocab, fts4aux, or fts3tokenize."
 ;;;; Live vocabulary row extraction (fts5vocab and fts4aux)
 ;;;; ---------------------------------------------------------------------------
 
+(defun fts34-tokenize-value (db src-ft value)
+  "Tokenize one column VALUE for SRC-FT: fts5 uses FTS5-TOKENIZE-VALUE;
+fts3/fts4 use the table's recorded tokenizer via FTS3TOKENIZE-ROWS."
+  (cond
+    ((or (null value) (sql-null-p value)) nil)
+    ((and (vectorp value) (not (stringp value))) nil)
+    ((fts34-text-module-p (fts-table-module src-ft))
+     (let ((tok (fts34-get-table-tokenizer db (fts-table-name src-ft))))
+       (mapcar (lambda (r) (aref r 1))
+               (fts3tokenize-rows tok value))))
+    (t (fts5-tokenize-value value))))
+
 (defun fts34-collect-vocab (db src-ft)
-  "Scan the live rows of SRC-FT (using FTS5-TOKENIZE-VALUE) and return
+  "Scan the live rows of SRC-FT (using FTS34-TOKENIZE-VALUE) and return
 (values SORTED-TERMS TERM-TOTAL-DOCS TERM-TOTAL-CNTS TERM-COL-STATS TERM-INSTANCES COLNAMES).
   - TERM-TOTAL-DOCS: hash term -> distinct rowid count across all columns
   - TERM-TOTAL-CNTS: hash term -> total token occurrences across all columns
@@ -320,7 +371,8 @@ for fts3, fts4, fts5vocab, fts4aux, or fts3tokenize."
         (incf rid)
         (let ((row-seen (make-hash-table :test 'equal)))
           (dotimes (ci ncols)
-            (let ((toks (fts5-tokenize-value
+            (let ((toks (fts34-tokenize-value
+                         db src-ft
                          (if (< ci (length row)) (aref row ci) +sql-null+)))
                   (col-seen (make-hash-table :test 'equal))
                   (offset 0))
@@ -356,17 +408,18 @@ for fts3, fts4, fts5vocab, fts4aux, or fts3tokenize."
 (defun fts34-vocab-rows (db name)
   "Compute live rows (as a list of row vectors) for an fts5vocab or fts4aux
 virtual table NAME in DB."
-  (let* ((key (db-catalog-key db name))
+  (let* ((key (fts34-key db name))
          (ht (db-fts-tables db))
          (ft (and ht (gethash key ht)))
          (meta (and ft (fts-table-index ft)))
-         (kind (and (consp meta) (getf meta :kind))))
+         (kind (and (consp meta) (getf meta :kind)))
+         (vmod (if (eq kind :fts4aux) "fts4aux" "fts5vocab")))
     (unless (and ft (or (eq kind :fts5vocab) (eq kind :fts4aux)))
       (error 'sql-runtime-error :code "42P01"
              :message (format nil "no such vocab virtual table: ~A" name)))
     (let* ((src-key (getf meta :source-table))
            (src-ft (and ht (gethash src-key ht))))
-      (unless (and src-ft (fts34-fts-source-module-p (fts-table-module src-ft)))
+      (unless (and src-ft (fts34-source-compatible-p vmod (fts-table-module src-ft)))
         (error 'sql-runtime-error :code "42P01"
                :message (format nil "no such fts table: ~A" src-key)))
       (multiple-value-bind (terms total-docs total-cnts col-stats instances colnames)
@@ -436,48 +489,81 @@ virtual table NAME in DB."
   (let ((code (char-code ch)))
     (and (< code 128) (alphanumericp ch))))
 
+(defun fts34-combining-mark-p (code)
+  "True for Unicode combining diacritical marks (U+0300..U+036F)."
+  (and (>= code #x0300) (<= code #x036F)))
+
 (defun fts34-unicode61-word-char-p (ch)
-  "Unicode61-style word character predicate matching SQLite 3.53.1 for ASCII
-and common Latin-1 / general punctuation separators."
+  "Unicode61-style word character predicate matching SQLite 3.53.1 for ASCII,
+combining diacritics, Latin/Greek letters, and common punctuation/symbol separators."
   (let ((code (char-code ch)))
     (cond
       ((< code 128) (alphanumericp ch))
       ;; Latin-1 controls, symbols, NBSP, middle dot, multiplication/division signs
       ((and (>= code #x80) (<= code #xBF)) nil)
       ((or (= code #xD7) (= code #xF7)) nil)
-      ;; General punctuation (dashes, smart quotes, ellipsis, etc.)
+      ;; General punctuation, currency symbols, arrows, math operators
       ((and (>= code #x2000) (<= code #x206F)) nil)
+      ((and (>= code #x20A0) (<= code #x20CF)) nil)
+      ((and (>= code #x2190) (<= code #x21FF)) nil)
+      ((and (>= code #x2200) (<= code #x22FF)) nil)
       (t t))))
 
 (defun fts34-fold-diacritic-char (ch)
-  "Fold Latin-1 accented characters to their ASCII base letter and lowercase,
-matching SQLite 3.53.1 unicode61 default remove_diacritics=1."
+  "Fold ASCII, Latin-1, Central European/Polish, and Greek characters to match
+SQLite 3.53.1 unicode61 default remove_diacritics=1."
   (let ((code (char-code ch)))
     (cond
+      ;; ASCII A-Z
       ((and (>= code 65) (<= code 90)) (code-char (+ code 32)))
+      ;; Latin-1 Supplement diacritics & special letters
       ((or (and (>= code #xC0) (<= code #xC5))
            (and (>= code #xE0) (<= code #xE5))) #\a)
+      ((or (= code #xC6) (= code #xE6)) (code-char #xE6))     ; Æ/æ -> æ
       ((or (= code #xC7) (= code #xE7)) #\c)
       ((or (and (>= code #xC8) (<= code #xCB))
            (and (>= code #xE8) (<= code #xEB))) #\e)
       ((or (and (>= code #xCC) (<= code #xCF))
            (and (>= code #xEC) (<= code #xEF))) #\i)
+      ((or (= code #xD0) (= code #xF0)) (code-char #xF0))     ; Ð/ð -> ð
       ((or (= code #xD1) (= code #xF1)) #\n)
       ((or (and (>= code #xD2) (<= code #xD6))
            (and (>= code #xF2) (<= code #xF6))) #\o)
+      ((or (= code #xD8) (= code #xF8)) (code-char #xF8))     ; Ø/ø -> ø
       ((or (and (>= code #xD9) (<= code #xDC))
            (and (>= code #xF9) (<= code #xFC))) #\u)
       ((or (= code #xDD) (= code #xFD) (= code #xFF)) #\y)
+      ((or (= code #xDE) (= code #xFE)) (code-char #xFE))     ; Þ/þ -> þ
+      ;; Polish / Central European (Latin Extended-A)
+      ((or (= code #x0104) (= code #x0105)) #\a)              ; Ą/ą -> a
+      ((or (= code #x0106) (= code #x0107)                    ; Ć/ć -> c
+           (= code #x010C) (= code #x010D)) #\c)              ; Č/č -> c
+      ((or (= code #x0118) (= code #x0119)) #\e)              ; Ę/ę -> e
+      ((or (= code #x0141) (= code #x0142)) (code-char #x0142)) ; Ł/ł -> ł
+      ((or (= code #x0143) (= code #x0144)) #\n)              ; Ń/ń -> n
+      ((or (= code #x015A) (= code #x015B)                    ; Ś/ś -> s
+           (= code #x0160) (= code #x0161)) #\s)              ; Š/š -> s
+      ((or (= code #x0179) (= code #x017A)                    ; Ź/ź -> z
+           (= code #x017B) (= code #x017C)                    ; Ż/ż -> z
+           (= code #x017D) (= code #x017E)) #\z)              ; Ž/ž -> z
+      ;; Greek uppercase -> lowercase (U+0391..U+03A1, U+03A3..U+03A9) & final sigma ς -> σ
+      ((or (and (>= code #x0391) (<= code #x03A1))
+           (and (>= code #x03A3) (<= code #x03A9)))
+       (code-char (+ code 32)))
+      ((= code #x03C2) (code-char #x03C3))
       (t ch))))
 
 (defun fts34-normalize-token (tok raw)
-  "Normalize one raw token substring RAW under tokenizer TOK."
+  "Normalize one raw token substring RAW under tokenizer TOK.
+For unicode61, drops combining marks (U+0300..U+036F) and folds diacritics/case."
   (let ((n (length raw)))
     (cond
       ((string= tok "unicode61")
-       (let ((out (make-string n)))
-         (dotimes (i n out)
-           (setf (char out i) (fts34-fold-diacritic-char (char raw i))))))
+       (with-output-to-string (out)
+         (dotimes (i n)
+           (let ((ch (char raw i)))
+             (unless (fts34-combining-mark-p (char-code ch))
+               (write-char (fts34-fold-diacritic-char ch) out))))))
       (t
        (let ((out (make-string n)))
          (dotimes (i n out)
