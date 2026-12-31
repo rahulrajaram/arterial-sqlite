@@ -785,28 +785,89 @@ recorded in ORIG-MAP, never synthetic rowid/_rowid_/oid columns."
              (push v acc))))))
     (nreverse acc)))
 
+(defun %simple-lit-or-param-val (expr params)
+  "Resolve a literal or numbered parameter ($1..$N) expression against PARAMS.
+Returns (values VAL T) on success, or (values NIL NIL) to bail to the normal path
+(including positional ? parameters so eval-expr raises sql-unsupported-error)."
+  (cond
+    ((lit-expr-p expr)
+     (values (lit-expr-value expr) t))
+    ((param-expr-p expr)
+     (let ((idx (param-expr-index expr)))
+       (cond
+         ((null idx) (values nil nil))
+         ((or (null params) (<= idx 0) (> idx (length params)))
+          (error 'sql-runtime-error :code "42P02"
+                 :message (format nil "no value supplied for parameter $~D" idx)))
+         (t (values (aref params (1- idx)) t)))))
+    (t (values nil nil))))
+
+(defun %project-sorted-range-fast (sv start end cis)
+  "Project all rows in sorted bucket vector SV over [START, END) through integer
+column indices CIS into fresh row vectors."
+  (let ((ncols (length cis))
+        (acc nil))
+    (when (< start end)
+      (case ncols
+        (1 (let ((c0 (aref cis 0)))
+             (do ((k start (1+ k)))
+                 ((>= k end))
+               (dolist (r (cdr (aref sv k)))
+                 (push (vector (aref r c0)) acc)))))
+        (2 (let ((c0 (aref cis 0))
+                 (c1 (aref cis 1)))
+             (do ((k start (1+ k)))
+                 ((>= k end))
+               (dolist (r (cdr (aref sv k)))
+                 (push (vector (aref r c0) (aref r c1)) acc)))))
+        (3 (let ((c0 (aref cis 0))
+                 (c1 (aref cis 1))
+                 (c2 (aref cis 2)))
+             (do ((k start (1+ k)))
+                 ((>= k end))
+               (dolist (r (cdr (aref sv k)))
+                 (push (vector (aref r c0) (aref r c1) (aref r c2)) acc)))))
+        (4 (let ((c0 (aref cis 0))
+                 (c1 (aref cis 1))
+                 (c2 (aref cis 2))
+                 (c3 (aref cis 3)))
+             (do ((k start (1+ k)))
+                 ((>= k end))
+               (dolist (r (cdr (aref sv k)))
+                 (push (vector (aref r c0) (aref r c1) (aref r c2) (aref r c3)) acc)))))
+        (otherwise
+         (do ((k start (1+ k)))
+             ((>= k end))
+           (dolist (r (cdr (aref sv k)))
+             (let ((v (make-array ncols)))
+               (dotimes (j ncols)
+                 (setf (aref v j) (aref r (aref cis j))))
+               (push v acc)))))))
+    (nreverse acc)))
+
 (defun %extract-simple-cmp (expr alias)
-  "Extract (values COL-NAME OP LIT-VAL) for `col <op> lit` / `lit <op> col`
-where OP is :eq/:lt/:le/:gt/:ge and LIT-VAL is integer or string, else NIL."
+  "Extract (values COL-NAME OP RHS-EXPR) for `col <op> expr` / `expr <op> col`
+where OP is :eq/:lt/:le/:gt/:ge and RHS-EXPR is a literal or numbered parameter,
+else NIL."
   (when (binary-expr-p expr)
     (let ((op (binary-expr-op expr)))
       (when (member op '(:eq :lt :le :gt :ge))
         (let ((wl (binary-expr-left expr))
               (wr (binary-expr-right expr))
-              (col nil) (lit nil) (flip nil))
+              (col nil) (rhs nil) (flip nil))
           (cond
-            ((and (col-expr-p wl) (lit-expr-p wr))
-             (setq col wl lit wr))
-            ((and (lit-expr-p wl) (col-expr-p wr))
-             (setq col wr lit wl flip t))
+            ((and (col-expr-p wl)
+                  (or (lit-expr-p wr) (and (param-expr-p wr) (param-expr-index wr))))
+             (setq col wl rhs wr))
+            ((and (or (lit-expr-p wl) (and (param-expr-p wl) (param-expr-index wl)))
+                  (col-expr-p wr))
+             (setq col wr rhs wl flip t))
             (t (return-from %extract-simple-cmp nil)))
-          (let ((lval (lit-expr-value lit))
-                (ctbl (col-expr-table col))
+          (let ((ctbl (col-expr-table col))
                 (cname (col-expr-name col)))
-            (when (and (or (integerp lval) (stringp lval))
-                       (or (null ctbl) (string= ctbl alias))
+            (when (and (or (null ctbl) (string= ctbl alias))
                        (not (%implicit-rowid-col-name-p cname)))
-              (values cname (if flip (index-flip-op op) op) lval))))))))
+              (values cname (if flip (index-flip-op op) op) rhs))))))))
 
 (defun %temp-shadowed-table-ref-p (db ref)
   "T when table-ref REF names explicit schema \"temp\" or is shadowed by a TEMP table/view."
@@ -820,11 +881,12 @@ where OP is :eq/:lt/:le/:gt/:ge and LIT-VAL is integer or string, else NIL."
                  (or (and tt (> (hash-table-count tt) 0) (gethash name tt))
                      (and tv (> (hash-table-count tv) 0) (gethash name tv)))))))))
 
-(defun %exec-simple-point-lookup (stmt db)
-  "Zero-overhead fast path for single-table `SELECT col1, ... FROM tbl WHERE col = lit`
-or `WHERE col op1 lit1 AND col op2 lit2` (range on one BINARY column) with no
-aggregates, windows, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET, DISTINCT, CTEs,
-virtual tables, implicit rowid refs, or affinity-converting comparisons.
+(defun %exec-simple-point-lookup (stmt db params)
+  "Zero-overhead fast path for single-table `SELECT col1, ... FROM tbl WHERE col = val`
+or `WHERE col op1 val1 AND col op2 val2` (range on one BINARY column), where val is a
+literal or numbered parameter ($1..$N), with no aggregates, windows, GROUP BY, HAVING,
+ORDER BY, LIMIT, OFFSET, DISTINCT, CTEs, virtual tables, implicit rowid refs, or
+affinity-converting comparisons.
 Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to fall back."
   (when (or *cte-env*
             (stmt-select-group-by stmt)
@@ -850,9 +912,9 @@ Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to fall b
       ;; unqualified/public and a TEMP table or TEMP view shadows NAME.
       (when (%temp-shadowed-table-ref-p db from)
         (return-from %exec-simple-point-lookup (values nil nil nil)))
-      ;; Case 1: single equality `col = lit`
+      ;; Case 1: single equality `col = expr` / `expr = col`
       (when (eq wop :eq)
-        (multiple-value-bind (wname op lval) (%extract-simple-cmp where alias)
+        (multiple-value-bind (wname op rhs) (%extract-simple-cmp where alias)
           (declare (ignore op))
           (unless wname
             (return-from %exec-simple-point-lookup (values nil nil nil)))
@@ -866,25 +928,33 @@ Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to fall b
                 (return-from %exec-simple-point-lookup (values nil nil nil)))
               (let* ((wcol (aref cols wci))
                      (caff (sql-type-affinity (colinfo-type wcol))))
-                (unless (and (string= (colinfo-collation wcol) "BINARY")
-                             (if (integerp lval)
-                                 (not (eq caff :text))
-                                 (not (sql-numeric-affinity-p caff))))
+                (unless (string= (colinfo-collation wcol) "BINARY")
                   (return-from %exec-simple-point-lookup (values nil nil nil)))
                 (multiple-value-bind (cis outnames)
                     (%resolve-simple-proj-cols items cnames alias)
                   (unless cis
                     (return-from %exec-simple-point-lookup (values nil nil nil)))
-                  (let ((bucket (gethash lval (table-col-buckets tbl wci))))
-                    (return-from %exec-simple-point-lookup
-                      (values outnames (%project-row-list-fast bucket cis) t)))))))))
-      ;; Case 2: two-sided range `col op1 lit1 AND col op2 lit2` on one integer-bound column
+                  (multiple-value-bind (lval ok)
+                      (%simple-lit-or-param-val rhs params)
+                    (unless ok
+                      (return-from %exec-simple-point-lookup (values nil nil nil)))
+                    (when (or (eq lval :null) (eq lval +sql-null+))
+                      (return-from %exec-simple-point-lookup (values outnames nil t)))
+                    (unless (and (or (integerp lval) (stringp lval))
+                                 (if (integerp lval)
+                                     (not (eq caff :text))
+                                     (not (sql-numeric-affinity-p caff))))
+                      (return-from %exec-simple-point-lookup (values nil nil nil)))
+                    (let ((bucket (gethash lval (table-col-buckets tbl wci))))
+                      (return-from %exec-simple-point-lookup
+                        (values outnames (%project-row-list-fast bucket cis) t))))))))))
+      ;; Case 2: two-sided range `col op1 expr1 AND col op2 expr2` on one integer-bound column
       (when (eq wop :and)
-        (multiple-value-bind (c1 op1 v1) (%extract-simple-cmp (binary-expr-left where) alias)
-          (unless (and c1 (integerp v1) (member op1 '(:gt :ge :lt :le)))
+        (multiple-value-bind (c1 op1 e1) (%extract-simple-cmp (binary-expr-left where) alias)
+          (unless (and c1 (member op1 '(:gt :ge :lt :le)))
             (return-from %exec-simple-point-lookup (values nil nil nil)))
-          (multiple-value-bind (c2 op2 v2) (%extract-simple-cmp (binary-expr-right where) alias)
-            (unless (and c2 (string= c1 c2) (integerp v2) (member op2 '(:gt :ge :lt :le)))
+          (multiple-value-bind (c2 op2 e2) (%extract-simple-cmp (binary-expr-right where) alias)
+            (unless (and c2 (string= c1 c2) (member op2 '(:gt :ge :lt :le)))
               (return-from %exec-simple-point-lookup (values nil nil nil)))
             (let ((tbl (find-table db (db-qual-name schema name))))
               (unless tbl
@@ -903,61 +973,45 @@ Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to fall b
                       (%resolve-simple-proj-cols items cnames alias)
                     (unless cis
                       (return-from %exec-simple-point-lookup (values nil nil nil)))
-                    (let ((sv (table-col-sorted tbl wci)))
-                      (unless sv
+                    (multiple-value-bind (v1 ok1) (%simple-lit-or-param-val e1 params)
+                      (unless ok1
                         (return-from %exec-simple-point-lookup (values nil nil nil)))
-                      ;; Compute tightest [lo, hi) bounds
-                      (let ((lo nil) (lo-s nil) (hi nil) (hi-s nil))
-                        (dolist (b (list (list op1 v1) (list op2 v2)))
-                          (let ((op (first b)) (v (second b)))
+                      (multiple-value-bind (v2 ok2) (%simple-lit-or-param-val e2 params)
+                        (unless ok2
+                          (return-from %exec-simple-point-lookup (values nil nil nil)))
+                        (when (or (eq v1 :null) (eq v1 +sql-null+)
+                                  (eq v2 :null) (eq v2 +sql-null+))
+                          (return-from %exec-simple-point-lookup (values outnames nil t)))
+                        (unless (and (integerp v1) (integerp v2))
+                          (return-from %exec-simple-point-lookup (values nil nil nil)))
+                        (let ((sv (table-col-sorted tbl wci)))
+                          (unless sv
+                            (return-from %exec-simple-point-lookup (values nil nil nil)))
+                          ;; Compute tightest [lo, hi) bounds without list allocation
+                          (let ((lo nil) (lo-s nil) (hi nil) (hi-s nil))
                             (cond
-                              ((or (eq op :gt) (eq op :ge))
-                               (let ((st (eq op :gt)))
+                              ((or (eq op1 :gt) (eq op1 :ge))
+                               (setq lo v1 lo-s (eq op1 :gt)))
+                              ((or (eq op1 :lt) (eq op1 :le))
+                               (setq hi v1 hi-s (eq op1 :lt))))
+                            (cond
+                              ((or (eq op2 :gt) (eq op2 :ge))
+                               (let ((st (eq op2 :gt)))
                                  (when (or (null lo)
-                                           (> v lo)
-                                           (and (= v lo) st (not lo-s)))
-                                   (setq lo v lo-s st))))
-                              ((or (eq op :lt) (eq op :le))
-                               (let ((st (eq op :lt)))
+                                           (> v2 lo)
+                                           (and (= v2 lo) st (not lo-s)))
+                                   (setq lo v2 lo-s st))))
+                              ((or (eq op2 :lt) (eq op2 :le))
+                               (let ((st (eq op2 :lt)))
                                  (when (or (null hi)
-                                           (< v hi)
-                                           (and (= v hi) st (not hi-s)))
-                                   (setq hi v hi-s st)))))))
-                        (let* ((n (length sv))
-                               (start (if lo (sorted-bucket-lower sv lo lo-s) 0))
-                               (end (if hi (sorted-bucket-upper sv hi hi-s) n))
-                               (ncols (length cis))
-                               (acc nil))
-                          (do ((k start (1+ k)))
-                              ((>= k end))
-                            (let ((bucket (cdr (aref sv k))))
-                              (case ncols
-                                (1 (let ((c0 (aref cis 0)))
-                                     (dolist (r bucket)
-                                       (push (vector (aref r c0)) acc))))
-                                (2 (let ((c0 (aref cis 0))
-                                         (c1 (aref cis 1)))
-                                     (dolist (r bucket)
-                                       (push (vector (aref r c0) (aref r c1)) acc))))
-                                (3 (let ((c0 (aref cis 0))
-                                         (c1 (aref cis 1))
-                                         (c2 (aref cis 2)))
-                                     (dolist (r bucket)
-                                       (push (vector (aref r c0) (aref r c1) (aref r c2)) acc))))
-                                (4 (let ((c0 (aref cis 0))
-                                         (c1 (aref cis 1))
-                                         (c2 (aref cis 2))
-                                         (c3 (aref cis 3)))
-                                     (dolist (r bucket)
-                                       (push (vector (aref r c0) (aref r c1) (aref r c2) (aref r c3)) acc))))
-                                (otherwise
-                                 (dolist (r bucket)
-                                   (let ((v (make-array ncols)))
-                                     (dotimes (j ncols)
-                                       (setf (aref v j) (aref r (aref cis j))))
-                                     (push v acc)))))))
-                          (return-from %exec-simple-point-lookup
-                            (values outnames (nreverse acc) t))))))))))))))
+                                           (< v2 hi)
+                                           (and (= v2 hi) st (not hi-s)))
+                                   (setq hi v2 hi-s st)))))
+                            (let* ((n (length sv))
+                                   (start (if lo (sorted-bucket-lower sv lo lo-s) 0))
+                                   (end (if hi (sorted-bucket-upper sv hi hi-s) n)))
+                              (return-from %exec-simple-point-lookup
+                                (values outnames (%project-sorted-range-fast sv start end cis) t))))))))))))))))
   (values nil nil nil))
 
 (defun %compile-facc-fast-spec (acc)
@@ -1167,7 +1221,7 @@ Returns (values COLUMN-NAMES ROWS)."
   ;; Fast path for plain single-table point lookup `SELECT c1, ... FROM t WHERE k = lit`.
   (when (null outer-ectx)
     (multiple-value-bind (pcols prows phit)
-        (%exec-simple-point-lookup stmt db)
+        (%exec-simple-point-lookup stmt db params)
       (when phit
         (return-from exec-select-simple (values pcols prows)))))
   (let* ((outers (if outer-ectx
