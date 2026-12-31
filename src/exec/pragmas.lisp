@@ -236,6 +236,13 @@ PRIMARY KEY constraints, as (NAME UNIQUE ORIGIN) lists in report order."
   "Per-connection PRAGMA temp_store setting (0=DEFAULT, 2=MEMORY).
 Stored separately from ASQL-DB-SETTINGS so SHOW/RESET ALL cannot disturb it.")
 
+(defun pragma-clear-db-state (db)
+  "Drop per-connection extended PRAGMA state for DB."
+  (remhash db *pragma-temp-store*)
+  (values))
+
+(export 'pragma-clear-db-state)
+
 (defun pragma-reject-unsupported-bool (name value supported-val)
   "Validate boolean PRAGMA VALUE; accept SUPPORTED-VAL as command-only and
 refuse the opposite value with SQLSTATE 0A000."
@@ -292,31 +299,38 @@ Guards against cycles and unpins every frame cleanly."
                       :rows (list (list cnt))
                       :command-p nil :tag "PRAGMA")))
 
-(defun pragma-parent-key-ok-in-schema-p (db ih ptbl pos)
-  "Like FK-PARENT-KEY-OK-P, also consulting schema index hash IH."
-  (or (fk-parent-key-ok-p db ptbl pos)
-      (when ih
-        (let ((cname (colinfo-name (aref (asql-table-columns ptbl) pos)))
-              (tname (asql-table-name ptbl))
-              (found nil))
-          (maphash (lambda (k ix)
-                     (declare (ignore k))
-                     (when (and (asql-index-unique ix)
-                                (string= (asql-index-table ix) tname)
-                                (equal (asql-index-columns ix) (list cname)))
-                       (setq found t)))
-                   ih)
-          found))))
+(defun pragma-parent-key-ok-in-schema-p (ih ptbl pos)
+  "True when PTBL column POS is a valid FK parent key in index hash IH:
+column PK/UNIQUE flag, or a non-partial single-column UNIQUE index in IH.
+Never falls back to MAIN's index hash when checking TEMP or attached schemas."
+  (let ((c (aref (asql-table-columns ptbl) pos)))
+    (or (colinfo-primary-key c)
+        (colinfo-unique c)
+        (when ih
+          (let ((cname (colinfo-name c))
+                (tname (asql-table-name ptbl))
+                (found nil))
+            (maphash (lambda (k ix)
+                       (declare (ignore k))
+                       (when (and (asql-index-unique ix)
+                                  (null (asql-index-predicate ix))
+                                  (string= (asql-index-table ix) tname)
+                                  (equal (asql-index-columns ix) (list cname)))
+                         (setq found t)))
+                     ih)
+            found)))))
 
 (defun pragma-fk-find-parent (db sc th pname)
-  "Find parent table PNAME for a foreign_key_check in schema SC (hash TH)."
-  (or (and th (gethash pname th))
-      (let ((ns (cond ((eq sc :temp) "temp")
-                      (sc (attached-schema-name sc))
-                      (t nil))))
-        (when (and ns (not (position #\. pname)) th)
-          (gethash (concatenate 'string ns "." pname) th)))
-      (find-table db pname)))
+  "Find parent table PNAME strictly inside schema SC (hash TH)."
+  (cond
+    ((eq sc :temp)
+     (and th (gethash pname th)))
+    (sc
+     (or (and th (gethash pname th))
+         (when (and th (not (position #\. pname)))
+           (gethash (concatenate 'string (attached-schema-name sc) "." pname) th))))
+    (t
+     (find-table db pname))))
 
 (defun pragma-fk-parent-col (ptbl fk)
   "Parent column name for FK-DEF FK on PTBL (defaults to parent's first PK)."
@@ -365,7 +379,7 @@ Guards against cycles and unpins every frame cleanly."
                 (let* ((pcol (pragma-fk-parent-col ptbl fk))
                        (ppos (and pcol
                                   (position pcol (table-col-names ptbl) :test #'string=))))
-                  (unless (and ppos (pragma-parent-key-ok-in-schema-p db ih ptbl ppos))
+                  (unless (and ppos (pragma-parent-key-ok-in-schema-p ih ptbl ppos))
                     (fk-foreign-key-mismatch tname (base-table-name (asql-table-name ptbl))))
                   (let ((buckets (table-col-buckets ptbl ppos))
                         (pbname (base-table-name (asql-table-name ptbl)))
@@ -386,32 +400,41 @@ Guards against cycles and unpins every frame cleanly."
 (defun exec-pragma-foreign-key-check (db schema value)
   "PRAGMA [schema.]foreign_key_check[(table)]: (table rowid parent fkid)."
   (let* ((sc (pragma-resolve-schema db schema))
-         (th (cond ((eq sc :temp) (db-temp-tables db))
-                   (sc (attached-schema-tables sc))
-                   (t (asql-db-tables db))))
-         (ih (cond ((eq sc :temp) (db-temp-indexes db))
-                   (sc (attached-schema-indexes sc))
-                   (t (asql-db-indexes db))))
+         (eff-sc sc)
+         (eff-th (cond ((eq sc :temp) (db-temp-tables db))
+                       (sc (attached-schema-tables sc))
+                       (t (asql-db-tables db))))
+         (eff-ih (cond ((eq sc :temp) (db-temp-indexes db))
+                       (sc (attached-schema-indexes sc))
+                       (t (asql-db-indexes db))))
          (tables nil)
          (errs nil))
     (if value
-        (let ((tbl (cond ((eq sc :temp) (and th (gethash value th)))
-                         (sc (let ((k (pragma-table-key db schema value)))
-                               (and th k (or (gethash value th) (gethash k th)))))
-                         (t (let ((k (pragma-table-key db schema value)))
-                              (and k (find-table db k)))))))
+        (let ((tbl (cond
+                     ((eq sc :temp) (and eff-th (gethash value eff-th)))
+                     (sc (let ((k (pragma-table-key db schema value)))
+                           (and eff-th k (or (gethash value eff-th) (gethash k eff-th)))))
+                     ;; Unqualified lookup lets TEMP shadow MAIN (matching SQLite 3.53.1);
+                     ;; explicit main.foreign_key_check(tbl) checks MAIN only.
+                     ((and (null schema) (gethash value (db-temp-tables db)))
+                      (setq eff-sc :temp
+                            eff-th (db-temp-tables db)
+                            eff-ih (db-temp-indexes db))
+                      (gethash value eff-th))
+                     (t (let ((k (pragma-table-key db schema value)))
+                          (and k (find-table db k)))))))
           (unless tbl
             (error 'sql-runtime-error :code "42P01"
                    :message (format nil "no such table: ~A" value)))
           (push tbl tables))
-        (when th
+        (when eff-th
           (maphash (lambda (k v)
                      (declare (ignore k))
                      (push v tables))
-                   th)
+                   eff-th)
           (setq tables (nreverse tables))))
     (dolist (tbl tables)
-      (dolist (row (nreverse (pragma-check-table-fks db sc th ih tbl)))
+      (dolist (row (nreverse (pragma-check-table-fks db eff-sc eff-th eff-ih tbl)))
         (push row errs)))
     (make-exec-result :columns '("table" "rowid" "parent" "fkid")
                       :rows (nreverse errs)
@@ -506,9 +529,13 @@ Returns (busy log checkpointed); (0 -1 -1) when database is not in WAL mode."
                          (db-reload-from-disk db)
                          (setq pager (asql-db-pager db)
                                wal (asql-db-wal db)))))
-                   (let ((pending (asql.storage::pager-all-pending-pages pager)))
-                     (setq n-ckpt (length pending))
-                     (when (> n-ckpt 0)
+                   (let* ((pending (asql.storage::pager-all-pending-pages pager))
+                          (n-pages (asql.storage::pager-page-count pager)))
+                     (setq n-ckpt 0)
+                     (dolist (pg pending)
+                       (when (and (>= (car pg) 0) (< (car pg) n-pages))
+                         (incf n-ckpt)))
+                     (when pending
                        (asql.wal::wal-sync wal)
                        (asql.wal::wal-checkpoint wal pager)))
                    (when (and (member mode '("truncate" "restart") :test #'string=)
@@ -796,7 +823,7 @@ engine can honour are accepted; anything else is refused loudly."
                                  (:set-default "SET DEFAULT")
                                  (t "NO ACTION"))))
                        (push (list id 0 (asql.sql::fk-def-parent fk) (colinfo-name c)
-                                   (or (first (asql.sql::fk-def-cols fk)) :null)
+                                   (or (first (asql.sql::fk-def-cols fk)) *sql-null*)
                                    "NO ACTION" od "NONE")
                              rows)
                        (incf id)))))))
