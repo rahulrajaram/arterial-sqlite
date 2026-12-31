@@ -46,7 +46,9 @@
 ;;;; ---------------------------------------------------------------------------
 
 (defvar *tier-b-pragma-settings* (make-hash-table :test 'eq)
-  "Maps an ASQL-DB handle (EQ) to its inner EQUAL hash table of Tier-B PRAGMAs.")
+  "Maps an ASQL-DB handle (EQ) to its inner EQUAL hash table of Tier-B PRAGMAs.
+NOTE: Strong-keyed EQ table retains DB entries until CLEAR-DB-TIER-B-SETTINGS is
+called; Wave 3 must invoke (clear-db-tier-b-settings db) from CLOSE-DB.")
 
 (defun %tier-b-db-table (db create-p)
   (let ((ht (gethash db *tier-b-pragma-settings*)))
@@ -140,7 +142,7 @@
 ;;;; ---------------------------------------------------------------------------
 
 (defun %tier-b-parse-int-or-hex (text name)
-  "Parse decimal signed integer or 0x... hex integer; signal 22023 otherwise."
+  "Parse decimal signed integer or unsigned 0x... hex integer; signal 22023 otherwise."
   (let* ((s (and text (string-trim-ws text)))
          (n (if s (length s) 0)))
     (cond
@@ -148,7 +150,7 @@
             (char= (char s 0) #\0)
             (or (char= (char s 1) #\x) (char= (char s 1) #\X)))
        (let ((hex (subseq s 2)))
-         (when (zerop (length hex))
+         (unless (every (lambda (ch) (digit-char-p ch 16)) hex)
            (error 'sql-runtime-error :code "22023"
                   :message (format nil "invalid value for PRAGMA ~A: ~S" name text)))
          (handler-case (parse-integer hex :radix 16)
@@ -609,7 +611,7 @@ Returns (values EXEC-RESULT T) when NAME is handled, (values NIL NIL) otherwise.
                t))
       ((string= nm "function_list")
        (values (make-exec-result :columns '("name" "builtin" "type" "enc" "narg" "flags")
-                                 :rows *tier-b-function-list*
+                                 :rows (copy-list *tier-b-function-list*)
                                  :command-p nil
                                  :tag "PRAGMA")
                t))
@@ -678,7 +680,7 @@ Returns (values EXEC-RESULT T) when NAME is handled, (values NIL NIL) otherwise.
        (pragma-resolve-schema db schema)
        (if value
            (let ((v (%tier-b-check-i32 (pragma-parse-int value nm) nm value)))
-             (setf (asql-db-cache-size db) (abs v))
+             (setf (asql-db-cache-size db) (min (abs v) +tier-b-i32-max+))
              (values (%tier-b-cmd-result) t))
            (values (%tier-b-scalar-result
                     "cache_size" (or (asql-db-cache-size db) -2000))
@@ -721,10 +723,12 @@ Returns (values EXEC-RESULT T) when NAME is handled, (values NIL NIL) otherwise.
        (when value
          (let ((v (pragma-parse-int value nm)))
            (when (> v 0)
-             (set-db-tier-b-setting db "hard_heap_limit" v)
-             (let ((soft (tier-b-soft-heap-limit db)))
-               (when (> soft v)
-                 (set-db-tier-b-setting db "soft_heap_limit" v))))))
+             (let ((cur-hard (tier-b-hard-heap-limit db)))
+               (when (or (zerop cur-hard) (< v cur-hard))
+                 (set-db-tier-b-setting db "hard_heap_limit" v)
+                 (let ((soft (tier-b-soft-heap-limit db)))
+                   (when (or (zerop soft) (> soft v))
+                     (set-db-tier-b-setting db "soft_heap_limit" v))))))))
        (values (%tier-b-scalar-result "hard_heap_limit" (tier-b-hard-heap-limit db)) t))
 
       ((string= nm "soft_heap_limit")
@@ -763,7 +767,11 @@ Returns (values EXEC-RESULT T) when NAME is handled, (values NIL NIL) otherwise.
                (values (%tier-b-cmd-result) t)
                (error 'sql-unsupported-error
                       :message "PRAGMA temp_store_directory is deprecated and non-empty directories are not supported"))
-           (values (%tier-b-scalar-result "temp_store_directory" "") t)))
+           (values (make-exec-result :columns '("temp_store_directory")
+                                     :rows nil
+                                     :command-p nil
+                                     :tag "PRAGMA")
+                   t)))
 
       ((string= nm "writable_schema")
        (if value
