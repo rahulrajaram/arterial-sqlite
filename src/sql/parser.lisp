@@ -880,7 +880,7 @@ loudly instead of being silently ignored."
         (type "BLOB")
         (type-given nil)
         (notnull nil) (pk nil) (uniq nil) (default nil)
-        (default-text nil)
+        (default-text nil) (autoincrement nil)
         (checks nil) (refs nil))
     (when (and (name-token-p (peek)) (not (col-constraint-start-p (peek))))
       (setq type (parse-type-name-raw)
@@ -898,18 +898,23 @@ loudly instead of being silently ignored."
            (setq default (parse-expr)
                  default-text (token-span-full-text start))))
         ((accept-kw "constraint") (parse-name "constraint name"))
-        ((accept-kw "autoincrement") (unsupported "AUTOINCREMENT is not supported"))
+        ((accept-kw "autoincrement") (setq autoincrement t))
         ((accept-kw "check") (push (parse-check-expr) checks))
         ((accept-kw "references") (push (parse-references-clause) refs))
         ((accept-kw "collate") (unsupported "COLLATE is not supported"))
         ((accept-kw "generated") (unsupported "GENERATED columns are not supported"))
         (t (setq more nil))))
+    (when autoincrement
+      (unless (and pk (string-equal type "INTEGER"))
+        (error 'sql-runtime-error :code "42601"
+               :message "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")))
     (make-col-def :name name :type type :not-null (or notnull pk)
                   :primary-key pk :unique uniq :default default
                   :default-text default-text
                   :not-null-declared notnull
                   :type-given type-given
                   :pk-ordinal (if pk 1 nil)
+                  :autoincrement autoincrement
                   :checks (nreverse checks)
                   :references (nreverse refs))))
 
@@ -918,22 +923,22 @@ loudly instead of being silently ignored."
     (unsupported "composite ~A constraints are not supported" kind))
   (first cols))
 
-(defun parse-table-constraint (mark-pk mark-unique)
+(defun parse-table-constraint (mark-pk mark-uniques)
   "Parse a table level PRIMARY KEY / UNIQUE constraint; return updated marks.
-MARK-PK is the list of PRIMARY KEY column names (in key order), MARK-UNIQUE
-the single UNIQUE column name."
+MARK-PK is the list of PRIMARY KEY column names (in key order), MARK-UNIQUES
+the accumulated list of UNIQUE column-name lists."
   (cond
     ((accept-kw "primary")
      (expect-kw "key")
      (expect-punct "(")
      (let ((cols (parse-name-list)))
        (expect-punct ")")
-       (values cols mark-unique)))
+       (values cols mark-uniques)))
     ((accept-kw "unique")
      (expect-punct "(")
-     (let ((col (parse-single-key-column (parse-name-list) "UNIQUE")))
+     (let ((cols (parse-name-list)))
        (expect-punct ")")
-       (values mark-pk col)))
+       (values mark-pk (cons cols mark-uniques))))
     (t (unsupported "table CONSTRAINT form is not supported"))))
 
 (defun parse-table-foreign-key ()
@@ -949,19 +954,22 @@ keyword; return (child-column-names parent-table parent-column-names)."
         (unsupported "composite FOREIGN KEY constraints are not supported"))
       (list fcols (car ref) (cdr ref)))))
 
-(defun parse-create-table ()
+(defun parse-create-table (temp)
   (let ((ine (parse-if-not-exists))
         (name nil)
         (cols nil)
         (mark-pk nil)
-        (mark-unique nil)
+        (mark-uniques nil)
+        (uniques nil)
         (table-checks nil)
         (table-fks nil))
     (setq name (parse-table-name "table name"))
+    (when (and temp (position #\. name))
+      (unsupported "schema-qualified temporary table names are not supported"))
     (when (accept-kw "as")
       ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
       (return-from parse-create-table
-        (make-stmt-create-table-as :name name :if-not-exists ine
+        (make-stmt-create-table-as :name name :if-not-exists ine :temp temp
                                    :query (parse-select))))
     (expect-punct "(")
     (do ((more t))
@@ -974,11 +982,11 @@ keyword; return (child-column-names parent-table parent-column-names)."
           (setq tok (peek)))
         (cond
           ((kw-p tok "primary")
-           (multiple-value-setq (mark-pk mark-unique)
-             (parse-table-constraint mark-pk mark-unique)))
+           (multiple-value-setq (mark-pk mark-uniques)
+             (parse-table-constraint mark-pk mark-uniques)))
           ((kw-p tok "unique")
-           (multiple-value-setq (mark-pk mark-unique)
-             (parse-table-constraint mark-pk mark-unique)))
+           (multiple-value-setq (mark-pk mark-uniques)
+             (parse-table-constraint mark-pk mark-uniques)))
           ((kw-p tok "check")
            (next-tok)
            (push (parse-check-expr) table-checks))
@@ -1010,11 +1018,27 @@ keyword; return (child-column-names parent-table parent-column-names)."
                   (t (setf (col-def-primary-key col) t
                            (col-def-not-null col) t
                            (col-def-pk-ordinal col) ord)))))))
-    (when mark-unique
-      (let ((col (find mark-unique cols :key #'col-def-name :test #'string=)))
-        (if col
-            (setf (col-def-unique col) t)
-            (unsupported "UNIQUE constraint names unknown column ~A" mark-unique))))
+    (dolist (ulist (nreverse mark-uniques))
+      (dolist (nm ulist)
+        (unless (find nm cols :key #'col-def-name :test #'string=)
+          (unsupported "UNIQUE constraint names unknown column ~A" nm)))
+      (if (= (length ulist) 1)
+          (setf (col-def-unique (find (first ulist) cols
+                                      :key #'col-def-name :test #'string=))
+                t)
+          (push (copy-list ulist) uniques)))
+    ;; AUTOINCREMENT requires exactly one INTEGER PRIMARY KEY column
+    (let ((auto-cols nil)
+          (pk-cols nil))
+      (dolist (c cols)
+        (when (col-def-autoincrement c) (push c auto-cols))
+        (when (col-def-primary-key c) (push c pk-cols)))
+      (when auto-cols
+        (unless (and (= (length auto-cols) 1)
+                     (= (length pk-cols) 1)
+                     (eq (first auto-cols) (first pk-cols)))
+          (error 'sql-runtime-error :code "42601"
+                 :message "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"))))
     ;; a table-level FOREIGN KEY belongs to its child column, so it is attached
     ;; to the column definition and enforced exactly like a column-level one
     (dolist (fk (nreverse table-fks))
@@ -1025,6 +1049,8 @@ keyword; return (child-column-names parent-table parent-column-names)."
                           (list (cons (second fk) (third fk)))))
             (unsupported "FOREIGN KEY names unknown column ~A" (first (first fk))))))
     (make-stmt-create-table :name name :columns cols :if-not-exists ine
+                            :temp temp
+                            :uniques (nreverse uniques)
                             :checks (nreverse table-checks)
                             :foreign-keys nil)))
 
@@ -1034,31 +1060,58 @@ keyword; return (child-column-names parent-table parent-column-names)."
           ((accept-kw "desc") name)
           (t name))))
 
+(defun parse-create-view (temp)
+  "Parse `VIEW [IF NOT EXISTS] name AS <select>' after CREATE [TEMP] VIEW."
+  (let ((ine (parse-if-not-exists))
+        (name (parse-name "view name")))
+    (when (accept-punct ".")
+      (unsupported "schema-qualified view names are not supported"))
+    (when (punct-p (peek) "(")
+      (unsupported "CREATE VIEW with a column list is not supported"))
+    (expect-kw "as")
+    (let* ((start *tpos*)
+           (query (parse-select))
+           (text (token-span-full-text start)))
+      (declare (ignore query))
+      (when (or (null text) (= (length text) 0))
+        (syntax-err "CREATE VIEW requires a SELECT statement"))
+      (make-stmt-create-view :name name :query-text text
+                             :temp temp :if-not-exists ine))))
+
 (defun parse-create ()
   (expect-kw "create")
-  (let ((unique nil))
+  (let ((unique nil)
+        (temp nil))
     (when (accept-kw "unique") (setq unique t))
+    (when (or (accept-kw "temp") (accept-kw "temporary")) (setq temp t))
     (cond
       ((accept-kw "table")
        (when unique (syntax-err "UNIQUE is not valid before TABLE"))
-       (parse-create-table))
+       (parse-create-table temp))
       ((accept-kw "index")
+       (when temp (unsupported "temporary indexes are not supported"))
        (let ((ine (parse-if-not-exists))
-             (name nil) (table nil) (cols nil))
+             (name nil) (table nil) (cols nil)
+             (pred nil) (ptext nil))
          (setq name (parse-name "index name"))
          (expect-kw "on")
          (setq table (parse-table-name "table name"))
          (expect-punct "(")
          (setq cols (parse-comma-list #'parse-indexed-column))
          (expect-punct ")")
-         (when (kw-p (peek) "where")
-           (unsupported "partial indexes (CREATE INDEX ... WHERE) are not supported"))
+         (when (accept-kw "where")
+           (let ((start *tpos*))
+             (setq pred (parse-expr)
+                   ptext (token-span-full-text start))))
          (make-stmt-create-index :name name :table table :columns cols
-                                 :unique unique :if-not-exists ine)))
-      ((kw-p (peek) "view") (unsupported "CREATE VIEW is not supported"))
+                                 :unique unique :if-not-exists ine
+                                 :predicate pred :predicate-text ptext)))
+      ((accept-kw "view")
+       (when unique (unsupported "UNIQUE is not valid for VIEW"))
+       (parse-create-view temp))
       ((kw-p (peek) "trigger") (unsupported "CREATE TRIGGER is not supported"))
       ((kw-p (peek) "virtual") (unsupported "CREATE VIRTUAL TABLE is not supported"))
-      (t (syntax-err "expected TABLE or INDEX after CREATE")))))
+      (t (syntax-err "expected TABLE, INDEX or VIEW after CREATE")))))
 
 (defun parse-alter ()
   (expect-kw "alter")
@@ -1098,9 +1151,14 @@ keyword; return (child-column-names parent-table parent-column-names)."
     ((accept-kw "index")
      (let ((ie (parse-if-exists)))
        (make-stmt-drop-index :name (parse-table-name "index name") :if-exists ie)))
-    ((kw-p (peek) "view") (unsupported "DROP VIEW is not supported"))
+    ((accept-kw "view")
+     (let ((ie (parse-if-exists))
+           (name (parse-name "view name")))
+       (when (accept-punct ".")
+         (unsupported "schema-qualified view names are not supported"))
+       (make-stmt-drop-view :name name :if-exists ie)))
     ((kw-p (peek) "trigger") (unsupported "DROP TRIGGER is not supported"))
-    (t (syntax-err "expected TABLE or INDEX after DROP"))))
+    (t (syntax-err "expected TABLE, INDEX or VIEW after DROP"))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Transactions

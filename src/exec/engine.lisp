@@ -14,15 +14,21 @@
   (default-text nil)                         ; the declared DEFAULT's own source text
   (not-null-declared nil)                    ; was NOT NULL written in the DDL?
   (type-given nil)                           ; was a type name declared for the column?
-  (pk-ordinal 0))                            ; 1-based position inside the PRIMARY KEY, 0 = not pk
+  (pk-ordinal 0)                             ; 1-based position inside the PRIMARY KEY, 0 = not pk
+  (autoincrement nil))
 (defstruct asql-table name columns rows      ; columns: vector of colinfo, rows: list of vectors
   (col-hash nil)                             ; per-column value index cache, see TABLE-COL-INDEX
   (col-names-cache nil)                      ; (COLUMNS . NAME-VECTOR), see TABLE-COL-NAME-VEC
+  (uniques nil)
   (checks nil))                              ; table-level CHECK constraint expressions
 (defstruct asql-index name table columns unique entries ; entries: (key-values . rowid) mirror
+  (predicate nil) (predicate-text nil)
   (seq 0))                                   ; creation order (PRAGMA index_list ordering)
+(defstruct asql-view name query-text (temp nil))
 (defstruct exec-result columns rows tag command-p)
-(defstruct snapshot tables indexes (user-version 0) (attached-versions nil))
+(defstruct snapshot tables indexes (user-version 0) (attached-versions nil)
+  (views nil) (autoinc nil)
+  (temp-tables nil) (temp-indexes nil) (temp-views nil) (temp-autoinc nil))
 ;; One ATTACHed in-memory database: it owns its own tables, indexes and
 ;; per-database PRAGMA state, so DETACH simply drops the whole record.
 (defstruct attached-schema name
@@ -65,7 +71,14 @@
   (stmt-cache nil)                              ; hash: SQL text -> parsed statement list
   ;; --- multi-connection transaction isolation (pgwire sessions) -------------
   (shared nil)                                  ; the committed DB this session view mirrors
-  (txlog nil))                                  ; reversed list of (stmt . params) since BEGIN
+  (txlog nil)                                   ; reversed list of (stmt . params) since BEGIN
+  ;; --- views / AUTOINCREMENT / temporary schema (P1-DDL-CORE) --------------
+  (views nil)                                   ; main catalog views: name -> asql-view
+  (autoinc nil)                                 ; AUTOINCREMENT high-water: table name -> integer
+  (temp-tables nil)                             ; per-connection TEMP tables: name -> asql-table
+  (temp-indexes nil)                            ; per-connection TEMP indexes
+  (temp-views nil)                              ; per-connection TEMP views
+  (temp-autoinc nil))                           ; per-connection AUTOINCREMENT marks
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Dirty tracking
@@ -193,7 +206,13 @@ its row list, so appends and deletes stay private to the clone."
   (make-asql-table :name (asql-table-name tbl)
                    :columns (asql-table-columns tbl)
                    :rows (copy-list (asql-table-rows tbl))
+                   :uniques (asql-table-uniques tbl)
                    :checks (asql-table-checks tbl)))
+
+(defun copy-hash-shallow (ht)
+  (let ((new (make-hash-table :test 'equal)))
+    (when ht (maphash (lambda (k v) (setf (gethash k new) v)) ht))
+    new))
 
 (defun detach-db-view (db)
   "Give the session view DB a private copy of the committed catalog so the
@@ -210,11 +229,15 @@ transaction it is about to start stays invisible to every other session."
                                           :table (asql-index-table v)
                                           :columns (asql-index-columns v)
                                           :unique (asql-index-unique v)
+                                          :predicate (asql-index-predicate v)
+                                          :predicate-text (asql-index-predicate-text v)
                                           :entries (asql-index-entries v)
                                           :seq (asql-index-seq v))))
                  (asql-db-indexes db))
         (setf (asql-db-tables db) tables
-              (asql-db-indexes db) indexes)
+              (asql-db-indexes db) indexes
+              (asql-db-views db) (copy-hash-shallow (db-main-views shared))
+              (asql-db-autoinc db) (copy-hash-shallow (db-main-autoinc shared)))
         (db-clear-dirty db))))
   (setf (asql-db-txlog db) nil)
   (values))
@@ -225,7 +248,9 @@ catalog.  After this the session sees exactly the committed state."
   (let ((shared (asql-db-shared db)))
     (when shared
       (setf (asql-db-tables db) (asql-db-tables shared)
-            (asql-db-indexes db) (asql-db-indexes shared))))
+            (asql-db-indexes db) (asql-db-indexes shared)
+            (asql-db-views db) nil
+            (asql-db-autoinc db) nil)))
   (setf (asql-db-txlog db) nil)
   (db-clear-dirty db)
   (values))
@@ -244,11 +269,13 @@ so views pointing at the shared database keep seeing it."
             (setf (asql-table-columns tbl) (asql-table-columns (cdr p))
                   (asql-table-rows tbl) (copy-list (asql-table-rows (cdr p)))
                   (asql-table-col-hash tbl) nil
+                  (asql-table-uniques tbl) (asql-table-uniques (cdr p))
                   (asql-table-checks tbl) (asql-table-checks (cdr p)))
             (setf (gethash (car p) tables)
                   (make-asql-table :name (asql-table-name (cdr p))
                                    :columns (asql-table-columns (cdr p))
                                    :rows (copy-list (asql-table-rows (cdr p)))
+                                   :uniques (asql-table-uniques (cdr p))
                                    :checks (asql-table-checks (cdr p)))))))
     (maphash (lambda (k v) (declare (ignore v))
                (unless (member k want :test #'equal) (push k dead)))
@@ -264,6 +291,11 @@ so views pointing at the shared database keep seeing it."
                  (unless (member k want-i :test #'equal) (push k dead-i)))
                indexes)
       (dolist (k dead-i) (remhash k indexes))))
+  (when (snapshot-views snap)
+    (let ((vh (db-main-views db)))
+      (setf (asql-db-views db) (copy-hash-shallow (snapshot-views snap)))))
+  (when (snapshot-autoinc snap)
+    (setf (asql-db-autoinc db) (copy-hash-shallow (snapshot-autoinc snap))))
   (setf (asql-db-user-version db) (snapshot-user-version snap))
   (restore-attached-versions db (snapshot-attached-versions snap))
   (values))
@@ -318,6 +350,12 @@ A file-backed database replays its write-ahead log before its catalog is read."
                            :dirty-indexes (make-hash-table :test 'equal)
                            :layout (make-hash-table :test 'equal)
                            :btree-roots (make-hash-table :test 'equal)
+                           :views (make-hash-table :test 'equal)
+                           :autoinc (make-hash-table :test 'equal)
+                           :temp-tables (make-hash-table :test 'equal)
+                           :temp-indexes (make-hash-table :test 'equal)
+                           :temp-views (make-hash-table :test 'equal)
+                           :temp-autoinc (make-hash-table :test 'equal)
                            :stmt-cache (make-hash-table :test 'equal))))
     (setf (asql-db-path db) (if (memory-path-p p) :memory p))
     (unless (memory-path-p p)
@@ -453,6 +491,97 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
       (error 'sql-runtime-error :code "42P01"
              :message (format nil "no such table: ~A" name))))
 
+(defun db-temp-tables (db)
+  (or (asql-db-temp-tables db)
+      (setf (asql-db-temp-tables db) (make-hash-table :test 'equal))))
+(defun db-temp-indexes (db)
+  (or (asql-db-temp-indexes db)
+      (setf (asql-db-temp-indexes db) (make-hash-table :test 'equal))))
+(defun db-temp-views (db)
+  (or (asql-db-temp-views db)
+      (setf (asql-db-temp-views db) (make-hash-table :test 'equal))))
+(defun db-temp-autoinc (db)
+  (or (asql-db-temp-autoinc db)
+      (setf (asql-db-temp-autoinc db) (make-hash-table :test 'equal))))
+
+(defun db-main-views (db)
+  (let ((shared (asql-db-shared db)))
+    (if (and shared (not (db-isolated-p db)))
+        (or (asql-db-views shared)
+            (setf (asql-db-views shared) (make-hash-table :test 'equal)))
+        (or (asql-db-views db)
+            (setf (asql-db-views db) (make-hash-table :test 'equal))))))
+
+(defun db-main-autoinc (db)
+  (let ((shared (asql-db-shared db)))
+    (if (and shared (not (db-isolated-p db)))
+        (or (asql-db-autoinc shared)
+            (setf (asql-db-autoinc shared) (make-hash-table :test 'equal)))
+        (or (asql-db-autoinc db)
+            (setf (asql-db-autoinc db) (make-hash-table :test 'equal))))))
+
+(defun find-table-for-query (db name)
+  "Resolve NAME for SQL: a TEMP table shadows a main/attached table."
+  (let ((name (if (and (stringp name) (>= (length name) 5)
+                       (string-equal (subseq name 0 5) "temp."))
+                  (subseq name 5) name)))
+    (or (gethash name (db-temp-tables db))
+        (find-table db name))))
+
+(defun require-table-for-query (db name)
+  (or (find-table-for-query db name)
+      (error 'sql-runtime-error :code "42P01"
+             :message (format nil "no such table: ~A" name))))
+
+(defun table-temp-p (db tbl)
+  (and tbl (eq tbl (gethash (asql-table-name tbl) (db-temp-tables db)))))
+
+(defun db-lookup-view (db schema name)
+  "Return the view (main or temp) named NAME under SCHEMA, or NIL."
+  (let ((s (and schema (string-downcase schema))))
+    (cond
+      ((and s (string= s "temp")) (gethash name (db-temp-views db)))
+      ((and s (string= s "main")) (gethash name (db-main-views db)))
+      ((and s (string/= s "public") (db-normal-schema-name schema)) nil)
+      (t (or (gethash name (db-temp-views db))
+             (gethash name (db-main-views db)))))))
+
+(defun resolve-relation (db schema name)
+  "Return (values KIND OBJECT) where KIND is :view, :table or NIL."
+  (let* ((s (and schema (string-downcase schema)))
+         (temp-schema (and s (string= s "temp")))
+         (base (if temp-schema name name)))
+    (cond
+      ((find-table-for-query db (if temp-schema (concatenate 'string "temp." name) name))
+       (values :table (find-table-for-query db (if temp-schema (concatenate 'string "temp." name) name))))
+      ((db-lookup-view db schema name) (values :view (db-lookup-view db schema name)))
+      (t (values nil nil)))))
+
+(defun require-writable-table (db name)
+  "Resolve a DML target table; refuse a view target loudly."
+  (let ((tbl (find-table-for-query db name)))
+    (if tbl
+        tbl
+        (if (db-lookup-view db nil name)
+            (error 'sql-runtime-error :code "42809"
+                   :message (format nil "cannot modify view ~A" name))
+            (error 'sql-runtime-error :code "42P01"
+                   :message (format nil "no such table: ~A" name))))))
+
+(defun view-parse-query (view)
+  "Parse a view's stored SELECT text (always re-parsed, never cached)."
+  (handler-case
+      (let ((stmts (asql.sql::parse-sql-all (asql-view-query-text view))))
+        (unless (and stmts (null (cdr stmts)))
+          (error 'sql-runtime-error :code "42P17"
+                 :message (format nil "view ~A is circularly defined or malformed"
+                                  (asql-view-name view))))
+        (first stmts))
+    (sql-runtime-error (e) (error e))
+    (error (e)
+      (error 'io-error
+             :message (format nil "cannot parse view ~A: ~A" (asql-view-name view) e)))))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; Constraint validation
 ;;;; ---------------------------------------------------------------------------
@@ -570,6 +699,7 @@ compare against EVERY row of ALL-ROWS."
                   (error 'sql-runtime-error :code "23505"
                          :message (unique-violation-message tbl cs)))
                 (setf (gethash k seen) t))))))))
+    (validate-unique-indexes tbl all-rows db params)
   (validate-checks tbl check-rows db params)
   (validate-foreign-keys tbl check-rows db)
   t)
@@ -692,9 +822,24 @@ cannot be binary-searched (the caller then falls back to a full scan)."
                               :name (asql-table-name v)
                               :columns (asql-table-columns v)
                               :rows (copy-list (asql-table-rows v))
+                              :uniques (asql-table-uniques v)
                               :checks (asql-table-checks v)))
                      out))
              (asql-db-tables db))
+    out))
+
+(defun copy-temp-tables (db)
+  (let ((out (make-hash-table :test 'equal))
+        (src (asql-db-temp-tables db)))
+    (when src
+      (maphash (lambda (k v)
+                 (setf (gethash k out)
+                       (make-asql-table :name (asql-table-name v)
+                                        :columns (asql-table-columns v)
+                                        :rows (copy-list (asql-table-rows v))
+                                        :uniques (asql-table-uniques v)
+                                        :checks (asql-table-checks v))))
+               src))
     out))
 
 (defun copy-db-indexes (db)
@@ -723,7 +868,13 @@ cannot be binary-searched (the caller then falls back to a full scan)."
   (make-snapshot :tables (copy-db-tables db)
                  :indexes (copy-db-indexes db)
                  :user-version (asql-db-user-version db)
-                 :attached-versions (attached-versions-snapshot db)))
+                 :attached-versions (attached-versions-snapshot db)
+                 :views (copy-hash-shallow (db-main-views db))
+                 :autoinc (copy-hash-shallow (db-main-autoinc db))
+                 :temp-tables (copy-temp-tables db)
+                 :temp-indexes (copy-hash-shallow (asql-db-temp-indexes db))
+                 :temp-views (copy-hash-shallow (asql-db-temp-views db))
+                 :temp-autoinc (copy-hash-shallow (asql-db-temp-autoinc db))))
 
 (defun restore-snapshot (db snap)
   (let ((new (make-hash-table :test 'equal)))
@@ -732,11 +883,18 @@ cannot be binary-searched (the caller then falls back to a full scan)."
             (make-asql-table :name (asql-table-name (cdr p))
                              :columns (asql-table-columns (cdr p))
                              :rows (copy-list (asql-table-rows (cdr p)))
+                             :uniques (asql-table-uniques (cdr p))
                              :checks (asql-table-checks (cdr p)))))
     (setf (asql-db-tables db) new)
-    (setf (asql-db-indexes db) (copy-db-indexes-of (snapshot-indexes snap))))
-  ;; PRAGMA user_version lives in the database header, so a transaction that
-  ;; changes it restores the previous value on ROLLBACK
+    (setf (asql-db-indexes db) (copy-db-indexes-of (snapshot-indexes snap)))
+    (when (snapshot-views snap)
+      (setf (asql-db-views db) (copy-hash-shallow (snapshot-views snap))))
+    (when (snapshot-autoinc snap)
+      (setf (asql-db-autoinc db) (copy-hash-shallow (snapshot-autoinc snap))))
+    (setf (asql-db-temp-tables db) (copy-hash-shallow (snapshot-temp-tables snap))
+          (asql-db-temp-indexes db) (copy-hash-shallow (snapshot-temp-indexes snap))
+          (asql-db-temp-views db) (copy-hash-shallow (snapshot-temp-views snap))
+          (asql-db-temp-autoinc db) (copy-hash-shallow (snapshot-temp-autoinc snap))))
   (setf (asql-db-user-version db) (snapshot-user-version snap))
   (restore-attached-versions db (snapshot-attached-versions snap))
   (values))
@@ -752,8 +910,14 @@ cannot be binary-searched (the caller then falls back to a full scan)."
 
 (defun exec-create-table (db stmt)
   (let* ((name (stmt-create-table-name stmt))
-         (key (db-catalog-key db name)))
-    (when (find-table db name)
+         (temp (stmt-create-table-temp stmt))
+         (key (if temp name (db-catalog-key db name)))
+         (existing (if temp
+                       (or (gethash key (db-temp-tables db))
+                           (gethash key (db-temp-views db)))
+                       (or (gethash key (db-tables-for db name))
+                           (gethash key (db-main-views db))))))
+    (when existing
       (if (stmt-create-table-if-not-exists stmt)
           (return-from exec-create-table
             (make-exec-result :command-p t :tag "CREATE TABLE"))
@@ -774,6 +938,7 @@ cannot be binary-searched (the caller then falls back to a full scan)."
                               :primary-key (col-def-primary-key cd)
                               :pk-ordinal (or (asql.sql::col-def-pk-ordinal cd)
                                               (if (col-def-primary-key cd) 1 0))
+                              :autoincrement (asql.sql::col-def-autoincrement cd)
                               :unique (col-def-unique cd)
                               :default (col-def-default cd)
                               :default-text (asql.sql::col-def-default-text cd)
@@ -782,12 +947,13 @@ cannot be binary-searched (the caller then falls back to a full scan)."
                               :checks (col-def-checks cd)
                               :fks (col-def-references cd))
                 infos)))
-      (setf (gethash key (db-tables-for db name))
+      (setf (gethash key (if temp (db-temp-tables db) (db-tables-for db name)))
             (make-asql-table :name key
                              :columns (coerce (nreverse infos) 'vector)
                              :rows nil
+                             :uniques (stmt-create-table-uniques stmt)
                              :checks (stmt-create-table-checks stmt)))
-      (db-mark-schema-dirty db)
+      (unless temp (db-mark-schema-dirty db))
       (make-exec-result :command-p t :tag "CREATE TABLE"))))
 
 (defun ctas-column-type (rows colidx)
@@ -870,6 +1036,8 @@ repoint every index built over it."
                                    :table new
                                    :columns (asql-index-columns ix)
                                    :unique (asql-index-unique ix)
+                                   :predicate (asql-index-predicate ix)
+                                   :predicate-text (asql-index-predicate-text ix)
                                    :entries (asql-index-entries ix)
                                    :seq (asql-index-seq ix))))))
       (db-mark-schema-dirty db))
@@ -1072,6 +1240,8 @@ whose column list names it."
                                  :columns (substitute new old (asql-index-columns ix)
                                                       :test #'string=)
                                  :unique (asql-index-unique ix)
+                                 :predicate (asql-index-predicate ix)
+                                 :predicate-text (asql-index-predicate-text ix)
                                  :entries (asql-index-entries ix)
                                  :seq (asql-index-seq ix))))))
     (db-mark-schema-dirty db)
@@ -1159,7 +1329,8 @@ Returns (values INDEX-HASH KEY) when the index exists, or NIL for IF EXISTS."
   (multiple-value-bind (ih key) (validate-drop-index-target db stmt)
     (when ih
       (remhash key ih)
-      (db-mark-schema-dirty db))
+      (unless (eq ih (asql-db-temp-indexes db))
+        (db-mark-schema-dirty db)))
     (make-exec-result :command-p t :tag "DROP INDEX")))
 
 ;;;; ---------------------------------------------------------------------------
@@ -1269,12 +1440,13 @@ PRIMARY KEY / UNIQUE constraint of TBL."
             acc))
     (format nil "UNIQUE constraint failed: ~{~A~^, ~}" (nreverse acc))))
 
-(defun row-unique-violation (tbl row others)
+(defun row-unique-violation (tbl row others &optional db params)
   "NIL, or (CODE . MESSAGE) when ROW collides with a row of OTHERS on a PRIMARY
 KEY / UNIQUE constraint of TBL."
   (let ((c (car (row-conflicts tbl row others))))
-    (when c
-      (cons "23505" (unique-violation-message tbl (car c))))))
+    (if c
+        (cons "23505" (unique-violation-message tbl (car c)))
+        (and db (row-unique-index-violation tbl row others db params)))))
 
 (defun row-check-violation (tbl row db params)
   "NIL, or (CODE . MESSAGE) when ROW violates a CHECK constraint of TBL."
@@ -1312,7 +1484,7 @@ KEY / UNIQUE constraint of TBL."
 (CODE . MESSAGE), or NIL.  Checks run in SQLite's reporting order:
 NOT NULL, UNIQUE, CHECK, FOREIGN KEY."
   (or (row-not-null-violation tbl row)
-      (row-unique-violation tbl row others)
+      (row-unique-violation tbl row others db params)
       (row-check-violation tbl row db params)
       (row-fk-violation tbl row db)))
 
@@ -1531,7 +1703,7 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
           (setf (ins-state-rows st) post
                 (ins-state-tail st) (last post)))))
     ;; after deleting every conflicting row no uniqueness conflict may remain
-    (signal-violation (row-unique-violation tbl row (ins-state-rows st)))
+    (signal-violation (row-unique-violation tbl row (ins-state-rows st) db params))
     (insert-install-row st row)))
 
 (defun upsert-do-update (st cand existing)
@@ -2823,7 +2995,8 @@ PRIMARY KEY constraints, as (NAME UNIQUE ORIGIN) lists in report order."
                  ih)
         (dolist (ix (stable-sort ixs #'> :key #'asql-index-seq))
           (push (list (asql-index-name ix)
-                      (if (asql-index-unique ix) 1 0) "c" 0)
+                      (if (asql-index-unique ix) 1 0) "c"
+                      (if (asql-index-predicate ix) 1 0))
                 details)))
       ;; implicit UNIQUE / non-INTEGER PRIMARY KEY indexes
       (dolist (ai (table-autoindexes tbl))
@@ -3933,3 +4106,1027 @@ The returned statement list is shared and must be treated as read-only."
 (defun execute-sql-params (db sql params)
   "Execute SQL with $1..$n parameter values; return the last result."
   (execute-sql db sql (when params (coerce params 'vector))))
+
+;;;; ===========================================================================
+;;;; P1-DDL-CORE: views, TEMP tables, AUTOINCREMENT, composite UNIQUE,
+;;;; partial indexes.  Later definitions intentionally replace the earlier
+;;;; versions in this file (CL top-level function redefinition).
+;;;; ===========================================================================
+
+(defvar *view-stack* nil)
+(defparameter *max-view-depth* 64)
+
+(defun unique-constraint-columns (tbl)
+  (let* ((cols (asql-table-columns tbl))
+         (cnames (table-col-names tbl))
+         (n (length cols))
+         (pk nil)
+         (out nil))
+    (dotimes (i n)
+      (let ((c (aref cols i)))
+        (when (colinfo-primary-key c)
+          (push (cons (if (> (colinfo-pk-ordinal c) 0) (colinfo-pk-ordinal c) 1) i) pk))
+        (when (colinfo-unique c) (push (list i) out))))
+    (when pk (push (mapcar #'cdr (sort pk #'< :key #'car)) out))
+    (dolist (uc (asql-table-uniques tbl))
+      (let ((idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) uc)))
+        (when (every #'integerp idxs) (push idxs out))))
+    (nreverse out)))
+
+(defun table-indexes (db tbl)
+  (let* ((key (asql-table-name tbl))
+         (temp (table-temp-p db tbl))
+         (ih (if temp (db-temp-indexes db) (db-index-hash-for-table db key)))
+         (out nil))
+    (when ih
+      (maphash (lambda (k v) (declare (ignore k))
+                 (when (string= (asql-index-table v) key) (push v out)))
+               ih))
+    out))
+
+(defun index-positions (ix tbl)
+  (let ((cnames (table-col-names tbl)))
+    (mapcar (lambda (cn) (position cn cnames :test #'string=))
+            (asql-index-columns ix))))
+
+(defun index-predicate-matches-p (ix tbl row db params)
+  (let ((pred (asql-index-predicate ix)))
+    (if (null pred)
+        t
+        (let* ((groups (list (cons (base-table-name (asql-table-name tbl))
+                                   (table-col-name-vec tbl))))
+               (ec (make-ectx :frame (row->frame groups row) :db db :params params)))
+          (sql-truthy-p (eval-expr pred ec))))))
+
+(defun index-key-tuple (row positions)
+  (let ((out nil))
+    (dolist (p positions (nreverse out))
+      (let ((v (aref row p)))
+        (when (sql-null-p v) (return-from index-key-tuple :null))
+        (push (sql-value-key v) out)))))
+
+(defun unique-index-violation-message (ix tbl)
+  (let ((acc nil))
+    (dolist (cn (asql-index-columns ix))
+      (push (concatenate 'string (asql-table-name tbl) "." cn) acc))
+    (format nil "UNIQUE constraint failed: ~{~A~^, ~}" (nreverse acc))))
+
+(defun row-unique-index-violation (tbl row others db params)
+  (dolist (ix (table-indexes db tbl))
+    (when (asql-index-unique ix)
+      (when (index-predicate-matches-p ix tbl row db params)
+        (let ((positions (index-positions ix tbl)))
+          (when (and positions (every #'integerp positions))
+            (let ((k (index-key-tuple row positions)))
+              (unless (eq k :null)
+                (dolist (r others)
+                  (when (and (not (eq r row))
+                             (index-predicate-matches-p ix tbl r db params)
+                             (equal k (index-key-tuple r positions)))
+                    (return-from row-unique-index-violation
+                      (cons "23505" (unique-index-violation-message ix tbl))))))))))))
+  nil)
+
+(defun validate-unique-indexes (tbl rows db params)
+  (dolist (ix (table-indexes db tbl))
+    (when (asql-index-unique ix)
+      (let ((positions (index-positions ix tbl)))
+        (when (and positions (every #'integerp positions))
+          (let ((seen (make-hash-table :test 'equal)))
+            (dolist (r rows)
+              (when (index-predicate-matches-p ix tbl r db params)
+                (let ((k (index-key-tuple r positions)))
+                  (unless (eq k :null)
+                    (when (nth-value 1 (gethash k seen))
+                      (error 'sql-runtime-error :code "23505"
+                             :message (unique-index-violation-message ix tbl)))
+                    (setf (gethash k seen) t)))))))))
+  t))
+
+(defun check-partial-index-predicate (expr)
+  (when expr
+    (let ((bad nil))
+      (walk-expr
+       (lambda (x)
+         (cond ((or (asql.sql::in-expr-p x) (asql.sql::exists-expr-p x)
+                    (asql.sql::subquery-expr-p x))
+                (setq bad "subqueries"))
+               ((asql.sql::func-expr-p x)
+                (let ((nm (string-downcase (asql.sql::func-expr-name x))))
+                  (when (member nm '("random" "randomblob" "changes" "last_insert_rowid"
+                                     "total_changes" "sqlite_version" "current_timestamp"
+                                     "current_date" "current_time")
+                                :test #'string=)
+                    (setq bad nm))
+                  (when (member nm '("date" "time" "datetime" "julianday" "strftime")
+                                :test #'string=)
+                    (dolist (a (asql.sql::func-expr-args x))
+                      (when (and (asql.sql::lit-expr-p a)
+                                 (stringp (asql.sql::lit-expr-value a))
+                                 (string-equal (asql.sql::lit-expr-value a) "now"))
+                        (setq bad nm))))))))
+       expr)
+      (when bad
+        (error 'sql-unsupported-error
+               :message (format nil "non-deterministic partial index predicate (~A) is not supported" bad))))))
+
+(defun relation-resolve (db schema name)
+  (let* ((s (and schema (string-downcase schema)))
+         (allow-temp (or (null s) (string= s "temp")))
+         (allow-main (or (null s) (string= s "main") (string= s "public")))
+         (tt (and allow-temp (gethash name (db-temp-tables db))))
+         (tv (and allow-temp (gethash name (db-temp-views db))))
+         (mv (and allow-main (gethash name (db-main-views db))))
+         (mt (and allow-main
+                  (and db (find-table db (if (or (null s) (string= s "main") (string= s "public"))
+                                             name
+                                             (concatenate 'string s "." name)))))))
+    (cond (tt (values :table tt))
+          (tv (values :view tv))
+          (mv (values :view mv))
+          (mt (values :table mt))
+          (t (values nil nil)))))
+
+(defun expand-view-source (db view alias params)
+  (when (member (asql-view-name view) *view-stack* :test #'string=)
+    (error 'sql-runtime-error :code "42P17"
+           :message (format nil "view ~A is circularly defined" (asql-view-name view))))
+  (when (>= (length *view-stack*) *max-view-depth*)
+    (error 'sql-runtime-error :code "42P17"
+           :message (format nil "view ~A nesting is too deep" (asql-view-name view))))
+  (let* ((*view-stack* (cons (asql-view-name view) *view-stack*))
+         (q (view-parse-query view)))
+    (multiple-value-bind (cols rows) (exec-select q db params nil)
+      (make-rsource :groups (list (cons (or alias (asql-view-name view)) (vec-copy cols)))
+                    :rows rows))))
+
+(defun prepare-view-cols (db view)
+  (when (member (asql-view-name view) *view-stack* :test #'string=)
+    (error 'sql-runtime-error :code "42P17"
+           :message (format nil "view ~A is circularly defined" (asql-view-name view))))
+  (when (>= (length *view-stack*) *max-view-depth*)
+    (error 'sql-runtime-error :code "42P17"
+           :message (format nil "view ~A nesting is too deep" (asql-view-name view))))
+  (let* ((*view-stack* (cons (asql-view-name view) *view-stack*))
+         (q (view-parse-query view)))
+    (prepare-query q db nil nil)))
+
+(defun require-table (db name)
+  (let ((tbl (find-table-for-query db name)))
+    (if tbl
+        tbl
+        (if (db-lookup-view db nil name)
+            (error 'sql-runtime-error :code "42809"
+                   :message (format nil "cannot modify view ~A" name))
+            (error 'sql-runtime-error :code "42P01"
+                   :message (format nil "no such table: ~A" name))))))
+
+(defun db-mark-table-dirty (db name)
+  (if (and (stringp name) (gethash name (db-temp-tables db)))
+      name
+      (progn
+        (let ((n name))
+          (let ((dot (position #\. n)))
+            (when dot
+              (let ((s (string-downcase (subseq n 0 dot)))
+                    (b (subseq n (1+ dot))))
+                (setq n (if (or (string= s "main") (string= s "public"))
+                            b
+                            (concatenate 'string s "." b))))))
+          (let ((ht (asql-db-dirty-tables db)))
+            (when ht (setf (gethash n ht) t)))
+          (let* ((shared (asql-db-shared db))
+                 (sht (and shared (not (db-isolated-p db)) (asql-db-dirty-tables shared))))
+            (when sht (setf (gethash n sht) t))))
+        name)))
+
+(defun exec-create-table-as (db stmt params)
+  (let ((name (stmt-create-table-as-name stmt))
+        (temp (stmt-create-table-as-temp stmt)))
+    (let ((existing (if temp
+                        (or (gethash name (db-temp-tables db))
+                            (gethash name (db-temp-views db)))
+                        (or (find-table db name)
+                            (gethash (db-catalog-key db name) (db-main-views db))))))
+      (when existing
+        (if (stmt-create-table-as-if-not-exists stmt)
+            (return-from exec-create-table-as
+              (make-exec-result :command-p t :tag "CREATE TABLE"))
+            (error 'sql-runtime-error :code "42P07"
+                   :message (format nil "table ~A already exists" name)))))
+    (multiple-value-bind (qcols qrows)
+        (exec-select (stmt-create-table-as-query stmt) db params nil)
+      (let ((n (length qcols)) (infos nil) (seen (make-hash-table :test 'equal)))
+        (when (zerop n)
+          (error 'sql-unsupported-error
+                 :message "CREATE TABLE ... AS SELECT needs at least one output column"))
+        (dotimes (i n)
+          (let ((cn (aref qcols i)))
+            (when (nth-value 1 (gethash cn seen))
+              (error 'sql-runtime-error :code "42701"
+                     :message (format nil "duplicate column name: ~A" cn)))
+            (setf (gethash cn seen) t)
+            (push (make-colinfo :name cn :type (ctas-column-type qrows i)
+                                :not-null nil :primary-key nil :unique nil :default nil)
+                  infos)))
+        (let ((key (if temp name (db-catalog-key db name))))
+          (setf (gethash key (if temp (db-temp-tables db) (db-tables-for db name)))
+                (make-asql-table :name key
+                                 :columns (coerce (nreverse infos) 'vector)
+                                 :rows (mapcar #'vec-copy qrows))))
+        (unless temp (db-mark-schema-dirty db))
+        (make-exec-result :command-p t :tag "CREATE TABLE")))))
+
+(defun exec-create-view (db stmt)
+  (let* ((name (stmt-create-view-name stmt))
+         (temp (stmt-create-view-temp stmt))
+         (text (stmt-create-view-query-text stmt))
+         (existing (if temp
+                       (or (gethash name (db-temp-views db))
+                           (gethash name (db-temp-tables db)))
+                       (or (gethash name (db-main-views db))
+                           (gethash name (db-tables-for db name))))))
+    (when existing
+      (if (stmt-create-view-if-not-exists stmt)
+          (return-from exec-create-view
+            (make-exec-result :command-p t :tag "CREATE VIEW"))
+          (error 'sql-runtime-error :code "42P07"
+                 :message (format nil "table ~A already exists" name))))
+    (handler-case
+        (let ((qs (asql.sql:parse-sql-all text)))
+          (unless (and qs (null (cdr qs)))
+            (error 'sql-syntax-error :message "CREATE VIEW requires one SELECT")))
+      (sql-syntax-error (e) (error e))
+      (asql-error (e) (error e))
+      (error (e) (error 'sql-syntax-error :message (format nil "~A" e))))
+    (setf (gethash name (if temp (db-temp-views db) (db-main-views db)))
+          (make-asql-view :name name :query-text text :temp temp))
+    (unless temp (db-mark-schema-dirty db))
+    (make-exec-result :command-p t :tag "CREATE VIEW")))
+
+(defun exec-drop-view (db stmt)
+  (let* ((name (stmt-drop-view-name stmt))
+         (tv (gethash name (db-temp-views db))))
+    (cond
+      (tv (remhash name (db-temp-views db))
+          (make-exec-result :command-p t :tag "DROP VIEW"))
+      ((gethash name (db-main-views db))
+       (remhash name (db-main-views db))
+       (db-mark-schema-dirty db)
+       (make-exec-result :command-p t :tag "DROP VIEW"))
+      ((or (find-table db name) (gethash name (db-temp-tables db)))
+       (error 'sql-runtime-error :code "42809"
+              :message (format nil "use DROP TABLE to delete table ~A" name)))
+      ((stmt-drop-view-if-exists stmt)
+       (make-exec-result :command-p t :tag "DROP VIEW"))
+      (t (error 'sql-runtime-error :code "42P01"
+                :message (format nil "no such view: ~A" name))))))
+
+(defun exec-drop-table (db stmt)
+  (let* ((name (stmt-drop-table-name stmt))
+         (key (db-catalog-key db name))
+         (tt (gethash name (db-temp-tables db))))
+    (cond
+      (tt
+       (remhash name (db-temp-tables db))
+       (let ((dead nil))
+         (maphash (lambda (k v) (when (string= (asql-index-table v) name) (push k dead)))
+                  (db-temp-indexes db))
+         (dolist (k dead) (remhash k (db-temp-indexes db))))
+       (remhash name (db-temp-autoinc db))
+       (make-exec-result :command-p t :tag "DROP TABLE"))
+      ((find-table db name)
+       (remhash key (db-tables-for db name))
+       (dolist (ih (db-index-hashes db))
+         (let ((dead nil))
+           (maphash (lambda (k v) (when (string= (asql-index-table v) key) (push k dead))) ih)
+           (dolist (k dead) (remhash k ih))))
+       (remhash key (db-main-autoinc db))
+       (db-mark-schema-dirty db)
+       (make-exec-result :command-p t :tag "DROP TABLE"))
+      ((db-lookup-view db nil name)
+       (error 'sql-runtime-error :code "42809"
+              :message (format nil "use DROP VIEW to delete view ~A" name)))
+      ((stmt-drop-table-if-exists stmt)
+       (make-exec-result :command-p t :tag "DROP TABLE"))
+      (t (error 'sql-runtime-error :code "42P01"
+                :message (format nil "no such table: ~A" name))))))
+
+(defun validate-create-index-target (db stmt)
+  (let* ((iname (stmt-create-index-name stmt))
+         (tname (stmt-create-index-table stmt))
+         (tbl (or (find-table-for-query db tname)
+                  (error 'sql-runtime-error :code "42P01"
+                         :message (format nil "no such table: ~A" tname))))
+         (temp (table-temp-p db tbl))
+         (key (if temp (asql-table-name tbl) (db-catalog-key db tname)))
+         (ih (if temp (db-temp-indexes db) (db-index-hash-for-table db key))))
+    (when (nth-value 1 (gethash iname ih))
+      (if (stmt-create-index-if-not-exists stmt)
+          (return-from validate-create-index-target (values nil nil nil temp))
+          (error 'sql-runtime-error :code "42P07"
+                 :message (format nil "index ~A already exists" iname))))
+    (let* ((cnames (table-col-names tbl))
+           (seen (make-hash-table :test 'equal)))
+      (dolist (c (stmt-create-index-columns stmt))
+        (when (nth-value 1 (gethash c seen))
+          (error 'sql-runtime-error :code "42701"
+                 :message (format nil "duplicate column name: ~A" c)))
+        (setf (gethash c seen) t)
+        (unless (member c cnames :test #'string=)
+          (error 'sql-runtime-error :code "42703"
+                 :message (format nil "no such column: ~A" c))))
+      (let ((pred (stmt-create-index-predicate stmt)))
+        (when pred
+          (check-partial-index-predicate pred)
+          (prepare-expr pred (list (list (cons (base-table-name key) (table-col-name-vec tbl))))
+                        nil db)))
+      (values ih key tbl temp))))
+
+(defun exec-create-index (db stmt)
+  (multiple-value-bind (ih key tbl temp)
+      (validate-create-index-target db stmt)
+    (when ih
+      (let ((ix (make-asql-index :name (stmt-create-index-name stmt)
+                                 :table (if temp (asql-table-name tbl) key)
+                                 :columns (stmt-create-index-columns stmt)
+                                 :unique (stmt-create-index-unique stmt)
+                                 :predicate (stmt-create-index-predicate stmt)
+                                 :predicate-text (stmt-create-index-predicate-text stmt)
+                                 :seq (incf (asql-db-index-seq db)))))
+        (when (asql-index-unique ix)
+          (let ((positions (index-positions ix tbl)))
+            (when (every #'integerp positions)
+              (let ((seen (make-hash-table :test 'equal)))
+                (dolist (r (asql-table-rows tbl))
+                  (when (index-predicate-matches-p ix tbl r db nil)
+                    (let ((k (index-key-tuple r positions)))
+                      (unless (eq k :null)
+                        (when (nth-value 1 (gethash k seen))
+                          (error 'sql-runtime-error :code "23505"
+                                 :message (unique-index-violation-message ix tbl)))
+                        (setf (gethash k seen) t)))))))))
+        (setf (gethash (stmt-create-index-name stmt) ih) ix)
+        (unless temp (db-mark-schema-dirty db))))
+    (make-exec-result :command-p t :tag "CREATE INDEX")))
+
+(defun validate-drop-index-target (db stmt)
+  (let ((name (stmt-drop-index-name stmt)))
+    (cond ((gethash name (db-temp-indexes db)) (values (db-temp-indexes db) name))
+          (t (multiple-value-bind (ih key) (index-location db name)
+               (cond ((nth-value 1 (gethash key ih)) (values ih key))
+                     ((stmt-drop-index-if-exists stmt) nil)
+                     (t (error 'sql-runtime-error :code "42704"
+                               :message (format nil "no such index: ~A" name)))))))))
+
+(defun db-main-or-temp-autoinc (db tbl)
+  (if (table-temp-p db tbl) (db-temp-autoinc db) (db-main-autoinc db)))
+
+(defun table-autoincrement-colidx (tbl)
+  (let ((cols (asql-table-columns tbl)))
+    (dotimes (i (length cols) nil)
+      (when (colinfo-autoincrement (aref cols i)) (return i)))))
+
+(defun table-integer-pk-colidx (tbl)
+  (let ((idxs (pk-column-indices tbl))
+        (cols (asql-table-columns tbl)))
+    (when (and (= (length idxs) 1)
+               (string-equal (colinfo-type (aref cols (first idxs))) "INTEGER"))
+      (first idxs))))
+
+(defun current-max-col-int (tbl colidx)
+  (let ((mx 0))
+    (dolist (r (asql-table-rows tbl) mx)
+      (let ((v (aref r colidx)))
+        (when (integerp v) (when (> v mx) (setq mx v)))))))
+
+(defun prepare-autoincrement-rows (db tbl rows)
+  "Assign implicit rowids.  Returns (values NEW-MARK CHANGED AUTO-P)."
+  (let* ((auto-idx (table-autoincrement-colidx tbl))
+         (idx (or auto-idx (table-integer-pk-colidx tbl))))
+    (if (null idx)
+        (values nil nil nil)
+        (let* ((h (db-main-or-temp-autoinc db tbl))
+               (nm (asql-table-name tbl))
+               (old (or (gethash nm h) 0))
+               (next (max (if auto-idx old 0) (current-max-col-int tbl idx)))
+               (changed nil))
+          (dolist (r rows)
+            (let ((v (aref r idx)))
+              (cond ((sql-null-p v)
+                     (incf next)
+                     (setf (aref r idx) next)
+                     (setq changed t))
+                    ((integerp v)
+                     (when (> v next)
+                       (setq next v)
+                       (setq changed t))))))
+          (when (and auto-idx changed)
+            (when (> next old) (setf (gethash nm h) next)))
+          (values (if auto-idx next old) changed auto-idx)))))
+
+(defun exec-insert (db stmt params)
+  (let* ((name (stmt-insert-table stmt))
+         (tbl (require-table db name))
+         (stmt-cols (stmt-insert-columns stmt))
+         (or-clause (stmt-insert-or-clause stmt))
+         (upsert-action (stmt-insert-upsert-action stmt))
+         (returning (stmt-insert-returning stmt))
+         (idxs (resolve-insert-columns tbl stmt-cols)))
+    (validate-insert-values-arity stmt (length idxs))
+    (if (or (not (member or-clause '(nil :abort))) upsert-action)
+        (exec-insert-conflicts db stmt tbl name idxs params)
+        (let ((new-rows (insert-candidate-rows db stmt tbl idxs params)))
+          (when new-rows
+            (let ((h (db-main-or-temp-autoinc db tbl))
+                  (nm (asql-table-name tbl))
+                  (auto-idx (table-autoincrement-colidx tbl))
+                  (idx (or (table-autoincrement-colidx tbl)
+                           (table-integer-pk-colidx tbl))))
+              (when idx
+                (let ((next (max (if auto-idx (or (gethash nm h) 0) 0)
+                                 (current-max-col-int tbl idx)))
+                      (newmark nil))
+                  (dolist (r new-rows)
+                    (let ((v (aref r idx)))
+                      (cond ((sql-null-p v) (incf next) (setf (aref r idx) next)
+                             (when auto-idx (setq newmark next)))
+                            ((integerp v) (when (> v next) (setq next v))
+                             (when auto-idx (setq newmark next))))))
+                  (let ((all (append (asql-table-rows tbl) new-rows)))
+                    (validate-row-set tbl all new-rows db params)
+                    (setf (asql-table-rows tbl) all)
+                    (when (and auto-idx newmark (> newmark (or (gethash nm h) 0)))
+                      (setf (gethash nm h) newmark)))))
+              (unless idx
+                (let ((all (append (asql-table-rows tbl) new-rows)))
+                  (validate-row-set tbl all new-rows db params)
+                  (setf (asql-table-rows tbl) all)))))
+          (when (and new-rows (not (table-temp-p db tbl)))
+            (db-mark-table-dirty db name))
+          (if returning
+              (let* ((cnamev (table-col-name-vec tbl))
+                     (plan (returning-plan returning name cnamev)))
+                (multiple-value-bind (rcnames rrows)
+                    (returning-result plan name cnamev new-rows db params)
+                  (make-exec-result :columns rcnames :rows rrows :command-p t
+                                    :tag (format nil "INSERT 0 ~D" (length new-rows)))))
+              (make-exec-result :command-p t
+                                :tag (format nil "INSERT 0 ~D" (length new-rows))))))))
+
+(defun reindex-index-in (db ih key ix)
+  (let* ((tname (asql-index-table ix))
+         (tbl (find-table db tname))
+         (entries nil))
+    (when tbl
+      (let ((ids nil))
+        (dotimes (i (length (asql-table-rows tbl))) (push (1+ i) ids))
+        (setq ids (nreverse ids))
+        (setq entries (index-entries-for ix tbl ids db))
+        (setf (asql-table-col-hash tbl) nil)))
+    (let ((newix (make-asql-index :name (asql-index-name ix)
+                                  :table tname
+                                  :columns (asql-index-columns ix)
+                                  :unique (asql-index-unique ix)
+                                  :predicate (asql-index-predicate ix)
+                                  :predicate-text (asql-index-predicate-text ix)
+                                  :entries entries
+                                  :seq (asql-index-seq ix))))
+      (setf (gethash key ih) newix)
+      (db-mark-index-dirty db key)
+      newix)))
+
+(defun index-entries-for (ix tbl rowids &optional db)
+  (let* ((positions (index-positions ix tbl))
+         (entries nil))
+    (do ((rs (asql-table-rows tbl) (cdr rs))
+         (ids rowids (cdr ids)))
+        ((or (null rs) (null ids)))
+      (when (or (null (asql-index-predicate ix))
+                (index-predicate-matches-p ix tbl (car rs) db nil))
+        (push (cons (index-key-for-row (car rs) positions) (car ids)) entries)))
+    (nreverse entries)))
+
+(defun verify-index (ix tbl heap)
+  (let* ((entries (asql-index-entries ix))
+         (positions (index-positions ix tbl))
+         (matching 0))
+    (dolist (r (asql-table-rows tbl))
+      (when (or (null (asql-index-predicate ix))
+                (index-predicate-matches-p ix tbl r nil nil))
+        (incf matching)))
+    (unless (= (length entries) matching)
+      (error 'io-error
+             :message (format nil "index ~A holds ~D entries but table ~A has ~D matching rows"
+                              (asql-index-name ix) (length entries)
+                              (asql-index-table ix) matching)))
+    (dolist (e entries)
+      (let ((row (heap-get heap (cdr e))))
+        (unless row
+          (error 'io-error
+                 :message (format nil "index ~A references dead row id ~D"
+                                  (asql-index-name ix) (cdr e))))
+        (let ((key (car e)))
+          (dotimes (i (length positions))
+            (unless (sql-null-equal-p (aref key i) (aref row (nth i positions)))
+              (error 'io-error
+                     :message (format nil "index ~A entry disagrees with heap row ~D"
+                                      (asql-index-name ix) (cdr e))))))))
+    t))
+
+(defun db->catalog (db heap-pages btree-roots)
+  (let ((tables nil) (indexes nil) (inames nil))
+    (dolist (name (sorted-hash-keys (asql-db-tables db)))
+      (let* ((tbl (gethash name (asql-db-tables db)))
+             (cols (asql-table-columns tbl))
+             (colpl nil)
+             (hp (gethash name heap-pages)))
+        (dotimes (i (length cols))
+          (let ((c (aref cols i)))
+            (push (list :name (colinfo-name c)
+                        :type (colinfo-type c)
+                        :type-given (colinfo-type-given c)
+                        :not-null (colinfo-not-null c)
+                        :not-null-declared (colinfo-not-null-declared c)
+                        :primary-key (colinfo-primary-key c)
+                        :pk-ordinal (colinfo-pk-ordinal c)
+                        :autoincrement (colinfo-autoincrement c)
+                        :unique (colinfo-unique c)
+                        :default (let ((d (colinfo-default c))) (when d (expr->text d)))
+                        :default-text (colinfo-default-text c)
+                        :checks (mapcar #'expr->text (colinfo-checks c))
+                        :fks (mapcar (lambda (fk) (list (car fk) (mapcar #'identity (cdr fk))))
+                                     (colinfo-fks c)))
+                  colpl)))
+        (push (list :name name
+                    :columns (nreverse colpl)
+                    :uniques (asql-table-uniques tbl)
+                    :checks (mapcar #'expr->text (asql-table-checks tbl))
+                    :heap-first (or (car hp) 0)
+                    :heap-last (or (cdr hp) 0))
+              tables)))
+    (maphash (lambda (k v) (declare (ignore v)) (push k inames)) (asql-db-indexes db))
+    (dolist (iname (sort inames #'string<))
+      (let ((ix (gethash iname (asql-db-indexes db))))
+        (push (list :name iname
+                    :table (asql-index-table ix)
+                    :columns (asql-index-columns ix)
+                    :unique (asql-index-unique ix)
+                    :predicate-text (asql-index-predicate-text ix)
+                    :seq (asql-index-seq ix)
+                    :btree-root (or (gethash iname btree-roots) 0))
+              indexes)))
+    (let ((views nil) (vnames nil) (ainc nil))
+      (maphash (lambda (k v) (declare (ignore v)) (push k vnames)) (db-main-views db))
+      (dolist (vn (sort vnames #'string<))
+        (push (list :name vn :query-text (asql-view-query-text (gethash vn (db-main-views db))))
+              views))
+      (maphash (lambda (k v) (push (list :name k :value (format nil "~D" v)) ainc))
+               (db-main-autoinc db))
+      (list :tables (nreverse tables) :indexes (nreverse indexes)
+            :views (nreverse views) :autoinc ainc))))
+
+(defun p1-catalog-encode (catalog)
+  (let ((out (make-array 512 :element-type '(unsigned-byte 8)
+                             :fill-pointer 0 :adjustable t))
+        (tables (getf catalog :tables))
+        (indexes (getf catalog :indexes))
+        (views (getf catalog :views))
+        (ainc (getf catalog :autoinc)))
+    (asql.storage::%cat-u32 out (length tables))
+    (dolist (tbl tables)
+      (asql.storage::%cat-str out (getf tbl :name))
+      (asql.storage::%cat-u32 out (or (getf tbl :heap-first) 0))
+      (asql.storage::%cat-u32 out (or (getf tbl :heap-last) 0))
+      (let ((cols (getf tbl :columns)))
+        (asql.storage::%cat-u32 out (length cols))
+        (dolist (c cols)
+          (asql.storage::%cat-str out (getf c :name))
+          (asql.storage::%cat-str out (getf c :type))
+          (asql.storage::%cat-u8 out (if (getf c :not-null) 1 0))
+          (asql.storage::%cat-u8 out (if (getf c :primary-key) 1 0))
+          (asql.storage::%cat-u8 out (if (getf c :unique) 1 0))
+          (asql.storage::%cat-str out (getf c :default))
+          (let ((checks (getf c :checks)))
+            (asql.storage::%cat-u32 out (length checks))
+            (dolist (s checks) (asql.storage::%cat-str out s)))
+          (let ((fks (getf c :fks)))
+            (asql.storage::%cat-u32 out (length fks))
+            (dolist (fk fks)
+              (asql.storage::%cat-str out (first fk))
+              (let ((pcols (second fk)))
+                (asql.storage::%cat-u32 out (length pcols))
+                (dolist (p pcols) (asql.storage::%cat-str out p)))))
+          (asql.storage::%cat-u32 out (or (getf c :pk-ordinal) 0))
+          (asql.storage::%cat-u8 out (if (getf c :autoincrement) 1 0))
+          (asql.storage::%cat-u8 out (if (getf c :not-null-declared) 1 0))
+          (asql.storage::%cat-u8 out (if (getf c :type-given) 1 0))
+          (asql.storage::%cat-str out (getf c :default-text))))
+      (let ((us (getf tbl :uniques)))
+        (asql.storage::%cat-u32 out (length us))
+        (dolist (u us)
+          (asql.storage::%cat-u32 out (length u))
+          (dolist (cn u) (asql.storage::%cat-str out cn))))
+      (let ((checks (getf tbl :checks)))
+        (asql.storage::%cat-u32 out (length checks))
+        (dolist (s checks) (asql.storage::%cat-str out s))))
+    (asql.storage::%cat-u32 out (length indexes))
+    (dolist (ix indexes)
+      (asql.storage::%cat-str out (getf ix :name))
+      (asql.storage::%cat-str out (getf ix :table))
+      (asql.storage::%cat-u8 out (if (getf ix :unique) 1 0))
+      (asql.storage::%cat-u32 out (or (getf ix :btree-root) 0))
+      (let ((cols (getf ix :columns)))
+        (asql.storage::%cat-u32 out (length cols))
+        (dolist (c cols) (asql.storage::%cat-str out c)))
+      (asql.storage::%cat-str out (getf ix :predicate-text)))
+    (asql.storage::%cat-u32 out (length views))
+    (dolist (v views)
+      (asql.storage::%cat-str out (getf v :name))
+      (asql.storage::%cat-str out (getf v :query-text)))
+    (asql.storage::%cat-u32 out (length ainc))
+    (dolist (a ainc)
+      (asql.storage::%cat-str out (getf a :name))
+      (asql.storage::%cat-str out (getf a :value)))
+    (let ((res (make-octet-vec (length out))))
+      (dotimes (i (length out) res) (setf (aref res i) (aref out i))))))
+
+(defun p1-catalog-decode (bytes)
+  (let* ((r (asql.storage::make-cat-rdr :buf bytes :pos 0 :end (length bytes)))
+         (ntables (asql.storage::%rd-u32 r))
+         (tables nil) (indexes nil) (views nil) (ainc nil))
+    (dotimes (i ntables)
+      (let* ((name (asql.storage::%rd-str r))
+             (hf (asql.storage::%rd-u32 r))
+             (hl (asql.storage::%rd-u32 r))
+             (ncols (asql.storage::%rd-u32 r))
+             (cols nil))
+        (dotimes (j ncols)
+          (let* ((cn (asql.storage::%rd-str r))
+                 (ct (asql.storage::%rd-str r))
+                 (nn (= 1 (asql.storage::%rd-u8 r)))
+                 (pk (= 1 (asql.storage::%rd-u8 r)))
+                 (uq (= 1 (asql.storage::%rd-u8 r)))
+                 (df (asql.storage::%rd-str r))
+                 (nchk (asql.storage::%rd-u32 r)) (checks nil)
+                 (nfk (asql.storage::%rd-u32 r)) (fks nil))
+            (dotimes (k nchk) (push (asql.storage::%rd-str r) checks))
+            (dotimes (k nfk)
+              (let* ((pt (asql.storage::%rd-str r))
+                     (np (asql.storage::%rd-u32 r)) (pcols nil))
+                (dotimes (m np) (push (asql.storage::%rd-str r) pcols))
+                (push (list pt (nreverse pcols)) fks)))
+            (let ((pko (asql.storage::%rd-u32 r))
+                  (ai (= 1 (asql.storage::%rd-u8 r)))
+                  (nnd (= 1 (asql.storage::%rd-u8 r)))
+                  (tg (= 1 (asql.storage::%rd-u8 r)))
+                  (dt (asql.storage::%rd-str r)))
+              (push (list :name cn :type ct :not-null nn :primary-key pk :unique uq
+                          :default df :checks (nreverse checks) :fks (nreverse fks)
+                          :pk-ordinal pko :autoincrement ai :not-null-declared nnd
+                          :type-given tg :default-text dt)
+                    cols))))
+        (let ((nu (asql.storage::%rd-u32 r)) (us nil))
+          (dotimes (k nu)
+            (let ((nc (asql.storage::%rd-u32 r)) (u nil))
+              (dotimes (m nc) (push (asql.storage::%rd-str r) u))
+              (push (nreverse u) us)))
+          (let ((nchk (asql.storage::%rd-u32 r)) (tchecks nil))
+            (dotimes (k nchk) (push (asql.storage::%rd-str r) tchecks))
+            (push (list :name name :columns (nreverse cols) :uniques (nreverse us)
+                        :checks (nreverse tchecks) :heap-first hf :heap-last hl)
+                  tables)))))
+    (let ((nidx (asql.storage::%rd-u32 r)))
+      (dotimes (i nidx)
+        (let* ((name (asql.storage::%rd-str r))
+               (table (asql.storage::%rd-str r))
+               (uq (= 1 (asql.storage::%rd-u8 r)))
+               (root (asql.storage::%rd-u32 r))
+               (ncols (asql.storage::%rd-u32 r)) (cols nil))
+          (dotimes (j ncols) (push (asql.storage::%rd-str r) cols))
+          (let ((ptext (asql.storage::%rd-str r)))
+            (push (list :name name :table table :unique uq :btree-root root
+                        :columns (nreverse cols) :predicate-text ptext)
+                  indexes)))))
+    (let ((nv (asql.storage::%rd-u32 r)))
+      (dotimes (i nv)
+        (let ((n (asql.storage::%rd-str r))
+              (tq (asql.storage::%rd-str r)))
+          (push (list :name n :query-text tq) views))))
+    (let ((na (asql.storage::%rd-u32 r)))
+      (dotimes (i na)
+        (let ((n (asql.storage::%rd-str r))
+              (v (asql.storage::%rd-str r)))
+          (push (list :name n :value v) ainc))))
+    (list :tables (nreverse tables) :indexes (nreverse indexes)
+          :views (nreverse views) :autoinc (nreverse ainc))))
+
+(setf (symbol-function 'asql.storage::catalog-encode)
+      (lambda (catalog) (p1-catalog-encode catalog)))
+(setf (symbol-function 'asql.storage::catalog-decode)
+      (lambda (bytes) (p1-catalog-decode bytes)))
+
+(defun load-db (db pager)
+  (let ((catalog (asql.storage::catalog-read pager (asql.storage::pg-catalog-root pager))))
+    (when catalog
+      (let ((heaps (make-hash-table :test 'equal))
+            (layout (asql-db-layout db))
+            (roots (asql-db-btree-roots db)))
+        (when layout (clrhash layout))
+        (when roots (clrhash roots))
+        (dolist (tspec (getf catalog :tables))
+          (let* ((name (getf tspec :name))
+                 (heap (asql.storage::heap-open pager (getf tspec :heap-first)
+                                                (getf tspec :heap-last)))
+                 (cols nil))
+            (dolist (cspec (getf tspec :columns))
+              (push (make-colinfo :name (getf cspec :name)
+                                  :type (getf cspec :type)
+                                  :not-null (getf cspec :not-null)
+                                  :primary-key (getf cspec :primary-key)
+                                  :pk-ordinal (or (getf cspec :pk-ordinal)
+                                                  (if (getf cspec :primary-key) 1 0))
+                                  :autoincrement (getf cspec :autoincrement)
+                                  :unique (getf cspec :unique)
+                                  :default (load-default-expr (getf cspec :default))
+                                  :default-text (getf cspec :default-text)
+                                  :not-null-declared (getf cspec :not-null-declared)
+                                  :type-given (getf cspec :type-given)
+                                  :checks (mapcar (lambda (s) (load-expr-text s "CHECK"))
+                                                  (getf cspec :checks))
+                                  :fks (mapcar (lambda (fk)
+                                                 (cons (first fk) (mapcar #'identity (second fk))))
+                                               (getf cspec :fks)))
+                    cols))
+            (setf (gethash name (asql-db-tables db))
+                  (make-asql-table :name name
+                                   :columns (coerce (nreverse cols) 'vector)
+                                   :rows (heap-scan heap)
+                                   :uniques (getf tspec :uniques)
+                                   :checks (mapcar (lambda (s) (load-expr-text s "CHECK"))
+                                                   (getf tspec :checks)))
+                  (gethash name heaps) heap)
+            (when layout
+              (setf (gethash name layout)
+                    (cons (or (getf tspec :heap-first) 0)
+                          (or (getf tspec :heap-last) 0))))))
+        (dolist (ispec (getf catalog :indexes))
+          (let* ((name (getf ispec :name))
+                 (ptext (getf ispec :predicate-text))
+                 (pred (and ptext (load-expr-text ptext "INDEX WHERE")))
+                 (ix (make-asql-index :name name
+                                      :table (getf ispec :table)
+                                      :columns (getf ispec :columns)
+                                      :unique (getf ispec :unique)
+                                      :predicate pred
+                                      :predicate-text ptext
+                                      :seq (or (getf ispec :seq) 0)))
+                 (entries nil))
+            (when (> (asql-index-seq ix) (asql-db-index-seq db))
+              (setf (asql-db-index-seq db) (asql-index-seq ix)))
+            (btree-range-scan pager (getf ispec :btree-root) nil nil
+                              (lambda (k rowid) (push (cons k rowid) entries)))
+            (setf (asql-index-entries ix) (nreverse entries))
+            (let ((tbl (find-table db (asql-index-table ix)))
+                  (heap (gethash (asql-index-table ix) heaps)))
+              (when (and tbl heap) (verify-index ix tbl heap)))
+            (setf (gethash name (asql-db-indexes db)) ix)
+            (when roots
+              (setf (gethash name roots) (or (getf ispec :btree-root) 0)))))
+        (dolist (vspec (getf catalog :views))
+          (let ((vn (getf vspec :name))
+                (vt (getf vspec :query-text)))
+            (handler-case
+                (let ((qs (asql.sql:parse-sql-all vt)))
+                  (unless (and qs (null (cdr qs)))
+                    (error "view text does not hold exactly one query")))
+              (error (e)
+                (error 'io-error
+                       :message (format nil "corrupt catalog: cannot parse view ~A: ~A" vn e))))
+            (setf (gethash vn (db-main-views db))
+                  (make-asql-view :name vn :query-text vt :temp nil))))
+        (dolist (aspec (getf catalog :autoinc))
+          (let ((an (getf aspec :name))
+                (av (getf aspec :value)))
+            (handler-case
+                (setf (gethash an (db-main-autoinc db))
+                      (if (stringp av) (parse-integer av) av))
+              (error (e)
+                (error 'io-error
+                       :message (format nil "corrupt catalog: bad AUTOINCREMENT mark for ~A: ~A" an e))))))
+        (setf (asql-db-persist-valid db) t)
+        (db-clear-dirty db))))
+  db)
+
+(defun stmt-schema-mutating-p (stmt)
+  (or (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
+      (stmt-drop-table-p stmt)
+      (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
+      (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
+      (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
+      (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)
+      (stmt-pragma-p stmt)
+      (asql.sql::stmt-attach-p stmt) (asql.sql::stmt-detach-p stmt)))
+
+(defun tx-replayable-p (stmt)
+  (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)
+      (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
+      (stmt-drop-table-p stmt)
+      (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
+      (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
+      (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
+      (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)))
+
+(defun stmt-touches-temp-p (db stmt)
+  (cond
+    ((and (stmt-create-table-p stmt) (stmt-create-table-temp stmt)) t)
+    ((and (stmt-create-view-p stmt) (stmt-create-view-temp stmt)) t)
+    ((stmt-insert-p stmt) (and (find-table-for-query db (stmt-insert-table stmt))
+                               (table-temp-p db (find-table-for-query db (stmt-insert-table stmt)))))
+    ((stmt-update-p stmt) (and (find-table-for-query db (stmt-update-table stmt))
+                               (table-temp-p db (find-table-for-query db (stmt-update-table stmt)))))
+    ((stmt-delete-p stmt) (and (find-table-for-query db (stmt-delete-table stmt))
+                               (table-temp-p db (find-table-for-query db (stmt-delete-table stmt)))))
+    ((stmt-drop-table-p stmt) (and (gethash (stmt-drop-table-name stmt) (db-temp-tables db)) t))
+    ((stmt-drop-view-p stmt) (and (gethash (stmt-drop-view-name stmt) (db-temp-views db)) t))
+    (t nil)))
+
+(defun tx-log-record (db stmt params)
+  (when (and (db-isolated-p db) (asql-db-tx-active db)
+             (tx-replayable-p stmt)
+             (not (stmt-touches-temp-p db stmt)))
+    (push (cons stmt params) (asql-db-txlog db)))
+  (values))
+
+(defun exec-statement-1 (db stmt params)
+  (unwind-protect
+       (let ((pv (cond ((null params) nil)
+                       ((vectorp params) params)
+                       (t (coerce params 'vector)))))
+         (cond
+           ((or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt)
+                (stmt-values-p stmt))
+            (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
+              (make-exec-result :columns (vec-to-list cols)
+                                :rows (mapcar (lambda (r) (vec-to-list r)) rows)
+                                :command-p nil
+                                :tag (format nil "SELECT ~D" (length rows)))))
+           ((stmt-insert-p stmt) (exec-insert db stmt pv))
+           ((stmt-update-p stmt) (exec-update db stmt pv))
+           ((stmt-delete-p stmt) (exec-delete db stmt pv))
+           ((stmt-create-table-p stmt) (exec-create-table db stmt))
+           ((stmt-create-table-as-p stmt) (exec-create-table-as db stmt pv))
+           ((stmt-create-view-p stmt) (exec-create-view db stmt))
+           ((stmt-drop-view-p stmt) (exec-drop-view db stmt))
+           ((stmt-alter-add-p stmt) (exec-alter-add-column db stmt))
+           ((stmt-alter-drop-column-p stmt) (exec-alter-drop-column db stmt))
+           ((stmt-pragma-p stmt) (exec-pragma db stmt))
+           ((asql.sql::stmt-explain-p stmt) (exec-explain db stmt pv))
+           ((asql.sql::stmt-vacuum-p stmt) (exec-vacuum db stmt))
+           ((asql.sql::stmt-reindex-p stmt) (exec-reindex db stmt))
+           ((asql.sql::stmt-attach-p stmt) (exec-attach db stmt pv))
+           ((asql.sql::stmt-detach-p stmt) (exec-detach db stmt))
+           ((stmt-alter-rename-table-p stmt) (exec-alter-rename-table db stmt))
+           ((stmt-alter-rename-column-p stmt) (exec-alter-rename-column db stmt))
+           ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
+           ((stmt-create-index-p stmt) (exec-create-index db stmt))
+           ((stmt-drop-index-p stmt) (exec-drop-index db stmt))
+           ((stmt-begin-p stmt) (exec-begin db))
+           ((stmt-commit-p stmt) (exec-commit db))
+           ((stmt-rollback-p stmt) (exec-rollback db))
+           ((stmt-rollback-to-p stmt) (exec-rollback-to db (stmt-rollback-to-name stmt)))
+           ((stmt-savepoint-p stmt) (exec-savepoint db (stmt-savepoint-name stmt)))
+           ((stmt-release-p stmt) (exec-release db (stmt-release-name stmt)))
+           ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
+           ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
+           ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
+           (t (error 'sql-unsupported-error
+                     :message (format nil "unsupported statement ~S" stmt)))))
+    (when (stmt-schema-mutating-p stmt)
+      (db-clear-parse-cache db))))
+
+(defun build-from (ref db params outers)
+  (cond
+    ((table-ref-p ref)
+     (let* ((name (table-ref-name ref))
+            (schema (asql.sql::table-ref-schema ref))
+            (alias (or (table-ref-alias ref) name))
+            (cte (and (pg-real-schema-name-p schema) (cte-lookup name))))
+       (if cte
+           (make-rsource :groups (list (cons alias (vec-copy (car cte))))
+                         :rows (copy-list (cdr cte)))
+           (multiple-value-bind (kind obj) (relation-resolve db schema name)
+             (cond
+               ((eq kind :view) (expand-view-source db obj alias params))
+               ((eq kind :table)
+                (make-rsource :groups (list (cons alias (table-col-name-vec obj)))
+                              :rows (copy-list (asql-table-rows obj))))
+               ((pg-catalog-ref-p schema name)
+                (multiple-value-bind (cols rows) (pg-catalog-table db name)
+                  (if cols
+                      (make-rsource :groups (list (cons alias (list-to-vec cols)))
+                                    :rows (copy-list rows))
+                      (error 'sql-runtime-error :code "42P01"
+                             :message (format nil "no such table: pg_catalog.~A" name)))))
+               (t (error 'sql-runtime-error :code "42P01"
+                         :message (format nil "no such table: ~A"
+                                          (if (or (null schema) (string= schema "public"))
+                                              name
+                                              (concatenate 'string schema "." name))))))))))
+    ((subquery-ref-p ref)
+     (let ((inner (make-ectx :frame (make-rowframe :groups nil) :outers outers
+                             :db db :params params)))
+       (multiple-value-bind (cols rws)
+           (exec-select (subquery-ref-query ref) db params inner)
+         (make-rsource :groups (list (cons (subquery-ref-alias ref) (vec-copy cols)))
+                       :rows rws))))
+    ((join-ref-p ref)
+     (let* ((l (build-from (join-ref-left ref) db params outers))
+            (r (build-from (join-ref-right ref) db params outers))
+            (jtype (join-ref-type ref))
+            (natural (join-ref-natural ref))
+            (using (join-ref-using ref))
+            (lgroups (rsource-groups l))
+            (rgroups (rsource-groups r))
+            (groups (append lgroups rgroups))
+            (lrows (rsource-rows l))
+            (rrows (rsource-rows r))
+            (lwidth (rsource-width l))
+            (rwidth (rsource-width r))
+            (on (join-ref-on ref))
+            (keys nil) (residual nil) (plan nil) (rows nil))
+       (when natural (setq using (natural-join-columns l r)))
+       (cond
+         ((eq jtype :cross)
+          (let ((acc nil))
+            (dolist (lr lrows)
+              (dolist (rr rrows) (push (concat-rows lr rr) acc)))
+            (setq rows (nreverse acc))))
+         (t
+          (when using (setq keys (using-join-keys l r using)))
+          (unless keys
+            (setq plan (when on (analyze-join-on on groups (combined-group-offsets groups) lwidth))
+                  keys (car plan) residual (cadr plan)))
+          (setq rows (if keys
+                         (hash-join-rows lrows rrows keys residual groups outers db params
+                                         jtype lwidth rwidth)
+                         (nested-loop-join lrows rrows on groups outers db params
+                                           jtype lwidth rwidth)))
+          (when using
+            (multiple-value-setq (rows groups)
+              (add-using-group rows lwidth lgroups rgroups using keys)))))
+       (make-rsource :groups groups :rows rows)))
+    (t (error 'sql-unsupported-error
+              :message (format nil "unsupported FROM item ~S" ref)))))
+
+(defun prepare-from (ref db env frames)
+  (cond
+    ((null ref) nil)
+    ((asql.sql::table-ref-p ref)
+     (let* ((name (asql.sql::table-ref-name ref))
+            (schema (asql.sql::table-ref-schema ref))
+            (alias (or (asql.sql::table-ref-alias ref) name))
+            (cte (and (pg-real-schema-name-p schema) (prepare-cte-lookup env name))))
+       (cond
+         (cte (list (cons alias cte)))
+         (t (multiple-value-bind (kind obj) (relation-resolve db schema name)
+              (cond
+                ((eq kind :view)
+                 (list (cons alias (coerce (prepare-view-cols db obj) 'vector))))
+                ((eq kind :table)
+                 (list (cons alias (table-col-name-vec obj))))
+                ((pg-catalog-ref-p schema name)
+                 (multiple-value-bind (cols rows) (pg-catalog-table db name)
+                   (declare (ignore rows))
+                   (if cols
+                       (list (cons alias (list-to-vec cols)))
+                       (error 'sql-runtime-error :code "42P01"
+                              :message (format nil "no such table: pg_catalog.~A" name)))))
+                (t (error 'sql-runtime-error :code "42P01"
+                          :message (format nil "no such table: ~A"
+                                           (if (or (null schema) (string= schema "public"))
+                                               name
+                                               (concatenate 'string schema "." name)))))))))))
+    ((asql.sql::subquery-ref-p ref)
+     (let ((cols (prepare-query (asql.sql::subquery-ref-query ref) db env frames)))
+       (list (cons (asql.sql::subquery-ref-alias ref) (list-to-vec cols)))))
+    ((asql.sql::join-ref-p ref)
+     (let* ((l (prepare-from (asql.sql::join-ref-left ref) db env frames))
+            (r (prepare-from (asql.sql::join-ref-right ref) db env frames))
+            (combined (append l r))
+            (on (asql.sql::join-ref-on ref))
+            (using (asql.sql::join-ref-using ref))
+            (natural (asql.sql::join-ref-natural ref)))
+       (when natural (setq using (prepare-natural-using l r)))
+       (when on (prepare-expr on (cons combined frames) env db))
+       (when using
+         (dolist (c using)
+           (unless (and (prepare-groups-have-col-p l c)
+                        (prepare-groups-have-col-p r c))
+             (error 'sql-runtime-error :code "42703"
+                    :message (format nil "cannot join using column ~A - column not present in both tables" c))))
+         (setq combined (append combined
+                                (list (cons *using-group-alias* (list-to-vec using))))))
+       combined))
+    (t (error 'sql-unsupported-error
+              :message (format nil "unsupported FROM item ~S" ref)))))

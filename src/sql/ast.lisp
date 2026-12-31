@@ -74,7 +74,8 @@
   (type-given nil)
   ;; 1-based position of this column inside the table's PRIMARY KEY, or NIL
   ;; when the column is not part of it (PRAGMA table_info's `pk' column).
-  (pk-ordinal nil))
+  (pk-ordinal nil)
+  (autoincrement nil))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Statements
@@ -126,11 +127,23 @@
   (checks nil)
   ;; table-level FOREIGN KEY (cols) REFERENCES parent(pcols) specs, each
   ;; (child-column-names parent-table parent-column-names)
-  (foreign-keys nil))
+  (foreign-keys nil)
+  ;; T for CREATE TEMP / TEMPORARY TABLE (per-connection, never persisted)
+  (temp nil)
+  ;; table-level composite UNIQUE constraints: list of column-name lists
+  (uniques nil))
 
 ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ... : the column definitions come
 ;; from the query's output columns and every returned row is inserted.
-(defstruct stmt-create-table-as name if-not-exists query)
+(defstruct stmt-create-table-as name if-not-exists query (temp nil))
+
+;; CREATE [TEMP|TEMPORARY] VIEW [IF NOT EXISTS] name AS <select>
+;; QUERY-TEXT holds the verbatim SELECT source, which is what the catalog
+;; persists and re-parses on demand.
+(defstruct stmt-create-view name query-text (temp nil) (if-not-exists nil))
+
+;; DROP VIEW [IF EXISTS] name
+(defstruct stmt-drop-view name if-exists)
 
 ;; ALTER TABLE tbl RENAME TO new-name
 (defstruct stmt-alter-rename-table table new-name)
@@ -156,7 +169,9 @@
 
 (defstruct stmt-drop-table name if-exists)
 
-(defstruct stmt-create-index name table columns unique if-not-exists)
+(defstruct stmt-create-index name table columns unique if-not-exists
+  ;; partial index predicate: AST and verbatim source text (persisted)
+  (predicate nil) (predicate-text nil))
 
 (defstruct stmt-drop-index name if-exists)
 
@@ -209,7 +224,8 @@
       (stmt-create-table-p x) (stmt-create-table-as-p x)
       (stmt-alter-rename-table-p x) (stmt-alter-rename-column-p x)
       (stmt-drop-table-p x) (stmt-create-index-p x)
-      (stmt-drop-index-p x) (stmt-begin-p x) (stmt-commit-p x)
+      (stmt-drop-index-p x) (stmt-create-view-p x) (stmt-drop-view-p x)
+      (stmt-begin-p x) (stmt-commit-p x)
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
       (stmt-release-p x) (stmt-set-p x) (stmt-show-p x) (stmt-reset-p x)
       (stmt-explain-p x) (stmt-vacuum-p x) (stmt-reindex-p x)

@@ -135,8 +135,17 @@
    #:stmt-create-index #:make-stmt-create-index #:stmt-create-index-p
    #:stmt-create-index-name #:stmt-create-index-table #:stmt-create-index-columns
    #:stmt-create-index-unique #:stmt-create-index-if-not-exists
+   #:stmt-create-index-predicate #:stmt-create-index-predicate-text
    #:stmt-drop-index #:make-stmt-drop-index #:stmt-drop-index-p
    #:stmt-drop-index-name #:stmt-drop-index-if-exists
+   #:stmt-create-view #:make-stmt-create-view #:stmt-create-view-p
+   #:stmt-create-view-name #:stmt-create-view-query-text
+   #:stmt-create-view-temp #:stmt-create-view-if-not-exists
+   #:stmt-drop-view #:make-stmt-drop-view #:stmt-drop-view-p
+   #:stmt-drop-view-name #:stmt-drop-view-if-exists
+   #:stmt-create-table-temp #:stmt-create-table-uniques
+   #:stmt-create-table-as-temp
+   #:col-def-autoincrement
    #:stmt-begin #:make-stmt-begin #:stmt-begin-p
    #:stmt-commit #:make-stmt-commit #:stmt-commit-p
    #:stmt-rollback #:make-stmt-rollback #:stmt-rollback-p
