@@ -247,9 +247,13 @@ CRC-32 (matching ASQL.UTIL:CRC32 on \"123456789\" -> #xCBF43926)."
   (eq *wal-zlib-crc32-state* :ok))
 
 #+arterial
+(defvar *wal-pwrite-sym* nil)
+
+#+arterial
 (defun %wal-pwrite-foreign-all (fd ptr off total-bytes)
   "Write all TOTAL-BYTES from foreign PTR to FD starting at OFF, retrying short writes."
-  (let ((sym (asql.storage::%libc-symbol "pwrite"))
+  (let ((sym (or *wal-pwrite-sym*
+                 (setq *wal-pwrite-sym* (asql.storage::%libc-symbol "pwrite"))))
         (base (arterial:foreign-address ptr))
         (written 0))
     (loop while (< written total-bytes) do
@@ -567,7 +571,7 @@ calling WAL-APPEND for each record."
                 (arterial:foreign-write-bytes
                  (arterial:make-foreign-pointer (+ base off +wal-header-size+))
                  payload 0 plen))
-              (let ((crc-val (if use-zlib
+              (let ((crc-val (if (and use-zlib (> plen 0))
                                  (logand (arterial:foreign-call
                                           zsym :ulong
                                           :ulong 0

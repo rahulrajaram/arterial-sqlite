@@ -46,11 +46,32 @@
 
 #+arterial
 (defvar *pager-copy-buf* nil)
+#+arterial
+(defvar *pager-cmp-buf-a* nil)
+#+arterial
+(defvar *pager-cmp-buf-b* nil)
+#+arterial
+(defvar *libc-sym-memcmp* nil)
 
 #+arterial
 (defun %pager-copy-buf ()
   (or *pager-copy-buf*
       (setq *pager-copy-buf* (arterial:foreign-alloc +page-size+))))
+
+#+arterial
+(defun %pager-cmp-buf-a ()
+  (or *pager-cmp-buf-a*
+      (setq *pager-cmp-buf-a* (arterial:foreign-alloc +page-size+))))
+
+#+arterial
+(defun %pager-cmp-buf-b ()
+  (or *pager-cmp-buf-b*
+      (setq *pager-cmp-buf-b* (arterial:foreign-alloc +page-size+))))
+
+#+arterial
+(defun %pager-memcmp-sym ()
+  (or *libc-sym-memcmp*
+      (setq *libc-sym-memcmp* (%libc-symbol "memcmp"))))
 
 (defun %copy-octets (dst s1 src s2 n)
   "Copy N octets from SRC[S2..S2+N) into distinct DST[S1..S1+N)."
@@ -498,20 +519,34 @@
     ((eq a b) (and a t))
     ((or (null a) (null b)) nil)
     (t (let ((len (length a)))
-         (and (= len (length b))
-              (let ((i 0)
-                    (lim (- len 3)))
-                (do () ((>= i lim))
-                  (unless (and (= (aref a i) (aref b i))
-                               (= (aref a (+ i 1)) (aref b (+ i 1)))
-                               (= (aref a (+ i 2)) (aref b (+ i 2)))
-                               (= (aref a (+ i 3)) (aref b (+ i 3))))
-                    (return-from page-image-equal-p nil))
-                  (incf i 4))
-                (do () ((>= i len) t)
-                  (unless (= (aref a i) (aref b i))
-                    (return-from page-image-equal-p nil))
-                  (incf i))))))))
+         (unless (= len (length b))
+           (return-from page-image-equal-p nil))
+         #+arterial
+         (when (and (>= len 64) (<= len +page-size+))
+           (let ((pa (%pager-cmp-buf-a))
+                 (pb (%pager-cmp-buf-b))
+                 (msym (%pager-memcmp-sym)))
+             (when msym
+               (arterial:foreign-write-bytes pa a 0 len)
+               (arterial:foreign-write-bytes pb b 0 len)
+               (return-from page-image-equal-p
+                 (= 0 (arterial:foreign-call msym :int
+                                             :pointer pa
+                                             :pointer pb
+                                             :long len))))))
+         (let ((i 0)
+               (lim (- len 3)))
+           (do () ((>= i lim))
+             (unless (and (= (aref a i) (aref b i))
+                          (= (aref a (+ i 1)) (aref b (+ i 1)))
+                          (= (aref a (+ i 2)) (aref b (+ i 2)))
+                          (= (aref a (+ i 3)) (aref b (+ i 3))))
+               (return-from page-image-equal-p nil))
+             (incf i 4))
+           (do () ((>= i len) t)
+             (unless (= (aref a i) (aref b i))
+               (return-from page-image-equal-p nil))
+             (incf i)))))))
 
 (defun pager-image-durable-p (p pid image)
   "T when IMAGE is already exactly what page PID holds in the data file."
@@ -564,6 +599,28 @@ never logged, never CRC32'd and never rewritten to disk."
 (defun %pager-cmp-disk-equal-p (p pid new)
   "T when page PID on disk holds identical octets to NEW, reusing P's single
 4 KiB scratch buffer so no per-page before-image vector is allocated."
+  #+arterial
+  (let ((f (pg-file p)))
+    (when (and f (os-fd-p f) (= (length new) +page-size+))
+      (let* ((msym (%pager-memcmp-sym))
+             (psym (or *libc-sym-pread* (setq *libc-sym-pread* (%libc-symbol "pread")))))
+        (when (and msym psym)
+          (let* ((pa (%pager-cmp-buf-a))
+                 (pb (%pager-cmp-buf-b))
+                 (r (arterial:foreign-call psym :long
+                                           :int (os-file-fd f)
+                                           :pointer pa
+                                           :long +page-size+
+                                           :long (* pid +page-size+))))
+            (when (< r 0)
+              (error 'io-error :message (format nil "pread failed (errno ~A)" r)))
+            (when (= r +page-size+)
+              (arterial:foreign-write-bytes pb new 0 +page-size+)
+              (return-from %pager-cmp-disk-equal-p
+                (= 0 (arterial:foreign-call msym :int
+                                            :pointer pa
+                                            :pointer pb
+                                            :long +page-size+)))))))))
   (let ((buf (pg-cmp-buf p)))
     (unless buf
       (setq buf (make-octet-vec +page-size+))
@@ -584,20 +641,33 @@ high-water mark (PG-DISK-N-PAGES)."
     (when (or (null tab) (zerop (hash-table-count tab)))
       (return-from pager-changed-after-images nil))
     (let ((ctab (pg-committed-staging p))
-          (disk-n (pg-disk-n-pages p))
-          (ids nil)
-          (out nil))
-      (maphash (lambda (k v) (declare (ignore v)) (push k ids)) tab)
-      (dolist (pid (sort ids #'<) (nreverse out))
-        (let* ((new (gethash pid tab))
-               (cimg (and ctab (gethash pid ctab)))
-               (same (cond
-                       (cimg (page-image-equal-p cimg new))
-                       ((>= pid disk-n) (%page-all-zero-p new))
-                       (t (%pager-cmp-disk-equal-p p pid new)))))
-          (if same
-              (remhash pid tab)
-              (push (cons pid new) out)))))))
+          (disk-n (pg-disk-n-pages p)))
+      (when (= (hash-table-count tab) 1)
+        (let ((only-pid nil)
+              (only-new nil))
+          (maphash (lambda (k v) (setq only-pid k only-new v)) tab)
+          (let* ((cimg (and ctab (gethash only-pid ctab)))
+                 (same (cond
+                         (cimg (page-image-equal-p cimg only-new))
+                         ((>= only-pid disk-n) (%page-all-zero-p only-new))
+                         (t (%pager-cmp-disk-equal-p p only-pid only-new)))))
+            (if same
+                (progn (remhash only-pid tab)
+                       (return-from pager-changed-after-images nil))
+                (return-from pager-changed-after-images (list (cons only-pid only-new)))))))
+      (let ((ids nil)
+            (out nil))
+        (maphash (lambda (k v) (declare (ignore v)) (push k ids)) tab)
+        (dolist (pid (sort ids #'<) (nreverse out))
+          (let* ((new (gethash pid tab))
+                 (cimg (and ctab (gethash pid ctab)))
+                 (same (cond
+                         (cimg (page-image-equal-p cimg new))
+                         ((>= pid disk-n) (%page-all-zero-p new))
+                         (t (%pager-cmp-disk-equal-p p pid new)))))
+            (if same
+                (remhash pid tab)
+                (push (cons pid new) out))))))))
 
 (defun pager-truncate-file (p len)
   (when (pg-file p)
