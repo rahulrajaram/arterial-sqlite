@@ -389,7 +389,6 @@ Restores all table rows if any constraint fails."
        (drop-triggers-for-table (asql-db-temp-triggers db) name)
        (fts5-drop-table db name)
        (%invalidate-index-flags-cache)
-       (clrhash *prepared-insert-cache*)
        (make-exec-result :command-p t :tag "DROP TABLE"))
       ((find-table db name)
        (fk-enforce-drop-table db key (find-table db name))
@@ -402,6 +401,7 @@ Restores all table rows if any constraint fails."
        (drop-triggers-for-table (%main-trigger-hash db) key)
        (fts5-drop-table db key)
        (%invalidate-index-flags-cache)
+       (clrhash *prepared-insert-cache*)
        (db-mark-schema-dirty db)
        (make-exec-result :command-p t :tag "DROP TABLE"))
       ((db-lookup-view db nil name)
@@ -609,7 +609,7 @@ single-column INTEGER PRIMARY KEY table, or return NIL if not eligible."
                  (any-nn (svref meta 1))
                  (has-chk (svref meta 2))
                  (has-dg (svref meta 3)))
-            (when (and (not has-chk) (not has-dg))
+            (when (and (not has-chk) (not (asql-table-checks tbl)) (not has-dg))
               (multiple-value-bind (auto-idx pk-idx) (%table-rowid-col-info tbl)
                 (when (and (null auto-idx) pk-idx)
                   ;; Allow NOT NULL on pk-col (guaranteed integerp in fast path),
@@ -824,11 +824,11 @@ invalidate automatically.")
                   (when fast-res
                     (return-from exec-insert fast-res))))))))
       (unless tbl
-      (multiple-value-bind (schema base) (db-schema-qualifier name)
-        (let ((view (db-lookup-view db schema base)))
-          (when view
-            (return-from exec-insert (exec-insert-view-instead-of db stmt params view))))))
-    (let* ((tbl (or tbl (require-table db name)))
+        (multiple-value-bind (schema base) (db-schema-qualifier name)
+          (let ((view (db-lookup-view db schema base)))
+            (when view
+              (return-from exec-insert (exec-insert-view-instead-of db stmt params view))))))
+      (let* ((tbl (or tbl (require-table db name)))
            (stmt-cols (stmt-insert-columns stmt))
            (or-clause (stmt-insert-or-clause stmt))
            (upsert-action (stmt-insert-upsert-action stmt))
