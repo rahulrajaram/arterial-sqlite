@@ -445,7 +445,8 @@ Returns (values COLUMN-NAMES ROWS)."
         ;; a MATCH evaluated anywhere in this statement records itself here,
         ;; which is what bm25()/rank/highlight()/snippet() read back
         (*fts5-match-context* nil)
-        (*fts5-match-ctx-cache* (make-hash-table :test 'equal)))
+        (*fts5-match-ctx-cache* (make-hash-table :test 'equal))
+        (*in-subquery-cache* (make-hash-table :test 'equal)))
     (multiple-value-bind (fcols frows fused)
         (fused-join-aggregate stmt db params outers)
       (if fused
