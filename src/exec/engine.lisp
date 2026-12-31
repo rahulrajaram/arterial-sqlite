@@ -531,8 +531,11 @@ Returns 0 on missing/short/unreadable lock file, matching DB-READ-LOCK-STAMP."
 (defvar *cached-pid* nil
   "Lazily cached OS PID for lock-stamp writes.")
 
-(defvar *lock-stamp-pid-written* nil
-  "T once *CACHED-PID* has been encoded into bytes 8..15 of *LOCK-STAMP-BUF*.")
+(defparameter *lock-stamp-write-buf* (make-octet-vec 16)
+  "Dedicated 16-byte scratch buffer for lock-stamp pwrite.")
+
+(defvar *lock-stamp-written-pid* nil
+  "Last PID encoded into bytes 8..15 of *LOCK-STAMP-WRITE-BUF*.")
 
 (defun %cached-os-pid ()
   (or *cached-pid*
@@ -543,14 +546,11 @@ Returns 0 on missing/short/unreadable lock file, matching DB-READ-LOCK-STAMP."
 Signals IO-ERROR if the write fails or is short, so other handles can never
 miss a generation bump."
   (when lf
-    (let ((buf *lock-stamp-buf*))
+    (let ((buf *lock-stamp-write-buf*))
       (u64le-set buf 0 gen)
-      (if (and *lock-stamp-pid-written* (eql pid *cached-pid*))
-          nil
-          (progn
-            (u64le-set buf 8 pid)
-            (when (eql pid *cached-pid*)
-              (setq *lock-stamp-pid-written* t))))
+      (unless (eql pid *lock-stamp-written-pid*)
+        (u64le-set buf 8 pid)
+        (setq *lock-stamp-written-pid* pid))
       #+arterial
       (when (eq (asql.storage::os-file-backend lf) :fd)
         (let ((fd (asql.storage::os-file-fd lf))
