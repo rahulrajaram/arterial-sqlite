@@ -94,7 +94,7 @@ virtual table's current rows."
       (let ((coltok (make-array ncols)))
         (dotimes (i ncols)
           (let ((toks (fts5-tokenize-value
-                       (if (< i (length row)) (aref row i) :null))))
+                       (if (< i (length row)) (aref row i) +sql-null+))))
             (setf (aref coltok i) toks)
             (dolist (tk toks)
               (let ((slot (gethash tk idx)))
@@ -130,7 +130,15 @@ DELETE has changed its rows."
          (key (and name (db-catalog-key db name)))
          (ht (db-fts-tables db))
          (ft (and key ht (gethash key ht))))
-    (when (and ft (rtree-module-p (fts-table-module ft)))
+    (when (and ft
+               (let ((mod (fts-table-module ft)))
+                 (or (rtree-module-p mod)
+                     (and (fboundp 'fts34-readonly-module-p)
+                          (funcall 'fts34-readonly-module-p mod))
+                     (and (fboundp 'geopoly-module-p)
+                          (funcall 'geopoly-module-p mod))
+                     (and (fboundp 'dbstat-module-p)
+                          (funcall 'dbstat-module-p mod)))))
       (return-from fts5-sync-statement (values)))
     (when ft (fts5-sync db ft)))
   (values))
@@ -189,6 +197,16 @@ Only the fts5 module is supported; any other module is refused loudly."
     (when (rtree-module-p module)
       (return-from exec-create-virtual-table
         (exec-create-rtree-table db name module cols ine)))
+    (when (and (fboundp 'geopoly-module-p)
+               (fboundp 'exec-create-geopoly-table)
+               (funcall 'geopoly-module-p module))
+      (return-from exec-create-virtual-table
+        (funcall 'exec-create-geopoly-table db name module cols ine)))
+    (when (and (fboundp 'fts34-module-p)
+               (fboundp 'exec-create-fts34-table)
+               (funcall 'fts34-module-p module))
+      (return-from exec-create-virtual-table
+        (funcall 'exec-create-fts34-table db name module cols ine opts)))
     (unless (string= module "fts5")
       (error 'sql-unsupported-error
              :message (format nil "no such module: ~A" module)))
@@ -453,20 +471,27 @@ match to one column (a column-filtered MATCH)."
                (string= (colgroup-alias g) alias))
       (return g))))
 
+(defun fts5-text-module-p (module)
+  "True when MODULE is fts5 or (when fts34 is loaded) fts3/fts4."
+  (or (string-equal module "fts5")
+      (and (fboundp 'fts34-text-module-p)
+           (funcall 'fts34-text-module-p module))))
+
 (defun fts5-group-fts-table (db group)
-  "The FTS5 metadata record describing colgroup GROUP, or NIL (excludes R-Tree)."
+  "The FTS5/FTS3/FTS4 metadata record describing colgroup GROUP, or NIL
+(excludes R-Tree, vocab, tokenizer, geopoly, and dbstat virtual tables)."
   (let ((ht (db-fts-tables db)))
     (when ht
       (let* ((alias (colgroup-alias group))
              (names (colgroup-names group))
              (direct (and alias (stringp alias) (gethash alias ht))))
-        (if (and direct (string-equal (fts-table-module direct) "fts5"))
+        (if (and direct (fts5-text-module-p (fts-table-module direct)))
             direct
             (let ((found nil))
               (maphash (lambda (k v)
                          (declare (ignore k))
                          (when (and (null found)
-                                    (string-equal (fts-table-module v) "fts5")
+                                    (fts5-text-module-p (fts-table-module v))
                                     (equalp (fts-table-columns v) names))
                            (setq found v)))
                        ht)
@@ -530,7 +555,7 @@ matches nothing yields 0."
           (setf (aref coltok i)
                 (fts5-tokenize-value (if (< i (length vals))
                                          (aref vals i)
-                                         :null))))
+                                         +sql-null+))))
         ;; make the query visible to bm25()/rank/highlight()/snippet()
         (fts5-note-match ft node cidx cnames db)
         (if (fts5-eval-query-node node coltok cnames cidx) 1 0)))))
@@ -621,7 +646,7 @@ COLIDX is the 0-based column the phrase is restricted to, or NIL for any."
       (setf (aref coltok i)
             (fts5-tokenize-value (if (and rowvals (< i (length rowvals)))
                                      (aref rowvals i)
-                                     :null))))
+                                     +sql-null+))))
     coltok))
 
 (defun fts5-token-row-size (coltok)
