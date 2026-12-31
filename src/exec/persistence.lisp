@@ -816,9 +816,17 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                                                 (aref rvecs idx) new-row
                                                 (aref rlens idx) new-len)
                                           (if direct-ok
-                                              (let ((dst (%pop-stage-buf)))
+                                              (let* ((can-patch (and (= new-len old-slot-len)
+                                                                     (<= new-len 512)))
+                                                     (dst (if (and can-patch
+                                                                   (not (asql.wal::wal-should-checkpoint-p wal))
+                                                                   (gethash pid ctab))
+                                                              nil
+                                                              (%pop-stage-buf))))
                                                 (multiple-value-bind (txid prev)
-                                                    (asql.wal::tx-commit-single-frame tm pid buf dst)
+                                                    (if can-patch
+                                                        (asql.wal::tx-commit-single-frame tm pid buf dst off new-len)
+                                                        (asql.wal::tx-commit-single-frame tm pid buf dst))
                                                   (declare (ignore txid))
                                                   (setf (asql.storage::bframe-dirty f) nil)
                                                   (when (and prev (not (eq prev buf)))

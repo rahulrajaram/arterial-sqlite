@@ -8,7 +8,7 @@
 ;;;   4       version (u8) = 1
 ;;;   5..12   LSN (u64)
 ;;;   13..20  tx_id (u64)
-;;;   21      record type (u8): BEGIN/PAGE_BEFORE/PAGE_AFTER/COMMIT/ABORT/CHECKPOINT
+;;;   21      record type (u8): BEGIN/PAGE_BEFORE/PAGE_AFTER/COMMIT/ABORT/CHECKPOINT/ROW_PATCH
 ;;;   22..25  page_id (u32)
 ;;;   26..29  payload_len (u32)
 ;;;   30..    payload bytes
@@ -74,6 +74,7 @@ parent delivers SIGKILL.  Never returns."
 (defconstant +rec-commit+ 4)
 (defconstant +rec-abort+ 5)
 (defconstant +rec-checkpoint+ 6)
+(defconstant +rec-row-patch+ 7)
 
 ;;; Checkpoint the data file automatically once the WAL reaches this size.
 ;;; Smaller commits stay durable in the fsynced WAL (1 fsync per COMMIT) and
@@ -126,6 +127,7 @@ parent delivers SIGKILL.  Never returns."
     (:commit +rec-commit+)
     (:abort +rec-abort+)
     (:checkpoint +rec-checkpoint+)
+    (:row-patch +rec-row-patch+)
     (t (error 'sql-unsupported-error
               :message (format nil "unknown WAL record type ~S" type)))))
 
@@ -136,6 +138,7 @@ parent delivers SIGKILL.  Never returns."
         ((= code +rec-commit+) :commit)
         ((= code +rec-abort+) :abort)
         ((= code +rec-checkpoint+) :checkpoint)
+        ((= code +rec-row-patch+) :row-patch)
         (t (wal-corrupt "unknown WAL record type ~D at offset ~D" code offset))))
 
 (defun wal-corrupt (control &rest args)
@@ -593,8 +596,10 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
         (setf (wal-records w) recs
               (wal-pos w) valid-end
               (wal-size w) (length bytes))
-        ;; a torn tail is dead space: blank it so it can never be misread
-        (when (< valid-end (length bytes))
+        ;; a torn tail is dead space: blank it so it can never be misread;
+        ;; skip the redundant zero-write + fsync for an already-zero prealloc tail
+        (when (and (< valid-end (length bytes))
+                   (not (all-zero-p bytes valid-end (length bytes))))
           (wal-zero-region (wal-file w) valid-end (length bytes))
           (ignore-errors (wal-fsync-file (wal-file w))))
         ;; continue after the highest LSN already present
@@ -921,13 +926,14 @@ completed CHECKPOINT record (earlier frames are already durable)."
     (nthcdr start records)))
 
 (defun wal-recover (w pager)
-  "Run crash recovery against PAGER's data file: redo PAGE_AFTER images of
-committed transactions in LSN order, then undo PAGE_BEFORE images of
+  "Run crash recovery against PAGER's data file: redo PAGE_AFTER and ROW_PATCH
+records of committed transactions in LSN order, then undo PAGE_BEFORE images of
 uncommitted transactions in reverse LSN order.  Returns the number of
 committed transactions replayed."
   (let* ((recs (wal-records-after-checkpoint (and w (wal-records w))))
          (committed (make-hash-table :test 'eql))
          (images (make-hash-table :test 'eql))
+         (owned (make-hash-table :test 'eql))
          (n-tx 0))
     ;; which transactions reached their COMMIT record?
     (dolist (r recs)
@@ -935,11 +941,48 @@ committed transactions replayed."
                  (not (gethash (walrec-txid r) committed)))
         (setf (gethash (walrec-txid r) committed) t)
         (incf n-tx)))
-    ;; 1. redo the PAGE_AFTER images of committed transactions (LSN order)
+    ;; 1. redo PAGE_AFTER and ROW_PATCH records of committed transactions (LSN order)
     (dolist (r recs)
-      (when (and (eq (walrec-rtype r) :page-after)
-                 (gethash (walrec-txid r) committed))
-        (setf (gethash (walrec-page-id r) images) (walrec-payload r))))
+      (when (gethash (walrec-txid r) committed)
+        (let ((rt (walrec-rtype r))
+              (pid (walrec-page-id r)))
+          (cond
+            ((eq rt :page-after)
+             (setf (gethash pid images) (walrec-payload r))
+             (remhash pid owned))
+            ((eq rt :row-patch)
+             (let ((pl (walrec-payload r)))
+               (unless (and pl (>= (length pl) 4))
+                 (wal-corrupt "truncated ROW_PATCH record for page ~D (lsn ~D)"
+                              pid (walrec-lsn r)))
+               (let ((patch-off (u16le-ref pl 0))
+                     (patch-len (u16le-ref pl 2)))
+                 (unless (and (> patch-len 0)
+                              (= (length pl) (+ 4 patch-len))
+                              (<= (+ patch-off patch-len) +page-size+))
+                   (wal-corrupt "invalid ROW_PATCH bounds off=~D len=~D payload=~D for page ~D (lsn ~D)"
+                                patch-off patch-len (length pl) pid (walrec-lsn r)))
+                 (let ((img (gethash pid images)))
+                   (cond
+                     (img
+                      (unless (gethash pid owned)
+                        (let ((copy (make-octet-vec +page-size+)))
+                          (asql.storage::%copy-octets copy 0 img 0
+                                                      (min (length img) +page-size+))
+                          (setq img copy)
+                          (setf (gethash pid images) img
+                                (gethash pid owned) t))))
+                     (t
+                      (let ((base (asql.storage::pager-disk-image pager pid)))
+                        (when (or (null base) (< (length base) +page-size+))
+                          (wal-corrupt "missing base page ~D for ROW_PATCH (lsn ~D)"
+                                       pid (walrec-lsn r)))
+                        (let ((copy (make-octet-vec +page-size+)))
+                          (asql.storage::%copy-octets copy 0 base 0 +page-size+)
+                          (setq img copy)
+                          (setf (gethash pid images) img
+                                (gethash pid owned) t)))))
+                   (asql.storage::%copy-octets img patch-off pl 4 patch-len)))))))))
     ;; 2. undo the PAGE_BEFORE images of every uncommitted transaction,
     ;;    newest first so the oldest image of a page wins
     (dolist (r (reverse recs))
