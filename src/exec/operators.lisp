@@ -124,6 +124,9 @@ holds COALESCE(left.c, right.c) as SQLite requires."
             (return-from resolve-column (values (colgroup-values exc) i))
             (error 'sql-runtime-error :code "42703"
                    :message (format nil "no such column: ~A.~A" table name))))))
+  (let ((th (and table (trigger-resolve-column table name))))
+    (when th
+      (return-from resolve-column (values (car th) (cdr th)))))
   (let ((hit (frame-lookup (ectx-frame ec) table name)))
     (when hit
       (return-from resolve-column (values (colgroup-values (car hit)) (cdr hit))))
@@ -678,6 +681,7 @@ collated column through a collation-blind hash key."
     ((lit-expr-p e)
      (let ((v (lit-expr-value e))) (if (eq v :null) +sql-null+ v)))
     ((collate-expr-p e) (eval-expr (collate-expr-arg e) ec))
+    ((raise-expr-p e) (eval-raise-expr e ec))
     ((col-expr-p e)
      (multiple-value-bind (vals idx) (resolve-column ec (col-expr-table e) (col-expr-name e))
        (aref vals idx)))

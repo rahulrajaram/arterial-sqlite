@@ -120,6 +120,7 @@ repoint every index built over it."
                                    :predicate-text (asql-index-predicate-text ix)
                                    :entries (asql-index-entries ix)
                                    :seq (asql-index-seq ix))))))
+      (triggers-rename-table db old new)
       (db-mark-schema-dirty db))
     (make-exec-result :command-p t :tag "ALTER TABLE")))
 
@@ -275,6 +276,7 @@ whose column list names it."
                  :fks (rename-parent-col-in-fks (colinfo-fks c) old new tname)))))
       (setf (asql-table-columns tbl) newcols
             (asql-table-col-names-cache tbl) nil))
+    (triggers-rename-column db tname old new)
     ;; table-level CHECK expressions mentioning OLD follow the new name too
     (let ((tchecks (asql-table-checks tbl)))
       (when tchecks

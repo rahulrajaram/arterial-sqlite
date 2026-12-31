@@ -1,0 +1,741 @@
+(in-package #:asql.exec)
+
+;;;; ===========================================================================
+;;;; P1-TRIGGERS: CREATE/DROP TRIGGER, NEW/OLD bindings, RAISE(), per-row firing
+;;;; on INSERT/UPDATE/DELETE, recursion guard, statement atomicity.
+;;;; ===========================================================================
+
+(defstruct asql-trigger
+  name table timing event of-columns when body-stmts body-text (temp nil) (seq 0))
+
+(defvar *trigger-depth* 0 "Current nested trigger depth.")
+(defparameter *max-trigger-depth* 64 "Maximum nested trigger depth (slice value).")
+(defvar *trigger-source-table* nil
+  "Table on which the innermost executing trigger was defined; used to suppress
+re-firing for changes to that table when recursive_triggers is off.")
+(defvar *trigger-bindings* nil
+  "Alist of (ALIAS . (COLUMN-NAMES . VALUES)) for NEW / OLD inside a trigger.")
+
+(define-condition trigger-ignore (error) ())
+
+(define-condition sql-trigger-raise (sql-runtime-error)
+  ((action :initarg :action :reader sql-trigger-raise-action)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Catalog storage helpers
+;;;; ---------------------------------------------------------------------------
+
+(defun db-main-triggers (db)
+  "The (writable) main-catalog trigger hash of DB."
+  (let ((shared (asql-db-shared db)))
+    (if (and shared (not (db-isolated-p db)))
+        (or (asql-db-triggers shared)
+            (setf (asql-db-triggers shared) (make-hash-table :test 'equal)))
+        (or (asql-db-triggers db)
+            (setf (asql-db-triggers db) (make-hash-table :test 'equal))))))
+
+(defun %main-trigger-hash (db)
+  "The main-catalog trigger hash of DB without allocating one, or NIL."
+  (let ((shared (asql-db-shared db)))
+    (if (and shared (not (db-isolated-p db)))
+        (asql-db-triggers shared)
+        (asql-db-triggers db))))
+
+(defun db-temp-triggers (db)
+  (or (asql-db-temp-triggers db)
+      (setf (asql-db-temp-triggers db) (make-hash-table :test 'equal))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Matching / ordering
+;;;; ---------------------------------------------------------------------------
+
+(defun trigger-of-matches-p (tr event set-cols)
+  (let ((of (asql-trigger-of-columns tr)))
+    (cond ((null of) t)
+          ((not (eq event :update)) t)
+          ((null set-cols) t)
+          (t (not (null (some (lambda (c) (member c set-cols :test #'string=))
+                              of)))))))
+
+(defun collect-triggers (db table event &optional timing set-cols)
+  "Triggers on TABLE for EVENT (and TIMING, when non-NIL) in SQLite firing order:
+the most recently created trigger first."
+  (let ((out nil)
+        (mh (%main-trigger-hash db))
+        (th (asql-db-temp-triggers db)))
+    (flet ((scan (ht)
+             (when ht
+               (maphash
+                (lambda (k v)
+                  (declare (ignore k))
+                  (when (and (string= (asql-trigger-table v) table)
+                             (eq (asql-trigger-event v) event)
+                             (or (null timing) (eq (asql-trigger-timing v) timing))
+                             (trigger-of-matches-p v event set-cols))
+                    (push v out)))
+                ht))))
+      (scan mh)
+      (scan th))
+    (when out (sort out #'> :key #'asql-trigger-seq))))
+
+(defun triggers-present-p (db table event &optional set-cols)
+  (not (null (collect-triggers db table event nil set-cols))))
+
+(defun trigger-fire-enabled-p (db table event &optional set-cols)
+  "T when triggers on TABLE for EVENT should fire right now.  With
+recursive_triggers off, a trigger body's change to its own table does not fire
+triggers again."
+  (and (not (and (null (asql-db-recursive-triggers db))
+                 (equal table *trigger-source-table*)))
+       (triggers-present-p db table event set-cols)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; NEW / OLD column resolution (called from operators.lisp RESOLVE-COLUMN)
+;;;; ---------------------------------------------------------------------------
+
+(defun trigger-resolve-column (table name)
+  "Resolve TABLE.NAME against the active NEW/OLD trigger bindings.
+Returns (VALUES-VECTOR . INDEX), NIL when TABLE is not a trigger pseudo-table."
+  (when (and table *trigger-bindings*)
+    (let ((p (assoc table *trigger-bindings* :test #'string-equal)))
+      (when p
+        (let* ((names (cadr p))
+               (vals (cddr p))
+               (i (position name names :test #'string-equal)))
+          (if i
+              (cons vals i)
+              (error 'sql-runtime-error :code "42703"
+                     :message (format nil "no such column: ~A.~A" table name))))))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; RAISE() evaluation (called from operators.lisp EVAL-EXPR)
+;;;; ---------------------------------------------------------------------------
+
+(defun eval-raise-expr (e ec)
+  (let* ((kind (raise-expr-kind e))
+         (mexpr (raise-expr-message-expr e))
+         (msg (if mexpr
+                  (let ((v (eval-expr mexpr ec)))
+                    (if (sql-null-p v) "RAISE" (sql-to-text v)))
+                  "RAISE")))
+    (case kind
+      (:ignore (error 'trigger-ignore))
+      (t (error 'sql-trigger-raise :action kind :code "23000" :message msg)))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Firing
+;;;; ---------------------------------------------------------------------------
+
+(defun fire-one-trigger (db tr old-row new-row params)
+  (let* ((table (asql-trigger-table tr))
+         (tbl (or (find-table-for-query db table) (find-table db table)))
+         (cnames (and tbl (table-col-name-vec tbl))))
+    (when cnames
+      (let ((*trigger-bindings*
+              (append (when old-row (list (cons "old" (cons cnames old-row))))
+                      (when new-row (list (cons "new" (cons cnames new-row))))))
+            (when-expr (asql-trigger-when tr)))
+        (let ((ok (or (null when-expr)
+                      (let ((ec (make-ectx :frame (make-rowframe :groups nil)
+                                           :db db :params params)))
+                        (sql-truthy-p (eval-expr when-expr ec))))))
+          (when ok
+            (when (>= *trigger-depth* *max-trigger-depth*)
+              (error 'sql-runtime-error :code "54001"
+                     :message "too many levels of trigger recursion"))
+            (let ((*trigger-depth* (1+ *trigger-depth*))
+                  (*trigger-source-table* table))
+              (dolist (stmt (asql-trigger-body-stmts tr))
+                (exec-statement-1 db stmt params)))))))))
+
+(defun fire-trigger-phase (db table timing event set-cols params old-row new-row)
+  "Fire the matching triggers for one row at TIMING.  Returns :IGNORE when a
+BEFORE trigger raised RAISE(IGNORE)."
+  (when (and (null (asql-db-recursive-triggers db))
+             (equal table *trigger-source-table*))
+    (return-from fire-trigger-phase nil))
+  (dolist (tr (collect-triggers db table event timing set-cols))
+    (let ((ignored nil))
+      (handler-case (fire-one-trigger db tr old-row new-row params)
+        (trigger-ignore () (setq ignored t)))
+      (when ignored
+        (return-from fire-trigger-phase :ignore))))
+  nil)
+
+;;;; ---------------------------------------------------------------------------
+;;;; Statement snapshot / atomicity
+;;;; ---------------------------------------------------------------------------
+
+(defun snapshot-trigger-state (db)
+  "Row lists of every table (main + TEMP) and the AUTOINCREMENT marks, so a
+failed triggering statement can be rolled back completely."
+  (let ((tables nil)
+        (autoinc nil))
+    (maphash (lambda (k v)
+               (declare (ignore k))
+               (push (cons v (copy-list (asql-table-rows v))) tables))
+             (asql-db-tables db))
+    (let ((tt (asql-db-temp-tables db)))
+      (when tt
+        (maphash (lambda (k v)
+                   (declare (ignore k))
+                   (push (cons v (copy-list (asql-table-rows v))) tables))
+                 tt)))
+    (push (cons (db-main-autoinc db) (copy-hash-shallow (db-main-autoinc db))) autoinc)
+    (let ((th (asql-db-temp-autoinc db)))
+      (when th
+        (push (cons th (copy-hash-shallow th)) autoinc)))
+    (list (nreverse tables) autoinc)))
+
+(defun restore-trigger-state (state)
+  (dolist (p (first state))
+    (setf (asql-table-rows (car p)) (cdr p))
+    (clear-table-row-caches (car p)))
+  (dolist (p (second state))
+    (let ((target (car p))
+          (src (cdr p)))
+      (when (and target src)
+        (clrhash target)
+        (maphash (lambda (k v) (setf (gethash k target) v)) src))))
+  (values))
+
+(defun restore-trigger-error (db snap e)
+  "React to error E raised while a triggering statement ran.  Returns T when the
+handler dealt with SNAP: RAISE(FAIL) keeps the changes, RAISE(ROLLBACK) rolls
+the transaction back, any other error restores SNAP (and returns NIL so callers
+can fall back to their own restore)."
+  (cond
+    ((and (typep e 'sql-trigger-raise) (eq (sql-trigger-raise-action e) :fail)) t)
+    ((and (typep e 'sql-trigger-raise) (eq (sql-trigger-raise-action e) :rollback)
+          (asql-db-tx-active db))
+     (ignore-errors (exec-rollback db))
+     t)
+    ((typep e 'sql-trigger-raise)
+     (when snap (restore-trigger-state snap))
+     t)
+    (t (when snap (restore-trigger-state snap)) nil)))
+
+(defun call-triggered-statement (db fn)
+  "Run FN (the body of a triggering DML statement) with statement atomicity: any
+error rolls every table back to its pre-statement rows, unless RAISE(FAIL)."
+  (if (> *trigger-depth* 0)
+      (funcall fn)
+      (let ((snap (snapshot-trigger-state db)))
+        (handler-case (funcall fn)
+          (sql-trigger-raise (c)
+            (restore-trigger-error db snap c)
+            (error c))
+          (trigger-ignore ()
+            (restore-trigger-state snap)
+            (make-exec-result :command-p t :tag "SELECT"))
+          (error (e)
+            (restore-trigger-state snap)
+            (error e))))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; CREATE TRIGGER / DROP TRIGGER
+;;;; ---------------------------------------------------------------------------
+
+(defun trigger-scan-expr (fn e)
+  "Call FN on E and every sub-expression, descending into subquery bodies."
+  (when e
+    (funcall fn e)
+    (cond
+      ((in-expr-p e)
+       (trigger-scan-expr fn (in-expr-arg e))
+       (dolist (i (in-expr-items e)) (trigger-scan-expr fn i))
+       (when (in-expr-query e) (trigger-scan-query fn (in-expr-query e))))
+      ((exists-expr-p e) (trigger-scan-query fn (exists-expr-query e)))
+      ((subquery-expr-p e) (trigger-scan-query fn (subquery-expr-query e)))
+      (t (dolist (c (expr-subexprs e)) (trigger-scan-expr fn c))))))
+
+(defun trigger-scan-from (fn ref)
+  (cond
+    ((subquery-ref-p ref) (trigger-scan-query fn (subquery-ref-query ref)))
+    ((join-ref-p ref)
+     (trigger-scan-from fn (join-ref-left ref))
+     (trigger-scan-from fn (join-ref-right ref))
+     (when (join-ref-on ref) (trigger-scan-expr fn (join-ref-on ref))))))
+
+(defun trigger-scan-query (fn q)
+  (cond
+    ((stmt-select-p q)
+     (dolist (it (stmt-select-columns q))
+       (trigger-scan-expr fn (select-item-expr it)))
+     (when (stmt-select-from q) (trigger-scan-from fn (stmt-select-from q)))
+     (when (stmt-select-where q) (trigger-scan-expr fn (stmt-select-where q)))
+     (dolist (g (stmt-select-group-by q)) (trigger-scan-expr fn g))
+     (when (stmt-select-having q) (trigger-scan-expr fn (stmt-select-having q)))
+     (dolist (oi (stmt-select-order-by q)) (trigger-scan-expr fn (order-item-expr oi)))
+     (when (stmt-select-limit q) (trigger-scan-expr fn (stmt-select-limit q)))
+     (when (stmt-select-offset q) (trigger-scan-expr fn (stmt-select-offset q))))
+    ((stmt-setop-p q)
+     (trigger-scan-query fn (stmt-setop-left q))
+     (trigger-scan-query fn (stmt-setop-right q))
+     (dolist (oi (stmt-setop-order-by q)) (trigger-scan-expr fn (order-item-expr oi)))
+     (when (stmt-setop-limit q) (trigger-scan-expr fn (stmt-setop-limit q)))
+     (when (stmt-setop-offset q) (trigger-scan-expr fn (stmt-setop-offset q))))
+    ((stmt-with-p q)
+     (dolist (cte (stmt-with-ctes q))
+       (trigger-scan-query fn (cte-def-query cte)))
+     (trigger-scan-query fn (stmt-with-query q)))
+    ((stmt-values-p q)
+     (dolist (row (stmt-values-rows q))
+       (dolist (e row) (trigger-scan-expr fn e))))
+    ((stmt-insert-p q)
+     (dolist (row (stmt-insert-rows q))
+       (dolist (e row) (trigger-scan-expr fn e)))
+     (when (stmt-insert-query q) (trigger-scan-query fn (stmt-insert-query q)))
+     (dolist (s (stmt-insert-upsert-sets q)) (trigger-scan-expr fn (cdr s)))
+     (when (stmt-insert-upsert-where q)
+       (trigger-scan-expr fn (stmt-insert-upsert-where q)))
+     (dolist (it (stmt-insert-returning q))
+       (trigger-scan-expr fn (select-item-expr it))))
+    ((stmt-update-p q)
+     (dolist (s (stmt-update-sets q)) (trigger-scan-expr fn (cdr s)))
+     (when (stmt-update-from q) (trigger-scan-from fn (stmt-update-from q)))
+     (when (stmt-update-where q) (trigger-scan-expr fn (stmt-update-where q)))
+     (dolist (it (stmt-update-returning q))
+       (trigger-scan-expr fn (select-item-expr it))))
+    ((stmt-delete-p q)
+     (when (stmt-delete-where q) (trigger-scan-expr fn (stmt-delete-where q)))
+     (dolist (it (stmt-delete-returning q))
+       (trigger-scan-expr fn (select-item-expr it))))))
+
+(defun validate-trigger-references (stmt tbl)
+  "Check NEW/OLD column references of a CREATE TRIGGER against its target
+table, as SQLite does at CREATE TRIGGER time."
+  (let ((cnames (table-col-names tbl))
+        (allow-new (not (eq (stmt-create-trigger-event stmt) :delete)))
+        (allow-old (not (eq (stmt-create-trigger-event stmt) :insert))))
+    (flet ((check (x)
+             (when (col-expr-p x)
+               (let ((tt (col-expr-table x))
+                     (cn (col-expr-name x)))
+                 (cond
+                   ((and tt (string-equal tt "new"))
+                    (unless allow-new
+                      (error 'sql-runtime-error :code "HY000"
+                             :message "the NEW.xxx values are not available on DELETE triggers"))
+                    (unless (member cn cnames :test #'string=)
+                      (error 'sql-runtime-error :code "42703"
+                             :message (format nil "no such column: NEW.~A" cn))))
+                   ((and tt (string-equal tt "old"))
+                    (unless allow-old
+                      (error 'sql-runtime-error :code "HY000"
+                             :message "the OLD.xxx values are not available on INSERT triggers"))
+                    (unless (member cn cnames :test #'string=)
+                      (error 'sql-runtime-error :code "42703"
+                             :message (format nil "no such column: OLD.~A" cn)))))))))
+      (when (stmt-create-trigger-when stmt)
+        (trigger-scan-expr #'check (stmt-create-trigger-when stmt)))
+      (dolist (s (stmt-create-trigger-body-stmts stmt))
+        (trigger-scan-query #'check s))))
+  t)
+
+(defun exec-create-trigger (db stmt)
+  (let* ((name (stmt-create-trigger-name stmt))
+         (temp (stmt-create-trigger-temp stmt))
+         (table (stmt-create-trigger-table stmt))
+         (timing (stmt-create-trigger-timing stmt))
+         (event (stmt-create-trigger-event stmt))
+         (text (stmt-create-trigger-body-text stmt))
+         (ifne (stmt-create-trigger-if-not-exists stmt))
+         (th (if temp (db-temp-triggers db) (db-main-triggers db))))
+    ;; namespace: triggers share table/view/index namespace per schema
+    (cond
+      ((nth-value 1 (gethash name th))
+       (if ifne
+           (return-from exec-create-trigger
+             (make-exec-result :command-p t :tag "CREATE TRIGGER"))
+           (error 'sql-runtime-error :code "42P07"
+                  :message (format nil "trigger ~A already exists" name))))
+      ((or (and temp (gethash name (db-temp-tables db)))
+           (find-table db name))
+       (error 'sql-runtime-error :code "42P07"
+              :message (format nil "there is already a table named ~A" name)))
+      ((or (gethash name (db-main-views db))
+           (gethash name (db-temp-views db)))
+       (error 'sql-runtime-error :code "42P07"
+              :message (format nil "there is already a view named ~A" name)))
+      ((or (gethash name (asql-db-indexes db))
+           (gethash name (db-temp-indexes db)))
+       (error 'sql-runtime-error :code "42P07"
+              :message (format nil "there is already an index named ~A" name))))
+    ;; target table / view resolution
+    (let ((tbl (find-table-for-query db table)))
+      (cond
+        ((null tbl)
+         (if (db-lookup-view db nil table)
+             (error 'sql-runtime-error :code "HY000"
+                    :message (format nil "cannot create ~A trigger on view: ~A"
+                                     (string-upcase (symbol-name timing)) table))
+             (error 'sql-runtime-error :code "42P01"
+                    :message (format nil "no such table: main.~A" table))))))
+    (let ((tbl (find-table-for-query db table)))
+      (validate-trigger-references stmt tbl)
+      (let ((seq (incf (asql-db-trigger-seq db))))
+        (setf (gethash name th)
+              (make-asql-trigger :name name
+                                 :table (asql-table-name tbl)
+                                 :timing timing
+                                 :event event
+                                 :of-columns (stmt-create-trigger-of-columns stmt)
+                                 :when (stmt-create-trigger-when stmt)
+                                 :body-stmts (stmt-create-trigger-body-stmts stmt)
+                                 :body-text text
+                                 :temp temp
+                                 :seq seq)))
+      (unless temp (db-mark-schema-dirty db))
+      (make-exec-result :command-p t :tag "CREATE TRIGGER"))))
+
+(defun exec-drop-trigger (db stmt)
+  (let ((name (stmt-drop-trigger-name stmt))
+        (ie (stmt-drop-trigger-if-exists stmt)))
+    (cond
+      ((nth-value 1 (gethash name (db-temp-triggers db)))
+       (remhash name (db-temp-triggers db))
+       (make-exec-result :command-p t :tag "DROP TRIGGER"))
+      ((nth-value 1 (gethash name (db-main-triggers db)))
+       (remhash name (db-main-triggers db))
+       (db-mark-schema-dirty db)
+       (make-exec-result :command-p t :tag "DROP TRIGGER"))
+      ((or (find-table db name) (gethash name (db-temp-tables db)))
+       (error 'sql-runtime-error :code "42809"
+              :message (format nil "use DROP TABLE to delete table ~A" name)))
+      ((or (gethash name (db-main-views db)) (gethash name (db-temp-views db)))
+       (error 'sql-runtime-error :code "42809"
+              :message (format nil "use DROP VIEW to delete view ~A" name)))
+      ((or (gethash name (asql-db-indexes db)) (gethash name (db-temp-indexes db)))
+       (error 'sql-runtime-error :code "42809"
+              :message (format nil "use DROP INDEX to delete index ~A" name)))
+      (ie (make-exec-result :command-p t :tag "DROP TRIGGER"))
+      (t (error 'sql-runtime-error :code "42P01"
+                :message (format nil "no such trigger: ~A" name))))))
+
+(defun drop-triggers-for-table (ht table)
+  "Remove from trigger hash HT every trigger whose target table is TABLE."
+  (when ht
+    (let ((dead nil))
+      (maphash (lambda (k v)
+                 (when (string= (asql-trigger-table v) table)
+                   (push k dead)))
+               ht)
+      (dolist (k dead) (remhash k ht))))
+  (values))
+
+;;;; ---------------------------------------------------------------------------
+;;;; ALTER TABLE hooks: rewrite / refusal
+;;;; ---------------------------------------------------------------------------
+
+(defun sql-rewrite-identifiers (sql mapping)
+  "Rewrite identifier tokens of SQL whose lower-cased spelling is a key of
+MAPPING (an alist of (OLD . NEW)) to the new name."
+  (handler-case
+      (let* ((toks (coerce (tokenize sql) 'simple-vector))
+             (n (length toks))
+             (out (make-array 64 :element-type 'character :fill-pointer 0 :adjustable t))
+             (prev 0)
+             (changed nil))
+        (dotimes (i n)
+          (let* ((tok (aref toks i))
+                 (end (token-pos tok)))
+            (when (eq (token-kind tok) :eof)
+              (return))
+            (let* ((seg (subseq sql prev end))
+                   (lead 0))
+              (loop while (and (< lead (length seg))
+                               (member (char seg lead) '(#\Space #\Tab #\Newline #\Return)))
+                    do (incf lead))
+              (let ((rep (and (or (eq (token-kind tok) :ident) (eq (token-kind tok) :qident))
+                              (let ((p (assoc (token-val tok) mapping :test #'string=)))
+                                (and p (cdr p))))))
+                (when rep (setq changed t))
+                (if rep
+                    (progn
+                      (dotimes (k lead) (vector-push-extend (char seg k) out))
+                      (loop for c across rep do (vector-push-extend c out)))
+                    (loop for c across seg do (vector-push-extend c out))))
+              (setq prev end))))
+        (if (not changed)
+            sql
+            (let ((tail (subseq sql prev)))
+              (loop for c across tail do (vector-push-extend c out))
+              (coerce out 'string))))
+    (error () sql)))
+
+(defun rewrite-trigger-struct (tr mapping)
+  (let ((new-text (sql-rewrite-identifiers (asql-trigger-body-text tr) mapping)))
+    (if (string= new-text (asql-trigger-body-text tr))
+        tr
+        (let ((stmts (handler-case (asql.sql:parse-sql-all new-text)
+                       (error () nil))))
+          (if (and stmts (null (cdr stmts)) (stmt-create-trigger-p (first stmts)))
+              (let* ((st (first stmts))
+                     (p (assoc (asql-trigger-table tr) mapping :test #'string=)))
+                (make-asql-trigger
+                 :name (asql-trigger-name tr)
+                 :table (if p (cdr p) (asql-trigger-table tr))
+                 :timing (stmt-create-trigger-timing st)
+                 :event (stmt-create-trigger-event st)
+                 :of-columns (stmt-create-trigger-of-columns st)
+                 :when (stmt-create-trigger-when st)
+                 :body-stmts (stmt-create-trigger-body-stmts st)
+                 :body-text new-text
+                 :temp (asql-trigger-temp tr)
+                 :seq (asql-trigger-seq tr)))
+              tr)))))
+
+(defun triggers-rewrite (db mapping &optional table-filter)
+  (flet ((rewrite (ht)
+           (when ht
+             (let ((updates nil))
+               (maphash (lambda (k v)
+                          (when (or (null table-filter)
+                                    (funcall table-filter v))
+                            (let ((nt (rewrite-trigger-struct v mapping)))
+                              (when (not (eq nt v))
+                                (push (cons k nt) updates)))))
+                        ht)
+               (dolist (u updates) (setf (gethash (car u) ht) (cdr u)))))))
+    (rewrite (%main-trigger-hash db))
+    (rewrite (asql-db-temp-triggers db))))
+
+(defun triggers-rename-table (db old new)
+  (triggers-rewrite db (list (cons old new)))
+  ;; make sure a trigger whose target table was OLD is repointed even when its
+  ;; stored text needed no token rewrite
+  (flet ((fix (ht)
+           (when ht
+             (maphash (lambda (k v)
+                        (when (string= (asql-trigger-table v) old)
+                          (setf (gethash k ht)
+                                (make-asql-trigger
+                                 :name (asql-trigger-name v) :table new
+                                 :timing (asql-trigger-timing v)
+                                 :event (asql-trigger-event v)
+                                 :of-columns (asql-trigger-of-columns v)
+                                 :when (asql-trigger-when v)
+                                 :body-stmts (asql-trigger-body-stmts v)
+                                 :body-text (asql-trigger-body-text v)
+                                 :temp (asql-trigger-temp v)
+                                 :seq (asql-trigger-seq v)))))
+                      ht))))
+    (fix (%main-trigger-hash db))
+    (fix (asql-db-temp-triggers db)))
+  (values))
+
+(defun triggers-rename-column (db tname old new)
+  (triggers-rewrite
+   db (list (cons old new))
+   (lambda (tr)
+     (or (string= (asql-trigger-table tr) tname)
+         (and (search tname (asql-trigger-body-text tr)) t))))
+  (values))
+
+(defun trigger-references-column-p (tr col)
+  (or (member col (asql-trigger-of-columns tr) :test #'string=)
+      (let ((hit nil))
+        (flet ((chk (x)
+                 (when (and (col-expr-p x) (string= (col-expr-name x) col))
+                   (setq hit t))))
+          (when (asql-trigger-when tr)
+            (trigger-scan-expr #'chk (asql-trigger-when tr)))
+          (dolist (s (asql-trigger-body-stmts tr))
+            (trigger-scan-query #'chk s)))
+        hit)))
+
+(defun check-trigger-column-drop (db tname col)
+  (flet ((chk (ht)
+           (when ht
+             (maphash (lambda (k v)
+                        (declare (ignore k))
+                        (when (and (string= (asql-trigger-table v) tname)
+                                   (trigger-references-column-p v col))
+                          (error 'sql-unsupported-error
+                                 :message (format nil "cannot drop column ~S: trigger ~A refers to it"
+                                                  col (asql-trigger-name v)))))
+                      ht))))
+    (chk (%main-trigger-hash db))
+    (chk (asql-db-temp-triggers db)))
+  (values))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Trigger-aware DML paths
+;;;; ---------------------------------------------------------------------------
+
+(defun exec-insert-triggered (db stmt params)
+  "Plain INSERT executed row-by-row so BEFORE/AFTER INSERT triggers fire once
+per inserted row with autoincrement values already assigned."
+  (call-triggered-statement
+   db
+   (lambda ()
+     (let* ((name (stmt-insert-table stmt))
+            (tbl (require-table db name))
+            (stmt-cols (stmt-insert-columns stmt))
+            (returning (stmt-insert-returning stmt))
+            (idxs (resolve-insert-columns tbl stmt-cols))
+            (new-rows (insert-candidate-rows db stmt tbl idxs params))
+            (inserted nil)
+            (count 0)
+            (tkey (asql-table-name tbl)))
+       (when new-rows
+         (let ((h (db-main-or-temp-autoinc db tbl))
+               (nm tkey)
+               (auto-idx (table-autoincrement-colidx tbl))
+               (idx (or (table-autoincrement-colidx tbl)
+                        (table-integer-pk-colidx tbl))))
+           (when idx
+             (let ((need-max (or auto-idx
+                                 (some (lambda (r) (sql-null-p (aref r idx)))
+                                       new-rows))))
+               (when need-max
+                 (let ((next (max (if auto-idx (or (gethash nm h) 0) 0)
+                                  (current-max-col-int tbl idx)))
+                       (newmark nil))
+                   (dolist (r new-rows)
+                     (let ((v (aref r idx)))
+                       (cond ((sql-null-p v) (incf next) (setf (aref r idx) next)
+                              (when auto-idx (setq newmark next)))
+                             ((integerp v) (when (> v next) (setq next v))
+                              (when auto-idx (setq newmark next))))))
+                   (when (and auto-idx newmark (> newmark (or (gethash nm h) 0)))
+                     (setf (gethash nm h) newmark)))))))
+       (dolist (r new-rows)
+         (let ((ignored nil))
+           (when (eq (fire-trigger-phase db tkey :before :insert nil params nil r)
+                     :ignore)
+             (setq ignored t))
+           (unless ignored
+             (insert-append-rows-fast tbl (list r) db params)
+             (incf count)
+             (push r inserted)
+             (fire-trigger-phase db tkey :after :insert nil params nil r))))
+       (when (> count 0) (db-mark-table-dirty db name))
+       (let ((inserted (nreverse inserted)))
+         (if returning
+             (let* ((cnamev (table-col-name-vec tbl))
+                    (plan (returning-plan returning name cnamev)))
+               (multiple-value-bind (rcnames rrows)
+                   (returning-result plan name cnamev inserted db params)
+                 (make-exec-result :columns rcnames :rows rrows :command-p t
+                                   :tag (format nil "INSERT 0 ~D" count))))
+             (make-exec-result :command-p t
+                               :tag (format nil "INSERT 0 ~D" count)))))))))
+
+(defun set-column-names (tbl resolved)
+  (let ((cols (asql-table-columns tbl)))
+    (mapcar (lambda (s) (colinfo-name (aref cols (car s)))) resolved)))
+
+(defun exec-update-triggered (db stmt params)
+  (call-triggered-statement
+   db
+   (lambda ()
+     (let* ((tname (stmt-update-table stmt))
+            (tbl (require-table db tname))
+            (cnamev (table-col-name-vec tbl))
+            (alias (or (stmt-update-alias stmt) tname))
+            (groups (list (cons alias cnamev)))
+            (resolved (resolve-assignment-columns tbl (stmt-update-sets stmt)))
+            (setcols (set-column-names tbl resolved))
+            (where (stmt-update-where stmt))
+            (from (stmt-update-from stmt))
+            (returning (stmt-update-returning stmt))
+            (rplan (when returning (returning-plan returning alias cnamev)))
+            (tkey (asql-table-name tbl))
+            (orig (copy-list (asql-table-rows tbl)))
+            (src (when from (build-from from db params nil)))
+            (fgroups (when src (rsource-groups src)))
+            (frows (when src (rsource-rows src)))
+            (allgroups (when src (append groups fgroups)))
+            (count 0)
+            (changed nil))
+       (dolist (r orig)
+         (let ((matched nil)
+               (newrow nil))
+           (if from
+               (dolist (fr frows)
+                 (unless matched
+                   (let ((ec (make-ectx :frame (row->frame allgroups (concat-rows r fr))
+                                        :outers nil :db db :params params)))
+                     (when (or (null where) (sql-truthy-p (eval-expr where ec)))
+                       (let ((nr (vec-copy r)))
+                         (dolist (s resolved)
+                           (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
+                         (compute-generated-columns tbl nr db params)
+                         (setq matched t newrow nr))))))
+               (let ((ec (make-ectx :frame (row->frame groups r)
+                                    :outers nil :db db :params params)))
+                 (when (or (null where) (sql-truthy-p (eval-expr where ec)))
+                   (let ((nr (vec-copy r)))
+                     (dolist (s resolved)
+                       (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
+                     (compute-generated-columns tbl nr db params)
+                     (setq matched t newrow nr)))))
+           (when matched
+             (unless (eq (fire-trigger-phase db tkey :before :update setcols params
+                                             r newrow)
+                         :ignore)
+               (let ((rows (asql-table-rows tbl)))
+                 (if (member r rows :test #'eq)
+                     (setf (asql-table-rows tbl) (substitute newrow r rows :test #'eq))
+                     (setf (asql-table-rows tbl) (append rows (list newrow)))))
+               (clear-table-row-caches tbl)
+               (validate-row-set tbl (asql-table-rows tbl) (list newrow) db params)
+               (incf count)
+               (push newrow changed)
+               (fire-trigger-phase db tkey :after :update setcols params
+                                   r newrow)))))
+       (when (> count 0)
+         (fk-enforce-parent-change db tname orig (asql-table-rows tbl) params)
+         (db-mark-table-dirty db tname))
+       (let ((changed (nreverse changed)))
+         (if rplan
+             (make-exec-result :columns (mapcar #'cdr rplan)
+                               :rows (mapcar (lambda (r)
+                                               (returning-eval rplan alias cnamev r
+                                                               db params))
+                                             changed)
+                               :command-p t :tag (format nil "UPDATE ~D" count))
+             (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count))))))))
+
+(defun exec-delete-triggered (db stmt params)
+  (call-triggered-statement
+   db
+   (lambda ()
+     (let* ((tname (stmt-delete-table stmt))
+            (tbl (require-table db tname))
+            (cnamev (table-col-name-vec tbl))
+            (alias (or (stmt-delete-alias stmt) tname))
+            (groups (list (cons alias cnamev)))
+            (where (stmt-delete-where stmt))
+            (returning (stmt-delete-returning stmt))
+            (rplan (when returning (returning-plan returning alias cnamev)))
+            (tkey (asql-table-name tbl))
+            (orig (copy-list (asql-table-rows tbl)))
+            (count 0)
+            (gone nil))
+       (dolist (r orig)
+         (let ((ec (make-ectx :frame (row->frame groups r)
+                              :outers nil :db db :params params)))
+           (when (or (null where) (sql-truthy-p (eval-expr where ec)))
+             (unless (eq (fire-trigger-phase db tkey :before :delete nil params r nil)
+                         :ignore)
+               (setf (asql-table-rows tbl)
+                     (remove r (asql-table-rows tbl) :test #'eq :count 1))
+               (clear-table-row-caches tbl)
+               (incf count)
+               (push r gone)
+               (fire-trigger-phase db tkey :after :delete nil params r nil)))))
+       (when (> count 0)
+         (fk-enforce-parent-change db tname orig (asql-table-rows tbl) params)
+         (db-mark-table-dirty db tname))
+       (let ((gone (nreverse gone)))
+         (if rplan
+             (make-exec-result :columns (mapcar #'cdr rplan)
+                               :rows (mapcar (lambda (r)
+                                               (returning-eval rplan alias cnamev r
+                                                               db params))
+                                             gone)
+                               :command-p t :tag (format nil "DELETE ~D" count))
+             (make-exec-result :command-p t :tag (format nil "DELETE ~D" count))))))))

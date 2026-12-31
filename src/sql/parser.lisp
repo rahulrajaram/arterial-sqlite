@@ -9,6 +9,9 @@
 (defvar *sql-text* "" "Text of the SQL string currently being parsed.")
 (defvar *index-key-context* nil
   "T while parsing the key list of CREATE INDEX (see PARSE-PREFIX).")
+(defvar *trigger-parse-depth* nil
+  "T while parsing the body statements of CREATE TRIGGER: RAISE() is only
+legal inside a trigger program.")
 
 (defmacro with-tokens ((sql) &body body)
   `(let* ((*tokens* (coerce (tokenize ,sql) 'simple-vector))
@@ -344,6 +347,9 @@ instead of the normalized type name that CAST uses."
          (make-exists-expr :query q :not-p nil)))
       ((kw-p tok "case") (parse-case))
       ((kw-p tok "cast") (parse-cast))
+      ((and (kw-p tok "raise") (punct-p (peek 1) "("))
+       (next-tok)
+       (parse-raise-call))
       ;; CHAR(...) is a function call even though "char" is a reserved word
       ;; for type names; only treat it as a call when immediately followed by
       ;; "(" so CREATE TABLE t(c CHAR(10)) and CAST(x AS CHAR) keep using
@@ -386,6 +392,31 @@ instead of the normalized type name that CAST uses."
                   (kw-p n "asc") (kw-p n "desc") (kw-p n "collate"))))
        (parse-ident-expr))
       (t (syntax-err "expected an expression")))))
+
+(defun parse-raise-call ()
+  "Parse `RAISE(IGNORE)' or `RAISE(ROLLBACK|ABORT|FAIL, expr)' after the RAISE
+keyword and its opening parenthesis.  RAISE is only valid inside a trigger
+program, exactly like SQLite."
+  (unless *trigger-parse-depth*
+    (error 'sql-syntax-error
+           :message "RAISE() may only be used within a trigger-program"))
+  (expect-punct "(")
+  (let ((kind nil)
+        (msg nil))
+    (cond ((accept-kw "ignore") (setq kind :ignore))
+          ((accept-kw "rollback") (setq kind :rollback))
+          ((accept-kw "abort") (setq kind :abort))
+          ((accept-kw "fail") (setq kind :fail))
+          (t (syntax-err "expected IGNORE, ROLLBACK, ABORT or FAIL in RAISE")))
+    (when (accept-punct ",")
+      (setq msg (parse-expr)))
+    (expect-punct ")")
+    (cond ((eq kind :ignore)
+           (when msg (syntax-err "RAISE(IGNORE) takes no error message")))
+          ((null msg)
+           (syntax-err "RAISE(~A) requires an error message"
+                       (string-upcase (symbol-name kind)))))
+    (make-raise-expr :kind kind :message-expr msg)))
 
 (defun parse-ident-expr ()
   (let ((name (token-val (next-tok))))
@@ -1239,9 +1270,75 @@ Returns (values EXPRESSION SOURCE-TEXT)."
       (make-stmt-create-view :name name :query-text text
                              :temp temp :if-not-exists ine))))
 
+(defun parse-create-trigger (temp start-idx)
+  "Parse `TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER] (INSERT|DELETE|UPDATE
+[OF cols]) ON tbl [FOR EACH ROW] [WHEN expr] BEGIN stmt; ... END' after
+CREATE [TEMP] TRIGGER.  START-IDX is the token index of CREATE, so the whole
+statement's source text can be captured for the catalog."
+  (expect-kw "trigger")
+  (let ((ine (parse-if-not-exists))
+        (name nil)
+        (table nil)
+        (timing nil)
+        (event nil)
+        (ofcols nil)
+        (when-expr nil)
+        (body nil)
+        (body-text nil))
+    (setq name (parse-name "trigger name"))
+    (when (accept-punct ".")
+      (unsupported "schema-qualified trigger names are not supported"))
+    (cond ((accept-kw "before") (setq timing :before))
+          ((accept-kw "after") (setq timing :after))
+          ((and (kw-p (peek) "instead") (kw-p (peek 1) "of"))
+           (unsupported "INSTEAD OF triggers are not supported"))
+          (t (setq timing :before)))
+    (cond ((accept-kw "insert") (setq event :insert))
+          ((accept-kw "delete") (setq event :delete))
+          ((accept-kw "update")
+           (setq event :update)
+           (when (accept-kw "of")
+             (setq ofcols (parse-name-list))))
+          (t (syntax-err "expected INSERT, UPDATE or DELETE in CREATE TRIGGER")))
+    (expect-kw "on")
+    (setq table (parse-name "table name"))
+    (when (accept-punct ".")
+      (unsupported "schema-qualified trigger target tables are not supported"))
+    (when (accept-kw "for")
+      (cond ((and (accept-kw "each") (accept-kw "row")) nil)
+            ((and (kw-p (peek) "each") (kw-p (peek 1) "statement"))
+             (next-tok) (next-tok)
+             (unsupported "FOR EACH STATEMENT triggers are not supported"))
+            (t (syntax-err "expected EACH ROW after FOR"))))
+    (when (accept-kw "when")
+      (setq when-expr (parse-expr)))
+    (expect-kw "begin")
+    (let ((*trigger-parse-depth* t))
+      (do ()
+          ((kw-p (peek) "end"))
+        (when (eof-p (peek))
+          (syntax-err "expected END to close the trigger body"))
+        (let ((st (parse-statement)))
+          (unless (or (stmt-select-p st) (stmt-setop-p st) (stmt-with-p st)
+                      (stmt-values-p st) (stmt-insert-p st) (stmt-update-p st)
+                      (stmt-delete-p st))
+            (syntax-err "statement is not allowed inside a trigger body"))
+          (push st body))
+        (unless (accept-punct ";")
+          (syntax-err "expected \";\" after trigger body statement"))))
+    (expect-kw "end")
+    (setq body (nreverse body))
+    (when (null body)
+      (syntax-err "trigger body must contain at least one statement"))
+    (setq body-text (token-span-full-text start-idx))
+    (make-stmt-create-trigger :name name :table table :timing timing
+                              :event event :of-columns ofcols :when when-expr
+                              :body-stmts body :body-text body-text
+                              :temp temp :if-not-exists ine)))
+
 (defun parse-create ()
-  (expect-kw "create")
-  (let ((unique nil)
+  (let ((start (progn (expect-kw "create") (1- *tpos*)))
+        (unique nil)
         (temp nil))
     (when (accept-kw "unique") (setq unique t))
     (when (or (accept-kw "temp") (accept-kw "temporary")) (setq temp t))
@@ -1282,7 +1379,9 @@ Returns (values EXPRESSION SOURCE-TEXT)."
       ((accept-kw "view")
        (when unique (unsupported "UNIQUE is not valid for VIEW"))
        (parse-create-view temp))
-      ((kw-p (peek) "trigger") (unsupported "CREATE TRIGGER is not supported"))
+      ((kw-p (peek) "trigger")
+       (when unique (syntax-err "UNIQUE is not valid before TRIGGER"))
+       (parse-create-trigger temp start))
       ((kw-p (peek) "virtual") (unsupported "CREATE VIRTUAL TABLE is not supported"))
       (t (syntax-err "expected TABLE, INDEX or VIEW after CREATE")))))
 
@@ -1330,7 +1429,12 @@ Returns (values EXPRESSION SOURCE-TEXT)."
        (when (accept-punct ".")
          (unsupported "schema-qualified view names are not supported"))
        (make-stmt-drop-view :name name :if-exists ie)))
-    ((kw-p (peek) "trigger") (unsupported "DROP TRIGGER is not supported"))
+    ((accept-kw "trigger")
+     (let ((ie (parse-if-exists))
+           (name (parse-name "trigger name")))
+       (when (accept-punct ".")
+         (unsupported "schema-qualified trigger names are not supported"))
+       (make-stmt-drop-trigger :name name :if-exists ie)))
     (t (syntax-err "expected TABLE, INDEX or VIEW after DROP"))))
 
 ;;;; ---------------------------------------------------------------------------

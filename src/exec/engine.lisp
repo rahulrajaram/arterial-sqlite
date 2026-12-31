@@ -37,7 +37,7 @@
 (defstruct asql-view name query-text (temp nil))
 (defstruct exec-result columns rows tag command-p)
 (defstruct snapshot tables indexes (user-version 0) (attached-versions nil)
-  (views nil) (autoinc nil)
+  (views nil) (autoinc nil) (triggers nil) (temp-triggers nil)
   (temp-tables nil) (temp-indexes nil) (temp-views nil) (temp-autoinc nil))
 ;; One ATTACHed in-memory database: it owns its own tables, indexes and
 ;; per-database PRAGMA state, so DETACH simply drops the whole record.
@@ -90,7 +90,12 @@
   (temp-tables nil)                             ; per-connection TEMP tables: name -> asql-table
   (temp-indexes nil)                            ; per-connection TEMP indexes
   (temp-views nil)                              ; per-connection TEMP views
-  (temp-autoinc nil))                           ; per-connection AUTOINCREMENT marks
+  (temp-autoinc nil)                            ; per-connection AUTOINCREMENT marks
+  ;; --- triggers (P1-TRIGGERS) ------------------------------------------------
+  (triggers nil)                                ; main catalog triggers: name -> asql-trigger
+  (temp-triggers nil)                           ; per-connection TEMP triggers
+  (trigger-seq 0)                               ; creation counter (SQLite firing order)
+  (recursive-triggers nil))                     ; PRAGMA recursive_triggers
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Dirty tracking
@@ -221,6 +226,7 @@ transaction it is about to start stays invisible to every other session."
         (setf (asql-db-tables db) tables
               (asql-db-indexes db) indexes
               (asql-db-views db) (copy-hash-shallow (db-main-views shared))
+              (asql-db-triggers db) (copy-hash-shallow (db-main-triggers shared))
               (asql-db-autoinc db) (copy-hash-shallow (db-main-autoinc shared)))
         (db-clear-dirty db))))
   (setf (asql-db-txlog db) nil)
@@ -234,6 +240,7 @@ catalog.  After this the session sees exactly the committed state."
       (setf (asql-db-tables db) (asql-db-tables shared)
             (asql-db-indexes db) (asql-db-indexes shared)
             (asql-db-views db) nil
+            (asql-db-triggers db) nil
             (asql-db-autoinc db) nil)))
   (setf (asql-db-txlog db) nil)
   (db-clear-dirty db)
@@ -280,6 +287,10 @@ so views pointing at the shared database keep seeing it."
       (setf (asql-db-views db) (copy-hash-shallow (snapshot-views snap)))))
   (when (snapshot-autoinc snap)
     (setf (asql-db-autoinc db) (copy-hash-shallow (snapshot-autoinc snap))))
+  (when (snapshot-triggers snap)
+    (setf (asql-db-triggers db) (copy-hash-shallow (snapshot-triggers snap))))
+  (when (snapshot-temp-triggers snap)
+    (setf (asql-db-temp-triggers db) (copy-hash-shallow (snapshot-temp-triggers snap))))
   (setf (asql-db-user-version db) (snapshot-user-version snap))
   (restore-attached-versions db (snapshot-attached-versions snap))
   (values))
@@ -613,7 +624,9 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
                  :temp-tables (copy-temp-tables db)
                  :temp-indexes (copy-hash-shallow (asql-db-temp-indexes db))
                  :temp-views (copy-hash-shallow (asql-db-temp-views db))
-                 :temp-autoinc (copy-hash-shallow (asql-db-temp-autoinc db))))
+                 :temp-autoinc (copy-hash-shallow (asql-db-temp-autoinc db))
+                 :triggers (copy-hash-shallow (db-main-triggers db))
+                 :temp-triggers (copy-hash-shallow (asql-db-temp-triggers db))))
 
 (defun restore-snapshot (db snap)
   (let ((new (make-hash-table :test 'equal)))
@@ -636,6 +649,10 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
           (asql-db-temp-indexes db) (copy-hash-shallow (snapshot-temp-indexes snap))
           (asql-db-temp-views db) (copy-hash-shallow (snapshot-temp-views snap))
           (asql-db-temp-autoinc db) (copy-hash-shallow (snapshot-temp-autoinc snap))))
+  (when (snapshot-triggers snap)
+    (setf (asql-db-triggers db) (copy-hash-shallow (snapshot-triggers snap))))
+  (when (snapshot-temp-triggers snap)
+    (setf (asql-db-temp-triggers db) (copy-hash-shallow (snapshot-temp-triggers snap))))
   (setf (asql-db-user-version db) (snapshot-user-version snap))
   (restore-attached-versions db (snapshot-attached-versions snap))
   (values))
@@ -973,17 +990,27 @@ constraint.  A target that names no unique constraint is refused like SQLite."
   (values))
 
 (defun insert-install-row (st row)
-  "Append ROW to the state's current row list, count it and record RETURNING."
-  (let ((tail (ins-state-tail st)))
-    (if tail
-        (let ((cell (list row)))
-          (setf (cdr tail) cell
-                (ins-state-tail st) cell))
-        (setf (ins-state-rows st) (list row)
-              (ins-state-tail st) (ins-state-rows st))))
-  (incf (ins-state-tally st))
-  (record-returning-row st row)
-  nil)
+  "Append ROW to the state's current row list, count it and record RETURNING.
+Fires the BEFORE/AFTER INSERT triggers of the target table; a BEFORE trigger
+raising RAISE(IGNORE) skips the row."
+  (let* ((tbl (ins-state-tbl st))
+         (db (ins-state-db st))
+         (tkey (asql-table-name tbl)))
+    (when (eq (fire-trigger-phase db tkey :before :insert nil
+                                  (ins-state-params st) nil row)
+              :ignore)
+      (return-from insert-install-row :ignored))
+    (let ((tail (ins-state-tail st)))
+      (if tail
+          (let ((cell (list row)))
+            (setf (cdr tail) cell
+                  (ins-state-tail st) cell))
+          (setf (ins-state-rows st) (list row)
+                (ins-state-tail st) (ins-state-rows st))))
+    (incf (ins-state-tally st))
+    (record-returning-row st row)
+    (fire-trigger-phase db tkey :after :insert nil (ins-state-params st) nil row)
+    nil))
 
 (defun insert-replace-row (st cand)
   "INSERT OR REPLACE one row: delete every row conflicting on any PRIMARY KEY /
@@ -1010,14 +1037,24 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
     (let ((conflicts (row-conflicts tbl row (ins-state-rows st))))
       (when conflicts
         (let* ((dead (remove-duplicates (mapcar #'cdr conflicts) :test #'eq))
+               (tkey (asql-table-name tbl))
+               (recursive (asql-db-recursive-triggers db))
                (post (let ((acc nil))
                        (dolist (r (ins-state-rows st) (nreverse acc))
                          (unless (member r dead :test #'eq) (push r acc))))))
+          ;; SQLite fires DELETE triggers for REPLACE's implicit deletes only
+          ;; when recursive_triggers is enabled
+          (when recursive
+            (dolist (r dead)
+              (fire-trigger-phase db tkey :before :delete nil params r nil)))
           ;; the conflicting rows are really deleted: a child row still pointing
           ;; at one of their keys refuses the REPLACE (SQLSTATE 23503)
           (fk-enforce-parent-change db (ins-state-name st) (ins-state-rows st) post)
           (setf (ins-state-rows st) post
-                (ins-state-tail st) (last post)))))
+                (ins-state-tail st) (last post))
+          (when recursive
+            (dolist (r dead)
+              (fire-trigger-phase db tkey :after :delete nil params r nil))))))
     ;; after deleting every conflicting row no uniqueness conflict may remain
     (signal-violation (row-unique-violation tbl row (ins-state-rows st) db params))
     (insert-install-row st row)))
@@ -1041,18 +1078,25 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
     (if (and uwhere (not (sql-truthy-p (eval-expr uwhere ec))))
         nil
         (let* ((nr (vec-copy existing))
-               (others (remove existing rows :test #'eq)))
+               (others (remove existing rows :test #'eq))
+               (tkey (asql-table-name tbl))
+               (setcols (set-column-names tbl (ins-state-sets st))))
           (dolist (s (ins-state-sets st))
             (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
           (signal-violation (row-violation tbl nr others db params))
-          (let ((post (substitute nr existing rows :test #'eq)))
-            (fk-enforce-parent-change db (ins-state-name st) rows post)
-            (setf (ins-state-rows st) post
-                  (ins-state-tail st) (last post)))
-          (setf (gethash existing (ins-state-updated st)) t
-                (gethash nr (ins-state-updated st)) t)
-          (incf (ins-state-tally st))
-          (record-returning-row st nr)
+          (unless (eq (fire-trigger-phase db tkey :before :update setcols params
+                                          existing nr)
+                      :ignore)
+            (let ((post (substitute nr existing rows :test #'eq)))
+              (fk-enforce-parent-change db (ins-state-name st) rows post)
+              (setf (ins-state-rows st) post
+                    (ins-state-tail st) (last post)))
+            (setf (gethash existing (ins-state-updated st)) t
+                  (gethash nr (ins-state-updated st)) t)
+            (incf (ins-state-tally st))
+            (record-returning-row st nr)
+            (fire-trigger-phase db tkey :after :update setcols params
+                                existing nr))
           nil))))
 
 (defun insert-upsert-row (st cand)
@@ -1106,7 +1150,9 @@ statement is atomic: an error restores the pre-statement rows."
   (let* ((cnames (table-col-name-vec tbl))
          (action (stmt-insert-upsert-action stmt))
          (returning (stmt-insert-returning stmt))
-         (snap (when (asql-db-foreign-keys db) (snapshot-all-table-rows db)))
+         (snap (when (or (asql-db-foreign-keys db)
+                         (triggers-present-p db (asql-table-name tbl) :insert))
+                 (snapshot-trigger-state db)))
          (orig (asql-table-rows tbl))
          (rows (copy-list orig))
          (st (make-ins-state :db db :tbl tbl :name name :alias name :cnames cnames
@@ -1133,10 +1179,11 @@ statement is atomic: an error restores the pre-statement rows."
               (when (eq (insert-apply-row st cand) :stop)
                 (setq stop t)))))
       (error (e)
-        (if snap
-            (restore-table-rows-snapshot snap)
-            (progn (setf (asql-table-rows tbl) orig)
-                   (clear-table-row-caches tbl)))
+        (cond
+          ((and snap (restore-trigger-error db snap e)) nil)
+          (snap (restore-trigger-state snap))
+          (t (setf (asql-table-rows tbl) orig)
+             (clear-table-row-caches tbl)))
         (error e)))
     (when (> (ins-state-tally st) 0)
       (setf (asql-table-rows tbl) (ins-state-rows st))
@@ -1164,6 +1211,9 @@ statement is atomic: an error restores the pre-statement rows."
          (new-rows nil)
          (changed nil)
          (count 0))
+    (when (trigger-fire-enabled-p db (asql-table-name tbl) :update
+                                  (set-column-names tbl resolved))
+      (return-from exec-update (exec-update-triggered db stmt params)))
     (if from
         ;; UPDATE ... FROM: nested loop of every target row against the FROM
         ;; sources; the first matching source row updates the target row (SQLite
@@ -1239,6 +1289,8 @@ statement is atomic: an error restores the pre-statement rows."
          (new-rows nil)
          (gone nil)
          (count 0))
+    (when (trigger-fire-enabled-p db (asql-table-name tbl) :delete)
+      (return-from exec-delete (exec-delete-triggered db stmt params)))
     (dolist (r (asql-table-rows tbl))
       (let* ((frame (row->frame groups r))
              (ec (make-ectx :frame frame :outers nil :db db :params params)))
@@ -1568,6 +1620,7 @@ the last remaining column is refused loudly rather than left dangling."
                :message (format nil "cannot drop column ~S: index ~A refers to it"
                                 cname (first inames)))))
     ;; ---- install the narrower column vector and project every row ----------
+    (check-trigger-column-drop db tname cname)
     (let ((newcols (make-array (1- n))))
       (do ((i 0 (1+ i)) (j 0))
           ((>= i n) newcols)

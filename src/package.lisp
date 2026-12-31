@@ -149,6 +149,16 @@
    #:stmt-create-view-temp #:stmt-create-view-if-not-exists
    #:stmt-drop-view #:make-stmt-drop-view #:stmt-drop-view-p
    #:stmt-drop-view-name #:stmt-drop-view-if-exists
+   #:stmt-create-trigger #:make-stmt-create-trigger #:stmt-create-trigger-p
+   #:stmt-create-trigger-name #:stmt-create-trigger-table
+   #:stmt-create-trigger-timing #:stmt-create-trigger-event
+   #:stmt-create-trigger-of-columns #:stmt-create-trigger-when
+   #:stmt-create-trigger-body-stmts #:stmt-create-trigger-body-text
+   #:stmt-create-trigger-temp #:stmt-create-trigger-if-not-exists
+   #:stmt-drop-trigger #:make-stmt-drop-trigger #:stmt-drop-trigger-p
+   #:stmt-drop-trigger-name #:stmt-drop-trigger-if-exists
+   #:raise-expr #:make-raise-expr #:raise-expr-p
+   #:raise-expr-kind #:raise-expr-message-expr
    #:stmt-create-table-temp #:stmt-create-table-uniques
    #:stmt-create-table-as-temp
    #:col-def-autoincrement

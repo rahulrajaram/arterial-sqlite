@@ -35,6 +35,7 @@
     "src/exec/engine.lisp"
     "src/exec/constraints.lisp"
     "src/exec/ddl.lisp"
+    "src/exec/triggers.lisp"
     "src/exec/persistence.lisp"
     "src/exec/pragmas.lisp"
     "src/exec/explain.lisp"

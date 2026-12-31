@@ -252,6 +252,17 @@ engine can honour are accepted; anything else is refused loudly."
         ((string= name "index_list") (exec-pragma-index-list db schema value))
         ((string= name "user_version") (exec-pragma-user-version db schema value))
         ((string= name "journal_mode") (exec-pragma-journal-mode db schema value))
+        ((string= name "recursive_triggers")
+         (if value
+             (let ((on (pragma-boolean value name)))
+               ;; per-connection setting, like foreign_keys; ignored inside a tx
+               (unless (asql-db-tx-active db)
+                 (setf (asql-db-recursive-triggers db) on))
+               (make-exec-result :command-p t :tag "PRAGMA"))
+             (make-exec-result :columns (list "recursive_triggers")
+                               :rows (list (list (if (asql-db-recursive-triggers db) 1 0)))
+                               :command-p nil
+                               :tag "PRAGMA")))
         (t (error 'sql-unsupported-error
                   :message (format nil "PRAGMA ~A is not supported" name)))))))
 

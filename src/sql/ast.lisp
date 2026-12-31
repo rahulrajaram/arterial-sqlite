@@ -45,6 +45,11 @@
 ;; upper-case collation name ("BINARY", "NOCASE").
 (defstruct collate-expr arg collation)
 
+;; RAISE(IGNORE) / RAISE(ROLLBACK|ABORT|FAIL, expr): the trigger-only raise
+;; statement expression.  KIND is :ignore, :rollback, :abort or :fail;
+;; MESSAGE-EXPR is the optional error-message expression (NIL for IGNORE).
+(defstruct raise-expr kind message-expr)
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; Query clauses
 ;;;; ---------------------------------------------------------------------------
@@ -165,6 +170,19 @@
 ;; DROP VIEW [IF EXISTS] name
 (defstruct stmt-drop-view name if-exists)
 
+;; CREATE [TEMP|TEMPORARY] TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER]
+;;   (INSERT | DELETE | UPDATE [OF col, ...]) ON tbl [FOR EACH ROW]
+;;   [WHEN expr] BEGIN stmt; ... END
+;; TIMING is :before or :after; EVENT is :insert, :update or :delete;
+;; OF-COLUMNS is the optional UPDATE OF column list (NIL otherwise);
+;; BODY-TEXT holds the verbatim CREATE TRIGGER source text, which is what the
+;; catalog persists and re-parses on load.
+(defstruct stmt-create-trigger name table timing event of-columns when
+  body-stmts body-text (temp nil) (if-not-exists nil))
+
+;; DROP TRIGGER [IF EXISTS] name
+(defstruct stmt-drop-trigger name if-exists)
+
 ;; ALTER TABLE tbl RENAME TO new-name
 (defstruct stmt-alter-rename-table table new-name)
 
@@ -241,7 +259,7 @@
       (binary-expr-p x) (func-expr-p x) (case-expr-p x) (cast-expr-p x)
       (between-expr-p x) (in-expr-p x) (like-expr-p x) (is-null-expr-p x)
       (is-distinct-expr-p x) (exists-expr-p x) (subquery-expr-p x)
-      (param-expr-p x) (collate-expr-p x)))
+      (param-expr-p x) (collate-expr-p x) (raise-expr-p x)))
 
 (defun stmt-node-p (x)
   "True when X is any statement AST node."
@@ -252,6 +270,7 @@
       (stmt-alter-rename-table-p x) (stmt-alter-rename-column-p x)
       (stmt-drop-table-p x) (stmt-create-index-p x)
       (stmt-drop-index-p x) (stmt-create-view-p x) (stmt-drop-view-p x)
+      (stmt-create-trigger-p x) (stmt-drop-trigger-p x)
       (stmt-begin-p x) (stmt-commit-p x)
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
       (stmt-release-p x) (stmt-set-p x) (stmt-show-p x) (stmt-reset-p x)
@@ -290,6 +309,9 @@ BY term and every window ORDER BY term (frame offsets are kept as bounds)."
     ((is-distinct-expr-p e) (list (is-distinct-expr-left e)
                                   (is-distinct-expr-right e)))
     ((collate-expr-p e) (list (collate-expr-arg e)))
+    ((raise-expr-p e) (if (raise-expr-message-expr e)
+                          (list (raise-expr-message-expr e))
+                          nil))
     (t nil)))
 
 (defun walk-expr (fn e)
