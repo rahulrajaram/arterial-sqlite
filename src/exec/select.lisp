@@ -176,7 +176,15 @@ Returns (values COLUMN-NAMES ROWS)."
                (seen (make-hash-table :test 'equal))
                (iter 0))
            (when (eq rec-op :union)
-             (dolist (r result) (setf (gethash (row-value-key r) seen) t)))
+             (let ((dedup nil))
+               (dolist (r anchor)
+                 (let ((k (row-value-key r)))
+                   (unless (nth-value 1 (gethash k seen))
+                     (setf (gethash k seen) t)
+                     (push r dedup))))
+               (setq dedup (nreverse dedup)
+                     working (copy-list dedup)
+                     result dedup)))
            (do ()
                ((null working) (values cols result))
              (incf iter)
@@ -196,13 +204,14 @@ Returns (values COLUMN-NAMES ROWS)."
                      (error 'sql-runtime-error :code "42601"
                             :message "SELECTs to the left and right of UNION do not have the same number of result columns"))
                    (if (eq rec-op :union)
-                       (dolist (r rrows)
-                         (let ((k (row-value-key r)))
-                           (unless (nth-value 1 (gethash k seen))
-                             (setf (gethash k seen) t)
-                             (push r newrows))))
+                       (progn
+                         (dolist (r rrows)
+                           (let ((k (row-value-key r)))
+                             (unless (nth-value 1 (gethash k seen))
+                               (setf (gethash k seen) t)
+                               (push r newrows))))
+                         (setq newrows (nreverse newrows)))
                        (setq newrows (copy-list rrows)))))
-               (setq newrows (nreverse newrows))
                (when (> (+ (length result) (length newrows)) *recursive-cte-max-rows*)
                  (error 'sql-runtime-error :code "54001"
                         :message (format nil "recursive query ~A produced more than ~D rows"
@@ -773,7 +782,7 @@ Returns (values COLUMN-NAMES ROWS)."
                                     (setf (gethash key seen) t)
                                     (push rec dacc))))
                               (setq records (nreverse dacc))))
-                          (setq records (sort-records records outnames order-by db params outers))
+                          (setq records (sort-records records outnames order-by db params outers groups))
                           (setq records (apply-limit-offset records
                                                             (stmt-select-limit stmt)
                                                             (stmt-select-offset stmt)
@@ -930,7 +939,7 @@ Returns (values COLUMN-NAMES ROWS)."
                   ;; ---- ORDER BY ----------------------------------------------------------
                   (when (stmt-select-order-by stmt)
                     (setq records (sort-records records outnames
-                                                (stmt-select-order-by stmt) db params outers)))
+                                                (stmt-select-order-by stmt) db params outers groups)))
                   ;; ---- LIMIT / OFFSET ----------------------------------------------------
                   (setq records (apply-limit-offset records
                                                     (stmt-select-limit stmt)

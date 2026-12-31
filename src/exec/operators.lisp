@@ -1432,13 +1432,29 @@ subqueries."
   "Extract context-free element metadata (explicit COLLATE / CAST) from a
 simple SELECT's output columns, returning NIL for columns whose affinity or
 collation depends on the subquery's own FROM scope (since EXEC-SELECT does not
-yet return per-column affinity/collation metadata)."
+yet return per-column affinity/collation metadata).
+Strip inner expression args (keeping only an immediate CAST type, if any) so
+EXPR-AFFINITY cannot unwrap COLLATE and leak outer-table column affinity."
   (when (stmt-select-p stmt)
     (let ((cols (stmt-select-columns stmt)))
       (unless (some (lambda (it) (star-expr-p (select-item-expr it))) cols)
         (mapcar (lambda (it)
                   (let ((e (select-item-expr it)))
-                    (if (or (collate-expr-p e) (cast-expr-p e)) e nil)))
+                    (cond
+                      ((collate-expr-p e)
+                       (let ((base (collate-expr-arg e)))
+                         (do () ((not (collate-expr-p base)))
+                           (setq base (collate-expr-arg base)))
+                         (make-collate-expr
+                          :arg (if (cast-expr-p base)
+                                   (make-cast-expr :arg (make-lit-expr :value :null)
+                                                   :type (cast-expr-type base))
+                                   (make-lit-expr :value :null))
+                          :collation (collate-expr-collation e))))
+                      ((cast-expr-p e)
+                       (make-cast-expr :arg (make-lit-expr :value :null)
+                                       :type (cast-expr-type e)))
+                      (t nil))))
                 cols)))))
 
 (defun %row-operand-elems (e &optional (row-idx 0))
@@ -2333,20 +2349,24 @@ Handles inner and outer joins whose ON clause is not an equi-join."
        (stringp (car g))
        (string= (car g) *using-group-alias*)))
 
-(defun rsource-column-position (groups name)
+(defun rsource-column-position (groups name &optional orig-map)
   "Absolute column position of NAME inside the rows described by GROUPS.
-A merged USING column wins over the per-table copies.  Returns (values POS T),
-or (values NIL NIL) when NAME is not present exactly once."
+A merged USING column wins over the per-table copies.  When ORIG-MAP is
+supplied, synthetic implicit rowid/_rowid_/oid columns absent from ORIG-MAP
+are ignored.  Returns (values POS T), or (values NIL NIL) when NAME is not
+present exactly once."
   (let ((pos 0)
         (merged nil)
         (matches 0)
         (hit nil))
     (dolist (g groups)
       (let* ((names (cdr g))
-             (n (length names))
+             (orig (and orig-map (gethash names orig-map)))
+             (search-names (or orig names))
+             (n (length search-names))
              (found nil))
         (dotimes (k n)
-          (when (string= (aref names k) name) (setq found k) (return)))
+          (when (string= (aref search-names k) name) (setq found k) (return)))
         (when found
           (if (using-group-p g)
               (setq merged (+ pos found))
@@ -2358,11 +2378,16 @@ or (values NIL NIL) when NAME is not present exactly once."
           (t (values nil nil)))))
 
 (defun using-join-keys (l r using)
-  "Equi-join key positions (LEFT-POS . RIGHT-POS) for JOIN ... USING (USING)."
-  (let ((keys nil))
+  "Equi-join key positions (LEFT-POS . RIGHT-POS) for JOIN ... USING (USING).
+Excludes synthetic implicit rowid/_rowid_/oid columns recorded in
+*IMPLICIT-ROWID-ORIG-COLS* so JOIN ... USING (rowid) matches SQLite."
+  (let* ((keys nil)
+         (raw-map (and (boundp '*implicit-rowid-orig-cols*)
+                       (symbol-value '*implicit-rowid-orig-cols*)))
+         (orig-map (and raw-map (> (hash-table-count raw-map) 0) raw-map)))
     (dolist (c using (nreverse keys))
-      (multiple-value-bind (lp lok) (rsource-column-position (rsource-groups l) c)
-        (multiple-value-bind (rp rok) (rsource-column-position (rsource-groups r) c)
+      (multiple-value-bind (lp lok) (rsource-column-position (rsource-groups l) c orig-map)
+        (multiple-value-bind (rp rok) (rsource-column-position (rsource-groups r) c orig-map)
           (unless (and lok rok)
             (error 'sql-runtime-error :code "42703"
                    :message (format nil "cannot join using column ~A - column not present in both tables"
@@ -2616,9 +2641,9 @@ Signals a loud error when the position is out of range (SQLite does too)."
                (lambda (x y)
                  (< (compare-key-lists (cdr x) (cdr y) order-items colls) 0))))
 
-(defun sort-records (records outnames order-items db params outers)
+(defun sort-records (records outnames order-items db params outers &optional groups)
   (let ((pairs nil)
-        (colls (mapcar (lambda (oi) (expr-collation-name (order-item-expr oi) db))
+        (colls (mapcar (lambda (oi) (expr-collation-name (order-item-expr oi) db groups))
                        order-items)))
     (dolist (r records)
       (push (cons r (order-keys-for r outnames order-items db params outers)) pairs))
