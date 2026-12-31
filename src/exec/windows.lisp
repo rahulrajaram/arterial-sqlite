@@ -623,11 +623,51 @@ for every input row (indexed by row index)."
           (setf (aref v i) (if (sql-truthy-p (eval-expr fil (aref ecv i))) 1 0)))
         v))))
 
-(defun window-aggregate-over-frame (node perm s e argvecs filtvec)
+(defun window-row-excluded-p (q p ps pe fexcl)
+  "True when partition position Q is excluded from the current row P's frame
+(peer group PS..PE) under frame exclusion mode FEXCL."
+  (cond
+    ((or (null fexcl) (eq fexcl :no-others)) nil)
+    ((eq fexcl :current-row) (= q p))
+    ((eq fexcl :group) (and (>= q ps) (<= q pe)))
+    ((eq fexcl :ties) (and (>= q ps) (<= q pe) (/= q p)))
+    (t nil)))
+
+(defun window-frame-pos-at (s e p ps pe fexcl kind nth-k)
+  "Return the partition position selected by :FIRST-VALUE, :LAST-VALUE or
+:NTH-VALUE within frame S..E after applying FEXCL around row P (peer group
+PS..PE), or NIL when no matching row remains."
+  (when (> s e) (return-from window-frame-pos-at nil))
+  (cond
+    ((or (null fexcl) (eq fexcl :no-others))
+     (cond ((eq kind :first-value) s)
+           ((eq kind :last-value) e)
+           (t (let ((pos (+ s (1- nth-k))))
+                (if (<= pos e) pos nil)))))
+    ((eq kind :first-value)
+     (do ((q s (1+ q)))
+         ((> q e) nil)
+       (unless (window-row-excluded-p q p ps pe fexcl)
+         (return q))))
+    ((eq kind :last-value)
+     (do ((q e (1- q)))
+         ((< q s) nil)
+       (unless (window-row-excluded-p q p ps pe fexcl)
+         (return q))))
+    (t
+     (let ((seen 0))
+       (do ((q s (1+ q)))
+           ((> q e) nil)
+         (unless (window-row-excluded-p q p ps pe fexcl)
+           (incf seen)
+           (when (= seen nth-k) (return q))))))))
+
+(defun window-aggregate-over-frame (node perm s e p ps pe fexcl argvecs filtvec)
   "Evaluate aggregate NODE over the frame positions S..E of the sorted
-partition PERM, reusing the exact SQLite aggregate semantics of
-COMPUTE-AGGREGATE (NULLs ignored, COUNT over an empty frame = 0, AVG always
-REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
+partition PERM (applying exclusion mode FEXCL around row P, peer group PS..PE),
+reusing the exact SQLite aggregate semantics of COMPUTE-AGGREGATE (NULLs
+ignored, COUNT over an empty frame = 0, AVG always REAL, SUM/AVG/MIN/MAX over
+an empty or all-NULL frame = NULL)."
   (let* ((nm (string-downcase (func-expr-name node)))
          (star (func-expr-star node))
          (a0 (first argvecs))
@@ -639,7 +679,8 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
     (do ((q s (1+ q)))
         ((> q e))
       (let* ((ri (aref perm q))
-             (skip (and filtvec (= 0 (aref filtvec ri)))))
+             (skip (or (and filtvec (= 0 (aref filtvec ri)))
+                       (window-row-excluded-p q p ps pe fexcl))))
         (unless skip
           (cond
             ((string= nm "count")
@@ -692,7 +733,7 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
 
 (defun window-value-at (node kind p n perm pstart pend dense gstart gend
                         okeys desc-p num-lo num-hi ekind
-                        fkind skind soff eoff has-order argvecs filtvec
+                        fkind skind soff eoff has-order fexcl argvecs filtvec
                         offvec ecv)
   "The value of window call NODE for the row at position P of its partition."
   (cond
@@ -737,15 +778,11 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
            (window-frame-bounds p n perm pstart pend dense gstart gend
                                 okeys desc-p num-lo num-hi
                                 fkind skind ekind soff eoff has-order)
-         (cond
-           ((> s e) +sql-null+)
-           ((eq kind :first-value) (aref (first argvecs) (aref perm s)))
-           ((eq kind :last-value) (aref (first argvecs) (aref perm e)))
-           (t
-            (let ((pos (+ s (1- nth-k))))
-              (if (<= pos e)
-                  (aref (first argvecs) (aref perm pos))
-                  +sql-null+)))))))
+         (let ((pos (window-frame-pos-at s e p (aref pstart p) (aref pend p)
+                                         fexcl kind nth-k)))
+           (if pos
+               (aref (first argvecs) (aref perm pos))
+               +sql-null+)))))
     ((or (eq kind :lag) (eq kind :lead))
      (let* ((args (func-expr-args node))
             (off (if offvec (aref offvec (aref perm p)) 1))
@@ -760,7 +797,9 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
          (window-frame-bounds p n perm pstart pend dense gstart gend
                               okeys desc-p num-lo num-hi
                               fkind skind ekind soff eoff has-order)
-       (window-aggregate-over-frame node perm s e argvecs filtvec)))))
+       (window-aggregate-over-frame node perm s e p
+                                    (aref pstart p) (aref pend p) fexcl
+                                    argvecs filtvec)))))
 
 (defun compute-one-window (node ecv db params)
   "The per-row values of window call NODE, as a vector indexed by row index."
@@ -769,6 +808,7 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
          (partition (window-spec-partition spec))
          (order-items (window-spec-order-by spec))
          (fkind (window-spec-frame-kind spec))
+         (fexcl (window-spec-frame-exclude spec))
          (sb (window-spec-start spec))
          (eb (window-spec-end spec))
          (skind (and sb (window-bound-kind sb)))
@@ -819,7 +859,7 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
                         (window-value-at node kind p n perm pstart pend dense
                                          gstart gend okeys desc-p num-lo num-hi
                                          ekind fkind skind soff eoff
-                                         (and order-items t)
+                                         (and order-items t) fexcl
                                          argvecs filtvec offvec ecv)))))))))
     out))
 
