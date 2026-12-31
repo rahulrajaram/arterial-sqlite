@@ -229,7 +229,9 @@
 
 (defstruct stmt-drop-index name if-exists)
 
-(defstruct stmt-begin)
+(defstruct stmt-begin (mode :deferred))
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(stmt-begin-mode) '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
 (defstruct stmt-rollback-to name)

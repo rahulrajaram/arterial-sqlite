@@ -1514,9 +1514,18 @@ CREATE [TEMP] VIRTUAL."
 (defun parse-tx ()
   (cond
     ((accept-kw "begin")
-     (accept-kw "transaction")
-     (accept-kw "deferred") (accept-kw "immediate") (accept-kw "exclusive")
-     (make-stmt-begin))
+     (let ((mode nil))
+       (cond
+         ((accept-kw "deferred") (setq mode :deferred))
+         ((accept-kw "immediate") (setq mode :immediate))
+         ((accept-kw "exclusive") (setq mode :exclusive)))
+       (let ((saw-tx (accept-kw "transaction")))
+         (when (and (null mode) saw-tx)
+           (cond
+             ((accept-kw "deferred") (setq mode :deferred))
+             ((accept-kw "immediate") (setq mode :immediate))
+             ((accept-kw "exclusive") (setq mode :exclusive)))))
+       (make-stmt-begin :mode (or mode :deferred))))
     ((accept-kw "commit")
      (accept-kw "transaction")
      (make-stmt-commit))
