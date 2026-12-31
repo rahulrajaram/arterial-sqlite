@@ -2125,26 +2125,248 @@ Callable from EXEC-INSERT when target is a view."
                             :command-p t :tag "DELETE 0")
           (make-exec-result :command-p t :tag "DELETE 0")))))
 
+(defparameter *update-0-0-result*
+  (make-exec-result :command-p t :tag "UPDATE 0")
+  "Pre-allocated result for single-row PK UPDATE matching 0 rows.")
+
+(defparameter *update-0-1-result*
+  (make-exec-result :command-p t :tag "UPDATE 1")
+  "Pre-allocated result for single-row PK UPDATE matching 1 row.")
+
+(defvar *update-pk-row-cache* (make-hash-table :test 'eq)
+  "Bounded cache mapping TBL (EQ identity) to #(ROWS-HEAD PK-COL HT LAST-CELL),
+where HT maps integer PK values to their cons cell inside (ASQL-TABLE-ROWS TBL).
+Invalidates automatically whenever ROWS-HEAD changes (DELETE, slow UPDATE,
+ROLLBACK, ALTER TABLE).  If an INSERT appends after LAST-CELL, (CDR LAST-CELL)
+becomes non-NIL so a cache miss falls through to the general UPDATE path.")
+
+(defun %update-pk-extract-eq (where alias cols pk-col)
+  "If WHERE is strictly `<pk-col> = <lit-or-$N>` (either operand order),
+return the RHS/LHS value expression; otherwise NIL."
+  (when (and (asql.sql::binary-expr-p where)
+             (eq (asql.sql::binary-expr-op where) :eq))
+    (let ((wl (asql.sql::binary-expr-left where))
+          (wr (asql.sql::binary-expr-right where))
+          (pk-name (colinfo-name (aref cols pk-col))))
+      (cond
+        ((and (asql.sql::col-expr-p wl)
+              (or (null (asql.sql::col-expr-table wl))
+                  (string= (asql.sql::col-expr-table wl) alias))
+              (string= (asql.sql::col-expr-name wl) pk-name)
+              (or (asql.sql::lit-expr-p wr)
+                  (and (asql.sql::param-expr-p wr)
+                       (asql.sql::param-expr-index wr))))
+         wr)
+        ((and (asql.sql::col-expr-p wr)
+              (or (null (asql.sql::col-expr-table wr))
+                  (string= (asql.sql::col-expr-table wr) alias))
+              (string= (asql.sql::col-expr-name wr) pk-name)
+              (or (asql.sql::lit-expr-p wl)
+                  (and (asql.sql::param-expr-p wl)
+                       (asql.sql::param-expr-index wl))))
+         wl)
+        (t nil)))))
+
+(defun %update-pk-eval-simple-expr (expr alias cnames row params)
+  "Evaluate a supported simple RHS expression against OLD ROW and PARAMS.
+Returns (values val ok-p).  Supports literals, $N params, and `col +/- (lit|$N)`."
+  (cond
+    ((asql.sql::lit-expr-p expr)
+     (values (asql.sql::lit-expr-value expr) t))
+    ((asql.sql::param-expr-p expr)
+     (let ((idx (asql.sql::param-expr-index expr)))
+       (if (and idx (vectorp params) (<= idx (length params)))
+           (values (aref params (1- idx)) t)
+           (values nil nil))))
+    ((asql.sql::binary-expr-p expr)
+     (let ((op (asql.sql::binary-expr-op expr))
+           (l (asql.sql::binary-expr-left expr))
+           (r (asql.sql::binary-expr-right expr)))
+       (when (and (or (eq op :add) (eq op :sub))
+                  (asql.sql::col-expr-p l)
+                  (or (null (asql.sql::col-expr-table l))
+                      (string= (asql.sql::col-expr-table l) alias)))
+         (let ((src (position (asql.sql::col-expr-name l) cnames :test #'string=)))
+           (when src
+             (let ((lv (aref row src)))
+               (when (integerp lv)
+                 (multiple-value-bind (rv rok)
+                     (cond
+                       ((asql.sql::lit-expr-p r)
+                        (values (asql.sql::lit-expr-value r) t))
+                       ((asql.sql::param-expr-p r)
+                        (let ((idx (asql.sql::param-expr-index r)))
+                          (if (and idx (vectorp params) (<= idx (length params)))
+                              (values (aref params (1- idx)) t)
+                              (values nil nil))))
+                       (t (values nil nil)))
+                   (when (and rok (integerp rv))
+                     (let ((res (if (eq op :add) (+ lv rv) (- lv rv))))
+                       (when (and (>= res +sql-int64-min+)
+                                  (<= res +sql-int64-max+))
+                         (return-from %update-pk-eval-simple-expr
+                           (values res t))))))))))))
+     (values nil nil))
+    (t (values nil nil))))
+
+(defun %exec-update-pk-fast (db stmt params tname tbl alias)
+  "O(1) indexed single-row INTEGER PRIMARY KEY UPDATE fast path.
+Returns *UPDATE-0-1-RESULT* or *UPDATE-0-0-RESULT* on success, or NIL to fall
+through to general EXEC-UPDATE with zero mutation."
+  (let ((from (stmt-update-from stmt))
+        (returning (stmt-update-returning stmt))
+        (ctes (stmt-update-ctes stmt))
+        (where (stmt-update-where stmt))
+        (sets (stmt-update-sets stmt)))
+    (when (or from returning ctes (null where) (null sets))
+      (return-from %exec-update-pk-fast nil)))
+  (when (or (%sql-name-has-dot-p tname)
+            (asql-db-foreign-keys db)
+            (asql-db-deferred-fk-pending db)
+            (asql-table-checks tbl)
+            (asql-table-strict tbl)
+            (asql-table-without-rowid tbl)
+            (asql-table-foreign-keys tbl)
+            (asql-table-uniques tbl))
+    (return-from %exec-update-pk-fast nil))
+  (let ((att (asql-db-attached db))
+        (tt (asql-db-temp-tables db))
+        (fts (asql-db-fts-tables db))
+        (trg (asql-db-triggers db))
+        (ttrg (asql-db-temp-triggers db))
+        (ih (asql-db-indexes db)))
+    (when (or (and att (> (hash-table-count att) 0))
+              (and tt (> (hash-table-count tt) 0))
+              (and fts (> (hash-table-count fts) 0))
+              (and trg (> (hash-table-count trg) 0))
+              (and ttrg (> (hash-table-count ttrg) 0))
+              (and ih (> (hash-table-count ih) 0)))
+      (return-from %exec-update-pk-fast nil)))
+  ;; Verify table has a single-column ascending INTEGER PRIMARY KEY and no
+  ;; column-level CHECK, FK, GENERATED, or UNIQUE constraints.
+  (let* ((cols (asql-table-columns tbl))
+         (ncols (length cols))
+         (pk-col nil))
+    (dotimes (i ncols)
+      (let ((ci (aref cols i)))
+        (when (or (colinfo-checks ci)
+                  (colinfo-fks ci)
+                  (colinfo-generated-expr ci)
+                  (colinfo-unique ci))
+          (return-from %exec-update-pk-fast nil))
+        (when (colinfo-primary-key ci)
+          (when (or pk-col
+                    (colinfo-pk-desc ci)
+                    (not (string-equal (or (colinfo-type ci) "") "INTEGER")))
+            (return-from %exec-update-pk-fast nil))
+          (setq pk-col i))))
+    (unless pk-col
+      (return-from %exec-update-pk-fast nil))
+    ;; Confirm WHERE is strictly `<pk-col> = <lit-or-$N>` yielding an integer.
+    (let ((key-expr (%update-pk-extract-eq (stmt-update-where stmt) alias cols pk-col)))
+      (unless key-expr
+        (return-from %exec-update-pk-fast nil))
+      (let ((pk-val nil)
+            (pk-ok nil))
+        (cond
+          ((asql.sql::lit-expr-p key-expr)
+           (setq pk-val (asql.sql::lit-expr-value key-expr) pk-ok t))
+          ((asql.sql::param-expr-p key-expr)
+           (let ((idx (asql.sql::param-expr-index key-expr)))
+             (when (and idx (vectorp params) (<= idx (length params)))
+               (setq pk-val (aref params (1- idx)) pk-ok t)))))
+        (unless (and pk-ok (integerp pk-val))
+          (return-from %exec-update-pk-fast nil))
+        ;; Pre-validate SET target columns: must exist and never touch PK.
+        (let ((cnames (table-col-name-vec tbl))
+              (resolved nil))
+          (dolist (s (stmt-update-sets stmt))
+            (let ((pos (position (car s) cnames :test #'string=)))
+              (when (or (null pos) (= pos pk-col))
+                (return-from %exec-update-pk-fast nil))
+              (push (cons pos (cdr s)) resolved)))
+          (setq resolved (nreverse resolved))
+          ;; Look up the matching row cons cell in O(1).
+          (let* ((rows (asql-table-rows tbl))
+                 (ent (gethash tbl *update-pk-row-cache*))
+                 (ht nil)
+                 (last-cell nil))
+            (unless rows
+              (return-from %exec-update-pk-fast *update-0-0-result*))
+            (if (and ent
+                     (eq (svref ent 0) rows)
+                     (eql (svref ent 1) pk-col))
+                (setq ht (svref ent 2)
+                      last-cell (svref ent 3))
+                (progn
+                  (setq ht (make-hash-table :test 'eql))
+                  (do ((cell rows (cdr cell)))
+                      ((null cell))
+                    (setq last-cell cell)
+                    (let ((k (aref (car cell) pk-col)))
+                      (when (integerp k)
+                        (setf (gethash k ht) cell))))
+                  (when (>= (hash-table-count *update-pk-row-cache*) 128)
+                    (clrhash *update-pk-row-cache*))
+                  (let ((new-ent (make-array 4)))
+                    (setf (aref new-ent 0) rows
+                          (aref new-ent 1) pk-col
+                          (aref new-ent 2) ht
+                          (aref new-ent 3) last-cell)
+                    (setf (gethash tbl *update-pk-row-cache*) new-ent))))
+            (let ((cell (gethash pk-val ht)))
+              (unless cell
+                ;; If nothing was appended since HT was built, row is absent.
+                (return-from %exec-update-pk-fast
+                  (if (and last-cell (null (cdr last-cell)))
+                      *update-0-0-result*
+                      nil)))
+              ;; Evaluate all RHS expressions against OLD row before mutating.
+              ;; Copy-on-write row vector preserves SAVEPOINT / ROLLBACK TO
+              ;; snapshots that share row vectors via COPY-LIST.
+              (let* ((old-row (car cell))
+                     (new-row (vec-copy old-row))
+                     (affs (%cached-table-affs cols)))
+                (dolist (s resolved)
+                  (let ((idx (car s)))
+                    (multiple-value-bind (val ok)
+                        (%update-pk-eval-simple-expr (cdr s) alias cnames old-row params)
+                      (when (or (not ok)
+                                (and (colinfo-not-null (aref cols idx))
+                                     (sql-null-p val))
+                                (not (%val-matches-aff-fast-p val (aref affs idx))))
+                        (return-from %exec-update-pk-fast nil))
+                      (setf (aref new-row idx) val))))
+                ;; Commit point: no errors possible from here on.
+                (setf (car cell) new-row)
+                (when (asql-table-col-hash tbl)
+                  (setf (asql-table-col-hash tbl) nil))
+                (db-mark-table-dirty db tname)
+                *update-0-1-result*))))))))
+
 (defun exec-update (db stmt params)
   (let ((tname (stmt-update-table stmt)))
     (multiple-value-bind (kind target) (%lookup-dml-target db tname)
       (when (eq kind :view)
         (return-from exec-update (exec-update-view-instead-of db stmt params target)))
       (let* ((tbl target)
-             (cnamev (table-col-name-vec tbl))
-             (alias (or (stmt-update-alias stmt) tname))
-             (groups (list (cons alias cnamev)))
-             (resolved (resolve-assignment-columns tbl (stmt-update-sets stmt)))
-             (where (stmt-update-where stmt))
-             (from (stmt-update-from stmt))
-             (returning (stmt-update-returning stmt))
-             (rplan (when returning (returning-plan returning alias cnamev)))
-             (new-rows nil)
-             (changed nil)
-             (count 0))
-        (when (trigger-fire-enabled-p db (asql-table-name tbl) :update
-                                      (set-column-names tbl resolved))
-          (return-from exec-update (exec-update-triggered db stmt params)))
+             (alias (or (stmt-update-alias stmt) tname)))
+        (let ((fast-res (%exec-update-pk-fast db stmt params tname tbl alias)))
+          (when fast-res
+            (return-from exec-update fast-res)))
+        (let* ((cnamev (table-col-name-vec tbl))
+               (groups (list (cons alias cnamev)))
+               (resolved (resolve-assignment-columns tbl (stmt-update-sets stmt)))
+               (where (stmt-update-where stmt))
+               (from (stmt-update-from stmt))
+               (returning (stmt-update-returning stmt))
+               (rplan (when returning (returning-plan returning alias cnamev)))
+               (new-rows nil)
+               (changed nil)
+               (count 0))
+          (when (trigger-fire-enabled-p db (asql-table-name tbl) :update
+                                        (set-column-names tbl resolved))
+            (return-from exec-update (exec-update-triggered db stmt params)))
         (if from
             ;; UPDATE ... FROM: nested loop of every target row against the FROM
             ;; sources; the first matching source row updates the target row (SQLite
@@ -2211,7 +2433,7 @@ Callable from EXEC-INSERT when target is a view."
                                                               db params))
                                             changed)
                               :command-p t :tag (format nil "UPDATE ~D" count))
-            (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count)))))))
+            (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count))))))))
 
 (defun exec-delete (db stmt params)
   (let ((tname (stmt-delete-table stmt)))
