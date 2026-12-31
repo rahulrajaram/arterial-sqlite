@@ -769,7 +769,7 @@ Returns (values COLUMN-NAMES ROWS)."
                         (let ((records (nreverse acc)))
                           (when distinct
                             (let ((seen (make-hash-table :test 'equal))
-                                  (colls (mapcar (lambda (p) (expr-collation-name (car p) db)) proj))
+                                  (colls (mapcar (lambda (p) (expr-collation-name (car p) db groups)) proj))
                                   (dacc nil))
                               (dolist (rec records)
                                 (let* ((vals (orow-values rec))
@@ -803,7 +803,7 @@ Returns (values COLUMN-NAMES ROWS)."
                         (let ((out-rows (nreverse acc)))
                           (when distinct
                             (let ((seen (make-hash-table :test 'equal))
-                                  (colls (mapcar (lambda (p) (expr-collation-name (car p) db)) proj))
+                                  (colls (mapcar (lambda (p) (expr-collation-name (car p) db groups)) proj))
                                   (dacc nil))
                               (dolist (vals out-rows)
                                 (let ((n (length vals))
@@ -923,7 +923,7 @@ Returns (values COLUMN-NAMES ROWS)."
                   ;; ---- DISTINCT ----------------------------------------------------------
                   (when (stmt-select-distinct stmt)
                     (let ((seen (make-hash-table :test 'equal))
-                          (colls (mapcar (lambda (p) (expr-collation-name (car p) db)) proj))
+                          (colls (mapcar (lambda (p) (expr-collation-name (car p) db groups)) proj))
                           (acc nil))
                       (dolist (rec records)
                         (let* ((vals (orow-values rec))
