@@ -84,12 +84,27 @@ parent delivers SIGKILL.  Never returns."
 ;;; the data file has been checkpointed.
 (defparameter *wal-retire-bytes* (* 4 1024 1024))
 
+;;; Dynamic per-DB overrides bound by PERSIST-DB when Tier-B PRAGMAs are loaded.
+;;; *WAL-CHECKPOINT-BYTES-OVERRIDE*:
+;;;   NIL -> fall back to *WAL-CHECKPOINT-BYTES*
+;;;   0   -> disable automatic checkpointing
+;;;   >0  -> checkpoint once WAL-POS >= value (bytes)
+;;; *WAL-RETIRE-BYTES-OVERRIDE*:
+;;;   NIL -> fall back to *WAL-RETIRE-BYTES*
+;;;   >=0 -> retire/truncate WAL once checkpointed and WAL-POS > value (bytes)
+(defvar *wal-checkpoint-bytes-override* nil)
+(defvar *wal-retire-bytes-override* nil)
+
 (defun wal-should-checkpoint-p (w)
   "T when a commit must checkpoint immediately rather than deferring to threshold/close."
   (or (null w)
-      (>= (wal-pos w) *wal-checkpoint-bytes*)
       (let ((cp (crash-point-configured)))
-        (and cp (string= cp "mid-checkpoint")))))
+        (and cp (string= cp "mid-checkpoint")))
+      (let ((lim (if *wal-checkpoint-bytes-override*
+                     *wal-checkpoint-bytes-override*
+                     *wal-checkpoint-bytes*)))
+        (and (integerp lim) (> lim 0)
+             (>= (wal-pos w) lim)))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; POSIX primitives (borrowed from the storage layer's OS wrapper)
@@ -450,8 +465,12 @@ already be fsynced."
       (when w
         ;; everything before this record is durable in the data file
         (wal-append w :checkpoint lsn)
-        (when (> (wal-pos w) *wal-retire-bytes*)
-          (wal-reset w))))
+        (let ((retire (if *wal-retire-bytes-override*
+                          *wal-retire-bytes-override*
+                          *wal-retire-bytes*)))
+          (when (and (integerp retire) (>= retire 0)
+                     (> (wal-pos w) retire))
+            (wal-reset w)))))
     (asql.storage::pager-clear-all-pending pager))
   (values))
 
