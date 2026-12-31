@@ -225,6 +225,15 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
 (progn
   (defvar *libc-handle* nil)
   (defvar *libc-symbols* nil)            ; alist name -> foreign symbol
+  (defvar *libc-sym-open* nil)
+  (defvar *libc-sym-pread* nil)
+  (defvar *libc-sym-pwrite* nil)
+  (defvar *libc-sym-fsync* nil)
+  (defvar *libc-sym-fdatasync* nil)
+  (defvar *libc-sym-ftruncate* nil)
+  (defvar *libc-sym-close* nil)
+  (defvar *libc-sym-flock* nil)
+  (defvar *libc-sym-getpid* nil)
 
   (defun %libc-symbol (name)
     (unless *libc-handle*
@@ -237,11 +246,12 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
             sym))))
 
   (defun %ffi-open (path)
-    (let ((fd (arterial:foreign-call (%libc-symbol "open") :int
-                                     :string path
-                                     :int (logior +o-rdwr+ +o-creat+ +o-cloexec+)
-                                     :int +file-mode+)))
-      (if (and (integerp fd) (>= fd 0)) fd nil)))
+    (let ((sym (or *libc-sym-open* (setq *libc-sym-open* (%libc-symbol "open")))))
+      (let ((fd (arterial:foreign-call sym :int
+                                       :string path
+                                       :int (logior +o-rdwr+ +o-creat+ +o-cloexec+)
+                                       :int +file-mode+)))
+        (if (and (integerp fd) (>= fd 0)) fd nil))))
 
   (defun %arterial-stage (f n)
     "A foreign buffer of at least N octets: F's reusable staging buffer when F
@@ -266,48 +276,83 @@ is an OS-FILE (grown as needed), otherwise a fresh allocation the caller frees."
   (defun %ffi-pread (fd buf off n &optional f)
     (if (= n 0)
         0
-        (let ((ptr (%arterial-stage f n)))
-          (unwind-protect
-               (let ((r (arterial:foreign-call (%libc-symbol "pread") :long
+        (let ((sym (or *libc-sym-pread* (setq *libc-sym-pread* (%libc-symbol "pread")))))
+          (if f
+              (let* ((ptr (if (>= (os-file-stage-len f) n)
+                              (os-file-stage f)
+                              (%arterial-stage f n)))
+                     (r (arterial:foreign-call sym :long
                                                :int fd :pointer ptr :long n :long off)))
-                 (when (< r 0)
-                   (error 'io-error :message (format nil "pread failed (errno ~A)" r)))
-                 (when (> r 0)
-                   (arterial:foreign-read-bytes ptr buf 0 r))
-                 r)
-            (%arterial-unstage f ptr)))))
+                (when (< r 0)
+                  (error 'io-error :message (format nil "pread failed (errno ~A)" r)))
+                (when (> r 0)
+                  (arterial:foreign-read-bytes ptr buf 0 r))
+                r)
+              (let ((ptr (arterial:foreign-alloc (max n 1))))
+                (unwind-protect
+                     (let ((r (arterial:foreign-call sym :long
+                                                     :int fd :pointer ptr :long n :long off)))
+                       (when (< r 0)
+                         (error 'io-error :message (format nil "pread failed (errno ~A)" r)))
+                       (when (> r 0)
+                         (arterial:foreign-read-bytes ptr buf 0 r))
+                       r)
+                  (ignore-errors (arterial:foreign-free ptr))))))))
 
   (defun %ffi-pwrite (fd buf off n &optional f)
     (if (= n 0)
         0
-        (let ((ptr (%arterial-stage f n)))
-          (unwind-protect
-               (progn
-                 (arterial:foreign-write-bytes ptr buf 0 n)
-                 (let ((r (arterial:foreign-call (%libc-symbol "pwrite") :long
-                                                 :int fd :pointer ptr :long n :long off)))
-                   (when (< r 0)
-                     (error 'io-error :message (format nil "pwrite failed (errno ~A)" r)))
-                   r))
-            (%arterial-unstage f ptr)))))
+        (let ((sym (or *libc-sym-pwrite* (setq *libc-sym-pwrite* (%libc-symbol "pwrite")))))
+          (if f
+              (let ((ptr (if (>= (os-file-stage-len f) n)
+                             (os-file-stage f)
+                             (%arterial-stage f n))))
+                (arterial:foreign-write-bytes ptr buf 0 n)
+                (let ((r (arterial:foreign-call sym :long
+                                                :int fd :pointer ptr :long n :long off)))
+                  (when (< r 0)
+                    (error 'io-error :message (format nil "pwrite failed (errno ~A)" r)))
+                  r))
+              (let ((ptr (arterial:foreign-alloc (max n 1))))
+                (unwind-protect
+                     (progn
+                       (arterial:foreign-write-bytes ptr buf 0 n)
+                       (let ((r (arterial:foreign-call sym :long
+                                                       :int fd :pointer ptr :long n :long off)))
+                         (when (< r 0)
+                           (error 'io-error :message (format nil "pwrite failed (errno ~A)" r)))
+                         r))
+                  (ignore-errors (arterial:foreign-free ptr))))))))
 
   (defun %ffi-fsync (fd)
-    (= 0 (arterial:foreign-call (%libc-symbol "fsync") :int :int fd)))
+    (= 0 (arterial:foreign-call
+          (or *libc-sym-fsync* (setq *libc-sym-fsync* (%libc-symbol "fsync")))
+          :int :int fd)))
 
   (defun %ffi-fdatasync (fd)
-    (= 0 (arterial:foreign-call (%libc-symbol "fdatasync") :int :int fd)))
+    (= 0 (arterial:foreign-call
+          (or *libc-sym-fdatasync* (setq *libc-sym-fdatasync* (%libc-symbol "fdatasync")))
+          :int :int fd)))
 
   (defun %ffi-ftruncate (fd len)
-    (= 0 (arterial:foreign-call (%libc-symbol "ftruncate") :int :int fd :long len)))
+    (= 0 (arterial:foreign-call
+          (or *libc-sym-ftruncate* (setq *libc-sym-ftruncate* (%libc-symbol "ftruncate")))
+          :int :int fd :long len)))
 
   (defun %ffi-close (fd)
-    (= 0 (arterial:foreign-call (%libc-symbol "close") :int :int fd)))
+    (= 0 (arterial:foreign-call
+          (or *libc-sym-close* (setq *libc-sym-close* (%libc-symbol "close")))
+          :int :int fd)))
 
   (defun %ffi-flock (fd op)
-    (= 0 (arterial:foreign-call (%libc-symbol "flock") :int :int fd :int op)))
+    (= 0 (arterial:foreign-call
+          (or *libc-sym-flock* (setq *libc-sym-flock* (%libc-symbol "flock")))
+          :int :int fd :int op)))
 
   (defun %ffi-getpid ()
-    (arterial:foreign-call (%libc-symbol "getpid") :int)))
+    (arterial:foreign-call
+     (or *libc-sym-getpid* (setq *libc-sym-getpid* (%libc-symbol "getpid")))
+     :int)))
 
 #-(or sbcl arterial)
 (progn
@@ -373,8 +418,17 @@ is an OS-FILE (grown as needed), otherwise a fresh allocation the caller frees."
 
 (defun os-flock (f op)
   "Apply POSIX flock(2) OP to F. Returns T on success, NIL on contention/error."
-  (if (and f (os-fd-p f) (>= (os-file-fd f) 0))
-      (handler-case (%ffi-flock (os-file-fd f) op) (error () nil))
+  (if (and f (eq (os-file-backend f) :fd))
+      (let ((fd (os-file-fd f)))
+        (if (>= fd 0)
+            #+arterial
+            (let ((sym *libc-sym-flock*))
+              (if sym
+                  (= 0 (arterial:foreign-call sym :int :int fd :int op))
+                  (handler-case (%ffi-flock fd op) (error () nil))))
+            #-arterial
+            (handler-case (%ffi-flock fd op) (error () nil))
+            nil))
       nil))
 
 (defun os-getpid ()
