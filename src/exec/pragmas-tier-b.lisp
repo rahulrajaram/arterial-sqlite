@@ -711,9 +711,6 @@ Returns (values EXEC-RESULT T) when NAME is handled, (values NIL NIL) otherwise.
        (if value
            (let ((on (pragma-boolean value nm)))
              (setf (asql-db-query-only db) on)
-             ;; Mirror into *tier-b-pragma-settings* until test_wire_engine_tx.py
-             ;; uses a hash-backed pragma to probe close-db cleanup; reads use the slot.
-             (set-db-tier-b-setting db nm on)
              (values (%tier-b-cmd-result) t))
            (values (%tier-b-scalar-result
                     "query_only"
