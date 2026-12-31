@@ -444,6 +444,40 @@ A file-backed database replays its write-ahead log before its catalog is read."
               (values 0 0)
               (values (u64le-ref buf 0) (u64le-ref buf 8)))))))
 
+(defun db-read-lock-gen (lf)
+  "Read only the generation counter from the first 16 bytes of lock file LF.
+Returns 0 on missing/short/unreadable lock file, matching DB-READ-LOCK-STAMP."
+  (if (null lf)
+      0
+      (progn
+        #+arterial
+        (when (eq (asql.storage::os-file-backend lf) :fd)
+          (let ((fd (asql.storage::os-file-fd lf))
+                (stage (asql.storage::os-file-stage lf))
+                (psym asql.storage::*libc-sym-pread*))
+            (when (and (>= fd 0)
+                       stage
+                       (>= (asql.storage::os-file-stage-len lf) 16)
+                       psym)
+              (let ((r (arterial:foreign-call psym :long
+                                              :int fd :pointer stage
+                                              :long 16 :long 0)))
+                (return-from db-read-lock-gen
+                  (if (< r 16)
+                      0
+                      (arterial:foreign-ref stage :uint64 0)))))))
+        #-arterial
+        (let ((buf *lock-stamp-buf*))
+          (let ((n (handler-case (asql.storage::os-pread lf buf 0 16)
+                     (error () 0))))
+            (return-from db-read-lock-gen
+              (if (< (or n 0) 16)
+                  0
+                  (u64le-ref buf 0)))))
+        (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+          (declare (ignore pid))
+          g))))
+
 (defun db-write-lock-stamp (lf gen pid)
   "Write (gen writer-pid) into the first 16 bytes of lock file LF."
   (when lf
@@ -2936,6 +2970,73 @@ without releasing the lock in between."
           (setf (asql-db-lock-gen db) ng)))))
   (values))
 
+(defvar *sh-flock-contention* (list :sh-flock-contention)
+  "Sentinel returned by %EXEC-NORMAL-SH-READ on non-blocking flock contention.")
+
+(defun %exec-normal-sh-read (db lf stmt params)
+  "Execute read-only STMT under a non-blocking shared flock on LF in NORMAL mode.
+Returns the statement result, or *SH-FLOCK-CONTENTION* on lock contention so
+the caller can fall back to TX-LOCK-ON-READ."
+  #+arterial
+  (let ((fd (if (eq (asql.storage::os-file-backend lf) :fd)
+                (asql.storage::os-file-fd lf)
+                -1))
+        (fsym asql.storage::*libc-sym-flock*))
+    (when (and (>= fd 0) fsym)
+      (let ((sh-op (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
+            (un-op asql.storage::+lock-un+))
+        (if (= 0 (arterial:foreign-call fsym :int :int fd :int sh-op))
+            (let ((fast-sh-locked t)
+                  (locked nil))
+              (return-from %exec-normal-sh-read
+                (unwind-protect
+                     (progn
+                       (let ((expected-gen (or (asql-db-lock-gen db) 0))
+                             (stage (asql.storage::os-file-stage lf))
+                             (psym asql.storage::*libc-sym-pread*))
+                         (let ((g (if (and stage
+                                           (>= (asql.storage::os-file-stage-len lf) 16)
+                                           psym)
+                                      (let ((r (arterial:foreign-call
+                                                psym :long
+                                                :int fd :pointer stage
+                                                :long 16 :long 0)))
+                                        (if (< r 16)
+                                            0
+                                            (arterial:foreign-ref stage :uint64 0)))
+                                      (db-read-lock-gen lf))))
+                           (unless (= g expected-gen)
+                             (setq fast-sh-locked nil)
+                             (arterial:foreign-call fsym :int :int fd :int un-op)
+                             (db-acquire-lock db)
+                             (setq locked t)
+                             (when (/= (db-read-lock-gen lf) (or (asql-db-lock-gen db) 0))
+                               (db-reload-from-disk db)))))
+                       (exec-statement-1 db stmt params))
+                  (when fast-sh-locked
+                    (arterial:foreign-call fsym :int :int fd :int un-op))
+                  (when locked (db-release-lock db)))))
+            (return-from %exec-normal-sh-read *sh-flock-contention*)))))
+  (if (asql.storage::os-flock
+       lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
+      (let ((fast-sh-locked t)
+            (locked nil))
+        (unwind-protect
+             (progn
+               (let ((expected-gen (or (asql-db-lock-gen db) 0)))
+                 (unless (= (db-read-lock-gen lf) expected-gen)
+                   (setq fast-sh-locked nil)
+                   (asql.storage::os-flock lf asql.storage::+lock-un+)
+                   (db-acquire-lock db)
+                   (setq locked t)
+                   (when (/= (db-read-lock-gen lf) (or (asql-db-lock-gen db) 0))
+                     (db-reload-from-disk db))))
+               (exec-statement-1 db stmt params))
+          (when fast-sh-locked
+            (asql.storage::os-flock lf asql.storage::+lock-un+))
+          (when locked (db-release-lock db))))
+      *sh-flock-contention*))
+
 (defun exec-statement (db stmt params)
   (let* ((file-backed (and (asql-db-pager db)
                            (null (asql-db-shared db))
@@ -2965,30 +3066,10 @@ without releasing the lock in between."
               (or (not (and (boundp '*tx-lock-states*)
                             (> (hash-table-count (symbol-value '*tx-lock-states*)) 0)))
                   (null (funcall 'tx-lock-level db))))
-         (let ((lf file-backed))
-           (if (asql.storage::os-flock
-                lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
-               (let ((fast-sh-locked t)
-                     (locked nil))
-                 (return-from exec-statement
-                   (unwind-protect
-                        (progn
-                          (multiple-value-bind (g pid) (db-read-lock-stamp lf)
-                            (declare (ignore pid))
-                            (unless (= g (or (asql-db-lock-gen db) 0))
-                              (setq fast-sh-locked nil)
-                              (asql.storage::os-flock lf asql.storage::+lock-un+)
-                              (db-acquire-lock db)
-                              (setq locked t)
-                              (multiple-value-bind (g2 pid2) (db-read-lock-stamp lf)
-                                (declare (ignore pid2))
-                                (when (/= g2 (or (asql-db-lock-gen db) 0))
-                                  (db-reload-from-disk db)))))
-                          (exec-statement-1 db stmt params))
-                     (when fast-sh-locked
-                       (asql.storage::os-flock lf asql.storage::+lock-un+))
-                     (when locked (db-release-lock db)))))
-               (setq sh-flock-failed t))))))
+         (let ((res (%exec-normal-sh-read db file-backed stmt params)))
+           (if (eq res *sh-flock-contention*)
+               (setq sh-flock-failed t)
+               (return-from exec-statement res))))))
     ;; Hot path B: non-file-backed active-transaction INSERT skips stmt-read-only-p/stmt-mutating-p.
     (when (and (null file-backed) (asql-db-tx-active db) (stmt-insert-p stmt))
       (when (asql-db-query-only db)
@@ -3046,30 +3127,10 @@ without releasing the lock in between."
                    (or (not (and (boundp '*tx-lock-states*)
                                  (> (hash-table-count (symbol-value '*tx-lock-states*)) 0)))
                        (null (funcall 'tx-lock-level db))))
-          (let ((lf (asql-db-lock-file db)))
-            (if (asql.storage::os-flock
-                 lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
-                (let ((fast-sh-locked t)
-                      (locked nil))
-                  (return-from exec-statement
-                    (unwind-protect
-                         (progn
-                           (multiple-value-bind (g pid) (db-read-lock-stamp lf)
-                             (declare (ignore pid))
-                             (unless (= g (or (asql-db-lock-gen db) 0))
-                               (setq fast-sh-locked nil)
-                               (asql.storage::os-flock lf asql.storage::+lock-un+)
-                               (db-acquire-lock db)
-                               (setq locked t)
-                               (multiple-value-bind (g2 pid2) (db-read-lock-stamp lf)
-                                 (declare (ignore pid2))
-                                 (when (/= g2 (or (asql-db-lock-gen db) 0))
-                                   (db-reload-from-disk db)))))
-                           (exec-statement-1 db stmt params))
-                      (when fast-sh-locked
-                        (asql.storage::os-flock lf asql.storage::+lock-un+))
-                      (when locked (db-release-lock db)))))
-                (setq sh-flock-failed t))))
+          (let ((res (%exec-normal-sh-read db file-backed stmt params)))
+            (if (eq res *sh-flock-contention*)
+                (setq sh-flock-failed t)
+                (return-from exec-statement res))))
       (let* ((is-pragma (stmt-pragma-p stmt))
              (pname (if is-pragma (pragma-base-name stmt) ""))
              (is-busy-pragma (and is-pragma (string= pname "busy_timeout")))
