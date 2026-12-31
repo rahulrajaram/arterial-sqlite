@@ -702,12 +702,12 @@ A statement ends at \";\" or at end of input; anything else is a syntax error."
       (do ()
           (done (nreverse stmts))
         (asql.sql::skip-semicolons)
-        (if (eof-p (asql.sql::peek))
+        (if (asql.sql::eof-now-p)
             (setq done t)
             (progn
               (push (asql.sql::parse-statement) stmts)
-              (unless (or (eof-p (asql.sql::peek))
-                          (punct-p (asql.sql::peek) ";"))
+              (unless (or (asql.sql::eof-now-p)
+                          (asql.sql::cpunct-at-p 0 asql.sql::*p-semi*))
                 (asql.sql::syntax-err "expected \";\" or end of input"))))))))
 
 (defun parse-sql-text-cached (db sql)
@@ -731,11 +731,12 @@ The returned statement list is shared and must be treated as read-only."
 (defun execute-sql (db sql &optional params)
   "Execute SQL text (one or more statements); return the last statement's result."
   (let ((stmts (parse-sql-text-cached db sql)))
-    (if (null stmts)
-        (make-exec-result :command-p t :tag "")
-        (let ((res nil))
-          (dolist (s stmts res)
-            (setq res (exec-statement-safe db s params)))))))
+    (cond
+      ((null stmts) (make-exec-result :command-p t :tag ""))
+      ((null (cdr stmts)) (exec-statement-safe db (car stmts) params))
+      (t (let ((res nil))
+           (dolist (s stmts res)
+             (setq res (exec-statement-safe db s params))))))))
 
 (defun execute-sql-multi (db sql &optional params)
   "Execute SQL text; return the list of per-statement results."
