@@ -41,13 +41,15 @@
 WORD must be lowercase; :ident tokens emitted by the lexer are already lowercased."
   (and (token-p tok)
        (eq (token-kind tok) :ident)
-       (string= (token-val tok) word)))
+       (let ((v (token-val tok)))
+         (or (eq v word) (string= v word)))))
 
 (defun punct-p (tok str)
   "True when TOK is the punctuation token STR."
   (and (token-p tok)
        (eq (token-kind tok) :punct)
-       (string= (token-val tok) str)))
+       (let ((v (token-val tok)))
+         (or (eq v str) (string= v str)))))
 
 (defun eof-p (tok)
   (and (token-p tok) (eq (token-kind tok) :eof)))
@@ -91,8 +93,39 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
     s))
 
 ;;;; ---------------------------------------------------------------------------
-;;;; Tokenizer
+;;;; Lookup tables (char classes, powers of 10, canonical keywords, punct)
 ;;;; ---------------------------------------------------------------------------
+
+;; 0=other, 1=ws, 2=lower/_, 3=upper, 4=digit, 5=$
+(defparameter *char-class-table*
+  (let ((tbl (make-array 128 :initial-element 0)))
+    (dolist (code '(32 9 10 12 13))
+      (setf (svref tbl code) 1))
+    (do ((code 97 (1+ code))) ((> code 122))
+      (setf (svref tbl code) 2))
+    (setf (svref tbl 95) 2)
+    (do ((code 65 (1+ code))) ((> code 90))
+      (setf (svref tbl code) 3))
+    (do ((code 48 (1+ code))) ((> code 57))
+      (setf (svref tbl code) 4))
+    (setf (svref tbl 36) 5)
+    tbl))
+
+(defparameter *single-char-lower*
+  (let ((tbl (make-array 128 :initial-element nil)))
+    (do ((code 97 (1+ code))) ((> code 122))
+      (let ((s (string (code-char code))))
+        (setf (svref tbl code) s)
+        (setf (svref tbl (- code 32)) s)))
+    (setf (svref tbl 95) "_")
+    tbl))
+
+(defparameter *pow10-table*
+  (let ((tbl (make-array 16 :initial-element 1.0d0))
+        (acc 1.0d0))
+    (dotimes (i 16 tbl)
+      (setf (svref tbl i) acc)
+      (setq acc (* acc 10.0d0)))))
 
 (defparameter *punct-table*
   (let ((tbl (make-array 128 :initial-element nil)))
@@ -100,37 +133,237 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
                  (#\* . "*") (#\+ . "+") (#\- . "-") (#\/ . "/") (#\% . "%")
                  (#\= . "=") (#\< . "<") (#\> . ">") (#\& . "&") (#\| . "|")
                  (#\~ . "~")))
-      (setf (aref tbl (char-code (car p))) (cdr p)))
+      (setf (svref tbl (char-code (car p))) (cdr p)))
     tbl))
 
-(defun %ascii-digit-p (code)
-  (and (>= code 48) (<= code 57)))
+(defparameter *infix-cmp-info*    (cons :cmp 40))
+(defparameter *infix-add-info*    (cons :add 60))
+(defparameter *infix-mul-info*    (cons :mul 70))
+(defparameter *infix-concat-info* (cons :concat 80))
+(defparameter *infix-arrow-info*  (cons :json-arrow 80))
+(defparameter *infix-arrow2-info* (cons :json-arrow2 80))
+(defparameter *infix-shift-info*  (cons :shift 55))
 
-(defun %ascii-upper-p (code)
-  (and (>= code 65) (<= code 90)))
+(defparameter *punct-infix-table*
+  (let ((tbl (make-array 128 :initial-element nil)))
+    (dolist (ch '(#\= #\< #\>))
+      (setf (svref tbl (char-code ch)) *infix-cmp-info*))
+    (dolist (ch '(#\+ #\-))
+      (setf (svref tbl (char-code ch)) *infix-add-info*))
+    (dolist (ch '(#\* #\/ #\%))
+      (setf (svref tbl (char-code ch)) *infix-mul-info*))
+    tbl))
 
-(defun %ascii-lower-p (code)
-  (and (>= code 97) (<= code 122)))
+(defparameter *p-lparen*  (svref *punct-table* (char-code #\()))
+(defparameter *p-rparen*  (svref *punct-table* (char-code #\))))
+(defparameter *p-comma*   (svref *punct-table* (char-code #\,)))
+(defparameter *p-semi*    (svref *punct-table* (char-code #\;)))
+(defparameter *p-dot*     (svref *punct-table* (char-code #\.)))
+(defparameter *p-star*    (svref *punct-table* (char-code #\*)))
+(defparameter *p-plus*    (svref *punct-table* (char-code #\+)))
+(defparameter *p-minus*   (svref *punct-table* (char-code #\-)))
+(defparameter *p-slash*   (svref *punct-table* (char-code #\/)))
+(defparameter *p-pct*     (svref *punct-table* (char-code #\%)))
+(defparameter *p-eq*      (svref *punct-table* (char-code #\=)))
+(defparameter *p-lt*      (svref *punct-table* (char-code #\<)))
+(defparameter *p-gt*      (svref *punct-table* (char-code #\>)))
+(defparameter *p-concat*  "||")
+(defparameter *p-le*      "<=")
+(defparameter *p-ge*      ">=")
+(defparameter *p-ne*      "<>")
+(defparameter *p-bang-eq* "!=")
+(defparameter *p-lshift*  "<<")
+(defparameter *p-rshift*  ">>")
+(defparameter *p-arrow*   "->")
+(defparameter *p-arrow2*  "->>")
 
-(defun %ascii-ident-start-p (code)
-  (or (%ascii-lower-p code) (%ascii-upper-p code) (= code 95) (>= code 128)))
+;; Canonical keyword entry shared between lexer and parser for O(1) eq dispatch
+;; and zero-alloc keyword scanning.
+(defstruct (kw-entry
+            (:constructor make-kw-entry
+                (str sym reserved-p prefix-tag infix-info not-infix-info stmt-tag no-alias-p)))
+  str
+  sym
+  reserved-p
+  prefix-tag
+  infix-info
+  not-infix-info
+  stmt-tag
+  no-alias-p)
 
-(defun %ascii-ident-char-p (code)
-  (or (%ascii-lower-p code) (%ascii-upper-p code) (%ascii-digit-p code)
-      (= code 95) (= code 36) (>= code 128)))
+(defparameter *kw-max-len* 18)
+
+(defparameter *infix-or-info*      (cons :or 10))
+(defparameter *infix-and-info*     (cons :and 20))
+(defparameter *infix-is-info*      (cons :is 40))
+(defparameter *infix-in-info*      (cons :in 40))
+(defparameter *infix-like-info*    (cons :like 40))
+(defparameter *infix-glob-info*    (cons :glob 40))
+(defparameter *infix-match-info*   (cons :match 40))
+(defparameter *infix-between-info* (cons :between 40))
+(defparameter *infix-collate-info* (cons :collate 95))
+(defparameter *infix-notnull-info* (cons :notnull 40))
+(defparameter *infix-isnull-info*  (cons :isnull 40))
+
+(defparameter *not-infix-in-info*      (cons :not-in 40))
+(defparameter *not-infix-like-info*    (cons :not-like 40))
+(defparameter *not-infix-glob-info*    (cons :not-glob 40))
+(defparameter *not-infix-between-info* (cons :not-between 40))
+(defparameter *not-infix-null-info*    (cons :not-null 40))
+
+(defparameter *kw-extra-words*
+  '("returning" "conflict" "partition" "rows" "range" "groups" "row" "current"
+    "preceding" "following" "unbounded" "exclude" "no" "others" "ties" "window"
+    "over" "filter" "temp" "temporary" "strict" "without" "rowid" "before" "after"
+    "instead" "of" "for" "each" "statement" "trigger" "abort" "fail" "ignore"
+    "replace" "nothing" "do" "cascade" "restrict" "action" "generated" "always"
+    "stored" "virtual" "deferrable" "initially" "deferred" "immediate" "exclusive"
+    "foreign" "indexed" "recursive" "materialized" "explain" "query" "plan"
+    "vacuum" "reindex" "analyze" "attach" "detach" "database" "show" "reset"
+    "session" "local" "add" "column" "rename" "alter" "pragma" "with" "match"
+    "notnull" "isnull" "raise" "current_date" "current_time" "current_timestamp"
+    "truncate" "grant" "revoke" "merge" "call" "prepare" "execute" "deallocate"
+    "copy" "listen" "notify" "bigint" "smallint" "tinyint" "int2" "int4" "int8"
+    "bool" "decimal" "character" "clob" "string" "bytea" "unindexed" "using"
+    "binary" "nocase" "rtrim"))
+
+(defparameter *kw-canon-map*
+  (let ((map (make-hash-table :test 'equal))
+        (prefix-overrides '(("not" . :not) ("exists" . :exists) ("case" . :case)
+                            ("cast" . :cast) ("raise" . :raise) ("char" . :char)
+                            ("null" . :null) ("true" . :true) ("false" . :false)
+                            ("natural" . :natural)))
+        (infix-map `(("or" . ,*infix-or-info*)
+                     ("and" . ,*infix-and-info*)
+                     ("is" . ,*infix-is-info*)
+                     ("in" . ,*infix-in-info*)
+                     ("like" . ,*infix-like-info*)
+                     ("glob" . ,*infix-glob-info*)
+                     ("match" . ,*infix-match-info*)
+                     ("between" . ,*infix-between-info*)
+                     ("collate" . ,*infix-collate-info*)
+                     ("notnull" . ,*infix-notnull-info*)
+                     ("isnull" . ,*infix-isnull-info*)
+                     ("not" . :not)))
+        (not-infix-map `(("in" . ,*not-infix-in-info*)
+                         ("like" . ,*not-infix-like-info*)
+                         ("glob" . ,*not-infix-glob-info*)
+                         ("between" . ,*not-infix-between-info*)
+                         ("null" . ,*not-infix-null-info*)))
+        (stmt-map '(("select" . :select) ("with" . :with) ("values" . :values)
+                    ("pragma" . :pragma) ("insert" . :insert) ("replace" . :insert)
+                    ("update" . :update) ("delete" . :delete) ("create" . :create)
+                    ("alter" . :alter) ("drop" . :drop) ("set" . :set)
+                    ("show" . :show) ("reset" . :reset) ("explain" . :explain)
+                    ("vacuum" . :vacuum) ("reindex" . :reindex) ("analyze" . :analyze)
+                    ("attach" . :attach) ("detach" . :detach) ("begin" . :tx)
+                    ("commit" . :tx) ("rollback" . :tx) ("savepoint" . :tx)
+                    ("release" . :tx)
+                    ("truncate" . :unsupported) ("grant" . :unsupported)
+                    ("revoke" . :unsupported) ("merge" . :unsupported)
+                    ("call" . :unsupported) ("prepare" . :unsupported)
+                    ("execute" . :unsupported) ("deallocate" . :unsupported)
+                    ("copy" . :unsupported) ("do" . :unsupported)
+                    ("listen" . :unsupported) ("notify" . :unsupported)))
+        (no-alias '("returning" "conflict"))
+        (all-words nil))
+    (maphash (lambda (k v)
+               (declare (ignore v))
+               (push k all-words))
+             *sql-keywords*)
+    (dolist (w *kw-extra-words*)
+      (unless (member w all-words :test #'string=)
+        (push w all-words)))
+    (dolist (w all-words)
+      (let* ((res (and (gethash w *sql-keywords*) t))
+             (ptag (let ((p (assoc w prefix-overrides :test #'string=)))
+                     (if p (cdr p) (if res :reserved nil))))
+             (iinfo (let ((p (assoc w infix-map :test #'string=)))
+                      (if p (cdr p) nil)))
+             (niinfo (let ((p (assoc w not-infix-map :test #'string=)))
+                       (if p (cdr p) nil)))
+             (stag (let ((p (assoc w stmt-map :test #'string=)))
+                     (if p (cdr p) nil)))
+             (noa (and (member w no-alias :test #'string=) t))
+             (sym (intern (string-upcase w) :keyword)))
+        (setf (gethash w map)
+              (make-kw-entry w sym res ptag iinfo niinfo stag noa))))
+    map))
+
+;; 2-level table: first-char-code (0..127) -> length-vec (0..*kw-max-len*)
+;; Each slot is NIL, a single KW-ENTRY, or a list of KW-ENTRYs.
+(defparameter *kw-slice-table*
+  (let ((top (make-array 128 :initial-element nil)))
+    (maphash (lambda (w entry)
+               (declare (ignore w))
+               (let* ((s (kw-entry-str entry))
+                      (len (length s))
+                      (c0 (char-code (char s 0))))
+                 (when (and (< c0 128) (<= len *kw-max-len*))
+                   (let ((ltbl (svref top c0)))
+                     (unless ltbl
+                       (setq ltbl (make-array (1+ *kw-max-len*) :initial-element nil))
+                       (setf (svref top c0) ltbl))
+                     (let ((cur (svref ltbl len)))
+                       (cond ((null cur) (setf (svref ltbl len) entry))
+                             ((kw-entry-p cur) (setf (svref ltbl len) (list entry cur)))
+                             (t (setf (svref ltbl len) (cons entry cur)))))))))
+             *kw-canon-map*)
+    top))
+
+(defun %kw-slice-match-p (sql start len str)
+  (do ((j 1 (1+ j)))
+      ((>= j len) t)
+    (let ((sc (char-code (char sql (+ start j))))
+          (kc (char-code (char str j))))
+      (unless (or (= sc kc) (and (>= sc 65) (<= sc 90) (= (+ sc 32) kc)))
+        (return nil)))))
+
+(defun %lookup-kw-slice (sql start end c0)
+  "Look up SQL[START..END) case-insensitively in *KW-SLICE-TABLE*.
+C0 is (CHAR-CODE (CHAR SQL START)). Returns KW-ENTRY or NIL."
+  (let ((len (- end start)))
+    (when (and (>= len 2) (<= len *kw-max-len*) (< c0 128))
+      (let ((lc0 (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0)))
+        (let ((ltbl (svref *kw-slice-table* lc0)))
+          (when ltbl
+            (let ((slot (svref ltbl len)))
+              (when slot
+                (if (kw-entry-p slot)
+                    (when (%kw-slice-match-p sql start len (kw-entry-str slot))
+                      slot)
+                    (dolist (e slot nil)
+                      (when (%kw-slice-match-p sql start len (kw-entry-str e))
+                        (return e))))))))))))
+
+(defun %kw-entry-for (word)
+  (gethash word *kw-canon-map*))
+
+(defun %kw-sym-for (word)
+  (let ((e (gethash word *kw-canon-map*)))
+    (if e (kw-entry-sym e) nil)))
 
 (defun %downcase-slice (sql start end has-upper)
-  (if (not has-upper)
-      (subseq sql start end)
-      (let* ((len (- end start))
-             (out (make-string len)))
-        (dotimes (k len out)
-          (let* ((ch (char sql (+ start k)))
-                 (code (char-code ch)))
-            (setf (char out k)
-                  (cond ((and (>= code 65) (<= code 90)) (code-char (+ code 32)))
-                        ((>= code 128) (char-downcase ch))
-                        (t ch))))))))
+  (let ((len (- end start)))
+    (if (= len 1)
+        (let ((c0 (char-code (char sql start))))
+          (if (and (< c0 128) (svref *single-char-lower* c0))
+              (svref *single-char-lower* c0)
+              (if has-upper
+                  (string (char-downcase (char sql start)))
+                  (subseq sql start end))))
+        (if (not has-upper)
+            (let ((out (make-string len)))
+              (dotimes (k len out)
+                (setf (char out k) (char sql (+ start k)))))
+            (let ((out (make-string len)))
+              (dotimes (k len out)
+                (let* ((ch (char sql (+ start k)))
+                       (code (char-code ch)))
+                  (setf (char out k)
+                        (cond ((and (>= code 65) (<= code 90)) (code-char (+ code 32)))
+                              ((>= code 128) (char-downcase ch))
+                              (t ch))))))))))
 
 (defun %scan-sql-string (sql start n)
   "Scan a single-quoted SQL string starting at the opening quote at START.
@@ -160,7 +393,11 @@ Returns (values STRING NEXT-INDEX)."
                           (progn (vector-push-extend #\' buf) (incf i 2))
                           (return-from %scan-sql-string (values (vec-to-string buf) (1+ i))))
                       (progn (vector-push-extend ch buf) (incf i))))))
-            (return-from %scan-sql-string (values (subseq sql cstart i) (1+ i)))))
+            (let* ((slen (- i cstart))
+                   (out (make-string slen)))
+              (dotimes (k slen)
+                (setf (char out k) (char sql (+ cstart k))))
+              (return-from %scan-sql-string (values out (1+ i))))))
       (incf i))))
 
 (defun %scan-delimited-ident (sql start n close doubling)
@@ -197,50 +434,100 @@ Returns (values STRING NEXT-INDEX)."
                (return-from %scan-delimited-ident
                  (values (%downcase-slice sql cstart i has-upper) (1+ i)))))
           (t
-           (when (or (%ascii-upper-p code) (>= code 128))
+           (when (or (and (>= code 65) (<= code 90)) (>= code 128))
              (setq has-upper t))
            (incf i)))))))
 
-(defun %grow-token-vec (buf len)
+(defun %grow-vec (buf len)
   (let* ((ncap (* (length buf) 2))
          (nbuf (make-array ncap)))
     (replace nbuf buf :end1 len :end2 len)
     nbuf))
 
-(defun tokenize-vec (sql)
-  "Lex SQL into a fresh simple-vector of TOKEN structs terminated by a :eof token."
+(defun %parse-float-fallback (sql start i)
+  (let ((text (subseq sql start i)))
+    (let ((*read-default-float-format* 'double-float))
+      (handler-case (float (read-from-string text) 1.0d0)
+        (error ()
+          (error 'sql-syntax-error
+                 :message (format nil "malformed numeric literal ~A (at offset ~D)" text start)))))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Reusable parallel-array token stream (zero token-struct alloc for parser)
+;;;; ---------------------------------------------------------------------------
+
+(defstruct tokstream
+  (kinds (make-array 64))
+  (vals  (make-array 64))
+  (poss  (make-array 64))
+  (kws   (make-array 64))
+  (len   0)
+  (pos   0)
+  (sql   ""))
+
+(defvar *tokstream-pool*
+  (let ((p (make-array 4)))
+    (dotimes (i 4 p)
+      (setf (svref p i) (make-tokstream)))))
+
+(defvar *tokstream-depth* 0)
+
+(defun %grow-tokstream (ts len)
+  (setf (tokstream-kinds ts) (%grow-vec (tokstream-kinds ts) len)
+        (tokstream-vals ts)  (%grow-vec (tokstream-vals ts) len)
+        (tokstream-poss ts)  (%grow-vec (tokstream-poss ts) len)
+        (tokstream-kws ts)   (%grow-vec (tokstream-kws ts) len)))
+
+(defun tokenize-into-stream (sql ts)
+  "Lex SQL into reusable parallel arrays of TOKSTREAM TS.
+Returns TS with LEN/POS/SQL initialized."
   (check-type sql string)
   (let* ((i 0)
          (n (length sql))
+         (ctbl *char-class-table*)
          (ptbl *punct-table*)
-         (cap (max 16 (1+ (ash n -1))))
-         (buf (make-array cap))
+         (pitbl *punct-infix-table*)
+         (p10 *pow10-table*)
+         (schar1 *single-char-lower*)
+         (kinds (tokstream-kinds ts))
+         (vals  (tokstream-vals ts))
+         (poss  (tokstream-poss ts))
+         (kws   (tokstream-kws ts))
+         (cap (length kinds))
          (len 0))
-    (macrolet ((emit (tok)
+    (macrolet ((emit (k v p kw)
                  `(progn
                     (when (= len cap)
-                      (setq buf (%grow-token-vec buf len)
-                            cap (length buf)))
-                    (setf (svref buf len) ,tok)
+                      (%grow-tokstream ts len)
+                      (setq kinds (tokstream-kinds ts)
+                            vals  (tokstream-vals ts)
+                            poss  (tokstream-poss ts)
+                            kws   (tokstream-kws ts)
+                            cap   (length kinds)))
+                    (setf (svref kinds len) ,k
+                          (svref vals len) ,v
+                          (svref poss len) ,p
+                          (svref kws len) ,kw)
                     (incf len))))
       (loop while (< i n) do
         (let* ((c (char sql i))
-               (code (char-code c)))
+               (code (char-code c))
+               (cls (if (< code 128) (svref ctbl code) 3)))
           (cond
-            ;; Fast whitespace check (space=32, tab=9, nl=10, ff=12, cr=13)
-            ((or (= code 32) (= code 9) (= code 10) (= code 13) (= code 12))
+            ;; Whitespace (cls=1)
+            ((= cls 1)
              (incf i))
-            ;; Identifiers / keywords (most frequent token class)
-            ((%ascii-ident-start-p code)
+            ;; Identifiers / keywords (cls=2 lower/_, cls=3 upper/non-ascii)
+            ((or (= cls 2) (= cls 3))
              (let ((start i)
-                   (has-upper (or (%ascii-upper-p code) (>= code 128))))
+                   (has-upper (= cls 3)))
                (incf i)
                (loop while (< i n) do
-                 (let ((k (char-code (char sql i))))
-                   (if (%ascii-ident-char-p k)
+                 (let* ((k (char-code (char sql i)))
+                        (kcls (if (< k 128) (svref ctbl k) 3)))
+                   (if (>= kcls 2)
                        (progn
-                         (when (or (%ascii-upper-p k) (>= k 128))
-                           (setq has-upper t))
+                         (when (= kcls 3) (setq has-upper t))
                          (incf i))
                        (return))))
                (if (and (= (- i start) 1)
@@ -250,11 +537,22 @@ Returns (values STRING NEXT-INDEX)."
                    ;; blob literal X'deadbeef'
                    (multiple-value-bind (s next) (%scan-sql-string sql i n)
                      (setq i next)
-                     (emit (make-token :blob (hex-to-bytes s) i)))
-                   (emit (make-token :ident (%downcase-slice sql start i has-upper) i)))))
-            ;; Numbers (fast fixnum accumulator for <=15-digit integers)
-            ((or (%ascii-digit-p code)
-                 (and (= code 46) (< (1+ i) n) (%ascii-digit-p (char-code (char sql (1+ i))))))
+                     (emit :blob (hex-to-bytes s) i nil))
+                   (let ((wlen (- i start)))
+                     (if (= wlen 1)
+                         (let ((s1 (and (< code 128) (svref schar1 code))))
+                           (emit :ident
+                                 (or s1 (%downcase-slice sql start i has-upper))
+                                 i nil))
+                         (let ((ke (%lookup-kw-slice sql start i code)))
+                           (if ke
+                               (emit :ident (kw-entry-str ke) i ke)
+                               (emit :ident (%downcase-slice sql start i has-upper) i nil))))))))
+            ;; Numbers (cls=4 digit, or '.' followed by digit)
+            ((or (= cls 4)
+                 (and (= code 46) (< (1+ i) n)
+                      (let ((c1 (char-code (char sql (1+ i)))))
+                        (and (>= c1 48) (<= c1 57)))))
              (let ((start i))
                (if (and (= code 48) (< (1+ i) n)
                         (let ((c1 (char-code (char sql (1+ i))))) (or (= c1 120) (= c1 88))))
@@ -265,13 +563,15 @@ Returns (values STRING NEXT-INDEX)."
                        (when (= hs i)
                          (error 'sql-syntax-error
                                 :message (format nil "malformed hexadecimal literal (at offset ~D)" i)))
-                       (emit (make-token :int (parse-integer (subseq sql hs i) :radix 16) i))))
+                       (emit :int (parse-integer (subseq sql hs i) :radix 16) i nil)))
                    (let ((is-float nil)
+                         (has-exp nil)
                          (acc 0)
-                         (ndig 0))
+                         (ndig 0)
+                         (frac-len 0))
                      (loop while (< i n) do
                        (let ((k (char-code (char sql i))))
-                         (if (%ascii-digit-p k)
+                         (if (and (>= k 48) (<= k 57))
                              (progn
                                (when (< ndig 15)
                                  (setq acc (+ (* acc 10) (- k 48))))
@@ -281,68 +581,96 @@ Returns (values STRING NEXT-INDEX)."
                      (when (and (< i n) (char= (char sql i) #\.))
                        (setq is-float t)
                        (incf i)
-                       (loop while (and (< i n) (%ascii-digit-p (char-code (char sql i)))) do (incf i)))
+                       (loop while (< i n) do
+                         (let ((k (char-code (char sql i))))
+                           (if (and (>= k 48) (<= k 57))
+                               (progn
+                                 (when (< ndig 15)
+                                   (setq acc (+ (* acc 10) (- k 48)))
+                                   (incf frac-len))
+                                 (incf ndig)
+                                 (incf i))
+                               (return)))))
                      (when (and (< i n) (let ((ch (char sql i))) (or (char= ch #\e) (char= ch #\E))))
                        (let ((save i))
                          (incf i)
                          (when (and (< i n) (let ((ch (char sql i))) (or (char= ch #\+) (char= ch #\-))))
                            (incf i))
-                         (if (and (< i n) (%ascii-digit-p (char-code (char sql i))))
+                         (if (and (< i n) (let ((k (char-code (char sql i)))) (and (>= k 48) (<= k 57))))
                              (progn
-                               (setq is-float t)
-                               (loop while (and (< i n) (%ascii-digit-p (char-code (char sql i)))) do (incf i)))
+                               (setq is-float t has-exp t)
+                               (loop while (and (< i n)
+                                                (let ((k (char-code (char sql i))))
+                                                  (and (>= k 48) (<= k 57))))
+                                     do (incf i)))
                              (setq i save))))
                      (cond
+                       ((and is-float (not has-exp) (<= ndig 15))
+                        (emit :float
+                              (if (= frac-len 0)
+                                  (float acc 1.0d0)
+                                  (/ (float acc 1.0d0) (svref p10 frac-len)))
+                              i nil))
                        (is-float
-                        (let ((text (subseq sql start i)))
-                          (emit (make-token
-                                 :float
-                                 (let ((*read-default-float-format* 'double-float))
-                                   (handler-case (float (read-from-string text) 1.0d0)
-                                     (error ()
-                                       (error 'sql-syntax-error
-                                              :message (format nil "malformed numeric literal ~A (at offset ~D)" text start)))))
-                                 i))))
+                        (emit :float (%parse-float-fallback sql start i) i nil))
                        ((<= ndig 15)
-                        (emit (make-token :int acc i)))
+                        (emit :int acc i nil))
                        (t
-                        (emit (make-token :int (parse-integer (subseq sql start i)) i))))))))
-            ;; Single-quoted string
+                        (emit :int (parse-integer (subseq sql start i)) i nil)))))))
+            ;; Single-quoted string (fast inline scan for unescaped strings)
             ((= code 39)
-             (multiple-value-bind (s next) (%scan-sql-string sql i n)
-               (setq i next)
-               (emit (make-token :str s i))))
+             (let ((cstart (1+ i))
+                   (j (1+ i)))
+               (loop
+                 (when (>= j n)
+                   (error 'sql-syntax-error
+                          :message (format nil "unterminated string literal (at offset ~D)" j)))
+                 (when (char= (char sql j) #\')
+                   (if (and (< (1+ j) n) (char= (char sql (1+ j)) #\'))
+                       (multiple-value-bind (s next) (%scan-sql-string sql i n)
+                         (setq i next)
+                         (emit :str s i nil)
+                         (return))
+                       (let* ((slen (- j cstart))
+                              (out (make-string slen)))
+                         (dotimes (k slen)
+                           (setf (char out k) (char sql (+ cstart k))))
+                         (setq i (1+ j))
+                         (emit :str out i nil)
+                         (return))))
+                 (incf j))))
             ;; Quoted identifiers
             ((= code 34)
              (multiple-value-bind (s next) (%scan-delimited-ident sql i n #\" t)
                (setq i next)
-               (emit (make-token :qident s i))))
+               (emit :qident s i nil)))
             ((= code 96)
              (multiple-value-bind (s next) (%scan-delimited-ident sql i n #\` t)
                (setq i next)
-               (emit (make-token :qident s i))))
+               (emit :qident s i nil)))
             ((= code 91)
              (multiple-value-bind (s next) (%scan-delimited-ident sql i n #\] nil)
                (setq i next)
-               (emit (make-token :qident s i))))
+               (emit :qident s i nil)))
             ;; Parameters
             ((= code 63)
              (incf i)
-             (emit (make-token :param nil i)))
-            ((and (= code 36) (< (1+ i) n) (%ascii-digit-p (char-code (char sql (1+ i)))))
+             (emit :param nil i nil))
+            ((and (= cls 5) (< (1+ i) n)
+                  (let ((c1 (char-code (char sql (1+ i))))) (and (>= c1 48) (<= c1 57))))
              (let ((acc 0)
                    (ndig 0))
                (incf i)
                (let ((ds i))
                  (loop while (< i n) do
                    (let ((k (char-code (char sql i))))
-                     (if (%ascii-digit-p k)
+                     (if (and (>= k 48) (<= k 57))
                          (progn
                            (when (< ndig 15) (setq acc (+ (* acc 10) (- k 48))))
                            (incf ndig)
                            (incf i))
                          (return))))
-                 (emit (make-token :param (if (<= ndig 15) acc (parse-integer (subseq sql ds i))) i)))))
+                 (emit :param (if (<= ndig 15) acc (parse-integer (subseq sql ds i))) i nil))))
             ;; -- line comment
             ((and (= code 45) (< (1+ i) n) (char= (char sql (1+ i)) #\-))
              (incf i 2)
@@ -360,45 +688,68 @@ Returns (values STRING NEXT-INDEX)."
                      (incf i)))))
             ;; Two-character operators and single-character punctuation (zero alloc!)
             (t
-             (let ((c1 (if (< (1+ i) n) (char sql (1+ i)) nil))
-                   (two nil))
-               (when c1
-                 (cond
-                   ((and (= code 124) (char= c1 #\|)) (setq two "||"))
-                   ((and (= code 60)  (char= c1 #\=)) (setq two "<="))
-                   ((and (= code 62)  (char= c1 #\=)) (setq two ">="))
-                   ((and (= code 60)  (char= c1 #\>)) (setq two "<>"))
-                   ((and (= code 33)  (char= c1 #\=)) (setq two "!="))
-                   ((and (= code 61)  (char= c1 #\=)) (setq two "="))
-                   ((and (= code 60)  (char= c1 #\<)) (setq two "<<"))
-                   ((and (= code 62)  (char= c1 #\>)) (setq two ">>"))
-                   ((and (= code 45)  (char= c1 #\>))
-                    (if (and (< (+ i 2) n) (char= (char sql (+ i 2)) #\>))
-                        (progn
-                          (incf i 3)
-                          (emit (make-token :punct "->>" i))
-                          (setq two :emitted3))
-                        (setq two "->")))))
+             (let ((two nil)
+                   (two-inf nil))
+               (when (< (1+ i) n)
+                 (let ((c1 (char sql (1+ i))))
+                   (cond
+                     ((and (= code 124) (char= c1 #\|)) (setq two *p-concat* two-inf *infix-concat-info*))
+                     ((and (= code 60)  (char= c1 #\=)) (setq two *p-le* two-inf *infix-cmp-info*))
+                     ((and (= code 62)  (char= c1 #\=)) (setq two *p-ge* two-inf *infix-cmp-info*))
+                     ((and (= code 60)  (char= c1 #\>)) (setq two *p-ne* two-inf *infix-cmp-info*))
+                     ((and (= code 33)  (char= c1 #\=)) (setq two *p-bang-eq* two-inf *infix-cmp-info*))
+                     ((and (= code 61)  (char= c1 #\=)) (setq two *p-eq* two-inf *infix-cmp-info*))
+                     ((and (= code 60)  (char= c1 #\<)) (setq two *p-lshift* two-inf *infix-shift-info*))
+                     ((and (= code 62)  (char= c1 #\>)) (setq two *p-rshift* two-inf *infix-shift-info*))
+                     ((and (= code 45)  (char= c1 #\>))
+                      (if (and (< (+ i 2) n) (char= (char sql (+ i 2)) #\>))
+                          (progn
+                            (incf i 3)
+                            (emit :punct *p-arrow2* i *infix-arrow2-info*)
+                            (setq two :emitted3))
+                          (setq two *p-arrow* two-inf *infix-arrow-info*))))))
                (cond
                  ((eq two :emitted3) nil)
                  (two
                   (incf i 2)
-                  (emit (make-token :punct two i)))
-                 ((and (< code 128) (aref ptbl code))
+                  (emit :punct two i two-inf))
+                 ((and (< code 128) (svref ptbl code))
                   (incf i)
-                  (emit (make-token :punct (aref ptbl code) i)))
+                  (emit :punct (svref ptbl code) i (svref pitbl code)))
                  (t
                   (error 'sql-syntax-error
                          :message (format nil "unexpected character ~S (at offset ~D)" c i)))))))))
-      (emit (make-token :eof nil n))
-      (if (= len cap)
-          buf
-          (subseq buf 0 len)))))
+      (emit :eof nil n nil)
+      (setf (tokstream-len ts) len
+            (tokstream-pos ts) 0
+            (tokstream-sql ts) sql)
+      ts)))
+
+(defun tokenize-vec (sql)
+  "Lex SQL into a fresh simple-vector of TOKEN structs terminated by a :eof token."
+  (let* ((d *tokstream-depth*)
+         (ts (if (< d 4) (svref *tokstream-pool* d) (make-tokstream))))
+    (let ((*tokstream-depth* (1+ d)))
+      (tokenize-into-stream sql ts)
+      (let* ((len (tokstream-len ts))
+             (kinds (tokstream-kinds ts))
+             (vals (tokstream-vals ts))
+             (poss (tokstream-poss ts))
+             (out (make-array len)))
+        (dotimes (k len out)
+          (setf (svref out k)
+                (make-token (svref kinds k) (svref vals k) (svref poss k))))))))
 
 (defun tokenize (sql)
   "Lex SQL into a list of TOKEN structs terminated by a :eof token."
-  (let* ((vec (tokenize-vec sql))
-         (out nil))
-    (do ((k (1- (length vec)) (1- k)))
-        ((< k 0) out)
-      (push (aref vec k) out))))
+  (let* ((d *tokstream-depth*)
+         (ts (if (< d 4) (svref *tokstream-pool* d) (make-tokstream))))
+    (let ((*tokstream-depth* (1+ d)))
+      (tokenize-into-stream sql ts)
+      (let ((kinds (tokstream-kinds ts))
+            (vals (tokstream-vals ts))
+            (poss (tokstream-poss ts))
+            (out nil))
+        (do ((k (1- (tokstream-len ts)) (1- k)))
+            ((< k 0) out)
+          (push (make-token (svref kinds k) (svref vals k) (svref poss k)) out))))))
