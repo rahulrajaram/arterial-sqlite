@@ -1263,14 +1263,14 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
       (maphash (lambda (k v) (push (cons k v) out)) ht))
     (sort out #'string< :key #'car)))
 
-(defun %catalog-col-sql (ci)
+(defun %catalog-col-sql (ci &optional suppress-pk-p)
   "Reconstruct one column definition fragment for sqlite_schema.sql."
   (with-output-to-string (s)
     (write-string (colinfo-name ci) s)
     (when (and (colinfo-type-given ci) (colinfo-type ci) (> (length (colinfo-type ci)) 0))
       (write-char #\Space s)
       (write-string (colinfo-type ci) s))
-    (when (colinfo-primary-key ci)
+    (when (and (colinfo-primary-key ci) (not suppress-pk-p))
       (write-string " PRIMARY KEY" s)
       (when (colinfo-autoincrement ci)
         (write-string " AUTOINCREMENT" s)))
@@ -1293,9 +1293,15 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
 (defun %catalog-table-sql (name tbl)
   "Reconstruct CREATE TABLE SQL for sqlite_schema.sql."
   (let* ((cols (asql-table-columns tbl))
+         (pk-idxs (pk-column-indices tbl))
+         (multi-pk-p (> (length pk-idxs) 1))
          (parts nil))
     (dotimes (i (length cols))
-      (push (%catalog-col-sql (aref cols i)) parts))
+      (push (%catalog-col-sql (aref cols i) multi-pk-p) parts))
+    (when multi-pk-p
+      (push (format nil "PRIMARY KEY(~{~A~^, ~})"
+                    (mapcar (lambda (idx) (colinfo-name (aref cols idx))) pk-idxs))
+            parts))
     (dolist (uc (asql-table-uniques tbl))
       (push (format nil "UNIQUE(~{~A~^, ~})" uc) parts))
     (with-output-to-string (s)
@@ -1375,37 +1381,43 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                        (asql-db-btree-roots (attached-schema-db mode)))
                       (t nil))))
     ;; 1. Tables (regular + virtual)
-    (let ((has-autoinc (and auto-ht (> (hash-table-count auto-ht) 0))))
+    (let ((has-autoinc (and auto-ht (> (hash-table-count auto-ht) 0)))
+          (attached-p (attached-schema-p mode)))
       (dolist (pair (%catalog-sorted-entries tbl-ht))
         (let* ((k (car pair))
                (tbl (cdr pair))
                (bname (base-table-name k))
-               (ft (and fts-ht (or (gethash k fts-ht)
-                                   (gethash (string-downcase k) fts-ht)))))
+               (ft (and fts-ht
+                        (or (gethash k fts-ht)
+                            (gethash (string-downcase k) fts-ht)
+                            (and attached-p
+                                 (or (gethash bname fts-ht)
+                                     (gethash (string-downcase bname) fts-ht)))))))
           (multiple-value-bind (sc base) (db-schema-qualifier k)
             (declare (ignore base))
             (when (or (not (eq mode :main))
                       (null (db-normal-schema-name sc)))
               (if ft
                   (push (vector "table" bname bname 0 (%catalog-vtab-sql bname ft)) rows)
-                  (let ((rp (%sqlite-schema-rootpage layout k next-page)))
+                  (let ((rp (%sqlite-schema-rootpage
+                             layout (if attached-p bname k) next-page)))
                     (when (= rp next-page) (incf next-page))
                     (push (vector "table" bname bname rp (%catalog-table-sql bname tbl)) rows)
                     (when (table-autoincrement-colidx tbl)
                       (setq has-autoinc t))
-                    ;; Implicit sqlite_autoindex_<table>_<n> entries for UNIQUE / non-IPK PK
+                    ;; Implicit sqlite_autoindex_<table>_<n> entries for UNIQUE / non-IPK PK.
+                    ;; WITHOUT ROWID skips emitting the PK autoindex but still reserves its slot.
                     (let ((ai 0)
                           (cols (asql-table-columns tbl))
                           (pk-idxs (pk-column-indices tbl)))
-                      (when (and pk-idxs
-                                 (not (asql-table-without-rowid tbl))
-                                 (null (table-integer-pk-colidx tbl)))
+                      (when (and pk-idxs (null (table-integer-pk-colidx tbl)))
                         (incf ai)
-                        (let ((arp next-page))
-                          (incf next-page)
-                          (push (vector "index" (format nil "sqlite_autoindex_~A_~D" bname ai)
-                                        bname arp +sql-null+)
-                                rows)))
+                        (unless (asql-table-without-rowid tbl)
+                          (let ((arp next-page))
+                            (incf next-page)
+                            (push (vector "index" (format nil "sqlite_autoindex_~A_~D" bname ai)
+                                          bname arp +sql-null+)
+                                  rows))))
                       (dotimes (i (length cols))
                         (when (colinfo-unique (aref cols i))
                           (incf ai)
@@ -1450,15 +1462,29 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
         (push (vector "trigger" trname tname 0 (asql-trigger-body-text tr)) rows)))
     (nreverse rows)))
 
-(defun %sqlite-sequence-rows (db schema)
-  "Return 2-column vectors #(name seq) from DB's AUTOINCREMENT state."
-  (let* ((s (and schema (string-downcase schema)))
-         (ht (cond
-               ((and s (string= s "temp")) (asql-db-temp-autoinc db))
-               ((and s (or (string= s "main") (string= s "public"))) (db-main-autoinc db))
-               ((null s)
-                (if (and (asql-db-temp-autoinc db)
-                         (> (hash-table-count (asql-db-temp-autoinc db)) 0))
+(defun %schema-has-autoinc-table-p (tbl-ht)
+  "True when any table in hash table TBL-HT declares an AUTOINCREMENT column."
+  (when tbl-ht
+    (maphash (lambda (k tbl)
+               (declare (ignore k))
+               (when (table-autoincrement-colidx tbl)
+                 (return-from %schema-has-autoinc-table-p t)))
+             tbl-ht))
+  nil)
+
+(defun %sqlite-sequence-rows (db mode)
+  "Return 2-column vectors #(name seq) from DB's AUTOINCREMENT state for MODE
+(:MAIN, :TEMP, :UNQUAL, or an ATTACHED-SCHEMA struct)."
+  (let* ((ht (cond
+               ((eq mode :temp) (asql-db-temp-autoinc db))
+               ((eq mode :main) (db-main-autoinc db))
+               ((attached-schema-p mode)
+                (and (attached-schema-db mode)
+                     (db-main-autoinc (attached-schema-db mode))))
+               ((eq mode :unqual)
+                (if (or (and (asql-db-temp-autoinc db)
+                             (> (hash-table-count (asql-db-temp-autoinc db)) 0))
+                        (%schema-has-autoinc-table-p (asql-db-temp-tables db)))
                     (asql-db-temp-autoinc db)
                     (db-main-autoinc db)))
                (t nil)))
@@ -1495,45 +1521,48 @@ sqlite_temp_schema/sqlite_sequence/pragma_database_list, return
                  (%sqlite-schema-rows db :temp)
                  t)))
       ((string= lc "sqlite_sequence")
-       (when (or (null s) (string= s "main") (string= s "public") (string= s "temp"))
+       (let ((mode (cond
+                     ((null s) :unqual)
+                     ((or (string= s "main") (string= s "public")) :main)
+                     ((string= s "temp") :temp)
+                     (t (or (attached-schema db s)
+                            (error 'sql-runtime-error :code "HY000"
+                                   :message (format nil "unknown database ~A" schema)))))))
          (values (vector "name" "seq")
-                 (%sqlite-sequence-rows db s)
+                 (%sqlite-sequence-rows db mode)
                  t)))
       ((string= lc "pragma_database_list")
-       (when (or (null s) (string= s "main") (string= s "public"))
+       (when (or (null s) (string= s "main") (string= s "public") (string= s "temp"))
          (values (vector "seq" "name" "file")
                  (%pragma-database-list-rows db)
                  t)))
       (t (values nil nil nil)))))
 
-(defun %augment-table-with-rowid (tbl alias)
-  "Return an RSOURCE for TBL with missing rowid/_rowid_/oid aliases appended.
-Leaves WITHOUT ROWID tables and real columns named rowid/_rowid_/oid untouched."
-  (let ((orig-cols (table-col-name-vec tbl))
-        (rows (asql-table-rows tbl)))
+(defun %table-missing-rowid-aliases (orig-cols)
+  "Return the subset of (\"rowid\" \"_rowid_\" \"oid\") not present in ORIG-COLS."
+  (let ((extras nil))
+    (dolist (cand '("rowid" "_rowid_" "oid"))
+      (let ((exists nil))
+        (dotimes (i (length orig-cols))
+          (when (string-equal (aref orig-cols i) cand)
+            (setq exists t)
+            (return)))
+        (unless exists (push cand extras))))
+    (nreverse extras)))
+
+(defun %augment-col-names-with-rowid (tbl)
+  "Return augmented column-name vector for TBL with missing rowid/_rowid_/oid
+aliases appended (and registered in *IMPLICIT-ROWID-ORIG-COLS*), or the
+original vector when WITHOUT ROWID or when all three aliases are real columns."
+  (let ((orig-cols (table-col-name-vec tbl)))
     (when (asql-table-without-rowid tbl)
-      (return-from %augment-table-with-rowid
-        (make-rsource :groups (list (cons alias orig-cols))
-                      :rows (copy-list rows))))
-    (let ((extras nil))
-      (dolist (cand '("rowid" "_rowid_" "oid"))
-        (let ((exists nil))
-          (dotimes (i (length orig-cols))
-            (when (string-equal (aref orig-cols i) cand)
-              (setq exists t)
-              (return)))
-          (unless exists (push cand extras))))
-      (setq extras (nreverse extras))
+      (return-from %augment-col-names-with-rowid (values orig-cols nil)))
+    (let ((extras (%table-missing-rowid-aliases orig-cols)))
       (if (null extras)
-          (make-rsource :groups (list (cons alias orig-cols))
-                        :rows (copy-list rows))
+          (values orig-cols nil)
           (let* ((n-orig (length orig-cols))
-                 (n-extra (length extras))
-                 (n-total (+ n-orig n-extra))
-                 (aug-cols (make-array n-total))
-                 (ipk-idx (table-integer-pk-colidx tbl))
-                 (aug-rows nil)
-                 (idx 0))
+                 (n-total (+ n-orig (length extras)))
+                 (aug-cols (make-array n-total)))
             (dotimes (i n-orig) (setf (aref aug-cols i) (aref orig-cols i)))
             (let ((j n-orig))
               (dolist (ex extras)
@@ -1541,6 +1570,22 @@ Leaves WITHOUT ROWID tables and real columns named rowid/_rowid_/oid untouched."
                 (incf j)))
             (when *implicit-rowid-orig-cols*
               (setf (gethash aug-cols *implicit-rowid-orig-cols*) orig-cols))
+            (values aug-cols extras))))))
+
+(defun %augment-table-with-rowid (tbl alias)
+  "Return an RSOURCE for TBL with missing rowid/_rowid_/oid aliases appended.
+Leaves WITHOUT ROWID tables and real columns named rowid/_rowid_/oid untouched."
+  (let ((rows (asql-table-rows tbl)))
+    (multiple-value-bind (aug-cols extras) (%augment-col-names-with-rowid tbl)
+      (if (null extras)
+          (make-rsource :groups (list (cons alias aug-cols))
+                        :rows (copy-list rows))
+          (let* ((n-total (length aug-cols))
+                 (n-extra (length extras))
+                 (n-orig (- n-total n-extra))
+                 (ipk-idx (table-integer-pk-colidx tbl))
+                 (aug-rows nil)
+                 (idx 0))
             (dolist (r rows)
               (incf idx)
               (let ((rid (if (and ipk-idx (integerp (aref r ipk-idx)))
@@ -1553,17 +1598,23 @@ Leaves WITHOUT ROWID tables and real columns named rowid/_rowid_/oid untouched."
             (make-rsource :groups (list (cons alias aug-cols))
                           :rows (nreverse aug-rows)))))))
 
+(defun %strip-rowid-groups (groups)
+  "Return GROUPS with synthetic rowid alias vectors mapped back to originals."
+  (if (and *implicit-rowid-orig-cols*
+           (> (hash-table-count *implicit-rowid-orig-cols*) 0))
+      (mapcar (lambda (g)
+                (let ((orig (gethash (cdr g) *implicit-rowid-orig-cols*)))
+                  (if orig (cons (car g) orig) g)))
+              groups)
+      groups))
+
 (defun %strip-rowid-rsource (rs)
   "Return a shallow RSOURCE whose group name vectors strip synthetic rowid
 aliases (for NATURAL JOIN column matching)."
   (if (and *implicit-rowid-orig-cols*
            (> (hash-table-count *implicit-rowid-orig-cols*) 0))
-      (make-rsource
-       :groups (mapcar (lambda (g)
-                         (let ((orig (gethash (cdr g) *implicit-rowid-orig-cols*)))
-                           (if orig (cons (car g) orig) g)))
-                       (rsource-groups rs))
-       :rows (rsource-rows rs))
+      (make-rsource :groups (%strip-rowid-groups (rsource-groups rs))
+                    :rows (rsource-rows rs))
       rs))
 
 (defun build-from (ref db params outers)
@@ -1679,7 +1730,9 @@ aliases (for NATURAL JOIN column matching)."
                 ((eq kind :view)
                  (list (cons alias (coerce (prepare-view-cols db obj) 'vector))))
                 ((eq kind :table)
-                 (list (cons alias (table-col-name-vec obj))))
+                 (if *implicit-rowid-active*
+                     (list (cons alias (nth-value 0 (%augment-col-names-with-rowid obj))))
+                     (list (cons alias (table-col-name-vec obj)))))
                 (t (multiple-value-bind (ccols crows cfound)
                        (%catalog-virtual-source db schema name)
                      (declare (ignore crows))
@@ -1708,7 +1761,9 @@ aliases (for NATURAL JOIN column matching)."
             (on (asql.sql::join-ref-on ref))
             (using (asql.sql::join-ref-using ref))
             (natural (asql.sql::join-ref-natural ref)))
-       (when natural (setq using (prepare-natural-using l r)))
+       (when natural
+         (setq using (prepare-natural-using (%strip-rowid-groups l)
+                                            (%strip-rowid-groups r))))
        (when on (prepare-expr on (cons combined frames) env db))
        (when using
          (dolist (c using)
@@ -1721,6 +1776,18 @@ aliases (for NATURAL JOIN column matching)."
        combined))
     (t (error 'sql-unsupported-error
               :message (format nil "unsupported FROM item ~S" ref)))))
+
+(defvar *orig-prepare-query* (symbol-function 'prepare-query))
+(defvar *orig-prepare-star-names* (symbol-function 'prepare-star-names))
+
+(defun prepare-star-names (groups tbl)
+  (funcall *orig-prepare-star-names* (%strip-rowid-groups groups) tbl))
+
+(defun prepare-query (stmt db env frames)
+  (let* ((use-rowid (%stmt-uses-implicit-rowid-p stmt))
+         (*implicit-rowid-active* use-rowid)
+         (*implicit-rowid-orig-cols* (when use-rowid (make-hash-table :test 'eq))))
+    (funcall *orig-prepare-query* stmt db env frames)))
 
 ;;;; ===========================================================================
 ;;;; P1-ENGINE-DDL-FIXES: attached-schema hash init, expression/collation
