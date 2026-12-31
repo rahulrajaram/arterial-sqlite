@@ -236,9 +236,14 @@ PRIMARY KEY constraints, as (NAME UNIQUE ORIGIN) lists in report order."
   "Per-connection PRAGMA temp_store setting (0=DEFAULT, 2=MEMORY).
 Stored separately from ASQL-DB-SETTINGS so SHOW/RESET ALL cannot disturb it.")
 
+(defvar *pragma-synchronous* (make-hash-table :test 'eq)
+  "Per-connection PRAGMA synchronous setting (1=NORMAL, 2=FULL).
+Mirrored onto ASQL.WAL::WAL-SYNC-MODE for file-backed WAL databases.")
+
 (defun pragma-clear-db-state (db)
   "Drop per-connection extended PRAGMA state for DB."
   (remhash db *pragma-temp-store*)
+  (remhash db *pragma-synchronous*)
   (when (fboundp 'clear-db-tier-b-settings)
     (funcall 'clear-db-tier-b-settings db))
   (when (fboundp 'attach-clear-db-state)
@@ -717,15 +722,26 @@ engine can honour are accepted; anything else is refused loudly."
                                :rows (list (list (or (asql-db-cache-size db) -2000)))
                                :command-p nil :tag "PRAGMA")))
         ((string= name "synchronous")
-         (pragma-resolve-schema db schema)
-         (if value
-             (let ((sv (string-downcase (string-trim-ws value))))
-               (unless (member sv '("2" "full") :test #'string=)
-                 (error 'sql-unsupported-error
-                        :message (format nil "synchronous=~A is not supported (only FULL/2)" value)))
-               (make-exec-result :command-p t :tag "PRAGMA"))
-             (make-exec-result :columns '("synchronous")
-                               :rows '((2)) :command-p nil :tag "PRAGMA")))
+         (let* ((sc (pragma-resolve-schema db schema))
+                (wal (and (null sc) (asql-db-wal db))))
+           (if value
+               (let* ((sv (string-downcase (string-trim-ws value)))
+                      (mode (cond ((member sv '("2" "full") :test #'string=) 2)
+                                  ((member sv '("1" "normal") :test #'string=) 1)
+                                  (t (error 'sql-unsupported-error
+                                            :message (format nil "synchronous=~A is not supported (only FULL/2 or NORMAL/1)" value))))))
+                 (when (null sc)
+                   (setf (gethash db *pragma-synchronous*) mode)
+                   (when wal
+                     (setf (asql.wal::wal-sync-mode wal) mode)))
+                 (make-exec-result :command-p t :tag "PRAGMA"))
+               (let ((cur (if (null sc)
+                              (or (gethash db *pragma-synchronous*)
+                                  (and wal (asql.wal::wal-sync-mode wal))
+                                  2)
+                              2)))
+                 (make-exec-result :columns '("synchronous")
+                                   :rows (list (list cur)) :command-p nil :tag "PRAGMA")))))
         ((string= name "application_id")
          (let ((sc (pragma-resolve-schema db schema)))
            (when sc

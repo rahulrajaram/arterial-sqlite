@@ -346,6 +346,7 @@ region is blanked instead of removed and reads as the end of the log."
   (pos 0)                               ; append offset (end of the valid log)
   (size 0)                              ; physical length of the log file
   (unsynced 0)                          ; octets appended since the last fsync
+  (sync-mode 2)                         ; 2 = FULL (default), 1 = NORMAL (skip per-commit fdatasync)
   records)                              ; frames found by the open-time scan
 
 (defun wal-magic-ok-p (buf off)
@@ -512,12 +513,15 @@ falling back to zeroing when shrinking is unavailable."
       (setf (wal-lsn w) (1+ lsn))
       lsn)))
 
-(defun wal-sync (w)
+(defun wal-sync (w &key force)
   "The durability barrier: fdatasync everything appended so far (POSIX guarantees
-file-size metadata required to read written data is flushed, matching SQLite WAL)."
+file-size metadata required to read written data is flushed, matching SQLite WAL).
+When W's sync-mode is 1 (NORMAL) and FORCE is NIL, per-commit fdatasync is skipped
+and WAL-UNSYNCED remains non-zero so the next checkpoint fdatasyncs the WAL first."
   (when (and w (wal-file w))
-    (wal-fdatasync-file (wal-file w))
-    (setf (wal-unsynced w) 0))
+    (when (or force (not (eql (wal-sync-mode w) 1)))
+      (wal-fdatasync-file (wal-file w))
+      (setf (wal-unsynced w) 0)))
   t)
 
 (defun wal-append-batch (w specs)
@@ -618,8 +622,11 @@ calling WAL-APPEND for each record."
 (defun wal-checkpoint (w pager)
   "Write the staged and committed-uncheckpointed page images of PAGER to the
 data file (meta page last), make the file durable, then note the completed
-checkpoint in the log and retire the log when it has grown large.  The WAL must
-already be fsynced."
+checkpoint in the log and retire the log when it has grown large.  Under
+NORMAL synchronous mode the WAL may still have unsynced frames, so fdatasync
+it before writing any page into the data file."
+  (when (and w (wal-file w) (> (wal-unsynced w) 0))
+    (wal-sync w :force t))
   (let ((pages (asql.storage::pager-all-pending-pages pager))
         (n-pages (pager-page-count pager))
         (lsn (if w (wal-lsn w) 0))
