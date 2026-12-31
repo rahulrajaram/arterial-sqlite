@@ -1340,60 +1340,75 @@ matching SQLite 3.53.1 (the last assignment wins)."
                   (cons pos (cdr s)))))
             sets)))
 
+(defvar *insert-cols-cache* (make-hash-table :test 'eq)
+  "Bounded cache mapping a table's column vector (EQ identity) to the last
+resolved (STMT-COLS . IDXS) pair for RESOLVE-INSERT-COLUMNS.  ALTER TABLE
+installs a fresh column vector, so entries invalidate automatically.")
+
 (defun resolve-insert-columns (tbl stmt-cols)
   "Column indices of INSERT target STMT-COLS (all columns when NIL), refusing
 unknown or duplicate target columns (shared by execution and EXPLAIN)."
   (let* ((cols (asql-table-columns tbl))
-         (ncols (length cols)))
-    (if stmt-cols
-        (let ((out nil)
-              (use-ht (> (length stmt-cols) 16)))
-          (if use-ht
-              (let ((seen (make-hash-table :test 'equal)))
-                (dolist (cn stmt-cols)
-                  (when (nth-value 1 (gethash cn seen))
-                    (error 'sql-runtime-error :code "42701"
-                           :message (format nil "duplicate column name: ~A" cn)))
-                  (setf (gethash cn seen) t)
-                  (let ((pos nil))
-                    (dotimes (i ncols)
-                      (when (string= cn (colinfo-name (aref cols i)))
-                        (setq pos i)
-                        (return)))
-                    (unless pos
-                      (error 'sql-runtime-error :code "42703"
-                             :message (format nil "no such column: ~A" cn)))
-                    (when (colinfo-generated-expr (aref cols pos))
-                      (error 'sql-runtime-error :code "42000"
-                             :message (format nil "cannot INSERT into generated column \"~A\"" cn)))
-                    (push pos out))))
-              ;; Zero-allocation path for typical INSERT column lists (<= 16 cols).
-              (do ((rem stmt-cols (cdr rem)))
-                  ((null rem))
-                (let ((cn (car rem)))
-                  ;; Check duplicate against earlier elements BEFORE unknown check.
-                  (do ((prev stmt-cols (cdr prev)))
-                      ((eq prev rem))
-                    (when (string= cn (car prev))
-                      (error 'sql-runtime-error :code "42701"
-                             :message (format nil "duplicate column name: ~A" cn))))
-                  (let ((pos nil))
-                    (dotimes (i ncols)
-                      (when (string= cn (colinfo-name (aref cols i)))
-                        (setq pos i)
-                        (return)))
-                    (unless pos
-                      (error 'sql-runtime-error :code "42703"
-                             :message (format nil "no such column: ~A" cn)))
-                    (when (colinfo-generated-expr (aref cols pos))
-                      (error 'sql-runtime-error :code "42000"
-                             :message (format nil "cannot INSERT into generated column \"~A\"" cn)))
-                    (push pos out)))))
-          (nreverse out))
-        (let ((l nil))
-          (dotimes (i ncols (nreverse l))
-            ;; generated columns are excluded from the implicit column list
-            (unless (colinfo-generated-expr (aref cols i)) (push i l)))))))
+         (cached (gethash cols *insert-cols-cache*)))
+    (when (and cached
+               (or (eq stmt-cols (car cached))
+                   (and stmt-cols (car cached) (equal stmt-cols (car cached)))))
+      (return-from resolve-insert-columns (cdr cached)))
+    (let* ((ncols (length cols))
+           (resolved
+             (if stmt-cols
+                 (let ((out nil)
+                       (use-ht (> (length stmt-cols) 16)))
+                   (if use-ht
+                       (let ((seen (make-hash-table :test 'equal)))
+                         (dolist (cn stmt-cols)
+                           (when (nth-value 1 (gethash cn seen))
+                             (error 'sql-runtime-error :code "42701"
+                                    :message (format nil "duplicate column name: ~A" cn)))
+                           (setf (gethash cn seen) t)
+                           (let ((pos nil))
+                             (dotimes (i ncols)
+                               (when (string= cn (colinfo-name (aref cols i)))
+                                 (setq pos i)
+                                 (return)))
+                             (unless pos
+                               (error 'sql-runtime-error :code "42703"
+                                      :message (format nil "no such column: ~A" cn)))
+                             (when (colinfo-generated-expr (aref cols pos))
+                               (error 'sql-runtime-error :code "42000"
+                                      :message (format nil "cannot INSERT into generated column \"~A\"" cn)))
+                             (push pos out))))
+                       ;; Zero-allocation path for typical INSERT column lists (<= 16 cols).
+                       (do ((rem stmt-cols (cdr rem)))
+                           ((null rem))
+                         (let ((cn (car rem)))
+                           ;; Check duplicate against earlier elements BEFORE unknown check.
+                           (do ((prev stmt-cols (cdr prev)))
+                               ((eq prev rem))
+                             (when (string= cn (car prev))
+                               (error 'sql-runtime-error :code "42701"
+                                      :message (format nil "duplicate column name: ~A" cn))))
+                           (let ((pos nil))
+                             (dotimes (i ncols)
+                               (when (string= cn (colinfo-name (aref cols i)))
+                                 (setq pos i)
+                                 (return)))
+                             (unless pos
+                               (error 'sql-runtime-error :code "42703"
+                                      :message (format nil "no such column: ~A" cn)))
+                             (when (colinfo-generated-expr (aref cols pos))
+                               (error 'sql-runtime-error :code "42000"
+                                      :message (format nil "cannot INSERT into generated column \"~A\"" cn)))
+                             (push pos out)))))
+                   (nreverse out))
+                 (let ((l nil))
+                   (dotimes (i ncols (nreverse l))
+                     ;; generated columns are excluded from the implicit column list
+                     (unless (colinfo-generated-expr (aref cols i)) (push i l)))))))
+      (when (>= (hash-table-count *insert-cols-cache*) 4096)
+        (clrhash *insert-cols-cache*))
+      (setf (gethash cols *insert-cols-cache*) (cons stmt-cols resolved))
+      resolved)))
 
 (defun validate-insert-values-arity (stmt nidxs)
   "Refuse a VALUES row whose term count disagrees with the target column count."
@@ -1409,14 +1424,35 @@ unknown or duplicate target columns (shared by execution and EXPLAIN)."
                               (length rexprs) nidxs))))
   t)
 
+(defvar *table-col-meta-cache* (make-hash-table :test 'eq)
+  "Bounded cache mapping a table's column vector (EQ identity) to a 4-element
+vector #(AFFS ANY-NOT-NULL-P HAS-COL-CHECKS-P HAS-DEF-GEN-P).  ALTER TABLE
+installs a fresh column vector, so entries invalidate automatically.")
+
+(defun %cached-table-col-meta (cols)
+  (let ((cached (gethash cols *table-col-meta-cache*)))
+    (when cached
+      (return-from %cached-table-col-meta cached)))
+  (let* ((ncols (length cols))
+         (affs (make-array ncols))
+         (any-nn nil)
+         (has-chk nil)
+         (has-dg nil))
+    (dotimes (i ncols)
+      (let ((c (aref cols i)))
+        (setf (aref affs i) (sql-type-affinity (colinfo-type c)))
+        (when (colinfo-not-null c) (setq any-nn t))
+        (when (colinfo-checks c) (setq has-chk t))
+        (when (or (colinfo-default c) (colinfo-generated-expr c)) (setq has-dg t))))
+    (let ((meta (vector affs any-nn has-chk has-dg)))
+      (when (>= (hash-table-count *table-col-meta-cache*) 4096)
+        (clrhash *table-col-meta-cache*))
+      (setf (gethash cols *table-col-meta-cache*) meta)
+      meta)))
+
 (defun %table-has-default-or-gen-p (tbl)
   "T when any column of TBL has a DEFAULT expression or generated-column expression."
-  (let* ((cols (asql-table-columns tbl))
-         (n (length cols)))
-    (dotimes (i n nil)
-      (let ((c (aref cols i)))
-        (when (or (colinfo-default c) (colinfo-generated-expr c))
-          (return t))))))
+  (svref (%cached-table-col-meta (asql-table-columns tbl)) 3))
 
 (defun insert-candidate-rows (db stmt tbl idxs params)
   "Evaluate the VALUES / SELECT / DEFAULT VALUES source of STMT into the list of
@@ -1430,14 +1466,15 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
       ((stmt-insert-rows stmt)
        (let ((srows (stmt-insert-rows stmt))
              (has-def-gen (%table-has-default-or-gen-p tbl)))
-         ;; Fast path: single-row literal VALUES into a table with no DEFAULT/generated cols.
+         ;; Fast path: single-row literal/param VALUES into a table with no DEFAULT/generated cols.
          (when (and (null (cdr srows)) (not has-def-gen))
            (let* ((rexprs (car srows))
                   (cols (asql-table-columns tbl))
                   (ncols (length cols)))
              (when (dolist (e rexprs t)
-                     (unless (lit-expr-p e) (return nil)))
+                     (unless (or (lit-expr-p e) (param-expr-p e)) (return nil)))
                (let ((row (make-array ncols :initial-element +sql-null+))
+                     (nparams (if params (length params) 0))
                      (is idxs)
                      (es rexprs))
                  (do ()
@@ -1446,9 +1483,18 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                      (error 'sql-runtime-error :code "42601"
                             :message (format nil "INSERT has ~D values for ~D columns"
                                              (length rexprs) (length idxs))))
-                   (if (eq (lit-expr-value (car es)) :null)
-                       (setf (aref row (car is)) +sql-null+)
-                       (setf (aref row (car is)) (lit-expr-value (car es))))
+                   (let ((e (car es)))
+                     (if (lit-expr-p e)
+                         (let ((v (lit-expr-value e)))
+                           (setf (aref row (car is)) (if (eq v :null) +sql-null+ v)))
+                         (let ((idx (param-expr-index e)))
+                           (cond ((null idx)
+                                  (error 'sql-unsupported-error
+                                         :message "positional ? parameters are not supported"))
+                                 ((or (null params) (> idx nparams))
+                                  (error 'sql-runtime-error :code "42P02"
+                                         :message (format nil "no value supplied for parameter $~D" idx)))
+                                 (t (setf (aref row (car is)) (aref params (1- idx))))))))
                    (setq is (cdr is) es (cdr es)))
                  (when es
                    (error 'sql-runtime-error :code "42601"
@@ -2878,226 +2924,226 @@ without releasing the lock in between."
             (when (asql-db-shared db)
               (tx-log-record db stmt params))
             (return-from exec-statement res)))
-      ;; Fast path 3: active transaction already holds :exclusive lock for DML.
-      ;; Still unwind-protect tx-lock-end in case a trigger RAISE(ROLLBACK)
-      ;; terminates the transaction inside exec-statement-1.
-      (when (and (not autocommit)
-                 file-backed
-                 (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt))
-                 (%tx-lock-api-ready-p)
-                 (eq (funcall 'tx-lock-level db) :exclusive))
-        (return-from exec-statement
-          (unwind-protect
-               (let ((res (exec-statement-1 db stmt params)))
-                 (tx-log-record db stmt params)
-                 res)
-            (unless (asql-db-tx-active db)
-              (funcall 'tx-lock-end db)))))
-      ;; Fast path 4: file-backed autocommit non-PRAGMA read-only SELECT.
-      (when (and autocommit
-                 read-only
-                 file-backed
-                 (not (stmt-pragma-p stmt))
-                 (%tx-lock-api-ready-p)
-                 (null (funcall 'tx-lock-level db)))
-        (let ((lf (asql-db-lock-file db)))
-          (when (asql.storage::os-flock
-                 lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
-            (let ((fast-sh-locked t)
-                  (locked nil))
-              (return-from exec-statement
-                (unwind-protect
-                     (progn
-                       (multiple-value-bind (g pid) (db-read-lock-stamp lf)
-                         (declare (ignore pid))
-                         (unless (= g (or (asql-db-lock-gen db) 0))
-                           (setq fast-sh-locked nil)
-                           (asql.storage::os-flock lf asql.storage::+lock-un+)
-                           (db-acquire-lock db)
-                           (setq locked t)
-                           (multiple-value-bind (g2 pid2) (db-read-lock-stamp lf)
-                             (declare (ignore pid2))
-                             (when (/= g2 (or (asql-db-lock-gen db) 0))
-                               (db-reload-from-disk db)))))
-                       (exec-statement-1 db stmt params))
-                  (when fast-sh-locked
-                    (asql.storage::os-flock lf asql.storage::+lock-un+))
-                  (when locked (db-release-lock db))))))))
-    (let* ((is-pragma (stmt-pragma-p stmt))
-           (pname (if is-pragma (pragma-base-name stmt) ""))
-           (is-busy-pragma (and is-pragma (string= pname "busy_timeout")))
-           (is-wal-ckpt-pragma (and is-pragma (string= pname "wal_checkpoint")))
-           (is-commit (stmt-commit-p stmt))
-           (is-rollback (stmt-rollback-p stmt))
-           (is-tx-ctrl (or (stmt-begin-p stmt) is-commit is-rollback
-                           (stmt-rollback-to-p stmt) (stmt-savepoint-p stmt)
-                           (stmt-release-p stmt)))
-           (use-tx-lock (and file-backed
-                             (%tx-lock-api-ready-p)
-                             (not is-busy-pragma)
-                             (not (and autocommit is-wal-ckpt-pragma))))
-           (use-lock (and (not use-tx-lock)
-                          file-backed
-                          (not is-busy-pragma)
-                          (not (and autocommit is-wal-ckpt-pragma))
-                          (or autocommit is-commit)))
-           (locked nil)
-           (fast-sh-locked nil)
-           (tx-write-locked nil)
-           (end-tx-lock nil)
-           (release-on-no-tx nil)
-           (defer-check (and autocommit (db-deferred-fk-active-p db)
-                             (or (stmt-insert-p stmt) (stmt-update-p stmt)
-                                 (stmt-delete-p stmt))))
-           (snap (when defer-check (snapshot-all-table-rows db))))
-      (unwind-protect
-           (progn
-             (cond
-               (use-tx-lock
-                (cond
-                  ;; --- Autocommit statements ---
-                  ((and autocommit (stmt-begin-p stmt))
-                   (let ((mode (or (asql.sql::stmt-begin-mode stmt) :deferred)))
-                     (setq release-on-no-tx t)
-                     (multiple-value-bind (lvl stale) (funcall 'tx-lock-begin db mode)
-                       (when stale
-                         (cond
-                           ((eq lvl :exclusive)
-                            (db-reload-from-disk db))
-                           ((eq lvl :reserved)
-                            (%db-refresh-reserved-if-stale db)))))))
-                  ((and autocommit (stmt-savepoint-p stmt))
-                   (setq release-on-no-tx t)
-                   (funcall 'tx-lock-begin db :deferred))
-                  ((and autocommit read-only)
-                   (let ((lf (asql-db-lock-file db)))
-                     (if (and (null (funcall 'tx-lock-level db))
-                              (asql.storage::os-flock
-                               lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+)))
-                         (progn
-                           (setq fast-sh-locked t)
-                           (multiple-value-bind (g pid) (db-read-lock-stamp lf)
-                             (declare (ignore pid))
-                             (unless (= g (or (asql-db-lock-gen db) 0))
-                               (setq fast-sh-locked nil)
-                               (asql.storage::os-flock lf asql.storage::+lock-un+)
-                               (db-acquire-lock db)
-                               (setq locked t)
-                               (multiple-value-bind (g2 pid2) (db-read-lock-stamp lf)
-                                 (declare (ignore pid2))
-                                 (when (/= g2 (or (asql-db-lock-gen db) 0))
-                                   (db-reload-from-disk db))))))
-                         (progn
-                           (setq end-tx-lock t)
-                           (multiple-value-bind (lvl stale) (funcall 'tx-lock-on-read db)
-                             (declare (ignore lvl))
-                             (when stale
-                               (funcall 'tx-lock-end db)
-                               (setq end-tx-lock nil)
-                               (db-acquire-lock db)
-                               (setq locked t)
-                               (multiple-value-bind (g pid) (db-read-lock-stamp lf)
-                                 (declare (ignore pid))
-                                 (when (/= g (asql-db-lock-gen db))
-                                   (db-reload-from-disk db)))))))))
-                  ((and autocommit (not is-tx-ctrl))
-                   (setq end-tx-lock t
-                         tx-write-locked t)
-                   (multiple-value-bind (lvl stale) (funcall 'tx-lock-begin db :exclusive)
-                     (declare (ignore lvl))
-                     (when stale
-                       (db-reload-from-disk db))))
-                  ;; --- Active transaction statements ---
-                  ((and (not autocommit) read-only)
-                   (multiple-value-bind (lvl stale) (funcall 'tx-lock-on-read db)
-                     (when (and stale (eq lvl :shared) (not (db-dirty-p db)))
-                       (%db-reload-tx-snapshot-if-stale db))))
-                  ((and (not autocommit) is-commit)
-                   (setq release-on-no-tx t)
-                   (funcall 'tx-lock-on-write db)
-                   (setq tx-write-locked t))
-                  ((and (not autocommit) is-rollback)
-                   (setq release-on-no-tx t))
-                  ((and (not autocommit) (not is-tx-ctrl))
-                   (setq release-on-no-tx t)
-                   (unless (eq (funcall 'tx-lock-level db) :exclusive)
-                     (funcall 'tx-lock-on-write db))
-                   (setq tx-write-locked t))
-                  ((not autocommit)
-                   (setq release-on-no-tx t))))
-               (use-lock
-                (cond
-                  (read-only
-                   (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
-                     (declare (ignore pid))
-                     (when (/= g (asql-db-lock-gen db))
-                       (db-acquire-lock db)
-                       (setq locked t)
-                       (db-reload-from-disk db)
-                       (db-release-lock db)
-                       (setq locked nil))))
-                  ((stmt-begin-p stmt)
-                   (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
-                     (declare (ignore pid))
-                     (when (/= g (asql-db-lock-gen db))
-                       (db-acquire-lock db)
-                       (setq locked t)
-                       (db-reload-from-disk db)
-                       (db-release-lock db)
-                       (setq locked nil))))
-                  (is-commit
-                   (db-acquire-lock db)
-                   (setq locked t)
-                   (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
-                     (declare (ignore pid))
-                     (when (/= g (asql-db-lock-gen db))
-                       (error 'sql-runtime-error :code "40001"
-                              :message "database changed by another process during transaction"))))
-                  ((not is-tx-ctrl)
-                   (db-acquire-lock db)
-                   (setq locked t)
-                   (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
-                     (declare (ignore pid))
-                     (when (/= g (asql-db-lock-gen db))
-                       (db-reload-from-disk db)))))))
-             (handler-case
+        ;; Fast path 3: active transaction already holds :exclusive lock for DML.
+        ;; Still unwind-protect tx-lock-end in case a trigger RAISE(ROLLBACK)
+        ;; terminates the transaction inside exec-statement-1.
+        (when (and (not autocommit)
+                   file-backed
+                   (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt))
+                   (%tx-lock-api-ready-p)
+                   (eq (funcall 'tx-lock-level db) :exclusive))
+          (return-from exec-statement
+            (unwind-protect
                  (let ((res (exec-statement-1 db stmt params)))
-                   ;; inside an isolated session transaction, remember the change so COMMIT
-                   ;; can merge it into the latest committed catalog
                    (tx-log-record db stmt params)
-                   (when (and (or autocommit is-commit)
-                              (not (or read-only
-                                       (stmt-begin-p stmt)
-                                       is-rollback
-                                       (stmt-rollback-to-p stmt)
-                                       (stmt-release-p stmt)
-                                       (stmt-savepoint-p stmt)
-                                       (asql.sql::stmt-attach-p stmt)
-                                       (asql.sql::stmt-detach-p stmt))))
-                     ;; an autocommit statement commits implicitly: deferred FKs are due
-                     (when (and autocommit (asql-db-deferred-fk-pending db))
-                       (fk-deferred-commit db))
-                     (let ((had-dirty (db-dirty-p db))
-                           (need-persist-full (not (asql-db-persist-valid db))))
-                       (maybe-persist db)
-                       (when (and (or locked tx-write-locked)
-                                  (not (asql-db-tx-active db))
-                                  (or had-dirty need-persist-full (and locked (not is-commit))))
-                         (%db-bump-lock-gen db))))
                    res)
-               (error (e)
-                 (when (and snap (asql-db-deferred-fk-pending db))
-                   ;; a failed implicit commit leaves no partial state behind
-                   (restore-table-rows-snapshot snap)
-                   (setf (asql-db-deferred-fk-pending db) nil))
-                 (error e))))
-        (when fast-sh-locked
-          (asql.storage::os-flock (asql-db-lock-file db) asql.storage::+lock-un+))
-        (when locked (db-release-lock db))
-        (when (and use-tx-lock
-                   (or end-tx-lock
-                       (and release-on-no-tx (not (asql-db-tx-active db)))))
-          (funcall 'tx-lock-end db))))))))
+              (unless (asql-db-tx-active db)
+                (funcall 'tx-lock-end db)))))
+        ;; Fast path 4: file-backed autocommit non-PRAGMA read-only SELECT.
+        (when (and autocommit
+                   read-only
+                   file-backed
+                   (not (stmt-pragma-p stmt))
+                   (%tx-lock-api-ready-p)
+                   (null (funcall 'tx-lock-level db)))
+          (let ((lf (asql-db-lock-file db)))
+            (when (asql.storage::os-flock
+                   lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
+              (let ((fast-sh-locked t)
+                    (locked nil))
+                (return-from exec-statement
+                  (unwind-protect
+                       (progn
+                         (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+                           (declare (ignore pid))
+                           (unless (= g (or (asql-db-lock-gen db) 0))
+                             (setq fast-sh-locked nil)
+                             (asql.storage::os-flock lf asql.storage::+lock-un+)
+                             (db-acquire-lock db)
+                             (setq locked t)
+                             (multiple-value-bind (g2 pid2) (db-read-lock-stamp lf)
+                               (declare (ignore pid2))
+                               (when (/= g2 (or (asql-db-lock-gen db) 0))
+                                 (db-reload-from-disk db)))))
+                         (exec-statement-1 db stmt params))
+                    (when fast-sh-locked
+                      (asql.storage::os-flock lf asql.storage::+lock-un+))
+                    (when locked (db-release-lock db))))))))
+      (let* ((is-pragma (stmt-pragma-p stmt))
+             (pname (if is-pragma (pragma-base-name stmt) ""))
+             (is-busy-pragma (and is-pragma (string= pname "busy_timeout")))
+             (is-wal-ckpt-pragma (and is-pragma (string= pname "wal_checkpoint")))
+             (is-commit (stmt-commit-p stmt))
+             (is-rollback (stmt-rollback-p stmt))
+             (is-tx-ctrl (or (stmt-begin-p stmt) is-commit is-rollback
+                             (stmt-rollback-to-p stmt) (stmt-savepoint-p stmt)
+                             (stmt-release-p stmt)))
+             (use-tx-lock (and file-backed
+                               (%tx-lock-api-ready-p)
+                               (not is-busy-pragma)
+                               (not (and autocommit is-wal-ckpt-pragma))))
+             (use-lock (and (not use-tx-lock)
+                            file-backed
+                            (not is-busy-pragma)
+                            (not (and autocommit is-wal-ckpt-pragma))
+                            (or autocommit is-commit)))
+             (locked nil)
+             (fast-sh-locked nil)
+             (tx-write-locked nil)
+             (end-tx-lock nil)
+             (release-on-no-tx nil)
+             (defer-check (and autocommit (db-deferred-fk-active-p db)
+                               (or (stmt-insert-p stmt) (stmt-update-p stmt)
+                                   (stmt-delete-p stmt))))
+             (snap (when defer-check (snapshot-all-table-rows db))))
+        (unwind-protect
+             (progn
+               (cond
+                 (use-tx-lock
+                  (cond
+                    ;; --- Autocommit statements ---
+                    ((and autocommit (stmt-begin-p stmt))
+                     (let ((mode (or (asql.sql::stmt-begin-mode stmt) :deferred)))
+                       (setq release-on-no-tx t)
+                       (multiple-value-bind (lvl stale) (funcall 'tx-lock-begin db mode)
+                         (when stale
+                           (cond
+                             ((eq lvl :exclusive)
+                              (db-reload-from-disk db))
+                             ((eq lvl :reserved)
+                              (%db-refresh-reserved-if-stale db)))))))
+                    ((and autocommit (stmt-savepoint-p stmt))
+                     (setq release-on-no-tx t)
+                     (funcall 'tx-lock-begin db :deferred))
+                    ((and autocommit read-only)
+                     (let ((lf (asql-db-lock-file db)))
+                       (if (and (null (funcall 'tx-lock-level db))
+                                (asql.storage::os-flock
+                                 lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+)))
+                           (progn
+                             (setq fast-sh-locked t)
+                             (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+                               (declare (ignore pid))
+                               (unless (= g (or (asql-db-lock-gen db) 0))
+                                 (setq fast-sh-locked nil)
+                                 (asql.storage::os-flock lf asql.storage::+lock-un+)
+                                 (db-acquire-lock db)
+                                 (setq locked t)
+                                 (multiple-value-bind (g2 pid2) (db-read-lock-stamp lf)
+                                   (declare (ignore pid2))
+                                   (when (/= g2 (or (asql-db-lock-gen db) 0))
+                                     (db-reload-from-disk db))))))
+                           (progn
+                             (setq end-tx-lock t)
+                             (multiple-value-bind (lvl stale) (funcall 'tx-lock-on-read db)
+                               (declare (ignore lvl))
+                               (when stale
+                                 (funcall 'tx-lock-end db)
+                                 (setq end-tx-lock nil)
+                                 (db-acquire-lock db)
+                                 (setq locked t)
+                                 (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+                                   (declare (ignore pid))
+                                   (when (/= g (asql-db-lock-gen db))
+                                     (db-reload-from-disk db)))))))))
+                    ((and autocommit (not is-tx-ctrl))
+                     (setq end-tx-lock t
+                           tx-write-locked t)
+                     (multiple-value-bind (lvl stale) (funcall 'tx-lock-begin db :exclusive)
+                       (declare (ignore lvl))
+                       (when stale
+                         (db-reload-from-disk db))))
+                    ;; --- Active transaction statements ---
+                    ((and (not autocommit) read-only)
+                     (multiple-value-bind (lvl stale) (funcall 'tx-lock-on-read db)
+                       (when (and stale (eq lvl :shared) (not (db-dirty-p db)))
+                         (%db-reload-tx-snapshot-if-stale db))))
+                    ((and (not autocommit) is-commit)
+                     (setq release-on-no-tx t)
+                     (funcall 'tx-lock-on-write db)
+                     (setq tx-write-locked t))
+                    ((and (not autocommit) is-rollback)
+                     (setq release-on-no-tx t))
+                    ((and (not autocommit) (not is-tx-ctrl))
+                     (setq release-on-no-tx t)
+                     (unless (eq (funcall 'tx-lock-level db) :exclusive)
+                       (funcall 'tx-lock-on-write db))
+                     (setq tx-write-locked t))
+                    ((not autocommit)
+                     (setq release-on-no-tx t))))
+                 (use-lock
+                  (cond
+                    (read-only
+                     (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
+                       (declare (ignore pid))
+                       (when (/= g (asql-db-lock-gen db))
+                         (db-acquire-lock db)
+                         (setq locked t)
+                         (db-reload-from-disk db)
+                         (db-release-lock db)
+                         (setq locked nil))))
+                    ((stmt-begin-p stmt)
+                     (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
+                       (declare (ignore pid))
+                       (when (/= g (asql-db-lock-gen db))
+                         (db-acquire-lock db)
+                         (setq locked t)
+                         (db-reload-from-disk db)
+                         (db-release-lock db)
+                         (setq locked nil))))
+                    (is-commit
+                     (db-acquire-lock db)
+                     (setq locked t)
+                     (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
+                       (declare (ignore pid))
+                       (when (/= g (asql-db-lock-gen db))
+                         (error 'sql-runtime-error :code "40001"
+                                :message "database changed by another process during transaction"))))
+                    ((not is-tx-ctrl)
+                     (db-acquire-lock db)
+                     (setq locked t)
+                     (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
+                       (declare (ignore pid))
+                       (when (/= g (asql-db-lock-gen db))
+                         (db-reload-from-disk db)))))))
+               (handler-case
+                   (let ((res (exec-statement-1 db stmt params)))
+                     ;; inside an isolated session transaction, remember the change so COMMIT
+                     ;; can merge it into the latest committed catalog
+                     (tx-log-record db stmt params)
+                     (when (and (or autocommit is-commit)
+                                (not (or read-only
+                                         (stmt-begin-p stmt)
+                                         is-rollback
+                                         (stmt-rollback-to-p stmt)
+                                         (stmt-release-p stmt)
+                                         (stmt-savepoint-p stmt)
+                                         (asql.sql::stmt-attach-p stmt)
+                                         (asql.sql::stmt-detach-p stmt))))
+                       ;; an autocommit statement commits implicitly: deferred FKs are due
+                       (when (and autocommit (asql-db-deferred-fk-pending db))
+                         (fk-deferred-commit db))
+                       (let ((had-dirty (db-dirty-p db))
+                             (need-persist-full (not (asql-db-persist-valid db))))
+                         (maybe-persist db)
+                         (when (and (or locked tx-write-locked)
+                                    (not (asql-db-tx-active db))
+                                    (or had-dirty need-persist-full (and locked (not is-commit))))
+                           (%db-bump-lock-gen db))))
+                     res)
+                 (error (e)
+                   (when (and snap (asql-db-deferred-fk-pending db))
+                     ;; a failed implicit commit leaves no partial state behind
+                     (restore-table-rows-snapshot snap)
+                     (setf (asql-db-deferred-fk-pending db) nil))
+                   (error e))))
+          (when fast-sh-locked
+            (asql.storage::os-flock (asql-db-lock-file db) asql.storage::+lock-un+))
+          (when locked (db-release-lock db))
+          (when (and use-tx-lock
+                     (or end-tx-lock
+                         (and release-on-no-tx (not (asql-db-tx-active db)))))
+            (funcall 'tx-lock-end db))))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Session configuration (SET / SHOW / RESET)
