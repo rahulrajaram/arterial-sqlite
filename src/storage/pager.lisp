@@ -211,7 +211,10 @@
     (let ((buf (%meta-image p)))
       (if (pg-staging p)
           (pager-stage-page p 0 buf)
-          (os-pwrite (pg-file p) buf 0 +page-size+)))
+          (progn
+            (os-pwrite (pg-file p) buf 0 +page-size+)
+            (when (zerop (pg-disk-n-pages p))
+              (setf (pg-disk-n-pages p) 1)))))
     (setf (pg-meta-dirty p) nil))
   t)
 
@@ -260,7 +263,10 @@
       (when (pg-file p)
         (if (pg-staging p)
             (pager-stage-page p pid (bframe-data f))
-            (os-pwrite (pg-file p) (bframe-data f) (* pid +page-size+) +page-size+)))
+            (progn
+              (os-pwrite (pg-file p) (bframe-data f) (* pid +page-size+) +page-size+)
+              (when (>= pid (pg-disk-n-pages p))
+                (setf (pg-disk-n-pages p) (1+ pid))))))
       (setf (bframe-dirty f) nil)))
   (values))
 
@@ -570,8 +576,8 @@ high-water mark (PG-DISK-N-PAGES)."
 
 (defun pager-truncate-file (p len)
   (when (pg-file p)
-    (ignore-errors (os-ftruncate (pg-file p) len))
-    (setf (pg-disk-n-pages p) (ceiling len +page-size+)))
+    (when (ignore-errors (os-ftruncate (pg-file p) len) t)
+      (setf (pg-disk-n-pages p) (ceiling len +page-size+))))
   (values))
 
 (defun pager-fsync-file (p)
@@ -714,9 +720,10 @@ Used by whole-database snapshot persistence."
   ;; Never truncate the live data file while WAL staging is active: prior durable
   ;; tail pages must stay intact until wal-sync + wal-checkpoint finishes.
   (when (and (pg-file p) (null (pg-staging p)))
-    (ignore-errors
-     (os-ftruncate (pg-file p) (* (pg-n-pages p) +page-size+)))
-    (setf (pg-disk-n-pages p) (pg-n-pages p)))
+    (when (ignore-errors
+           (os-ftruncate (pg-file p) (* (pg-n-pages p) +page-size+))
+           t)
+      (setf (pg-disk-n-pages p) (pg-n-pages p))))
   (values))
 
 (defun pager-sync (p)

@@ -93,7 +93,7 @@ Returns the transaction id that was committed.
 
 Only pages whose bytes actually changed are framed into the log: every staged
 image that still matches the data file is dropped first (see
-ASQL.STORAGE::PAGER-CHANGED-PAGES), so a commit that changed nothing appends no
+ASQL.STORAGE::PAGER-CHANGED-AFTER-IMAGES), so a commit that changed nothing appends no
 record, fsyncs nothing and writes no page."
   (let* ((wal (tx-manager-wal tm))
          (pager (tx-manager-pager tm))
