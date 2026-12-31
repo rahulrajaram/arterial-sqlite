@@ -123,6 +123,118 @@ record, fsyncs nothing and writes no page."
           (changed (pager-sync pager)))
     txid))
 
+#+arterial
+(defun %wal-append-single-page-tx (w txid pid payload &optional dst-copy)
+  "Zero-cons fast path for the 3-record autocommit WAL batch:
+  (:begin txid 0 nil) (:page-after txid pid payload) (:commit txid 0 nil).
+When DST-COPY is a 4 KiB octet vector, reads PAYLOAD back out of the foreign
+staging buffer right after copying it in, avoiding a second foreign-write-bytes.
+Returns the new LSN, or NIL if the precondition is not met."
+  (let ((f (wal-file w)))
+    (when (and f (asql.storage::os-fd-p f) payload)
+      (let ((plen (length payload)))
+        (when (and (> plen 0) (<= plen +wal-max-payload+))
+          (let* ((total-bytes (+ (* 2 +wal-min-record-size+)
+                                 +wal-header-size+ plen +wal-crc-size+))
+                 (use-zlib (if (eq *wal-zlib-crc32-state* :ok)
+                               t
+                               (%wal-probe-zlib-crc32)))
+                 (zsym *wal-zlib-crc32-sym*)
+                 (ptr (asql.storage::%arterial-stage f total-bytes))
+                 (base (arterial:foreign-address ptr))
+                 (bh *wal-begin-hdr-buf*)
+                 (cc *wal-crc-commit-buf*)
+                 (lsn (wal-lsn w))
+                 (pos (wal-pos w))
+                 (need-end (+ pos total-bytes)))
+            ;; Pack :begin (34B) + :page-after header (30B) -> 1 FFI copy (64B).
+            (u64le-set bh +wal-off-lsn+ lsn)
+            (u64le-set bh +wal-off-txid+ txid)
+            (u32le-set bh +wal-off-page+ 0)
+            (u32le-set bh +wal-header-size+ (%wal-crc32-s8-hdr-tail bh 0))
+            (u64le-set bh (+ +wal-min-record-size+ +wal-off-lsn+) (1+ lsn))
+            (u64le-set bh (+ +wal-min-record-size+ +wal-off-txid+) txid)
+            (u32le-set bh (+ +wal-min-record-size+ +wal-off-page+) pid)
+            (u32le-set bh (+ +wal-min-record-size+ +wal-off-len+) plen)
+            (arterial:foreign-write-bytes ptr bh 0
+                                          (+ +wal-min-record-size+ +wal-header-size+))
+            ;; Copy payload once into foreign staging buffer at offset 64.
+            (let ((pptr (arterial:make-foreign-pointer
+                         (+ base +wal-min-record-size+ +wal-header-size+))))
+              (arterial:foreign-write-bytes pptr payload 0 plen)
+              (when (and dst-copy (= (length dst-copy) plen))
+                (arterial:foreign-read-bytes pptr dst-copy 0 plen)))
+            ;; CRC32 over :page-after header+payload starting at offset 34.
+            (let* ((dptr (arterial:make-foreign-pointer (+ base +wal-min-record-size+)))
+                   (crc-val (if use-zlib
+                                (logand (arterial:foreign-call
+                                         zsym :ulong
+                                         :ulong 0
+                                         :pointer dptr
+                                         :uint (+ +wal-header-size+ plen))
+                                        #xffffffff)
+                                (let ((c (%wal-crc32-s8 #xffffffff bh +wal-min-record-size+ +wal-header-size+)))
+                                  (setq c (%wal-crc32-s8 c payload 0 plen))
+                                  (logand (logxor c #xffffffff) #xffffffff)))))
+              ;; Pack :page-after CRC (4B) + :commit (34B) -> 1 FFI copy (38B).
+              (u32le-set cc 0 crc-val)
+              (u64le-set cc (+ +wal-crc-size+ +wal-off-lsn+) (+ lsn 2))
+              (u64le-set cc (+ +wal-crc-size+ +wal-off-txid+) txid)
+              (u32le-set cc (+ +wal-crc-size+ +wal-off-page+) 0)
+              (u32le-set cc (+ +wal-crc-size+ +wal-header-size+)
+                         (%wal-crc32-s8-hdr-tail cc +wal-crc-size+))
+              (arterial:foreign-write-bytes
+               (arterial:make-foreign-pointer
+                (+ base +wal-min-record-size+ +wal-header-size+ plen))
+               cc 0 (+ +wal-crc-size+ +wal-min-record-size+)))
+            (when (> need-end (wal-size w))
+              (%wal-ensure-prealloc w need-end))
+            (%wal-pwrite-foreign-all (asql.storage::os-file-fd f) ptr pos total-bytes)
+            (setf (wal-pos w) need-end)
+            (when (> need-end (wal-size w))
+              (setf (wal-size w) need-end))
+            (incf (wal-unsynced w) total-bytes)
+            (let ((new-lsn (+ lsn 3)))
+              (setf (wal-lsn w) new-lsn)
+              new-lsn)))))))
+
+(defun tx-commit-single-frame (tm pid data dst)
+  "Zero-cons single-page WAL commit for autocommit in-place updates.
+Caller guarantees: TM has non-nil WAL and PAGER, PAGER's pg-staging is empty,
+pg-committed-staging exists, pg-meta-dirty is NIL, and DST is a fresh/recycled
+4 KiB octet vector.  Returns (values TXID OLD-CTAB) where OLD-CTAB may be
+recycled by the caller."
+  (let* ((wal (tx-manager-wal tm))
+         (pager (tx-manager-pager tm))
+         (tab (asql.storage::pg-staging pager))
+         (ctab (asql.storage::pg-committed-staging pager))
+         (txid (or (current-tx-id tm) (tx-allocate-id tm)))
+         (copied nil))
+    #+arterial
+    (when (%wal-append-single-page-tx wal txid pid data dst)
+      (setq copied t))
+    (unless copied
+      (asql.storage::%copy-octets dst 0 data 0 asql.storage::+page-size+)
+      (wal-append-batch wal (list (list :begin txid 0 nil)
+                                  (list :page-after txid pid dst)
+                                  (list :commit txid 0 nil))))
+    (wal-sync wal)
+    (crash-point "mid-flush")
+    (let ((old-ctab nil))
+      (if (not (wal-should-checkpoint-p wal))
+          (progn
+            (setq old-ctab (gethash pid ctab))
+            (setf (gethash pid ctab) dst))
+          (progn
+            (setf (gethash pid tab) dst)
+            (wal-checkpoint wal pager)))
+      (setf (tx-manager-current tm) nil
+            (tx-manager-active tm) nil
+            (tx-manager-undo-entries tm) nil
+            (tx-manager-undo-count tm) 0
+            (tx-manager-savepoints tm) nil)
+      (values txid old-ctab))))
+
 (defun commit-tx (tm)
   "Commit TM: durably publish the staged pages and close the transaction."
   (when (null tm)

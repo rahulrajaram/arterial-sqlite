@@ -787,8 +787,19 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                           (return-from %persist-try-dirty-rows-fast nil))
                         (let* ((pid (aref rpids idx))
                                (slot (aref rslots idx))
+                               (tm (asql-db-txm db))
+                               (wal (asql-db-wal db))
+                               (tab (asql.storage::pg-staging pager))
+                               (ctab (asql.storage::pg-committed-staging pager))
+                               (direct-ok (and wal tm ctab tab
+                                               (eq (asql.wal::tx-manager-wal tm) wal)
+                                               (eq (asql.wal::tx-manager-pager tm) pager)
+                                               (zerop (hash-table-count tab))
+                                               (< pid (asql.storage::pg-n-pages pager))
+                                               (asql.storage::pg-file pager)))
                                (ok nil)
                                (rec nil)
+                               (old-ctab nil)
                                (f (asql.storage::pager-pin-frame pager pid)))
                           (unwind-protect
                                (progn
@@ -804,16 +815,29 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                                           (setf (asql.storage::bframe-dirty f) t
                                                 (aref rvecs idx) new-row
                                                 (aref rlens idx) new-len)
-                                          (setq rec (%fast-stage-frame pager f))))
+                                          (if direct-ok
+                                              (let ((dst (%pop-stage-buf)))
+                                                (multiple-value-bind (txid prev)
+                                                    (asql.wal::tx-commit-single-frame tm pid buf dst)
+                                                  (declare (ignore txid))
+                                                  (setf (asql.storage::bframe-dirty f) nil)
+                                                  (when (and prev (not (eq prev buf)))
+                                                    (setq old-ctab prev))))
+                                              (setq rec (%fast-stage-frame pager f)))))
                                    (asql.storage::pager-unpin-frame pager f))
-                                 (commit-tx (asql-db-txm db))
-                                 (when (null (asql-db-wal db))
-                                   (asql.storage::pager-fsync-file pager))
-                                 (when rec
-                                   (let ((ctab (asql.storage::pg-committed-staging pager)))
-                                     (when (or (null ctab)
-                                               (not (eq (cdr rec) (gethash (car rec) ctab))))
-                                       (%push-stage-buf (cdr rec)))))
+                                 (if direct-ok
+                                     (when (and old-ctab
+                                                (not (eq old-ctab (gethash pid ctab))))
+                                       (%push-stage-buf old-ctab))
+                                     (progn
+                                       (commit-tx tm)
+                                       (when (null wal)
+                                         (asql.storage::pager-fsync-file pager))
+                                       (when rec
+                                         (let ((cur-ctab (asql.storage::pg-committed-staging pager)))
+                                           (when (or (null cur-ctab)
+                                                     (not (eq (cdr rec) (gethash (car rec) cur-ctab))))
+                                             (%push-stage-buf (cdr rec)))))))
                                  (setf (asql-db-persist-valid db) t)
                                  (db-clear-dirty db)
                                  (setq ok t))
@@ -875,7 +899,6 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                                                          (return)))
                                                      (unless found
                                                        (setq found (asql.storage::pager-pin-frame pager pid))
-                                                       (setf (asql.storage::bframe-dirty found) t)
                                                        (push found dirty-frames))
                                                      (setq last-pid pid
                                                            last-frame found)
@@ -888,7 +911,8 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                                           (%fast-encode-row-into buf off new-row)
                                           (when (< new-len old-slot-len)
                                             (asql.storage::page-set-slot buf slot off new-len))
-                                          (setf (aref rvecs idx) new-row
+                                          (setf (asql.storage::bframe-dirty f) t
+                                                (aref rvecs idx) new-row
                                                 (aref rlens idx) new-len
                                                 patched-any t))))))
                                 (setq patch-ok t))
@@ -990,7 +1014,6 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                                                   (return)))
                                               (unless found
                                                 (setq found (asql.storage::pager-pin-frame pager pid))
-                                                (setf (asql.storage::bframe-dirty found) t)
                                                 (push found dirty-frames))
                                               found))
                                          (buf (asql.storage::bframe-data f))
@@ -1001,7 +1024,8 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                                       (%fast-encode-row-into buf off new-row)
                                       (when (< new-len old-slot-len)
                                         (asql.storage::page-set-slot buf slot off new-len))
-                                      (setf (aref rvecs idx) new-row
+                                      (setf (asql.storage::bframe-dirty f) t
+                                            (aref rvecs idx) new-row
                                             (aref rlens idx) new-len
                                             patched-any t))))))
                             (setq patch-ok t))
