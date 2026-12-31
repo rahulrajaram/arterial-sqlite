@@ -111,8 +111,18 @@ with the argument count it was written with."
     (when (and (eq kind :range)
                (or (member skind '(:preceding :following))
                    (member ekind '(:preceding :following))))
-      (error 'sql-unsupported-error
-             :message "RANGE window frames with numeric offsets are not supported"))
+      (unless (= (length (window-spec-order-by spec)) 1)
+        (error 'sql-runtime-error :code "42803"
+               :message "RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression"))
+      (when (or (and (eq skind :following) (eq ekind :current-row))
+                (and (eq skind :current-row) (eq ekind :preceding)))
+        (error 'sql-runtime-error :code "42803"
+               :message "unsupported frame specification")))
+    (when (eq kind :groups)
+      (when (or (and (eq skind :following) (eq ekind :current-row))
+                (and (eq skind :current-row) (eq ekind :preceding)))
+        (error 'sql-runtime-error :code "42803"
+               :message "unsupported frame specification")))
     nil))
 
 (defun window-validate-node (node)
@@ -166,6 +176,12 @@ that SQLite forbids them in.  Returns the select list's window call nodes."
                       "frame starting offset must be a non-negative integer"
                       "frame ending offset must be a non-negative integer")))
 
+(defun window-range-offset-error (start-p)
+  (error 'sql-runtime-error :code "42803"
+         :message (if start-p
+                      "frame starting offset must be a non-negative number"
+                      "frame ending offset must be a non-negative number")))
+
 (defun window-integer-arg (v start-p)
   "V as a non-negative integer window offset, or a loud error."
   (cond ((integerp v) (if (>= v 0) v (window-frame-offset-error start-p)))
@@ -174,12 +190,67 @@ that SQLite forbids them in.  Returns the select list's window call nodes."
          (truncate v))
         (t (window-frame-offset-error start-p))))
 
-(defun window-bound-offset (bound start-p db params)
-  "The non-negative integer offset of an `N PRECEDING' / `N FOLLOWING' bound."
+(defun window-parse-strict-number (s)
+  "Parse S as a complete finite SQL numeric literal (surrounding ASCII
+whitespace allowed).  Returns an integer or finite double-float, or NIL."
+  (let* ((n (length s))
+         (i 0)
+         (end n)
+         (digits 0)
+         (isfloat nil))
+    (do () ((or (>= i end) (not (sql-ws-p (char s i))))) (incf i))
+    (do () ((or (<= end i) (not (sql-ws-p (char s (1- end)))))) (decf end))
+    (when (>= i end) (return-from window-parse-strict-number nil))
+    (let ((start i))
+      (when (or (char= (char s i) #\+) (char= (char s i) #\-))
+        (incf i))
+      (do () ((or (>= i end) (not (digit-char-p (char s i)))))
+        (incf i)
+        (incf digits))
+      (when (and (< i end) (char= (char s i) #\.))
+        (setq isfloat t)
+        (incf i)
+        (do () ((or (>= i end) (not (digit-char-p (char s i)))))
+          (incf i)
+          (incf digits)))
+      (when (and (> digits 0) (< i end)
+                 (let ((c (char s i))) (or (char= c #\e) (char= c #\E))))
+        (setq isfloat t)
+        (incf i)
+        (when (and (< i end) (or (char= (char s i) #\+) (char= (char s i) #\-)))
+          (incf i))
+        (let ((edig 0))
+          (do () ((or (>= i end) (not (digit-char-p (char s i)))))
+            (incf i)
+            (incf edig))
+          (when (= edig 0) (return-from window-parse-strict-number nil))))
+      (when (or (= digits 0) (/= i end))
+        (return-from window-parse-strict-number nil))
+      (let ((val (numeric-text-to-number (subseq s start end) isfloat)))
+        (cond ((integerp val) val)
+              ((and (floatp val) (finite-double-p val)) val)
+              (t nil))))))
+
+(defun window-range-arg (v start-p)
+  "V as a non-negative finite number for a RANGE frame offset, or a loud error."
+  (let ((num (cond ((integerp v) v)
+                   ((and (floatp v) (finite-double-p v)) v)
+                   ((stringp v) (window-parse-strict-number v))
+                   (t nil))))
+    (if (and num (>= num 0))
+        num
+        (window-range-offset-error start-p))))
+
+(defun window-bound-offset (bound fkind start-p db params)
+  "The non-negative offset of an `N PRECEDING' / `N FOLLOWING' bound.
+RANGE accepts any non-negative finite number (or numeric string); ROWS and
+GROUPS require a non-negative integer."
   (let ((raw (eval-expr (window-bound-expr bound)
                         (make-ectx :frame (make-rowframe :groups nil)
                                    :db db :params params))))
-    (window-integer-arg raw start-p)))
+    (if (eq fkind :range)
+        (window-range-arg raw start-p)
+        (window-integer-arg raw start-p))))
 
 (defun window-order-keys (ec order-items)
   "The window ORDER BY key values of one input row."
@@ -264,7 +335,126 @@ group, and the 1-based dense-rank of that group."
         (incf p)))
     (values pstart pend dense)))
 
-(defun window-frame-bounds (p n pstart pend fkind skind ekind soff eoff has-order)
+(defun window-group-bounds (pstart pend dense)
+  "From peer-group vectors (PSTART, PEND, DENSE), return (values GSTART GEND),
+vectors indexed by 0-based group index holding each group's first and last
+position in the sorted partition."
+  (let ((n (length pstart))
+        (gs nil)
+        (ge nil)
+        (prev 0))
+    (do ((q 0 (1+ q)))
+        ((>= q n))
+      (let ((g (aref dense q)))
+        (when (/= g prev)
+          (push (aref pstart q) gs)
+          (push (aref pend q) ge)
+          (setq prev g))))
+    (values (list-to-vec (nreverse gs))
+            (list-to-vec (nreverse ge)))))
+
+(defun window-range-add (a b)
+  "Compute A + B for finite numeric SQL values, returning :pos-inf / :neg-inf on
+double overflow (or an exact integer / finite double-float)."
+  (if (and (integerp a) (integerp b))
+      (+ a b)
+      (let ((fa (float a 1.0d0))
+            (fb (float b 1.0d0)))
+        (handler-case
+            (let ((r (+ fa fb)))
+              (cond ((finite-double-p r) r)
+                    ((> r 0.0d0) :pos-inf)
+                    ((< r 0.0d0) :neg-inf)
+                    (t 0.0d0)))
+          (error ()
+            (if (or (> fa 0.0d0) (> fb 0.0d0)) :pos-inf :neg-inf))))))
+
+(defun window-range-sub (a b)
+  (window-range-add a (- b)))
+
+(defun window-range-cmp-num (v tgt)
+  "Compare finite numeric value V with target TGT (number, :neg-inf, :pos-inf)."
+  (cond ((eq tgt :neg-inf) 1)
+        ((eq tgt :pos-inf) -1)
+        (t (sql-value-compare v tgt))))
+
+(defun window-range-numeric-slice (perm okeys)
+  "Return (values NUM-LO NUM-HI) of the contiguous slice of numeric ORDER BY
+keys in PERM, or (values 0 -1) when none are numeric."
+  (let ((n (length perm))
+        (lo nil)
+        (hi -1))
+    (dotimes (q n)
+      (let ((k (first (aref okeys (aref perm q)))))
+        (when (sql-number-p k)
+          (unless lo (setq lo q))
+          (setq hi q))))
+    (if lo (values lo hi) (values 0 -1))))
+
+(defun window-range-first-ge (perm okeys num-lo num-hi desc-p tgt)
+  "First position in [NUM-LO, NUM-HI] matching >= TGT (ASC) or <= TGT (DESC).
+Returns (1+ NUM-HI) when no numeric row matches."
+  (let ((lo num-lo)
+        (hi (1+ num-hi)))
+    (do () ((>= lo hi) lo)
+      (let* ((mid (floor (+ lo hi) 2))
+             (v (first (aref okeys (aref perm mid))))
+             (cmp (window-range-cmp-num v tgt))
+             (ok (if desc-p (<= cmp 0) (>= cmp 0))))
+        (if ok (setq hi mid) (setq lo (1+ mid)))))))
+
+(defun window-range-last-le (perm okeys num-lo num-hi desc-p tgt)
+  "Last position in [NUM-LO, NUM-HI] matching <= TGT (ASC) or >= TGT (DESC).
+Returns (1- NUM-LO) when no numeric row matches."
+  (let ((lo num-lo)
+        (hi (1+ num-hi)))
+    (do () ((>= lo hi) (1- lo))
+      (let* ((mid (floor (+ lo hi) 2))
+             (v (first (aref okeys (aref perm mid))))
+             (cmp (window-range-cmp-num v tgt))
+             (ok (if desc-p (>= cmp 0) (<= cmp 0))))
+        (if ok (setq lo (1+ mid)) (setq hi mid))))))
+
+(defun window-range-offset-bounds (p n perm pstart pend okeys desc-p
+                                   num-lo num-hi skind ekind soff eoff)
+  "Inclusive frame bounds (values START END) for a RANGE frame with numeric
+offsets over a single ORDER BY expression.  For non-numeric current keys (NULL,
+TEXT, BLOB), offset bounds match only the row's own peer group, per SQLite."
+  (let ((cur (first (aref okeys (aref perm p))))
+        s e)
+    (if (not (sql-number-p cur))
+        (setq s (if (eq skind :unbounded-preceding) 0 (aref pstart p))
+              e (if (eq ekind :unbounded-following) (1- n) (aref pend p)))
+        (progn
+          (setq s (cond ((eq skind :unbounded-preceding) 0)
+                        ((eq skind :current-row) (aref pstart p))
+                        ((eq skind :preceding)
+                         (let ((tgt (if desc-p
+                                        (window-range-add cur soff)
+                                        (window-range-sub cur soff))))
+                           (window-range-first-ge perm okeys num-lo num-hi desc-p tgt)))
+                        (t
+                         (let ((tgt (if desc-p
+                                        (window-range-sub cur soff)
+                                        (window-range-add cur soff))))
+                           (window-range-first-ge perm okeys num-lo num-hi desc-p tgt)))))
+          (setq e (cond ((eq ekind :unbounded-following) (1- n))
+                        ((eq ekind :current-row) (aref pend p))
+                        ((eq ekind :preceding)
+                         (let ((tgt (if desc-p
+                                        (window-range-add cur eoff)
+                                        (window-range-sub cur eoff))))
+                           (window-range-last-le perm okeys num-lo num-hi desc-p tgt)))
+                        (t
+                         (let ((tgt (if desc-p
+                                        (window-range-sub cur eoff)
+                                        (window-range-add cur eoff))))
+                           (window-range-last-le perm okeys num-lo num-hi desc-p tgt)))))))
+    (values (max 0 s) (min (1- n) e))))
+
+(defun window-frame-bounds (p n perm pstart pend dense gstart gend
+                            okeys desc-p num-lo num-hi
+                            fkind skind ekind soff eoff has-order)
   "Inclusive frame bounds (values START END) for the row at position P of a
 partition of N rows.  START > END denotes the empty frame."
   (let (s e)
@@ -284,6 +474,31 @@ partition of N rows.  START > END denotes the empty frame."
                      ((eq ekind :current-row) p)
                      ((eq ekind :preceding) (- p eoff))
                      (t (+ p eoff)))))
+      ((eq fkind :groups)
+       (let ((g (1- (aref dense p)))
+             (ng (length gstart)))
+         (setq s (cond ((eq skind :unbounded-preceding) 0)
+                       ((eq skind :current-row) (aref gstart g))
+                       ((eq skind :preceding)
+                        (let ((tg (- g soff)))
+                          (if (< tg 0) 0 (aref gstart tg))))
+                       (t
+                        (let ((tg (+ g soff)))
+                          (if (>= tg ng) n (aref gstart tg)))))
+               e (cond ((eq ekind :unbounded-following) (1- n))
+                       ((eq ekind :current-row) (aref gend g))
+                       ((eq ekind :preceding)
+                        (let ((tg (- g eoff)))
+                          (if (< tg 0) -1 (aref gend tg))))
+                       (t
+                        (let ((tg (+ g eoff)))
+                          (if (>= tg ng) (1- n) (aref gend tg))))))))
+      ((and (eq fkind :range)
+            (or (member skind '(:preceding :following))
+                (member ekind '(:preceding :following))))
+       (return-from window-frame-bounds
+         (window-range-offset-bounds p n perm pstart pend okeys desc-p
+                                     num-lo num-hi skind ekind soff eoff)))
       (t                                    ; :range (no numeric offsets)
        (setq s (if (eq skind :current-row) (aref pstart p) 0)
              e (if (eq ekind :unbounded-following) (1- n) (aref pend p)))))
@@ -380,7 +595,8 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
   (let ((v (eval-expr (second (func-expr-args node)) (aref ecv i))))
     (window-integer-arg v nil)))
 
-(defun window-value-at (node kind p n perm pstart pend dense ekind
+(defun window-value-at (node kind p n perm pstart pend dense gstart gend
+                        okeys desc-p num-lo num-hi ekind
                         fkind skind soff eoff has-order argvecs filtvec
                         offvec ecv)
   "The value of window call NODE for the row at position P of its partition."
@@ -423,7 +639,9 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
              (error 'sql-runtime-error :code "22023"
                     :message "second argument to nth_value() must be a positive integer"))))
        (multiple-value-bind (s e)
-           (window-frame-bounds p n pstart pend fkind skind ekind soff eoff has-order)
+           (window-frame-bounds p n perm pstart pend dense gstart gend
+                                okeys desc-p num-lo num-hi
+                                fkind skind ekind soff eoff has-order)
          (cond
            ((> s e) +sql-null+)
            ((eq kind :first-value) (aref (first argvecs) (aref perm s)))
@@ -444,8 +662,9 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
              (t +sql-null+))))
     (t
      (multiple-value-bind (s e)
-         (window-frame-bounds p n pstart pend fkind skind ekind soff eoff
-                              has-order)
+         (window-frame-bounds p n perm pstart pend dense gstart gend
+                              okeys desc-p num-lo num-hi
+                              fkind skind ekind soff eoff has-order)
        (window-aggregate-over-frame node perm s e argvecs filtvec)))))
 
 (defun compute-one-window (node ecv db params)
@@ -459,13 +678,17 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
          (eb (window-spec-end spec))
          (skind (and sb (window-bound-kind sb)))
          (ekind (and eb (window-bound-kind eb)))
-         (soff (if (member skind '(:preceding :following))
-                   (window-bound-offset sb t db params)
-                   0))
-         (eoff (if (member ekind '(:preceding :following))
-                   (window-bound-offset eb nil db params)
-                   0))
          (nrows (length ecv))
+         (range-off-p (and (eq fkind :range)
+                           (or (member skind '(:preceding :following))
+                               (member ekind '(:preceding :following)))))
+         (desc-p (and order-items (eq (order-item-dir (first order-items)) :desc)))
+         (soff (if (and (> nrows 0) (member skind '(:preceding :following)))
+                   (window-bound-offset sb fkind t db params)
+                   0))
+         (eoff (if (and (> nrows 0) (member ekind '(:preceding :following)))
+                   (window-bound-offset eb fkind nil db params)
+                   0))
          (out (make-array nrows :initial-element +sql-null+))
          (okeys (when order-items
                   (let ((v (make-array nrows)))
@@ -486,13 +709,23 @@ REAL, SUM/AVG/MIN/MAX over an empty or all-NULL frame = NULL)."
       (let ((perm (window-sort-partition grp okeys order-items)))
         (multiple-value-bind (pstart pend dense)
             (window-peer-info perm okeys)
-          (let ((n (length perm)))
-            (do ((p 0 (1+ p)))
-                ((>= p n))
-              (setf (aref out (aref perm p))
-                    (window-value-at node kind p n perm pstart pend dense ekind
-                                     fkind skind soff eoff (and order-items t)
-                                     argvecs filtvec offvec ecv)))))))
+          (multiple-value-bind (gstart gend)
+              (if (eq fkind :groups)
+                  (window-group-bounds pstart pend dense)
+                  (values nil nil))
+            (multiple-value-bind (num-lo num-hi)
+                (if range-off-p
+                    (window-range-numeric-slice perm okeys)
+                    (values 0 -1))
+              (let ((n (length perm)))
+                (do ((p 0 (1+ p)))
+                    ((>= p n))
+                  (setf (aref out (aref perm p))
+                        (window-value-at node kind p n perm pstart pend dense
+                                         gstart gend okeys desc-p num-lo num-hi
+                                         ekind fkind skind soff eoff
+                                         (and order-items t)
+                                         argvecs filtvec offvec ecv)))))))))
     out))
 
 (defun compute-window-values (nodes row-ecs db params)
