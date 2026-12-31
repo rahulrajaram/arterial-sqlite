@@ -33,6 +33,9 @@
             attach-mark-schema-dirty
             attach-record-stmt-dirty
             attach-begin-snapshot
+            attach-savepoint
+            attach-release-savepoint
+            attach-rollback-to-savepoint
             attach-rollback-attached-dbs
             attach-sync-child-to-schema
             attach-sync-schema-to-child
@@ -44,6 +47,9 @@
 
 ;; db -> list of (name sc tables-copy indexes-copy dirty-entry-copy user-version)
 (defvar *attached-schema-snapshots* (make-hash-table :test #'eq))
+
+;; db -> stack of (savepoint-name . snapshot-list)
+(defvar *attached-savepoints* (make-hash-table :test #'eq))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Path & target validation helpers
@@ -79,9 +85,41 @@
         (or merged (concatenate 'string (%attach-cwd-dir) path)))))
 
 (defun %attach-canonical-path (abs-path)
-  "Resolve symlinks on an existing file path when possible."
+  "Resolve symlinks on an existing file path (or its parent directory when the
+file does not yet exist)."
   (or (ignore-errors (namestring (truename abs-path)))
+      (let ((slash (position #\/ abs-path :from-end t)))
+        (when slash
+          (let* ((dir (subseq abs-path 0 (1+ slash)))
+                 (base (subseq abs-path (1+ slash)))
+                 (rdir (ignore-errors (namestring (truename dir)))))
+            (when rdir
+              (concatenate 'string
+                           (if (and (> (length rdir) 0)
+                                    (char= (char rdir (1- (length rdir))) #\/))
+                               rdir
+                               (concatenate 'string rdir "/"))
+                           base)))))
       abs-path))
+
+(defun %attach-path-in-use-p (db real-path)
+  "True when REAL-PATH matches DB's main file or any already-attached file DB.
+Rejecting self-attach and duplicate-path attach prevents per-fd flock(2)
+self-deadlock and split-brain divergence."
+  (let ((mp (asql-db-path db)))
+    (when (and (stringp mp)
+               (not (memory-path-p mp))
+               (string= (%attach-canonical-path (%attach-abs-path mp)) real-path))
+      (return-from %attach-path-in-use-p t)))
+  (let ((h (asql-db-attached db)))
+    (when h
+      (maphash (lambda (k sc)
+                 (declare (ignore k))
+                 (let ((sp (and sc (attached-schema-path sc))))
+                   (when (and (stringp sp) (string= sp real-path))
+                     (return-from %attach-path-in-use-p t))))
+               h)))
+  nil)
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Key translation & struct copying helpers
@@ -110,7 +148,8 @@
                    :uniques (asql-table-uniques tbl)
                    :checks (asql-table-checks tbl)
                    :strict (asql-table-strict tbl)
-                   :without-rowid (asql-table-without-rowid tbl)))
+                   :without-rowid (asql-table-without-rowid tbl)
+                   :max-rowid (asql-table-max-rowid tbl)))
 
 (defun %attach-copy-index (ix new-table)
   "Copy ASQL-INDEX struct shell pointing at table NEW-TABLE."
@@ -310,40 +349,85 @@ file-backed schema dirty."
         (maphash (lambda (k v) (setf (gethash k ht) v)) (cdr e)))
       (cons (car e) ht))))
 
+(defun %attach-take-snapshot-list (db)
+  "Capture live tables/indexes/dirty state/user-version for every attached schema."
+  (let ((h (and db (asql-db-attached db)))
+        (snaps nil))
+    (when h
+      (maphash (lambda (name sc)
+                 (push (list name sc
+                             (%attach-copy-hash-tables (attached-schema-tables sc))
+                             (%attach-copy-hash-indexes (attached-schema-indexes sc))
+                             (%attach-copy-dirty-entry (gethash sc *attached-schema-dirty*))
+                             (attached-schema-user-version sc))
+                       snaps))
+               h))
+    snaps))
+
+(defun %attach-restore-snapshot-list (snaps)
+  "Restore attached schemas from SNAPS, copying entries so repeated
+ROLLBACK TO the same savepoint remains idempotent."
+  (dolist (s snaps)
+    (let ((sc (second s)))
+      (when sc
+        (setf (attached-schema-tables sc) (%attach-copy-hash-tables (third s))
+              (attached-schema-indexes sc) (%attach-copy-hash-indexes (fourth s))
+              (attached-schema-user-version sc) (sixth s))
+        (if (fifth s)
+            (setf (gethash sc *attached-schema-dirty*)
+                  (%attach-copy-dirty-entry (fifth s)))
+            (remhash sc *attached-schema-dirty*))))))
+
 (defun attach-begin-snapshot (db)
-  "Save attached schemas' live tables/indexes/dirty state at BEGIN."
+  "Save attached schemas' live tables/indexes/dirty state at BEGIN (or implicit
+SAVEPOINT transaction start)."
   (let ((h (and db (asql-db-attached db))))
     (when (and h (> (hash-table-count h) 0))
-      (let ((snaps nil))
-        (maphash (lambda (name sc)
-                   (push (list name sc
-                               (%attach-copy-hash-tables (attached-schema-tables sc))
-                               (%attach-copy-hash-indexes (attached-schema-indexes sc))
-                               (%attach-copy-dirty-entry (gethash sc *attached-schema-dirty*))
-                               (attached-schema-user-version sc))
-                         snaps))
-                 h)
-        (setf (gethash db *attached-schema-snapshots*) snaps))))
+      (setf (gethash db *attached-schema-snapshots*)
+            (%attach-take-snapshot-list db))
+      (remhash db *attached-savepoints*)))
+  (values))
+
+(defun attach-savepoint (db name)
+  "Push a named savepoint snapshot for DB's attached schemas."
+  (let ((h (and db (asql-db-attached db))))
+    (when (and h (> (hash-table-count h) 0))
+      (push (cons name (%attach-take-snapshot-list db))
+            (gethash db *attached-savepoints*))))
+  (values))
+
+(defun attach-release-savepoint (db name)
+  "Drop savepoint NAME and every savepoint created after it for attached schemas."
+  (let ((sps (and db (gethash db *attached-savepoints*))))
+    (when sps
+      (let ((rest (cdr (member name sps :key #'car :test #'string=))))
+        (if rest
+            (setf (gethash db *attached-savepoints*) rest)
+            (remhash db *attached-savepoints*)))))
+  (values))
+
+(defun attach-rollback-to-savepoint (db name)
+  "Restore attached schemas to named savepoint NAME and drop newer savepoints,
+keeping NAME itself on the stack (matching SQLite ROLLBACK TO semantics)."
+  (let ((sps (and db (gethash db *attached-savepoints*))))
+    (when sps
+      (let ((tail (member name sps :key #'car :test #'string=)))
+        (when tail
+          (%attach-restore-snapshot-list (cdar tail))
+          (setf (gethash db *attached-savepoints*) tail)))))
   (values))
 
 (defun attach-rollback-attached-dbs (db)
   "Restore attached schemas' tables/indexes/dirty state on ROLLBACK."
   (let ((snaps (and db (gethash db *attached-schema-snapshots*))))
     (when snaps
-      (dolist (s snaps)
-        (let ((sc (second s)))
-          (when sc
-            (setf (attached-schema-tables sc) (third s)
-                  (attached-schema-indexes sc) (fourth s)
-                  (attached-schema-user-version sc) (sixth s))
-            (if (fifth s)
-                (setf (gethash sc *attached-schema-dirty*) (fifth s))
-                (remhash sc *attached-schema-dirty*)))))
-      (remhash db *attached-schema-snapshots*)))
+      (%attach-restore-snapshot-list snaps)))
+  (remhash db *attached-schema-snapshots*)
+  (remhash db *attached-savepoints*)
   (values))
 
 (defun attach-clear-db-state (db)
-  "Drop per-DB snapshot and dirty entries for DB's attached schemas."
+  "Drop per-DB snapshot, savepoint, and dirty entries for DB's attached schemas."
   (let ((h (and db (asql-db-attached db))))
     (when h
       (maphash (lambda (k sc)
@@ -351,6 +435,7 @@ file-backed schema dirty."
                  (remhash sc *attached-schema-dirty*))
                h)))
   (remhash db *attached-schema-snapshots*)
+  (remhash db *attached-savepoints*)
   (values))
 
 ;;;; ---------------------------------------------------------------------------
@@ -391,7 +476,13 @@ file-backed schema dirty."
   (values))
 
 (defun attach-persist-attached-dbs (db &key force-checkpoint)
-  "Persist every dirty file-backed attached schema owned by DB."
+  "Persist every dirty file-backed attached schema owned by DB.
+NOTE: Two processes attaching the same pair of files in opposite order acquire
+each child's flock in hash iteration order and fail with bounded SQLSTATE 55P03
+after busy_timeout rather than deadlocking permanently (no global lock-rank
+table in this slice).  Also note there is no SQLite-style super-journal 2PC:
+on COMMIT, attached schemas are persisted before EXEC-COMMIT clears main's
+tx-active/tx-snapshot so an attached-DB failure leaves main rollbackable."
   (let ((h (and db (asql-db-attached db))))
     (when h
       (maphash (lambda (k sc)
@@ -399,6 +490,7 @@ file-backed schema dirty."
                  (%attach-persist-one db sc :force-checkpoint force-checkpoint))
                h)))
   (remhash db *attached-schema-snapshots*)
+  (remhash db *attached-savepoints*)
   (values))
 
 (defun attach-refresh-attached-dbs (db)
@@ -478,24 +570,31 @@ active transactions with 25001, and duplicate/reserved aliases with HY000."
          (make-exec-result :command-p t :tag "ATTACH")))
       (t
        (let* ((abs-path (%attach-abs-path target))
-              (child (open-db abs-path))
-              (ok nil))
-         (unwind-protect
-              (let* ((real-path (%attach-canonical-path abs-path))
-                     (sc (make-attached-schema :name name
-                                               :tables (make-hash-table :test 'equal)
-                                               :indexes (make-hash-table :test 'equal)
-                                               :journal-mode (or (asql-db-journal-mode child) "wal")
-                                               :db child
-                                               :path real-path)))
-                (attach-sync-child-to-schema sc child)
-                (let ((h (or (asql-db-attached db)
-                             (setf (asql-db-attached db) (make-hash-table :test 'equal)))))
-                  (setf (gethash name h) sc))
-                (setq ok t)
-                (make-exec-result :command-p t :tag "ATTACH"))
-           (unless ok
-             (ignore-errors (close-db child)))))))))
+              (pre-real (%attach-canonical-path abs-path)))
+         (when (%attach-path-in-use-p db pre-real)
+           (error 'sql-runtime-error :code "HY000"
+                  :message (format nil "database ~A is already attached" target)))
+         (let ((child (open-db abs-path))
+               (ok nil))
+           (unwind-protect
+                (let ((real-path (%attach-canonical-path abs-path)))
+                  (when (%attach-path-in-use-p db real-path)
+                    (error 'sql-runtime-error :code "HY000"
+                           :message (format nil "database ~A is already attached" target)))
+                  (let ((sc (make-attached-schema :name name
+                                                  :tables (make-hash-table :test 'equal)
+                                                  :indexes (make-hash-table :test 'equal)
+                                                  :journal-mode (or (asql-db-journal-mode child) "wal")
+                                                  :db child
+                                                  :path real-path)))
+                    (attach-sync-child-to-schema sc child)
+                    (let ((h (or (asql-db-attached db)
+                                 (setf (asql-db-attached db) (make-hash-table :test 'equal)))))
+                      (setf (gethash name h) sc))
+                    (setq ok t)
+                    (make-exec-result :command-p t :tag "ATTACH")))
+             (unless ok
+               (ignore-errors (close-db child))))))))))
 
 (defun exec-detach-impl (db stmt)
   "DETACH [DATABASE] name: flush/persist/checkpoint any file-backed child DB
@@ -514,14 +613,17 @@ the schema entry from DB."
         (error 'sql-runtime-error :code "HY000"
                :message (format nil "no such database: ~A" raw-name)))
       (let ((child (attached-schema-db sc)))
-        (when child
-          ;; Persist & checkpoint while holding child's lock; if persist fails
-          ;; (e.g. 55P03 / 40001), keep sc attached so no data is silently lost.
-          (%attach-persist-one db sc :force-checkpoint t)
-          (setf (attached-schema-db sc) nil)
-          (unwind-protect
-               (close-db child)
-            (setf (attached-schema-db sc) nil))))
-      (%attach-clear-schema-dirty sc)
-      (remhash name (asql-db-attached db))
+        (if child
+            ;; Persist & checkpoint while holding child's lock; if persist fails
+            ;; (e.g. 55P03 / 40001), keep sc attached so no data is silently lost.
+            (progn
+              (%attach-persist-one db sc :force-checkpoint t)
+              (unwind-protect
+                   (close-db child)
+                (setf (attached-schema-db sc) nil)
+                (%attach-clear-schema-dirty sc)
+                (remhash name (asql-db-attached db))))
+            (progn
+              (%attach-clear-schema-dirty sc)
+              (remhash name (asql-db-attached db)))))
       (make-exec-result :command-p t :tag "DETACH"))))
