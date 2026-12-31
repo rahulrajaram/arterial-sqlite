@@ -96,7 +96,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
 ;;;; Lookup tables (char classes, powers of 10, canonical keywords, punct)
 ;;;; ---------------------------------------------------------------------------
 
-;; 0=other, 1=ws, 2=lower/_, 3=upper, 4=digit, 5=$
+;; 0=other, 1=ws, 2=lower/_, 3=upper, 4=digit, 5=$, 6=unambiguous single-char punct
 (defparameter *char-class-table*
   (let ((tbl (make-array 128 :initial-element 0)))
     (dolist (code '(32 9 10 12 13))
@@ -109,6 +109,8 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
     (do ((code 48 (1+ code))) ((> code 57))
       (setf (svref tbl code) 4))
     (setf (svref tbl 36) 5)
+    (dolist (ch '(#\( #\) #\, #\; #\+ #\* #\% #\& #\~))
+      (setf (svref tbl (char-code ch)) 6))
     tbl))
 
 (defparameter *single-char-lower*
@@ -517,6 +519,10 @@ Returns TS with LEN/POS/SQL initialized."
             ;; Whitespace (cls=1)
             ((= cls 1)
              (incf i))
+            ;; Unambiguous single-char punctuation (cls=6)
+            ((= cls 6)
+             (incf i)
+             (emit :punct (svref ptbl code) i (svref pitbl code)))
             ;; Identifiers / keywords (cls=2 lower/_, cls=3 upper/non-ascii)
             ((or (= cls 2) (= cls 3))
              (let ((start i)
@@ -525,7 +531,7 @@ Returns TS with LEN/POS/SQL initialized."
                (loop while (< i n) do
                  (let* ((k (char-code (char sql i)))
                         (kcls (if (< k 128) (svref ctbl k) 3)))
-                   (if (>= kcls 2)
+                   (if (and (>= kcls 2) (<= kcls 5))
                        (progn
                          (when (= kcls 3) (setq has-upper t))
                          (incf i))

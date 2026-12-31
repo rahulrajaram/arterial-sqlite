@@ -2839,30 +2839,45 @@ without releasing the lock in between."
   (values))
 
 (defun exec-statement (db stmt params)
-  (let* ((read-only (stmt-read-only-p stmt)))
-    (when (and (or (not read-only) (stmt-pragma-p stmt))
-               (%tier-b-query-only-p db)
-               (stmt-mutating-p stmt))
-      (error 'sql-runtime-error :code "25006"
-             :message "read-only transaction"))
-    (let* ((autocommit (not (asql-db-tx-active db)))
-           (file-backed (and (asql-db-pager db)
-                             (null (asql-db-shared db))
-                             (asql-db-lock-file db))))
-      ;; Fast path 1: non-file-backed read-only (:memory: / pgwire session view).
-      (when (and read-only (null file-backed))
-        (let ((res (exec-statement-1 db stmt params)))
-          (when (asql-db-shared db)
-            (tx-log-record db stmt params))
-          (return-from exec-statement res)))
-      ;; Fast path 2: non-file-backed active transaction DML (:memory: / pgwire session view).
-      (when (and (not autocommit)
-                 (null file-backed)
-                 (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)))
-        (let ((res (exec-statement-1 db stmt params)))
-          (when (asql-db-shared db)
-            (tx-log-record db stmt params))
-          (return-from exec-statement res)))
+  (let* ((file-backed (and (asql-db-pager db)
+                           (null (asql-db-shared db))
+                           (asql-db-lock-file db))))
+    ;; Hot path A: non-file-backed SELECT skips 9-way stmt-read-only-p and query_only check.
+    (when (and (null file-backed) (stmt-select-p stmt))
+      (let ((res (exec-statement-1 db stmt params)))
+        (when (asql-db-shared db)
+          (tx-log-record db stmt params))
+        (return-from exec-statement res)))
+    ;; Hot path B: non-file-backed active-transaction INSERT skips stmt-read-only-p/stmt-mutating-p.
+    (when (and (null file-backed) (asql-db-tx-active db) (stmt-insert-p stmt))
+      (when (%tier-b-query-only-p db)
+        (error 'sql-runtime-error :code "25006"
+               :message "read-only transaction"))
+      (let ((res (exec-statement-1 db stmt params)))
+        (when (asql-db-shared db)
+          (tx-log-record db stmt params))
+        (return-from exec-statement res)))
+    (let* ((read-only (stmt-read-only-p stmt)))
+      (when (and (or (not read-only) (stmt-pragma-p stmt))
+                 (%tier-b-query-only-p db)
+                 (stmt-mutating-p stmt))
+        (error 'sql-runtime-error :code "25006"
+               :message "read-only transaction"))
+      (let* ((autocommit (not (asql-db-tx-active db))))
+        ;; Fast path 1: non-file-backed read-only (:memory: / pgwire session view).
+        (when (and read-only (null file-backed))
+          (let ((res (exec-statement-1 db stmt params)))
+            (when (asql-db-shared db)
+              (tx-log-record db stmt params))
+            (return-from exec-statement res)))
+        ;; Fast path 2: non-file-backed active transaction DML (:memory: / pgwire session view).
+        (when (and (not autocommit)
+                   (null file-backed)
+                   (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)))
+          (let ((res (exec-statement-1 db stmt params)))
+            (when (asql-db-shared db)
+              (tx-log-record db stmt params))
+            (return-from exec-statement res)))
       ;; Fast path 3: active transaction already holds :exclusive lock for DML.
       ;; Still unwind-protect tx-lock-end in case a trigger RAISE(ROLLBACK)
       ;; terminates the transaction inside exec-statement-1.
@@ -3082,7 +3097,7 @@ without releasing the lock in between."
         (when (and use-tx-lock
                    (or end-tx-lock
                        (and release-on-no-tx (not (asql-db-tx-active db)))))
-          (funcall 'tx-lock-end db)))))))
+          (funcall 'tx-lock-end db))))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Session configuration (SET / SHOW / RESET)
