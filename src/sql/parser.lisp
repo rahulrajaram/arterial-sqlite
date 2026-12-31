@@ -195,12 +195,15 @@ instead of the normalized type name that CAST uses."
            ((string= w "glob") (cons :glob *cmp-prec*))
            ((string= w "between") (cons :between *cmp-prec*))
            ((string= w "collate") (cons :collate *collate-prec*))
+           ((string= w "notnull") (cons :notnull *cmp-prec*))
+           ((string= w "isnull") (cons :isnull *cmp-prec*))
            ((string= w "not")
             (let ((tok2 (peek 1)))
               (cond ((kw-p tok2 "in") (cons :not-in *cmp-prec*))
                     ((kw-p tok2 "like") (cons :not-like *cmp-prec*))
                     ((kw-p tok2 "glob") (cons :not-glob *cmp-prec*))
                     ((kw-p tok2 "between") (cons :not-between *cmp-prec*))
+                    ((kw-p tok2 "null") (cons :not-null *cmp-prec*))
                     (t nil))))
            (t nil))))
       ((eq (token-kind tok) :punct)
@@ -208,6 +211,7 @@ instead of the normalized type name that CAST uses."
          (cond
            ((assoc v *compare-ops* :test #'string=) (cons :cmp *cmp-prec*))
            ((string= v "||") (cons :concat *concat-prec*))
+           ((or (string= v "<<") (string= v ">>")) (cons :shift 55))
            ((or (string= v "+") (string= v "-")) (cons :add *add-prec*))
            ((or (string= v "*") (string= v "/") (string= v "%")) (cons :mul *mul-prec*))
            (t nil))))
@@ -258,6 +262,13 @@ instead of the normalized type name that CAST uses."
             (make-binary-expr :op (if neg :ne :eq)
                               :left left :right (make-lit-expr :value 0)))
            (t (syntax-err "expected NULL or DISTINCT FROM after IS")))))
+      ((eq class :shift)
+       (let ((text (token-val (next-tok))))
+         (make-binary-expr :op (if (string= text "<<") :lshift :rshift)
+                           :left left :right (parse-expr prec))))
+      ((eq class :notnull) (next-tok) (make-is-null-expr :arg left :not-p t))
+      ((eq class :isnull) (next-tok) (make-is-null-expr :arg left :not-p nil))
+      ((eq class :not-null) (next-tok) (expect-kw "null") (make-is-null-expr :arg left :not-p t))
       ((eq class :in) (next-tok) (parse-in-tail left nil))
       ((eq class :not-in) (next-tok) (expect-kw "in") (parse-in-tail left t))
       ((eq class :like) (next-tok) (parse-like-tail left nil nil))
@@ -295,14 +306,30 @@ instead of the normalized type name that CAST uses."
                     :not-p notp :glob-p glob-p)))
 
 (defun parse-in-tail (left notp)
-  (expect-punct "(")
-  (if (or (kw-p (peek) "select") (kw-p (peek) "with"))
-      (let ((q (parse-select)))
-        (expect-punct ")")
-        (make-in-expr :arg left :items nil :query q :not-p notp))
-      (let ((items (if (punct-p (peek) ")") nil (parse-expr-list))))
-        (expect-punct ")")
-        (make-in-expr :arg left :items items :query nil :not-p notp))))
+  (cond
+    ((accept-punct "(")
+     (if (or (kw-p (peek) "select") (kw-p (peek) "with"))
+         (let ((q (parse-select)))
+           (expect-punct ")")
+           (make-in-expr :arg left :items nil :query q :not-p notp))
+         (let ((items (if (punct-p (peek) ")") nil (parse-expr-list))))
+           (expect-punct ")")
+           (make-in-expr :arg left :items items :query nil :not-p notp))))
+    ((name-token-p (peek))
+     ;; SQLite shorthand: expr [NOT] IN [schema.]table_name
+     (let* ((first (token-val (next-tok)))
+            (schema nil)
+            (name first))
+       (when (accept-punct ".")
+         (setq schema first
+               name (parse-name "table name")))
+       (make-in-expr
+        :arg left :items nil
+        :query (make-stmt-select
+                :columns (list (make-select-item :expr (make-star-expr :table nil)))
+                :from (make-table-ref :name name :schema schema))
+        :not-p notp)))
+    (t (expect-punct "("))))
 
 (defun parse-prefix ()
   (let ((tok (peek)))
@@ -694,7 +721,12 @@ token does not start a join.  KIND is :inner, :left, :right, :full or :cross."
        (when (accept-punct ".")
          (setq schema first
                name (parse-name "table name")))
-       (make-table-ref :name name :alias (parse-opt-alias) :schema schema)))
+       (let ((alias (parse-opt-alias)))
+         ;; SQLite optional table-scan hint: NOT INDEXED
+         (when (and (kw-p (peek) "not") (kw-p (peek 1) "indexed"))
+           (next-tok)
+           (next-tok))
+         (make-table-ref :name name :alias alias :schema schema))))
     (t (syntax-err "expected a table reference in FROM"))))
 
 ;;;; ---------------------------------------------------------------------------

@@ -841,15 +841,11 @@ alist of (EXPRESSION . OUTPUT-NAME)."
 
 (defun resolve-assignment-columns (tbl sets)
   "Resolve the column names of an assignment list SETS against TBL, refusing
-unknown or duplicate target columns (shared by UPDATE, UPSERT and EXPLAIN)."
-  (let ((cnames (table-col-names tbl))
-        (seen (make-hash-table :test 'equal)))
+unknown or generated target columns.  Duplicate target columns are permitted
+matching SQLite 3.53.1 (the last assignment wins)."
+  (let ((cnames (table-col-names tbl)))
     (mapcar (lambda (s)
               (let ((cn (car s)))
-                (when (nth-value 1 (gethash cn seen))
-                  (error 'sql-runtime-error :code "42701"
-                         :message (format nil "duplicate column name: ~A" cn)))
-                (setf (gethash cn seen) t)
                 (let ((pos (position cn cnames :test #'string=)))
                   (unless pos
                     (error 'sql-runtime-error :code "42703"

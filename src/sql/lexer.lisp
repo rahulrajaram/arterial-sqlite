@@ -175,7 +175,7 @@
                   (c1 (at 1))
                   (two (and c1 (concatenate 'string (string c) (string c1)))))
              (cond
-               ((and two (member two '("||" "<=" ">=" "<>" "!=" "==") :test #'string=))
+               ((and two (member two '("||" "<=" ">=" "<>" "!=" "==" "<<" ">>") :test #'string=))
                 (incf i 2)
                 (emit :punct (if (string= two "==") "=" two)))
                ((member c '(#\( #\) #\, #\; #\. #\* #\+ #\- #\/ #\% #\= #\< #\>
