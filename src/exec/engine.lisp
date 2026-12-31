@@ -502,13 +502,15 @@ A file-backed database replays its write-ahead log before its catalog is read."
                (when lf
                  (setq held (ignore-errors
                               (asql.storage::os-flock lf asql.storage::+lock-ex+)))
-                 (when held
-                   (multiple-value-bind (g pid) (db-read-lock-stamp lf)
-                     (declare (ignore pid))
-                     (when (/= g (asql-db-lock-gen db))
-                       ;; Another handle already recovered/checkpointed our WAL:
-                       ;; never flush stale staged pages or append at stale wal-pos!
-                       (setq stale t)))))
+                 (if (not held)
+                     ;; Never flush or append to the WAL without holding the lock.
+                     (setq stale t)
+                     (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+                       (declare (ignore pid))
+                       (when (/= g (asql-db-lock-gen db))
+                         ;; Another handle already recovered/checkpointed our WAL:
+                         ;; never flush stale staged pages or append at stale wal-pos!
+                         (setq stale t)))))
                (unless stale
                  (let ((flushed (persist-db db)))
                    (when (and (asql-db-wal db)
@@ -1986,9 +1988,23 @@ refused COMMIT publishes nothing at all."
                     (db-reload-from-disk db)
                     (db-release-lock db)
                     (setq locked nil))))
+               ((stmt-begin-p stmt)
+                (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
+                  (declare (ignore pid))
+                  (when (/= g (asql-db-lock-gen db))
+                    (db-acquire-lock db)
+                    (setq locked t)
+                    (db-reload-from-disk db)
+                    (db-release-lock db)
+                    (setq locked nil))))
                (is-commit
                 (db-acquire-lock db)
-                (setq locked t))
+                (setq locked t)
+                (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
+                  (declare (ignore pid))
+                  (when (/= g (asql-db-lock-gen db))
+                    (error 'sql-runtime-error :code "40001"
+                           :message "database changed by another process during transaction"))))
                ((not is-tx-ctrl)
                 (db-acquire-lock db)
                 (setq locked t)
