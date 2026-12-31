@@ -910,23 +910,27 @@ engine can honour are accepted; anything else is refused loudly."
       (or (ignore-errors (namestring (truename abs-path))) abs-path)))
 
 (defun %vacuum-probe-target (path)
-  "Inspect PATH without trapping on directories or poisoning pager FFI state.
-Returns (values STATUS SIZE) where STATUS is :missing, :directory, or :file."
+  "Inspect PATH without trapping on directories, blocking on FIFOs, or poisoning
+pager FFI state. Returns (values STATUS SIZE) where STATUS is :missing,
+:directory, :special, or :file."
   #+arterial
   (let* ((c-open (asql.storage::%libc-symbol "open"))
          (c-close (asql.storage::%libc-symbol "close"))
          (c-lseek (asql.storage::%libc-symbol "lseek"))
-         ;; O_RDONLY=0, O_DIRECTORY=#o200000, SEEK_END=2 on Linux
-         (dfd (arterial:foreign-call c-open :int :string path :int #o200000 :int 0)))
+         ;; O_RDONLY=0, O_NONBLOCK=#o4000, O_DIRECTORY=#o200000, SEEK_END=2 on Linux
+         (dfd (arterial:foreign-call c-open :int :string path
+                                     :int (logior #o200000 #o4000) :int 0)))
     (when (>= dfd 0)
       (ignore-errors (arterial:foreign-call c-close :int :int dfd))
       (return-from %vacuum-probe-target (values :directory 0)))
-    (let ((fd (arterial:foreign-call c-open :int :string path :int 0 :int 0)))
+    (let ((fd (arterial:foreign-call c-open :int :string path :int #o4000 :int 0)))
       (when (< fd 0)
         (return-from %vacuum-probe-target (values :missing 0)))
       (unwind-protect
            (let ((sz (arterial:foreign-call c-lseek :long :int fd :long 0 :int 2)))
-             (values :file (max 0 (or sz 0))))
+             (if (< (or sz -1) 0)
+                 (values :special 0)
+                 (values :file sz)))
         (ignore-errors (arterial:foreign-call c-close :int :int fd)))))
   #-arterial
   (let ((p (ignore-errors (probe-file path))))
@@ -1056,7 +1060,7 @@ compacted ASQLDB01 snapshot to the target file path."
               (error 'sql-runtime-error :code "HY000"
                      :message "output file already exists"))
             (multiple-value-bind (status sz) (%vacuum-probe-target abs-path)
-              (when (eq status :directory)
+              (when (or (eq status :directory) (eq status :special))
                 (error 'io-error
                        :message (format nil "unable to open database: ~A" target)))
               (when (and (eq status :file) (> sz 0))
@@ -1105,9 +1109,17 @@ compacted ASQLDB01 snapshot to the target file path."
      (or (%expr-contains-explicit-collation-p (in-expr-arg e) coll)
          (some (lambda (a) (%expr-contains-explicit-collation-p a coll))
                (in-expr-items e))))
+    ((case-expr-p e)
+     (or (%expr-contains-explicit-collation-p (case-expr-operand e) coll)
+         (some (lambda (w)
+                 (or (%expr-contains-explicit-collation-p (car w) coll)
+                     (%expr-contains-explicit-collation-p (cdr w) coll)))
+               (case-expr-whens e))
+         (%expr-contains-explicit-collation-p (case-expr-else e) coll)))
     ((like-expr-p e)
      (or (%expr-contains-explicit-collation-p (like-expr-arg e) coll)
-         (%expr-contains-explicit-collation-p (like-expr-pattern e) coll)))
+         (%expr-contains-explicit-collation-p (like-expr-pattern e) coll)
+         (%expr-contains-explicit-collation-p (like-expr-escape e) coll)))
     ((match-expr-p e)
      (or (%expr-contains-explicit-collation-p (match-expr-left e) coll)
          (%expr-contains-explicit-collation-p (match-expr-right e) coll)))
@@ -1116,9 +1128,11 @@ compacted ASQLDB01 snapshot to the target file path."
          (%expr-contains-explicit-collation-p (is-distinct-expr-right e) coll)))
     (t nil)))
 
-(defun %index-uses-collation-p (db ix coll)
-  "T when index IX references a column or key expression governed by collation COLL."
-  (let* ((tbl (find-table db (asql-index-table ix)))
+(defun %index-uses-collation-p (db tbl-ht ix coll)
+  "T when index IX references a column or key expression governed by collation COLL.
+TBL-HT is the owning schema's table hash so temp/attached indexes never borrow
+same-named tables from main."
+  (let* ((tbl (and tbl-ht (gethash (asql-index-table ix) tbl-ht)))
          (kexprs (asql-index-key-exprs ix)))
     (cond
       (kexprs
@@ -1140,12 +1154,12 @@ compacted ASQLDB01 snapshot to the target file path."
                (asql-index-columns ix))))
       (t nil))))
 
-(defun %reindex-collation-in (db ih coll)
+(defun %reindex-collation-in (db ih tbl-ht coll)
   "Rebuild every index in IH referencing collation COLL. Returns count rebuilt."
   (let ((keys nil))
     (when ih
       (maphash (lambda (k ix)
-                 (when (%index-uses-collation-p db ix coll)
+                 (when (%index-uses-collation-p db tbl-ht ix coll)
                    (push k keys)))
                ih)
       (dolist (k keys)
@@ -1184,20 +1198,33 @@ collation name (BINARY, NOCASE, RTRIM) rebuilds every index referencing it."
     (cond
       ((and (null schema) (null name))
        (reindex-schema db (asql-db-indexes db) nil))
-      ((and (null schema) name (attached-schema db name))
-       (reindex-schema db (attached-schema-indexes (attached-schema db name)) nil))
-      ((and (null schema) name (%supported-collation-p name))
-       (let ((coll (string-upcase name)))
-         (%reindex-collation-in db (asql-db-indexes db) coll)
-         (when (db-temp-indexes db)
-           (%reindex-collation-in db (db-temp-indexes db) coll))
-         (let ((att (asql-db-attached db)))
-           (when att
-             (maphash (lambda (sc-name sc)
-                        (when (> (%reindex-collation-in db (attached-schema-indexes sc) coll) 0)
-                          (when (fboundp 'attach-mark-schema-dirty)
-                            (funcall 'attach-mark-schema-dirty db sc-name))))
-                      att)))))
+      ((and (null schema) name)
+       (let* ((sc (attached-schema db name))
+              (main-ih (asql-db-indexes db))
+              (main-ix (and main-ih (gethash name main-ih)))
+              (main-tbl-key (and (gethash name (asql-db-tables db)) name)))
+         (cond
+           (sc (reindex-schema db (attached-schema-indexes sc) nil))
+           (main-ix (reindex-index-in db main-ih name main-ix))
+           (main-tbl-key (reindex-schema db main-ih main-tbl-key))
+           ((%supported-collation-p name)
+            (let ((coll (string-upcase name)))
+              (%reindex-collation-in db main-ih (asql-db-tables db) coll)
+              (when (db-temp-indexes db)
+                (%reindex-collation-in db (db-temp-indexes db) (db-temp-tables db) coll))
+              (let ((att (asql-db-attached db)))
+                (when att
+                  (maphash (lambda (sc-name asc)
+                             (when (> (%reindex-collation-in db
+                                                             (attached-schema-indexes asc)
+                                                             (attached-schema-tables asc)
+                                                             coll)
+                                      0)
+                               (when (fboundp 'attach-mark-schema-dirty)
+                                 (funcall 'attach-mark-schema-dirty db sc-name))))
+                           att)))))
+           (t (error 'sql-runtime-error :code "42704"
+                     :message "unable to identify the object to be reindexed")))))
       (t
        (let* ((ns (db-normal-schema-name schema))
               (ih (reindex-resolve-schema db ns)))
