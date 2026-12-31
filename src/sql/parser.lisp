@@ -1339,7 +1339,7 @@ silently ignored."
   "Parse the referential action of an ON DELETE / ON UPDATE clause."
   (cond
     ((accept-kw "cascade") :cascade)
-    ((accept-kw "restrict") :no-action)
+    ((accept-kw "restrict") :restrict)
     ((accept-kw "set")
      (cond ((accept-kw "null") :set-null)
            ((accept-kw "default")
