@@ -54,8 +54,8 @@
 ;;; Endian helpers
 
 (defun u16be-ref (buf off)
-  (logior (ash (aref buf off) 8)
-          (aref buf (+ off 1))))
+  (+ (* (aref buf off) 256)
+     (aref buf (+ off 1))))
 
 (defun u16be-set (buf off val)
   (setf (aref buf off) (logand (ash val -8) #xff)
@@ -63,10 +63,10 @@
   val)
 
 (defun u32be-ref (buf off)
-  (logior (ash (aref buf off) 24)
-          (ash (aref buf (+ off 1)) 16)
-          (ash (aref buf (+ off 2)) 8)
-          (aref buf (+ off 3))))
+  (+ (aref buf (+ off 3))
+     (* 256 (+ (aref buf (+ off 2))
+               (* 256 (+ (aref buf (+ off 1))
+                         (* 256 (aref buf off))))))))
 
 (defun u32be-set (buf off val)
   (setf (aref buf off) (logand (ash val -24) #xff)
@@ -76,8 +76,8 @@
   val)
 
 (defun u16le-ref (buf off)
-  (logior (aref buf off)
-          (ash (aref buf (+ off 1)) 8)))
+  (+ (aref buf off)
+     (* (aref buf (+ off 1)) 256)))
 
 (defun u16le-set (buf off val)
   (setf (aref buf off) (logand val #xff)
@@ -85,10 +85,10 @@
   val)
 
 (defun u32le-ref (buf off)
-  (logior (aref buf off)
-          (ash (aref buf (+ off 1)) 8)
-          (ash (aref buf (+ off 2)) 16)
-          (ash (aref buf (+ off 3)) 24)))
+  (+ (aref buf off)
+     (* 256 (+ (aref buf (+ off 1))
+               (* 256 (+ (aref buf (+ off 2))
+                         (* 256 (aref buf (+ off 3)))))))))
 
 (defun u32le-set (buf off val)
   (setf (aref buf off) (logand val #xff)
@@ -98,8 +98,11 @@
   val)
 
 (defun u64le-ref (buf off)
-  (logior (u32le-ref buf off)
-          (ash (u32le-ref buf (+ off 4)) 32)))
+  (let ((lo (u32le-ref buf off))
+        (hi (u32le-ref buf (+ off 4))))
+    (if (zerop hi)
+        lo
+        (+ lo (* hi 4294967296)))))
 
 (defun u64le-set (buf off val)
   (u32le-set buf off (logand val #xffffffff))
@@ -107,13 +110,16 @@
   val)
 
 (defun i64le-ref (buf off)
-  (let ((u (u64le-ref buf off)))
-    (if (>= u #x8000000000000000)
-        (- u #x10000000000000000)
-        u)))
+  (let ((lo (u32le-ref buf off))
+        (hi (u32le-ref buf (+ off 4))))
+    (cond ((zerop hi) lo)
+          ((< hi #x80000000) (+ lo (* hi 4294967296)))
+          (t (+ lo (* (- hi 4294967296) 4294967296))))))
 
 (defun i64le-set (buf off val)
-  (u64le-set buf off (logand val #xffffffffffffffff))
+  ;; u64le-set masks low/high 32-bit words directly, preserving exact two's-complement
+  ;; encoding without a 64-bit unsigned mask/bignum allocation.
+  (u64le-set buf off val)
   val)
 
 ;;; CRC32 (ISO 3309 / IEEE 802.3 polynomial #xEDB88320)
@@ -129,17 +135,52 @@
               (setq c (ash c -1))))
         (setf (aref tbl i) (logand c #xffffffff))))))
 
+(defun %build-crc32-slice-table (prev)
+  (let ((tab (make-array 256)))
+    (dotimes (i 256 tab)
+      (let ((c (svref prev i)))
+        (setf (svref tab i)
+              (logxor (ash c -8)
+                      (svref *crc32-table* (logand c #xff))))))))
+
+(defparameter *crc32-t1* (%build-crc32-slice-table *crc32-table*))
+(defparameter *crc32-t2* (%build-crc32-slice-table *crc32-t1*))
+(defparameter *crc32-t3* (%build-crc32-slice-table *crc32-t2*))
+(defparameter *crc32-t4* (%build-crc32-slice-table *crc32-t3*))
+(defparameter *crc32-t5* (%build-crc32-slice-table *crc32-t4*))
+(defparameter *crc32-t6* (%build-crc32-slice-table *crc32-t5*))
+(defparameter *crc32-t7* (%build-crc32-slice-table *crc32-t6*))
+
 (defun crc32-update (crc buf &optional (start 0) end)
-  "Fold the octets BUF[START..END) into the running CRC32 value CRC.
-TBL is a local binding so the table access is a plain SVREF and the right
-shift below stays inside the compiler's inline fixnum path."
+  "Fold the octets BUF[START..END) into the running CRC32 value CRC using
+slicing-by-8 tables with a byte-at-a-time tail."
   (let ((stop (or end (length buf)))
         (c (logand crc #xffffffff))
-        (tbl *crc32-table*))
-    (dotimes (k (- stop start) c)
-      (let ((b (aref buf (+ start k))))
-        (setq c (logxor (svref tbl (logand (logxor c b) #xff))
-                        (ash c -8)))))))
+        (t0 *crc32-table*)
+        (t1 *crc32-t1*)
+        (t2 *crc32-t2*)
+        (t3 *crc32-t3*)
+        (t4 *crc32-t4*)
+        (t5 *crc32-t5*)
+        (t6 *crc32-t6*)
+        (t7 *crc32-t7*)
+        (s start))
+    (loop while (<= (+ s 8) stop) do
+      (let* ((x0 (logxor (svref t7 (logand (logxor c (aref buf s)) #xff))
+                         (svref t6 (logand (logxor (ash c -8) (aref buf (+ s 1))) #xff))))
+             (x1 (logxor (svref t5 (logand (logxor (ash c -16) (aref buf (+ s 2))) #xff))
+                         (svref t4 (logand (logxor (ash c -24) (aref buf (+ s 3))) #xff))))
+             (x2 (logxor (svref t3 (aref buf (+ s 4)))
+                         (svref t2 (aref buf (+ s 5)))))
+             (x3 (logxor (svref t1 (aref buf (+ s 6)))
+                         (svref t0 (aref buf (+ s 7))))))
+        (setq c (logxor (logxor x0 x1) (logxor x2 x3))))
+      (incf s 8))
+    (loop while (< s stop) do
+      (let ((b (aref buf s)))
+        (setq c (logxor (svref t0 (logand (logxor c b) #xff)) (ash c -8))))
+      (incf s))
+    c))
 
 (defun crc32 (buf &optional (start 0) end)
   (logand (logxor (crc32-update #xffffffff buf start end) #xffffffff)
@@ -231,26 +272,26 @@ lead byte whose continuation octets fall outside BUF signals SQLSTATE 22021."
                     (incf pos) (incf i 1))
                    ((= (logand b0 #xe0) #xc0)
                     (setf (char s pos)
-                          (code-char (logior (ash (logand b0 #x1f) 6)
-                                             (logand (aref buf (1+ i)) #x3f))))
+                          (code-char (+ (* (logand b0 #x1f) 64)
+                                        (logand (aref buf (1+ i)) #x3f))))
                     (incf pos) (incf i 2))
                    ((= (logand b0 #xf0) #xe0)
                     (let ((b1 (aref buf (+ i 1)))
                           (b2 (aref buf (+ i 2))))
                       (setf (char s pos)
-                            (code-char (logior (ash (logand b0 #x0f) 12)
-                                               (ash (logand b1 #x3f) 6)
-                                               (logand b2 #x3f)))))
+                            (code-char (+ (logand b2 #x3f)
+                                          (* 64 (+ (logand b1 #x3f)
+                                                   (* 64 (logand b0 #x0f))))))))
                     (incf pos) (incf i 3))
                    (t
                     (let ((b1 (aref buf (+ i 1)))
                           (b2 (aref buf (+ i 2)))
                           (b3 (aref buf (+ i 3))))
                       (setf (char s pos)
-                            (code-char (logior (ash (logand b0 #x07) 18)
-                                               (ash (logand b1 #x3f) 12)
-                                               (ash (logand b2 #x3f) 6)
-                                               (logand b3 #x3f)))))
+                            (code-char (+ (logand b3 #x3f)
+                                          (* 64 (+ (logand b2 #x3f)
+                                                   (* 64 (+ (logand b1 #x3f)
+                                                            (* 64 (logand b0 #x07))))))))))
                     (incf pos) (incf i 4)))))
       s)))
 
@@ -297,8 +338,8 @@ range to %UTF8-DECODE-WIDE, which sizes the string exactly in two passes."
     (let ((out (make-octet-vec (/ len 2))))
       (dotimes (i (/ len 2) out)
         (setf (aref out i)
-              (logior (ash (hex-digit-val (char str (* i 2))) 4)
-                      (hex-digit-val (char str (1+ (* i 2))))))))))
+              (+ (* (hex-digit-val (char str (* i 2))) 16)
+                 (hex-digit-val (char str (1+ (* i 2))))))))))
 
 ;;; OS / process helpers
 
