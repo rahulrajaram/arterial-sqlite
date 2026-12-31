@@ -5,7 +5,7 @@ Protocol for ASQL_MODE=slt (over stdin/stdout, UTF-8, byte-length framed):
   Request:  EXEC <byte_len>\n<utf8 sql bytes>\n   OR   QUERY <byte_len>\n<utf8 sql bytes>\n   OR   QUIT\n
   Response: OK\n
             ERR <code_token> <message>\n
-            ROWS <nrows> <ncols>\n<cell lines: NULL | <byte_len>:<utf8 value>>
+            ROWS <nrows> <ncols>\n<cell lines: NULL | VAL <byte_len>\n<utf8>\n | BLOBHEX <hex_len>\n<hex>\n | BLOB <byte_len>\n<raw>\n>
 """
 import argparse
 import hashlib
@@ -36,18 +36,32 @@ class SltClient:
             cmd = [DEFAULT_SBCL, "--noinform", "--non-interactive", "--load", load_lisp]
         else:
             raise ValueError(f"unknown cl: {cl}")
-        self.proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-        # Wait for ready banner
-        banner = self.proc.stdout.readline()
-        if not banner or not banner.startswith(b"READY"):
-            stderr = self.proc.stderr.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"engine failed to start: banner={banner!r} stderr={stderr}")
+        self._stderr_file = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr_file,
+                env=env,
+            )
+            # Wait for ready banner
+            banner = self.proc.stdout.readline()
+            if not banner or not banner.startswith(b"READY"):
+                stderr = self._read_stderr()
+                raise RuntimeError(f"engine failed to start: banner={banner!r} stderr={stderr}")
+        except Exception:
+            if hasattr(self, "proc") and self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait(timeout=3)
+            self._stderr_file.close()
+            raise
+
+    def _read_stderr(self) -> str:
+        if self._stderr_file is None or self._stderr_file.closed:
+            return ""
+        self._stderr_file.seek(0)
+        return self._stderr_file.read().decode("utf-8", errors="replace")
 
     def _send(self, kind: str, sql: str) -> None:
         raw = sql.encode("utf-8")
@@ -60,7 +74,7 @@ class SltClient:
         self._send("EXEC", sql)
         line = self.proc.stdout.readline()
         if not line:
-            stderr = self.proc.stderr.read().decode("utf-8", errors="replace")
+            stderr = self._read_stderr()
             raise RuntimeError(f"EOF from engine on EXEC; stderr={stderr}")
         text = line.decode("utf-8", errors="replace").rstrip("\r\n")
         if text == "OK":
@@ -73,7 +87,7 @@ class SltClient:
         self._send("QUERY", sql)
         line = self.proc.stdout.readline()
         if not line:
-            stderr = self.proc.stderr.read().decode("utf-8", errors="replace")
+            stderr = self._read_stderr()
             raise RuntimeError(f"EOF from engine on QUERY; stderr={stderr}")
         text = line.decode("utf-8", errors="replace").rstrip("\r\n")
         if text.startswith("ERR "):
@@ -91,6 +105,16 @@ class SltClient:
                 cell_hdr = self.proc.stdout.readline().decode("utf-8", errors="replace").rstrip("\r\n")
                 if cell_hdr == "NULL":
                     row.append(None)
+                elif cell_hdr.startswith("BLOBHEX "):
+                    hlen = int(cell_hdr.split()[1])
+                    raw_hex = self.proc.stdout.read(hlen)
+                    if len(raw_hex) != hlen:
+                        stderr = self._read_stderr()
+                        raise RuntimeError(f"truncated BLOBHEX payload: expected {hlen}, got {len(raw_hex)}; stderr={stderr}")
+                    trail = self.proc.stdout.read(1)  # trailing newline
+                    if trail != b"\n":
+                        raise RuntimeError(f"missing BLOBHEX newline terminator: got {trail!r}")
+                    row.append(bytes.fromhex(raw_hex.decode("ascii")))
                 elif cell_hdr.startswith("BLOB "):
                     blen = int(cell_hdr.split()[1])
                     raw = self.proc.stdout.read(blen)
@@ -107,17 +131,21 @@ class SltClient:
         return True, rows
 
     def close(self):
-        if self.proc.poll() is None:
-            try:
-                self.proc.stdin.write(b"QUIT\n")
-                self.proc.stdin.flush()
-            except BrokenPipeError:
-                pass
-            try:
-                self.proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=3)
+        try:
+            if self.proc.poll() is None:
+                try:
+                    self.proc.stdin.write(b"QUIT\n")
+                    self.proc.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                try:
+                    self.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=3)
+        finally:
+            if self._stderr_file is not None and not self._stderr_file.closed:
+                self._stderr_file.close()
 
 
 def parse_slt(path: str):
