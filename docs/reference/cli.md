@@ -6,7 +6,7 @@ arterial-sql is configured through environment variables read by `src/main.lisp`
 
 | Variable | Description |
 | --- | --- |
-| `ASQL_MODE` | `eval`, `batch`, `slt`, `server`, or `recover`. |
+| `ASQL_MODE` | `shell`, `eval`, `batch`, `slt`, `server`, or `recover`. |
 | `ASQL_DB` | `:memory:` or path to a database file (`<db>.wal` is created beside it). |
 | `ASQL_SQL` | SQL string executed in `eval` mode. |
 | `ASQL_SQL_FILE` | Path to a SQL script executed in `batch` mode. |

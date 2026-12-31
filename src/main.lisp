@@ -267,6 +267,71 @@ A corrupt log signals ASQL.UTIL:WAL-CORRUPT-ERROR, which MAIN maps to exit 2."
     (exit-process 0)))
 
 ;;;; ---------------------------------------------------------------------------
+;;;; ASQL_MODE=shell  (interactive SQL REPL)
+;;;; ---------------------------------------------------------------------------
+
+(defun shell-print-result (res)
+  (when (result-columns res)
+    (dolist (r (result-rows res))
+      (let ((first t))
+        (dolist (v r)
+          (unless first (write-char #\| *standard-output*))
+          (setq first nil)
+          (write-string (format-sql-value v "") *standard-output*))
+        (terpri *standard-output*)))))
+
+(defun shell-run-sql (db sql)
+  (handler-case
+      (let ((results (execute-sql-multi db sql)))
+        (dolist (res results)
+          (shell-print-result res))
+        (finish-output *standard-output*))
+    (asql-error (e)
+      (format *error-output* "Error (~A): ~A~%" (asql-error-code e) (asql-error-message e))
+      (finish-output *error-output*))
+    (error (e)
+      (format *error-output* "Error: ~A~%" e)
+      (finish-output *error-output*))))
+
+(defun shell-main ()
+  (let* ((db-path (or (get-env "ASQL_DB") ":memory:"))
+         (db (open-db db-path))
+         (buf ""))
+    (unwind-protect
+         (progn
+           (format *standard-output* "arterial-sql 0.1.0 (~A)~%Type .help for commands, .quit to exit.~%" db-path)
+           (finish-output *standard-output*)
+           (loop
+             (write-string (if (string= buf "") "arterial-sql> " "          ...> ") *standard-output*)
+             (finish-output *standard-output*)
+             (let ((line (read-line *standard-input* nil :eof)))
+               (when (eq line :eof)
+                 (terpri *standard-output*)
+                 (return))
+               (let ((trimmed (string-trim-ws (string-right-trim '(#\Return) line))))
+                 (cond
+                   ((and (string= buf "") (string= trimmed "")) nil)
+                   ((and (string= buf "") (or (string= trimmed ".quit") (string= trimmed ".exit")))
+                    (return))
+                   ((and (string= buf "") (string= trimmed ".help"))
+                    (format *standard-output*
+                            ".tables   List tables~%.schema   Show table definitions~%.help     Show this help~%.quit     Exit the shell~%")
+                    (finish-output *standard-output*))
+                   ((and (string= buf "") (string= trimmed ".tables"))
+                    (shell-run-sql db "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"))
+                   ((and (string= buf "") (string= trimmed ".schema"))
+                    (shell-run-sql db "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name;"))
+                   (t
+                    (setq buf (if (string= buf "")
+                                  trimmed
+                                  (concatenate 'string buf " " trimmed)))
+                    (let ((n (length buf)))
+                      (when (and (> n 0) (char= (char buf (1- n)) #\;))
+                        (shell-run-sql db buf)
+                        (setq buf "")))))))))
+      (ignore-errors (close-db db)))))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; Main dispatch
 ;;;; ---------------------------------------------------------------------------
 
@@ -277,6 +342,9 @@ A corrupt log signals ASQL.UTIL:WAL-CORRUPT-ERROR, which MAIN maps to exit 2."
           ((string= mode "version")
            (format t "arterial-sql 0.1.0~%")
            (finish-output)
+           (exit-process 0))
+          ((string= mode "shell")
+           (shell-main)
            (exit-process 0))
           ((string= mode "eval")
            (eval-main)

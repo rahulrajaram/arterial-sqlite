@@ -792,11 +792,11 @@ def render_home(base: str, page: Page, body_html: str, page_by_url: dict[str, Pa
         body_html,
     )
     install_cmd = (
-        "# Run an SQL query against an in-memory database\n"
-        "ASQL_MODE=eval ASQL_DB=:memory: ASQL_SQL=\"SELECT 1 + 2 AS answer;\" arterial load.lisp\n"
+        "# Start an interactive SQL shell (use :memory: or a database file path)\n"
+        "ASQL_MODE=shell ASQL_DB=app.db arterial load.lisp\n"
         "\n"
-        "# Verify SQLite 3.53.1 parity & SIGKILL WAL crash recovery\n"
-        "python3 tests/test_wal_crash_m3.py --cl arterial --repo ."
+        "# Run a query in the shell\n"
+        "arterial-sql> SELECT 1 + 2 AS answer;"
     )
     install_html = highlight_shell(install_cmd)
     return f'''<main id="main">

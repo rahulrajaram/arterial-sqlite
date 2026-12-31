@@ -59,9 +59,18 @@ Median milliseconds (lower is faster). Aggregate checksums match across every en
 ## Quick start
 
 ```sh
-export ARTERIAL_BIN=arterial
-ASQL_MODE=eval ASQL_DB=":memory:" ASQL_SQL="SELECT 1 + 2 AS answer;" arterial load.lisp
-python3 tests/sqllogictest.py --suite tests/suites/m1_core.slt --cl arterial --repo . --db ":memory:"
+# Start an interactive SQL shell (use :memory: or a database file path)
+ASQL_MODE=shell ASQL_DB=app.db arterial load.lisp
+```
+
+Inside the shell:
+
+```sql
+CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO items VALUES (1, 'widget');
+SELECT id, name FROM items;
+.tables
+.quit
 ```
 
 For full build instructions, pgwire server setup, durability tradeoffs, and CLI reference, see the [documentation site](docs/index.md).
