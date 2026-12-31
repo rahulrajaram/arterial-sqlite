@@ -375,7 +375,7 @@ is an OS-FILE (grown as needed), otherwise a fresh allocation the caller frees."
   "Apply POSIX flock(2) OP to F. Returns T on success, NIL on contention/error."
   (if (and f (os-fd-p f) (>= (os-file-fd f) 0))
       (handler-case (%ffi-flock (os-file-fd f) op) (error () nil))
-      t))
+      nil))
 
 (defun os-getpid ()
   (handler-case (%ffi-getpid) (error () 0)))
