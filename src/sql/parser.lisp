@@ -1008,6 +1008,16 @@ the whole query."
                        (t :union))))
         (setq left (make-stmt-setop :op op :left left
                                     :right (parse-select-core)))))
+    (when (and (or (kw-p (peek) "order")
+                   (kw-p (peek) "limit")
+                   (kw-p (peek) "offset"))
+               (stmt-values-p (if (stmt-setop-p left)
+                                  (stmt-setop-right left)
+                                  left)))
+      (syntax-err "~A is not allowed on a VALUES query"
+                  (cond ((kw-p (peek) "order") "ORDER BY")
+                        ((kw-p (peek) "limit") "LIMIT")
+                        (t "OFFSET"))))
     (when (accept-kw "order")
       (expect-kw "by")
       (setq order-by (parse-order-list)))
@@ -1028,12 +1038,7 @@ the whole query."
              (stmt-setop-offset left) offset)
        left)
       ((stmt-values-p left)
-       (if (or order-by limit offset)
-           (make-stmt-select
-            :columns (list (make-select-item :expr (make-star-expr :table nil)))
-            :from (make-subquery-ref :query left :alias nil)
-            :order-by order-by :limit limit :offset offset)
-           left))
+       left)
       (t
        (setf (stmt-select-order-by left) order-by
              (stmt-select-limit left) limit
@@ -1198,8 +1203,6 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
     (do ()
         ((not (accept-kw "on")))
       (push (parse-one-upsert-clause) extra))
-    (when extra
-      (unsupported "chained ON CONFLICT clauses are not supported"))
     (values (first first) (second first) (third first) (fourth first)
             (nreverse extra))))
 
@@ -1232,9 +1235,7 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
       ((accept-kw "default")
        (expect-kw "values")
        (setq rows (list nil)
-             default-values t)
-       (when (null columns)
-         (unsupported "INSERT ... DEFAULT VALUES is not supported")))
+             default-values t))
       (t (syntax-err "expected VALUES or SELECT in INSERT")))
     (multiple-value-setq (target action sets uwhere extra) (parse-upsert-clause))
     (when (accept-kw "returning")
@@ -1335,9 +1336,7 @@ have the same number of terms (checked where the rows are evaluated)."
 (defun parse-references-clause ()
   "Parse `REFERENCES parent [(col, ...)] [MATCH name] [ON DELETE action]
 [ON UPDATE action] [[NOT] DEFERRABLE [INITIALLY DEFERRED|IMMEDIATE]]'.
-Returns an FK-DEF describing the reference.  Referential actions that cannot be
-honoured (SET DEFAULT, ON UPDATE CASCADE) are refused loudly instead of being
-silently ignored."
+Returns an FK-DEF describing the reference."
   (let ((parent (parse-table-name "referenced table name"))
         (pcols nil)
         (on-delete :no-action)
@@ -1355,12 +1354,7 @@ silently ignored."
            ((accept-kw "delete")
             (setq on-delete (parse-fk-action "DELETE")))
            ((accept-kw "update")
-            (let ((act (parse-fk-action "UPDATE")))
-              (setq on-update act)
-              ;; ON UPDATE referential actions are not implemented: say so
-              ;; loudly rather than silently treating them as NO ACTION.
-              (unless (eq act :no-action)
-                (unsupported "ON UPDATE referential actions are not supported"))))
+            (setq on-update (parse-fk-action "UPDATE")))
            (t (syntax-err "expected DELETE or UPDATE after ON"))))
         ((accept-kw "match")
          ;; SQLite parses MATCH <name> and ignores the name
@@ -1375,8 +1369,6 @@ silently ignored."
                  ((accept-kw "immediate") (setq initially-deferred nil))
                  (t (syntax-err "expected DEFERRED or IMMEDIATE after INITIALLY")))))
         (t (setq more nil))))
-    (when (and pcols (/= (length pcols) 1))
-      (unsupported "composite FOREIGN KEY constraints are not supported"))
     (make-fk-def :parent parent :cols pcols :on-delete on-delete
                  :on-update on-update
                  :deferrable deferrable
@@ -1389,8 +1381,7 @@ silently ignored."
     ((accept-kw "restrict") :restrict)
     ((accept-kw "set")
      (cond ((accept-kw "null") :set-null)
-           ((accept-kw "default")
-            (unsupported "ON ~A SET DEFAULT is not supported" what))
+           ((accept-kw "default") :set-default)
            (t (syntax-err "expected NULL or DEFAULT after SET"))))
     ((accept-kw "no") (expect-kw "action") :no-action)
     (t (syntax-err "expected a referential action after ON ~A" what))))
@@ -1513,16 +1504,14 @@ MARK-UNIQUES the accumulated list of UNIQUE column-name lists."
     (t (unsupported "table CONSTRAINT form is not supported"))))
 
 (defun parse-table-foreign-key ()
-  "Parse `FOREIGN KEY (col) REFERENCES parent [(pcol)] [actions]' after the
-FOREIGN keyword; return (child-column-names . FK-DEF)."
+  "Parse `FOREIGN KEY (col, ...) REFERENCES parent [(pcol, ...)] [actions]'
+after the FOREIGN keyword; return (list child-column-names FK-DEF)."
   (expect-kw "key")
   (expect-punct "(")
   (let ((fcols (parse-name-list)))
     (expect-punct ")")
     (expect-kw "references")
     (let ((ref (parse-references-clause)))
-      (when (/= (length fcols) 1)
-        (unsupported "composite FOREIGN KEY constraints are not supported"))
       (list fcols ref))))
 
 (defun parse-create-table (temp)
@@ -1626,22 +1615,29 @@ FOREIGN keyword; return (child-column-names . FK-DEF)."
                      (eq (first auto-cols) (first pk-cols)))
           (error 'sql-runtime-error :code "42601"
                  :message "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"))))
-    ;; a table-level FOREIGN KEY belongs to its child column, so it is attached
-    ;; to the column definition and enforced exactly like a column-level one
-    (dolist (fk (nreverse table-fks))
-      (let ((col (find (first (first fk)) cols :key #'col-def-name :test #'string=)))
-        (if col
-            (setf (col-def-references col)
-                  (append (col-def-references col)
-                          (list (second fk))))
-            (unsupported "FOREIGN KEY names unknown column ~A" (first (first fk))))))
-    (make-stmt-create-table :name name :columns cols :if-not-exists ine
-                            :temp temp
-                            :uniques (nreverse uniques)
-                            :checks (nreverse table-checks)
-                            :strict strict
-                            :without-rowid without-rowid
-                            :foreign-keys nil)))
+    ;; Single-column table-level FOREIGN KEYs are attached to their child
+    ;; column definition and enforced like column-level ones; composite
+    ;; FOREIGN KEYs are stored on stmt-create-table-foreign-keys as
+    ;; (child-column-names fk-def) because fk-def has no child-cols slot.
+    (let ((composite-fks nil))
+      (dolist (fk (nreverse table-fks))
+        (let ((fcols (first fk))
+              (ref (second fk)))
+          (dolist (nm fcols)
+            (unless (find nm cols :key #'col-def-name :test #'string=)
+              (unsupported "FOREIGN KEY names unknown column ~A" nm)))
+          (if (= (length fcols) 1)
+              (let ((col (find (first fcols) cols :key #'col-def-name :test #'string=)))
+                (setf (col-def-references col)
+                      (append (col-def-references col) (list ref))))
+              (push (list fcols ref) composite-fks))))
+      (make-stmt-create-table :name name :columns cols :if-not-exists ine
+                              :temp temp
+                              :uniques (nreverse uniques)
+                              :checks (nreverse table-checks)
+                              :strict strict
+                              :without-rowid without-rowid
+                              :foreign-keys (nreverse composite-fks)))))
 
 (defvar *index-key-context* nil
   "T while parsing the key list of CREATE INDEX (see PARSE-PREFIX).")
@@ -1678,8 +1674,7 @@ Returns (values EXPRESSION SOURCE-TEXT)."
       (unsupported "schema-qualified view names are not supported"))
     (when (accept-punct "(")
       (setq columns (parse-name-list))
-      (expect-punct ")")
-      (unsupported "CREATE VIEW with a column list is not supported"))
+      (expect-punct ")"))
     (expect-kw "as")
     (let* ((start *tpos*)
            (query (parse-select))
@@ -1692,10 +1687,11 @@ Returns (values EXPRESSION SOURCE-TEXT)."
                              :columns columns))))
 
 (defun parse-create-trigger (temp start-idx)
-  "Parse `TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER] (INSERT|DELETE|UPDATE
-[OF cols]) ON tbl [FOR EACH ROW] [WHEN expr] BEGIN stmt; ... END' after
-CREATE [TEMP] TRIGGER.  START-IDX is the token index of CREATE, so the whole
-statement's source text can be captured for the catalog."
+  "Parse `TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER|INSTEAD OF]
+(INSERT|DELETE|UPDATE [OF cols]) ON tbl [FOR EACH ROW] [WHEN expr]
+BEGIN stmt; ... END' after CREATE [TEMP] TRIGGER.  START-IDX is the token
+index of CREATE, so the whole statement's source text can be captured for
+the catalog."
   (expect-kw "trigger")
   (let ((ine (parse-if-not-exists))
         (name nil)
@@ -1712,7 +1708,8 @@ statement's source text can be captured for the catalog."
     (cond ((accept-kw "before") (setq timing :before))
           ((accept-kw "after") (setq timing :after))
           ((and (kw-p (peek) "instead") (kw-p (peek 1) "of"))
-           (unsupported "INSTEAD OF triggers are not supported"))
+           (next-tok) (next-tok)
+           (setq timing :instead-of))
           (t (setq timing :before)))
     (cond ((accept-kw "insert") (setq event :insert))
           ((accept-kw "delete") (setq event :delete))
@@ -2135,15 +2132,15 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
         ((and allow-dml (or (kw-p (peek) "insert") (kw-p (peek) "replace")))
          (let ((st (parse-insert)))
            (setf (stmt-insert-ctes st) cte-list)
-           (unsupported "WITH clause on INSERT/UPDATE/DELETE is not supported")))
+           st))
         ((and allow-dml (kw-p (peek) "update"))
          (let ((st (parse-update)))
            (setf (stmt-update-ctes st) cte-list)
-           (unsupported "WITH clause on INSERT/UPDATE/DELETE is not supported")))
+           st))
         ((and allow-dml (kw-p (peek) "delete"))
          (let ((st (parse-delete)))
            (setf (stmt-delete-ctes st) cte-list)
-           (unsupported "WITH clause on INSERT/UPDATE/DELETE is not supported")))
+           st))
         (t
          (make-stmt-with :ctes cte-list :query (parse-select)))))))
 
@@ -2225,19 +2222,17 @@ exactly as it would be on its own."
 ;;;; ---------------------------------------------------------------------------
 
 (defun parse-analyze ()
-  "ANALYZE [[schema.]name].  AST-ready; executor hook is not yet wired."
+  "ANALYZE [[schema.]name]."
   (expect-kw "analyze")
-  (let ((stmt (cond
-                ((or (eof-p (peek)) (punct-p (peek) ";"))
-                 (make-stmt-analyze))
-                ((name-token-p (peek))
-                 (let ((name (parse-name "object name")))
-                   (if (accept-punct ".")
-                       (make-stmt-analyze :schema name :name (parse-name "object name"))
-                       (make-stmt-analyze :name name))))
-                (t (syntax-err "expected an object name after ANALYZE")))))
-    (declare (ignore stmt))
-    (unsupported "statement ANALYZE is not supported")))
+  (cond
+    ((or (eof-p (peek)) (punct-p (peek) ";"))
+     (make-stmt-analyze))
+    ((name-token-p (peek))
+     (let ((name (parse-name "object name")))
+       (if (accept-punct ".")
+           (make-stmt-analyze :schema name :name (parse-name "object name"))
+           (make-stmt-analyze :name name))))
+    (t (syntax-err "expected an object name after ANALYZE"))))
 
 (defparameter *unsupported-statement-words*
   '("truncate" "grant" "revoke" "merge" "call" "prepare"
