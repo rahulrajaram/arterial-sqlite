@@ -513,3 +513,69 @@ conversion is copied through verbatim."
         (error (e) (error 'sql-runtime-error
                           :message (format nil "strftime(): ~A" e))))))
 
+(defun fn-datetime (args)
+  "DATETIME(timestring [, modifier ...]) -> 'YYYY-MM-DD HH:MM:SS' TEXT, or NULL."
+  (require-min-args "datetime" args 1)
+  (if (builtin-null-arg-p args)
+      +sql-null+
+      (handler-case
+          (let ((state (dt-resolve (first args) (rest args))))
+            (if (null state)
+                +sql-null+
+                (dt-format "%Y-%m-%d %H:%M:%S" (car state) (cdr state))))
+        (asql-error (c) (error c))
+        (error (e) (error 'sql-runtime-error
+                          :message (format nil "datetime(): ~A" e))))))
+
+(defun fn-time (args)
+  "TIME(timestring [, modifier ...]) -> 'HH:MM:SS' TEXT, or NULL."
+  (require-min-args "time" args 1)
+  (if (builtin-null-arg-p args)
+      +sql-null+
+      (handler-case
+          (let ((state (dt-resolve (first args) (rest args))))
+            (if (null state)
+                +sql-null+
+                (dt-format "%H:%M:%S" (car state) (cdr state))))
+        (asql-error (c) (error c))
+        (error (e) (error 'sql-runtime-error
+                          :message (format nil "time(): ~A" e))))))
+
+(defun fn-julianday (args)
+  "JULIANDAY(timestring [, modifier ...]) -> REAL Julian day number, or NULL."
+  (require-min-args "julianday" args 1)
+  (if (builtin-null-arg-p args)
+      +sql-null+
+      (handler-case
+          (let ((state (dt-resolve (first args) (rest args))))
+            (if (null state)
+                +sql-null+
+                (+ (- (float +dt-unix-epoch-jd+ 1.0d0) 0.5d0)
+                   (float (car state) 1.0d0)
+                   (/ (cdr state) 86400.0d0))))
+        (asql-error (c) (error c))
+        (error (e) (error 'sql-runtime-error
+                          :message (format nil "julianday(): ~A" e))))))
+
+(defun fn-unixepoch (args)
+  "UNIXEPOCH(timestring [, modifier ...]) -> INTEGER seconds (or REAL with 'subsec'), or NULL."
+  (require-min-args "unixepoch" args 1)
+  (if (builtin-null-arg-p args)
+      +sql-null+
+      (handler-case
+          (let* ((mods (rest args))
+                 (subsec (some (lambda (m)
+                                 (and (stringp m) (string-equal m "subsec")))
+                               mods))
+                 (filt-mods (remove-if (lambda (m)
+                                         (and (stringp m) (string-equal m "subsec")))
+                                       mods))
+                 (state (dt-resolve (first args) filt-mods)))
+            (if (null state)
+                +sql-null+
+                (let ((secs (+ (* (car state) 86400.0d0) (cdr state))))
+                  (if subsec secs (floor secs)))))
+        (asql-error (c) (error c))
+        (error (e) (error 'sql-runtime-error
+                          :message (format nil "unixepoch(): ~A" e))))))
+

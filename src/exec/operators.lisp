@@ -504,6 +504,10 @@ NULL, BLOB and non-finite floats yield NIL."
     ;; P1: SQLite date/time + JSON built-ins.  NAME has already been
     ;; downcased by SCALAR-FUNC, so DATE/Date/date all reach the same clause.
     ((string= name "date") (fn-date args))
+    ((string= name "datetime") (fn-datetime args))
+    ((string= name "time") (fn-time args))
+    ((string= name "julianday") (fn-julianday args))
+    ((string= name "unixepoch") (fn-unixepoch args))
     ((string= name "strftime") (fn-strftime args))
     ((string= name "json_extract") (fn-json-extract args))
     ((string= name "hex")
