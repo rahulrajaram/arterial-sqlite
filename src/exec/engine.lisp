@@ -105,7 +105,11 @@
   (lock-gen 0)                                  ; last observed cross-process commit gen
   ;; --- extra PRAGMAs (P1-PRAGMAS-CORE) --------------------------------------
   (cache-size -2000)                            ; PRAGMA cache_size (per-connection)
-  (application-id 0))                           ; PRAGMA application_id
+  (application-id 0)                            ; PRAGMA application_id
+  ;; --- DML session counters (P1-SESSION-MISC) -------------------------------
+  (last-changes 0)
+  (total-changes 0)
+  (last-insert-rowid 0))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Dirty tracking

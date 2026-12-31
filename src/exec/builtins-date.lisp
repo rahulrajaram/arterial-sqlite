@@ -579,3 +579,41 @@ conversion is copied through verbatim."
         (error (e) (error 'sql-runtime-error
                           :message (format nil "unixepoch(): ~A" e))))))
 
+
+(defun fn-timediff (args)
+  "TIMEDIFF(a, b) -> '±YYYY-MM-DD HH:MM:SS.SSS' TEXT, or NULL (SQLite 3.53.1)."
+  (require-exact-args "timediff" args 2)
+  (if (builtin-null-arg-p args)
+      +sql-null+
+      (handler-case
+          (let ((sa (dt-resolve (first args) nil))
+                (sb (dt-resolve (second args) nil)))
+            (if (or (null sa) (null sb))
+                +sql-null+
+                (let* ((ta (+ (* (car sa) 86400.0d0) (cdr sa)))
+                       (tb (+ (* (car sb) 86400.0d0) (cdr sb)))
+                       (neg (< ta tb))
+                       (sign (if neg "-" "+")))
+                  (multiple-value-bind (ya ma da) (dt-civil-from-days (car (if neg sb sa)))
+                    (multiple-value-bind (yb mb db) (dt-civil-from-days (car (if neg sa sb)))
+                      (let* ((sec-a (cdr (if neg sb sa)))
+                             (sec-b (cdr (if neg sa sb)))
+                             (ds (- sec-a sec-b))
+                             (dd (- da db))
+                             (dm (- ma mb))
+                             (dy (- ya yb)))
+                        (when (< ds 0.0d0) (incf ds 86400.0d0) (decf dd))
+                        (when (< dd 0) (incf dd 30) (decf dm))
+                        (when (< dm 0) (incf dm 12) (decf dy))
+                        (let* ((hrs (floor ds 3600.0d0))
+                               (rem1 (- ds (* hrs 3600.0d0)))
+                               (mins (floor rem1 60.0d0))
+                               (rem2 (- rem1 (* mins 60.0d0)))
+                               (isec (floor rem2))
+                               (ms (round (* (- rem2 isec) 1000.0d0))))
+                          (when (>= ms 1000) (setq ms 0) (incf isec))
+                          (format nil "~A~4,'0D-~2,'0D-~2,'0D ~2,'0D:~2,'0D:~2,'0D.~3,'0D"
+                                  sign dy dm dd hrs mins isec ms))))))))
+        (asql-error (c) (error c))
+        (error (e) (error 'sql-runtime-error
+                          :message (format nil "timediff(): ~A" e))))))

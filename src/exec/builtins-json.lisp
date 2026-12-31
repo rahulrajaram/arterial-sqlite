@@ -769,3 +769,58 @@ arguments propagate to NULL before any parsing."
       +sql-null+
       (%json-render (%json-merge-patch (json-parse-document (sql-to-text (first args)))
                                        (json-parse-document (sql-to-text (second args)))))))
+
+(defun fn-json-arrow (doc path unwrap-p)
+  "SQLite -> (UNWRAP-P = NIL: JSON text) and ->> (UNWRAP-P = T: typed SQL value)."
+  (when (or (sql-null-p doc) (sql-null-p path))
+    (return-from fn-json-arrow +sql-null+))
+  (let* ((src (sql-to-text doc))
+         (pstr (sql-to-text path))
+         (root (json-parse-document src))
+         (steps (cond ((integerp path) (list (cons :index path)))
+                      ((and (> (length pstr) 0) (char= (char pstr 0) #\$))
+                       (jp-parse-path pstr))
+                      (t (list (cons :key pstr)))))
+         (node (jp-eval-path root steps)))
+    (cond ((null node) +sql-null+)
+          (unwrap-p (jp-node->sql node src))
+          (t (jp-node->json-text node src)))))
+
+(defun %json-array-insert-at (node steps val)
+  (when (null steps) (return-from %json-array-insert-at node))
+  (let ((st (first steps))
+        (rest-steps (rest steps)))
+    (cond
+      ((and (eq (car st) :key) (eq (jnode-kind node) :object))
+       (let ((hit (assoc (cdr st) (jnode-items node) :test #'string=)))
+         (when hit (setf (cdr hit) (%json-array-insert-at (cdr hit) rest-steps val)))
+         node))
+      ((and (or (eq (car st) :index) (eq (car st) :last)) (eq (jnode-kind node) :array))
+       (let* ((items (jnode-items node))
+              (len (length items))
+              (idx (if (eq (car st) :index) (cdr st) (- len (cdr st)))))
+         (cond
+           ((null rest-steps)
+            (let ((pos (max 0 (min len idx))))
+              (make-jnode :kind :array
+                          :items (append (subseq items 0 pos) (list val) (subseq items pos)))))
+           ((and (>= idx 0) (< idx len))
+            (setf (nth idx items) (%json-array-insert-at (nth idx items) rest-steps val))
+            node)
+           (t node))))
+      (t node))))
+
+(defun fn-json-array-insert (args)
+  (require-min-args "json_array_insert" args 1)
+  (when (sql-null-p (first args)) (return-from fn-json-array-insert +sql-null+))
+  (let* ((root (json-parse-document (sql-to-text (first args))))
+         (pairs (rest args)))
+    (when (oddp (length pairs))
+      (error 'sql-runtime-error :code "42725"
+             :message "json_array_insert() requires path/value pairs"))
+    (loop while pairs do
+      (let ((p (first pairs)) (v (second pairs)))
+        (unless (sql-null-p p)
+          (setq root (%json-array-insert-at root (jp-parse-path (sql-to-text p)) (%sql->jnode v))))
+        (setq pairs (cddr pairs))))
+    (%json-render root)))
