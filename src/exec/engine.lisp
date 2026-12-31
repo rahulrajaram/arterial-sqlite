@@ -23,6 +23,8 @@
 (defstruct asql-table name columns rows      ; columns: vector of colinfo, rows: list of vectors
   (col-hash nil)                             ; per-column value index cache, see TABLE-COL-INDEX
   (col-names-cache nil)                      ; (COLUMNS . NAME-VECTOR), see TABLE-COL-NAME-VEC
+  (rows-tail nil)                            ; (ROWS-HEAD . (last rows)) for O(1) append in EXEC-INSERT
+  (unique-cache nil)                         ; (ROWS-HEAD . ((COLS COLLS HT) ...)) for O(1) PK/UNIQUE check
   (uniques nil)
   (checks nil)                               ; table-level CHECK constraint expressions
   (strict nil)                               ; STRICT table option
@@ -985,6 +987,104 @@ any key part makes the row distinct, exactly like SQLite."
                    (setf (gethash keys seen) t)))))))
        (asql-db-indexes db))))
   t)
+
+(defun clear-table-row-caches (tbl)
+  "Drop row-derived caches on TBL after any non-append row mutation."
+  (setf (asql-table-col-hash tbl) nil
+        (asql-table-rows-tail tbl) nil
+        (asql-table-unique-cache tbl) nil))
+
+(defun ensure-table-unique-cache (tbl)
+  "Return ((COLS COLLS HT) ...) for TBL's PK/UNIQUE constraints, built lazily
+once and kept in sync across O(1) EXEC-INSERT appends."
+  (let* ((rows (asql-table-rows tbl))
+         (cols (asql-table-columns tbl))
+         (uc (asql-table-unique-cache tbl)))
+    (if (and uc (eq (car uc) rows))
+        (cdr uc)
+        (let ((entries nil))
+          (dolist (cs (unique-constraint-columns tbl))
+            (let ((colls (mapcar (lambda (ci) (colinfo-collation (aref cols ci))) cs))
+                  (ht (make-hash-table :test 'equal)))
+              (dolist (r rows)
+                (let ((nulls nil))
+                  (dolist (ci cs)
+                    (when (sql-null-p (aref r ci)) (setq nulls t)))
+                  (unless nulls
+                    (setf (gethash (unique-key-values r cs colls) ht) t))))
+              (push (list cs colls ht) entries)))
+          (setq entries (nreverse entries))
+          (setf (asql-table-unique-cache tbl) (cons rows entries))
+          entries))))
+
+(defun insert-append-rows-fast (tbl new-rows db params)
+  "Validate NEW-ROWS against TBL in O(|NEW-ROWS|) amortized time using the
+cached uniqueness hash tables, then append in O(1) via ROWS-TAIL only after
+every check succeeds.  Leaves TBL untouched on any error."
+  (let* ((cols (asql-table-columns tbl))
+         (ncols (length cols))
+         (tname (asql-table-name tbl)))
+    ;; 1. STRICT / NOT NULL on new rows
+    (dolist (r new-rows)
+      (dotimes (i ncols)
+        (let ((c (aref cols i)))
+          (when (asql-table-strict tbl)
+            (setf (aref r i) (strict-check-value tname c (aref r i))))
+          (when (and (colinfo-not-null c) (sql-null-p (aref r i)))
+            (error 'sql-runtime-error :code "23502"
+                   :message (format nil "NOT NULL constraint failed: ~A.~A"
+                                    tname (colinfo-name c)))))))
+    ;; 2. PK / UNIQUE check against cached hash tables (no mutation yet)
+    (let ((entries (ensure-table-unique-cache tbl))
+          (pending-keys nil))
+      (dolist (ent entries)
+        (let* ((cs (first ent))
+               (colls (second ent))
+               (ht (third ent))
+               (batch-seen (when (cdr new-rows) (make-hash-table :test 'equal)))
+               (ekeys nil))
+          (dolist (r new-rows)
+            (let ((nulls nil))
+              (dolist (ci cs)
+                (when (sql-null-p (aref r ci)) (setq nulls t)))
+              (unless nulls
+                (let ((k (unique-key-values r cs colls)))
+                  (when (or (nth-value 1 (gethash k ht))
+                            (and batch-seen (nth-value 1 (gethash k batch-seen))))
+                    (error 'sql-runtime-error :code "23505"
+                           :message (unique-violation-message tbl cs)))
+                  (when batch-seen (setf (gethash k batch-seen) t))
+                  (push k ekeys)))))
+          (push (cons ht ekeys) pending-keys)))
+      ;; 3. Unique/expression indexes (skip immediately if none exist on TBL)
+      (let ((has-uniq-ix nil)
+            (has-expr-ix nil))
+        (dolist (ix (table-indexes db tbl))
+          (when (asql-index-unique ix)
+            (if (asql-index-key-exprs ix)
+                (setq has-expr-ix t)
+                (setq has-uniq-ix t))))
+        (when (or has-uniq-ix has-expr-ix)
+          (let ((all (append (asql-table-rows tbl) new-rows)))
+            (when has-uniq-ix (validate-unique-indexes tbl all db params))
+            (when has-expr-ix (check-expression-indexes tbl all db params)))))
+      ;; 4. CHECK & FOREIGN KEY on new rows only
+      (validate-checks tbl new-rows db params)
+      (validate-foreign-keys tbl new-rows db)
+      ;; 5. Commit in-memory mutations atomically in O(1)
+      (dolist (pe pending-keys)
+        (let ((ht (car pe)))
+          (dolist (k (cdr pe)) (setf (gethash k ht) t))))
+      (let ((old (asql-table-rows tbl)))
+        (if old
+            (let* ((rt (asql-table-rows-tail tbl))
+                   (tail (if (and rt (eq (car rt) old)) (cdr rt) (last old))))
+              (setf (cdr tail) new-rows
+                    (asql-table-rows-tail tbl) (cons old (last new-rows))))
+            (setf (asql-table-rows tbl) new-rows
+                  (asql-table-rows-tail tbl) (cons new-rows (last new-rows))
+                  (asql-table-unique-cache tbl) (cons new-rows entries)))
+        (setf (asql-table-col-hash tbl) nil)))))
 
 (defun validate-row-set (tbl all-rows check-rows db params)
   "Validate constraints for a statement whose post-statement rows are ALL-ROWS.
@@ -2210,10 +2310,12 @@ statement is atomic: an error restores the pre-statement rows."
       (error (e)
         (if snap
             (restore-table-rows-snapshot snap)
-            (setf (asql-table-rows tbl) orig))
+            (progn (setf (asql-table-rows tbl) orig)
+                   (clear-table-row-caches tbl)))
         (error e)))
     (when (> (ins-state-tally st) 0)
       (setf (asql-table-rows tbl) (ins-state-rows st))
+      (clear-table-row-caches tbl)
       (db-mark-table-dirty db name))
     (let ((tag (format nil "INSERT 0 ~D" (ins-state-tally st))))
       (if (ins-state-ret-plan st)
@@ -2238,7 +2340,8 @@ statement is atomic: an error restores the pre-statement rows."
           (when new-rows
             (let ((all (append (asql-table-rows tbl) new-rows)))
               (validate-row-set tbl all new-rows db params)
-              (setf (asql-table-rows tbl) all)))
+              (setf (asql-table-rows tbl) all)
+              (clear-table-row-caches tbl)))
           (when new-rows (db-mark-table-dirty db name))
           (if returning
               (let* ((cnamev (table-col-name-vec tbl))
@@ -2313,9 +2416,11 @@ statement is atomic: an error restores the pre-statement rows."
       (let ((snap (and (asql-db-foreign-keys db) (snapshot-all-table-rows db)))
             (old (asql-table-rows tbl)))
         (setf (asql-table-rows tbl) new-rows)
+        (clear-table-row-caches tbl)
         (handler-case (fk-enforce-parent-change db tname old new-rows params)
           (error (e) (when snap (restore-table-rows-snapshot snap)) (error e)))))
     (setf (asql-table-rows tbl) new-rows)
+    (clear-table-row-caches tbl)
     (when (> count 0) (db-mark-table-dirty db tname))
     (if rplan
         (make-exec-result :columns (mapcar #'cdr rplan)
@@ -2352,9 +2457,11 @@ statement is atomic: an error restores the pre-statement rows."
       (let ((snap (and (asql-db-foreign-keys db) (snapshot-all-table-rows db)))
             (old (asql-table-rows tbl)))
         (setf (asql-table-rows tbl) new-rows)
+        (clear-table-row-caches tbl)
         (handler-case (fk-enforce-parent-change db tname old new-rows params)
           (error (e) (when snap (restore-table-rows-snapshot snap)) (error e)))))
     (setf (asql-table-rows tbl) new-rows)
+    (clear-table-row-caches tbl)
     (when (> count 0) (db-mark-table-dirty db tname))
     (if rplan
         (make-exec-result :columns (mapcar #'cdr rplan)
@@ -2403,8 +2510,8 @@ ordinary `REFERENCES parent` form (no column list) works everywhere."
 (defun restore-table-rows-snapshot (snap)
   "Install the row lists captured by SNAPSHOT-ALL-TABLE-ROWS."
   (dolist (p snap)
-    (setf (asql-table-rows (car p)) (cdr p)
-          (asql-table-col-hash (car p)) nil))
+    (setf (asql-table-rows (car p)) (cdr p))
+    (clear-table-row-caches (car p)))
   (values))
 
 (defun fk-removed-keys (old-rows new-rows colidx)
@@ -2468,8 +2575,8 @@ are already installed in the catalog."
                              (unless (fk-row-removed-key-p r cidx removed)
                                (push r keep)))
                            (setq keep (nreverse keep))
-                           (setf (asql-table-rows ctbl) keep
-                                 (asql-table-col-hash ctbl) nil)
+                           (setf (asql-table-rows ctbl) keep)
+                           (clear-table-row-caches ctbl)
                            (db-mark-table-dirty db ctname)
                            (let ((*fk-cascade-depth* (1+ *fk-cascade-depth*)))
                              (fk-enforce-parent-change db ctname before keep params))))
@@ -2486,8 +2593,8 @@ are already installed in the catalog."
                                  (push r newrows)))
                            (setq newrows (nreverse newrows)
                                  changed (nreverse changed))
-                           (setf (asql-table-rows ctbl) newrows
-                                 (asql-table-col-hash ctbl) nil)
+                           (setf (asql-table-rows ctbl) newrows)
+                           (clear-table-row-caches ctbl)
                            (db-mark-table-dirty db ctname)
                            ;; NOT NULL / CHECK / UNIQUE / FOREIGN KEY still hold
                            (validate-row-set ctbl newrows changed db params)
@@ -2586,8 +2693,8 @@ SQLite."
             (validate-foreign-keys probe newrows db)))
         (setf (asql-table-columns tbl) newcols
               (asql-table-rows tbl) newrows
-              (asql-table-col-hash tbl) nil
-              (asql-table-col-names-cache tbl) nil)))
+              (asql-table-col-names-cache tbl) nil)
+        (clear-table-row-caches tbl)))
     (db-mark-table-dirty db name)
     (db-mark-schema-dirty db)
     (make-exec-result :command-p t :tag "ALTER TABLE")))
@@ -2681,7 +2788,8 @@ the last remaining column is refused loudly rather than left dangling."
               (setf (aref nr j) (aref r i))
               (incf j)))
           (push nr newrows)))
-      (setf (asql-table-rows tbl) (nreverse newrows)))
+      (setf (asql-table-rows tbl) (nreverse newrows))
+      (clear-table-row-caches tbl))
     ;; the cached value indexes and column-name vector no longer describe TBL
     (setf (asql-table-col-hash tbl) nil
           (asql-table-col-names-cache tbl) nil)
@@ -5112,24 +5220,25 @@ The returned statement list is shared and must be treated as read-only."
                   (idx (or (table-autoincrement-colidx tbl)
                            (table-integer-pk-colidx tbl))))
               (when idx
-                (let ((next (max (if auto-idx (or (gethash nm h) 0) 0)
-                                 (current-max-col-int tbl idx)))
-                      (newmark nil))
-                  (dolist (r new-rows)
-                    (let ((v (aref r idx)))
-                      (cond ((sql-null-p v) (incf next) (setf (aref r idx) next)
-                             (when auto-idx (setq newmark next)))
-                            ((integerp v) (when (> v next) (setq next v))
-                             (when auto-idx (setq newmark next))))))
-                  (let ((all (append (asql-table-rows tbl) new-rows)))
-                    (validate-row-set tbl all new-rows db params)
-                    (setf (asql-table-rows tbl) all)
-                    (when (and auto-idx newmark (> newmark (or (gethash nm h) 0)))
-                      (setf (gethash nm h) newmark)))))
+                (let ((need-max (or auto-idx
+                                    (some (lambda (r) (sql-null-p (aref r idx)))
+                                          new-rows))))
+                  (if need-max
+                      (let ((next (max (if auto-idx (or (gethash nm h) 0) 0)
+                                       (current-max-col-int tbl idx)))
+                            (newmark nil))
+                        (dolist (r new-rows)
+                          (let ((v (aref r idx)))
+                            (cond ((sql-null-p v) (incf next) (setf (aref r idx) next)
+                                   (when auto-idx (setq newmark next)))
+                                  ((integerp v) (when (> v next) (setq next v))
+                                   (when auto-idx (setq newmark next))))))
+                        (insert-append-rows-fast tbl new-rows db params)
+                        (when (and auto-idx newmark (> newmark (or (gethash nm h) 0)))
+                          (setf (gethash nm h) newmark)))
+                      (insert-append-rows-fast tbl new-rows db params))))
               (unless idx
-                (let ((all (append (asql-table-rows tbl) new-rows)))
-                  (validate-row-set tbl all new-rows db params)
-                  (setf (asql-table-rows tbl) all)))))
+                (insert-append-rows-fast tbl new-rows db params))))
           (when (and new-rows (not (table-temp-p db tbl)))
             (db-mark-table-dirty db name))
           (if returning
