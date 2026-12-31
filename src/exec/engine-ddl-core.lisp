@@ -497,34 +497,6 @@ Restores all table rows if any constraint fails."
       (let ((v (aref r colidx)))
         (when (integerp v) (when (> v mx) (setq mx v)))))))
 
-(defun prepare-autoincrement-rows (db tbl rows)
-  "Assign implicit rowids.  Returns (values NEW-MARK CHANGED AUTO-P)."
-  (let* ((auto-idx (table-autoincrement-colidx tbl))
-         (idx (or auto-idx (table-integer-pk-colidx tbl))))
-    (if (null idx)
-        (values nil nil nil)
-        (let* ((h (db-main-or-temp-autoinc db tbl))
-               (nm (asql-table-name tbl))
-               (old (or (gethash nm h) 0))
-               (next (max (if auto-idx old 0) (current-max-col-int tbl idx)))
-               (changed nil))
-          (dolist (r rows)
-            (let ((v (aref r idx)))
-              (cond ((sql-null-p v)
-                     (when (and auto-idx (>= next +sqlite-max-rowid+))
-                       (error 'sql-runtime-error :code "53000"
-                              :message "database or disk is full"))
-                     (incf next)
-                     (setf (aref r idx) next)
-                     (setq changed t))
-                    ((integerp v)
-                     (when (> v next)
-                       (setq next v)
-                       (setq changed t))))))
-          (when (and auto-idx changed)
-            (when (> next old) (setf (gethash nm h) next)))
-          (values (if auto-idx next old) changed auto-idx)))))
-
 (defun %record-inserted-rowid (db tbl row &optional (count 1) fallback-len)
   "Record LAST_INSERT_ROWID after actually inserting COUNT rows into TBL (last
 inserted row is ROW)."
@@ -1942,35 +1914,6 @@ form otherwise."
   "True when NAME is a built-in SQLite collation name accepted by REINDEX."
   (and (stringp name)
        (member (string-upcase name) '("BINARY" "NOCASE" "RTRIM") :test #'string=)))
-
-(defun %reindex-collation (db coll-name)
-  "Rebuild every main-schema index referencing collation COLL-NAME."
-  (let ((target (string-upcase coll-name))
-        (ih (asql-db-indexes db))
-        (keys nil))
-    (when ih
-      (maphash (lambda (k ix)
-                 (let ((tbl (find-table db (asql-index-table ix))))
-                   (when tbl
-                     (let ((matched nil)
-                           (kexprs (asql-index-key-exprs ix)))
-                       (if kexprs
-                           (dolist (e kexprs)
-                             (when (string-equal (index-key-expr-collation e tbl db) target)
-                               (setq matched t)))
-                           (let ((cols (asql-table-columns tbl))
-                                 (cnames (table-col-names tbl)))
-                             (dolist (cn (asql-index-columns ix))
-                               (let ((pos (position cn cnames :test #'string=)))
-                                 (when (and pos
-                                            (string-equal
-                                             (or (colinfo-collation (aref cols pos)) "BINARY")
-                                             target))
-                                   (setq matched t))))))
-                       (when matched (push k keys))))))
-               ih)
-      (dolist (k keys)
-        (reindex-index-in db ih k (gethash k ih))))))
 
 (defun %catalog-sorted-entries (ht)
   "Return ((KEY . VALUE) ...) from hash table HT sorted by KEY."

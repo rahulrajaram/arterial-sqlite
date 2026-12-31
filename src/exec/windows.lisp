@@ -915,32 +915,6 @@ NIL when NODES is empty."
       (dolist (node nodes (nreverse cols))
         (push (cons node (compute-one-window node ecv db params)) cols)))))
 
-(defun compute-window-values (nodes row-ecs db params)
-  "Evaluate every window call in NODES over the per-row contexts ROW-ECS.
-Returns a list of hash tables (window node -> value), one per row, parallel to
-ROW-ECS; NIL when NODES is empty."
-  (when nodes
-    (let* ((nrows (length row-ecs))
-           (ecv (coerce row-ecs 'vector))
-           (mapsv (make-array nrows)))
-      (dotimes (i nrows)
-        (setf (aref mapsv i) (make-hash-table :test 'eq)))
-      (dolist (node nodes)
-        (let ((vals (compute-one-window node ecv db params)))
-          (dotimes (i nrows)
-            (setf (gethash node (aref mapsv i)) (aref vals i)))))
-      (coerce mapsv 'list))))
-
-(defun attach-window-values (ecs winmaps)
-  "Attach each row's window value table from WINMAPS to the matching ECTX."
-  (if (null winmaps)
-      ecs
-      (let ((out nil))
-        (dolist (ec ecs)
-          (setf (ectx-win ec) (pop winmaps))
-          (push ec out))
-        (nreverse out))))
-
 (defun provisional-project-values (proj ec ncols)
   "Projection values used only to resolve select aliases inside HAVING.  A
 select item holding a window call has no value at HAVING time, so it
