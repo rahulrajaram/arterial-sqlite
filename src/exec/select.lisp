@@ -455,6 +455,73 @@ multi-way joins like SQLite's 17-table select5.test queries."
           (setf (aref vals i) (aref row (+ off i))))
         (incf off n)))))
 
+(defun %vtab-input-col-p (expr alias)
+  "True when EXPR references the `input' column (unqualified or via ALIAS)."
+  (and (col-expr-p expr)
+       (string-equal (col-expr-name expr) "input")
+       (let ((tbl (col-expr-table expr)))
+         (or (null tbl)
+             (string-equal tbl alias)))))
+
+(defun %vtab-extract-input-expr (where alias)
+  "Extract the expression equated to `input' in WHERE for an fts3tokenize scan,
+or NIL when no `input = EXPR' conjunct is present."
+  (when where
+    (dolist (c (conjuncts where) nil)
+      (when (and (binary-expr-p c)
+                 (eq (binary-expr-op c) :eq))
+        (let ((l (binary-expr-left c))
+              (r (binary-expr-right c)))
+          (cond
+            ((%vtab-input-col-p l alias) (return r))
+            ((%vtab-input-col-p r alias) (return l))))))))
+
+(defun %vtab-row-source (ref db where params outers)
+  "Return an RSOURCE when REF names a computed virtual table (fts5vocab,
+fts4aux, fts3tokenize) or eponymous dbstat, or NIL for ordinary tables so the
+p2-exec-perf scan path stays untouched."
+  (when (table-ref-p ref)
+    (let ((schema (asql.sql::table-ref-schema ref))
+          (name (table-ref-name ref)))
+      (when (and (pg-real-schema-name-p schema)
+                 (not (cte-lookup name)))
+        (let* ((alias (or (table-ref-alias ref) name))
+               (key (db-catalog-key db name))
+               (ht (db-fts-tables db))
+               (ft (and ht (> (hash-table-count ht) 0)
+                        (or (gethash key ht)
+                            (gethash (db-catalog-key db (string-downcase name)) ht)))))
+          (cond
+            ((and ft (fboundp 'fts-table-index) (fboundp 'fts-table-columns))
+             (let* ((meta (funcall 'fts-table-index ft))
+                    (kind (and (consp meta) (getf meta :kind))))
+               (cond
+                 ((and (or (eq kind :fts5vocab) (eq kind :fts4aux))
+                       (fboundp 'fts34-vocab-rows))
+                  (make-rsource :groups (list (cons alias (vec-copy (funcall 'fts-table-columns ft))))
+                                :rows (funcall 'fts34-vocab-rows db (funcall 'fts-table-name ft))))
+                 ((and (eq kind :fts3tokenize)
+                       (fboundp 'fts3tokenize-rows))
+                  (let* ((in-expr (%vtab-extract-input-expr where alias))
+                         (in-val (when in-expr
+                                   (eval-expr in-expr
+                                              (make-ectx :frame (make-rowframe :groups nil)
+                                                         :outers outers
+                                                         :db db :params params))))
+                         (tok (or (getf meta :tokenizer) "simple")))
+                    (make-rsource :groups (list (cons alias (vec-copy (funcall 'fts-table-columns ft))))
+                                  :rows (when in-expr
+                                          (funcall 'fts3tokenize-rows tok in-val)))))
+                 (t nil))))
+            ((and (fboundp 'dbstat-module-p)
+                  (fboundp 'dbstat-column-names)
+                  (fboundp 'dbstat-rows)
+                  (funcall 'dbstat-module-p name)
+                  (not (relation-resolve db schema name)))
+             (make-rsource :groups (list (cons alias (list-to-vec (funcall 'dbstat-column-names))))
+                           :rows (mapcar #'list-to-vec (funcall 'dbstat-rows db))))
+            (t nil)))))))
+
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
@@ -475,7 +542,8 @@ Returns (values COLUMN-NAMES ROWS)."
           (let* ((from (stmt-select-from stmt))
                  (where (stmt-select-where stmt))
                  (rs (if from
-                         (or (index-source db from where params)
+                         (or (%vtab-row-source from db where params outers)
+                             (index-source db from where params)
                              (if (and where (%has-cross-join-p from))
                                  (%build-cross-with-preds from (conjuncts where) db params outers)
                                  (build-from from db params outers)))
