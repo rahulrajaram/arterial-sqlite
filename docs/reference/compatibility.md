@@ -13,6 +13,15 @@ arterial-sqlite targets the PostgreSQL v3 wire protocol (`pgwire`) so standard P
 | Collations | 3 / 3 passing |
 | SIGKILL WAL crash recovery | 6 / 6 passing |
 
+## Path to PostgreSQL SQL compliance
+
+The PostgreSQL v3 wire protocol (`pgwire`) and layered engine (parser, planner, executor, storage, WAL) are already decoupled from SQLite's file format. Keeping SQLite 3.53.1 parity intact via a future dialect mode, PostgreSQL compliance can be added incrementally:
+
+- Strict SQL typing and casts by default (instead of SQLite manifest typing)
+- PostgreSQL types, operators, and fuller `pg_catalog` views (`SERIAL`/`BIGSERIAL`, `BYTEA`, `TIMESTAMPTZ`, arrays, PG `JSONB` operators)
+- True MVCC snapshot isolation (replacing single-writer `flock` for concurrent writers)
+- Roles/grants, richer `ALTER TABLE`, and PostgreSQL's regression suite as the oracle
+
 ## Storage and concurrency notes
 
 - On-disk format is `ASQLDB01` (4 KiB pages) with `<db>.wal`, `<db>.lock`, and `<db>.wlock` sidecar files.

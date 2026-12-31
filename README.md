@@ -13,6 +13,7 @@ A standalone relational SQL database engine written in **Arterial Common Lisp** 
 - **Long-term intent:** Build a standalone native-Lisp relational database engine accessible over the PostgreSQL v3 wire protocol.
 - **Current verified SQL compliance:** **SQLite 3.53.1 parity** — 621/621 upstream `sqllogictest` files, 169/169 DDL and semantics checks, 66/66 PRAGMAs, 10/10 modules, and 3/3 collations.
 - **Wire protocol vs. SQL dialect:** The **network protocol** is PostgreSQL v3 (`pgwire`: simple `Q` and extended `P`/`B`/`D`/`E`/`S` flows), so standard clients like `psql` and `psycopg` can connect. Full PostgreSQL SQL dialect compliance (PG type/operator system, PL/pgSQL, roles/grants, and PG regression suite parity) is **not** implemented yet.
+- **Path to PostgreSQL compliance:** Because the wire protocol and layered engine (parser, planner, executor, storage, WAL) are decoupled from SQLite's file format, a future dialect mode can preserve SQLite 3.53.1 parity while adding strict SQL typing by default, PostgreSQL types/operators and fuller `pg_catalog` views, MVCC snapshot isolation, roles/grants, and PostgreSQL's regression suite as an oracle.
 
 *(Internal Common Lisp packages and system files keep the `asql.*` / `arterial-sql` identifiers.)*
 
