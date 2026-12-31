@@ -98,7 +98,7 @@ record, fsyncs nothing and writes no page."
   (let* ((wal (tx-manager-wal tm))
          (pager (tx-manager-pager tm))
          (txid (or (current-tx-id tm) (tx-allocate-id tm)))
-         (changed (and pager (asql.storage::pager-changed-pages pager))))
+         (changed (and pager (asql.storage::pager-changed-after-images pager))))
     (when changed
       (when wal
         ;; 1. write-ahead: frame the whole transaction in one coalesced pwrite.
@@ -107,7 +107,7 @@ record, fsyncs nothing and writes no page."
         ;;    is ignored on recovery without undo frames.
         (let ((batch (list (list :begin txid 0 nil))))
           (dolist (c changed)
-            (push (list :page-after txid (first c) (third c)) batch))
+            (push (list :page-after txid (car c) (cdr c)) batch))
           (push (list :commit txid 0 nil) batch)
           (wal-append-batch wal (nreverse batch)))
         ;; 2. durability point: fsync the log, then the commit is acknowledged

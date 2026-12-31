@@ -35,13 +35,13 @@
 
 (defun page-nslots (buf) (+ (aref buf 2) (* (aref buf 3) 256)))
 (defun page-set-nslots (buf v) (u16le-set buf 2 v))
-(defun page-next (buf) (%decode-u32le buf 4))
+(defun page-next (buf) (u32le-ref buf 4))
 (defun page-set-next (buf v) (u32le-set buf 4 v))
 (defun page-free-start (buf) (+ (aref buf 8) (* (aref buf 9) 256)))
 (defun page-set-free-start (buf v) (u16le-set buf 8 v))
 (defun page-free-end (buf) (+ (aref buf 10) (* (aref buf 11) 256)))
 (defun page-set-free-end (buf v) (u16le-set buf 10 v))
-(defun page-extra (buf) (%decode-u32le buf 12))
+(defun page-extra (buf) (u32le-ref buf 12))
 (defun page-set-extra (buf v) (u32le-set buf 12 v))
 
 (defun %copy-octets (dst s1 src s2 n)
@@ -186,7 +186,9 @@
   (clock 0)
   (meta-dirty nil)
   staging                               ; NIL = write-through; hash = current-tx WAL staging
-  committed-staging)                    ; hash = committed-but-uncheckpointed WAL images
+  committed-staging                     ; hash = committed-but-uncheckpointed WAL images
+  (disk-n-pages 0)                      ; high-water mark of pages known to exist on disk
+  cmp-buf)                              ; reusable 4 KiB scratch buffer for disk comparisons
 
 (defun %magic-ok-p (buf)
   (dotimes (i 8 t)
@@ -226,8 +228,8 @@
              (pg-free-head p) 0)
        (%pager-write-meta p))
       (t
-       (let ((ver (%decode-u32le buf 8))
-             (crc (%decode-u32le buf 24))
+       (let ((ver (u32le-ref buf 8))
+             (crc (u32le-ref buf 24))
              (want (crc32 buf 0 24)))
          (unless (= ver +format-version+)
            (error 'io-error
@@ -236,9 +238,10 @@
            (error 'io-error
                   :message (format nil "meta page CRC32 mismatch (stored ~8,'0X, computed ~8,'0X)"
                                    crc want)))
-         (setf (pg-n-pages p) (max 1 (%decode-u32le buf 12))
-               (pg-catalog-root p) (%decode-u32le buf 16)
-               (pg-free-head p) (%decode-u32le buf 20))))))
+         (setf (pg-n-pages p) (max 1 (u32le-ref buf 12))
+               (pg-catalog-root p) (u32le-ref buf 16)
+               (pg-free-head p) (u32le-ref buf 20)
+               (pg-disk-n-pages p) (pg-n-pages p))))))
   p)
 
 (defun open-pager (path &key (buffer-pages 256))
@@ -442,7 +445,9 @@
 (defun pager-write-disk-image (p pid data)
   "Write DATA at page PID straight to the data file, bypassing the pool."
   (when (pg-file p)
-    (os-pwrite (pg-file p) data (* pid +page-size+) +page-size+))
+    (os-pwrite (pg-file p) data (* pid +page-size+) +page-size+)
+    (when (>= pid (pg-disk-n-pages p))
+      (setf (pg-disk-n-pages p) (1+ pid))))
   pid)
 
 ;;;; ---------------------------------------------------------------------------
@@ -508,9 +513,65 @@ never logged, never CRC32'd and never rewritten to disk."
               (remhash pid tab)
               (push (list pid old new) out)))))))
 
+(defun %page-all-zero-p (buf)
+  "T when every octet of BUF is zero."
+  (let* ((len (length buf))
+         (i 0)
+         (lim (- len 3)))
+    (do () ((>= i lim))
+      (unless (and (zerop (aref buf i))
+                   (zerop (aref buf (+ i 1)))
+                   (zerop (aref buf (+ i 2)))
+                   (zerop (aref buf (+ i 3))))
+        (return-from %page-all-zero-p nil))
+      (incf i 4))
+    (do () ((>= i len) t)
+      (unless (zerop (aref buf i))
+        (return-from %page-all-zero-p nil))
+      (incf i))))
+
+(defun %pager-cmp-disk-equal-p (p pid new)
+  "T when page PID on disk holds identical octets to NEW, reusing P's single
+4 KiB scratch buffer so no per-page before-image vector is allocated."
+  (let ((buf (pg-cmp-buf p)))
+    (unless buf
+      (setq buf (make-octet-vec +page-size+))
+      (setf (pg-cmp-buf p) buf))
+    (let ((n (if (pg-file p)
+                 (os-pread (pg-file p) buf (* pid +page-size+) +page-size+)
+                 0)))
+      (when (< n +page-size+)
+        (fill buf 0 :start (max 0 n) :end +page-size+)))
+    (page-image-equal-p buf new)))
+
+(defun pager-changed-after-images (p)
+  "Like PAGER-CHANGED-PAGES, but returns (page-id . after-image) pairs without
+allocating per-page before-image vectors.  Uses a single reusable 4 KiB scratch
+buffer for disk comparisons and skips disk reads for pages past the on-disk
+high-water mark (PG-DISK-N-PAGES)."
+  (let ((tab (pg-staging p)))
+    (when (or (null tab) (zerop (hash-table-count tab)))
+      (return-from pager-changed-after-images nil))
+    (let ((ctab (pg-committed-staging p))
+          (disk-n (pg-disk-n-pages p))
+          (ids nil)
+          (out nil))
+      (maphash (lambda (k v) (declare (ignore v)) (push k ids)) tab)
+      (dolist (pid (sort ids #'<) (nreverse out))
+        (let* ((new (gethash pid tab))
+               (cimg (and ctab (gethash pid ctab)))
+               (same (cond
+                       (cimg (page-image-equal-p cimg new))
+                       ((>= pid disk-n) (%page-all-zero-p new))
+                       (t (%pager-cmp-disk-equal-p p pid new)))))
+          (if same
+              (remhash pid tab)
+              (push (cons pid new) out)))))))
+
 (defun pager-truncate-file (p len)
   (when (pg-file p)
-    (ignore-errors (os-ftruncate (pg-file p) len)))
+    (ignore-errors (os-ftruncate (pg-file p) len))
+    (setf (pg-disk-n-pages p) (ceiling len +page-size+)))
   (values))
 
 (defun pager-fsync-file (p)
@@ -567,7 +628,7 @@ Skips os-pread and redundant zero-fills for brand-new pages past EOF."
              (ok nil))
         (unwind-protect
              (let ((buf (bframe-data f)))
-               (setf (pg-free-head p) (%decode-u32le buf 0))
+               (setf (pg-free-head p) (u32le-ref buf 0))
                (page-init buf ptype)
                (setf (bframe-dirty f) t
                      ok t)
@@ -654,7 +715,8 @@ Used by whole-database snapshot persistence."
   ;; tail pages must stay intact until wal-sync + wal-checkpoint finishes.
   (when (and (pg-file p) (null (pg-staging p)))
     (ignore-errors
-     (os-ftruncate (pg-file p) (* (pg-n-pages p) +page-size+))))
+     (os-ftruncate (pg-file p) (* (pg-n-pages p) +page-size+)))
+    (setf (pg-disk-n-pages p) (pg-n-pages p)))
   (values))
 
 (defun pager-sync (p)
