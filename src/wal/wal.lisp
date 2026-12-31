@@ -292,6 +292,13 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
       (setf (wal-file w) nil)))
   (values))
 
+(defun discard-and-close-wal (w)
+  "Close W without fsyncing (used when discarding a stale handle on reload)."
+  (when (and w (wal-file w))
+    (ignore-errors (wal-close-file (wal-file w)))
+    (setf (wal-file w) nil))
+  (values))
+
 (defun wal-append (w rtype tx-id &key (page-id 0) payload)
   "Frame one record and append it to the log; returns its LSN."
   (let* ((plen (if payload (length payload) 0))

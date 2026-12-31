@@ -582,3 +582,15 @@ Used by whole-database snapshot persistence."
         (setf (pg-file p) nil))
       (setf (pg-frames p) nil)))
   (values))
+
+(defun discard-and-close-pager (p)
+  "Close P without flushing dirty pages, rewriting meta page 0, or truncating.
+Used when reloading a database after another process committed."
+  (when p
+    (setf (pg-staging p) nil
+          (pg-committed-staging p) nil)
+    (when (pg-file p)
+      (ignore-errors (os-close (pg-file p)))
+      (setf (pg-file p) nil))
+    (setf (pg-frames p) nil))
+  (values))

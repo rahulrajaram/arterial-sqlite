@@ -21,6 +21,11 @@
 (defconstant +o-cloexec+ #o2000000)
 (defconstant +file-mode+ #o600)
 
+(defconstant +lock-sh+ 1)
+(defconstant +lock-ex+ 2)
+(defconstant +lock-nb+ 4)
+(defconstant +lock-un+ 8)
+
 (defstruct (os-file (:constructor %make-os-file))
   path
   (backend :stream)
@@ -205,7 +210,16 @@ Shrinking is a no-op (the pager's page count governs visible pages)."
 
   (defun %ffi-close (fd)
     (zerop (sb-alien:alien-funcall
-            (sb-alien:extern-alien "close" (function sb-alien:int sb-alien:int)) fd))))
+            (sb-alien:extern-alien "close" (function sb-alien:int sb-alien:int)) fd)))
+
+  (defun %ffi-flock (fd op)
+    (zerop (sb-alien:alien-funcall
+            (sb-alien:extern-alien "flock" (function sb-alien:int sb-alien:int sb-alien:int))
+            fd op)))
+
+  (defun %ffi-getpid ()
+    (sb-alien:alien-funcall
+     (sb-alien:extern-alien "getpid" (function sb-alien:int)))))
 
 #+arterial
 (progn
@@ -287,7 +301,13 @@ is an OS-FILE (grown as needed), otherwise a fresh allocation the caller frees."
     (= 0 (arterial:foreign-call (%libc-symbol "ftruncate") :int :int fd :long len)))
 
   (defun %ffi-close (fd)
-    (= 0 (arterial:foreign-call (%libc-symbol "close") :int :int fd))))
+    (= 0 (arterial:foreign-call (%libc-symbol "close") :int :int fd)))
+
+  (defun %ffi-flock (fd op)
+    (= 0 (arterial:foreign-call (%libc-symbol "flock") :int :int fd :int op)))
+
+  (defun %ffi-getpid ()
+    (arterial:foreign-call (%libc-symbol "getpid") :int)))
 
 #-(or sbcl arterial)
 (progn
@@ -299,7 +319,9 @@ is an OS-FILE (grown as needed), otherwise a fresh allocation the caller frees."
   (defun %ffi-fsync (fd) (declare (ignore fd)) nil)
   (defun %ffi-fdatasync (fd) (declare (ignore fd)) nil)
   (defun %ffi-ftruncate (fd len) (declare (ignore fd len)) nil)
-  (defun %ffi-close (fd) (declare (ignore fd)) nil))
+  (defun %ffi-close (fd) (declare (ignore fd)) nil)
+  (defun %ffi-flock (fd op) (declare (ignore fd op)) t)
+  (defun %ffi-getpid () 0))
 
 (defun %stage-release (f)
   "Drop F's reusable staging buffer, if the FFI backend kept one."
@@ -348,6 +370,15 @@ is an OS-FILE (grown as needed), otherwise a fresh allocation the caller frees."
 (defun os-ftruncate (f len)
   (cond ((os-fd-p f) (%ffi-ftruncate (os-file-fd f) len))
         (t (%stream-ftruncate f len))))
+
+(defun os-flock (f op)
+  "Apply POSIX flock(2) OP to F. Returns T on success, NIL on contention/error."
+  (if (and f (os-fd-p f) (>= (os-file-fd f) 0))
+      (handler-case (%ffi-flock (os-file-fd f) op) (error () nil))
+      nil))
+
+(defun os-getpid ()
+  (handler-case (%ffi-getpid) (error () 0)))
 
 (defun os-close (f)
   (when f
