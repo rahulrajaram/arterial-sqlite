@@ -12,6 +12,10 @@
   "The FTS5 MATCH query active for the SELECT being evaluated, or NIL.")
 (defvar *fts5-match-ctx-cache* nil
   "Per-SELECT hash table mapping (FT CIDX NODE) -> FTS5-QUERY-CTX, or NIL.")
+(defvar *implicit-rowid-active* nil
+  "T while executing a SELECT that references implicit rowid/_rowid_/oid.")
+(defvar *implicit-rowid-orig-cols* nil
+  "EQ hash table mapping augmented column-name vector -> original vector.")
 
 (defun values-column-names (ncols)
   "The SQLite column names of a VALUES result: column1, column2, ..."
@@ -522,28 +526,183 @@ p2-exec-perf scan path stays untouched."
                            :rows (mapcar #'list-to-vec (funcall 'dbstat-rows db))))
             (t nil)))))))
 
+(defun %implicit-rowid-col-name-p (name)
+  "True when NAME is one of SQLite's implicit rowid aliases."
+  (and (stringp name)
+       (let ((lc (string-downcase name)))
+         (or (string= lc "rowid")
+             (string= lc "_rowid_")
+             (string= lc "oid")))))
+
+(defun %expr-uses-implicit-rowid-p (expr)
+  "True when EXPR (or any nested query/filter/window spec) references
+rowid, _rowid_, or oid."
+  (let ((found nil))
+    (labels ((rec (e)
+               (cond
+                 (found nil)
+                 ((null e) nil)
+                 ((col-expr-p e)
+                  (when (%implicit-rowid-col-name-p (col-expr-name e))
+                    (setq found t)))
+                 ((binary-expr-p e)
+                  (rec (binary-expr-left e))
+                  (rec (binary-expr-right e)))
+                 ((unary-expr-p e) (rec (unary-expr-arg e)))
+                 ((is-null-expr-p e) (rec (is-null-expr-arg e)))
+                 ((is-distinct-expr-p e)
+                  (rec (is-distinct-expr-left e))
+                  (rec (is-distinct-expr-right e)))
+                 ((between-expr-p e)
+                  (rec (between-expr-arg e))
+                  (rec (between-expr-low e))
+                  (rec (between-expr-high e)))
+                 ((like-expr-p e)
+                  (rec (like-expr-arg e))
+                  (rec (like-expr-pattern e))
+                  (rec (like-expr-escape e)))
+                 ((match-expr-p e)
+                  (rec (match-expr-left e))
+                  (rec (match-expr-right e)))
+                 ((raise-expr-p e)
+                  (rec (raise-expr-message-expr e)))
+                 ((in-expr-p e)
+                  (rec (in-expr-arg e))
+                  (dolist (it (in-expr-items e)) (rec it))
+                  (when (in-expr-query e)
+                    (when (%stmt-uses-implicit-rowid-p (in-expr-query e))
+                      (setq found t))))
+                 ((cast-expr-p e) (rec (cast-expr-arg e)))
+                 ((collate-expr-p e) (rec (collate-expr-arg e)))
+                 ((case-expr-p e)
+                  (rec (case-expr-operand e))
+                  (dolist (w (case-expr-whens e))
+                    (rec (car w)) (rec (cdr w)))
+                  (rec (case-expr-else e)))
+                 ((func-expr-p e)
+                  (dolist (a (func-expr-args e)) (rec a))
+                  (when (func-expr-filter e) (rec (func-expr-filter e)))
+                  (let ((ov (func-expr-over e)))
+                    (when ov
+                      (dolist (p (asql.sql::window-spec-partition ov)) (rec p))
+                      (dolist (o (asql.sql::window-spec-order-by ov))
+                        (rec (order-item-expr o)))
+                      (let ((st (asql.sql::window-spec-start ov))
+                            (en (asql.sql::window-spec-end ov)))
+                        (when (consp st) (rec (cdr st)))
+                        (when (consp en) (rec (cdr en)))))))
+                 ((subquery-expr-p e)
+                  (when (%stmt-uses-implicit-rowid-p (subquery-expr-query e))
+                    (setq found t)))
+                 ((exists-expr-p e)
+                  (when (%stmt-uses-implicit-rowid-p (exists-expr-query e))
+                    (setq found t)))
+                 (t nil))))
+      (rec expr)
+      found)))
+
+(defun %from-uses-implicit-rowid-p (ref)
+  "True when any JOIN ON expression in FROM item REF references an implicit rowid."
+  (cond
+    ((null ref) nil)
+    ((join-ref-p ref)
+     (or (%from-uses-implicit-rowid-p (join-ref-left ref))
+         (%from-uses-implicit-rowid-p (join-ref-right ref))
+         (and (join-ref-on ref) (%expr-uses-implicit-rowid-p (join-ref-on ref)))))
+    (t nil)))
+
+(defun %stmt-uses-implicit-rowid-p (stmt)
+  "True when query STMT references rowid, _rowid_, or oid anywhere."
+  (cond
+    ((null stmt) nil)
+    ((stmt-select-p stmt)
+     (or (some (lambda (it) (%expr-uses-implicit-rowid-p (select-item-expr it)))
+               (stmt-select-columns stmt))
+         (%from-uses-implicit-rowid-p (stmt-select-from stmt))
+         (and (stmt-select-where stmt)
+              (%expr-uses-implicit-rowid-p (stmt-select-where stmt)))
+         (some #'%expr-uses-implicit-rowid-p (stmt-select-group-by stmt))
+         (and (stmt-select-having stmt)
+              (%expr-uses-implicit-rowid-p (stmt-select-having stmt)))
+         (some (lambda (oi) (%expr-uses-implicit-rowid-p (order-item-expr oi)))
+               (stmt-select-order-by stmt))
+         (and (stmt-select-limit stmt)
+              (%expr-uses-implicit-rowid-p (stmt-select-limit stmt)))
+         (and (stmt-select-offset stmt)
+              (%expr-uses-implicit-rowid-p (stmt-select-offset stmt)))))
+    ((stmt-setop-p stmt)
+     (or (%stmt-uses-implicit-rowid-p (stmt-setop-left stmt))
+         (%stmt-uses-implicit-rowid-p (stmt-setop-right stmt))))
+    ((stmt-with-p stmt)
+     (or (some (lambda (c) (%stmt-uses-implicit-rowid-p (cte-def-query c)))
+               (stmt-with-ctes stmt))
+         (%stmt-uses-implicit-rowid-p (stmt-with-query stmt))))
+    (t nil)))
+
+(defun %expand-projection-excluding-rowid (items groups orig-map)
+  "Like EXPAND-PROJECTION, but `*` / `t.*` only expand original table columns
+recorded in ORIG-MAP, never synthetic rowid/_rowid_/oid columns."
+  (let ((out nil)
+        (merged (collect-using-merged groups)))
+    (dolist (it items (nreverse out))
+      (let ((e (select-item-expr it)))
+        (if (star-expr-p e)
+            (let ((tbl (star-expr-table e))
+                  (emitted (make-hash-table :test 'equal))
+                  (gidx 0))
+              (dolist (g groups)
+                (let* ((names (cdr g))
+                       (orig (or (and orig-map (gethash names orig-map)) names))
+                       (n (length orig)))
+                  (unless (and (null tbl) (using-group-p g))
+                    (when (or (null tbl)
+                              (and (car g) (string= (car g) tbl)))
+                      (dotimes (i n)
+                        (let ((nm (aref orig i)))
+                          (multiple-value-bind (mpm mergep)
+                              (if tbl (values nil nil) (gethash nm merged))
+                            (cond
+                              ((and mergep (nth-value 1 (gethash nm emitted))) nil)
+                              (mergep
+                               (setf (gethash nm emitted) t)
+                               (push (cons (make-colref-node :gi (car mpm)
+                                                             :ci (cdr mpm))
+                                           nm)
+                                     out))
+                              (t
+                               (push (cons (make-colref-node :gi gidx :ci i) nm)
+                                     out))))))))
+                  (incf gidx))))
+            (push (cons e (select-item-outname it)) out))))))
+
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
-  (let ((outers (if outer-ectx
-                    (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
-                    nil))
-        ;; a MATCH evaluated anywhere in this statement records itself here,
-        ;; which is what bm25()/rank/highlight()/snippet() read back.
-        ;; Hash tables are allocated lazily on first use.
-        (*fts5-match-context* nil)
-        (*fts5-match-ctx-cache* :lazy)
-        (*in-subquery-cache* :lazy)
-        (*query-collation-cache* (cons db nil)))
+  (let* ((outers (if outer-ectx
+                     (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
+                     nil))
+         (use-rowid (%stmt-uses-implicit-rowid-p stmt))
+         ;; a MATCH evaluated anywhere in this statement records itself here,
+         ;; which is what bm25()/rank/highlight()/snippet() read back.
+         ;; Hash tables are allocated lazily on first use.
+         (*fts5-match-context* nil)
+         (*fts5-match-ctx-cache* :lazy)
+         (*in-subquery-cache* :lazy)
+         (*query-collation-cache* (cons db nil))
+         (*implicit-rowid-active* use-rowid)
+         (*implicit-rowid-orig-cols* (when use-rowid (make-hash-table :test 'eq))))
     (multiple-value-bind (fcols frows fused)
-        (fused-join-aggregate stmt db params outers)
+        (if use-rowid
+            (values nil nil nil)
+            (fused-join-aggregate stmt db params outers))
       (if fused
           (values fcols frows)
           (let* ((from (stmt-select-from stmt))
                  (where (stmt-select-where stmt))
                  (rs (if from
                          (or (%vtab-row-source from db where params outers)
-                             (index-source db from where params)
+                             (unless use-rowid
+                               (index-source db from where params))
                              (if (and where (%has-cross-join-p from))
                                  (%build-cross-with-preds from (conjuncts where) db params outers)
                                  (build-from from db params outers)))
@@ -551,7 +710,11 @@ Returns (values COLUMN-NAMES ROWS)."
                  (groups (rsource-groups rs))
                  (width (rsource-width rs))
                  (rows (rsource-rows rs))
-                 (proj (expand-projection (stmt-select-columns stmt) groups))
+                 (proj (if (and *implicit-rowid-orig-cols*
+                                (> (hash-table-count *implicit-rowid-orig-cols*) 0))
+                           (%expand-projection-excluding-rowid
+                            (stmt-select-columns stmt) groups *implicit-rowid-orig-cols*)
+                           (expand-projection (stmt-select-columns stmt) groups)))
                  (outnames (coerce (mapcar #'cdr proj) 'vector))
                  (ncols (length proj))
                  (having (stmt-select-having stmt))
