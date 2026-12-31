@@ -29,11 +29,23 @@ All times are **median milliseconds (lower is faster)**. Aggregate checksums mat
 
 ## What drives these numbers
 
-- **ext4 `i_size` / `jbd2` metadata commits (WAL `FULL`):** arterial-sql pre-allocates zero-written 256 KiB WAL chunks so commits overwrite allocated blocks inside `i_size`, cutting `fdatasync` latency from ~20.5 ms to ~9.4 ms per call. The SQLite harness does not configure equivalent WAL chunk preallocation, so part of the ~2x WAL `FULL` lead reflects avoiding ext4 metadata journal commits rather than pure CPU speed.
+- **ext4 `i_size` / `jbd2` metadata commits (WAL `FULL`):** arterial-sql pre-allocates zero-written 256 KiB WAL chunks so commits overwrite allocated blocks inside `i_size`, cutting `fdatasync` latency from ~20.5 ms to ~9.4 ms per call. Every commit still calls a real `fdatasync`. The SQLite harness does not configure equivalent WAL chunk preallocation, so part of the ~2x WAL `FULL` lead reflects avoiding ext4 metadata journal commits rather than pure CPU speed.
 - **Query plan shape (`top3_100k`):** arterial-sql executes bounded Top-K `ROW_NUMBER()` queries with a dedicated pushdown plan instead of sorting every row in each partition.
 - **Compact row-patch WAL logging:** Same-size in-place updates up to 512 bytes emit `ROW_PATCH` frames (~136 bytes per autocommit update vs 4,198 bytes for a full 4 KiB page-after image).
 - **Per-commit locking syscalls (WAL `NORMAL`):** Lock-generation bumps write directly to a read-write `MAP_SHARED` mapping (~0.33 µs/call vs ~2.9 µs with `pwrite`). In `NORMAL` mode, arterial-sql still takes four `flock` syscalls (~6.2 µs/commit) plus one WAL `pwrite` (~2.5 µs), setting an ~8.7 µs/commit kernel floor.
 - **Per-update execution and commit framing (`upd32_1c_normal`):** When synchronization cost is amortized across 32 updates in a single commit, SQLite's compiled C VDBE spends ~3 µs/update total, whereas arterial-sql spends ~4.5 µs/update in execution plus ~5–6 µs/row in commit framing, CRC32, and cell-index lookup.
+
+## Runtime C boundary and performance attribution
+
+arterial-sql does not call OpenSSL/TLS or `libsqlite3`. Its foreign calls fall into three distinct buckets:
+
+1. **C library computation (only two functions):**
+   - `memcmp` (libc) compares 4 KiB page images to skip unchanged pages (~7.65x faster than a Lisp loop). It applies only to full-page commit and checkpoint diffs.
+   - `crc32` (optional zlib) accelerates large 4 KiB WAL frames. Small row-patch frames use **pure-Lisp** CRC32 because it beat zlib FFI in micro-benchmarks (25 µs pure Lisp vs 49 µs via zlib FFI for 32 × 52-byte frames).
+2. **Raw Linux syscalls (OS boundary, not C compute):** `open`, `close`, `pread`, `pwrite`, `lseek`, `unlink`, `fsync`, `fdatasync`, `ftruncate`, `flock`, `mmap`, `munmap`, `fcntl`, `setsockopt`, `signalfd`, `getpid`, and `_exit`. Any runtime must cross these same syscalls to persist data, sync disks, or coordinate processes.
+3. **Pure Arterial Common Lisp wins:** All in-memory benchmarks (`top3_100k`, `hash_join_mem`, `range_scan_20_mem`, `point_lookup_200_mem`, `bulk_insert_1000_mem`) make zero C library calls, and the compact row-patch WAL path runs entirely in Lisp up to the kernel `pwrite`.
+
+TLS (`libssl` / `libcrypto`), `libffi`, `libdl`, and `pthreads` are linked by the [Arterial runtime](https://rahulrajaram.github.io/arterial/) itself rather than called by arterial-sql.
 
 ## Methodology and environment caveats
 

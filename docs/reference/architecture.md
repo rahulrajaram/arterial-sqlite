@@ -21,5 +21,9 @@ arterial-sql is organized as a layered Common Lisp system with clean package bou
 1. Mutations update in-memory row structures and mark dirty rows (up to 64 tracked rows before falling back to a table scan).
 2. Same-size in-place updates up to 512 bytes emit compact `ROW_PATCH` WAL records (single-row or multi-row batched) and patch the committed staging page in place.
 3. Larger or variable-size updates fall back to full 4 KiB `PAGE_AFTER` images.
-4. Under `PRAGMA synchronous=FULL`, the WAL is synced with `fdatasync` before committing; under `NORMAL`, the WAL is flushed before checkpointing pages into the data file.
+4. Under `PRAGMA synchronous=FULL`, the WAL is synced with `fdatasync` before committing; under `NORMAL`, the WAL is flushed before checkpointing pages into the data file (see [durability vs. page cache](../guides/wal-and-recovery.md#durability-vs-page-cache-and-memory)).
 5. Lock-generation bumps write directly to a read-write `MAP_SHARED` lock page, avoiding per-commit `pwrite` syscalls.
+
+## Runtime C boundary
+
+Direct C calls are limited to standard Linux libc syscalls, `memcmp` for 4 KiB page diffs, and an optional zlib `crc32` probe for large WAL frames (small row-patch frames use pure-Lisp CRC32). arterial-sql makes zero calls to OpenSSL/TLS or `libsqlite3`; see [performance attribution](../guides/benchmarks.md#runtime-c-boundary-and-performance-attribution) for details.

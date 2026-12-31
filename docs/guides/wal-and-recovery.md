@@ -31,6 +31,21 @@ Variable-size or larger updates automatically emit full 4 KiB `PAGE_AFTER` image
 
 On Linux, arterial-sql extends the WAL in zero-written 256 KiB chunks so subsequent commits overwrite allocated blocks inside `i_size`. On ext4, this avoids per-commit metadata journal commits and roughly halves `fdatasync` latency. Trailing zero regions are treated as a retired tail during recovery and trimmed on clean close.
 
+## Durability vs. page cache and memory
+
+Neither arterial-sql nor SQLite uses `O_DIRECT` by default; both write through the OS page cache and rely on `fdatasync` / `fsync` for durability.
+
+| Aspect | `synchronous=FULL` (default) | `synchronous=NORMAL` (opt-in) |
+| --- | --- | --- |
+| Per-commit sync | Calls `fdatasync` on the WAL before acknowledging `COMMIT` | Writes via `pwrite` to OS page cache; syncs WAL before checkpointing |
+| Process crash (`SIGKILL`) | No committed data lost | No committed data lost |
+| OS crash / power loss | No acknowledged commit lost | Recent un-synced commits can be lost |
+| Matches SQLite WAL? | Yes (`FULL`) | Yes (`NORMAL`) |
+
+- Pre-allocated 256 KiB WAL chunks do **not** weaken `FULL` durability: every commit still issues a real `fdatasync` barrier before returning.
+- Only read caches, uncommitted transactions, and staging copies of already-logged pages live solely in memory—never the only copy of a committed transaction.
+- For zero-loss workloads, keep `synchronous=FULL`. Use `NORMAL` only when losing the most recent un-synced window on power failure is acceptable.
+
 ## Crash recovery verification
 
 During startup recovery (`ASQL_MODE=recover` or normal `open-db`), arterial-sql replays committed `PAGE_AFTER` and `ROW_PATCH` records in LSN order, undoes any uncommitted `PAGE_BEFORE` frames in reverse LSN order, writes data pages before page 0 (metadata), and fails loudly on checksum corruption.
