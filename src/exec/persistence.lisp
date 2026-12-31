@@ -199,18 +199,15 @@ untouched heap/B+tree page is left exactly as it is."
          (rebuild (make-hash-table :test 'equal)))
     ;; a table needs a fresh heap when its rows changed, when it has no page
     ;; mapping yet, or when one of its indexes needs a rebuild anyway
+    (dolist (iname inames)
+      (let ((ix (gethash iname (asql-db-indexes db))))
+        (when (or (gethash iname dirty-indexes)
+                  (null (gethash iname roots)))
+          (setf (gethash (asql-index-table ix) rebuild) t))))
     (dolist (name names)
-      (let ((forced nil))
-        (dolist (iname inames)
-          (let ((ix (gethash iname (asql-db-indexes db))))
-            (when (and (string= (asql-index-table ix) name)
-                       (or (gethash iname dirty-indexes)
-                           (null (gethash iname roots))))
-              (setq forced t))))
-        (when (or (gethash name dirty-tables)
-                  (null (gethash name layout))
-                  forced)
-          (setf (gethash name rebuild) t))))
+      (when (or (gethash name dirty-tables)
+                (null (gethash name layout)))
+        (setf (gethash name rebuild) t)))
     ;; 1. heaps: rebuild the dirty ones, re-attach the rest
     (dolist (name names)
       (let* ((tbl (gethash name (asql-db-tables db)))
@@ -273,10 +270,15 @@ would be refused as nested."
       (commit-tx tm)))
   (values))
 
+(defvar *tier-b-wal-autocheckpoint-bound* nil)
+(defvar *tier-b-journal-size-limit-bound* nil)
+
 (defun %db-wal-checkpoint-bytes (db)
   "Byte threshold from PRAGMA wal_autocheckpoint (pages * 4096; 0 disables),
 or NIL when Tier-B PRAGMAs are not loaded."
-  (when (fboundp 'tier-b-wal-autocheckpoint)
+  (when (or *tier-b-wal-autocheckpoint-bound*
+            (when (fboundp 'tier-b-wal-autocheckpoint)
+              (setq *tier-b-wal-autocheckpoint-bound* t)))
     (let ((pages (funcall 'tier-b-wal-autocheckpoint db)))
       (when (integerp pages)
         (if (<= pages 0) 0 (* pages 4096))))))
@@ -284,7 +286,9 @@ or NIL when Tier-B PRAGMAs are not loaded."
 (defun %db-wal-retire-bytes (db)
   "Byte limit from PRAGMA journal_size_limit when non-negative, else NIL
 so *WAL-RETIRE-BYTES* continues to govern log retirement."
-  (when (fboundp 'tier-b-journal-size-limit)
+  (when (or *tier-b-journal-size-limit-bound*
+            (when (fboundp 'tier-b-journal-size-limit)
+              (setq *tier-b-journal-size-limit-bound* t)))
     (let ((lim (funcall 'tier-b-journal-size-limit db)))
       (when (and (integerp lim) (>= lim 0))
         lim))))
