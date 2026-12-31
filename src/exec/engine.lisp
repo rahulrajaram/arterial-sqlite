@@ -1102,15 +1102,24 @@ PRIMARY KEY column(s) in pk-ordinal order."
                   (cols (asql-table-columns ptbl)))
               (mapcar (lambda (i) (colinfo-name (aref cols i))) pk-idxs)))))))
 
-(defun %fk-tuple-key (row idxs)
-  "NIL when any column in IDXS holds NULL; otherwise a hashable key (scalar key
-for a single column, list of scalar keys for a composite key)."
+(defun %fk-col-collations (tbl idxs)
+  "List of collation names for column indices IDXS of TBL."
+  (let ((cols (asql-table-columns tbl)))
+    (mapcar (lambda (i) (colinfo-collation (aref cols i))) idxs)))
+
+(defun %fk-tuple-key (row idxs &optional colls)
+  "NIL when any column in IDXS holds NULL; otherwise a hashable collation-aware
+key (scalar key for a single column, list of scalar keys for a composite key)."
   (dolist (i idxs)
     (when (sql-null-p (aref row i))
       (return-from %fk-tuple-key nil)))
   (if (null (cdr idxs))
-      (sql-value-key (aref row (car idxs)))
-      (mapcar (lambda (i) (sql-value-key (aref row i))) idxs)))
+      (sql-collate-key (aref row (car idxs)) (car colls))
+      (let ((acc nil))
+        (do ((is idxs (cdr is))
+             (cs colls (cdr cs)))
+            ((null is) (nreverse acc))
+          (push (sql-collate-key (aref row (car is)) (car cs)) acc)))))
 
 (defun %fk-tuple-vals (row idxs)
   "List of raw values from ROW at IDXS."
@@ -1188,14 +1197,14 @@ duplicates if TABLE-FK-LIST already includes composite FKs."
               (seen (make-hash-table :test 'equal))
               (out (copy-list base)))
           (dolist (sp base)
-            (setf (gethash (list (%fk-spec-child-cols sp) (second sp) (third sp)) seen) t))
+            (setf (gethash (list (%fk-spec-child-cols sp) (second sp) (third sp) (fourth sp)) seen) t))
           (dolist (entry comp out)
             (let* ((ccols (first entry))
                    (fk (second entry))
                    (cidxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) ccols)))
               (when (and cidxs (every #'identity cidxs))
                 (let* ((cidx-val (if (null (cdr cidxs)) (car cidxs) cidxs))
-                       (key (list cidxs (fk-def-parent fk) (fk-def-cols fk))))
+                       (key (list cidxs (fk-def-parent fk) (fk-def-cols fk) (fk-def-on-delete fk))))
                   (unless (nth-value 1 (gethash key seen))
                     (setf (gethash key seen) t)
                     (push (list cidx-val
@@ -1240,9 +1249,10 @@ duplicates if TABLE-FK-LIST already includes composite FKs."
                                       ptable pcol)))))))
               (multiple-value-bind (ptbl pcols pidxs)
                   (%fk-resolve-parent-cols db tname spec)
-                (let ((ck (%fk-tuple-key row cidxs)))
+                (let* ((pcolls (%fk-col-collations ptbl pidxs))
+                       (ck (%fk-tuple-key row cidxs pcolls)))
                   (when ck
-                    (unless (some (lambda (pr) (equal ck (%fk-tuple-key pr pidxs)))
+                    (unless (some (lambda (pr) (equal ck (%fk-tuple-key pr pidxs pcolls)))
                                   (asql-table-rows ptbl))
                       (return-from row-fk-violation
                         (cons "23503"
@@ -1432,6 +1442,7 @@ names no unique constraint is refused like SQLite."
                       (and db
                            (some (lambda (ix)
                                    (and (asql-index-unique ix)
+                                        (null (asql-index-predicate ix))
                                         (null (asql-index-key-exprs ix))
                                         (let ((ixidxs (mapcar (lambda (cn)
                                                                 (position cn cnames :test #'string=))
@@ -1451,7 +1462,8 @@ names no unique constraint is refused like SQLite."
       (dolist (ix (table-indexes db tbl) nil)
         (when (and (asql-index-unique ix)
                    (or (not (listp tcols))
-                       (and (null (asql-index-key-exprs ix))
+                       (and (null (asql-index-predicate ix))
+                            (null (asql-index-key-exprs ix))
                             (let ((ixidxs (mapcar (lambda (cn)
                                                     (position cn cnames :test #'string=))
                                                   (asql-index-columns ix))))
@@ -1582,10 +1594,13 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
                                           existing nr)
                       :ignore)
             (let ((post (substitute nr existing rows :test #'eq)))
+              (setf (asql-table-rows tbl) post)
+              (clear-table-row-caches tbl)
               (fk-enforce-parent-change db (ins-state-name st) rows post params
                                         :update (list (cons existing nr)))
-              (setf (ins-state-rows st) post
-                    (ins-state-tail st) (last post)))
+              (let ((after (asql-table-rows tbl)))
+                (setf (ins-state-rows st) after
+                      (ins-state-tail st) (last after))))
             (incf (ins-state-tally st))
             (record-returning-row st nr)
             (fire-trigger-phase db tkey :after :update setcols params
@@ -1639,10 +1654,10 @@ matching clause (including when DO UPDATE's WHERE evaluates false or DO NOTHING)
   "Resolve one proposed insert row CAND; :STOP when OR FAIL ends the statement."
   (let ((or-clause (ins-state-or-clause st)))
     (cond
+      ((ins-state-upsert-action st) (insert-upsert-row st cand))
       ((eq or-clause :replace)
        (insert-replace-row st cand)
        nil)
-      ((ins-state-upsert-action st) (insert-upsert-row st cand))
       (t
        (let ((v (row-violation (ins-state-tbl st) cand (ins-state-rows st)
                                (ins-state-db st) (ins-state-params st))))
@@ -2070,17 +2085,17 @@ ASQL-TABLE-FOREIGN-KEYS without duplicates."
     (clear-table-row-caches (car p)))
   (values))
 
-(defun fk-tuple-keys (rows colidxs)
+(defun fk-tuple-keys (rows colidxs &optional colls)
   "Hash of non-NULL key tuples held by ROWS over COLIDXS."
   (let ((ht (make-hash-table :test 'equal)))
     (dolist (r rows ht)
-      (let ((k (%fk-tuple-key r colidxs)))
+      (let ((k (%fk-tuple-key r colidxs colls)))
         (when k (setf (gethash k ht) t))))))
 
-(defun fk-removed-tuple-keys (old-rows new-rows colidxs)
+(defun fk-removed-tuple-keys (old-rows new-rows colidxs &optional colls)
   "Hash of key tuples OLD-ROWS hold over COLIDXS that NEW-ROWS no longer hold."
-  (let ((gone (fk-tuple-keys old-rows colidxs))
-        (live (fk-tuple-keys new-rows colidxs))
+  (let ((gone (fk-tuple-keys old-rows colidxs colls))
+        (live (fk-tuple-keys new-rows colidxs colls))
         (removed (make-hash-table :test 'equal)))
     (maphash (lambda (k v)
                (declare (ignore v))
@@ -2089,12 +2104,12 @@ ASQL-TABLE-FOREIGN-KEYS without duplicates."
              gone)
     removed))
 
-(defun fk-row-removed-tuple-p (row colidxs removed)
+(defun fk-row-removed-tuple-p (row colidxs removed &optional colls)
   "T when ROW's COLIDXS hold a non-NULL key tuple present in REMOVED."
-  (let ((k (%fk-tuple-key row colidxs)))
+  (let ((k (%fk-tuple-key row colidxs colls)))
     (and k (nth-value 1 (gethash k removed)))))
 
-(defun fk-update-key-map (old-rows new-rows pidxs key-changes)
+(defun fk-update-key-map (old-rows new-rows pidxs key-changes &optional colls)
   "Hash mapping OLD-KEY -> NEW-VALS-LIST for parent rows whose key columns
 changed value, or NIL when 1-to-1 pairing is unavailable."
   (let ((pairs (cond
@@ -2110,8 +2125,8 @@ changed value, or NIL when 1-to-1 pairing is unavailable."
     (unless (eq pairs :none)
       (let ((ht (make-hash-table :test 'equal)))
         (dolist (p pairs ht)
-          (let ((ok (%fk-tuple-key (car p) pidxs))
-                (nk (%fk-tuple-key (cdr p) pidxs)))
+          (let ((ok (%fk-tuple-key (car p) pidxs colls))
+                (nk (%fk-tuple-key (cdr p) pidxs colls)))
             (when (and ok (not (equal ok nk)))
               (setf (gethash ok ht) (%fk-tuple-vals (cdr p) pidxs)))))))))
 
@@ -2156,24 +2171,24 @@ PTABLE's NEW-ROWS are already installed in the catalog."
                  (action (%fk-spec-action ctbl fkspec event)))
             (multiple-value-bind (ptbl pcols pidxs)
                 (%fk-resolve-parent-cols db ctname fkspec)
-              (declare (ignore ptbl))
-              (let* ((removed (fk-removed-tuple-keys old-rows new-rows pidxs))
+              (let* ((pcolls (%fk-col-collations ptbl pidxs))
+                     (removed (fk-removed-tuple-keys old-rows new-rows pidxs pcolls))
                      (umap (when (eq event :update)
-                             (fk-update-key-map old-rows new-rows pidxs key-changes)))
+                             (fk-update-key-map old-rows new-rows pidxs key-changes pcolls)))
                      (affected-ht (if (and (eq event :update) umap
-                                           (member action '(:cascade :restrict)))
+                                           (member action '(:cascade :restrict :set-null :set-default)))
                                       umap
                                       removed)))
                 (when (and (> (hash-table-count affected-ht) 0)
                            (some (lambda (r)
-                                   (fk-row-removed-tuple-p r cidxs affected-ht))
+                                   (fk-row-removed-tuple-p r cidxs affected-ht pcolls))
                                  (asql-table-rows ctbl)))
                   (cond
                     ((and (eq event :delete) (eq action :cascade))
                      (let ((before (asql-table-rows ctbl))
                            (keep nil))
                        (dolist (r before)
-                         (unless (fk-row-removed-tuple-p r cidxs removed)
+                         (unless (fk-row-removed-tuple-p r cidxs removed pcolls)
                            (push r keep)))
                        (setq keep (nreverse keep))
                        (setf (asql-table-rows ctbl) keep)
@@ -2190,7 +2205,7 @@ PTABLE's NEW-ROWS are already installed in the catalog."
                            (changed nil)
                            (cpairs nil))
                        (dolist (r before)
-                         (let* ((rk (%fk-tuple-key r cidxs))
+                         (let* ((rk (%fk-tuple-key r cidxs pcolls))
                                 (nvals (and rk (gethash rk umap))))
                            (if nvals
                                (let ((nr (vec-copy r)))
@@ -2219,7 +2234,7 @@ PTABLE's NEW-ROWS are already installed in the catalog."
                            (changed nil)
                            (cpairs nil))
                        (dolist (r before)
-                         (if (fk-row-removed-tuple-p r cidxs removed)
+                         (if (fk-row-removed-tuple-p r cidxs affected-ht pcolls)
                              (let ((nr (vec-copy r)))
                                (dolist (ci cidxs)
                                  (setf (aref nr ci) +sql-null+))
@@ -2246,7 +2261,7 @@ PTABLE's NEW-ROWS are already installed in the catalog."
                            (changed nil)
                            (cpairs nil))
                        (dolist (r before)
-                         (if (fk-row-removed-tuple-p r cidxs removed)
+                         (if (fk-row-removed-tuple-p r cidxs affected-ht pcolls)
                              (let ((nr (vec-copy r)))
                                (do ((cs cidxs (cdr cs))
                                     (vs dvals (cdr vs)))
@@ -2347,7 +2362,10 @@ SQLite."
             (push nr newrows)))
         (setq newrows (nreverse newrows))
         (when (asql.sql::col-def-generated-expr cd)
-          (let ((probe (make-asql-table :name name :columns newcols :rows nil)))
+          (let ((probe (make-asql-table :name name :columns newcols :rows nil
+                                        :strict (asql-table-strict tbl)
+                                        :without-rowid (asql-table-without-rowid tbl)
+                                        :foreign-keys (asql-table-foreign-keys tbl))))
             (dolist (r newrows) (compute-generated-columns probe r db nil))))
         ;; a CHECK / FOREIGN KEY declared on the added column must hold for the
         ;; widened rows too (SQLite evaluates constraints after the catalog change)
@@ -2355,7 +2373,10 @@ SQLite."
           (let ((probe (make-asql-table :name name
                                         :columns newcols
                                         :rows newrows
-                                        :checks (asql-table-checks tbl))))
+                                        :checks (asql-table-checks tbl)
+                                        :strict (asql-table-strict tbl)
+                                        :without-rowid (asql-table-without-rowid tbl)
+                                        :foreign-keys (asql-table-foreign-keys tbl))))
             (validate-checks probe newrows db nil)
             (validate-foreign-keys probe newrows db)))
         (setf (asql-table-columns tbl) newcols
