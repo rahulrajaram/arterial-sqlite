@@ -1,0 +1,452 @@
+(in-package #:asql.exec)
+
+;;;; ---------------------------------------------------------------------------
+;;;; JSON_EXTRACT() -- strict RFC 8259 parser + SQLite JSON path evaluator
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; SQLite behaviours deliberately reproduced here:
+;;;  * The WHOLE document is parsed once and strictly.  Any RFC 8259 violation
+;;;    anywhere raises "malformed JSON" -- an error, never NULL -- even when the
+;;;    requested path would never reach the offending text.
+;;;  * Numbers are strict: '01', '+1', '.5', '1.', 'Infinity'/'NaN' are errors.
+;;;    Strings forbid raw control characters below 0x20 and combine \uD83D\uDE00
+;;;    surrogate pairs into one character.
+;;;  * A JSON integer that fits in 64 bits stays an exact SQL INTEGER (never a
+;;;    float round-trip); one that does not fit degrades to REAL, as SQLite does.
+;;;    JSON floats/exponents become REAL.  true -> INTEGER 1, false -> INTEGER 0,
+;;;    JSON null -> NULL, and a well-formed path that misses -> NULL.
+;;;  * An object/array result is the ORIGINAL SOURCE SUBSTRING of that element,
+;;;    so the input's internal whitespace and key order are preserved exactly;
+;;;    SQLite never reformats nested values.
+;;;  * Duplicate object keys: the FIRST match in document order wins (SQLite
+;;;    jsonLookup semantics) -- see JP-STEP.
+;;;  * A syntactically invalid path (not starting with '$', unterminated quoted
+;;;    key, missing ']') raises a JSON path error, distinct from a miss.
+;;;  * JSON_EXTRACT(X, P1, P2, ...) with two or more paths returns ONE TEXT
+;;;    value -- a JSON array of the per-path results in argument order, each
+;;;    element rendered as JSON with a missing path rendered as null.  A single
+;;;    path keeps the typed scalar result above.
+
+(defstruct jnode
+  (kind :null)     ; :object :array :string :int :real :true :false :null
+  val              ; :string -> CL string, :int -> integer, :real -> double
+  items            ; :object -> list of (KEY . NODE); :array -> list of NODE
+  (start -1)       ; offsets of the value in the source text, or -1 when the
+  (end -1))        ; node was synthesised (e.g. the '[#]' array length)
+
+(defstruct jparse
+  src pos len)
+
+(defun jp-fail ()
+  (error 'sql-runtime-error :message "malformed JSON"))
+
+(defun jp-path-fail (path)
+  (error 'sql-runtime-error
+         :message (format nil "JSON path error near '~A'" path)))
+
+(defun jp-skip-ws (p)
+  (let ((s (jparse-src p))
+        (n (jparse-len p))
+        (i (jparse-pos p)))
+    (do ()
+        ((or (>= i n)
+             (not (let ((c (char s i)))
+                    (or (char= c #\Space) (char= c #\Tab)
+                        (char= c #\Newline) (char= c #\Return)))))
+         (setf (jparse-pos p) i))
+      (incf i))))
+
+(defun jp-expect (p text)
+  "Consume the literal TEXT at the parse position, or fail."
+  (let* ((s (jparse-src p))
+         (i (jparse-pos p))
+         (len (length text)))
+    (when (or (> (+ i len) (jparse-len p))
+              (not (string= s text :start1 i :end1 (+ i len))))
+      (jp-fail))
+    (setf (jparse-pos p) (+ i len))))
+
+(defun jp-hex4 (s i n)
+  "Read 4 hex digits of S at I -> (values CODE NEXT); fails when malformed."
+  (when (> (+ i 4) n) (jp-fail))
+  (let ((v 0))
+    (dotimes (k 4)
+      (let ((d (digit-char-p (char s (+ i k)) 16)))
+        (when (null d) (jp-fail))
+        (setq v (+ (* v 16) d))))
+    (values v (+ i 4))))
+
+(defun jp-hex4-opt (s i n)
+  "4 hex digits at I as an integer, or NIL (no error signalled)."
+  (when (<= (+ i 4) n)
+    (let ((v 0))
+      (dotimes (k 4 v)
+        (let ((d (digit-char-p (char s (+ i k)) 16)))
+          (when (null d) (return-from jp-hex4-opt nil))
+          (setq v (+ (* v 16) d)))))))
+
+(defun jp-peek-u (s i n)
+  "When S at I starts a \\uXXXX escape, return (values CODE (+ I 6)); else NIL."
+  (when (and (<= (+ i 6) n)
+             (char= (char s i) #\\)
+             (char= (char s (1+ i)) #\u))
+    (let ((code (jp-hex4-opt s (+ i 2) n)))
+      (when code (values code (+ i 6))))))
+
+(defun jp-parse-string-raw (p)
+  "Parse a JSON string at the parse position (which must hold a double quote).
+Advances past the closing quote and returns the decoded TEXT."
+  (let* ((s (jparse-src p))
+         (n (jparse-len p))
+         (i (jparse-pos p))
+         (acc nil))
+    (unless (and (< i n) (char= (char s i) #\")) (jp-fail))
+    (incf i)
+    (do ((done nil))
+        (done)
+      (when (>= i n) (jp-fail))
+      (let ((c (char s i)))
+        (cond
+          ((char= c #\") (setq done t) (incf i))
+          ((char= c #\\)
+           (incf i)
+           (when (>= i n) (jp-fail))
+           (let ((e (char s i)))
+             (incf i)
+             (cond
+               ((char= e #\") (push #\" acc))
+               ((char= e #\\) (push #\\ acc))
+               ((char= e #\/) (push #\/ acc))
+               ((char= e #\b) (push (code-char 8) acc))
+               ((char= e #\f) (push (code-char 12) acc))
+               ((char= e #\n) (push #\Newline acc))
+               ((char= e #\r) (push #\Return acc))
+               ((char= e #\t) (push #\Tab acc))
+               ((char= e #\u)
+                (multiple-value-bind (code i2) (jp-hex4 s i n)
+                  (setq i i2)
+                  (cond
+                    ((<= #xd800 code #xdbff)
+                     (multiple-value-bind (low i3) (jp-peek-u s i n)
+                       (if (and low (<= #xdc00 low #xdfff))
+                           (progn
+                             (setq i i3)
+                             (push (char-from-codepoint
+                                    (+ #x10000
+                                       (ash (- code #xd800) 10)
+                                       (- low #xdc00)))
+                                   acc))
+                           ;; lone high surrogate: substitute, leave the rest
+                           (push (char-from-codepoint #xfffd) acc))))
+                    ((<= #xdc00 code #xdfff)
+                     (push (char-from-codepoint #xfffd) acc))
+                    (t (push (char-from-codepoint code) acc)))))
+               (t (jp-fail)))))
+          ((< (char-code c) #x20) (jp-fail))
+          (t (push c acc) (incf i)))))
+    (setf (jparse-pos p) i)
+    (dt-chars-to-text (nreverse acc))))
+
+(defun jp-text-to-double (text)
+  "Convert a validated JSON number TEXT to a double, never signalling."
+  (let ((*read-default-float-format* 'double-float))
+    (handler-case (float (read-from-string text) 1.0d0)
+      (error () (if (and (> (length text) 0) (char= (char text 0) #\-))
+                    (u64-bits-to-double #xfff0000000000000)
+                    (u64-bits-to-double #x7ff0000000000000))))))
+
+(defun jp-parse-number (p)
+  "Parse a strict JSON number (no leading '+', no '01', no bare '.5'/'1.')."
+  (let* ((s (jparse-src p))
+         (n (jparse-len p))
+         (i (jparse-pos p))
+         (k i)
+         (isfloat nil))
+    (when (and (< k n) (char= (char s k) #\-)) (incf k))
+    (when (>= k n) (jp-fail))
+    (cond
+      ((char= (char s k) #\0) (incf k))
+      ((and (>= (char-code (char s k)) 49) (<= (char-code (char s k)) 57))
+       (incf k)
+       (do () ((or (>= k n) (null (digit-char-p (char s k))))) (incf k)))
+      (t (jp-fail)))
+    (when (and (< k n) (char= (char s k) #\.))
+      (setq isfloat t)
+      (incf k)
+      (let ((ds k))
+        (do () ((or (>= k n) (null (digit-char-p (char s k))))) (incf k))
+        (when (= k ds) (jp-fail))))
+    (when (and (< k n) (let ((c (char s k))) (or (char= c #\e) (char= c #\E))))
+      (setq isfloat t)
+      (incf k)
+      (when (and (< k n) (let ((c (char s k))) (or (char= c #\+) (char= c #\-))))
+        (incf k))
+      (let ((ds k))
+        (do () ((or (>= k n) (null (digit-char-p (char s k))))) (incf k))
+        (when (= k ds) (jp-fail))))
+    (setf (jparse-pos p) k)
+    (let ((text (subseq s i k)))
+      (if isfloat
+          (make-jnode :kind :real :val (jp-text-to-double text) :start i :end k)
+          (let ((v (handler-case (parse-integer text)
+                     (error () (jp-fail)))))
+            ;; integers that do not fit an SQLite 64-bit INTEGER become REAL
+            (if (or (> v 9223372036854775807) (< v -9223372036854775808))
+                (make-jnode :kind :real :val (float v 1.0d0) :start i :end k)
+                (make-jnode :kind :int :val v :start i :end k)))))))
+
+(defun jp-parse-value (p depth)
+  "Parse one JSON value.  DEPTH is capped so pathological nesting is a clean
+malformed-JSON error instead of exhausting the stack."
+  (when (> depth 500) (jp-fail))
+  (jp-skip-ws p)
+  (let* ((i (jparse-pos p))
+         (n (jparse-len p)))
+    (when (>= i n) (jp-fail))
+    (let ((c (char (jparse-src p) i)))
+      (cond
+        ((char= c #\{) (jp-parse-object p depth))
+        ((char= c #\[) (jp-parse-array p depth))
+        ((char= c #\")
+         (let ((txt (jp-parse-string-raw p)))
+           (make-jnode :kind :string :val txt :start i :end (jparse-pos p))))
+        ((char= c #\t) (jp-expect p "true")
+         (make-jnode :kind :true :start i :end (+ i 4)))
+        ((char= c #\f) (jp-expect p "false")
+         (make-jnode :kind :false :start i :end (+ i 5)))
+        ((char= c #\n) (jp-expect p "null")
+         (make-jnode :kind :null :start i :end (+ i 4)))
+        (t (jp-parse-number p))))))
+
+(defun jp-parse-object (p depth)
+  "Parse a JSON object; keys must be double-quoted strings, no trailing comma."
+  (let* ((s (jparse-src p))
+         (n (jparse-len p))
+         (start (jparse-pos p))
+         (items nil))
+    (setf (jparse-pos p) (1+ start))
+    (jp-skip-ws p)
+    (if (and (< (jparse-pos p) n) (char= (char s (jparse-pos p)) #\}))
+        (incf (jparse-pos p))
+        (do ((done nil))
+            (done)
+          (jp-skip-ws p)
+          (let ((key (jp-parse-string-raw p)))
+            (jp-skip-ws p)
+            (unless (and (< (jparse-pos p) n)
+                         (char= (char s (jparse-pos p)) #\:))
+              (jp-fail))
+            (incf (jparse-pos p))
+            (let ((val (jp-parse-value p (1+ depth))))
+              (push (cons key val) items))
+            (jp-skip-ws p)
+            (cond
+              ((>= (jparse-pos p) n) (jp-fail))
+              ((char= (char s (jparse-pos p)) #\,) (incf (jparse-pos p)))
+              ((char= (char s (jparse-pos p)) #\})
+               (incf (jparse-pos p))
+               (setq done t))
+              (t (jp-fail))))))
+    (make-jnode :kind :object :items (nreverse items)
+                :start start :end (jparse-pos p))))
+
+(defun jp-parse-array (p depth)
+  "Parse a JSON array; no trailing comma."
+  (let* ((s (jparse-src p))
+         (n (jparse-len p))
+         (start (jparse-pos p))
+         (items nil))
+    (setf (jparse-pos p) (1+ start))
+    (jp-skip-ws p)
+    (if (and (< (jparse-pos p) n) (char= (char s (jparse-pos p)) #\]))
+        (incf (jparse-pos p))
+        (do ((done nil))
+            (done)
+          (let ((val (jp-parse-value p (1+ depth))))
+            (push val items))
+          (jp-skip-ws p)
+          (cond
+            ((>= (jparse-pos p) n) (jp-fail))
+            ((char= (char s (jparse-pos p)) #\,) (incf (jparse-pos p)))
+            ((char= (char s (jparse-pos p)) #\])
+             (incf (jparse-pos p))
+             (setq done t))
+            (t (jp-fail)))))
+    (make-jnode :kind :array :items (nreverse items)
+                :start start :end (jparse-pos p))))
+
+(defun json-parse-document (text)
+  "Parse TEXT as a complete RFC 8259 JSON document.  Trailing non-whitespace
+text, an empty document and any violation signal a malformed-JSON error."
+  (let ((p (make-jparse :src text :pos 0 :len (length text))))
+    (let ((node (jp-parse-value p 0)))
+      (jp-skip-ws p)
+      (unless (= (jparse-pos p) (jparse-len p)) (jp-fail))
+      node)))
+
+;;; --- path parsing and evaluation -------------------------------------------
+
+(defun jp-parse-path (text)
+  "Parse a SQLite JSON path into steps: (:key . STRING), (:index . N),
+(:last . N) for '[#-N]' and (:count) for '[#]'.  A malformed path raises."
+  (let* ((n (length text))
+         (i 0)
+         (steps nil))
+    (unless (and (> n 0) (char= (char text 0) #\$))
+      (jp-path-fail text))
+    (incf i)
+    (do ()
+        ((>= i n) (nreverse steps))
+      (let ((c (char text i)))
+        (cond
+          ((char= c #\.)
+           (incf i)
+           (if (and (< i n) (char= (char text i) #\"))
+               ;; quoted key with \ and \" escapes
+               (let ((acc nil)
+                     (done nil))
+                 (incf i)
+                 (do () (done)
+                   (when (>= i n) (jp-path-fail text))
+                   (let ((cc (char text i)))
+                     (cond
+                       ((char= cc #\\)
+                        (incf i)
+                        (when (>= i n) (jp-path-fail text))
+                        (push (char text i) acc)
+                        (incf i))
+                       ((char= cc #\") (incf i) (setq done t))
+                       (t (push cc acc) (incf i)))))
+                 (push (cons :key (dt-chars-to-text (nreverse acc))) steps))
+               ;; bare key: everything up to the next '.' or '['
+               (let ((st i))
+                 (do () ((or (>= i n)
+                             (char= (char text i) #\.)
+                             (char= (char text i) #\[)))
+                   (incf i))
+                 (when (= i st) (jp-path-fail text))
+                 (push (cons :key (subseq text st i)) steps))))
+          ((char= c #\[)
+           (incf i)
+           (when (>= i n) (jp-path-fail text))
+           (if (char= (char text i) #\#)
+               (progn
+                 (incf i)
+                 (cond
+                   ((and (< i n) (char= (char text i) #\-))
+                    (incf i)
+                    (let ((st i))
+                      (do () ((or (>= i n) (null (digit-char-p (char text i)))))
+                        (incf i))
+                      (when (= i st) (jp-path-fail text))
+                      (let ((k (parse-integer text :start st :end i)))
+                        (unless (and (< i n) (char= (char text i) #\]))
+                          (jp-path-fail text))
+                        (incf i)
+                        (push (cons :last k) steps))))
+                   (t
+                    (unless (and (< i n) (char= (char text i) #\]))
+                      (jp-path-fail text))
+                    (incf i)
+                    (push (cons :count nil) steps))))
+               (let* ((st i)
+                      (ds (cond ((< i n) (if (or (char= (char text i) #\-)
+                                                 (char= (char text i) #\+))
+                                             (1+ i)
+                                             i))
+                                (t i))))
+                 (let ((k2 ds))
+                   (do () ((or (>= k2 n) (null (digit-char-p (char text k2)))))
+                     (incf k2))
+                   (when (= k2 ds) (jp-path-fail text))
+                   (let ((idx (parse-integer text :start st :end k2)))
+                     (unless (and (< k2 n) (char= (char text k2) #\]))
+                       (jp-path-fail text))
+                     (setq i (1+ k2))
+                     (push (cons :index idx) steps))))))
+          (t (jp-path-fail text)))))))
+
+(defun jp-step (node step)
+  "Follow one path STEP from NODE, returning the target node or NIL when the
+path misses (wrong container type, missing key, out-of-range index)."
+  (cond
+    ((eq (car step) :key)
+     ;; duplicate keys: the FIRST match in document order wins
+     (when (eq (jnode-kind node) :object)
+       (dolist (kv (jnode-items node) nil)
+         (when (string= (car kv) (cdr step))
+           (return-from jp-step (cdr kv))))))
+    ((eq (car step) :index)
+     (when (eq (jnode-kind node) :array)
+       (let ((k (cdr step)))
+         (when (>= k 0) (nth k (jnode-items node))))))
+    ((eq (car step) :last)
+     (when (eq (jnode-kind node) :array)
+       (let* ((items (jnode-items node))
+              (k (- (length items) (cdr step))))
+         (when (>= k 0) (nth k items)))))
+    ((eq (car step) :count)
+     (when (eq (jnode-kind node) :array)
+       (make-jnode :kind :int :val (length (jnode-items node)))))
+    (t nil)))
+
+(defun jp-eval-path (root steps)
+  "Evaluate STEPS against ROOT, returning the target node or NIL when missing."
+  (let ((cur root))
+    (dolist (st steps cur)
+      (setq cur (jp-step cur st))
+      (when (null cur) (return-from jp-eval-path nil)))))
+
+(defun jp-node->sql (node src)
+  "Typed single-path SQL value for NODE, per SQLite json_extract typing."
+  (case (jnode-kind node)
+    (:string (jnode-val node))
+    (:int (jnode-val node))
+    (:real (jnode-val node))
+    (:true 1)
+    (:false 0)
+    (:null +sql-null+)
+    (:object (subseq src (jnode-start node) (jnode-end node)))
+    (:array (subseq src (jnode-start node) (jnode-end node)))
+    (t +sql-null+)))
+
+(defun jp-node->json-text (node src)
+  "JSON text for the multi-path array result: the ORIGINAL source substring
+(SQLite does not reformat), or a synthesised number for the computed '[#]'."
+  (if (>= (jnode-start node) 0)
+      (subseq src (jnode-start node) (jnode-end node))
+      (dt-int-pad (jnode-val node) 1)))
+
+(defun fn-json-extract (args)
+  "JSON_EXTRACT(json [, path ...]) -> typed value (one path) or a JSON array
+TEXT (two or more paths).  Malformed JSON and malformed paths are errors; NULL
+arguments propagate to NULL before any parsing."
+  (require-min-args "json_extract" args 2)
+  (if (builtin-null-arg-p args)
+      +sql-null+
+      (handler-case
+          (let* ((src (sql-to-text (first args)))
+                 (paths (rest args))
+                 (root (json-parse-document src)))
+            ;; Path arguments are coerced to TEXT with the repo's SQLite
+            ;; coercion helper; a non-TEXT path therefore fails the '$'-prefix
+            ;; check and raises a JSON path error, exactly as SQLite does.
+            (if (= (length paths) 1)
+                (let ((node (jp-eval-path root (jp-parse-path (sql-to-text (first paths))))))
+                  (if node (jp-node->sql node src) +sql-null+))
+                (let ((parts nil))
+                  (dolist (p paths)
+                    (let ((node (jp-eval-path root (jp-parse-path (sql-to-text p)))))
+                      (push (if node (jp-node->json-text node src) "null") parts)))
+                  (let ((out "["))
+                    (do ((l (nreverse parts) (cdr l))
+                         (firstp t))
+                        ((null l) (concatenate 'string out "]"))
+                      (unless firstp (setq out (concatenate 'string out ",")))
+                      (setq out (concatenate 'string out (car l))
+                            firstp nil))
+                    out))))
+        (asql-error (c) (error c))
+        (error (e) (error 'sql-runtime-error
+                          :message (format nil "json_extract(): ~A" e))))))
+

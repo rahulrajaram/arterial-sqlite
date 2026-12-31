@@ -1,0 +1,397 @@
+(in-package #:asql.exec)
+
+;;;; ---------------------------------------------------------------------------
+;;;; PRAGMA (SQLite compatibility)
+;;;; ---------------------------------------------------------------------------
+
+(defun pragma-boolean (text name)
+  "Parse a boolean PRAGMA value: ON/OFF, TRUE/FALSE or 1/0."
+  (let ((s (string-downcase (string-trim-ws text))))
+    (cond ((member s '("on" "true" "yes" "1") :test #'string=) t)
+          ((member s '("off" "false" "no" "0") :test #'string=) nil)
+          (t (error 'sql-runtime-error :code "22023"
+                    :message (format nil "invalid value for PRAGMA ~A: ~S"
+                                     name text))))))
+
+(defun pragma-split-name (raw)
+  "Split a possibly schema-qualified PRAGMA name into (values SCHEMA NAME)."
+  (let ((dot (position #\. raw :from-end t)))
+    (if dot
+        (values (subseq raw 0 dot) (subseq raw (1+ dot)))
+        (values nil raw))))
+
+(defun pragma-resolve-schema (db schema)
+  "The ATTACHed schema record addressed by SCHEMA, NIL for main, or :TEMP.
+Schema names match case-insensitively; an unknown one is refused loudly."
+  (let ((ns (db-normal-schema-name schema)))
+    (cond
+      ((null ns) nil)
+      ((string= ns "temp") :temp)
+      (t (or (attached-schema db ns)
+             (error 'sql-runtime-error :code "HY000"
+                    :message (format nil "unknown database ~A" schema)))))))
+
+(defun pragma-table-key (db schema arg)
+  "Canonical catalog key of the table a schema-qualified PRAGMA argument names.
+An argument that already carries a dot is never double-qualified."
+  (when arg
+    (let ((sc (pragma-resolve-schema db schema)))
+      (cond
+        ((eq sc :temp) nil)
+        ((position #\. arg) (db-catalog-key db arg))
+        ((null sc) (db-catalog-key db arg))
+        (t (db-catalog-key
+            db (concatenate 'string (attached-schema-name sc) "." arg)))))))
+
+(defun integer-primary-key-p (c)
+  "True when column C is an INTEGER PRIMARY KEY: SQLite's rowid alias, which
+reports no index row in PRAGMA index_list.  The declared type must be exactly
+INTEGER (case-insensitive): INT PRIMARY KEY is not a rowid alias."
+  (and (colinfo-primary-key c)
+       (let ((tp (colinfo-type c)))
+         (and (stringp tp) (string-equal tp "INTEGER")))))
+
+(defun pragma-default-text (c)
+  "The declared DEFAULT's source text for column C, or NIL when it has none.
+A declared default that cannot be rendered is a loud error, never NULL."
+  (cond
+    ((colinfo-default-text c) (colinfo-default-text c))
+    ((null (colinfo-default c)) nil)
+    (t (expr->text (colinfo-default c)))))
+
+(defun exec-pragma-table-info (db schema arg)
+  "PRAGMA [schema.]table_info(tbl): (cid name type notnull dflt_value pk)."
+  (let ((rows nil)
+        (key (pragma-table-key db schema arg))
+        (tbl nil))
+    (setq tbl (and key (find-table db key)))
+    (when tbl
+      (let* ((cv (asql-table-columns tbl))
+             (n (length cv)))
+        (dotimes (i n)
+          (let* ((c (aref cv i))
+                 (dflt (pragma-default-text c))
+                 (nn (if (or (colinfo-not-null-declared c)
+                             (and (colinfo-not-null c) (not (colinfo-primary-key c))))
+                         1 0))
+                 (pk (if (colinfo-primary-key c)
+                         (if (> (colinfo-pk-ordinal c) 0) (colinfo-pk-ordinal c) 1)
+                         0)))
+            (push (list i
+                        (colinfo-name c)
+                        (if (colinfo-type-given c) (colinfo-type c) "")
+                        nn
+                        (if dflt (sql-to-text dflt) "NULL")
+                        pk)
+                  rows)))))
+    (make-exec-result :columns '("cid" "name" "type" "notnull" "dflt_value" "pk")
+                      :rows (nreverse rows)
+                      :command-p nil
+                      :tag "PRAGMA")))
+
+(defun base-table-name (name)
+  (let ((dot (and (stringp name) (position #\. name))))
+    (if dot (subseq name (1+ dot)) name)))
+
+(defun table-autoindexes (tbl)
+  "The implicit indexes SQLite would list for TBL's UNIQUE and non-INTEGER
+PRIMARY KEY constraints, as (NAME UNIQUE ORIGIN) lists in report order."
+  (let* ((cols (asql-table-columns tbl))
+         (base (base-table-name (asql-table-name tbl)))
+         (pk (pk-column-indices tbl))
+         (n 0)
+         (out nil))
+    (unless (or (null pk)
+                (and (= (length pk) 1)
+                     (integer-primary-key-p (aref cols (first pk)))))
+      (incf n)
+      (push (list (format nil "sqlite_autoindex_~A_~D" base n) 1 "pk") out))
+    (dotimes (i (length cols))
+      (when (colinfo-unique (aref cols i))
+        (incf n)
+        (push (list (format nil "sqlite_autoindex_~A_~D" base n) 1 "u") out)))
+    (nreverse out)))
+
+(defun exec-pragma-index-list (db schema arg)
+  "PRAGMA [schema.]index_list(tbl): (seq name unique origin partial)."
+  (let* ((key (pragma-table-key db schema arg))
+         (tbl (and key (find-table db key)))
+         (details nil)
+         (rows nil)
+         (seq 0))
+    (when tbl
+      ;; explicit indexes of the addressed schema, most recently created first
+      (let ((ih (db-index-hash-for-table db key))
+            (ixs nil))
+        (maphash (lambda (k v)
+                   (declare (ignore k))
+                   (when (string= (asql-index-table v) key) (push v ixs)))
+                 ih)
+        (dolist (ix (stable-sort ixs #'> :key #'asql-index-seq))
+          (push (list (asql-index-name ix)
+                      (if (asql-index-unique ix) 1 0) "c"
+                      (if (asql-index-predicate ix) 1 0))
+                details)))
+      ;; implicit UNIQUE / non-INTEGER PRIMARY KEY indexes
+      (dolist (ai (table-autoindexes tbl))
+        (push (list (first ai) (second ai) (third ai) 0) details)))
+    (dolist (d (nreverse details))
+      (push (list seq (first d) (second d) (third d) (fourth d)) rows)
+      (incf seq))
+    (make-exec-result :columns '("seq" "name" "unique" "origin" "partial")
+                      :rows (nreverse rows)
+                      :command-p nil
+                      :tag "PRAGMA")))
+
+(defun pragma-parse-int (text name)
+  "Parse PRAGMA integer TEXT, refusing anything that is not a whole number."
+  (let* ((s (and text (string-trim-ws text)))
+         (n (if s (length s) 0))
+         (i 0)
+         (ok t))
+    (when (and (>= n 1)
+               (or (char= (char s 0) #\-) (char= (char s 0) #\+)))
+      (setq i 1))
+    (when (>= i n) (setq ok nil))
+    (do ((k i (1+ k)))
+        ((or (not ok) (>= k n)))
+      (unless (digit-char-p (char s k)) (setq ok nil)))
+    (unless ok
+      (error 'sql-runtime-error :code "22023"
+             :message (format nil "invalid value for PRAGMA ~A: ~S" name text)))
+    (handler-case (parse-integer s)
+      (error ()
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for PRAGMA ~A: ~S" name text))))))
+
+(defun exec-pragma-user-version (db schema value)
+  "PRAGMA [schema.]user_version [= n]: per-database integer, default 0."
+  (let ((sc (pragma-resolve-schema db schema)))
+    (when (eq sc :temp)
+      (error 'sql-unsupported-error :message "PRAGMA temp.user_version is not supported"))
+    (if value
+        (let ((v (pragma-parse-int value "user_version")))
+          (unless (and (>= v -2147483648) (<= v 2147483647))
+            (error 'sql-runtime-error :code "22023"
+                   :message (format nil "invalid value for PRAGMA user_version: ~S"
+                                    value)))
+          (if sc
+              (setf (attached-schema-user-version sc) v)
+              (setf (asql-db-user-version db) v))
+          (make-exec-result :command-p t :tag "PRAGMA"))
+        (let ((v (if sc (attached-schema-user-version sc) (asql-db-user-version db))))
+          (make-exec-result :columns (list "user_version")
+                            :rows (list (list (or v 0)))
+                            :command-p nil
+                            :tag "PRAGMA")))))
+
+(defparameter *journal-modes*
+  '("delete" "truncate" "persist" "memory" "wal" "off")
+  "The journal modes SQLite recognizes.")
+
+(defun db-journal-mode (db)
+  "The journal mode of DB's main database: :memory: or WAL for this pager."
+  (if (null (asql-db-pager db))
+      "memory"
+      (or (asql-db-journal-mode db) "wal")))
+
+(defun exec-pragma-journal-mode (db schema value)
+  "PRAGMA [schema.]journal_mode [= mode]: always answers with one row."
+  (let* ((sc (pragma-resolve-schema db schema))
+         (target (cond ((null sc) (db-journal-mode db))
+                       ((eq sc :temp) "memory")
+                       (t (attached-schema-journal-mode sc)))))
+    (when value
+      (let ((m (string-downcase (string-trim-ws (or value "")))))
+        (unless (member m *journal-modes* :test #'string=)
+          (error 'sql-runtime-error :code "22023"
+                 :message (format nil "unknown journal mode: ~A" value)))
+        (cond
+          ((eq sc :temp) nil)
+          ;; SQLite ignores journal_mode changes made inside a transaction
+          ;; (the same rule PRAGMA foreign_keys follows): no state is mutated
+          (sc (unless (asql-db-tx-active db)
+                (setf (attached-schema-journal-mode sc) "memory")))
+          ;; an in-memory database always reports "memory", even when WAL is
+          ;; requested: SQLite succeeds here and still answers "memory"
+          ((null (asql-db-pager db)) nil)
+          ((string= m "wal")
+           (unless (asql-db-tx-active db)
+             (setf (asql-db-journal-mode db) "wal")))
+          (t (error 'sql-unsupported-error
+                    :message (format nil "journal_mode ~A is not supported by this pager (only WAL)"
+                                     m))))
+        (setq target (cond ((null sc) (db-journal-mode db))
+                           ((eq sc :temp) "memory")
+                           (t (attached-schema-journal-mode sc))))))
+    (make-exec-result :columns (list "journal_mode")
+                      :rows (list (list target))
+                      :command-p nil
+                      :tag "PRAGMA")))
+
+(defun exec-pragma (db stmt)
+  "PRAGMA name = value sets, PRAGMA name returns one row.  Only the pragmas this
+engine can honour are accepted; anything else is refused loudly."
+  (multiple-value-bind (schema name) (pragma-split-name (stmt-pragma-name stmt))
+    (let ((value (stmt-pragma-value stmt)))
+      (cond
+        ((string= name "foreign_keys")
+         (if value
+             (let ((on (pragma-boolean value name)))
+               ;; SQLite keeps this setting strictly per connection (never
+               ;; shared with other sessions) and ignores changes made while a
+               ;; transaction is open.
+               (unless (asql-db-tx-active db)
+                 (setf (asql-db-foreign-keys db) on))
+               (make-exec-result :command-p t :tag "PRAGMA"))
+             (make-exec-result :columns (list "foreign_keys")
+                               :rows (list (list (if (asql-db-foreign-keys db) 1 0)))
+                               :command-p nil
+                               :tag "PRAGMA")))
+        ((string= name "table_info") (exec-pragma-table-info db schema value))
+        ((string= name "index_list") (exec-pragma-index-list db schema value))
+        ((string= name "user_version") (exec-pragma-user-version db schema value))
+        ((string= name "journal_mode") (exec-pragma-journal-mode db schema value))
+        (t (error 'sql-unsupported-error
+                  :message (format nil "PRAGMA ~A is not supported" name)))))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; SQLite administrative statements: VACUUM / REINDEX / ATTACH / DETACH
+;;;; ---------------------------------------------------------------------------
+
+(defun exec-vacuum (db stmt)
+  "VACUUM [main]: a clean no-op on :memory:, a full image rebuild on a file db."
+  (when (asql.sql::stmt-vacuum-into stmt)
+    (error 'sql-unsupported-error :message "VACUUM INTO is not supported"))
+  (when (asql-db-tx-active db)
+    (error 'sql-runtime-error :code "25001"
+           :message "cannot VACUUM from within a transaction"))
+  (let ((schema (asql.sql::stmt-vacuum-schema stmt)))
+    (when (and schema (not (string-equal schema "main")))
+      (error 'sql-unsupported-error
+             :message (format nil "VACUUM of schema ~A is not supported" schema))))
+  ;; a :memory: database has nothing to compact; a file database republishes
+  ;; its whole image (heaps, B+trees and catalog) from memory at the next persist
+  (when (asql-db-pager db)
+    (db-mark-schema-dirty db))
+  (make-exec-result :command-p t :tag "VACUUM"))
+
+(defun reindex-index-in (db ih key ix)
+  "Rebuild index IX from its table's current rows (deterministically by rowid)
+and install a fresh index struct in IH under KEY, so transaction snapshots
+keep the old struct untouched."
+  (let* ((tname (asql-index-table ix))
+         (tbl (find-table db tname))
+         (entries nil))
+    (when tbl
+      (let ((ids nil))
+        (dotimes (i (length (asql-table-rows tbl)))
+          (push (1+ i) ids))
+        (setq ids (nreverse ids))
+        (setq entries (index-entries-for ix tbl ids))
+        ;; the cached value buckets are derived from the rows: force a rebuild
+        (setf (asql-table-col-hash tbl) nil)))
+    (let ((newix (make-asql-index :name (asql-index-name ix)
+                                  :table tname
+                                  :columns (asql-index-columns ix)
+                                  :unique (asql-index-unique ix)
+                                  :entries entries
+                                  :seq (asql-index-seq ix))))
+      (setf (gethash key ih) newix)
+      (db-mark-index-dirty db key)
+      newix)))
+
+(defun reindex-schema (db ih table-key)
+  "Rebuild every index in index hash IH (only those over TABLE-KEY when non-NIL)."
+  (let ((keys nil))
+    (maphash (lambda (k v)
+               (when (or (null table-key)
+                         (string= (asql-index-table v) table-key))
+                 (push k keys)))
+             ih)
+    (dolist (k keys)
+      (reindex-index-in db ih k (gethash k ih)))))
+
+(defun reindex-resolve-schema (db schema)
+  "Index hash for REINDEX's optional SCHEMA (NIL/main/temp/ATTACHed)."
+  (let ((ns (db-normal-schema-name schema)))
+    (cond
+      ((null ns) (asql-db-indexes db))
+      ((string= ns "temp") nil)
+      (t (let ((sc (attached-schema db ns)))
+           (if sc (attached-schema-indexes sc)
+               (error 'sql-runtime-error :code "HY000"
+                      :message (format nil "unknown database ~A" schema))))))))
+
+(defun exec-reindex (db stmt)
+  "REINDEX [[schema.]name]: rebuild secondary indexes from the heap rows.
+Bare REINDEX touches the main schema only; an attached schema is addressed as
+`REINDEX aux' or `REINDEX aux.name' and resolved strictly inside it."
+  (let* ((schema (asql.sql::stmt-reindex-schema stmt))
+         (name (asql.sql::stmt-reindex-name stmt)))
+    (cond
+      ((and (null schema) (null name))
+       (reindex-schema db (asql-db-indexes db) nil))
+      ((and (null schema) name (attached-schema db name))
+       (reindex-schema db (attached-schema-indexes (attached-schema db name)) nil))
+      (t
+       (let* ((ns (db-normal-schema-name schema))
+              (ih (reindex-resolve-schema db ns)))
+         (cond
+           ((null ih) nil)                    ; temp schema: no indexes
+           ((null name)
+            (reindex-schema db ih nil))
+           (t
+            (let* ((qual (if ns (concatenate 'string ns "." name) name))
+                   (ix (gethash name ih))
+                   (tbl-key (if (find-table db qual)
+                                (db-catalog-key db qual)
+                                nil)))
+              (cond
+                (ix (reindex-index-in db ih name ix))
+                (tbl-key (reindex-schema db ih tbl-key))
+                (t (error 'sql-runtime-error :code "42704"
+                          :message "unable to identify the object to be reindexed"))))))))))
+  (make-exec-result :command-p t :tag "REINDEX"))
+
+(defun exec-attach (db stmt params)
+  "ATTACH [DATABASE] ':memory:' AS name: register one attached schema.
+Schema names are case-insensitive; `main' and `temp' are always in use."
+  (let* ((raw-name (asql.sql::stmt-attach-name stmt))
+         (name (string-downcase raw-name))
+         (target (eval-expr (asql.sql::stmt-attach-target stmt)
+                            (make-ectx :frame (make-rowframe :groups nil)
+                                       :db db :params params))))
+    (when (asql-db-tx-active db)
+      (error 'sql-runtime-error :code "25001"
+             :message "cannot ATTACH database within transaction"))
+    (cond
+      ((member name '("main" "temp") :test #'string=)
+       (error 'sql-runtime-error :code "HY000"
+              :message (format nil "database ~A is already in use" raw-name)))
+      ((attached-schema db name)
+       (error 'sql-runtime-error :code "HY000"
+              :message (format nil "database ~A is already in use" raw-name)))
+      ((not (and (stringp target) (string= target ":memory:")))
+       (error 'sql-unsupported-error
+              :message (format nil "ATTACH of ~A is not supported: only ':memory:' databases can be attached"
+                               (if (stringp target) target (format nil "~S" target)))))
+      (t
+       (let ((h (or (asql-db-attached db)
+                    (setf (asql-db-attached db) (make-hash-table :test 'equal)))))
+         (setf (gethash name h) (make-attached-schema :name name))
+         (make-exec-result :command-p t :tag "ATTACH"))))))
+
+(defun exec-detach (db stmt)
+  "DETACH [DATABASE] name: drop an attached schema and everything in it."
+  (let* ((raw-name (asql.sql::stmt-detach-name stmt))
+         (name (string-downcase raw-name)))
+    (when (asql-db-tx-active db)
+      (error 'sql-runtime-error :code "25001"
+             :message "cannot DETACH database within transaction"))
+    (unless (attached-schema db name)
+      (error 'sql-runtime-error :code "HY000"
+             :message (format nil "no such database: ~A" raw-name)))
+    (remhash name (asql-db-attached db))
+    (make-exec-result :command-p t :tag "DETACH")))
+
