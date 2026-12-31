@@ -51,7 +51,14 @@
    #:binary-expr-op #:binary-expr-left #:binary-expr-right
    #:func-expr #:make-func-expr #:func-expr-p
    #:func-expr-name #:func-expr-args #:func-expr-distinct #:func-expr-star
-   #:func-expr-filter
+   #:func-expr-filter #:func-expr-over
+   ;; window specifications (OVER (...))
+   #:window-spec #:make-window-spec #:window-spec-p
+   #:window-spec-partition #:window-spec-order-by
+   #:window-spec-frame-kind #:window-spec-start #:window-spec-end
+   #:window-spec-subexprs
+   #:window-bound #:make-window-bound #:window-bound-p
+   #:window-bound-kind #:window-bound-expr
    #:case-expr #:make-case-expr #:case-expr-p
    #:case-expr-operand #:case-expr-whens #:case-expr-else
    #:cast-expr #:make-cast-expr #:cast-expr-p #:cast-expr-arg #:cast-expr-type

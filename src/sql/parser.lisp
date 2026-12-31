@@ -355,6 +355,75 @@ parsing FILTER as an alias."
     (expect-punct ")")
     e))
 
+(defun parse-frame-bound ()
+  "Parse one bound of an explicit window frame:
+UNBOUNDED PRECEDING | N PRECEDING | CURRENT ROW | N FOLLOWING | UNBOUNDED FOLLOWING."
+  (cond
+    ((accept-kw "unbounded")
+     (cond ((accept-kw "preceding")
+            (make-window-bound :kind :unbounded-preceding))
+           ((accept-kw "following")
+            (make-window-bound :kind :unbounded-following))
+           (t (syntax-err "expected PRECEDING or FOLLOWING after UNBOUNDED"))))
+    ((kw-p (peek) "current")
+     (next-tok)
+     (expect-kw "row")
+     (make-window-bound :kind :current-row))
+    (t
+     ;; N PRECEDING / N FOLLOWING: the offset expression is validated at run
+     ;; time to be a non-negative integer, exactly like SQLite.
+     (let ((e (parse-expr)))
+       (cond ((accept-kw "preceding")
+              (make-window-bound :kind :preceding :expr e))
+             ((accept-kw "following")
+              (make-window-bound :kind :following :expr e))
+             (t (syntax-err "expected PRECEDING or FOLLOWING in window frame")))))))
+
+(defun parse-frame-clause ()
+  "Parse the optional `ROWS|RANGE [BETWEEN] <bound> [AND <bound>]' frame
+specification of a window.  Returns (values FRAME-KIND START-BOUND END-BOUND),
+all NIL when no frame clause is present.  The single-bound shorthand
+`ROWS <bound>' means `BETWEEN <bound> AND CURRENT ROW'."
+  (let ((kind nil))
+    (cond ((kw-p (peek) "rows") (next-tok) (setq kind :rows))
+          ((kw-p (peek) "range") (next-tok) (setq kind :range))
+          ((kw-p (peek) "groups")
+           (unsupported "GROUPS window frames are not supported")))
+    (unless kind (return-from parse-frame-clause (values nil nil nil)))
+    (if (accept-kw "between")
+        (let* ((start (parse-frame-bound)))
+          (expect-kw "and")
+          (values kind start (parse-frame-bound)))
+        (values kind (parse-frame-bound) (make-window-bound :kind :current-row)))))
+
+(defun parse-over-clause ()
+  "Parse the optional `OVER ([PARTITION BY ...] [ORDER BY ...] [frame])' of a
+window function call, returning a WINDOW-SPEC or NIL.  OVER is not a reserved
+word: it only introduces a window when the next token is \"(\", mirroring the
+FILTER idiom, so `SELECT count(*) over FROM t' keeps parsing OVER as an alias."
+  (unless (and (kw-p (peek) "over") (punct-p (peek 1) "("))
+    (return-from parse-over-clause nil))
+  (next-tok)                              ; over
+  (expect-punct "(")
+  (let ((tok (peek)))
+    (when (and (name-token-p tok)
+               (not (member (token-val tok)
+                            '("partition" "order" "rows" "range")
+                            :test #'string=)))
+      ;; a bare window name (OVER w) or a base window specification
+      (unsupported "named window specifications are not supported")))
+  (let ((partition nil) (order-by nil))
+    (when (accept-kw "partition")
+      (expect-kw "by")
+      (setq partition (parse-expr-list)))
+    (when (accept-kw "order")
+      (expect-kw "by")
+      (setq order-by (parse-order-list)))
+    (multiple-value-bind (kind start end) (parse-frame-clause)
+      (expect-punct ")")
+      (make-window-spec :partition partition :order-by order-by
+                        :frame-kind kind :start start :end end))))
+
 (defun parse-func-call (name)
   (expect-punct "(")
   (let ((distinct nil) (star nil) (args nil))
@@ -365,9 +434,10 @@ parsing FILTER as an alias."
        (when (accept-kw "distinct") (setq distinct t))
        (setq args (parse-expr-list))))
     (expect-punct ")")
-    (let ((filter (parse-filter-clause name args star)))
+    (let* ((filter (parse-filter-clause name args star))
+           (over (parse-over-clause)))
       (make-func-expr :name name :args args :distinct distinct :star star
-                      :filter filter))))
+                      :filter filter :over over))))
 
 (defun parse-case ()
   (expect-kw "case")
@@ -402,9 +472,10 @@ parsing FILTER as an alias."
                    (progn (next-tok) (make-star-expr :table nil))
                    (parse-expr)))
          (alias (parse-opt-alias)))
-    ;; SQLite names an unnamed filtered aggregate after the full text of the
-    ;; expression, FILTER clause included.
-    (when (and (null alias) (func-expr-p expr) (func-expr-filter expr))
+    ;; SQLite names an unnamed filtered aggregate (and an unnamed window call)
+    ;; after the full text of the expression, FILTER/OVER clause included.
+    (when (and (null alias) (func-expr-p expr)
+               (or (func-expr-filter expr) (func-expr-over expr)))
       (setq alias (token-span-text start)))
     (make-select-item :expr expr :alias alias)))
 

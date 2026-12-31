@@ -16,7 +16,21 @@
 (defstruct binary-expr op left right)
 ;; FILTER holds the optional `FILTER (WHERE expr)' predicate of an aggregate
 ;; call: only rows for which it is SQL-truthy take part in the accumulation.
-(defstruct func-expr name args distinct star filter)
+;; OVER holds the WINDOW-SPEC of a window function call (NIL for a plain
+;; scalar/aggregate call).
+(defstruct func-expr name args distinct star filter over)
+
+;; One bound of a window frame.  KIND is one of :unbounded-preceding,
+;; :preceding, :current-row, :following or :unbounded-following; EXPR is the
+;; offset expression of an `N PRECEDING' / `N FOLLOWING' bound (NIL otherwise).
+(defstruct window-bound kind expr)
+
+;; The `OVER (...)' specification of a window function call.
+;;   PARTITION  - list of PARTITION BY expressions
+;;   ORDER-BY   - list of ORDER-ITEM nodes (ASC/DESC/NULLS FIRST/LAST reuse)
+;;   FRAME-KIND - NIL (no explicit frame clause), :rows or :range
+;;   START/END  - WINDOW-BOUND descriptors of an explicit frame
+(defstruct window-spec partition order-by frame-kind start end)
 (defstruct case-expr operand whens else)
 (defstruct cast-expr arg type)
 (defstruct between-expr arg low high not-p)
@@ -173,14 +187,23 @@
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
       (stmt-release-p x) (stmt-set-p x) (stmt-show-p x) (stmt-reset-p x)))
 
+(defun window-spec-subexprs (w)
+  "The expressions reachable from the window specification W: every PARTITION
+BY term and every window ORDER BY term (frame offsets are kept as bounds)."
+  (append (window-spec-partition w)
+          (mapcar #'order-item-expr (window-spec-order-by w))))
+
 (defun expr-subexprs (e)
   "Direct sub-expressions of expression node E (never follows subquery bodies)."
   (cond
     ((unary-expr-p e) (list (unary-expr-arg e)))
     ((binary-expr-p e) (list (binary-expr-left e) (binary-expr-right e)))
     ((func-expr-p e)
-     (let ((f (func-expr-filter e)))
-       (if f (append (func-expr-args e) (list f)) (func-expr-args e))))
+     (let ((f (func-expr-filter e))
+           (w (func-expr-over e)))
+       (append (func-expr-args e)
+               (if f (list f) nil)
+               (if w (window-spec-subexprs w) nil))))
     ((case-expr-p e)
      (let ((out (if (case-expr-operand e) (list (case-expr-operand e)) nil)))
        (dolist (p (case-expr-whens e))

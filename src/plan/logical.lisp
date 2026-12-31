@@ -58,6 +58,7 @@
       (when e
         (walk-expr (lambda (x)
                      (when (and (func-expr-p x)
+                                (null (func-expr-over x))
                                 (aggregate-name-p (func-expr-name x)))
                        (push x found)))
                    e)))

@@ -759,7 +759,25 @@ it."
                      :distinct (func-expr-distinct e)
                      :star (func-expr-star e)
                      :filter (let ((f (func-expr-filter e)))
-                               (and f (rename-col-in-expr f old new tname)))))
+                               (and f (rename-col-in-expr f old new tname)))
+                     :over (let ((w (func-expr-over e)))
+                             (when w
+                               (make-window-spec
+                                :partition (mapcar
+                                            (lambda (x)
+                                              (rename-col-in-expr x old new tname))
+                                            (window-spec-partition w))
+                                :order-by (mapcar
+                                           (lambda (oi)
+                                             (make-order-item
+                                              :expr (rename-col-in-expr
+                                                     (order-item-expr oi) old new tname)
+                                              :dir (order-item-dir oi)
+                                              :nulls (order-item-nulls oi)))
+                                           (window-spec-order-by w))
+                                :frame-kind (window-spec-frame-kind w)
+                                :start (window-spec-start w)
+                                :end (window-spec-end w))))))
     ((case-expr-p e)
      (let ((operand (case-expr-operand e))
            (els (case-expr-else e)))

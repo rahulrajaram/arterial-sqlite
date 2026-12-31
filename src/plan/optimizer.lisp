@@ -130,7 +130,11 @@
                                :distinct (func-expr-distinct e)
                                :star (func-expr-star e)
                                 :filter (let ((f (func-expr-filter e)))
-                                          (and f (fold-expr f))))))
+                                          (and f (fold-expr f)))
+                                ;; the OVER (...) specification is carried over
+                                ;; untouched: a window call must never be folded
+                                ;; away or lose its window-ness
+                                :over (func-expr-over e))))
        (cond
          ((and (string= name "coalesce") args (every #'lit-expr-p args))
           (let ((hit (find-if-not #'lit-null-p args)))
