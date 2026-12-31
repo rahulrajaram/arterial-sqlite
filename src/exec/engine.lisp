@@ -110,7 +110,8 @@
   ;; --- multi-process locking (P1-LOCKING) -----------------------------------
   (busy-timeout 0)                              ; PRAGMA busy_timeout (ms)
   (lock-file nil)                               ; os-file handle for <db>.lock
-  (lock-stamp-ptr nil)                          ; read-only MAP_SHARED page of <db>.lock (Arterial)
+  (lock-stamp-ptr nil)                          ; MAP_SHARED page of <db>.lock (Arterial)
+  (lock-stamp-rw nil)                           ; T when LOCK-STAMP-PTR is PROT_READ|PROT_WRITE
   (lock-gen 0)                                  ; last observed cross-process commit gen
   (locking-mode :normal)                        ; PRAGMA locking_mode (:normal | :exclusive)
   (exclusive-held nil)                          ; T when exclusive .lock flock is retained
@@ -3640,12 +3641,26 @@ without releasing the lock in between."
 (defvar *libc-mmap-probed* nil)
 
 #+arterial
-(defun %ensure-lock-stamp-mmap (db fd)
-  "Map the first page of lock FD read-only MAP_SHARED for zero-syscall lock-gen
-reads on Arterial.  Call only after a pread has confirmed FD holds >= 16 bytes."
+(defun %ensure-lock-stamp-mmap (db fd &optional size-confirmed-p)
+  "Map the first page of lock FD MAP_SHARED (preferring PROT_READ|PROT_WRITE,
+falling back to PROT_READ) for zero-syscall lock-gen reads and writes on Arterial.
+When SIZE-CONFIRMED-P is nil, verifies via pread that FD holds >= 16 bytes so a
+subsequent RW mmap write can never raise SIGBUS."
   (let ((cur (asql-db-lock-stamp-ptr db)))
     (when cur
       (return-from %ensure-lock-stamp-mmap (if (eq cur :disabled) nil cur))))
+  (unless size-confirmed-p
+    (let* ((lf (asql-db-lock-file db))
+           (stage (and lf (asql.storage::os-file-stage lf)))
+           (psym asql.storage::*libc-sym-pread*))
+      (when (or (null stage)
+                (< (asql.storage::os-file-stage-len lf) 16)
+                (null psym)
+                (< (arterial:foreign-call psym :long
+                                          :int fd :pointer stage
+                                          :long 16 :long 0)
+                   16))
+        (return-from %ensure-lock-stamp-mmap nil))))
   (unless *libc-mmap-probed*
     (setq *libc-mmap-probed* t)
     (let ((h asql.storage::*libc-handle*))
@@ -3653,33 +3668,71 @@ reads on Arterial.  Call only after a pread has confirmed FD holds >= 16 bytes."
         (setq *libc-sym-mmap* (ignore-errors (arterial:foreign-symbol "mmap" h))
               *libc-sym-munmap* (ignore-errors (arterial:foreign-symbol "munmap" h))))))
   (if (and *libc-sym-mmap* *libc-sym-munmap*)
-      (let* ((ptr (ignore-errors
-                    (arterial:foreign-call *libc-sym-mmap* :pointer
-                                           :long 0 :long 4096
-                                           :int 1 :int 1
-                                           :int fd :long 0)))
-             (addr (and ptr (vectorp ptr) (>= (length ptr) 2) (svref ptr 1))))
-        (if (and (integerp addr) (/= addr 0) (/= addr 18446744073709551615))
+      (let* ((ptr-rw (ignore-errors
+                       (arterial:foreign-call *libc-sym-mmap* :pointer
+                                              :long 0 :long 4096
+                                              :int 3 :int 1
+                                              :int fd :long 0)))
+             (addr-rw (and ptr-rw (vectorp ptr-rw) (>= (length ptr-rw) 2) (svref ptr-rw 1))))
+        (if (and (integerp addr-rw) (/= addr-rw 0) (/= addr-rw 18446744073709551615))
             (progn
-              (setf (asql-db-lock-stamp-ptr db) ptr)
-              ptr)
-            (progn
-              (setf (asql-db-lock-stamp-ptr db) :disabled)
-              nil)))
+              (setf (asql-db-lock-stamp-ptr db) ptr-rw
+                    (asql-db-lock-stamp-rw db) t)
+              ptr-rw)
+            (let* ((ptr-ro (ignore-errors
+                             (arterial:foreign-call *libc-sym-mmap* :pointer
+                                                    :long 0 :long 4096
+                                                    :int 1 :int 1
+                                                    :int fd :long 0)))
+                   (addr-ro (and ptr-ro (vectorp ptr-ro) (>= (length ptr-ro) 2) (svref ptr-ro 1))))
+              (if (and (integerp addr-ro) (/= addr-ro 0) (/= addr-ro 18446744073709551615))
+                  (progn
+                    (setf (asql-db-lock-stamp-ptr db) ptr-ro
+                          (asql-db-lock-stamp-rw db) nil)
+                    ptr-ro)
+                  (progn
+                    (setf (asql-db-lock-stamp-ptr db) :disabled
+                          (asql-db-lock-stamp-rw db) nil)
+                    nil)))))
       (progn
-        (setf (asql-db-lock-stamp-ptr db) :disabled)
+        (setf (asql-db-lock-stamp-ptr db) :disabled
+              (asql-db-lock-stamp-rw db) nil)
         nil)))
 
 #+arterial
 (defun %release-lock-stamp-mmap (db)
-  "Release DB's read-only MAP_SHARED lock-stamp mapping, if any."
+  "Release DB's MAP_SHARED lock-stamp mapping, if any."
   (let ((ptr (asql-db-lock-stamp-ptr db)))
     (when (and ptr (not (eq ptr :disabled)))
       (when *libc-sym-munmap*
         (ignore-errors
           (arterial:foreign-call *libc-sym-munmap* :int :pointer ptr :long 4096))))
-    (setf (asql-db-lock-stamp-ptr db) nil))
+    (setf (asql-db-lock-stamp-ptr db) nil
+          (asql-db-lock-stamp-rw db) nil))
   (values))
+
+(defun %db-write-lock-stamp-fast (db lf gen pid)
+  "Write (GEN PID) to LF, using DB's RW MAP_SHARED lock-stamp page on Arterial
+when available, otherwise falling back to DB-WRITE-LOCK-STAMP."
+  #+arterial
+  (let ((mptr (asql-db-lock-stamp-ptr db)))
+    (when (and mptr (not (eq mptr :disabled)) (asql-db-lock-stamp-rw db))
+      (let ((buf *lock-stamp-write-buf*))
+        (u64le-set buf 0 gen)
+        (unless (eql pid *lock-stamp-written-pid*)
+          (u64le-set buf 8 pid)
+          (setq *lock-stamp-written-pid* pid))
+        (arterial:foreign-write-bytes mptr buf 0 16)
+        (return-from %db-write-lock-stamp-fast gen))))
+  (db-write-lock-stamp lf gen pid)
+  #+arterial
+  (when (and lf
+             (null (asql-db-lock-stamp-ptr db))
+             (eq (asql.storage::os-file-backend lf) :fd))
+    (let ((fd (asql.storage::os-file-fd lf)))
+      (when (>= fd 0)
+        (%ensure-lock-stamp-mmap db fd t))))
+  gen)
 
 (defun %db-read-lock-gen-fast (db lf)
   "Read lock generation from LF, using DB's MAP_SHARED mmap on Arterial when available."
@@ -3706,7 +3759,7 @@ reads on Arterial.  Call only after a pread has confirmed FD holds >= 16 bytes."
                     (if (< r 16)
                         0
                         (progn
-                          (%ensure-lock-stamp-mmap db fd)
+                          (%ensure-lock-stamp-mmap db fd t)
                           (arterial:foreign-ref stage :uint64 0)))))))))
         (db-read-lock-gen lf))))
 
@@ -3715,7 +3768,7 @@ reads on Arterial.  Call only after a pread has confirmed FD holds >= 16 bytes."
   (let ((lf (asql-db-lock-file db)))
     (when lf
       (let ((ng (1+ (%db-read-lock-gen-fast db lf))))
-        (db-write-lock-stamp lf ng (%cached-os-pid))
+        (%db-write-lock-stamp-fast db lf ng (%cached-os-pid))
         (setf (asql-db-lock-gen db) ng))))
   (values))
 
@@ -3723,7 +3776,7 @@ reads on Arterial.  Call only after a pread has confirmed FD holds >= 16 bytes."
   "Increment DB's on-disk lock-stamp generation assuming LF is held exclusively
 and (ASQL-DB-LOCK-GEN DB) was already verified fresh under the lock."
   (let ((ng (1+ (or (asql-db-lock-gen db) 0))))
-    (db-write-lock-stamp lf ng (%cached-os-pid))
+    (%db-write-lock-stamp-fast db lf ng (%cached-os-pid))
     (setf (asql-db-lock-gen db) ng))
   (values))
 
@@ -3768,7 +3821,7 @@ the caller can fall back to TX-LOCK-ON-READ."
                                                   0
                                                   (progn
                                                     (unless mptr
-                                                      (%ensure-lock-stamp-mmap db fd))
+                                                      (%ensure-lock-stamp-mmap db fd t))
                                                     (arterial:foreign-ref stage :uint64 0))))
                                             (db-read-lock-gen lf))))))
                            (unless (= g expected-gen)
