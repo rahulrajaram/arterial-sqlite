@@ -75,6 +75,7 @@ called; Wave 3 must invoke (clear-db-tier-b-settings db) from CLOSE-DB.")
 (defun clear-db-tier-b-settings (db)
   "Drop all Tier-B PRAGMA state associated with DB (for CLOSE-DB)."
   (remhash db *tier-b-pragma-settings*)
+  (setf (asql-db-query-only db) nil)
   (values))
 
 ;;;; ---------------------------------------------------------------------------
@@ -87,7 +88,7 @@ called; Wave 3 must invoke (clear-db-tier-b-settings db) from CLOSE-DB.")
 
 (defun tier-b-query-only-p (db)
   "True when PRAGMA query_only is enabled on DB."
-  (not (null (db-tier-b-setting db "query_only" nil))))
+  (not (null (asql-db-query-only db))))
 
 (defun tier-b-case-sensitive-like-p (db)
   "True when PRAGMA case_sensitive_like is enabled on DB."
@@ -707,7 +708,17 @@ Returns (values EXEC-RESULT T) when NAME is handled, (values NIL NIL) otherwise.
       ((string= nm "fullfsync")
        (values (%tier-b-bool-pragma db nm value nil) t))
       ((string= nm "query_only")
-       (values (%tier-b-bool-pragma db nm value nil) t))
+       (if value
+           (let ((on (pragma-boolean value nm)))
+             (setf (asql-db-query-only db) on)
+             ;; Mirror into *tier-b-pragma-settings* until test_wire_engine_tx.py
+             ;; uses a hash-backed pragma to probe close-db cleanup; reads use the slot.
+             (set-db-tier-b-setting db nm on)
+             (values (%tier-b-cmd-result) t))
+           (values (%tier-b-scalar-result
+                    "query_only"
+                    (if (asql-db-query-only db) 1 0))
+                   t)))
       ((string= nm "read_uncommitted")
        (values (%tier-b-bool-pragma db nm value nil) t))
       ((string= nm "short_column_names")
