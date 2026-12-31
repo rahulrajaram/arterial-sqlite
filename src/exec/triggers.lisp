@@ -16,7 +16,22 @@ re-firing for changes to that table when recursive_triggers is off.")
 (defvar *trigger-bindings* nil
   "Alist of (ALIAS . (COLUMN-NAMES . VALUES)) for NEW / OLD inside a trigger.")
 (defvar *validated-trigger-key* nil
-  "Cons (TABLE-KEY . EVENT) already validated for active triggers in the current frame.")
+  "List (TABLE-KEY EVENT VALIDATED-SET-COLS) already validated for active
+triggers in the current frame; VALIDATED-SET-COLS is T when all columns were
+validated (non-UPDATE events or UPDATE with unspecified columns).")
+
+(defun %validated-trigger-key-covers-p (key table event set-cols)
+  "T when KEY already covers validation of active triggers on TABLE for EVENT
+(and SET-COLS, when EVENT is :UPDATE)."
+  (and key
+       (string= (first key) table)
+       (eq (second key) event)
+       (or (not (eq event :update))
+           (let ((vcols (third key)))
+             (or (eq vcols t)
+                 (and set-cols vcols
+                      (every (lambda (c) (member c vcols :test #'string=))
+                             set-cols)))))))
 
 (define-condition trigger-ignore (error) ())
 
@@ -161,13 +176,13 @@ BEFORE trigger raised RAISE(IGNORE)."
   (when (and (null (asql-db-recursive-triggers db))
              (equal table *trigger-source-table*))
     (return-from fire-trigger-phase nil))
-  (let ((already-validated (and *validated-trigger-key*
-                                (string= (car *validated-trigger-key*) table)
-                                (eq (cdr *validated-trigger-key*) event)))
-        (tbl (or (find-table-for-query db table) (find-table db table))))
+  (unless (%validated-trigger-key-covers-p *validated-trigger-key* table event set-cols)
+    (let ((tbl (or (find-table-for-query db table) (find-table db table))))
+      (when tbl
+        (validate-active-triggers db tbl event set-cols))))
+  (let ((*validated-trigger-key*
+          (list table event (if (eq event :update) (or set-cols t) t))))
     (dolist (tr (collect-triggers db table event timing set-cols))
-      (when (and (not already-validated) tbl)
-        (validate-trigger-for-table tr tbl))
       (let ((ignored nil))
         (handler-case (fire-one-trigger db tr old-row new-row params)
           (trigger-ignore () (setq ignored t)))
@@ -423,7 +438,10 @@ error rolls every table back to its pre-statement rows, unless RAISE(FAIL)."
      (dolist (it (stmt-insert-returning q))
        (%validate-trigger-expr (select-item-expr it) cnames allow-new allow-old shadowed)))
     ((stmt-update-p q)
-     (let ((sh (append (%trigger-from-aliases (stmt-update-from q)) shadowed)))
+     (let* ((ta (or (stmt-update-alias q) (stmt-update-table q)))
+            (sh (append (when ta (list (string-downcase ta)))
+                        (%trigger-from-aliases (stmt-update-from q))
+                        shadowed)))
        (dolist (s (stmt-update-sets q))
          (%validate-trigger-expr (cdr s) cnames allow-new allow-old sh))
        (when (stmt-update-from q)
@@ -433,10 +451,12 @@ error rolls every table back to its pre-statement rows, unless RAISE(FAIL)."
        (dolist (it (stmt-update-returning q))
          (%validate-trigger-expr (select-item-expr it) cnames allow-new allow-old sh))))
     ((stmt-delete-p q)
-     (when (stmt-delete-where q)
-       (%validate-trigger-expr (stmt-delete-where q) cnames allow-new allow-old shadowed))
-     (dolist (it (stmt-delete-returning q))
-       (%validate-trigger-expr (select-item-expr it) cnames allow-new allow-old shadowed)))))
+     (let* ((ta (or (stmt-delete-alias q) (stmt-delete-table q)))
+            (sh (if ta (cons (string-downcase ta) shadowed) shadowed)))
+       (when (stmt-delete-where q)
+         (%validate-trigger-expr (stmt-delete-where q) cnames allow-new allow-old sh))
+       (dolist (it (stmt-delete-returning q))
+         (%validate-trigger-expr (select-item-expr it) cnames allow-new allow-old sh))))))
 
 (defun %validate-trigger-spec (event when-expr body-stmts tbl)
   "Validate NEW/OLD column references for a trigger against target table TBL,
@@ -721,7 +741,7 @@ per inserted row with autoincrement values already assigned."
             (idxs (resolve-insert-columns tbl stmt-cols))
             (tkey (asql-table-name tbl)))
        (validate-active-triggers db tbl :insert nil)
-       (let ((*validated-trigger-key* (cons tkey :insert))
+       (let ((*validated-trigger-key* (list tkey :insert t))
              (new-rows (insert-candidate-rows db stmt tbl idxs params))
              (inserted nil)
              (count 0))
@@ -802,7 +822,7 @@ per inserted row with autoincrement values already assigned."
             (count 0)
             (changed nil))
        (validate-active-triggers db tbl :update setcols)
-       (let ((*validated-trigger-key* (cons tkey :update)))
+       (let ((*validated-trigger-key* (list tkey :update (or setcols t))))
        (dolist (r orig)
          (let ((matched nil)
                (newrow nil))
@@ -871,7 +891,7 @@ per inserted row with autoincrement values already assigned."
             (count 0)
             (gone nil))
        (validate-active-triggers db tbl :delete nil)
-       (let ((*validated-trigger-key* (cons tkey :delete)))
+       (let ((*validated-trigger-key* (list tkey :delete t)))
        (dolist (r orig)
          (let ((ec (make-ectx :frame (row->frame groups r)
                               :outers nil :db db :params params)))
