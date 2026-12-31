@@ -226,9 +226,17 @@ parent delivers SIGKILL.  Never returns."
                                        :pointer cur-ptr
                                        :long (- total-bytes written)
                                        :long (+ off written))))
-        (when (<= r 0)
-          (error 'io-error :message (format nil "pwrite failed (errno ~A)" r)))
-        (incf written r)))
+        (cond
+          ((< r 0)
+           (let ((err (arterial:foreign-errno)))
+             (unless (= err 4) ;; EINTR
+               (error 'io-error :message (format nil "pwrite failed (errno ~A)" err)))))
+          ((= r 0)
+           (error 'io-error
+                  :message (format nil "pwrite returned 0 (short write at ~D/~D bytes)"
+                                   written total-bytes)))
+          (t
+           (incf written r)))))
     written))
 
 (defun %wal-copy-and-crc32 (crc dst dstart src sstart n)
