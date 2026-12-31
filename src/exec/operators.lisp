@@ -147,7 +147,11 @@ holds COALESCE(left.c, right.c) as SQLite requires."
 ;;;; ---------------------------------------------------------------------------
 
 (defparameter *aggregate-names*
-  '("count" "sum" "avg" "total" "min" "max" "group_concat"))
+  '("count" "sum" "avg" "total" "min" "max" "group_concat"
+    "geopoly_group_bbox"
+    "string_agg" "json_group_array" "json_group_object"
+    "jsonb_group_array" "jsonb_group_object"
+    "median" "percentile" "percentile_cont" "percentile_disc"))
 
 (defun aggregate-func-node-p (e)
   "True when E is an aggregate function call node (not a scalar MIN/MAX and not
@@ -163,6 +167,12 @@ over the window frame, never by the GROUP BY aggregation)."
                ((string= nm "group_concat")
                 (or (= nargs 1) (= nargs 2)))
                ((member nm '("min" "max") :test #'string=) (= nargs 1))
+               ((and (string= nm "geopoly_group_bbox")
+                     (fboundp 'geopoly-agg-group-bbox))
+                (= nargs 1))
+               ((and (fboundp 'extra-agg-arity-p)
+                     (funcall 'extra-agg-arity-p nm nargs))
+                t)
                (t nil)))))
 
 (defun collect-agg-nodes (stmt)
@@ -291,6 +301,52 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                    (let ((c (sql-value-compare v best)))
                      (when (if ismin (< c 0) (> c 0)) (setq best v)))))))
          best))
+      ((and (string= nm "geopoly_group_bbox")
+            (fboundp 'geopoly-agg-group-bbox))
+       (let ((arg (first (func-expr-args node)))
+             (vals nil)
+             (seen (make-hash-table :test 'equal)))
+         (dolist (r rows)
+           (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                                 :db db :params params))
+                  (v (eval-expr arg ec)))
+             (if distinct
+                 (let ((k (sql-value-key v)))
+                   (unless (nth-value 1 (gethash k seen))
+                     (setf (gethash k seen) t)
+                     (push v vals)))
+                 (push v vals))))
+         (funcall 'geopoly-agg-group-bbox (nreverse vals))))
+      ((and (fboundp 'extra-agg-name-p)
+            (funcall 'extra-agg-name-p nm))
+       (let* ((args (func-expr-args node))
+              (nargs (length args)))
+         (unless (and (fboundp 'extra-agg-arity-p)
+                      (funcall 'extra-agg-arity-p nm nargs))
+           (wrong-arg-count nm))
+         (if (= nargs 1)
+             (let ((arg (first args))
+                   (vals nil)
+                   (seen (make-hash-table :test 'equal)))
+               (dolist (r rows)
+                 (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                                       :db db :params params))
+                        (v (eval-expr arg ec)))
+                   (if distinct
+                       (let ((k (sql-value-key v)))
+                         (unless (nth-value 1 (gethash k seen))
+                           (setf (gethash k seen) t)
+                           (push v vals)))
+                       (push v vals))))
+               (funcall 'compute-extra-aggregate nm (nreverse vals)))
+             (let ((arg1 (first args))
+                   (arg2 (second args))
+                   (pairs nil))
+               (dolist (r rows)
+                 (let ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                                      :db db :params params)))
+                   (push (cons (eval-expr arg1 ec) (eval-expr arg2 ec)) pairs)))
+               (funcall 'compute-extra-aggregate-2 nm (nreverse pairs))))))
       (t (error 'sql-unsupported-error
                 :message (format nil "aggregate function ~A is not supported" nm))))))
 
@@ -391,7 +447,11 @@ NULL, BLOB and non-finite floats yield NIL."
        (if (sql-null-p v)
            +sql-null+
            (let ((n (sql-to-number v)))
-             (if (integerp n) (abs n) (abs (sql-to-float n)))))))
+             (cond ((and (integerp n) (= n -9223372036854775808))
+                    (error 'sql-runtime-error :code "22003"
+                           :message "integer overflow"))
+                   ((integerp n) (abs n))
+                   (t (abs (sql-to-float n))))))))
     ((string= name "length")
      (let ((v (first args)))
        (cond ((sql-null-p v) +sql-null+)
@@ -497,6 +557,12 @@ NULL, BLOB and non-finite floats yield NIL."
     ((string= name "group_concat")
      ;; A valid GROUP_CONCAT is evaluated by the aggregate path; reaching the
      ;; scalar path means the argument count is outside 1..2.
+     (wrong-arg-count name))
+    ((and (string= name "geopoly_group_bbox")
+          (fboundp 'geopoly-agg-group-bbox))
+     (wrong-arg-count name))
+    ((and (fboundp 'extra-agg-name-p)
+          (funcall 'extra-agg-name-p name))
      (wrong-arg-count name))
     ((string= name "iif")
      ;; IIF is short-circuited in EVAL-IIF; this is only a safety net.
@@ -638,8 +704,20 @@ NULL, BLOB and non-finite floats yield NIL."
      (multiple-value-bind (val ok) (extra-scalar-func name args)
        (if ok
            val
-           (error 'sql-runtime-error :code "42883"
-                  :message (format nil "no such function: ~A" name)))))))
+           (multiple-value-bind (jval jok)
+               (if (fboundp 'jsonb-scalar-func)
+                   (funcall 'jsonb-scalar-func name args)
+                   (values nil nil))
+             (if jok
+                 jval
+                 (multiple-value-bind (gval gok)
+                     (if (fboundp 'geopoly-scalar-func)
+                         (funcall 'geopoly-scalar-func name args)
+                         (values nil nil))
+                   (if gok
+                       gval
+                       (error 'sql-runtime-error :code "42883"
+                              :message (format nil "no such function: ~A" name)))))))))))
 
 (defun eval-iif (e ec)
   "Evaluate IIF(COND, A, B) with short-circuiting: only the taken branch is
@@ -768,8 +846,9 @@ ambiguous, excluded, or shadowed by trigger NEW/OLD."
           (t nil))))
 
 (defparameter *fts5-aux-func-names*
-  '("bm25" "highlight" "snippet" "fts5" "fts5_locale" "fts5_get_locale" "fts5_insttoken")
-  "FTS5 functions that inspect raw COL-EXPR AST nodes for table names.")
+  '("bm25" "highlight" "snippet" "fts5" "fts5_locale" "fts5_get_locale" "fts5_insttoken"
+    "rtreecheck" "rtreedepth" "rtreenode")
+  "FTS5 and R-Tree functions that inspect raw COL-EXPR AST nodes for table names.")
 
 (defun compile-query-expr (e groups db)
   "Produce a query-local copy of expression E with unambiguous column refs
@@ -894,6 +973,45 @@ collated column through a collation-blind hash key."
 (defvar *current-exec-db* nil
   "Active ASQL-DB bound dynamically during statement execution (for changes/last_insert_rowid).")
 
+(defun sql-like-cs-match-p (text pattern esc)
+  "Case-sensitive LIKE matcher (for PRAGMA case_sensitive_like = ON)."
+  (let ((slen (length text))
+        (plen (length pattern)))
+    (labels ((rec (si pj)
+               (cond
+                 ((>= pj plen) (>= si slen))
+                 (t (let ((pc (char pattern pj)))
+                      (cond
+                        ((and esc (char= pc esc))
+                         (if (>= (1+ pj) plen)
+                             (and (< si slen)
+                                  (char= (char text si) pc)
+                                  (rec (1+ si) (1+ pj)))
+                             (and (< si slen)
+                                  (char= (char text si) (char pattern (1+ pj)))
+                                  (rec (1+ si) (+ pj 2)))))
+                        ((char= pc #\%) (or (rec si (1+ pj))
+                                            (and (< si slen) (rec (1+ si) pj))))
+                        ((char= pc #\_) (and (< si slen) (rec (1+ si) (1+ pj))))
+                        (t (and (< si slen)
+                                (char= (char text si) pc)
+                                (rec (1+ si) (1+ pj))))))))))
+      (rec 0 0))))
+
+(defun sql-like-cs (text pattern esc)
+  "NULL-propagating case-sensitive LIKE. Returns 1/0/NULL."
+  (if (or (sql-null-p text) (sql-null-p pattern))
+      +sql-null+
+      (let* ((ttext (sql-to-text text))
+             (tpat (sql-to-text pattern))
+             (esc-ch (cond ((or (null esc) (sql-null-p esc)) nil)
+                           (t (let ((es (sql-to-text esc)))
+                                (when (/= (length es) 1)
+                                  (error 'sql-runtime-error
+                                         :message "ESCAPE expression must be a single character"))
+                                (char es 0))))))
+        (if (sql-like-cs-match-p ttext tpat esc-ch) 1 0))))
+
 (defun eval-expr (e ec)
   (cond
     ((lit-expr-p e)
@@ -1004,7 +1122,10 @@ collated column through a collation-blind hash key."
                    (let ((esc (if (like-expr-escape e)
                                   (eval-expr (like-expr-escape e) ec)
                                   nil)))
-                     (sql-like v p esc)))))
+                     (if (and (fboundp 'tier-b-case-sensitive-like-p)
+                              (funcall 'tier-b-case-sensitive-like-p (ectx-db ec)))
+                         (sql-like-cs v p esc)
+                         (sql-like v p esc))))))
        (cond ((sql-null-p r) +sql-null+)
              ((like-expr-not-p e) (- 1 r))
              (t r))))
@@ -1061,10 +1182,16 @@ collated column through a collation-blind hash key."
           (multiple-value-bind (fv handled) (fts5-scalar-function (func-expr-name e) e ec)
             (if handled
                 fv
-                (let ((args nil))
-                  (dolist (a (func-expr-args e))
-                    (push (eval-expr a ec) args))
-                  (scalar-func (func-expr-name e) (nreverse args))))))))
+                (multiple-value-bind (rv rhandled)
+                    (if (fboundp 'rtree-scalar-func)
+                        (funcall 'rtree-scalar-func (func-expr-name e) e ec)
+                        (values nil nil))
+                  (if rhandled
+                      rv
+                      (let ((args nil))
+                        (dolist (a (func-expr-args e))
+                          (push (eval-expr a ec) args))
+                        (scalar-func (func-expr-name e) (nreverse args))))))))))
 
 (defun eval-case (e ec)
   (let ((operand (case-expr-operand e)))

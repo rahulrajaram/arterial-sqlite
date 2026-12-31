@@ -147,13 +147,70 @@ Advances past the closing quote and returns the decoded TEXT."
     (setf (jparse-pos p) i)
     (dt-chars-to-text (nreverse acc))))
 
+(defun %jp-classify-float-range (text)
+  "Classify validated JSON number TEXT when native float parsing fails.
+Returns :ZERO (all-zero mantissa), :UNDERFLOW (negative effective exponent),
+or :OVERFLOW (positive effective exponent)."
+  (let* ((n (length text))
+         (i 0)
+         (has-nz nil)
+         (seen-dot nil)
+         (int-nz-pos 0)
+         (frac-pos 0)
+         (mant-exp 0))
+    (when (and (< i n) (char= (char text i) #\-)) (incf i))
+    (do ()
+        ((or (>= i n)
+             (let ((c (char text i))) (or (char= c #\e) (char= c #\E)))))
+      (let ((c (char text i)))
+        (cond
+          ((char= c #\.) (setq seen-dot t))
+          ((not seen-dot)
+           (if has-nz
+               (incf int-nz-pos)
+               (when (char/= c #\0)
+                 (setq has-nz t int-nz-pos 0))))
+          (t
+           (unless has-nz
+             (incf frac-pos)
+             (when (char/= c #\0)
+               (setq has-nz t mant-exp (- frac-pos)))))))
+      (incf i))
+    (unless has-nz (return-from %jp-classify-float-range :zero))
+    (when (> int-nz-pos 0) (setq mant-exp int-nz-pos))
+    (let ((exp-val 0)
+          (exp-neg nil))
+      (when (< i n)
+        (incf i)
+        (when (< i n)
+          (cond ((char= (char text i) #\-) (setq exp-neg t) (incf i))
+                ((char= (char text i) #\+) (incf i))))
+        (do () ((>= i n))
+          (let ((d (digit-char-p (char text i))))
+            (when d
+              ;; Clamp magnitude to avoid bignum bloat on absurd exponents
+              (setq exp-val (min 1000000 (+ (* exp-val 10) d)))))
+          (incf i)))
+      (let ((eff (+ mant-exp (if exp-neg (- exp-val) exp-val))))
+        (if (< eff 0) :underflow :overflow)))))
+
 (defun jp-text-to-double (text)
-  "Convert a validated JSON number TEXT to a double, never signalling."
+  "Convert a validated JSON number TEXT to a finite double.
+Underflow (e.g. 1e-999, 1e-325) and zero mantissa (0e999) return 0.0d0;
+true overflow (e.g. 1e999, 1e309) signals SQL-UNSUPPORTED-ERROR (0A000)."
   (let ((*read-default-float-format* 'double-float))
-    (handler-case (float (read-from-string text) 1.0d0)
-      (error () (if (and (> (length text) 0) (char= (char text 0) #\-))
-                    (u64-bits-to-double #xfff0000000000000)
-                    (u64-bits-to-double #x7ff0000000000000))))))
+    (handler-case
+        (let ((v (float (read-from-string text) 1.0d0)))
+          (if (finite-double-p v)
+              v
+              (error 'sql-unsupported-error :code "0A000"
+                     :message "non-finite JSON float is not supported on this runtime")))
+      (asql-error (c) (error c))
+      (error ()
+        (if (member (%jp-classify-float-range text) '(:zero :underflow))
+            0.0d0
+            (error 'sql-unsupported-error :code "0A000"
+                   :message "non-finite JSON float is not supported on this runtime"))))))
 
 (defun jp-parse-number (p)
   "Parse a strict JSON number (no leading '+', no '01', no bare '.5'/'1.')."
@@ -397,6 +454,27 @@ path misses (wrong container type, missing key, out-of-range index)."
       (setq cur (jp-step cur st))
       (when (null cur) (return-from jp-eval-path nil)))))
 
+(defun %json-decode-jsonb-opt (v)
+  "When V is a BLOB and JSONB-BLOB->JNODE is loaded, try decoding V as JSONB.
+Returns (values JNODE T) on valid JSONB, or (values NIL NIL) otherwise.
+Propagates SQL-UNSUPPORTED-ERROR (e.g. non-finite float overflow)."
+  (when (and (sql-blob-p v) (fboundp 'jsonb-blob->jnode))
+    (handler-case (values (funcall 'jsonb-blob->jnode v) t)
+      (sql-runtime-error () (values nil nil)))))
+
+(defun %json-decode-doc-arg (v)
+  "Decode a SQL document argument into (values JNODE SRC-OR-NIL).
+Valid JSONB blobs decode directly with SRC = NIL; otherwise parses strict
+RFC 8259 JSON text and returns (values NODE TEXT)."
+  (multiple-value-bind (node ok) (%json-decode-jsonb-opt v)
+    (if ok
+        (values node nil)
+        (let ((src (if (sql-blob-p v)
+                       (handler-case (utf8-to-string v)
+                         (error () (jp-fail)))
+                       (sql-to-text v))))
+          (values (json-parse-document src) src)))))
+
 (defun jp-node->sql (node src)
   "Typed single-path SQL value for NODE, per SQLite json_extract typing."
   (case (jnode-kind node)
@@ -406,16 +484,20 @@ path misses (wrong container type, missing key, out-of-range index)."
     (:true 1)
     (:false 0)
     (:null +sql-null+)
-    (:object (subseq src (jnode-start node) (jnode-end node)))
-    (:array (subseq src (jnode-start node) (jnode-end node)))
+    (:object (if (and src (>= (jnode-start node) 0))
+                 (subseq src (jnode-start node) (jnode-end node))
+                 (%json-render node)))
+    (:array (if (and src (>= (jnode-start node) 0))
+                (subseq src (jnode-start node) (jnode-end node))
+                (%json-render node)))
     (t +sql-null+)))
 
 (defun jp-node->json-text (node src)
   "JSON text for the multi-path array result: the ORIGINAL source substring
-(SQLite does not reformat), or a synthesised number for the computed '[#]'."
-  (if (>= (jnode-start node) 0)
+(SQLite does not reformat), or canonical JSON when decoded from JSONB / '[#]'."
+  (if (and src (>= (jnode-start node) 0))
       (subseq src (jnode-start node) (jnode-end node))
-      (dt-int-pad (jnode-val node) 1)))
+      (%json-render node)))
 
 (defun fn-json-extract (args)
   "JSON_EXTRACT(json [, path ...]) -> typed value (one path) or a JSON array
@@ -425,27 +507,25 @@ arguments propagate to NULL before any parsing."
   (if (builtin-null-arg-p args)
       +sql-null+
       (handler-case
-          (let* ((src (sql-to-text (first args)))
-                 (paths (rest args))
-                 (root (json-parse-document src)))
-            ;; Path arguments are coerced to TEXT with the repo's SQLite
-            ;; coercion helper; a non-TEXT path therefore fails the '$'-prefix
-            ;; check and raises a JSON path error, exactly as SQLite does.
-            (if (= (length paths) 1)
-                (let ((node (jp-eval-path root (jp-parse-path (sql-to-text (first paths))))))
-                  (if node (jp-node->sql node src) +sql-null+))
-                (let ((parts nil))
-                  (dolist (p paths)
-                    (let ((node (jp-eval-path root (jp-parse-path (sql-to-text p)))))
-                      (push (if node (jp-node->json-text node src) "null") parts)))
-                  (let ((out "["))
-                    (do ((l (nreverse parts) (cdr l))
-                         (firstp t))
-                        ((null l) (concatenate 'string out "]"))
-                      (unless firstp (setq out (concatenate 'string out ",")))
-                      (setq out (concatenate 'string out (car l))
-                            firstp nil))
-                    out))))
+          (multiple-value-bind (root src) (%json-decode-doc-arg (first args))
+            (let ((paths (rest args)))
+              ;; Path arguments are coerced to TEXT with the repo's SQLite
+              ;; coercion helper; a non-TEXT path therefore fails the '$'-prefix
+              ;; check and raises a JSON path error, exactly as SQLite does.
+              (if (= (length paths) 1)
+                  (let ((node (jp-eval-path root (jp-parse-path (sql-to-text (first paths))))))
+                    (if node (jp-node->sql node src) +sql-null+))
+                  (let ((parts nil))
+                    (dolist (p paths)
+                      (let ((node (jp-eval-path root (jp-parse-path (sql-to-text p)))))
+                        (push (if node (jp-node->json-text node src) "null") parts)))
+                    (let ((out "["))
+                      (do ((l (nreverse parts) (cdr l))
+                           (firstp t))
+                          ((null l) (concatenate 'string out "]"))
+                        (unless firstp (setq out (concatenate 'string out ",")))
+                        (setq out (concatenate 'string out (car l))
+                              firstp nil)))))))
         (asql-error (c) (error c))
         (error (e) (error 'sql-runtime-error
                           :message (format nil "json_extract(): ~A" e))))))
@@ -537,7 +617,10 @@ arguments propagate to NULL before any parsing."
          (make-jnode :kind :real :val v)
          (make-jnode :kind :null)))
     ((sql-blob-p v)
-     (error 'sql-runtime-error :message "JSON cannot hold BLOB values"))
+     (multiple-value-bind (node ok) (%json-decode-jsonb-opt v)
+       (if ok
+           node
+           (error 'sql-runtime-error :message "JSON cannot hold BLOB values"))))
     (t (make-jnode :kind :string :val (sql-to-text v)))))
 
 (defun %jnode-type-name (node)
@@ -556,37 +639,110 @@ arguments propagate to NULL before any parsing."
   (require-exact-args "json" args 1)
   (if (sql-null-p (first args))
       +sql-null+
-      (%json-render (json-parse-document (sql-to-text (first args))))))
+      (%json-render (%json-decode-doc-arg (first args)))))
+
+(defun %json-valid-rfc8259-p (arg)
+  "True when ARG is valid RFC 8259 JSON text (and not a valid JSONB blob,
+matching SQLite 3.53.1 json_valid(x, 1)).  Propagates SQL-UNSUPPORTED-ERROR."
+  (when (nth-value 1 (%json-decode-jsonb-opt arg))
+    (return-from %json-valid-rfc8259-p nil))
+  (handler-case
+      (let ((src (if (sql-blob-p arg)
+                     (utf8-to-string arg)
+                     (sql-to-text arg))))
+        (json-parse-document src)
+        t)
+    (sql-unsupported-error (c) (error c))
+    (error () nil)))
+
+(defun %json-valid-jsonb-superficial-p (arg)
+  "Superficial SQLite 3.53.1 JSONB check (flag 0x04): verifies ARG is a
+non-empty BLOB with valid top-level element type (0..12), exact encoded
+payload length, and zero-length payload for null/true/false (0..2).
+Does NOT recurse into container children (flag 0x08 does)."
+  (when (not (sql-blob-p arg))
+    (return-from %json-valid-jsonb-superficial-p nil))
+  (let ((len (length arg)))
+    (when (= len 0)
+      (return-from %json-valid-jsonb-superficial-p nil))
+    (let* ((hdr (aref arg 0))
+           (etype (logand hdr #x0f))
+           (sz-code (ash hdr -4)))
+      (when (> etype 12)
+        (return-from %json-valid-jsonb-superficial-p nil))
+      (let ((hdr-len 1)
+            (payload-len 0))
+        (cond
+          ((<= sz-code 11)
+           (setq hdr-len 1 payload-len sz-code))
+          ((= sz-code 12)
+           (when (< len 2) (return-from %json-valid-jsonb-superficial-p nil))
+           (setq hdr-len 2 payload-len (aref arg 1)))
+          ((= sz-code 13)
+           (when (< len 3) (return-from %json-valid-jsonb-superficial-p nil))
+           (setq hdr-len 3 payload-len (u16be-ref arg 1)))
+          ((= sz-code 14)
+           (when (< len 5) (return-from %json-valid-jsonb-superficial-p nil))
+           (setq hdr-len 5 payload-len (u32be-ref arg 1)))
+          (t
+           (when (< len 9) (return-from %json-valid-jsonb-superficial-p nil))
+           (setq hdr-len 9
+                 payload-len (logior (ash (u32be-ref arg 1) 32)
+                                     (u32be-ref arg 5)))))
+        (and (= (+ hdr-len payload-len) len)
+             (or (> etype 2) (= payload-len 0)))))))
 
 (defun fn-json-valid (args)
   (let ((n (length args)))
-    (unless (= n 1)
-      (if (= n 2)
-          (error 'sql-unsupported-error :message "json_valid() flags argument is not supported")
-          (wrong-arg-count "json_valid")))
-    (if (sql-null-p (first args))
+    (unless (or (= n 1) (= n 2))
+      (wrong-arg-count "json_valid"))
+    (if (or (sql-null-p (first args))
+            (and (= n 2) (sql-null-p (second args))))
         +sql-null+
-        (handler-case
-            (progn (json-parse-document (sql-to-text (first args))) 1)
-          (error () 0)))))
+        (let* ((arg (first args))
+               (flags (if (= n 2) (sql-to-integer (second args)) 1)))
+          (when (or (< flags 1) (> flags 15))
+            (error 'sql-runtime-error :code "22023"
+                   :message "FLAGS parameter to json_valid() must be between 1 and 15"))
+          (when (and (logtest flags 12) (not (fboundp 'jsonb-blob->jnode)))
+            (error 'sql-unsupported-error :code "0A000"
+                   :message "json_valid() JSONB flags require JSONB support"))
+          (let ((ok (or (and (logtest flags 4)
+                             (%json-valid-jsonb-superficial-p arg))
+                        (and (logtest flags 8)
+                             (nth-value 1 (%json-decode-jsonb-opt arg)))
+                        (and (logtest flags 1)
+                             (%json-valid-rfc8259-p arg)))))
+            (cond (ok 1)
+                  ((logtest flags 2)
+                   (error 'sql-unsupported-error :code "0A000"
+                          :message "json_valid() JSON5 flag (0x02) is not supported"))
+                  (t 0)))))))
 
 (defun fn-json-error-position (args)
   (require-exact-args "json_error_position" args 1)
-  (if (sql-null-p (first args))
-      +sql-null+
-      (let* ((s (sql-to-text (first args)))
-             (p (make-jparse :src s :pos 0 :len (length s))))
-        (jp-skip-ws p)
-        (when (>= (jparse-pos p) (jparse-len p))
-          (return-from fn-json-error-position 1))
-        (handler-case
-            (progn
-              (jp-parse-value p 0)
-              (jp-skip-ws p)
-              (if (< (jparse-pos p) (jparse-len p))
-                  (1+ (jparse-pos p))
-                  0))
-          (error () (1+ (min (jparse-pos p) (length s))))))))
+  (let ((arg (first args)))
+    (cond
+      ((sql-null-p arg) +sql-null+)
+      ((nth-value 1 (%json-decode-jsonb-opt arg)) 0)
+      (t
+       (let* ((s (if (sql-blob-p arg)
+                     (handler-case (utf8-to-string arg)
+                       (error () (return-from fn-json-error-position 1)))
+                     (sql-to-text arg)))
+              (p (make-jparse :src s :pos 0 :len (length s))))
+         (jp-skip-ws p)
+         (when (>= (jparse-pos p) (jparse-len p))
+           (return-from fn-json-error-position 1))
+         (handler-case
+             (progn
+               (jp-parse-value p 0)
+               (jp-skip-ws p)
+               (if (< (jparse-pos p) (jparse-len p))
+                   (1+ (jparse-pos p))
+                   0))
+           (sql-unsupported-error (c) (error c))
+           (error () (1+ (min (jparse-pos p) (length s))))))))))
 
 (defun fn-json-quote (args)
   (require-exact-args "json_quote" args 1)
@@ -617,7 +773,7 @@ arguments propagate to NULL before any parsing."
     (unless (or (= n 1) (= n 2)) (wrong-arg-count "json_type"))
     (if (builtin-null-arg-p args)
         +sql-null+
-        (let ((root (json-parse-document (sql-to-text (first args)))))
+        (let ((root (%json-decode-doc-arg (first args))))
           (if (= n 1)
               (%jnode-type-name root)
               (let ((node (jp-eval-path root (jp-parse-path (sql-to-text (second args))))))
@@ -628,7 +784,7 @@ arguments propagate to NULL before any parsing."
     (unless (or (= n 1) (= n 2)) (wrong-arg-count "json_array_length"))
     (if (builtin-null-arg-p args)
         +sql-null+
-        (let* ((root (json-parse-document (sql-to-text (first args))))
+        (let* ((root (%json-decode-doc-arg (first args)))
                (node (if (= n 1) root
                          (jp-eval-path root (jp-parse-path (sql-to-text (second args)))))))
           (cond ((null node) +sql-null+)
@@ -645,7 +801,7 @@ arguments propagate to NULL before any parsing."
     (unless (or (= n 1) (= n 2)) (wrong-arg-count "json_pretty"))
     (if (sql-null-p (first args))
         +sql-null+
-        (%json-render (json-parse-document (sql-to-text (first args)))
+        (%json-render (%json-decode-doc-arg (first args))
                       (if (= n 2) (%json-pretty-indent (second args)) "    ")))))
 
 (defun %json-mutate (node steps mode val)
@@ -717,7 +873,7 @@ arguments propagate to NULL before any parsing."
 (defun %fn-json-edit (name args mode)
   (require-min-args name args 1)
   (when (sql-null-p (first args)) (return-from %fn-json-edit +sql-null+))
-  (let* ((root (json-parse-document (sql-to-text (first args))))
+  (let* ((root (%json-decode-doc-arg (first args)))
          (pairs (rest args)))
     (when (oddp (length pairs))
       (error 'sql-runtime-error :code "42725"
@@ -737,7 +893,7 @@ arguments propagate to NULL before any parsing."
 (defun fn-json-remove (args)
   (require-min-args "json_remove" args 1)
   (when (sql-null-p (first args)) (return-from fn-json-remove +sql-null+))
-  (let ((root (json-parse-document (sql-to-text (first args)))))
+  (let ((root (%json-decode-doc-arg (first args))))
     (dolist (p (rest args))
       (when (sql-null-p p)
         (return-from fn-json-remove +sql-null+))
@@ -767,33 +923,32 @@ arguments propagate to NULL before any parsing."
   (require-exact-args "json_patch" args 2)
   (if (builtin-null-arg-p args)
       +sql-null+
-      (%json-render (%json-merge-patch (json-parse-document (sql-to-text (first args)))
-                                       (json-parse-document (sql-to-text (second args)))))))
+      (%json-render (%json-merge-patch (%json-decode-doc-arg (first args))
+                                       (%json-decode-doc-arg (second args))))))
 
 (defun fn-json-arrow (doc path unwrap-p)
   "SQLite -> (UNWRAP-P = NIL: JSON text) and ->> (UNWRAP-P = T: typed SQL value)."
   (when (or (sql-null-p doc) (sql-null-p path))
     (return-from fn-json-arrow +sql-null+))
-  (let* ((src (sql-to-text doc))
-         (pstr (sql-to-text path))
-         (root (json-parse-document src))
-         (steps (cond ((integerp path)
-                       (list (if (< path 0)
-                                 (cons :last (- path))
-                                 (cons :index path))))
-                      ((and (> (length pstr) 0) (char= (char pstr 0) #\$))
-                       (let ((parsed (jp-parse-path pstr)))
-                         (when (some (lambda (st)
-                                       (and (eq (car st) :index) (< (cdr st) 0)))
-                                     parsed)
-                           (error 'sql-runtime-error
-                                  :message (format nil "bad JSON path: '~A'" pstr)))
-                         parsed))
-                      (t (list (cons :key pstr)))))
-         (node (jp-eval-path root steps)))
-    (cond ((null node) +sql-null+)
-          (unwrap-p (jp-node->sql node src))
-          (t (jp-node->json-text node src)))))
+  (multiple-value-bind (root src) (%json-decode-doc-arg doc)
+    (let* ((pstr (sql-to-text path))
+           (steps (cond ((integerp path)
+                         (list (if (< path 0)
+                                   (cons :last (- path))
+                                   (cons :index path))))
+                        ((and (> (length pstr) 0) (char= (char pstr 0) #\$))
+                         (let ((parsed (jp-parse-path pstr)))
+                           (when (some (lambda (st)
+                                         (and (eq (car st) :index) (< (cdr st) 0)))
+                                       parsed)
+                             (error 'sql-runtime-error
+                                    :message (format nil "bad JSON path: '~A'" pstr)))
+                           parsed))
+                        (t (list (cons :key pstr)))))
+           (node (jp-eval-path root steps)))
+      (cond ((null node) +sql-null+)
+            (unwrap-p (jp-node->sql node src))
+            (t (jp-node->json-text node src))))))
 
 (defun %json-array-insert-at (node steps val path-str)
   "Insert VAL at STEPS in NODE per SQLite json_array_insert semantics.
@@ -866,7 +1021,7 @@ Returns (values NEW-NODE CHANGED-P)."
 (defun fn-json-array-insert (args)
   (require-min-args "json_array_insert" args 1)
   (when (sql-null-p (first args)) (return-from fn-json-array-insert +sql-null+))
-  (let* ((root (json-parse-document (sql-to-text (first args))))
+  (let* ((root (%json-decode-doc-arg (first args)))
          (pairs (rest args)))
     (when (oddp (length pairs))
       (error 'sql-runtime-error :code "42725"
