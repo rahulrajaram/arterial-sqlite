@@ -674,6 +674,8 @@ an empty or all-NULL frame = NULL)."
          (a1 (second argvecs))
          (cnt 0)
          (total +sql-null+)
+        (overflow nil)
+        (approx nil)
          (best +sql-null+)
          (parts nil))
     (do ((q s (1+ q)))
@@ -712,7 +714,25 @@ an empty or all-NULL frame = NULL)."
             (t                          ; sum / avg / total
              (let ((v (aref a0 ri)))
                (unless (sql-null-p v)
-                 (setq total (if (sql-null-p total) v (sql-arith :add total v)))
+                 (let ((n (sql-to-number v)))
+                   (cond
+                     ((integerp n)
+                      (cond
+                        ((sql-null-p total)
+                         (setq total n))
+                        ((and (not overflow) (not approx) (integerp total))
+                         (let ((s (+ total n)))
+                           (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
+                               (setq total s)
+                               (setq overflow t
+                                     total (float s 1.0d0)))))
+                        (t
+                         (setq total (+ (sql-to-float total) (float n 1.0d0))))))
+                     (t
+                      (setq approx t)
+                      (setq total (if (sql-null-p total)
+                                      (sql-to-float n)
+                                      (+ (sql-to-float total) (sql-to-float n)))))))
                  (incf cnt))))))))
     (cond
       ((string= nm "count") cnt)
@@ -724,7 +744,11 @@ an empty or all-NULL frame = NULL)."
       ((string= nm "total") (if (= cnt 0) 0.0d0 (sql-to-float total)))
       ((string= nm "avg")
        (if (= cnt 0) +sql-null+ (/ (sql-to-float total) (float cnt 1.0d0))))
-      (t total))))
+      (t
+       (when (and overflow (not approx))
+         (error 'sql-runtime-error :code "22003"
+                :message "integer overflow"))
+       total))))
 
 (defun window-lag-offset (node ecv i)
   "The non-negative integer offset of the LAG/LEAD call NODE at row I."

@@ -270,6 +270,8 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
        (let ((arg (first (func-expr-args node)))
              (coll (and distinct (expr-collation-name (first (func-expr-args node)) db groups)))
              (total +sql-null+)
+             (overflow nil)
+             (approx nil)
              (cnt 0)
              (seen (make-hash-table :test 'equal)))
          (dolist (r rows)
@@ -280,16 +282,36 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                (let ((k (if distinct (sql-collate-key v coll) nil)))
                  (when (or (not distinct) (not (nth-value 1 (gethash k seen))))
                    (when distinct (setf (gethash k seen) t))
-                   (setq total (if (sql-null-p total)
-                                   v
-                                   (sql-arith :add total v)))
+                   (let ((n (sql-to-number v)))
+                     (cond
+                       ((integerp n)
+                        (cond
+                          ((sql-null-p total)
+                           (setq total n))
+                          ((and (not overflow) (not approx) (integerp total))
+                           (let ((s (+ total n)))
+                             (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
+                                 (setq total s)
+                                 (setq overflow t
+                                       total (float s 1.0d0)))))
+                          (t
+                           (setq total (+ (sql-to-float total) (float n 1.0d0))))))
+                       (t
+                        (setq approx t)
+                        (setq total (if (sql-null-p total)
+                                        (sql-to-float n)
+                                        (+ (sql-to-float total) (sql-to-float n)))))))
                    (incf cnt))))))
          (cond ((string= nm "total") (if (= cnt 0) 0.0d0 (sql-to-float total)))
                ((string= nm "avg")
                 (if (= cnt 0)
                     +sql-null+
                     (/ (sql-to-float total) (float cnt 1.0d0))))
-               (t total))))
+               (t
+                (when (and overflow (not approx))
+                  (error 'sql-runtime-error :code "22003"
+                         :message "integer overflow"))
+                total))))
       ((or (string= nm "min") (string= nm "max"))
        (let ((arg (first (func-expr-args node)))
              (coll (expr-collation-name (first (func-expr-args node)) db groups))
@@ -2911,9 +2933,23 @@ single [start, end) binary search on the sorted bucket vector."
           (values (sorted-bucket-rows (first best-entry) (second best-entry) (third best-entry)) t)
           (values nil nil)))))
 
+(defun %op-temp-shadowed-p (db ref)
+  "T when table-ref REF names explicit schema \"temp\" or is shadowed by a TEMP table/view."
+  (when (table-ref-p ref)
+    (let ((schema (asql.sql::table-ref-schema ref))
+          (name (table-ref-name ref)))
+      (or (and schema (string-equal schema "temp"))
+          (and (or (null schema) (string= schema "") (string-equal schema "public"))
+               (let ((tt (asql-db-temp-tables db))
+                     (tv (asql-db-temp-views db)))
+                 (or (and tt (> (hash-table-count tt) 0) (gethash name tt))
+                     (and tv (> (hash-table-count tv) 0) (gethash name tv)))))))))
+
 (defun index-source (db ref where params)
   "An RSOURCE reading single-table REF through the value index, or NIL."
-  (when (and where (table-ref-p ref) (not (cte-lookup (table-ref-name ref))))
+  (when (and where (table-ref-p ref)
+             (not (%op-temp-shadowed-p db ref))
+             (not (cte-lookup (table-ref-name ref))))
     (let ((tbl (find-table db (db-qual-name (asql.sql::table-ref-schema ref)
                                             (table-ref-name ref)))))
       (when tbl
@@ -3038,7 +3074,7 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
 ;;; ORDER BY, LIMIT, complex select items -- silently falls back to the
 ;;; general path.
 
-(defstruct facc kind arg count total best)
+(defstruct facc kind arg count total best overflow approx)
 (defstruct jagg-plan ltable rtable lalias ralias lwidth rwidth key-left
   key-right accs outnames where)
 
@@ -3049,6 +3085,7 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
           (schema (asql.sql::table-ref-schema ref))
           (alias (or (table-ref-alias ref) (table-ref-name ref))))
       (when (and (db-schema-visible-p db schema)
+                 (not (%op-temp-shadowed-p db ref))
                  (null (cte-lookup name)))
         (let ((tbl (find-table db (db-qual-name schema name))))
           (when tbl (values tbl alias)))))))
@@ -3153,9 +3190,30 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
     (:sum
      (let ((v (eval-expr (facc-arg a) ec)))
        (unless (sql-null-p v)
-         (let ((total (facc-total a)))
-           (setf (facc-total a)
-                 (if (sql-null-p total) v (sql-arith :add total v)))))))
+         (let ((n (sql-to-number v))
+               (total (facc-total a)))
+           (cond
+             ((integerp n)
+              (cond
+                ((sql-null-p total)
+                 (setf (facc-total a) n))
+                ((and (not (facc-overflow a))
+                      (not (facc-approx a))
+                      (integerp total))
+                 (let ((s (+ total n)))
+                   (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
+                       (setf (facc-total a) s)
+                       (setf (facc-overflow a) t
+                             (facc-total a) (float s 1.0d0)))))
+                (t
+                 (setf (facc-total a)
+                       (+ (sql-to-float total) (float n 1.0d0))))))
+             (t
+              (setf (facc-approx a) t
+                    (facc-total a) (if (sql-null-p total)
+                                       (sql-to-float n)
+                                       (+ (sql-to-float total)
+                                          (sql-to-float n))))))))))
     (:min
      (let ((v (eval-expr (facc-arg a) ec)))
        (unless (sql-null-p v)
@@ -3218,7 +3276,11 @@ Returns (values COLUMN-NAMES ROWS T) when handled, or NIL to fall back."
           (dolist (a accs)
             (setf (aref vals i)
                   (case (facc-kind a)
-                    (:sum (facc-total a))
+                    (:sum
+                     (when (and (facc-overflow a) (not (facc-approx a)))
+                       (error 'sql-runtime-error :code "22003"
+                              :message "integer overflow"))
+                     (facc-total a))
                     (:min (facc-best a))
                     (:max (facc-best a))
                     (t (facc-count a))))
