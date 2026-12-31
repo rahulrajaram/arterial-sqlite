@@ -1790,10 +1790,82 @@ evaluated, so IIF(1,'a',no_such_col) does not resolve the untaken column."
 ;;;; Expression evaluation
 ;;;; ---------------------------------------------------------------------------
 
+(defun db-column-collation (db name table)
+  "Declared collation of column NAME (of TABLE when qualified) in DB, or NIL
+when it cannot be determined unambiguously."
+  (when db
+    (let ((found nil) (ambiguous nil) (count 0))
+      (maphash
+       (lambda (k tbl)
+         (declare (ignore k))
+         (let* ((tn (asql-table-name tbl))
+                (base (let ((dot (position #\. tn :from-end t)))
+                        (if dot (subseq tn (1+ dot)) tn))))
+           (when (or (null table) (string= base table) (string= tn table))
+             (let* ((cols (asql-table-columns tbl))
+                    (n (length cols)))
+               (dotimes (i n)
+                 (let ((c (aref cols i)))
+                   (when (string= (colinfo-name c) name)
+                     (incf count)
+                     (if (null found)
+                         (setq found (colinfo-collation c))
+                         (unless (string= found (colinfo-collation c))
+                           (setq ambiguous t))))))))))
+       (asql-db-tables db))
+      (if (or ambiguous (zerop count)) nil found))))
+
+(defun expr-collation-name (e db)
+  "The collation expression E uses: an explicit COLLATE, else the declared
+collation of the column it names, else BINARY."
+  (cond ((collate-expr-p e) (collate-expr-collation e))
+        ((col-expr-p e)
+         (or (db-column-collation db (col-expr-name e) (col-expr-table e)) "BINARY"))
+        (t "BINARY")))
+
+(defun expr-explicit-collation (e)
+  "The collation an explicit COLLATE node carries, or NIL."
+  (and (collate-expr-p e) (collate-expr-collation e)))
+
+(defun compare-collation (db left right)
+  "Collation of `LEFT <op> RIGHT': an explicit COLLATE wins (left first), then
+the declared collation of a named column, else BINARY."
+  (or (expr-explicit-collation left)
+      (expr-explicit-collation right)
+      (let ((lc (and (col-expr-p left)
+                     (db-column-collation db (col-expr-name left) (col-expr-table left))))
+            (rc (and (col-expr-p right)
+                     (db-column-collation db (col-expr-name right) (col-expr-table right)))))
+        (cond ((and lc (not (string= lc "BINARY"))) lc)
+              ((and rc (not (string= rc "BINARY"))) rc)
+              (t "BINARY")))))
+
+(defun nocase-join-p (on using db)
+  "True when a hash join under this ON / USING clause would compare a NOCASE
+collated column through a collation-blind hash key."
+  (or (and on
+           (let ((found nil))
+             (walk-expr (lambda (x)
+                          (when (and (col-expr-p x)
+                                     (not (string= (or (db-column-collation
+                                                        db (col-expr-name x)
+                                                        (col-expr-table x))
+                                                       "BINARY")
+                                                   "BINARY")))
+                            (setq found t)))
+                        on)
+             found))
+      (and using
+           (some (lambda (nm)
+                   (not (string= (or (db-column-collation db nm nil) "BINARY")
+                                 "BINARY")))
+                 using))))
+
 (defun eval-expr (e ec)
   (cond
     ((lit-expr-p e)
      (let ((v (lit-expr-value e))) (if (eq v :null) +sql-null+ v)))
+    ((collate-expr-p e) (eval-expr (collate-expr-arg e) ec))
     ((col-expr-p e)
      (multiple-value-bind (vals idx) (resolve-column ec (col-expr-table e) (col-expr-name e))
        (aref vals idx)))
@@ -1820,7 +1892,11 @@ evaluated, so IIF(1,'a',no_such_col) does not resolve the untaken column."
                 (r (eval-expr (binary-expr-right e) ec)))
             (cond ((eq op :concat) (sql-concat l r))
                   ((member op '(:add :sub :mul :div :mod)) (sql-arith op l r))
-                  ((member op '(:eq :ne :lt :le :gt :ge)) (sql-compare-op op l r))
+                  ((member op '(:eq :ne :lt :le :gt :ge))
+                   (sql-compare-op op l r
+                                   (compare-collation (ectx-db ec)
+                                                      (binary-expr-left e)
+                                                      (binary-expr-right e))))
                   (t (error 'sql-runtime-error
                             :message (format nil "unknown operator ~S" op)))))))))
     ((func-expr-p e)
@@ -1833,7 +1909,8 @@ evaluated, so IIF(1,'a',no_such_col) does not resolve the untaken column."
      (let* ((v (eval-expr (between-expr-arg e) ec))
             (lo (eval-expr (between-expr-low e) ec))
             (hi (eval-expr (between-expr-high e) ec))
-            (r (sql-and (sql-compare-op :ge v lo) (sql-compare-op :le v hi))))
+            (coll (compare-collation (ectx-db ec) (between-expr-arg e) (between-expr-low e)))
+            (r (sql-and (sql-compare-op :ge v lo coll) (sql-compare-op :le v hi coll))))
        (if (between-expr-not-p e) (sql-not r) r)))
     ((in-expr-p e) (eval-in e ec))
     ((like-expr-p e)
@@ -1911,7 +1988,9 @@ evaluated, so IIF(1,'a',no_such_col) does not resolve the untaken column."
             (let ((tv (eval-expr (car w) ec)))
               (when (and (not (sql-null-p ov))
                          (not (sql-null-p tv))
-                         (= 0 (sql-value-compare ov tv)))
+                         (= 0 (sql-value-compare
+                               ov tv
+                               (compare-collation (ectx-db ec) operand (car w)))))
                 (return-from eval-case (eval-expr (cdr w) ec)))))
           (if (case-expr-else e) (eval-expr (case-expr-else e) ec) +sql-null+))
         (progn
@@ -1922,11 +2001,12 @@ evaluated, so IIF(1,'a',no_such_col) does not resolve the untaken column."
           (if (case-expr-else e) (eval-expr (case-expr-else e) ec) +sql-null+)))))
 
 (defun eval-in (e ec)
-  (let ((v (eval-expr (in-expr-arg e) ec))
-        (notp (in-expr-not-p e))
-        (found nil)
-        (has-null nil)
-        (empty nil))
+  (let* ((v (eval-expr (in-expr-arg e) ec))
+         (notp (in-expr-not-p e))
+         (coll (expr-collation-name (in-expr-arg e) (ectx-db ec)))
+         (found nil)
+         (has-null nil)
+         (empty nil))
     (if (in-expr-query e)
         (let ((rows (nth-value 1 (exec-select (in-expr-query e) (ectx-db ec)
                                               (ectx-params ec) ec))))
@@ -1935,7 +2015,7 @@ evaluated, so IIF(1,'a',no_such_col) does not resolve the untaken column."
             (let ((rv (aref r 0)))
               (cond ((sql-null-p rv) (setq has-null t))
                     ((and (not (sql-null-p v))
-                          (= 0 (sql-value-compare v rv)))
+                          (= 0 (sql-value-compare v rv coll)))
                      (setq found t))))))
         (let ((items (in-expr-items e)))
           (when (null items) (setq empty t))
@@ -1943,7 +2023,7 @@ evaluated, so IIF(1,'a',no_such_col) does not resolve the untaken column."
             (let ((rv (eval-expr it ec)))
               (cond ((sql-null-p rv) (setq has-null t))
                     ((and (not (sql-null-p v))
-                          (= 0 (sql-value-compare v rv)))
+                          (= 0 (sql-value-compare v rv coll)))
                      (setq found t)))))))
     (cond
       (empty (if notp 1 0))
@@ -2396,6 +2476,9 @@ column order; an empty list means the join degenerates to a cross join."
                                           lwidth))
                   keys (car plan)
                   residual (cadr plan)))
+          ;; a NOCASE collated column would be compared through a collation-blind
+          ;; hash key, so such a join falls back to the nested-loop path
+          (when (and keys (nocase-join-p on using db)) (setq keys nil))
           (setq rows (if keys
                          ;; hash equi-join: bucket the right side, probe the left
                          (hash-join-rows lrows rrows keys residual groups
@@ -2477,23 +2560,25 @@ merged COALESCE value, at the position of its first copy (like SQLite)."
 (defun order-nulls-effective (dir nulls)
   (or nulls (if (eq dir :desc) :last :first)))
 
-(defun order-compare-values (a b dir nulls)
+(defun order-compare-values (a b dir nulls &optional coll)
   (let ((an (sql-null-p a))
         (bn (sql-null-p b)))
     (cond ((and an bn) 0)
           (an (if (eq (order-nulls-effective dir nulls) :first) -1 1))
           (bn (if (eq (order-nulls-effective dir nulls) :first) 1 -1))
-          (t (let ((c (sql-value-compare a b)))
+          (t (let ((c (sql-value-compare a b coll)))
                (if (eq dir :desc) (- c) c))))))
 
-(defun compare-key-lists (ka kb order-items)
+(defun compare-key-lists (ka kb order-items &optional colls)
   (do ((ia ka (cdr ia))
        (ib kb (cdr ib))
-       (oi order-items (cdr oi)))
+       (oi order-items (cdr oi))
+       (co colls (cdr co)))
       ((or (null oi) (null ia)) 0)
     (let ((c (order-compare-values (car ia) (car ib)
                                    (order-item-dir (car oi))
-                                   (order-item-nulls (car oi)))))
+                                   (order-item-nulls (car oi))
+                                   (car co))))
       (unless (= c 0) (return-from compare-key-lists c)))))
 
 (defun order-keys-for (rec outnames order-items db params outers)
@@ -2530,29 +2615,33 @@ Signals a loud error when the position is out of range (SQLite does too)."
                :message (format nil "ORDER BY term out of range: ~D" n)))
       (1- n))))
 
-(defun sort-pairs-by-keys (pairs order-items)
+(defun sort-pairs-by-keys (pairs order-items &optional colls)
   "Stable sort of (ROW . KEYS) PAIRS by KEYS under ORDER-ITEMS."
   (stable-sort pairs
                (lambda (x y)
-                 (< (compare-key-lists (cdr x) (cdr y) order-items) 0))))
+                 (< (compare-key-lists (cdr x) (cdr y) order-items colls) 0))))
 
 (defun sort-records (records outnames order-items db params outers)
-  (let ((pairs nil))
+  (let ((pairs nil)
+        (colls (mapcar (lambda (oi) (expr-collation-name (order-item-expr oi) db))
+                       order-items)))
     (dolist (r records)
       (push (cons r (order-keys-for r outnames order-items db params outers)) pairs))
     (let ((out nil))
-      (dolist (p (sort-pairs-by-keys (nreverse pairs) order-items) (nreverse out))
+      (dolist (p (sort-pairs-by-keys (nreverse pairs) order-items colls) (nreverse out))
         (push (car p) out)))))
 
 (defun sort-value-rows (rows outnames order-items db params outers)
   "Sort plain row vectors (compound-select output) with the ORDER BY machinery.
 Rows have no underlying scan, so only output columns are visible."
-  (let ((pairs nil))
+  (let ((pairs nil)
+        (colls (mapcar (lambda (oi) (expr-collation-name (order-item-expr oi) db))
+                       order-items)))
     (dolist (r rows)
       (push (cons r (order-key-values r outnames nil nil order-items db params outers))
             pairs))
     (let ((out nil))
-      (dolist (p (sort-pairs-by-keys (nreverse pairs) order-items) (nreverse out))
+      (dolist (p (sort-pairs-by-keys (nreverse pairs) order-items colls) (nreverse out))
         (push (car p) out)))))
 
 (defun apply-limit-offset (records limit offset db params outers)
@@ -3189,7 +3278,10 @@ has no usable sorted index (the caller then falls back to a sequential scan)."
       ;; --- one comparison against a constant -------------------------------
       (when (binary-expr-p c)
         (let ((hit (index-cmp-hit c cnames alias)))
-          (when hit
+          (when (and hit
+                     (string= (colinfo-collation
+                               (aref (asql-table-columns tbl) (first hit)))
+                              "BINARY"))
             (let ((v (index-const-value (third hit) db params)))
               ;; a constant that cannot be evaluated here falls back to the scan
               (when (eq v :asql-index-bail)
@@ -3204,7 +3296,10 @@ has no usable sorted index (the caller then falls back to a sequential scan)."
       ;; --- col BETWEEN low AND high ----------------------------------------
       (when (between-expr-p c)
         (multiple-value-bind (colidx lo hi) (index-between-hit c cnames alias)
-          (when colidx
+          (when (and colidx
+                     (string= (colinfo-collation
+                               (aref (asql-table-columns tbl) colidx))
+                              "BINARY"))
             (let ((lv (index-const-value lo db params))
                   (hv (index-const-value hi db params)))
               (when (or (eq lv :asql-index-bail) (eq hv :asql-index-bail))
@@ -3803,7 +3898,10 @@ Returns (values COLUMN-NAMES ROWS)."
                 (dolist (r rows)
                   (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
                                         :db db :params params))
-                         (key (mapcar (lambda (e) (sql-value-key (eval-expr e ec))) group-by)))
+                         (key (mapcar (lambda (e)
+                                        (sql-collate-key (eval-expr e ec)
+                                                         (expr-collation-name e db)))
+                                      group-by)))
                     (let ((b (gethash key tbl)))
                       (if b
                           (push r (gbucket-rows b))
@@ -3875,9 +3973,15 @@ Returns (values COLUMN-NAMES ROWS)."
     ;; ---- DISTINCT ----------------------------------------------------------
     (when (stmt-select-distinct stmt)
       (let ((seen (make-hash-table :test 'equal))
+            (colls (mapcar (lambda (p) (expr-collation-name (car p) db)) proj))
             (acc nil))
         (dolist (rec records)
-          (let ((key (vec-map-to-list #'sql-value-key (orow-values rec))))
+          (let* ((vals (orow-values rec))
+                 (n (length vals))
+                 (key nil))
+            (dotimes (i n)
+              (push (sql-collate-key (aref vals i) (nth i colls)) key))
+            (setq key (nreverse key))
             (unless (nth-value 1 (gethash key seen))
               (setf (gethash key seen) t)
               (push rec acc))))

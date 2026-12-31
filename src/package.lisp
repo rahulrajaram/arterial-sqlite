@@ -77,6 +77,8 @@
    #:exists-expr-query #:exists-expr-not-p
    #:subquery-expr #:make-subquery-expr #:subquery-expr-p #:subquery-expr-query
    #:param-expr #:make-param-expr #:param-expr-p #:param-expr-index
+   #:collate-expr #:make-collate-expr #:collate-expr-p
+   #:collate-expr-arg #:collate-expr-collation
    #:expr-node-p #:expr-subexprs #:walk-expr
    #:make-and-expr #:make-and-list #:conjuncts
    ;; clauses / refs
@@ -95,6 +97,8 @@
    #:col-def-name #:col-def-type #:col-def-not-null
    #:col-def-primary-key #:col-def-unique #:col-def-default
    #:col-def-checks #:col-def-references
+   #:fk-def #:make-fk-def #:fk-def-p #:fk-def-parent #:fk-def-cols
+   #:fk-def-on-delete #:fk-def-deferrable #:fk-def-initially-deferred
    ;; statements
    #:stmt-node-p
    #:stmt-select #:make-stmt-select #:stmt-select-p
@@ -135,6 +139,8 @@
    #:stmt-create-index #:make-stmt-create-index #:stmt-create-index-p
    #:stmt-create-index-name #:stmt-create-index-table #:stmt-create-index-columns
    #:stmt-create-index-unique #:stmt-create-index-if-not-exists
+   #:stmt-create-index-key-exprs #:stmt-create-index-key-colls
+   #:stmt-create-index-key-texts
    #:stmt-drop-index #:make-stmt-drop-index #:stmt-drop-index-p
    #:stmt-drop-index-name #:stmt-drop-index-if-exists
    #:stmt-begin #:make-stmt-begin #:stmt-begin-p
