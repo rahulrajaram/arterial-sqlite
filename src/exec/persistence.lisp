@@ -690,15 +690,22 @@ Sorts ENTRIES in place (caller supplies a fresh list) and returns
             (incf i))
           (setf (hs-cell-idx snap) ht)))))
 
-(defun %single-pass-cell-indices (snap cells)
+(defun %single-pass-cell-indices (snap cells &optional alist-p)
   "Resolve row indices for CELLS in a single walk of SNAP's row list without
-building a full N-entry EQ hash table.  Returns an EQ hash table cell -> index."
+building a full N-entry EQ hash table.  When ALIST-P is true, each element of
+CELLS is a (table-name . row-cons) entry.  Returns an EQ hash table cell -> index."
   (let ((want (make-hash-table :test 'eq))
         (remaining 0))
-    (dolist (c cells)
-      (unless (gethash c want)
-        (setf (gethash c want) -1)
-        (incf remaining)))
+    (if alist-p
+        (dolist (e cells)
+          (let ((c (cdr e)))
+            (unless (gethash c want)
+              (setf (gethash c want) -1)
+              (incf remaining))))
+        (dolist (c cells)
+          (unless (gethash c want)
+            (setf (gethash c want) -1)
+            (incf remaining))))
     (let ((i 0))
       (do ((node (hs-rows-head snap) (cdr node)))
           ((or (null node) (zerop remaining)))
@@ -859,9 +866,7 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                                     (%ensure-heap-snap-cell-idx snap))
                                    (t
                                     (setf (hs-cell-idx snap) :deferred)
-                                    (let ((cells nil))
-                                      (dolist (e dirty-rows) (push (cdr e) cells))
-                                      (%single-pass-cell-indices snap cells)))))
+                                    (%single-pass-cell-indices snap dirty-rows t))))
                        (tm (asql-db-txm db))
                        (wal (asql-db-wal db))
                        (tab (asql.storage::pg-staging pager))
