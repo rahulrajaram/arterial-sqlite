@@ -546,12 +546,18 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
 
 (defun exec-insert (db stmt params)
   (let* ((name (stmt-insert-table stmt))
-         (tbl (require-table db name))
-         (stmt-cols (stmt-insert-columns stmt))
-         (or-clause (stmt-insert-or-clause stmt))
-         (upsert-action (stmt-insert-upsert-action stmt))
-         (returning (stmt-insert-returning stmt))
-         (idxs (resolve-insert-columns tbl stmt-cols)))
+         (tbl (or (find-table-for-query db name) (find-table db name))))
+    (unless tbl
+      (multiple-value-bind (schema base) (db-schema-qualifier name)
+        (let ((view (db-lookup-view db schema base)))
+          (when view
+            (return-from exec-insert (exec-insert-view-instead-of db stmt params view))))))
+    (let* ((tbl (or tbl (require-table db name)))
+           (stmt-cols (stmt-insert-columns stmt))
+           (or-clause (stmt-insert-or-clause stmt))
+           (upsert-action (stmt-insert-upsert-action stmt))
+           (returning (stmt-insert-returning stmt))
+           (idxs (resolve-insert-columns tbl stmt-cols)))
     (validate-insert-values-arity stmt (length idxs))
     (let ((is-fts-p (gethash (asql-table-name tbl) (db-fts-tables db)))
           (triggered-p (and (member or-clause '(nil :abort))
@@ -600,6 +606,8 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                       (insert-append-rows-fast tbl new-rows db params))))
               (unless idx
                 (insert-append-rows-fast tbl new-rows db params))
+              (when (fboundp 'sort-without-rowid-rows)
+                (funcall 'sort-without-rowid-rows tbl))
               (%record-inserted-rowid db tbl (first (last new-rows)) (length new-rows))))
           (when (and new-rows (not (table-temp-p db tbl)))
             (db-mark-table-dirty db name))
@@ -611,7 +619,7 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                   (make-exec-result :columns rcnames :rows rrows :command-p t
                                     :tag (format nil "INSERT 0 ~D" (length new-rows)))))
               (make-exec-result :command-p t
-                                :tag (format nil "INSERT 0 ~D" (length new-rows)))))))))
+                                :tag (format nil "INSERT 0 ~D" (length new-rows))))))))))
 
 (defun %reindex-owner-info (db ih tname)
   "Resolve index hash IH and table TNAME to (values SCHEMA-KIND SCHEMA-NAME TBL)."
@@ -2202,6 +2210,10 @@ referenced by a constraint, generated column, index, trigger, or view."
       (when (colinfo-fks c)
         (error 'sql-unsupported-error
                :message (format nil "cannot drop column ~S: it carries a FOREIGN KEY" cname))))
+    (dolist (tfk (asql-table-foreign-keys tbl))
+      (when (member cname (first tfk) :test #'string=)
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: it carries a FOREIGN KEY" cname))))
     (dotimes (i n)
       (unless (= i pos)
         (let ((ge (colinfo-generated-expr (aref cols i))))
@@ -2220,14 +2232,19 @@ referenced by a constraint, generated column, index, trigger, or view."
                :message (format nil "cannot drop column ~S: a CHECK constraint refers to it"
                                 cname))))
     (dolist (spec (fk-child-specs-referencing db tname))
-      (let ((pcol (fk-parent-col-name db (third spec))))
-        (when (and pcol (string= pcol cname))
+      (let* ((pcols (fk-parent-col-names db (third spec)))
+             (ctbl (first spec))
+             (cidx (second spec))
+             (cname-desc (if (listp cidx)
+                             (format nil "(~{~A~^, ~})"
+                                     (mapcar (lambda (i)
+                                               (colinfo-name (aref (asql-table-columns ctbl) i)))
+                                             cidx))
+                             (colinfo-name (aref (asql-table-columns ctbl) cidx)))))
+        (when (and pcols (member cname pcols :test #'string=))
           (error 'sql-unsupported-error
                  :message (format nil "cannot drop column ~S: FOREIGN KEY ~A.~A references it"
-                                  cname
-                                  (asql-table-name (first spec))
-                                  (colinfo-name (aref (asql-table-columns (first spec))
-                                                      (second spec))))))))
+                                  cname (asql-table-name ctbl) cname-desc)))))
     (let ((inames nil))
       (dolist (ix (table-indexes db tbl))
         (when (or (member cname (asql-index-columns ix) :test #'string=)

@@ -169,8 +169,8 @@
 (defstruct stmt-create-table name columns if-not-exists
   ;; table-level CHECK constraint expressions
   (checks nil)
-  ;; table-level FOREIGN KEY (cols) REFERENCES parent(pcols) specs, each
-  ;; (child-column-names parent-table parent-column-names)
+  ;; table-level composite FOREIGN KEY (cols) REFERENCES parent(pcols) specs,
+  ;; each (child-column-names fk-def)
   (foreign-keys nil)
   ;; T for CREATE TEMP / TEMPORARY TABLE (per-connection, never persisted)
   (temp nil)

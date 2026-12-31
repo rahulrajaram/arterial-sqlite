@@ -259,7 +259,7 @@ Returns T if any :INSTEAD-OF trigger existed for (VIEW-NAME, EVENT), else NIL."
       (return-from exec-instead-of-triggers t))
     (let ((matching (collect-triggers db vkey event :instead-of set-cols)))
       (unless matching
-        (return-from exec-instead-of-triggers t))
+        (return-from exec-instead-of-triggers nil))
       (let* ((vw (%trigger-lookup-view db view-name))
              (col-list (when vw (prepare-view-cols db vw)))
              (cnames (when col-list (list-to-vec col-list)))
@@ -288,7 +288,7 @@ Returns T if any :INSTEAD-OF trigger existed for (VIEW-NAME, EVENT), else NIL."
                      (fire-one-trigger db tr old-v new-v params cnames)
                    (trigger-ignore () (setq ignored t)))
                  (when ignored
-                   (return-from exec-instead-of-triggers t)))))))))
+                   (return-from exec-instead-of-triggers nil)))))))))
     t))
 
 (defun fire-trigger-phase (db table timing event set-cols params old-row new-row)
@@ -994,8 +994,7 @@ per inserted row with autoincrement values already assigned."
                (fire-trigger-phase db tkey :after :update setcols params
                                    r newrow)))))
        (when (> count 0)
-         #| Wave-7 merge: pass :update once p1-w7-exec-core extends fk-enforce-parent-change with (&optional params (event :delete)). |#
-         (fk-enforce-parent-change db tname orig (asql-table-rows tbl) params)
+         (fk-enforce-parent-change db tname orig (asql-table-rows tbl) params :update)
          (when (fboundp 'sort-without-rowid-rows)
            (funcall 'sort-without-rowid-rows tbl))
          (db-mark-table-dirty db tname))
