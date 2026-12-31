@@ -20,16 +20,20 @@
 
 (defun %heap-init-page (pager pid prev)
   (let ((f (pager-pin-frame pager pid)))
-    (page-init (bframe-data f) +pt-heap+)
-    (page-set-extra (bframe-data f) prev)
-    (setf (bframe-dirty f) t)
-    (pager-unpin-frame pager f))
+    (unwind-protect
+         (let ((buf (bframe-data f)))
+           (page-init buf +pt-heap+)
+           (page-set-extra buf prev)
+           (setf (bframe-dirty f) t))
+      (pager-unpin-frame pager f)))
   pid)
 
 (defun heap-create (pager)
   "Allocate a brand new (empty) heap."
-  (let ((pid (pager-allocate-page pager)))
-    (%heap-init-page pager pid 0)
+  (multiple-value-bind (f pid) (%pager-alloc-and-pin pager +pt-heap+)
+    (unwind-protect
+         (page-set-extra (bframe-data f) 0)
+      (pager-unpin-frame pager f))
     (make-heap :pager pager :first-page pid :last-page pid)))
 
 (defun heap-open (pager first-page last-page)
@@ -39,15 +43,20 @@
              :last-page (if (and last-page (> last-page 0)) last-page 0)))
 
 (defun %heap-append-page (heap last-pid)
-  (let* ((pager (heap-pager heap))
-         (new (pager-allocate-page pager))
-         (f (pager-pin-frame pager last-pid)))
-    (page-set-next (bframe-data f) new)
-    (setf (bframe-dirty f) t)
-    (pager-unpin-frame pager f)
-    (%heap-init-page pager new last-pid)
-    (setf (heap-last-page heap) new)
-    new))
+  (let ((pager (heap-pager heap)))
+    (multiple-value-bind (nf new) (%pager-alloc-and-pin pager +pt-heap+)
+      (unwind-protect
+           (progn
+             (page-set-extra (bframe-data nf) last-pid)
+             (let ((f (pager-pin-frame pager last-pid)))
+               (unwind-protect
+                    (progn
+                      (page-set-next (bframe-data f) new)
+                      (setf (bframe-dirty f) t))
+                 (pager-unpin-frame pager f))))
+        (pager-unpin-frame pager nf))
+      (setf (heap-last-page heap) new)
+      new)))
 
 (defun heap-insert (heap values)
   "Append VALUES to HEAP and return its row id."
@@ -65,16 +74,16 @@
     (let ((pid (heap-last-page heap)))
       (loop
         (let* ((f (pager-pin-frame pager pid))
-               (buf (bframe-data f))
-               (slot (page-insert-cell buf bytes len)))
+               (slot nil))
+          (unwind-protect
+               (let ((buf (bframe-data f)))
+                 (setq slot (page-insert-cell buf bytes len))
+                 (when slot
+                   (setf (bframe-dirty f) t)))
+            (pager-unpin-frame pager f))
           (if slot
-              (progn
-                (setf (bframe-dirty f) t)
-                (pager-unpin-frame pager f)
-                (return-from heap-insert (make-rowid pid slot)))
-              (progn
-                (pager-unpin-frame pager f)
-                (setq pid (%heap-append-page heap pid)))))))))
+              (return-from heap-insert (make-rowid pid slot))
+              (setq pid (%heap-append-page heap pid))))))))
 
 (defun heap-get (heap rowid)
   "The value vector stored at ROWID, or NIL when the slot is dead."
@@ -103,14 +112,17 @@
       (error 'sql-runtime-error
              :message (format nil "row of ~D bytes does not fit a ~D byte page"
                               len +page-size+)))
-    (let ((f (pager-pin-frame pager pid)))
-      (let ((ok (page-replace-cell (bframe-data f) slot bytes len)))
-        (when ok (setf (bframe-dirty f) t))
-        (pager-unpin-frame pager f)
-        (if ok
-            rowid
-            (progn (heap-delete heap rowid)
-                   (heap-insert heap values)))))))
+    (let ((f (pager-pin-frame pager pid))
+          (ok nil))
+      (unwind-protect
+           (progn
+             (setq ok (page-replace-cell (bframe-data f) slot bytes len))
+             (when ok (setf (bframe-dirty f) t)))
+        (pager-unpin-frame pager f))
+      (if ok
+          rowid
+          (progn (heap-delete heap rowid)
+                 (heap-insert heap values))))))
 
 (defun heap-delete (heap rowid)
   "Mark ROWID's slot dead."
@@ -119,9 +131,11 @@
          (slot (rowid-slot rowid)))
     (unless (or (<= pid 0) (>= pid (pg-n-pages pager)))
       (let ((f (pager-pin-frame pager pid)))
-        (page-delete-cell (bframe-data f) slot)
-        (setf (bframe-dirty f) t)
-        (pager-unpin-frame pager f)))
+        (unwind-protect
+             (progn
+               (page-delete-cell (bframe-data f) slot)
+               (setf (bframe-dirty f) t))
+          (pager-unpin-frame pager f))))
     t))
 
 (defun heap-scan-with-rowids (heap)
@@ -136,15 +150,17 @@
                    (next 0))
                (unwind-protect
                     (let* ((buf (bframe-data f))
-                           (n (page-nslots buf)))
+                           (n (page-nslots buf))
+                           (soff +page-header-size+))
                       (setq next (page-next buf))
                       (dotimes (i n)
-                        (let ((len (page-slot-length buf i)))
+                        (let ((len (u16le-ref buf (+ soff 2))))
                           (when (> len 0)
-                            (let ((off (page-slot-offset buf i)))
+                            (let ((off (u16le-ref buf soff)))
                               (push (cons (make-rowid pid i)
                                           (decode-tuple buf off (+ off len)))
-                                    out))))))
+                                    out))))
+                        (incf soff +slot-size+)))
                  (pager-unpin-frame pager f))
                (setq pid next)))
     (nreverse out)))
@@ -155,46 +171,76 @@
     (dolist (e (heap-scan-with-rowids heap) (nreverse out))
       (push (cdr e) out))))
 
+(defun %row-encoded-length (row)
+  "Exact encoded tuple byte length for vector or list ROW."
+  (let ((total 0))
+    (if (vectorp row)
+        (dotimes (i (length row) total)
+          (incf total (%value-encoded-length (aref row i))))
+        (dolist (v row total)
+          (incf total (%value-encoded-length v))))))
+
+(defun %encode-row-into (buf pos row)
+  "Encode vector or list ROW directly into BUF at POS; returns end offset."
+  (if (vectorp row)
+      (dotimes (i (length row) pos)
+        (setq pos (%put-value buf pos (aref row i))))
+      (dolist (v row pos)
+        (setq pos (%put-value buf pos v)))))
+
 (defun heap-build (pager rows)
-  "Build a fresh heap holding ROWS; returns (values heap row-ids)."
-  (let ((h (heap-create pager))
-        (ids nil)
-        (max-cell (- +page-size+ +page-header-size+)))
-    (when (null rows)
-      (return-from heap-build (values h nil)))
-    (let* ((pid (heap-last-page h))
-           (f (pager-pin-frame pager pid))
-           (buf (bframe-data f))
-           (dirty nil))
-      (unwind-protect
-           (dolist (r rows)
-             (let* ((bytes (encode-tuple r))
-                    (len (length bytes)))
-               (when (> (+ len +slot-size+) max-cell)
-                 (error 'sql-runtime-error
-                        :message (format nil "row of ~D bytes does not fit a ~D byte page"
-                                         len +page-size+)))
-               (let ((slot (page-insert-cell buf bytes len)))
-                 (unless slot
-                   (when dirty
-                     (setf (bframe-dirty f) t)
-                     (setq dirty nil))
-                   (pager-unpin-frame pager f)
-                   (setq f nil)
-                   (setq pid (%heap-append-page h pid))
-                   (setq f (pager-pin-frame pager pid)
-                         buf (bframe-data f))
-                   (setq slot (page-insert-cell buf bytes len))
-                   (unless slot
-                     (error 'sql-runtime-error
-                            :message (format nil "row of ~D bytes does not fit a ~D byte page"
-                                             len +page-size+))))
-                 (setq dirty t)
-                 (push (make-rowid pid slot) ids))))
-        (when f
-          (when dirty (setf (bframe-dirty f) t))
-          (pager-unpin-frame pager f))))
-    (values h (nreverse ids))))
+  "Build a fresh heap holding ROWS; returns (values heap row-ids).
+Encodes tuples straight into pinned page buffers without per-row scratch vectors
+or per-row header updates."
+  (multiple-value-bind (f pid) (%pager-alloc-and-pin pager +pt-heap+)
+    (let* ((h (make-heap :pager pager :first-page pid :last-page pid))
+           (ids nil)
+           (max-cell (- +page-size+ +page-header-size+)))
+      (when (null rows)
+        (pager-unpin-frame pager f)
+        (return-from heap-build (values h nil)))
+      (let ((buf (bframe-data f))
+            (nslots 0)
+            (free-start +page-header-size+)
+            (free-end +page-size+))
+        (unwind-protect
+             (dolist (r rows)
+               (let* ((len (%row-encoded-length r))
+                      (need (+ +slot-size+ len)))
+                 (when (> need max-cell)
+                   (error 'sql-runtime-error
+                          :message (format nil "row of ~D bytes does not fit a ~D byte page"
+                                           len +page-size+)))
+                 (when (> need (- free-end free-start))
+                   ;; Flush current page header, allocate & link next page, switch in place.
+                   (page-set-nslots buf nslots)
+                   (page-set-free-start buf free-start)
+                   (page-set-free-end buf free-end)
+                   (multiple-value-bind (nf npid) (%pager-alloc-and-pin pager +pt-heap+)
+                     (let ((nbuf (bframe-data nf)))
+                       (page-set-next buf npid)
+                       (page-set-extra nbuf pid)
+                       (setf (bframe-dirty f) t)
+                       (pager-unpin-frame pager f)
+                       (setf (heap-last-page h) npid)
+                       (setq f nf pid npid buf nbuf
+                             nslots 0
+                             free-start +page-header-size+
+                             free-end +page-size+))))
+                 (let ((end (- free-end len)))
+                   (%encode-row-into buf end r)
+                   (page-set-slot buf nslots end len)
+                   (push (make-rowid pid nslots) ids)
+                   (incf nslots)
+                   (setq free-end end)
+                   (incf free-start +slot-size+))))
+          (when f
+            (page-set-nslots buf nslots)
+            (page-set-free-start buf free-start)
+            (page-set-free-end buf free-end)
+            (setf (bframe-dirty f) t)
+            (pager-unpin-frame pager f))))
+      (values h (nreverse ids)))))
 
 (defun heap-free-chain (pager first-page)
   "Recycle every page of the chain that starts at FIRST-PAGE (heap or catalog)
@@ -204,9 +250,11 @@ onto PAGER's free list.  Returns the number of pages released."
         (pids nil))
     (loop while (and pid (> pid 0) (< pid (pg-n-pages pager)) (< guard 1000000))
           do (incf guard)
-             (let* ((f (pager-pin-frame pager pid))
-                    (next (page-next (bframe-data f))))
-               (pager-unpin-frame pager f)
+             (let ((f (pager-pin-frame pager pid))
+                   (next 0))
+               (unwind-protect
+                    (setq next (page-next (bframe-data f)))
+                 (pager-unpin-frame pager f))
                (push pid pids)
                (setq pid next)))
     ;; collect the whole chain before releasing anything: freeing a page
@@ -320,9 +368,9 @@ onto PAGER's free list.  Returns the number of pages released."
       (let ((keys (getf ix :key-exprs)))
         (%cat-u32 out (length keys))
         (dolist (s keys) (%cat-str out s))))
-    (let ((res (make-octet-vec (length out))))
-      (dotimes (i (length out) res)
-        (setf (aref res i) (aref out i))))))
+    (let* ((n (length out))
+           (res (make-octet-vec n)))
+      (%copy-octets res 0 out 0 n))))
 
 (defun catalog-decode (bytes)
   "Decode an octet vector produced by CATALOG-ENCODE back into a plist."
@@ -411,16 +459,14 @@ onto PAGER's free list.  Returns the number of pages released."
          (pids nil)
          (pos 0))
     (dotimes (i nchunks)
-      (let* ((pid (pager-allocate-page pager))
-             (f (pager-pin-frame pager pid))
-             (buf (bframe-data f))
-             (chunk (max 0 (min +catalog-chunk+ (- len pos)))))
-        (page-init buf +pt-catalog+)
-        (when (> chunk 0)
-          (replace buf bytes :start1 +page-header-size+ :start2 pos :end2 (+ pos chunk)))
-        (setf (bframe-dirty f) t)
-        (pager-unpin-frame pager f)
-        (incf pos chunk)
+      (multiple-value-bind (f pid) (%pager-alloc-and-pin pager +pt-catalog+)
+        (unwind-protect
+             (let ((buf (bframe-data f))
+                   (chunk (max 0 (min +catalog-chunk+ (- len pos)))))
+               (when (> chunk 0)
+                 (%copy-octets buf +page-header-size+ bytes pos chunk))
+               (incf pos chunk))
+          (pager-unpin-frame pager f))
         (push pid pids)))
     (let ((chain (nreverse pids)))
       (do ((c chain (cdr c)))
@@ -428,9 +474,11 @@ onto PAGER's free list.  Returns the number of pages released."
         (let ((pid (car c))
               (next (if (cdr c) (cadr c) 0)))
           (let ((f (pager-pin-frame pager pid)))
-            (page-set-next (bframe-data f) next)
-            (setf (bframe-dirty f) t)
-            (pager-unpin-frame pager f))))
+            (unwind-protect
+                 (progn
+                   (page-set-next (bframe-data f) next)
+                   (setf (bframe-dirty f) t))
+              (pager-unpin-frame pager f)))))
       (setf (pg-catalog-root pager) (car chain))
       (car chain))))
 
@@ -443,18 +491,20 @@ onto PAGER's free list.  Returns the number of pages released."
         (guard 0))
     (loop while (and pid (> pid 0) (< guard 100000))
           do (incf guard)
-             (let* ((f (pager-pin-frame pager pid))
-                    (buf (bframe-data f))
-                    (next (page-next buf))
-                    (copy (make-octet-vec +catalog-chunk+)))
-               (replace copy buf :start1 0 :start2 +page-header-size+ :end2 +page-size+)
-               (pager-unpin-frame pager f)
+             (let ((f (pager-pin-frame pager pid))
+                   (next 0)
+                   (copy (make-octet-vec +catalog-chunk+)))
+               (unwind-protect
+                    (let ((buf (bframe-data f)))
+                      (setq next (page-next buf))
+                      (%copy-octets copy 0 buf +page-header-size+ +catalog-chunk+))
+                 (pager-unpin-frame pager f))
                (push copy chunks)
                (setq pid next)))
     (let* ((list (nreverse chunks))
            (all (make-octet-vec (* (length list) +catalog-chunk+)))
            (off 0))
       (dolist (c list)
-        (replace all c :start1 off)
+        (%copy-octets all off c 0 (length c))
         (incf off (length c)))
       (catalog-decode all))))
