@@ -769,79 +769,85 @@ only the modified heap page(s) directly without rebuilding the table or catalog.
           (new-roots (make-hash-table :test 'equal))
           (rowids (make-hash-table :test 'equal))
           (rebuild (make-hash-table :test 'equal))
-          (built-snaps nil))
-      ;; a table needs a fresh heap when its rows changed, when it has no page
-      ;; mapping yet, or when one of its indexes needs a rebuild anyway
-      (dolist (iname inames)
-        (let ((ix (gethash iname (asql-db-indexes db))))
-          (when (or (gethash iname dirty-indexes)
-                    (null (gethash iname roots)))
-            (setf (gethash (asql-index-table ix) rebuild) t))))
-      (dolist (name names)
-        (when (or (gethash name dirty-tables)
-                  (null (gethash name layout)))
-          (setf (gethash name rebuild) t)))
-      ;; 1. heaps: rebuild the dirty ones, re-attach the rest
-      (dolist (name names)
-        (let* ((tbl (gethash name (asql-db-tables db)))
-               (old (gethash name layout)))
-          (if (gethash name rebuild)
-              (progn
-                (when old
-                  (asql.storage::heap-free-chain pager (car old)))
-                (multiple-value-bind (first-pid last-pid ids snap)
-                    (%fast-heap-build pager (asql-table-rows tbl) t)
-                  (let ((pair (cons first-pid last-pid)))
-                    (setf (gethash name new-heaps) pair
-                          (gethash name rowids) ids)
-                    (when snap
-                      (setf (hs-layout snap) pair)
-                      (push (cons name snap) built-snaps)))))
-              (setf (gethash name new-heaps) old))))
-      ;; 2. indexes: rebuild those over a rebuilt table, reuse every other root
-      (dolist (iname inames)
-        (let* ((ix (gethash iname (asql-db-indexes db)))
-               (tname (asql-index-table ix))
-               (tbl (find-table db tname)))
-          (if (or (gethash tname rebuild)
-                  (gethash iname dirty-indexes))
-              (multiple-value-bind (entries all-int1)
-                  (if (and tbl (null (asql-index-key-exprs ix)))
-                      (%fast-index-entries-for ix tbl (gethash tname rowids))
-                      (values nil nil))
-                (let ((old-root (gethash iname roots)))
-                  (when old-root
-                    (asql.storage::btree-free-tree pager old-root))
-                  (multiple-value-bind (new-root sorted-entries)
-                      (%fast-btree-build pager entries all-int1)
-                    (when tbl (setf (asql-index-entries ix) sorted-entries))
-                    (setf (gethash iname new-roots) new-root))))
-              (setf (gethash iname new-roots) (gethash iname roots)))))
-      ;; 3. recycle the old catalog chain and lay down the new one
-      (asql.storage::heap-free-chain pager (asql.storage::pg-catalog-root pager))
-      (asql.storage::catalog-write pager (db->catalog db new-heaps new-roots))
-      (pager-flush-all pager)
-      ;; 4. durably publish (only changed pages are logged and rewritten)
-      (commit-tx (asql-db-txm db))
-      (setf (asql-db-layout db) new-heaps
-            (asql-db-btree-roots db) new-roots
-            (asql-db-persist-valid db) t)
-      ;; Refresh cached snaps for rebuilt tables; update metadata on untouched ones.
-      (let ((tab (gethash pager *persist-heap-cache*))
-            (cat-root (asql.storage::pg-catalog-root pager))
-            (n-pages (asql.storage::pg-n-pages pager))
-            (free-head (asql.storage::pg-free-head pager)))
-        (when tab
-          (dolist (name names)
-            (let ((snap (gethash name tab)))
-              (cond
-                ((gethash name rebuild) (remhash name tab))
-                (snap (setf (hs-catalog-root snap) cat-root
-                            (hs-n-pages snap) n-pages
-                            (hs-free-head snap) free-head)))))))
-      (%store-heap-snaps pager built-snaps)
-      (db-clear-dirty db)
-      t)))
+          (built-snaps nil)
+          (ok nil))
+      (unwind-protect
+           (progn
+             ;; a table needs a fresh heap when its rows changed, when it has no page
+             ;; mapping yet, or when one of its indexes needs a rebuild anyway
+             (dolist (iname inames)
+               (let ((ix (gethash iname (asql-db-indexes db))))
+                 (when (or (gethash iname dirty-indexes)
+                           (null (gethash iname roots)))
+                   (setf (gethash (asql-index-table ix) rebuild) t))))
+             (dolist (name names)
+               (when (or (gethash name dirty-tables)
+                         (null (gethash name layout)))
+                 (setf (gethash name rebuild) t)))
+             ;; 1. heaps: rebuild the dirty ones, re-attach the rest
+             (dolist (name names)
+               (let* ((tbl (gethash name (asql-db-tables db)))
+                      (old (gethash name layout)))
+                 (if (gethash name rebuild)
+                     (progn
+                       (when old
+                         (asql.storage::heap-free-chain pager (car old)))
+                       (multiple-value-bind (first-pid last-pid ids snap)
+                           (%fast-heap-build pager (asql-table-rows tbl) t)
+                         (let ((pair (cons first-pid last-pid)))
+                           (setf (gethash name new-heaps) pair
+                                 (gethash name rowids) ids)
+                           (when snap
+                             (setf (hs-layout snap) pair)
+                             (push (cons name snap) built-snaps)))))
+                     (setf (gethash name new-heaps) old))))
+             ;; 2. indexes: rebuild those over a rebuilt table, reuse every other root
+             (dolist (iname inames)
+               (let* ((ix (gethash iname (asql-db-indexes db)))
+                      (tname (asql-index-table ix))
+                      (tbl (find-table db tname)))
+                 (if (or (gethash tname rebuild)
+                         (gethash iname dirty-indexes))
+                     (multiple-value-bind (entries all-int1)
+                         (if (and tbl (null (asql-index-key-exprs ix)))
+                             (%fast-index-entries-for ix tbl (gethash tname rowids))
+                             (values nil nil))
+                       (let ((old-root (gethash iname roots)))
+                         (when old-root
+                           (asql.storage::btree-free-tree pager old-root))
+                         (multiple-value-bind (new-root sorted-entries)
+                             (%fast-btree-build pager entries all-int1)
+                           (when tbl (setf (asql-index-entries ix) sorted-entries))
+                           (setf (gethash iname new-roots) new-root))))
+                     (setf (gethash iname new-roots) (gethash iname roots)))))
+             ;; 3. recycle the old catalog chain and lay down the new one
+             (asql.storage::heap-free-chain pager (asql.storage::pg-catalog-root pager))
+             (asql.storage::catalog-write pager (db->catalog db new-heaps new-roots))
+             (pager-flush-all pager)
+             ;; 4. durably publish (only changed pages are logged and rewritten)
+             (commit-tx (asql-db-txm db))
+             (setf (asql-db-layout db) new-heaps
+                   (asql-db-btree-roots db) new-roots
+                   (asql-db-persist-valid db) t)
+             ;; Refresh cached snaps for rebuilt tables; update metadata on untouched ones.
+             (let ((tab (gethash pager *persist-heap-cache*))
+                   (cat-root (asql.storage::pg-catalog-root pager))
+                   (n-pages (asql.storage::pg-n-pages pager))
+                   (free-head (asql.storage::pg-free-head pager)))
+               (when tab
+                 (dolist (name names)
+                   (let ((snap (gethash name tab)))
+                     (cond
+                       ((gethash name rebuild) (remhash name tab))
+                       (snap (setf (hs-catalog-root snap) cat-root
+                                   (hs-n-pages snap) n-pages
+                                   (hs-free-head snap) free-head)))))))
+             (%store-heap-snaps pager built-snaps)
+             (db-clear-dirty db)
+             (setq ok t))
+        (unless ok
+          (%clear-heap-snaps pager)))
+      ok)))
 
 (defun db-incremental-capable-p (db)
   "T when DB owns the incremental-persistence bookkeeping: the dirty mark sets,
