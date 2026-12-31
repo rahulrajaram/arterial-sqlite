@@ -5,6 +5,9 @@
 ;;;; on INSERT/UPDATE/DELETE, recursion guard, statement atomicity.
 ;;;; ===========================================================================
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(has-instead-of-triggers-p exec-instead-of-triggers) '#:asql.exec))
+
 (defstruct asql-trigger
   name table timing event of-columns when body-stmts body-text (temp nil) (seq 0))
 
@@ -143,10 +146,35 @@ Returns (VALUES-VECTOR . INDEX), NIL when TABLE is not a trigger pseudo-table."
 ;;;; Firing
 ;;;; ---------------------------------------------------------------------------
 
-(defun fire-one-trigger (db tr old-row new-row params)
+(defun %trigger-lookup-view (db name)
+  "Look up a view by NAME, honoring an optional main./temp. schema prefix."
+  (let ((dot (and (stringp name) (position #\. name))))
+    (if dot
+        (db-lookup-view db (subseq name 0 dot) (subseq name (1+ dot)))
+        (db-lookup-view db nil name))))
+
+(defun %trigger-view-key (db view-name)
+  "Canonical stored trigger target key for VIEW-NAME."
+  (let ((vw (%trigger-lookup-view db view-name)))
+    (if vw (asql-view-name vw) view-name)))
+
+(defun %trigger-target-cnames (db name)
+  "Column-name vector for trigger target NAME (table or view), or NIL."
+  (let ((tbl (or (find-table-for-query db name) (find-table db name))))
+    (if tbl
+        (table-col-name-vec tbl)
+        (let ((vw (%trigger-lookup-view db name)))
+          (when vw
+            (let ((cols (prepare-view-cols db vw)))
+              (when cols (list-to-vec cols))))))))
+
+(defun has-instead-of-triggers-p (db view-name event)
+  "Return T iff any :INSTEAD-OF trigger matches (VIEW-NAME, EVENT)."
+  (not (null (collect-triggers db (%trigger-view-key db view-name) event :instead-of))))
+
+(defun fire-one-trigger (db tr old-row new-row params &optional cnames-override)
   (let* ((table (asql-trigger-table tr))
-         (tbl (or (find-table-for-query db table) (find-table db table)))
-         (cnames (and tbl (table-col-name-vec tbl))))
+         (cnames (or cnames-override (%trigger-target-cnames db table))))
     (when cnames
       (let ((*trigger-bindings*
               (append (when old-row (list (cons "old" (cons cnames old-row))))
@@ -169,6 +197,51 @@ Returns (VALUES-VECTOR . INDEX), NIL when TABLE is not a trigger pseudo-table."
                      (exec-statement-1 db stmt params))
                 (setf (asql-db-last-insert-rowid db) saved-rowid
                       (asql-db-last-changes db) saved-changes)))))))))
+
+(defun exec-instead-of-triggers (db view-name event params old-row new-row
+                                 &optional set-cols)
+  "Fire matching :INSTEAD-OF triggers on VIEW-NAME for EVENT in SQLite LIFO
+order, honoring WHEN, OF-COLUMNS, RAISE(IGNORE), recursive_triggers, statement
+rollback on ABORT/ROLLBACK, and the view's column list for OLD/NEW bindings.
+Returns T if any :INSTEAD-OF trigger existed for (VIEW-NAME, EVENT), else NIL."
+  (let* ((vkey (%trigger-view-key db view-name))
+         (all-trs (collect-triggers db vkey event :instead-of)))
+    (unless all-trs
+      (return-from exec-instead-of-triggers nil))
+    (when (and (null (asql-db-recursive-triggers db))
+               (equal vkey *trigger-source-table*))
+      (return-from exec-instead-of-triggers t))
+    (let* ((vw (%trigger-lookup-view db view-name))
+           (col-list (when vw (prepare-view-cols db vw)))
+           (cnames (when col-list (list-to-vec col-list)))
+           (old-v (if (and old-row (not (vectorp old-row)))
+                      (list-to-vec old-row)
+                      old-row))
+           (new-v (if (and new-row (not (vectorp new-row)))
+                      (list-to-vec new-row)
+                      new-row))
+           (matching (collect-triggers db vkey event :instead-of set-cols)))
+      (call-triggered-statement
+       db
+       (lambda ()
+         (when (and col-list
+                    (not (%validated-trigger-key-covers-p
+                          *validated-trigger-key* vkey event set-cols)))
+           (dolist (tr matching)
+             (%validate-trigger-spec-cols (asql-trigger-event tr)
+                                          (asql-trigger-when tr)
+                                          (asql-trigger-body-stmts tr)
+                                          col-list)))
+         (let ((*validated-trigger-key*
+                 (list vkey event (if (eq event :update) (or set-cols t) t))))
+           (dolist (tr matching)
+             (let ((ignored nil))
+               (handler-case
+                   (fire-one-trigger db tr old-v new-v params cnames)
+                 (trigger-ignore () (setq ignored t)))
+               (when ignored
+                 (return-from exec-instead-of-triggers t))))))))
+    t))
 
 (defun fire-trigger-phase (db table timing event set-cols params old-row new-row)
   "Fire the matching triggers for one row at TIMING.  Returns :IGNORE when a
@@ -458,18 +531,21 @@ error rolls every table back to its pre-statement rows, unless RAISE(FAIL)."
        (dolist (it (stmt-delete-returning q))
          (%validate-trigger-expr (select-item-expr it) cnames allow-new allow-old sh))))))
 
-(defun %validate-trigger-spec (event when-expr body-stmts tbl)
-  "Validate NEW/OLD column references for a trigger against target table TBL,
-matching SQLite 3.53.1 (raises 42703 `no such column: NEW/OLD.<col>' on invalid
-qualifier or missing column)."
-  (let ((cnames (table-col-names tbl))
-        (allow-new (not (eq event :delete)))
+(defun %validate-trigger-spec-cols (event when-expr body-stmts cnames)
+  "Validate NEW/OLD column references for a trigger against column-name list
+CNAMES, matching SQLite 3.53.1 (raises 42703 `no such column: NEW/OLD.<col>'
+on invalid qualifier or missing column)."
+  (let ((allow-new (not (eq event :delete)))
         (allow-old (not (eq event :insert))))
     (when when-expr
       (%validate-trigger-expr when-expr cnames allow-new allow-old nil))
     (dolist (s body-stmts)
       (%validate-trigger-query s cnames allow-new allow-old nil)))
   t)
+
+(defun %validate-trigger-spec (event when-expr body-stmts tbl)
+  "Validate NEW/OLD column references for a trigger against target table TBL."
+  (%validate-trigger-spec-cols event when-expr body-stmts (table-col-names tbl)))
 
 (defun validate-trigger-references (stmt tbl)
   "Check NEW/OLD column references of a CREATE TRIGGER statement against TBL."
@@ -488,12 +564,10 @@ qualifier or missing column)."
 (defun validate-active-triggers (db tbl event &optional set-cols)
   "Validate all matching triggers (BEFORE and AFTER) on TBL for EVENT before
 DML executes, matching SQLite 3.53.1 prepare-time trigger validation even for
-0-row statements or false WHEN clauses."
+0-row statements, false WHEN clauses, or recursive_triggers = OFF."
   (let ((tkey (asql-table-name tbl)))
-    (unless (and (null (asql-db-recursive-triggers db))
-                 (equal tkey *trigger-source-table*))
-      (dolist (tr (collect-triggers db tkey event nil set-cols))
-        (validate-trigger-for-table tr tbl))))
+    (dolist (tr (collect-triggers db tkey event nil set-cols))
+      (validate-trigger-for-table tr tbl)))
   t)
 
 (defun exec-create-trigger (db stmt)
@@ -526,22 +600,28 @@ DML executes, matching SQLite 3.53.1 prepare-time trigger validation even for
        (error 'sql-runtime-error :code "42P07"
               :message (format nil "there is already an index named ~A" name))))
     ;; target table / view resolution
-    (let ((tbl (find-table-for-query db table)))
+    (let* ((tbl (find-table-for-query db table))
+           (vw (and (null tbl) (%trigger-lookup-view db table))))
       (cond
-        ((null tbl)
-         (if (db-lookup-view db nil table)
-             (error 'sql-runtime-error :code "HY000"
-                    :message (format nil "cannot create ~A trigger on view: ~A"
-                                     (string-upcase (symbol-name timing)) table))
-             (error 'sql-runtime-error :code "42P01"
-                    :message (format nil "no such table: main.~A" table))))))
-    (let ((tbl (find-table-for-query db table)))
+        (tbl
+         (when (eq timing :instead-of)
+           (error 'sql-runtime-error :code "42000"
+                  :message (format nil "cannot create INSTEAD OF trigger on table: ~A" table))))
+        (vw
+         (unless (eq timing :instead-of)
+           (error 'sql-runtime-error :code "42000"
+                  :message (format nil "cannot create ~A trigger on view: ~A"
+                                   (string-upcase (symbol-name timing)) table))))
+        (t
+         (error 'sql-runtime-error :code "42P01"
+                :message (format nil "no such table: main.~A" table))))
       ;; SQLite 3.53.1 defers NEW/OLD column validation until a triggering
       ;; DML statement is prepared/executed rather than rejecting CREATE TRIGGER.
-      (let ((seq (incf (asql-db-trigger-seq db))))
+      (let ((seq (incf (asql-db-trigger-seq db)))
+            (target-name (if tbl (asql-table-name tbl) (asql-view-name vw))))
         (setf (gethash name th)
               (make-asql-trigger :name name
-                                 :table (asql-table-name tbl)
+                                 :table target-name
                                  :timing timing
                                  :event event
                                  :of-columns (stmt-create-trigger-of-columns stmt)
