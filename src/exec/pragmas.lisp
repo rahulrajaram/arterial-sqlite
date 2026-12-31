@@ -239,6 +239,8 @@ Stored separately from ASQL-DB-SETTINGS so SHOW/RESET ALL cannot disturb it.")
 (defun pragma-clear-db-state (db)
   "Drop per-connection extended PRAGMA state for DB."
   (remhash db *pragma-temp-store*)
+  (when (fboundp 'clear-db-tier-b-settings)
+    (funcall 'clear-db-tier-b-settings db))
   (values))
 
 (export 'pragma-clear-db-state)
@@ -670,7 +672,9 @@ engine can honour are accepted; anything else is refused loudly."
                            :command-p nil :tag "PRAGMA"))
         ((string= name "module_list")
          (make-exec-result :columns '("name")
-                           :rows '(("fts5") ("rtree") ("rtree_i32"))
+                           :rows '(("dbstat") ("fts3") ("fts3tokenize")
+                                   ("fts4") ("fts4aux") ("fts5") ("fts5vocab")
+                                   ("geopoly") ("rtree") ("rtree_i32"))
                            :command-p nil :tag "PRAGMA"))
         ((string= name "compile_options")
          (make-exec-result :columns '("compile_options")
@@ -869,8 +873,15 @@ engine can honour are accepted; anything else is refused loudly."
              (pragma-reject-unsupported-bool name value nil)
              (make-exec-result :columns '("cell_size_check")
                                :rows '((0)) :command-p nil :tag "PRAGMA")))
-        (t (error 'sql-unsupported-error
-                  :message (format nil "PRAGMA ~A is not supported" name)))))))
+        (t
+         (multiple-value-bind (res handled-p)
+             (if (fboundp 'exec-pragma-tier-b)
+                 (funcall 'exec-pragma-tier-b db schema name value)
+                 (values nil nil))
+           (if handled-p
+               res
+               (error 'sql-unsupported-error
+                      :message (format nil "PRAGMA ~A is not supported" name)))))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; SQLite administrative statements: VACUUM / REINDEX / ATTACH / DETACH
