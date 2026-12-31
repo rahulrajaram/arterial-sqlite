@@ -147,62 +147,6 @@
              :message (format nil "no such table: ~A" tbl)))
     (nreverse out)))
 
-(defun prepare-from (ref db env frames)
-  "Validate FROM item REF and return its (ALIAS . COLUMN-NAME-VECTOR) groups."
-  (cond
-    ((null ref) nil)
-    ((asql.sql::table-ref-p ref)
-     (let* ((name (asql.sql::table-ref-name ref))
-            (schema (asql.sql::table-ref-schema ref))
-            (alias (or (asql.sql::table-ref-alias ref) name))
-            (cte (and (pg-real-schema-name-p schema)
-                      (prepare-cte-lookup env name))))
-       (cond
-         (cte (list (cons alias cte)))
-         (t
-          (let ((tbl (and (db-schema-visible-p db schema)
-                          (find-table db (db-qual-name schema name)))))
-            (cond
-              (tbl (list (cons alias (table-col-name-vec tbl))))
-              ((pg-catalog-ref-p schema name)
-               (multiple-value-bind (cols rows) (pg-catalog-table db name)
-                 (declare (ignore rows))
-                 (if cols
-                     (list (cons alias (list-to-vec cols)))
-                     (error 'sql-runtime-error :code "42P01"
-                            :message (format nil "no such table: pg_catalog.~A" name)))))
-              (t (error 'sql-runtime-error :code "42P01"
-                        :message (format nil "no such table: ~A"
-                                         (if (or (null schema)
-                                                 (string= schema "public"))
-                                             name
-                                             (concatenate 'string schema "." name)))))))))))
-    ((asql.sql::subquery-ref-p ref)
-     (let ((cols (prepare-query (asql.sql::subquery-ref-query ref) db env frames)))
-       (list (cons (asql.sql::subquery-ref-alias ref) (list-to-vec cols)))))
-    ((asql.sql::join-ref-p ref)
-     (let* ((l (prepare-from (asql.sql::join-ref-left ref) db env frames))
-            (r (prepare-from (asql.sql::join-ref-right ref) db env frames))
-            (combined (append l r))
-            (on (asql.sql::join-ref-on ref))
-            (using (asql.sql::join-ref-using ref))
-            (natural (asql.sql::join-ref-natural ref)))
-       (when natural
-         (setq using (prepare-natural-using l r)))
-       (when on
-         (prepare-expr on (cons combined frames) env db))
-       (when using
-         (dolist (c using)
-           (unless (and (prepare-groups-have-col-p l c)
-                        (prepare-groups-have-col-p r c))
-             (error 'sql-runtime-error :code "42703"
-                    :message (format nil "cannot join using column ~A - column not present in both tables" c))))
-         (setq combined
-               (append combined
-                       (list (cons *using-group-alias* (list-to-vec using))))))
-       combined))
-    (t (error 'sql-unsupported-error
-              :message (format nil "unsupported FROM item ~S" ref)))))
 
 (defun prepare-cte (def db env frames)
   "Validate CTE DEF and return its output column names as a vector."
@@ -737,50 +681,6 @@ access path return zero rows rather than a fabricated plan line."
                             :tag "EXPLAIN"))
         (exec-explain-plain db inner params))))
 
-(defun exec-statement-1 (db stmt params)
-  (unwind-protect
-       (let ((pv (cond ((null params) nil)
-                       ((vectorp params) params)
-                       (t (coerce params 'vector)))))
-         (cond
-           ((or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt)
-                (stmt-values-p stmt))
-            (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
-              (make-exec-result :columns (vec-to-list cols)
-                                :rows (mapcar (lambda (r) (vec-to-list r)) rows)
-                                :command-p nil
-                                :tag (format nil "SELECT ~D" (length rows)))))
-           ((stmt-insert-p stmt) (exec-insert db stmt pv))
-           ((stmt-update-p stmt) (exec-update db stmt pv))
-           ((stmt-delete-p stmt) (exec-delete db stmt pv))
-           ((stmt-create-table-p stmt) (exec-create-table db stmt))
-           ((stmt-create-table-as-p stmt) (exec-create-table-as db stmt pv))
-           ((stmt-alter-add-p stmt) (exec-alter-add-column db stmt))
-           ((stmt-alter-drop-column-p stmt) (exec-alter-drop-column db stmt))
-           ((stmt-pragma-p stmt) (exec-pragma db stmt))
-           ((asql.sql::stmt-explain-p stmt) (exec-explain db stmt pv))
-           ((asql.sql::stmt-vacuum-p stmt) (exec-vacuum db stmt))
-           ((asql.sql::stmt-reindex-p stmt) (exec-reindex db stmt))
-           ((asql.sql::stmt-attach-p stmt) (exec-attach db stmt pv))
-           ((asql.sql::stmt-detach-p stmt) (exec-detach db stmt))
-           ((stmt-alter-rename-table-p stmt) (exec-alter-rename-table db stmt))
-           ((stmt-alter-rename-column-p stmt) (exec-alter-rename-column db stmt))
-           ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
-           ((stmt-create-index-p stmt) (exec-create-index db stmt))
-           ((stmt-drop-index-p stmt) (exec-drop-index db stmt))
-           ((stmt-begin-p stmt) (exec-begin db))
-           ((stmt-commit-p stmt) (exec-commit db))
-           ((stmt-rollback-p stmt) (exec-rollback db))
-           ((stmt-rollback-to-p stmt) (exec-rollback-to db (stmt-rollback-to-name stmt)))
-           ((stmt-savepoint-p stmt) (exec-savepoint db (stmt-savepoint-name stmt)))
-           ((stmt-release-p stmt) (exec-release db (stmt-release-name stmt)))
-           ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
-           ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
-           ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
-           (t (error 'sql-unsupported-error
-                     :message (format nil "unsupported statement ~S" stmt)))))
-    (when (stmt-schema-mutating-p stmt)
-      (db-clear-parse-cache db))))
 
 (defun exec-statement-safe (db stmt params)
   "exec-statement with a safety net: no non-ASQL condition escapes."

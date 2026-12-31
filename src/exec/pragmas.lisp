@@ -276,30 +276,6 @@ engine can honour are accepted; anything else is refused loudly."
     (db-mark-schema-dirty db))
   (make-exec-result :command-p t :tag "VACUUM"))
 
-(defun reindex-index-in (db ih key ix)
-  "Rebuild index IX from its table's current rows (deterministically by rowid)
-and install a fresh index struct in IH under KEY, so transaction snapshots
-keep the old struct untouched."
-  (let* ((tname (asql-index-table ix))
-         (tbl (find-table db tname))
-         (entries nil))
-    (when tbl
-      (let ((ids nil))
-        (dotimes (i (length (asql-table-rows tbl)))
-          (push (1+ i) ids))
-        (setq ids (nreverse ids))
-        (setq entries (index-entries-for ix tbl ids))
-        ;; the cached value buckets are derived from the rows: force a rebuild
-        (setf (asql-table-col-hash tbl) nil)))
-    (let ((newix (make-asql-index :name (asql-index-name ix)
-                                  :table tname
-                                  :columns (asql-index-columns ix)
-                                  :unique (asql-index-unique ix)
-                                  :entries entries
-                                  :seq (asql-index-seq ix))))
-      (setf (gethash key ih) newix)
-      (db-mark-index-dirty db key)
-      newix)))
 
 (defun reindex-schema (db ih table-key)
   "Rebuild every index in index hash IH (only those over TABLE-KEY when non-NIL)."

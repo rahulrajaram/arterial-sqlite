@@ -123,16 +123,6 @@
 (defparameter *parse-cache-max-entries* 128
   "Maximum number of parsed statements held in one parsed-statement cache.")
 
-(defun stmt-schema-mutating-p (stmt)
-  "T when STMT is DDL, PRAGMA, ATTACH or DETACH: the parsed-statement cache
-must be dropped."
-  (or (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
-      (stmt-drop-table-p stmt)
-      (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
-      (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
-      (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)
-      (stmt-pragma-p stmt)
-      (asql.sql::stmt-attach-p stmt) (asql.sql::stmt-detach-p stmt)))
 
 (defun db-clear-parse-cache (db)
   "Forget every cached parsed statement of DB (and its shared catalog)."
@@ -144,24 +134,6 @@ must be dropped."
       (clrhash scache)))
   (values))
 
-(defun db-mark-table-dirty (db name)
-  "Note that table NAME's rows changed since the last persist."
-  (when (stringp name)
-    (let ((dot (position #\. name)))
-      (when dot
-        (let ((s (string-downcase (subseq name 0 dot)))
-              (b (subseq name (1+ dot))))
-          (setq name (if (or (string= s "main") (string= s "public"))
-                         b
-                         (concatenate 'string s "." b)))))))
-  (let ((ht (asql-db-dirty-tables db)))
-    (when ht (setf (gethash name ht) t)))
-  ;; an autocommit write through a session view lands in the shared database,
-  ;; so the shared incremental baseline has to learn about it as well
-  (let* ((shared (asql-db-shared db))
-         (sht (and shared (not (db-isolated-p db)) (asql-db-dirty-tables shared))))
-    (when sht (setf (gethash name sht) t)))
-  name)
 
 (defun db-mark-index-dirty (db name)
   "Note that index NAME must be rebuilt at the next persist."
@@ -312,21 +284,7 @@ so views pointing at the shared database keep seeing it."
   (restore-attached-versions db (snapshot-attached-versions snap))
   (values))
 
-(defun tx-replayable-p (stmt)
-  "T when STMT changes the catalog or the data and must therefore be replayed
-into the shared database when an isolated transaction commits."
-  (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)
-      (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
-      (stmt-drop-table-p stmt)
-      (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
-      (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
-      (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)))
 
-(defun tx-log-record (db stmt params)
-  "Record one data-changing statement of DB's open transaction for replay."
-  (when (and (db-isolated-p db) (asql-db-tx-active db) (tx-replayable-p stmt))
-    (push (cons stmt params) (asql-db-txlog db)))
-  (values))
 
 (defun tx-log-truncate (db n)
   "Forget every recorded statement after the first N of the open transaction."
@@ -498,10 +456,6 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
                                   (attached-schema-tables sc)))
                      (t (gethash name (asql-db-tables db)))))))))))
 
-(defun require-table (db name)
-  (or (find-table db name)
-      (error 'sql-runtime-error :code "42P01"
-             :message (format nil "no such table: ~A" name))))
 
 (defun db-temp-tables (db)
   (or (asql-db-temp-tables db)
@@ -711,26 +665,6 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
 ;;; the row is acceptable, or (CODE . MESSAGE) with the same SQLSTATE and text
 ;;; VALIDATE-ROW-SET would have signalled.
 
-(defun unique-constraint-columns (tbl)
-  "Lists of column indexes for every PRIMARY KEY / UNIQUE constraint of TBL.
-A composite PRIMARY KEY is one constraint holding its columns in key order."
-  (let* ((cols (asql-table-columns tbl))
-         (n (length cols))
-         (pk nil)
-         (out nil))
-    (dotimes (i n)
-      (let ((c (aref cols i)))
-        (when (colinfo-primary-key c)
-          (push (cons (if (> (colinfo-pk-ordinal c) 0)
-                          (colinfo-pk-ordinal c)
-                          1)
-                      i)
-                pk))
-        (when (colinfo-unique c)
-          (push (list i) out))))
-    (when pk
-      (push (mapcar #'cdr (sort pk #'< :key #'car)) out))
-    (nreverse out)))
 
 (defun unique-key-cols (tbl)
   "Every column index participating in some PRIMARY KEY / UNIQUE constraint."
@@ -1219,35 +1153,6 @@ statement is atomic: an error restores the pre-statement rows."
                             :command-p t :tag tag)
           (make-exec-result :command-p t :tag tag)))))
 
-(defun exec-insert (db stmt params)
-  (let* ((name (stmt-insert-table stmt))
-         (tbl (require-table db name))
-         (stmt-cols (stmt-insert-columns stmt))
-         (or-clause (stmt-insert-or-clause stmt))
-         (upsert-action (stmt-insert-upsert-action stmt))
-         (returning (stmt-insert-returning stmt))
-         (idxs (resolve-insert-columns tbl stmt-cols)))
-    (validate-insert-values-arity stmt (length idxs))
-    (if (or (not (member or-clause '(nil :abort))) upsert-action)
-        (exec-insert-conflicts db stmt tbl name idxs params)
-        ;; plain INSERT: one atomic batch, exactly as before
-        (let ((new-rows (insert-candidate-rows db stmt tbl idxs params)))
-          (when new-rows
-            (let ((all (append (asql-table-rows tbl) new-rows)))
-              (validate-row-set tbl all new-rows db params)
-              (setf (asql-table-rows tbl) all)
-              (clear-table-row-caches tbl)))
-          (when new-rows (db-mark-table-dirty db name))
-          (if returning
-              (let* ((cnamev (table-col-name-vec tbl))
-                     (plan (returning-plan returning name cnamev)))
-                (multiple-value-bind (rcnames rrows)
-                    (returning-result plan name cnamev new-rows db params)
-                  (make-exec-result :columns rcnames :rows rrows :command-p t
-                                    :tag (format nil "INSERT 0 ~D"
-                                                 (length new-rows)))))
-              (make-exec-result :command-p t
-                                :tag (format nil "INSERT 0 ~D" (length new-rows))))))))
 
 (defun exec-update (db stmt params)
   (let* ((tname (stmt-update-table stmt))

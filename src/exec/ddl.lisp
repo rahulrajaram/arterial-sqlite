@@ -89,45 +89,6 @@ non-NULL value so the catalog stays informative, defaulting to BLOB."
                 ((sql-blob-p v) "BLOB")
                 (t "BLOB")))))))
 
-(defun exec-create-table-as (db stmt params)
-  "CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
-The new table takes its column names (and inferred types) from the query's
-output columns and receives every row the query returns."
-  (let ((name (stmt-create-table-as-name stmt)))
-    (when (find-table db name)
-      (if (stmt-create-table-as-if-not-exists stmt)
-          (return-from exec-create-table-as
-            (make-exec-result :command-p t :tag "CREATE TABLE"))
-          (error 'sql-runtime-error :code "42P07"
-                 :message (format nil "table ~A already exists" name))))
-    (multiple-value-bind (qcols qrows)
-        (exec-select (stmt-create-table-as-query stmt) db params nil)
-      (let ((n (length qcols))
-            (infos nil)
-            (seen (make-hash-table :test 'equal)))
-        (when (zerop n)
-          (error 'sql-unsupported-error
-                 :message "CREATE TABLE ... AS SELECT needs at least one output column"))
-        (dotimes (i n)
-          (let ((cn (aref qcols i)))
-            (when (nth-value 1 (gethash cn seen))
-              (error 'sql-runtime-error :code "42701"
-                     :message (format nil "duplicate column name: ~A" cn)))
-            (setf (gethash cn seen) t)
-            (push (make-colinfo :name cn
-                                :type (ctas-column-type qrows i)
-                                :not-null nil
-                                :primary-key nil
-                                :unique nil
-                                :default nil)
-                  infos)))
-        (let ((key (db-catalog-key db name)))
-          (setf (gethash key (db-tables-for db name))
-                (make-asql-table :name key
-                                 :columns (coerce (nreverse infos) 'vector)
-                                 :rows (mapcar #'vec-copy qrows))))
-        (db-mark-schema-dirty db)
-        (make-exec-result :command-p t :tag "CREATE TABLE")))))
 
 (defun exec-alter-rename-table (db stmt)
   "ALTER TABLE tbl RENAME TO new-name: rename the table in the catalog and
@@ -378,68 +339,8 @@ whose column list names it."
     (db-mark-schema-dirty db)
     (make-exec-result :command-p t :tag "ALTER TABLE")))
 
-(defun exec-drop-table (db stmt)
-  (let* ((name (stmt-drop-table-name stmt))
-         (key (db-catalog-key db name)))
-    (cond ((find-table db name)
-           (remhash key (db-tables-for db name))
-           ;; drop dependent indexes
-           (dolist (ih (db-index-hashes db))
-             (let ((dead nil))
-               (maphash (lambda (k v)
-                          (when (string= (asql-index-table v) key) (push k dead)))
-                        ih)
-               (dolist (k dead) (remhash k ih))))
-           (db-mark-schema-dirty db)
-           (make-exec-result :command-p t :tag "DROP TABLE"))
-          ((stmt-drop-table-if-exists stmt)
-           (make-exec-result :command-p t :tag "DROP TABLE"))
-          (t (error 'sql-runtime-error :code "42P01"
-                    :message (format nil "no such table: ~A" name))))))
 
-(defun validate-create-index-target (db stmt)
-  "Shared CREATE INDEX validator (execution and EXPLAIN prepare).
-Returns (values INDEX-HASH TABLE-KEY), or NIL when an IF NOT EXISTS index
-already exists."
-  (let* ((iname (stmt-create-index-name stmt))
-         (tname (stmt-create-index-table stmt))
-         (key (db-catalog-key db tname))
-         (ih (db-index-hash-for-table db key)))
-    (when (nth-value 1 (gethash iname ih))
-      (if (stmt-create-index-if-not-exists stmt)
-          (return-from validate-create-index-target (values nil nil))
-          (error 'sql-runtime-error :code "42P07"
-                 :message (format nil "index ~A already exists" iname))))
-    (let* ((tbl (require-table db tname))
-           (cnames (table-col-names tbl))
-           (seen (make-hash-table :test 'equal)))
-      (if (stmt-create-index-key-exprs stmt)
-          (dolist (ke (stmt-create-index-key-exprs stmt))
-            (validate-key-expression ke tname cnames "index key"
-                                     (stmt-create-index-name stmt)))
-          (dolist (c (stmt-create-index-columns stmt))
-            (when (nth-value 1 (gethash c seen))
-              (error 'sql-runtime-error :code "42701"
-                     :message (format nil "duplicate column name: ~A" c)))
-            (setf (gethash c seen) t)
-            (unless (member c cnames :test #'string=)
-              (error 'sql-runtime-error :code "42703"
-                     :message (format nil "no such column: ~A" c)))))
-      (values ih key tbl))))
 
-(defun exec-create-index (db stmt)
-  (multiple-value-bind (ih key) (validate-create-index-target db stmt)
-    (when ih
-      (setf (gethash (stmt-create-index-name stmt) ih)
-            (make-asql-index :name (stmt-create-index-name stmt)
-                             :table key
-                             :columns (stmt-create-index-columns stmt)
-                             :unique (stmt-create-index-unique stmt)
-                             :key-exprs (stmt-create-index-key-exprs stmt)
-                             :key-texts (stmt-create-index-key-texts stmt)
-                             :seq (incf (asql-db-index-seq db))))
-      (db-mark-schema-dirty db))
-    (make-exec-result :command-p t :tag "CREATE INDEX")))
 
 (defun index-location (db name)
   "Resolve a possibly schema-qualified index NAME to (values INDEX-HASH KEY)."
@@ -452,15 +353,6 @@ already exists."
                        :message (format nil "unknown database ~A" schema))))
           (values (asql-db-indexes db) base)))))
 
-(defun validate-drop-index-target (db stmt)
-  "Shared DROP INDEX validator (execution and EXPLAIN prepare).
-Returns (values INDEX-HASH KEY) when the index exists, or NIL for IF EXISTS."
-  (let ((name (stmt-drop-index-name stmt)))
-    (multiple-value-bind (ih key) (index-location db name)
-      (cond ((nth-value 1 (gethash key ih)) (values ih key))
-            ((stmt-drop-index-if-exists stmt) nil)
-            (t (error 'sql-runtime-error :code "42704"
-                      :message (format nil "no such index: ~A" name)))))))
 
 (defun exec-drop-index (db stmt)
   (multiple-value-bind (ih key) (validate-drop-index-target db stmt)
