@@ -516,7 +516,9 @@ FILTER idiom, so `SELECT count(*) over FROM t' keeps parsing OVER as an alias."
       ((punct-p (peek) "*") (next-tok) (setq star t))
       ((punct-p (peek) ")") nil)
       (t
-       (when (accept-kw "distinct") (setq distinct t))
+       (cond
+         ((accept-kw "distinct") (setq distinct t))
+         ((accept-kw "all") nil))
        (setq args (parse-expr-list))))
     (expect-punct ")")
     (let* ((filter (parse-filter-clause name args star))
