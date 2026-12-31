@@ -144,9 +144,14 @@ Returns (VALUES-VECTOR . INDEX), NIL when TABLE is not a trigger pseudo-table."
               (error 'sql-runtime-error :code "54001"
                      :message "too many levels of trigger recursion"))
             (let ((*trigger-depth* (1+ *trigger-depth*))
-                  (*trigger-source-table* table))
-              (dolist (stmt (asql-trigger-body-stmts tr))
-                (exec-statement-1 db stmt params)))))))))
+                  (*trigger-source-table* table)
+                  (saved-rowid (asql-db-last-insert-rowid db))
+                  (saved-changes (asql-db-last-changes db)))
+              (unwind-protect
+                   (dolist (stmt (asql-trigger-body-stmts tr))
+                     (exec-statement-1 db stmt params))
+                (setf (asql-db-last-insert-rowid db) saved-rowid
+                      (asql-db-last-changes db) saved-changes)))))))))
 
 (defun fire-trigger-phase (db table timing event set-cols params old-row new-row)
   "Fire the matching triggers for one row at TIMING.  Returns :IGNORE when a
@@ -608,6 +613,7 @@ per inserted row with autoincrement values already assigned."
              (setq ignored t))
            (unless ignored
              (insert-append-rows-fast tbl (list r) db params)
+             (%record-inserted-rowid db tbl r 1)
              (incf count)
              (push r inserted)
              (fire-trigger-phase db tkey :after :insert nil params nil r))))
@@ -723,6 +729,8 @@ per inserted row with autoincrement values already assigned."
                          :ignore)
                (setf (asql-table-rows tbl)
                      (remove r (asql-table-rows tbl) :test #'eq :count 1))
+               (when (null (asql-table-rows tbl))
+                 (setf (asql-table-max-rowid tbl) 0))
                (clear-table-row-caches tbl)
                (incf count)
                (push r gone)

@@ -429,7 +429,8 @@ program, exactly like SQLite."
     (make-raise-expr :kind kind :message-expr msg)))
 
 (defun parse-ident-expr ()
-  (let ((name (token-val (next-tok))))
+  (let* ((tok (next-tok))
+         (name (token-val tok)))
     (cond
       ((punct-p (peek) "(") (parse-func-call name))
       ((punct-p (peek) ".")
@@ -448,7 +449,8 @@ program, exactly like SQLite."
                         (make-col-expr :table second :name (parse-name "column name"))))
                   (make-col-expr :table name :name second))))
            (t (syntax-err "expected a column name after \".\"")))))
-      ((and (not (punct-p (peek) "("))
+      ((and (eq (token-kind tok) :ident)
+            (not (punct-p (peek) "("))
             (not (punct-p (peek) "."))
             (member (string-downcase name)
                     '("current_date" "current_time" "current_timestamp")

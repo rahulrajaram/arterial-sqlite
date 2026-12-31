@@ -422,6 +422,24 @@
             (when (> next old) (setf (gethash nm h) next)))
           (values (if auto-idx next old) changed auto-idx)))))
 
+(defun %record-inserted-rowid (db tbl row &optional (count 1) fallback-len)
+  "Record LAST_INSERT_ROWID after actually inserting COUNT rows into TBL (last
+inserted row is ROW)."
+  (when (and db tbl row (> count 0))
+    (let ((pk-idx (or (table-autoincrement-colidx tbl)
+                      (table-integer-pk-colidx tbl))))
+      (cond
+        ((and pk-idx (integerp (aref row pk-idx)))
+         (setf (asql-db-last-insert-rowid db) (aref row pk-idx)))
+        (t
+         (let* ((mx (asql-table-max-rowid tbl))
+                (rid (if (> mx 0)
+                         (+ mx count)
+                         (or fallback-len (length (asql-table-rows tbl))))))
+           (setf (asql-table-max-rowid tbl) rid
+                 (asql-db-last-insert-rowid db) rid))))))
+  (values))
+
 (defun exec-insert (db stmt params)
   (let* ((name (stmt-insert-table stmt))
          (tbl (require-table db name))
@@ -463,7 +481,8 @@
                           (setf (gethash nm h) newmark)))
                       (insert-append-rows-fast tbl new-rows db params))))
               (unless idx
-                (insert-append-rows-fast tbl new-rows db params))))
+                (insert-append-rows-fast tbl new-rows db params))
+              (%record-inserted-rowid db tbl (first (last new-rows)) (length new-rows))))
           (when (and new-rows (not (table-temp-p db tbl)))
             (db-mark-table-dirty db name))
           (if returning
@@ -957,24 +976,21 @@
         0)))
 
 (defun %record-dml-counters (db stmt res)
+  (declare (ignore stmt))
   (when (and db (exec-result-p res))
     (let ((n (%parse-dml-count (exec-result-tag res))))
       (setf (asql-db-last-changes db) n
-            (asql-db-total-changes db) (+ (or (asql-db-total-changes db) 0) n))
-      (when (and (stmt-insert-p stmt) (> n 0))
-        (let* ((tbl (find-table db (stmt-insert-table stmt)))
-               (rows (and tbl (asql-table-rows tbl))))
-          (when rows
-            (let* ((last-row (first (last rows)))
-                   (cv (asql-table-columns tbl))
-                   (pk-idx (dotimes (i (length cv) nil)
-                             (when (and (colinfo-primary-key (aref cv i))
-                                        (string-equal (colinfo-type (aref cv i)) "INTEGER"))
-                               (return i)))))
-              (setf (asql-db-last-insert-rowid db)
-                    (if (and pk-idx last-row (integerp (aref last-row pk-idx)))
-                        (aref last-row pk-idx)
-                        (length rows))))))))))
+            (asql-db-total-changes db) (+ (or (asql-db-total-changes db) 0) n)))))
+
+(defun %exec-dml-with-counters (db stmt fn)
+  (handler-case
+      (let ((res (funcall fn)))
+        (%record-dml-counters db stmt res)
+        res)
+    (error (e)
+      (when (= *trigger-depth* 0)
+        (setf (asql-db-last-changes db) 0))
+      (error e))))
 
 (defun exec-statement-1 (db stmt params)
   (let ((*current-exec-db* db))
@@ -991,19 +1007,19 @@
                                   :command-p nil
                                   :tag (format nil "SELECT ~D" (length rows)))))
              ((stmt-insert-p stmt)
-              (let ((res (exec-with-rtree-check db (stmt-insert-table stmt)
-                                                (lambda () (exec-insert db stmt pv)))))
-                (%record-dml-counters db stmt res)
-                res))
+              (%exec-dml-with-counters
+               db stmt
+               (lambda ()
+                 (exec-with-rtree-check db (stmt-insert-table stmt)
+                                        (lambda () (exec-insert db stmt pv))))))
              ((stmt-update-p stmt)
-              (let ((res (exec-with-rtree-check db (stmt-update-table stmt)
-                                                (lambda () (exec-update db stmt pv)))))
-                (%record-dml-counters db stmt res)
-                res))
+              (%exec-dml-with-counters
+               db stmt
+               (lambda ()
+                 (exec-with-rtree-check db (stmt-update-table stmt)
+                                        (lambda () (exec-update db stmt pv))))))
              ((stmt-delete-p stmt)
-              (let ((res (exec-delete db stmt pv)))
-                (%record-dml-counters db stmt res)
-                res))
+              (%exec-dml-with-counters db stmt (lambda () (exec-delete db stmt pv))))
              ((stmt-create-table-p stmt) (exec-create-table db stmt))
              ((stmt-create-table-as-p stmt) (exec-create-table-as db stmt pv))
              ((stmt-create-virtual-table-p stmt) (exec-create-virtual-table db stmt))
