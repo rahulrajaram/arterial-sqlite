@@ -1428,6 +1428,32 @@ subqueries."
                (t (values +sql-null+ :scalar))))))
     (t (values (eval-expr e ec) :scalar))))
 
+(defun %safe-select-elem-exprs (stmt)
+  "Extract context-free element metadata (explicit COLLATE / CAST) from a
+simple SELECT's output columns, returning NIL for columns whose affinity or
+collation depends on the subquery's own FROM scope (since EXEC-SELECT does not
+yet return per-column affinity/collation metadata)."
+  (when (stmt-select-p stmt)
+    (let ((cols (stmt-select-columns stmt)))
+      (unless (some (lambda (it) (star-expr-p (select-item-expr it))) cols)
+        (mapcar (lambda (it)
+                  (let ((e (select-item-expr it)))
+                    (if (or (collate-expr-p e) (cast-expr-p e)) e nil)))
+                cols)))))
+
+(defun %row-operand-elems (e &optional (row-idx 0))
+  "Element AST expressions for row-value operand E (ROW-EXPR or SUBQUERY-EXPR)
+used for per-element collation/affinity resolution, or NIL when unavailable."
+  (cond
+    ((row-expr-p e) (row-expr-items e))
+    ((subquery-expr-p e)
+     (let ((q (subquery-expr-query e)))
+       (cond
+         ((stmt-values-p q) (nth row-idx (stmt-values-rows q)))
+         ((stmt-select-p q) (%safe-select-elem-exprs q))
+         (t nil))))
+    (t nil)))
+
 (defun %row-pair-affinity-and-coll (db le re ec)
   (let ((la (if le (expr-affinity le db nil ec) :none))
         (ra (if re (expr-affinity re db nil ec) :none))
@@ -1478,14 +1504,28 @@ subqueries."
                       (return-from sql-compare-rows
                         (if (or (eq op :gt) (eq op :ge)) 1 0))))))))))))
 
-(defun sql-rows-null-equal-p (lvec rvec)
-  "SQLite row-value IS / IS NOT / IS [NOT] DISTINCT FROM equality."
+(defun sql-rows-null-equal-p (lvec rvec &optional lelems relems db ec)
+  "SQLite row-value IS / IS NOT / IS [NOT] DISTINCT FROM equality,
+honouring per-element affinity and collation."
   (let ((n (length lvec)))
     (unless (= n (length rvec))
       (%row-value-misused))
     (dotimes (i n t)
-      (unless (sql-null-equal-p (aref lvec i) (aref rvec i))
-        (return nil)))))
+      (let ((lv (aref lvec i))
+            (rv (aref rvec i)))
+        (cond
+          ((and (sql-null-p lv) (sql-null-p rv)) nil)
+          ((or (sql-null-p lv) (sql-null-p rv)) (return nil))
+          (t
+           (multiple-value-bind (al ar coll)
+               (%row-pair-affinity-and-coll db
+                                            (and lelems (nth i lelems))
+                                            (and relems (nth i relems))
+                                            ec)
+             (when al (setq lv (sql-apply-affinity lv al)))
+             (when ar (setq rv (sql-apply-affinity rv ar)))
+             (unless (= 0 (sql-value-compare lv rv coll))
+               (return nil)))))))))
 
 (defun eval-expr (e ec)
   (cond
@@ -1566,8 +1606,8 @@ subqueries."
                 (cond
                   ((and (eq lkind :row) (eq rkind :row))
                    (sql-compare-rows op lv rv
-                                     (and (row-expr-p le) (row-expr-items le))
-                                     (and (row-expr-p re) (row-expr-items re))
+                                     (%row-operand-elems le)
+                                     (%row-operand-elems re)
                                      db ec))
                   ((and (eq lkind :scalar) (eq rkind :scalar))
                    (let ((la (expr-affinity le db nil ec))
@@ -1639,9 +1679,9 @@ subqueries."
                (multiple-value-bind (hv hk) (eval-row-or-scalar he ec)
                  (cond
                    ((and (eq ak :row) (eq lk :row) (eq hk :row))
-                    (let* ((ae-i (and (row-expr-p ae) (row-expr-items ae)))
-                           (le-i (and (row-expr-p le) (row-expr-items le)))
-                           (he-i (and (row-expr-p he) (row-expr-items he)))
+                    (let* ((ae-i (%row-operand-elems ae))
+                           (le-i (%row-operand-elems le))
+                           (he-i (%row-operand-elems he))
                            (r (sql-and (sql-compare-rows :ge av lv ae-i le-i db ec)
                                        (sql-compare-rows :le av hv ae-i he-i db ec))))
                       (if (between-expr-not-p e) (sql-not r) r)))
@@ -1708,7 +1748,10 @@ subqueries."
              (multiple-value-bind (b bk) (eval-row-or-scalar re ec)
                (let ((same (cond
                              ((and (eq ak :row) (eq bk :row))
-                              (sql-rows-null-equal-p a b))
+                              (sql-rows-null-equal-p a b
+                                                     (%row-operand-elems le)
+                                                     (%row-operand-elems re)
+                                                     (ectx-db ec) ec))
                              ((and (eq ak :scalar) (eq bk :scalar))
                               (sql-null-equal-p a b))
                              (t (%row-value-misused)))))
@@ -1979,10 +2022,16 @@ and no non-deterministic functions (any nested subquery is checked recursively).
                                     (length cols) n)))
           (if (null rows)
               (setq empty t)
-              (dolist (r rows)
-                (let ((cmp (sql-compare-rows :eq lvec r lelems nil db ec)))
-                  (cond ((eql cmp 1) (setq found t))
-                        ((sql-null-p cmp) (setq has-null t)))))))
+              (let ((vrows (and (stmt-values-p q) (stmt-values-rows q)))
+                    (selems (and (stmt-select-p q) (%safe-select-elem-exprs q))))
+                (do ((rs rows (cdr rs))
+                     (vs vrows (and vs (cdr vs))))
+                    ((null rs))
+                  (let ((cmp (sql-compare-rows :eq lvec (car rs) lelems
+                                               (if vs (car vs) selems)
+                                               db ec)))
+                    (cond ((eql cmp 1) (setq found t))
+                          ((sql-null-p cmp) (setq has-null t))))))))
         (let ((items (in-expr-items e)))
           (if (null items)
               (setq empty t)
@@ -1990,7 +2039,7 @@ and no non-deterministic functions (any nested subquery is checked recursively).
                 (multiple-value-bind (rv rk) (eval-row-or-scalar it ec)
                   (unless (eq rk :row) (%row-value-misused))
                   (let ((cmp (sql-compare-rows :eq lvec rv lelems
-                                               (and (row-expr-p it) (row-expr-items it))
+                                               (%row-operand-elems it)
                                                db ec)))
                     (cond ((eql cmp 1) (setq found t))
                           ((sql-null-p cmp) (setq has-null t)))))))))
@@ -2002,13 +2051,17 @@ and no non-deterministic functions (any nested subquery is checked recursively).
 
 (defun eval-in (e ec)
   (let* ((db (ectx-db ec))
-         (arg-e (in-expr-arg e)))
+         (arg-e (in-expr-arg e))
+         (pre-v nil)
+         (have-v nil))
     (when (or (row-expr-p arg-e) (subquery-expr-p arg-e))
       (multiple-value-bind (lv lkind) (eval-row-or-scalar arg-e ec)
         (when (eq lkind :row)
           (return-from eval-in
-            (eval-in-row arg-e lv (and (row-expr-p arg-e) (row-expr-items arg-e)) e ec)))))
-    (let* ((v (eval-expr arg-e ec))
+            (eval-in-row arg-e lv (%row-operand-elems arg-e) e ec)))
+        (setq pre-v lv
+              have-v t)))
+    (let* ((v (if have-v pre-v (eval-expr arg-e ec)))
            (vaff (expr-affinity arg-e db nil ec))
            (notp (in-expr-not-p e))
            (coll (expr-collation-name arg-e db nil ec))
