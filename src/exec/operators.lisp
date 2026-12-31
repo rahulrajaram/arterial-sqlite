@@ -15,7 +15,10 @@
 
 (defstruct colgroup alias names values)
 (defstruct rowframe groups)
-(defstruct ectx frame outers db params agg)
+;; EXCLUDED holds the proposed row of an INSERT ... ON CONFLICT DO UPDATE as a
+;; colgroup whose alias is "excluded", so excluded.<col> resolves without ever
+;; shadowing the unqualified column names of the conflicting row.
+(defstruct ectx frame outers db params agg excluded)
 (defstruct rsource groups rows)
 (defstruct colref-node gi ci)          ; (group index, column index) inside a frame
 (defstruct gbucket rep rows)
@@ -111,6 +114,13 @@ holds COALESCE(left.c, right.c) as SQLite requires."
 
 (defun resolve-column (ec table name)
   "Resolve TABLE.NAME (TABLE may be NIL) to (values VALUES-VECTOR INDEX)."
+  (let ((exc (ectx-excluded ec)))
+    (when (and exc table (string-equal table "excluded"))
+      (let ((i (group-find-name exc name)))
+        (if i
+            (return-from resolve-column (values (colgroup-values exc) i))
+            (error 'sql-runtime-error :code "42703"
+                   :message (format nil "no such column: ~A.~A" table name))))))
   (let ((hit (frame-lookup (ectx-frame ec) table name)))
     (when hit
       (return-from resolve-column (values (colgroup-values (car hit)) (cdr hit))))
@@ -2946,10 +2956,41 @@ Returns (values COLUMN-NAMES ROWS T) when handled, or NIL to fall back."
 ;;;; SELECT execution
 ;;;; ---------------------------------------------------------------------------
 
+(defun values-column-names (ncols)
+  "The SQLite column names of a VALUES result: column1, column2, ..."
+  (let ((out nil))
+    (do ((i ncols (1- i)))
+        ((<= i 0) out)
+      (push (format nil "column~D" i) out))))
+
+(defun exec-values (stmt db params outer-ectx)
+  "Execute a standalone VALUES statement.  Returns (values COLUMN-NAMES ROWS);
+every row must carry the same number of terms."
+  (let* ((rexprs (stmt-values-rows stmt))
+         (ncols (if rexprs (length (first rexprs)) 0))
+         (outers (if outer-ectx
+                     (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
+                     nil))
+         (ec (make-ectx :frame (make-rowframe :groups nil) :outers outers
+                        :db db :params params))
+         (rows nil))
+    (dolist (r rexprs)
+      (unless (= (length r) ncols)
+        (error 'sql-runtime-error :code "42601"
+               :message "all VALUES must have the same number of terms"))
+      (let ((vals (make-array ncols))
+            (i 0))
+        (dolist (e r)
+          (setf (aref vals i) (eval-expr e ec))
+          (incf i))
+        (push vals rows)))
+    (values (list-to-vec (values-column-names ncols)) (nreverse rows))))
+
 (defun exec-select (stmt db params outer-ectx)
-  "Execute a SELECT query, simple, compound (set operations) or WITH.
-Returns (values COLUMN-NAMES ROWS)."
+  "Execute a SELECT query, simple, compound (set operations) or WITH, or a
+standalone VALUES query.  Returns (values COLUMN-NAMES ROWS)."
   (cond
+    ((stmt-values-p stmt) (exec-values stmt db params outer-ectx))
     ((stmt-with-p stmt) (exec-with stmt db params outer-ectx))
     ((stmt-setop-p stmt) (exec-setop stmt db params outer-ectx))
     (t (exec-select-simple stmt db params outer-ectx))))

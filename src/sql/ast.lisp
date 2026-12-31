@@ -61,11 +61,35 @@
 ;; ALTER TABLE tbl ADD [COLUMN] <col-def>
 (defstruct stmt-alter-add table col)
 
-(defstruct stmt-insert table columns rows query)
+;; INSERT INTO tbl [(cols)] VALUES (...) | SELECT ...
+;;
+;; OR-CLAUSE is the statement level conflict resolution algorithm:
+;;   NIL (the default ABORT), :ignore, :replace, :abort, :fail or :rollback.
+;; UPSERT-ACTION is NIL (no ON CONFLICT clause), :nothing (DO NOTHING) or
+;; :update (DO UPDATE SET ...); UPSERT-TARGET is :any when the conflict target
+;; was omitted, else the list of target column names.  UPSERT-SETS holds the
+;; DO UPDATE assignments as (column . expression) pairs and UPSERT-WHERE the
+;; optional WHERE of the DO UPDATE.  RETURNING holds the select-items of a
+;; trailing RETURNING clause (NIL when absent).
+(defstruct stmt-insert table columns rows query
+  (or-clause nil)
+  (upsert-target nil)
+  (upsert-action nil)
+  (upsert-sets nil)
+  (upsert-where nil)
+  (returning nil))
 
-(defstruct stmt-update table alias sets where)
+;; UPDATE tbl [alias] SET col = expr [, ...] [FROM from-clause] [WHERE expr]
+(defstruct stmt-update table alias sets where
+  (from nil)
+  (returning nil))
 
-(defstruct stmt-delete table alias where)
+(defstruct stmt-delete table alias where
+  (returning nil))
+
+;; A standalone VALUES (e1, e2), (e3, e4) query: ROWS is a list of expression
+;; lists, exposed as columns column1, column2, ...
+(defstruct stmt-values rows)
 
 (defstruct stmt-create-table name columns if-not-exists
   ;; table-level CHECK constraint expressions
@@ -134,7 +158,7 @@
 (defun stmt-node-p (x)
   "True when X is any statement AST node."
   (or (stmt-select-p x) (stmt-setop-p x) (stmt-with-p x) (stmt-alter-add-p x)
-      (stmt-alter-drop-column-p x) (stmt-pragma-p x)
+      (stmt-alter-drop-column-p x) (stmt-pragma-p x) (stmt-values-p x)
       (stmt-insert-p x) (stmt-update-p x) (stmt-delete-p x)
       (stmt-create-table-p x) (stmt-create-table-as-p x)
       (stmt-alter-rename-table-p x) (stmt-alter-rename-column-p x)

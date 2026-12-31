@@ -974,23 +974,169 @@ whose column list names it."
     (dolist (e exprs (nreverse out))
       (push (eval-expr e ec) out))))
 
-(defun exec-insert (db stmt params)
-  (let* ((name (stmt-insert-table stmt))
-         (tbl (require-table db name))
-         (cols (asql-table-columns tbl))
-         (ncols (length cols))
-         (cnames (table-col-names tbl))
-         (stmt-cols (stmt-insert-columns stmt))
-         (idxs (if stmt-cols
-                   (mapcar (lambda (cn)
-                             (let ((pos (position cn cnames :test #'string=)))
-                               (unless pos
-                                 (error 'sql-runtime-error :code "42703"
-                                        :message (format nil "no such column: ~A" cn)))
-                               pos))
-                           stmt-cols)
-                   (let ((l nil)) (dotimes (i ncols (nreverse l)) (push i l)))))
-         (new-rows nil))
+;;; ---------------------------------------------------------------------------
+;;; Per-row constraint checks (INSERT OR IGNORE / REPLACE / ON CONFLICT)
+;;; ---------------------------------------------------------------------------
+;;;
+;;; VALIDATE-ROW-SET checks a whole batch at once, which is all an ordinary
+;;; INSERT / UPDATE needs.  Conflict resolution (OR IGNORE, REPLACE, ON CONFLICT)
+;;; changes the row set *between* rows, so it needs a per-row check that
+;;; *reports* a violation instead of signalling it.  Each check returns NIL when
+;;; the row is acceptable, or (CODE . MESSAGE) with the same SQLSTATE and text
+;;; VALIDATE-ROW-SET would have signalled.
+
+(defun unique-key-cols (tbl)
+  "Column indexes of TBL carrying a PRIMARY KEY or UNIQUE constraint."
+  (let* ((cols (asql-table-columns tbl))
+         (n (length cols))
+         (out nil))
+    (dotimes (i n (nreverse out))
+      (let ((c (aref cols i)))
+        (when (or (colinfo-primary-key c) (colinfo-unique c))
+          (push i out))))))
+
+(defun row-conflicts (tbl row others)
+  "Every (COLIDX . EXISTING-ROW) collision between ROW and OTHERS on a PRIMARY
+KEY / UNIQUE column of TBL.  NULLs never collide, exactly as in SQLite."
+  (let ((out nil))
+    (dolist (ci (unique-key-cols tbl) (nreverse out))
+      (let ((v (aref row ci)))
+        (unless (sql-null-p v)
+          (let ((k (sql-value-key v)))
+            (dolist (r others)
+              (let ((rv (aref r ci)))
+                (unless (sql-null-p rv)
+                  (when (equal k (sql-value-key rv))
+                    (push (cons ci r) out)))))))))))
+
+(defun row-conflict-rows-on (tbl row others cols)
+  "The first row of OTHERS that ROW collides with on the columns COLS, or NIL."
+  (dolist (ci cols nil)
+    (let ((v (aref row ci)))
+      (unless (sql-null-p v)
+        (let ((k (sql-value-key v)))
+          (dolist (r others)
+            (let ((rv (aref r ci)))
+              (when (and (not (sql-null-p rv)) (equal k (sql-value-key rv)))
+                (return-from row-conflict-rows-on r)))))))))
+
+(defun row-not-null-violation (tbl row)
+  "NIL, or (CODE . MESSAGE) when ROW holds a NULL in a NOT NULL column of TBL."
+  (let* ((cols (asql-table-columns tbl))
+         (n (length cols)))
+    (dotimes (i n nil)
+      (let ((c (aref cols i)))
+        (when (and (colinfo-not-null c) (sql-null-p (aref row i)))
+          (return (cons "23502"
+                        (format nil "NOT NULL constraint failed: ~A.~A"
+                                (asql-table-name tbl) (colinfo-name c)))))))))
+
+(defun row-unique-violation (tbl row others)
+  "NIL, or (CODE . MESSAGE) when ROW collides with a row of OTHERS on a PRIMARY
+KEY / UNIQUE column of TBL."
+  (let ((c (car (row-conflicts tbl row others))))
+    (when c
+      (cons "23505"
+            (format nil "UNIQUE constraint failed: ~A.~A"
+                    (asql-table-name tbl)
+                    (colinfo-name (aref (asql-table-columns tbl) (car c))))))))
+
+(defun row-check-violation (tbl row db params)
+  "NIL, or (CODE . MESSAGE) when ROW violates a CHECK constraint of TBL."
+  (let ((checks (table-check-list tbl)))
+    (when checks
+      (let ((groups (list (cons (asql-table-name tbl) (table-col-name-vec tbl)))))
+        (let ((ec (make-ectx :frame (row->frame groups row) :db db :params params)))
+          (dolist (ck checks)
+            (let ((v (eval-expr (cdr ck) ec)))
+              (when (and (not (sql-null-p v)) (not (sql-truthy-p v)))
+                (return (cons "23514"
+                              (format nil "CHECK constraint failed: ~A" (car ck))))))))))))
+
+(defun row-fk-violation (tbl row db)
+  "NIL, or (CODE . MESSAGE) when ROW violates a FOREIGN KEY of TBL."
+  (when (and db (asql-db-foreign-keys db))
+    (let ((cols (asql-table-columns tbl)))
+      (dolist (spec (table-fk-list tbl))
+        (let* ((cidx (first spec))
+               (ptable (second spec))
+               (pcol (fk-parent-col-name db spec))
+               (buckets (if pcol (fk-parent-buckets db ptable pcol) nil))
+               (v (aref row cidx)))
+          (unless (sql-null-p v)
+            (when (or (null buckets)
+                      (not (nth-value 1 (gethash (sql-value-key v) buckets))))
+              (return (cons "23503"
+                            (format nil "FOREIGN KEY constraint failed: ~A.~A references ~A(~A)"
+                                    (asql-table-name tbl)
+                                    (colinfo-name (aref cols cidx))
+                                    ptable pcol))))))))))
+
+(defun row-violation (tbl row others db params)
+  "The first constraint violation of ROW against TBL's other rows OTHERS, as
+(CODE . MESSAGE), or NIL.  Checks run in SQLite's reporting order:
+NOT NULL, UNIQUE, CHECK, FOREIGN KEY."
+  (or (row-not-null-violation tbl row)
+      (row-unique-violation tbl row others)
+      (row-check-violation tbl row db params)
+      (row-fk-violation tbl row db)))
+
+(defun signal-violation (v)
+  (when v
+    (error 'sql-runtime-error :code (car v) :message (cdr v))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; RETURNING projection
+;;;; ---------------------------------------------------------------------------
+
+(defun returning-plan (items alias cnames)
+  "Expand the RETURNING ITEMS of a statement whose post-statement rows are
+visible under table ALIAS with column names CNAMES (a vector).  Returns an
+alist of (EXPRESSION . OUTPUT-NAME)."
+  (let ((out nil))
+    (dolist (it items (nreverse out))
+      (let ((e (select-item-expr it))
+            (nm (select-item-alias it)))
+        (if (star-expr-p e)
+            (let ((tbl (star-expr-table e)))
+              (unless (or (null tbl) (string= tbl alias))
+                (error 'sql-runtime-error :code "42P01"
+                       :message (format nil "no such table: ~A" tbl)))
+              (dotimes (i (length cnames))
+                (let ((cn (aref cnames i)))
+                  (push (cons (make-col-expr :table alias :name cn) cn) out))))
+            (push (cons e (or nm (if (col-expr-p e) (col-expr-name e) "expr"))) out))))))
+
+(defun returning-eval (plan alias cnames row db params)
+  "Evaluate a RETURNING PLAN against one post-statement ROW; list of values."
+  (let ((ec (make-ectx :frame (row->frame (list (cons alias cnames)) row)
+                       :outers nil :db db :params params)))
+    (mapcar (lambda (p) (eval-expr (car p) ec)) plan)))
+
+(defun returning-result (plan alias cnames rows db params)
+  "Project ROWS through PLAN: (values COLUMN-NAMES ROW-LISTS)."
+  (values (mapcar #'cdr plan)
+          (mapcar (lambda (r) (returning-eval plan alias cnames r db params))
+                  rows)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; INSERT
+;;;; ---------------------------------------------------------------------------
+
+(defun resolve-assignment-columns (tbl sets)
+  "Resolve the column names of an assignment list SETS against TBL."
+  (mapcar (lambda (s)
+            (let ((pos (position (car s) (table-col-names tbl) :test #'string=)))
+              (unless pos
+                (error 'sql-runtime-error :code "42703"
+                       :message (format nil "no such column: ~A" (car s))))
+              (cons pos (cdr s))))
+          sets))
+
+(defun insert-candidate-rows (db stmt tbl idxs params)
+  "Evaluate the VALUES / SELECT source of STMT into the list of proposed row
+vectors for TBL (column DEFAULTs applied, listed columns overwritten)."
+  (let ((rows nil))
     (cond
       ((stmt-insert-rows stmt)
        (let ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
@@ -1005,7 +1151,7 @@ whose column list names it."
                   (vs vals (cdr vs)))
                  ((null is))
                (setf (aref row (car is)) (car vs)))
-             (push row new-rows)))))
+             (push row rows)))))
       ((stmt-insert-query stmt)
        (multiple-value-bind (qcols qrows)
            (exec-select (stmt-insert-query stmt) db params nil)
@@ -1020,82 +1166,355 @@ whose column list names it."
                   (i 0 (1+ i)))
                  ((null is))
                (setf (aref row (car is)) (aref r i)))
-             (push row new-rows)))))
+             (push row rows)))))
       (t (error 'sql-syntax-error :message "INSERT requires VALUES or SELECT")))
-    (setq new-rows (nreverse new-rows))
-    (when new-rows
-      (let ((all (append (asql-table-rows tbl) new-rows)))
-        (validate-row-set tbl all new-rows db params)
-        (setf (asql-table-rows tbl) all)))
-    (when new-rows (db-mark-table-dirty db name))
-    (make-exec-result :command-p t :tag (format nil "INSERT 0 ~D" (length new-rows)))))
+    (nreverse rows)))
+
+(defun resolve-upsert-target (tbl target)
+  "Conflict target columns of an ON CONFLICT clause: :ANY when the target was
+omitted, else the one column index carrying a PRIMARY KEY / UNIQUE constraint.
+A target that names no unique constraint is refused exactly like SQLite."
+  (if (eq target :any)
+      :any
+      (progn
+        (when (or (null target) (/= (length target) 1))
+          (error 'sql-runtime-error :code "42601"
+                 :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+        (let* ((cname (first target))
+               (idx (position cname (table-col-names tbl) :test #'string=)))
+          (unless idx
+            (error 'sql-runtime-error :code "42703"
+                   :message (format nil "no such column: ~A" cname)))
+          (let ((c (aref (asql-table-columns tbl) idx)))
+            (unless (or (colinfo-primary-key c) (colinfo-unique c))
+              (error 'sql-runtime-error :code "42601"
+                     :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+            (list idx))))))
+
+(defstruct ins-state
+  db tbl name alias cnames params or-clause upsert-action target-cols sets uwhere
+  ret-plan rows tail updated tally (ret-rows nil))
+
+(defun record-returning-row (st row)
+  "Remember the RETURNING projection of the post-statement ROW."
+  (let ((plan (ins-state-ret-plan st)))
+    (when plan
+      (push (returning-eval plan (ins-state-alias st) (ins-state-cnames st) row
+                            (ins-state-db st) (ins-state-params st))
+            (ins-state-ret-rows st))))
+  (values))
+
+(defun insert-install-row (st row)
+  "Append ROW to the state's current row list, count it and record RETURNING."
+  (let ((tail (ins-state-tail st)))
+    (if tail
+        (let ((cell (list row)))
+          (setf (cdr tail) cell
+                (ins-state-tail st) cell))
+        (setf (ins-state-rows st) (list row)
+              (ins-state-tail st) (ins-state-rows st))))
+  (incf (ins-state-tally st))
+  (record-returning-row st row)
+  nil)
+
+(defun insert-replace-row (st cand)
+  "INSERT OR REPLACE one row: delete every row conflicting on any PRIMARY KEY /
+UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
+  (let* ((tbl (ins-state-tbl st))
+         (db (ins-state-db st))
+         (params (ins-state-params st))
+         (row (vec-copy cand))
+         (cols (asql-table-columns tbl))
+         (n (length cols)))
+    ;; SQLite's REPLACE substitutes the column DEFAULT for a NULL in a NOT NULL
+    ;; column; a column without a default keeps the NULL and then aborts.
+    (dotimes (i n)
+      (let ((c (aref cols i)))
+        (when (and (colinfo-not-null c) (sql-null-p (aref row i)))
+          (let ((d (colinfo-default c)))
+            (when d
+              (setf (aref row i)
+                    (eval-expr d (make-ectx :frame (make-rowframe :groups nil)
+                                            :db db :params params))))))))
+    (signal-violation (row-not-null-violation tbl row))
+    (signal-violation (row-check-violation tbl row db params))
+    (signal-violation (row-fk-violation tbl row db))
+    (let ((conflicts (row-conflicts tbl row (ins-state-rows st))))
+      (when conflicts
+        (let* ((dead (remove-duplicates (mapcar #'cdr conflicts) :test #'eq))
+               (post (let ((acc nil))
+                       (dolist (r (ins-state-rows st) (nreverse acc))
+                         (unless (member r dead :test #'eq) (push r acc))))))
+          ;; the conflicting rows are really deleted: a child row still pointing
+          ;; at one of their keys refuses the REPLACE (SQLSTATE 23503)
+          (fk-enforce-parent-change db (ins-state-name st) (ins-state-rows st) post)
+          (setf (ins-state-rows st) post
+                (ins-state-tail st) (last post)))))
+    ;; after deleting every conflicting row no uniqueness conflict may remain
+    (signal-violation (row-unique-violation tbl row (ins-state-rows st)))
+    (insert-install-row st row)))
+
+(defun upsert-do-update (st cand existing)
+  "ON CONFLICT DO UPDATE: rewrite the conflicting row EXISTING from CAND."
+  (let* ((tbl (ins-state-tbl st))
+         (db (ins-state-db st))
+         (params (ins-state-params st))
+         (cnames (ins-state-cnames st))
+         (alias (ins-state-alias st))
+         (rows (ins-state-rows st))
+         (ec (make-ectx :frame (row->frame (list (cons alias cnames)) existing)
+                        :outers nil :db db :params params
+                        :excluded (make-colgroup :alias "excluded" :names cnames
+                                                 :values cand)))
+         (uwhere (ins-state-uwhere st)))
+    ;; the WHERE and every SET expression read the *existing* row (the SETs are
+    ;; all evaluated against the pre-update row); the proposed row is visible as
+    ;; excluded.<col>
+    (if (and uwhere (not (sql-truthy-p (eval-expr uwhere ec))))
+        nil
+        (let* ((nr (vec-copy existing))
+               (others (remove existing rows :test #'eq)))
+          (dolist (s (ins-state-sets st))
+            (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
+          (signal-violation (row-violation tbl nr others db params))
+          (let ((post (substitute nr existing rows :test #'eq)))
+            (fk-enforce-parent-change db (ins-state-name st) rows post)
+            (setf (ins-state-rows st) post
+                  (ins-state-tail st) (last post)))
+          (setf (gethash existing (ins-state-updated st)) t
+                (gethash nr (ins-state-updated st)) t)
+          (incf (ins-state-tally st))
+          (record-returning-row st nr)
+          nil))))
+
+(defun insert-upsert-row (st cand)
+  "One row of an INSERT ... ON CONFLICT DO NOTHING / DO UPDATE statement."
+  (let* ((tbl (ins-state-tbl st))
+         (db (ins-state-db st))
+         (params (ins-state-params st))
+         (rows (ins-state-rows st))
+         (or-clause (ins-state-or-clause st))
+         (tcols (ins-state-target-cols st))
+         (hit (row-conflict-rows-on tbl cand rows
+                                    (if (eq tcols :any)
+                                        (unique-key-cols tbl)
+                                        tcols))))
+    (cond
+      ((null hit)
+       ;; no conflict on the ON CONFLICT target: an ordinary insert, where every
+       ;; other constraint follows the statement's OR clause
+       (let ((v (row-violation tbl cand rows db params)))
+         (cond ((null v) (insert-install-row st cand) nil)
+               ((eq or-clause :ignore) nil)
+               ((eq or-clause :fail) :stop)
+               (t (signal-violation v)))))
+      ((eq (ins-state-upsert-action st) :nothing) nil)
+      ((gethash hit (ins-state-updated st))
+       (error 'sql-runtime-error :code "21000"
+              :message "ON CONFLICT DO UPDATE command cannot affect row a second time"))
+      (t (upsert-do-update st cand hit)))))
+
+(defun insert-apply-row (st cand)
+  "Resolve one proposed insert row CAND; :STOP when OR FAIL ends the statement."
+  (let ((or-clause (ins-state-or-clause st)))
+    (cond
+      ((eq or-clause :replace)
+       (insert-replace-row st cand)
+       nil)
+      ((ins-state-upsert-action st) (insert-upsert-row st cand))
+      (t
+       (let ((v (row-violation (ins-state-tbl st) cand (ins-state-rows st)
+                               (ins-state-db st) (ins-state-params st))))
+         (cond ((null v) (insert-install-row st cand) nil)
+               ((eq or-clause :ignore) nil)
+               ((eq or-clause :fail) :stop)
+               (t (signal-violation v))))))))
+
+(defun exec-insert-conflicts (db stmt tbl name idxs params)
+  "Row-by-row INSERT for OR IGNORE / OR REPLACE / OR FAIL and ON CONFLICT: the
+conflict resolution of one row changes the row set the next row sees.  The
+statement is atomic: an error restores the pre-statement rows."
+  (let* ((cnames (table-col-name-vec tbl))
+         (action (stmt-insert-upsert-action stmt))
+         (returning (stmt-insert-returning stmt))
+         (orig (asql-table-rows tbl))
+         (rows (copy-list orig))
+         (st (make-ins-state :db db :tbl tbl :name name :alias name :cnames cnames
+                             :params params
+                             :or-clause (stmt-insert-or-clause stmt)
+                             :upsert-action action
+                             :target-cols (if action
+                                              (resolve-upsert-target
+                                               tbl (stmt-insert-upsert-target stmt))
+                                              nil)
+                             :sets (resolve-assignment-columns
+                                    tbl (stmt-insert-upsert-sets stmt))
+                             :uwhere (stmt-insert-upsert-where stmt)
+                             :ret-plan (when returning
+                                         (returning-plan returning name cnames))
+                             :rows rows
+                             :tail (last rows)
+                             :updated (make-hash-table :test 'eq)
+                             :tally 0)))
+    (handler-case
+        (let ((stop nil))
+          (dolist (cand (insert-candidate-rows db stmt tbl idxs params))
+            (unless stop
+              (when (eq (insert-apply-row st cand) :stop)
+                (setq stop t)))))
+      (error (e)
+        (setf (asql-table-rows tbl) orig)
+        (error e)))
+    (when (> (ins-state-tally st) 0)
+      (setf (asql-table-rows tbl) (ins-state-rows st))
+      (db-mark-table-dirty db name))
+    (let ((tag (format nil "INSERT 0 ~D" (ins-state-tally st))))
+      (if (ins-state-ret-plan st)
+          (make-exec-result :columns (mapcar #'cdr (ins-state-ret-plan st))
+                            :rows (nreverse (ins-state-ret-rows st))
+                            :command-p t :tag tag)
+          (make-exec-result :command-p t :tag tag)))))
+
+(defun exec-insert (db stmt params)
+  (let* ((name (stmt-insert-table stmt))
+         (tbl (require-table db name))
+         (cols (asql-table-columns tbl))
+         (ncols (length cols))
+         (cnames (table-col-names tbl))
+         (stmt-cols (stmt-insert-columns stmt))
+         (or-clause (stmt-insert-or-clause stmt))
+         (upsert-action (stmt-insert-upsert-action stmt))
+         (returning (stmt-insert-returning stmt))
+         (idxs (if stmt-cols
+                   (mapcar (lambda (cn)
+                             (let ((pos (position cn cnames :test #'string=)))
+                               (unless pos
+                                 (error 'sql-runtime-error :code "42703"
+                                        :message (format nil "no such column: ~A" cn)))
+                               pos))
+                           stmt-cols)
+                   (let ((l nil)) (dotimes (i ncols (nreverse l)) (push i l))))))
+    (if (or (not (member or-clause '(nil :abort))) upsert-action)
+        (exec-insert-conflicts db stmt tbl name idxs params)
+        ;; plain INSERT: one atomic batch, exactly as before
+        (let ((new-rows (insert-candidate-rows db stmt tbl idxs params)))
+          (when new-rows
+            (let ((all (append (asql-table-rows tbl) new-rows)))
+              (validate-row-set tbl all new-rows db params)
+              (setf (asql-table-rows tbl) all)))
+          (when new-rows (db-mark-table-dirty db name))
+          (if returning
+              (let* ((cnamev (table-col-name-vec tbl))
+                     (plan (returning-plan returning name cnamev)))
+                (multiple-value-bind (rcnames rrows)
+                    (returning-result plan name cnamev new-rows db params)
+                  (make-exec-result :columns rcnames :rows rrows :command-p t
+                                    :tag (format nil "INSERT 0 ~D"
+                                                 (length new-rows)))))
+              (make-exec-result :command-p t
+                                :tag (format nil "INSERT 0 ~D" (length new-rows))))))))
 
 (defun exec-update (db stmt params)
   (let* ((tname (stmt-update-table stmt))
          (tbl (require-table db tname))
-         (cols (asql-table-columns tbl))
-         (cnames (table-col-names tbl))
+         (cnamev (table-col-name-vec tbl))
          (alias (or (stmt-update-alias stmt) tname))
-         (groups (list (cons alias (coerce cnames 'vector))))
-         (sets (stmt-update-sets stmt))
+         (groups (list (cons alias cnamev)))
+         (resolved (resolve-assignment-columns tbl (stmt-update-sets stmt)))
          (where (stmt-update-where stmt))
+         (from (stmt-update-from stmt))
+         (returning (stmt-update-returning stmt))
+         (rplan (when returning (returning-plan returning alias cnamev)))
          (new-rows nil)
          (changed nil)
          (count 0))
-    ;; resolve target columns eagerly
-    (let ((resolved
-           (mapcar (lambda (s)
-                     (let ((pos (position (car s) cnames :test #'string=)))
-                       (unless pos
-                         (error 'sql-runtime-error :code "42703"
-                                :message (format nil "no such column: ~A" (car s))))
-                       (cons pos (cdr s))))
-                   sets)))
-      (dolist (r (asql-table-rows tbl))
-        (let* ((frame (row->frame groups r))
-               (ec (make-ectx :frame frame :outers nil :db db :params params)))
-          (if (or (null where) (sql-truthy-p (eval-expr where ec)))
-              (let ((nr (vec-copy r)))
-                (dolist (s resolved)
-                  (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
-                (incf count)
-                (push nr changed)
-                (push nr new-rows))
-              (push r new-rows)))))
-    (setq new-rows (nreverse new-rows))
+    (if from
+        ;; UPDATE ... FROM: nested loop of every target row against the FROM
+        ;; sources; the first matching source row updates the target row (SQLite
+        ;; leaves the choice unspecified, this picks a deterministic first match)
+        (let* ((src (build-from from db params nil))
+               (fgroups (rsource-groups src))
+               (frows (rsource-rows src))
+               (allgroups (append groups fgroups)))
+          (dolist (r (asql-table-rows tbl))
+            (let ((match nil))
+              (dolist (fr frows)
+                (unless match
+                  (let ((ec (make-ectx :frame (row->frame allgroups (concat-rows r fr))
+                                       :outers nil :db db :params params)))
+                    (when (or (null where) (sql-truthy-p (eval-expr where ec)))
+                      (setq match ec)))))
+              (if match
+                  (let ((nr (vec-copy r)))
+                    (dolist (s resolved)
+                      (setf (aref nr (car s)) (eval-expr (cdr s) match)))
+                    (incf count)
+                    (push nr changed)
+                    (push nr new-rows))
+                  (push r new-rows)))))
+        (dolist (r (asql-table-rows tbl))
+          (let* ((frame (row->frame groups r))
+                 (ec (make-ectx :frame frame :outers nil :db db :params params)))
+            (if (or (null where) (sql-truthy-p (eval-expr where ec)))
+                (let ((nr (vec-copy r)))
+                  (dolist (s resolved)
+                    (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
+                  (incf count)
+                  (push nr changed)
+                  (push nr new-rows))
+                (push r new-rows)))))
+    (setq new-rows (nreverse new-rows)
+          changed (nreverse changed))
     (when (> count 0)
       ;; NOT NULL / CHECK / FOREIGN KEY only apply to the rows this UPDATE
       ;; rewrote; uniqueness is checked against the whole post-update row set
-      (validate-row-set tbl new-rows (nreverse changed) db params)
+      (validate-row-set tbl new-rows changed db params)
       ;; a child row still pointing at a key this UPDATE removes refuses it
       (fk-enforce-parent-change db tname (asql-table-rows tbl) new-rows))
     (setf (asql-table-rows tbl) new-rows)
     (when (> count 0) (db-mark-table-dirty db tname))
-    (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count))))
+    (if rplan
+        (make-exec-result :columns (mapcar #'cdr rplan)
+                          :rows (mapcar (lambda (r)
+                                          (returning-eval rplan alias cnamev r
+                                                          db params))
+                                        changed)
+                          :command-p t :tag (format nil "UPDATE ~D" count))
+        (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count)))))
 
 (defun exec-delete (db stmt params)
   (let* ((tname (stmt-delete-table stmt))
          (tbl (require-table db tname))
-         (cols (asql-table-columns tbl))
-         (cnames (table-col-names tbl))
+         (cnamev (table-col-name-vec tbl))
          (alias (or (stmt-delete-alias stmt) tname))
-         (groups (list (cons alias (coerce cnames 'vector))))
+         (groups (list (cons alias cnamev)))
          (where (stmt-delete-where stmt))
+         (returning (stmt-delete-returning stmt))
+         (rplan (when returning (returning-plan returning alias cnamev)))
          (new-rows nil)
+         (gone nil)
          (count 0))
     (dolist (r (asql-table-rows tbl))
       (let* ((frame (row->frame groups r))
              (ec (make-ectx :frame frame :outers nil :db db :params params)))
         (if (or (null where) (sql-truthy-p (eval-expr where ec)))
-            (incf count)
+            (progn (incf count) (push r gone))
             (push r new-rows))))
+    (setq new-rows (nreverse new-rows)
+          gone (nreverse gone))
     ;; a child row still pointing at a deleted parent key refuses the DELETE
     (when (> count 0)
-      (fk-enforce-parent-change db tname (asql-table-rows tbl)
-                                (nreverse (copy-list new-rows))))
-    (setf (asql-table-rows tbl) (nreverse new-rows))
+      (fk-enforce-parent-change db tname (asql-table-rows tbl) new-rows))
+    (setf (asql-table-rows tbl) new-rows)
     (when (> count 0) (db-mark-table-dirty db tname))
-    (make-exec-result :command-p t :tag (format nil "DELETE ~D" count))))
+    (if rplan
+        (make-exec-result :columns (mapcar #'cdr rplan)
+                          :rows (mapcar (lambda (r)
+                                          (returning-eval rplan alias cnamev r
+                                                          db params))
+                                        gone)
+                          :command-p t :tag (format nil "DELETE ~D" count))
+        (make-exec-result :command-p t :tag (format nil "DELETE ~D" count)))))
 
 (defun fk-value-keys (rows colidx)
   "Hash of the value keys held by ROWS' column COLIDX (NULLs skipped)."
@@ -1887,6 +2306,7 @@ through the shared database so the whole server keeps one durable baseline."
     ;; can merge it into the latest committed catalog
     (tx-log-record db stmt params)
     (unless (or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt)
+                (stmt-values-p stmt)
                 (stmt-pragma-p stmt) (stmt-begin-p stmt)
                 (asql.sql::stmt-set-p stmt) (asql.sql::stmt-show-p stmt)
                 (asql.sql::stmt-reset-p stmt))
@@ -2020,7 +2440,8 @@ engine can honour are accepted; anything else is refused loudly."
                        ((vectorp params) params)
                        (t (coerce params 'vector)))))
          (cond
-           ((or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt))
+           ((or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt)
+                (stmt-values-p stmt))
             (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
               (make-exec-result :columns (vec-to-list cols)
                                 :rows (mapcar (lambda (r) (vec-to-list r)) rows)

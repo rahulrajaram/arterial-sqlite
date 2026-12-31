@@ -6,11 +6,26 @@
 
 (defvar *tokens* nil "Current token vector.")
 (defvar *tpos* 0 "Index of the current token.")
+(defvar *sql-text* "" "Text of the SQL string currently being parsed.")
 
 (defmacro with-tokens ((sql) &body body)
   `(let* ((*tokens* (coerce (tokenize ,sql) 'simple-vector))
-          (*tpos* 0))
+          (*tpos* 0)
+          (*sql-text* (if (stringp ,sql) ,sql "")))
      ,@body))
+
+(defun token-span-text (start-idx)
+  "Source text of the tokens from START-IDX through the last consumed token.
+Used to derive SQLite-style output column names for unnamed expressions such
+as `RETURNING a + 1' (the column is named after the expression's own text)."
+  (let* ((end-idx (1- *tpos*))
+         (st (if (> start-idx 0) (token-pos (aref *tokens* (1- start-idx))) 0))
+         (en (if (>= end-idx 0) (token-pos (aref *tokens* end-idx)) 0))
+         (text *sql-text*))
+    (if (and (stringp text) (<= 0 st en) (<= en (length text)))
+        (string-trim '(#\Space #\Tab #\Newline #\Return)
+                     (subseq text st en))
+        "")))
 
 (defun peek (&optional (k 0))
   "The token K positions ahead (clamped to the trailing :eof token)."
@@ -65,10 +80,18 @@
 (defun parse-expr-list ()
   (parse-comma-list #'parse-expr))
 
+(defparameter *no-alias-words*
+  '("returning" "conflict")
+  "Contextual clause words that are not reserved keywords but can never start
+an implicit alias (so `UPDATE t SET ... FROM u RETURNING x' keeps RETURNING
+out of the alias position).")
+
 (defun parse-opt-alias ()
   (cond
     ((accept-kw "as") (parse-name "alias"))
-    ((ident-token-p (peek)) (token-val (next-tok)))
+    ((and (ident-token-p (peek))
+          (not (member (token-val (peek)) *no-alias-words* :test #'string=)))
+     (token-val (next-tok)))
     (t nil)))
 
 ;;;; ---------------------------------------------------------------------------
@@ -469,9 +492,10 @@ the whole query."
 (defun parse-table-factor ()
   (cond
     ((accept-punct "(")
-     (let ((inner (if (or (kw-p (peek) "select") (kw-p (peek) "with"))
-                      (parse-select)
-                      (parse-from-clause))))
+     (let ((inner (cond ((or (kw-p (peek) "select") (kw-p (peek) "with"))
+                         (parse-select))
+                        ((kw-p (peek) "values") (parse-values-statement))
+                        (t (parse-from-clause)))))
        (expect-punct ")")
        (let ((alias (parse-opt-alias)))
          (if (stmt-select-p inner)
@@ -495,11 +519,74 @@ the whole query."
 ;;;; INSERT / UPDATE / DELETE
 ;;;; ---------------------------------------------------------------------------
 
-(defun parse-insert ()
-  (expect-kw "insert")
+(defun parse-assignment-list ()
+  "Parse `col = expr [, col = expr ...]' into a list of (COLUMN . EXPRESSION)."
+  (do ((more t) (out nil))
+      ((not more) (nreverse out))
+    (let ((col (parse-name "column name")))
+      (when (accept-punct ".") (setq col (parse-name "column name")))
+      (expect-punct "=")
+      (push (cons col (parse-expr)) out))
+    (setq more (accept-punct ","))))
+
+(defun parse-returning-item ()
+  "One RETURNING output item: an expression (or `*') with an optional alias.
+Unnamed items get the SQLite-style derived column name: a bare column
+reference keeps the column's own name, any other expression is named after its
+source text."
+  (let* ((start *tpos*)
+         (star (punct-p (peek) "*"))
+         (expr (if star
+                   (progn (next-tok) (make-star-expr :table nil))
+                   (parse-expr)))
+         (alias (parse-opt-alias))
+         (name (or alias
+                   (cond (star nil)
+                         ((col-expr-p expr) (col-expr-name expr))
+                         (t (token-span-text start))))))
+    (make-select-item :expr expr :alias name)))
+
+(defun parse-returning-list ()
+  (parse-comma-list #'parse-returning-item))
+
+(defun parse-upsert-clause ()
+  "Parse an optional `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ...
+[WHERE expr]'.  Returns (values TARGET ACTION SETS WHERE) where TARGET is :any
+when the conflict target was omitted, ACTION is NIL, :nothing or :update, and
+SETS is a list of (COLUMN . EXPRESSION) pairs."
+  (let ((target nil) (action nil) (sets nil) (where nil))
+    (unless (accept-kw "on")
+      (return-from parse-upsert-clause (values nil nil nil nil)))
+    (expect-kw "conflict")
+    (if (accept-punct "(")
+        (progn
+          (setq target (parse-name-list))
+          (expect-punct ")"))
+        (setq target :any))
+    ;; SQLite's optional conflict target `WHERE expr' (a partial index filter)
+    ;; has no meaning here: refuse loudly instead of ignoring it.
+    (when (kw-p (peek) "where")
+      (unsupported "ON CONFLICT ... WHERE (partial index target) is not supported"))
+    (expect-kw "do")
+    (cond
+      ((accept-kw "nothing") (setq action :nothing))
+      ((accept-kw "update")
+       (setq action :update)
+       (expect-kw "set")
+       (setq sets (parse-assignment-list))
+       ;; the WHERE binds to the DO UPDATE action (never to a following
+       ;; RETURNING: RETURNING is not an expression operator, so parse-expr stops)
+       (when (accept-kw "where") (setq where (parse-expr))))
+      (t (syntax-err "expected NOTHING or UPDATE after DO")))
+    (values target action sets where)))
+
+(defun parse-insert-body (or-clause)
+  "Parse `INTO tbl [(cols)] VALUES ... | SELECT ... [ON CONFLICT ...]
+[RETURNING ...]' after the INSERT [OR ...] / REPLACE introducer."
   (expect-kw "into")
   (let ((table (parse-name "table name"))
-        (columns nil) (rows nil) (query nil))
+        (columns nil) (rows nil) (query nil)
+        (target nil) (action nil) (sets nil) (uwhere nil) (returning nil))
     (when (and (punct-p (peek) "(")
                (not (kw-p (peek 1) "select"))
                (not (kw-p (peek 1) "with")))
@@ -519,32 +606,69 @@ the whole query."
       ((or (kw-p (peek) "select") (kw-p (peek) "with"))
        (setq query (parse-select)))
       (t (syntax-err "expected VALUES or SELECT in INSERT")))
-    (make-stmt-insert :table table :columns columns :rows rows :query query)))
+    (multiple-value-setq (target action sets uwhere) (parse-upsert-clause))
+    (when (accept-kw "returning")
+      (setq returning (parse-returning-list)))
+    (make-stmt-insert :table table :columns columns :rows rows :query query
+                      :or-clause or-clause :upsert-target target
+                      :upsert-action action :upsert-sets sets
+                      :upsert-where uwhere :returning returning)))
+
+(defun parse-insert ()
+  (let ((or-clause nil))
+    (cond
+      ;; bare REPLACE INTO ... is spelled INSERT OR REPLACE INTO ...
+      ((accept-kw "replace") (setq or-clause :replace))
+      (t
+       (expect-kw "insert")
+       (when (accept-kw "or")
+         (cond ((accept-kw "ignore") (setq or-clause :ignore))
+               ((accept-kw "replace") (setq or-clause :replace))
+               ((accept-kw "abort") (setq or-clause :abort))
+               ((accept-kw "fail") (setq or-clause :fail))
+               ((accept-kw "rollback") (setq or-clause :rollback))
+               (t (syntax-err "expected IGNORE, REPLACE, ABORT, FAIL or ROLLBACK after OR"))))))
+    (parse-insert-body or-clause)))
 
 (defun parse-update ()
   (expect-kw "update")
   (let ((table (parse-name "table name"))
-        (alias nil) (sets nil) (where nil))
+        (alias nil) (sets nil) (from nil) (where nil) (returning nil))
     (setq alias (parse-opt-alias))
     (expect-kw "set")
-    (do ((more t))
-        ((not more))
-      (let ((col (parse-name "column name")))
-        (when (accept-punct ".") (setq col (parse-name "column name")))
-        (expect-punct "=")
-        (push (cons col (parse-expr)) sets))
-      (setq more (accept-punct ",")))
+    (setq sets (parse-assignment-list))
+    (when (accept-kw "from") (setq from (parse-from-clause)))
     (when (accept-kw "where") (setq where (parse-expr)))
-    (make-stmt-update :table table :alias alias :sets (nreverse sets) :where where)))
+    (when (accept-kw "returning") (setq returning (parse-returning-list)))
+    (make-stmt-update :table table :alias alias :sets sets :where where
+                      :from from :returning returning)))
 
 (defun parse-delete ()
   (expect-kw "delete")
   (expect-kw "from")
   (let ((table (parse-name "table name"))
-        (alias nil) (where nil))
+        (alias nil) (where nil) (returning nil))
     (setq alias (parse-opt-alias))
     (when (accept-kw "where") (setq where (parse-expr)))
-    (make-stmt-delete :table table :alias alias :where where)))
+    (when (accept-kw "returning") (setq returning (parse-returning-list)))
+    (make-stmt-delete :table table :alias alias :where where
+                      :returning returning)))
+
+(defun parse-values-rows ()
+  "Parse the parenthesised row list of a VALUES clause: `(e, ...), (e, ...)'."
+  (do ((more t) (rows nil))
+      ((not more) (nreverse rows))
+    (expect-punct "(")
+    (let ((row (if (punct-p (peek) ")") nil (parse-expr-list))))
+      (expect-punct ")")
+      (push row rows))
+    (setq more (accept-punct ","))))
+
+(defun parse-values-statement ()
+  "Parse a standalone `VALUES (...), (...)' query statement.  Every row must
+have the same number of terms (checked where the rows are evaluated)."
+  (expect-kw "values")
+  (make-stmt-values :rows (parse-values-rows)))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; DDL
@@ -997,7 +1121,7 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
 
 (defparameter *unsupported-statement-words*
   '("vacuum" "attach" "detach" "explain" "reindex"
-    "analyze" "replace" "truncate" "grant" "revoke" "merge" "call" "prepare"
+    "analyze" "truncate" "grant" "revoke" "merge" "call" "prepare"
     "execute" "deallocate" "copy" "do" "listen" "notify"))
 
 (defun parse-statement ()
@@ -1005,8 +1129,9 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
     (cond
       ((kw-p tok "select") (parse-select))
       ((kw-p tok "with") (parse-select))
+      ((kw-p tok "values") (parse-values-statement))
       ((kw-p tok "pragma") (parse-pragma))
-      ((kw-p tok "insert") (parse-insert))
+      ((or (kw-p tok "insert") (kw-p tok "replace")) (parse-insert))
       ((kw-p tok "update") (parse-update))
       ((kw-p tok "delete") (parse-delete))
       ((kw-p tok "create") (parse-create))

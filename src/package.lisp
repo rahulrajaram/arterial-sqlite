@@ -99,10 +99,16 @@
    #:stmt-alter-add-table #:stmt-alter-add-col
    #:stmt-insert #:make-stmt-insert #:stmt-insert-p
    #:stmt-insert-table #:stmt-insert-columns #:stmt-insert-rows #:stmt-insert-query
+   #:stmt-insert-or-clause #:stmt-insert-upsert-target
+   #:stmt-insert-upsert-action #:stmt-insert-upsert-sets
+   #:stmt-insert-upsert-where #:stmt-insert-returning
    #:stmt-update #:make-stmt-update #:stmt-update-p
    #:stmt-update-table #:stmt-update-alias #:stmt-update-sets #:stmt-update-where
+   #:stmt-update-from #:stmt-update-returning
    #:stmt-delete #:make-stmt-delete #:stmt-delete-p
    #:stmt-delete-table #:stmt-delete-alias #:stmt-delete-where
+   #:stmt-delete-returning
+   #:stmt-values #:make-stmt-values #:stmt-values-p #:stmt-values-rows
    #:stmt-create-table #:make-stmt-create-table #:stmt-create-table-p
    #:stmt-create-table-name #:stmt-create-table-columns #:stmt-create-table-if-not-exists
    #:stmt-create-table-checks #:stmt-create-table-foreign-keys
