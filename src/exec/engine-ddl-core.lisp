@@ -51,50 +51,85 @@
                (ec (make-ectx :frame (row->frame groups row) :db db :params params)))
           (sql-truthy-p (eval-expr pred ec))))))
 
-(defun index-key-tuple (row positions)
+(defconstant +sqlite-max-rowid+ 9223372036854775807)
+
+(defun index-key-expr-collation (e tbl db)
+  "Collation name governing index key expression E on TBL."
+  (cond ((collate-expr-p e) (collate-expr-collation e))
+        ((col-expr-p e)
+         (let* ((cols (asql-table-columns tbl))
+                (pos (position (col-expr-name e) (table-col-names tbl) :test #'string=)))
+           (if pos
+               (or (colinfo-collation (aref cols pos)) "BINARY")
+               (or (expr-collation-name e db) "BINARY"))))
+        (t "BINARY")))
+
+(defun index-key-tuple (row positions &optional cols)
   (let ((out nil))
     (dolist (p positions (nreverse out))
       (let ((v (aref row p)))
         (when (sql-null-p v) (return-from index-key-tuple :null))
-        (push (sql-value-key v) out)))))
+        (let ((coll (and cols (colinfo-collation (aref cols p)))))
+          (push (if coll (sql-collate-key v coll) (sql-value-key v)) out))))))
+
+(defun index-eval-key-tuple (ix tbl row db params)
+  "Evaluate index IX's key tuple on ROW, respecting expression keys and
+collation (NOCASE / RTRIM / BINARY).  Returns :NULL if any key part is NULL."
+  (let ((kexprs (asql-index-key-exprs ix)))
+    (if kexprs
+        (let* ((cnamev (table-col-name-vec tbl))
+               (bname (base-table-name (asql-table-name tbl)))
+               (ec (make-ectx :frame (row->frame (list (cons bname cnamev)) row)
+                              :db db :params params))
+               (out nil))
+          (dolist (e kexprs (nreverse out))
+            (let ((v (eval-expr e ec)))
+              (when (sql-null-p v) (return-from index-eval-key-tuple :null))
+              (push (sql-collate-key v (index-key-expr-collation e tbl db)) out))))
+        (let ((positions (index-positions ix tbl)))
+          (if (and positions (every #'integerp positions))
+              (index-key-tuple row positions (asql-table-columns tbl))
+              :null)))))
 
 (defun unique-index-violation-message (ix tbl)
-  (let ((acc nil))
-    (dolist (cn (asql-index-columns ix))
-      (push (concatenate 'string (asql-table-name tbl) "." cn) acc))
-    (format nil "UNIQUE constraint failed: ~{~A~^, ~}" (nreverse acc))))
+  (if (asql-index-key-exprs ix)
+      (format nil "UNIQUE constraint failed: index '~A'" (asql-index-name ix))
+      (let ((acc nil))
+        (dolist (cn (asql-index-columns ix))
+          (push (concatenate 'string (asql-table-name tbl) "." cn) acc))
+        (format nil "UNIQUE constraint failed: ~{~A~^, ~}" (nreverse acc)))))
+
+(defun validate-unique-index-on-rows (ix tbl rows db params)
+  (when (asql-index-unique ix)
+    (let ((seen (make-hash-table :test 'equal)))
+      (dolist (r rows)
+        (when (index-predicate-matches-p ix tbl r db params)
+          (let ((k (index-eval-key-tuple ix tbl r db params)))
+            (unless (eq k :null)
+              (when (nth-value 1 (gethash k seen))
+                (error 'sql-runtime-error :code "23505"
+                       :message (unique-index-violation-message ix tbl)))
+              (setf (gethash k seen) t)))))))
+  t)
 
 (defun row-unique-index-violation (tbl row others db params)
   (dolist (ix (table-indexes db tbl))
-    (when (asql-index-unique ix)
-      (when (index-predicate-matches-p ix tbl row db params)
-        (let ((positions (index-positions ix tbl)))
-          (when (and positions (every #'integerp positions))
-            (let ((k (index-key-tuple row positions)))
-              (unless (eq k :null)
-                (dolist (r others)
-                  (when (and (not (eq r row))
-                             (index-predicate-matches-p ix tbl r db params)
-                             (equal k (index-key-tuple r positions)))
-                    (return-from row-unique-index-violation
-                      (cons "23505" (unique-index-violation-message ix tbl))))))))))))
+    (when (and (asql-index-unique ix)
+               (index-predicate-matches-p ix tbl row db params))
+      (let ((k (index-eval-key-tuple ix tbl row db params)))
+        (unless (eq k :null)
+          (dolist (r others)
+            (when (and (not (eq r row))
+                       (index-predicate-matches-p ix tbl r db params)
+                       (equal k (index-eval-key-tuple ix tbl r db params)))
+              (return-from row-unique-index-violation
+                (cons "23505" (unique-index-violation-message ix tbl)))))))))
   nil)
 
 (defun validate-unique-indexes (tbl rows db params)
   (dolist (ix (table-indexes db tbl))
-    (when (asql-index-unique ix)
-      (let ((positions (index-positions ix tbl)))
-        (when (and positions (every #'integerp positions))
-          (let ((seen (make-hash-table :test 'equal)))
-            (dolist (r rows)
-              (when (index-predicate-matches-p ix tbl r db params)
-                (let ((k (index-key-tuple r positions)))
-                  (unless (eq k :null)
-                    (when (nth-value 1 (gethash k seen))
-                      (error 'sql-runtime-error :code "23505"
-                             :message (unique-index-violation-message ix tbl)))
-                    (setf (gethash k seen) t)))))))))
-  t))
+    (validate-unique-index-on-rows ix tbl rows db params))
+  t)
 
 (defun check-partial-index-predicate (expr)
   (when expr
@@ -127,13 +162,14 @@
   (let* ((s (and schema (string-downcase schema)))
          (allow-temp (or (null s) (string= s "temp")))
          (allow-main (or (null s) (string= s "main") (string= s "public")))
+         (attached-p (and s (not allow-temp) (not allow-main)
+                          (attached-schema db s)))
          (tt (and allow-temp (gethash name (db-temp-tables db))))
          (tv (and allow-temp (gethash name (db-temp-views db))))
          (mv (and allow-main (gethash name (db-main-views db))))
-         (mt (and allow-main
-                  (and db (find-table db (if (or (null s) (string= s "main") (string= s "public"))
-                                             name
-                                             (concatenate 'string s "." name)))))))
+         (mt (cond (allow-main (and db (find-table db name)))
+                   (attached-p (and db (find-table db (concatenate 'string s "." name))))
+                   (t nil))))
     (cond (tt (values :table tt))
           (tv (values :view tv))
           (mv (values :view mv))
@@ -275,6 +311,30 @@
       (t (error 'sql-runtime-error :code "42P01"
                 :message (format nil "no such view: ~A" name))))))
 
+(defun fk-enforce-drop-table (db pkey ptbl)
+  "Enforce child FOREIGN KEYs referencing PKEY/PTBL on DROP TABLE when
+PRAGMA foreign_keys is ON.  Self-references are ignored (matching SQLite).
+Restores all table rows if any constraint fails."
+  (when (and db (asql-db-foreign-keys db) ptbl (asql-table-rows ptbl))
+    (let* ((specs (remove-if (lambda (spec) (eq (first spec) ptbl))
+                             (fk-child-specs-referencing db pkey)))
+           (orig-rows (asql-table-rows ptbl)))
+      (when specs
+        (let ((snap (snapshot-all-table-rows db)))
+          (unwind-protect
+               (handler-case
+                   (progn
+                     ;; Hide PTBL's own rows while enforcing so self-referencing
+                     ;; FKs are ignored and cascading back into PTBL is a no-op.
+                     (setf (asql-table-rows ptbl) nil)
+                     (fk-enforce-parent-change db pkey orig-rows nil nil))
+                 (error (e)
+                   (restore-table-rows-snapshot snap)
+                   (error e)))
+            (when (eq (asql-table-rows ptbl) nil)
+              (setf (asql-table-rows ptbl) orig-rows)))))))
+  t)
+
 (defun exec-drop-table (db stmt)
   (let* ((name (stmt-drop-table-name stmt))
          (key (db-catalog-key db name))
@@ -291,6 +351,7 @@
        (fts5-drop-table db name)
        (make-exec-result :command-p t :tag "DROP TABLE"))
       ((find-table db name)
+       (fk-enforce-drop-table db key (find-table db name))
        (remhash key (db-tables-for db name))
        (dolist (ih (db-index-hashes db))
          (let ((dead nil))
@@ -324,15 +385,19 @@
           (error 'sql-runtime-error :code "42P07"
                  :message (format nil "index ~A already exists" iname))))
     (let* ((cnames (table-col-names tbl))
+           (kexprs (asql.sql::stmt-create-index-key-exprs stmt))
            (seen (make-hash-table :test 'equal)))
-      (dolist (c (stmt-create-index-columns stmt))
-        (when (nth-value 1 (gethash c seen))
-          (error 'sql-runtime-error :code "42701"
-                 :message (format nil "duplicate column name: ~A" c)))
-        (setf (gethash c seen) t)
-        (unless (member c cnames :test #'string=)
-          (error 'sql-runtime-error :code "42703"
-                 :message (format nil "no such column: ~A" c))))
+      (if kexprs
+          (dolist (e kexprs)
+            (validate-key-expression e (base-table-name key) cnames "index expression" iname))
+          (dolist (c (stmt-create-index-columns stmt))
+            (when (nth-value 1 (gethash c seen))
+              (error 'sql-runtime-error :code "42701"
+                     :message (format nil "duplicate column name: ~A" c)))
+            (setf (gethash c seen) t)
+            (unless (member c cnames :test #'string=)
+              (error 'sql-runtime-error :code "42703"
+                     :message (format nil "no such column: ~A" c)))))
       (let ((pred (stmt-create-index-predicate stmt)))
         (when pred
           (check-partial-index-predicate pred)
@@ -350,19 +415,11 @@
                                  :unique (stmt-create-index-unique stmt)
                                  :predicate (stmt-create-index-predicate stmt)
                                  :predicate-text (stmt-create-index-predicate-text stmt)
-                                 :seq (incf (asql-db-index-seq db)))))
+                                 :seq (incf (asql-db-index-seq db))
+                                 :key-exprs (asql.sql::stmt-create-index-key-exprs stmt)
+                                 :key-texts (asql.sql::stmt-create-index-key-texts stmt))))
         (when (asql-index-unique ix)
-          (let ((positions (index-positions ix tbl)))
-            (when (every #'integerp positions)
-              (let ((seen (make-hash-table :test 'equal)))
-                (dolist (r (asql-table-rows tbl))
-                  (when (index-predicate-matches-p ix tbl r db nil)
-                    (let ((k (index-key-tuple r positions)))
-                      (unless (eq k :null)
-                        (when (nth-value 1 (gethash k seen))
-                          (error 'sql-runtime-error :code "23505"
-                                 :message (unique-index-violation-message ix tbl)))
-                        (setf (gethash k seen) t)))))))))
+          (validate-unique-index-on-rows ix tbl (asql-table-rows tbl) db nil))
         (setf (gethash (stmt-create-index-name stmt) ih) ix)
         (unless temp (db-mark-schema-dirty db))))
     (make-exec-result :command-p t :tag "CREATE INDEX")))
@@ -411,6 +468,9 @@
           (dolist (r rows)
             (let ((v (aref r idx)))
               (cond ((sql-null-p v)
+                     (when (and auto-idx (>= next +sqlite-max-rowid+))
+                       (error 'sql-runtime-error :code "53000"
+                              :message "database or disk is full"))
                      (incf next)
                      (setf (aref r idx) next)
                      (setq changed t))
@@ -440,6 +500,26 @@ inserted row is ROW)."
                  (asql-db-last-insert-rowid db) rid))))))
   (values))
 
+(defun fts5-reject-locale-blob (db tbl new-rows)
+  "Refuse fts5_locale()-tagged blobs inserted into a non-locale FTS5 table,
+matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
+  (let ((magic *fts5-locale-magic*))
+    (when (and magic new-rows (gethash (asql-table-name tbl) (db-fts-tables db)))
+      (let ((mlen (length magic)))
+        (dolist (r new-rows)
+          (dotimes (i (length r))
+            (let ((v (aref r i)))
+              (when (and (sql-blob-p v) (> (length v) mlen))
+                (let ((match t))
+                  (dotimes (j mlen)
+                    (unless (= (aref v j) (aref magic j))
+                      (setq match nil)
+                      (return)))
+                  (when match
+                    (error 'sql-runtime-error :code "23000"
+                           :message "fts5_locale() requires locale=1"))))))))))
+  t)
+
 (defun exec-insert (db stmt params)
   (let* ((name (stmt-insert-table stmt))
          (tbl (require-table db name))
@@ -456,6 +536,7 @@ inserted row is ROW)."
     (if (or (not (member or-clause '(nil :abort))) upsert-action)
         (exec-insert-conflicts db stmt tbl name idxs params)
         (let ((new-rows (insert-candidate-rows db stmt tbl idxs params)))
+          (fts5-reject-locale-blob db tbl new-rows)
           (when new-rows
             (let ((h (db-main-or-temp-autoinc db tbl))
                   (nm (asql-table-name tbl))
@@ -472,7 +553,11 @@ inserted row is ROW)."
                             (newmark nil))
                         (dolist (r new-rows)
                           (let ((v (aref r idx)))
-                            (cond ((sql-null-p v) (incf next) (setf (aref r idx) next)
+                            (cond ((sql-null-p v)
+                                   (when (and auto-idx (>= next +sqlite-max-rowid+))
+                                     (error 'sql-runtime-error :code "53000"
+                                            :message "database or disk is full"))
+                                   (incf next) (setf (aref r idx) next)
                                    (when auto-idx (setq newmark next)))
                                   ((integerp v) (when (> v next) (setq next v))
                                    (when auto-idx (setq newmark next))))))
@@ -499,7 +584,7 @@ inserted row is ROW)."
   (let* ((tname (asql-index-table ix))
          (tbl (find-table db tname))
          (entries nil))
-    (when tbl
+    (when (and tbl (null (asql-index-key-exprs ix)))
       (let ((ids nil))
         (dotimes (i (length (asql-table-rows tbl))) (push (1+ i) ids))
         (setq ids (nreverse ids))
@@ -512,7 +597,9 @@ inserted row is ROW)."
                                   :predicate (asql-index-predicate ix)
                                   :predicate-text (asql-index-predicate-text ix)
                                   :entries entries
-                                  :seq (asql-index-seq ix))))
+                                  :seq (asql-index-seq ix)
+                                  :key-exprs (asql-index-key-exprs ix)
+                                  :key-texts (asql-index-key-texts ix))))
       (setf (gethash key ih) newix)
       (db-mark-index-dirty db key)
       newix)))
@@ -1195,3 +1282,318 @@ inserted row is ROW)."
        combined))
     (t (error 'sql-unsupported-error
               :message (format nil "unsupported FROM item ~S" ref)))))
+
+;;;; ===========================================================================
+;;;; P1-ENGINE-DDL-FIXES: attached-schema hash init, expression/collation
+;;;; unique indexes, ALTER TABLE ADD/DROP COLUMN validation.
+;;;; ===========================================================================
+
+(defun %attached-tables (sc)
+  (or (attached-schema-tables sc)
+      (setf (attached-schema-tables sc) (make-hash-table :test 'equal))))
+
+(defun %attached-indexes (sc)
+  (or (attached-schema-indexes sc)
+      (setf (attached-schema-indexes sc) (make-hash-table :test 'equal))))
+
+(defun db-tables-for (db name)
+  "The table hash an object named NAME lives in: its ATTACHed schema or main.
+An unknown schema qualifier is refused loudly (SQLite's unknown database)."
+  (multiple-value-bind (schema base) (db-schema-qualifier name)
+    (declare (ignore base))
+    (let ((ns (db-normal-schema-name schema)))
+      (cond
+        ((null ns) (asql-db-tables db))
+        (t (let ((sc (attached-schema db ns)))
+             (cond (sc (%attached-tables sc))
+                   (t (error 'sql-runtime-error :code "HY000"
+                             :message (format nil "unknown database ~A" schema))))))))))
+
+(defun db-index-hashes (db)
+  "Every index hash of DB: main first, then each ATTACHed schema."
+  (let ((out (list (asql-db-indexes db)))
+        (h (asql-db-attached db)))
+    (when h
+      (maphash (lambda (k v) (declare (ignore k)) (push (%attached-indexes v) out)) h))
+    out))
+
+(defun db-index-hash-for-table (db table-key)
+  "The index hash owning indexes over TABLE-KEY: its ATTACHed schema or main."
+  (multiple-value-bind (schema base) (db-schema-qualifier table-key)
+    (declare (ignore base))
+    (let ((ns (db-normal-schema-name schema)))
+      (if ns
+          (let ((sc (attached-schema db ns)))
+            (if sc (%attached-indexes sc) (asql-db-indexes db)))
+          (asql-db-indexes db)))))
+
+(defun find-table (db name)
+  "The table NAME names (schema-qualified through an ATTACHed schema or main)."
+  (when (stringp name)
+    (multiple-value-bind (schema base) (db-schema-qualifier name)
+      (let ((ns (db-normal-schema-name schema)))
+        (cond
+          ((null ns) (gethash base (asql-db-tables db)))
+          (t (let ((sc (attached-schema db ns)))
+               (cond (sc (let ((ht (attached-schema-tables sc)))
+                           (and ht (gethash (concatenate 'string ns "." base) ht))))
+                     (t (gethash name (asql-db-tables db)))))))))))
+
+(defun exec-attach (db stmt params)
+  "ATTACH [DATABASE] ':memory:' AS name: register one attached schema.
+Schema names are case-insensitive; `main' and `temp' are always in use."
+  (let* ((raw-name (asql.sql::stmt-attach-name stmt))
+         (name (string-downcase raw-name))
+         (target (eval-expr (asql.sql::stmt-attach-target stmt)
+                            (make-ectx :frame (make-rowframe :groups nil)
+                                       :db db :params params))))
+    (when (asql-db-tx-active db)
+      (error 'sql-runtime-error :code "25001"
+             :message "cannot ATTACH database within transaction"))
+    (cond
+      ((member name '("main" "temp") :test #'string=)
+       (error 'sql-runtime-error :code "HY000"
+              :message (format nil "database ~A is already in use" raw-name)))
+      ((attached-schema db name)
+       (error 'sql-runtime-error :code "HY000"
+              :message (format nil "database ~A is already in use" raw-name)))
+      ((not (and (stringp target) (string= target ":memory:")))
+       (error 'sql-unsupported-error
+              :message (format nil "ATTACH of ~A is not supported: only ':memory:' databases can be attached"
+                               (if (stringp target) target (format nil "~S" target)))))
+      (t
+       (let ((h (or (asql-db-attached db)
+                    (setf (asql-db-attached db) (make-hash-table :test 'equal)))))
+         (setf (gethash name h)
+               (make-attached-schema :name name
+                                     :tables (make-hash-table :test 'equal)
+                                     :indexes (make-hash-table :test 'equal)))
+         (make-exec-result :command-p t :tag "ATTACH"))))))
+
+(defun check-expression-indexes (tbl all-rows db params)
+  "Enforce the UNIQUE constraint of every expression/collation index of TBL,
+respecting partial index predicates and attached/temp index hashes."
+  (dolist (ix (table-indexes db tbl))
+    (when (and (asql-index-unique ix)
+               (asql-index-key-exprs ix))
+      (validate-unique-index-on-rows ix tbl all-rows db params)))
+  t)
+
+(defun sqlite-const-default-expr-p (e)
+  "T when E is a constant DEFAULT permitted by SQLite on ALTER TABLE ADD COLUMN
+for a non-empty table (literal, or unary +/- numeric literal)."
+  (cond ((lit-expr-p e) t)
+        ((unary-expr-p e)
+         (and (member (unary-expr-op e) '(:neg :plus))
+              (lit-expr-p (unary-expr-arg e))
+              (numberp (lit-expr-value (unary-expr-arg e)))))
+        (t nil)))
+
+(defun exec-alter-add-column (db stmt)
+  "ALTER TABLE tbl ADD [COLUMN] col type [DEFAULT expr] [NOT NULL].
+Existing rows are populated with the evaluated DEFAULT (or NULL).  Matches
+SQLite by refusing non-constant DEFAULT expressions on non-empty tables."
+  (let* ((name (stmt-alter-add-table stmt))
+         (tbl (require-table db name))
+         (cd (stmt-alter-add-col stmt))
+         (cname (col-def-name cd))
+         (cols (asql-table-columns tbl))
+         (ncols (length cols))
+         (cnames (table-col-names tbl)))
+    (when (member cname cnames :test #'string=)
+      (error 'sql-runtime-error :code "42701"
+             :message (format nil "duplicate column name: ~A" cname)))
+    (when (col-def-primary-key cd)
+      (error 'sql-unsupported-error
+             :message "ALTER TABLE ADD COLUMN ... PRIMARY KEY is not supported"))
+    (when (col-def-unique cd)
+      (error 'sql-unsupported-error
+             :message "ALTER TABLE ADD COLUMN ... UNIQUE is not supported"))
+    (when (and (asql-table-strict tbl)
+               (let ((tp (col-def-type cd)))
+                 (not (and (stringp tp)
+                           (member (string-upcase (string-trim '(#\Space #\Tab) tp))
+                                   *strict-types* :test #'string=)))))
+      (error 'sql-runtime-error :code "42000"
+             :message (format nil "unknown datatype for ~A.~A: ~A"
+                              name cname (or (col-def-type cd) ""))))
+    (when (and (asql.sql::col-def-generated-expr cd)
+               (asql.sql::col-def-generated-stored-p cd))
+      (error 'sql-runtime-error :code "42000"
+             :message "cannot add a STORED generated column"))
+    (let ((dflt (col-def-default cd)))
+      (when (and dflt
+                 (asql-table-rows tbl)
+                 (not (sqlite-const-default-expr-p dflt)))
+        (error 'sql-runtime-error :code "42000"
+               :message "Cannot add a column with non-constant default"))
+      (let* ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params nil))
+             (dval (if dflt (eval-expr dflt ec) +sql-null+)))
+        (when (and (col-def-not-null cd) (sql-null-p dval))
+          (error 'sql-runtime-error :code "23502"
+                 :message (format nil "Cannot add a NOT NULL column with default value NULL: ~A"
+                                  cname)))
+        (let ((newcols (make-array (1+ ncols)))
+              (newrows nil))
+          (dotimes (i ncols) (setf (aref newcols i) (aref cols i)))
+          (setf (aref newcols ncols)
+                (make-colinfo :name cname
+                              :type (col-def-type cd)
+                              :not-null (col-def-not-null cd)
+                              :primary-key nil
+                              :unique nil
+                              :default dflt
+                              :default-text (asql.sql::col-def-default-text cd)
+                              :not-null-declared (asql.sql::col-def-not-null-declared cd)
+                              :type-given (asql.sql::col-def-type-given cd)
+                              :collation (string-upcase
+                                          (or (asql.sql::col-def-collation cd) "BINARY"))
+                              :generated-expr (asql.sql::col-def-generated-expr cd)
+                              :generated-text (asql.sql::col-def-generated-text cd)
+                              :generated-stored-p (asql.sql::col-def-generated-stored-p cd)
+                              :pk-ordinal 0
+                              :checks (col-def-checks cd)
+                              :fks (col-def-references cd)))
+          (dolist (r (asql-table-rows tbl))
+            (let ((nr (make-array (1+ ncols))))
+              (dotimes (i ncols) (setf (aref nr i) (aref r i)))
+              (setf (aref nr ncols) dval)
+              (push nr newrows)))
+          (setq newrows (nreverse newrows))
+          (when (asql.sql::col-def-generated-expr cd)
+            (let ((probe (make-asql-table :name name :columns newcols :rows nil)))
+              (dolist (r newrows) (compute-generated-columns probe r db nil))))
+          (when (or (col-def-checks cd) (col-def-references cd))
+            (let ((probe (make-asql-table :name name
+                                          :columns newcols
+                                          :rows newrows
+                                          :checks (asql-table-checks tbl))))
+              (validate-checks probe newrows db nil)
+              (validate-foreign-keys probe newrows db)))
+          (setf (asql-table-columns tbl) newcols
+                (asql-table-rows tbl) newrows
+                (asql-table-col-names-cache tbl) nil)
+          (clear-table-row-caches tbl))))
+    (db-mark-table-dirty db name)
+    (db-mark-schema-dirty db)
+    (make-exec-result :command-p t :tag "ALTER TABLE")))
+
+(defun %check-views-survive-drop-column (db tbl newcols)
+  "Refuse DROP COLUMN if any currently valid view (main or temp) fails to
+prepare against TBL with NEWCOLS installed."
+  (let ((valid-views nil))
+    (dolist (ht (list (db-main-views db) (db-temp-views db)))
+      (when ht
+        (maphash (lambda (k v)
+                   (declare (ignore k))
+                   (when (handler-case (progn (prepare-view-cols db v) t)
+                           (error () nil))
+                     (push v valid-views)))
+                 ht)))
+    (when valid-views
+      (let ((saved-cols (asql-table-columns tbl))
+            (saved-cache (asql-table-col-names-cache tbl)))
+        (unwind-protect
+             (progn
+               (setf (asql-table-columns tbl) newcols
+                     (asql-table-col-names-cache tbl) nil)
+               (dolist (v valid-views)
+                 (handler-case (prepare-view-cols db v)
+                   (error (e)
+                     (error 'sql-runtime-error :code "42000"
+                            :message (format nil "error in view ~A after drop column: ~A"
+                                             (asql-view-name v) e))))))
+          (setf (asql-table-columns tbl) saved-cols
+                (asql-table-col-names-cache tbl) saved-cache)))))
+  t)
+
+(defun exec-alter-drop-column (db stmt)
+  "ALTER TABLE tbl DROP COLUMN col: remove the column from the catalog and project
+every stored row onto the remaining columns.  Refuses dropping a column still
+referenced by a constraint, generated column, index, trigger, or view."
+  (let* ((tname (stmt-alter-drop-column-table stmt))
+         (cname (stmt-alter-drop-column-col stmt))
+         (tbl (require-table db tname))
+         (cols (asql-table-columns tbl))
+         (n (length cols))
+         (pos nil))
+    (dotimes (i n)
+      (when (string= (colinfo-name (aref cols i)) cname) (setq pos i)))
+    (unless pos
+      (error 'sql-runtime-error :code "42703"
+             :message (format nil "no such column: ~A" cname)))
+    (when (= n 1)
+      (error 'sql-unsupported-error
+             :message (format nil "cannot drop column ~S: no other columns exist"
+                              cname)))
+    (let ((c (aref cols pos)))
+      (when (colinfo-primary-key c)
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: it is a PRIMARY KEY" cname)))
+      (when (colinfo-unique c)
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: it is UNIQUE" cname)))
+      (when (colinfo-fks c)
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: it carries a FOREIGN KEY" cname))))
+    (dotimes (i n)
+      (unless (= i pos)
+        (let ((ge (colinfo-generated-expr (aref cols i))))
+          (when (and ge (expr-mentions-column-p ge cname))
+            (error 'sql-runtime-error :code "42000"
+                   :message (format nil "error in table ~A after drop column: no such column: ~A"
+                                    tname cname))))
+        (dolist (ck (colinfo-checks (aref cols i)))
+          (when (expr-mentions-column-p ck cname)
+            (error 'sql-unsupported-error
+                   :message (format nil "cannot drop column ~S: a CHECK constraint refers to it"
+                                    cname))))))
+    (dolist (ck (asql-table-checks tbl))
+      (when (expr-mentions-column-p ck cname)
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: a CHECK constraint refers to it"
+                                cname))))
+    (dolist (spec (fk-child-specs-referencing db tname))
+      (let ((pcol (fk-parent-col-name db (third spec))))
+        (when (and pcol (string= pcol cname))
+          (error 'sql-unsupported-error
+                 :message (format nil "cannot drop column ~S: FOREIGN KEY ~A.~A references it"
+                                  cname
+                                  (asql-table-name (first spec))
+                                  (colinfo-name (aref (asql-table-columns (first spec))
+                                                      (second spec))))))))
+    (let ((inames nil))
+      (dolist (ix (table-indexes db tbl))
+        (when (or (member cname (asql-index-columns ix) :test #'string=)
+                  (some (lambda (e) (expr-mentions-column-p e cname))
+                        (asql-index-key-exprs ix)))
+          (push (asql-index-name ix) inames)))
+      (when inames
+        (error 'sql-unsupported-error
+               :message (format nil "cannot drop column ~S: index ~A refers to it"
+                                cname (first inames)))))
+    (check-trigger-column-drop db tname cname)
+    (let ((newcols (make-array (1- n))))
+      (do ((i 0 (1+ i)) (j 0))
+          ((>= i n))
+        (unless (= i pos)
+          (setf (aref newcols j) (aref cols i))
+          (incf j)))
+      (%check-views-survive-drop-column db tbl newcols)
+      (setf (asql-table-columns tbl) newcols))
+    (let ((newrows nil))
+      (dolist (r (asql-table-rows tbl))
+        (let ((nr (make-array (1- n))))
+          (do ((i 0 (1+ i)) (j 0))
+              ((>= i n))
+            (unless (= i pos)
+              (setf (aref nr j) (aref r i))
+              (incf j)))
+          (push nr newrows)))
+      (setf (asql-table-rows tbl) (nreverse newrows))
+      (clear-table-row-caches tbl))
+    (setf (asql-table-col-hash tbl) nil
+          (asql-table-col-names-cache tbl) nil)
+    (db-mark-table-dirty db tname)
+    (db-mark-schema-dirty db)
+    (make-exec-result :command-p t :tag "ALTER TABLE")))

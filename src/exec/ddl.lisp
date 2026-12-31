@@ -24,11 +24,15 @@
     (let ((defs (stmt-create-table-columns stmt))
           (infos nil)
           (seen (make-hash-table :test 'equal)))
-      ;; WITHOUT ROWID requires an explicit PRIMARY KEY
+      ;; WITHOUT ROWID requires an explicit PRIMARY KEY and forbids AUTOINCREMENT
       (when (and without-rowid
                  (not (some (lambda (cd) (col-def-primary-key cd)) defs)))
         (error 'sql-runtime-error :code "42000"
                :message (format nil "PRIMARY KEY missing on table ~A" name)))
+      (when (and without-rowid
+                 (some (lambda (cd) (asql.sql::col-def-autoincrement cd)) defs))
+        (error 'sql-runtime-error :code "42000"
+               :message "AUTOINCREMENT not allowed on WITHOUT ROWID tables"))
       (dolist (cd defs)
         (let ((cn (col-def-name cd)))
           (when (nth-value 1 (gethash cn seen))
@@ -90,9 +94,171 @@ non-NULL value so the catalog stays informative, defaulting to BLOB."
                 (t "BLOB")))))))
 
 
+(defun %sql-skip-ws-and-comments (seg)
+  "Index in SEG after leading whitespace and SQL comments (-- ... / /* ... */)."
+  (let ((len (length seg))
+        (i 0))
+    (loop while (< i len) do
+      (let ((ch (char seg i)))
+        (cond
+          ((or (char= ch #\Space) (char= ch #\Tab)
+               (char= ch #\Newline) (char= ch #\Return))
+           (incf i))
+          ((and (char= ch #\-) (< (1+ i) len) (char= (char seg (1+ i)) #\-))
+           (incf i 2)
+           (loop while (and (< i len) (char/= (char seg i) #\Newline)) do (incf i)))
+          ((and (char= ch #\/) (< (1+ i) len) (char= (char seg (1+ i)) #\*))
+           (incf i 2)
+           (loop while (and (< (1+ i) len)
+                            (not (and (char= (char seg i) #\*)
+                                      (char= (char seg (1+ i)) #\/))))
+                 do (incf i))
+           (when (< (1+ i) len) (incf i 2)))
+          (t (return i)))))
+    i))
+
+(defun %rewrite-view-table-refs (sql old new)
+  "Rewrite table references and qualifier references to OLD in view query SQL
+to NEW, leaving string literals, comments, column names, and aliases intact."
+  (handler-case
+      (let* ((toks (coerce (tokenize sql) 'simple-vector))
+             (n (length toks))
+             (old-l (string-downcase old))
+             (has-table-ref nil)
+             (aliased-other nil))
+        ;; First pass: verify OLD is referenced as a table (not solely as an alias
+        ;; of another table).
+        (let ((depth 0)
+              (from-depths nil))
+          (dotimes (i n)
+            (let ((tok (aref toks i)))
+              (when (eq (token-kind tok) :eof) (return))
+              (cond
+                ((punct-p tok "(") (incf depth))
+                ((punct-p tok ")")
+                 (when (and from-depths (>= (car from-depths) depth))
+                   (pop from-depths))
+                 (when (> depth 0) (decf depth)))
+                ((and (eq (token-kind tok) :ident)
+                      (string= (token-val tok) "from"))
+                 (push depth from-depths))
+                ((and from-depths (= (car from-depths) depth)
+                      (eq (token-kind tok) :ident)
+                      (member (token-val tok)
+                              '("where" "group" "having" "order" "limit" "offset"
+                                "union" "intersect" "except")
+                              :test #'string=))
+                 (pop from-depths))
+                ((and (or (eq (token-kind tok) :ident) (eq (token-kind tok) :qident))
+                      (string= (token-val tok) old-l))
+                 (let ((prev (and (> i 0) (aref toks (1- i))))
+                       (prev2 (and (> i 1) (aref toks (- i 2)))))
+                   (cond
+                     ((and prev (punct-p prev "."))
+                      (when (and prev2 (eq (token-kind prev2) :ident)
+                                 (member (token-val prev2) '("main" "public") :test #'string=))
+                        (setq has-table-ref t)))
+                     ((and prev (eq (token-kind prev) :ident)
+                           (member (token-val prev) '("from" "join") :test #'string=))
+                      (setq has-table-ref t))
+                     ((and prev (punct-p prev ",")
+                           from-depths (= (car from-depths) depth))
+                      (setq has-table-ref t))
+                     ((and prev (eq (token-kind prev) :ident)
+                           (string= (token-val prev) "as")
+                           from-depths (= (car from-depths) depth))
+                      (setq aliased-other t)))))))))
+        (unless has-table-ref (return-from %rewrite-view-table-refs sql))
+        ;; Second pass: rewrite table slots and (unless aliased to another table)
+        ;; qualifier slots `OLD.col'.
+        (let ((out (make-array (length sql) :element-type 'character
+                                            :fill-pointer 0 :adjustable t))
+              (prev-pos 0)
+              (changed nil)
+              (depth 0)
+              (from-depths nil))
+          (dotimes (i n)
+            (let* ((tok (aref toks i))
+                   (end (token-pos tok)))
+              (when (eq (token-kind tok) :eof) (return))
+              (let* ((prev (and (> i 0) (aref toks (1- i))))
+                     (prev2 (and (> i 1) (aref toks (- i 2))))
+                     (next (and (< (1+ i) n) (aref toks (1+ i))))
+                     (in-from (and from-depths (= (car from-depths) depth)))
+                     (replace-p
+                       (and (or (eq (token-kind tok) :ident) (eq (token-kind tok) :qident))
+                            (string= (token-val tok) old-l)
+                            (cond
+                              ;; main.old / public.old
+                              ((and prev (punct-p prev "."))
+                               (and prev2 (eq (token-kind prev2) :ident)
+                                    (member (token-val prev2) '("main" "public") :test #'string=)))
+                              ;; FROM old / JOIN old
+                              ((and prev (eq (token-kind prev) :ident)
+                                    (member (token-val prev) '("from" "join") :test #'string=))
+                               t)
+                              ;; FROM a, old
+                              ((and prev (punct-p prev ",") in-from)
+                               t)
+                              ;; old.col (qualifier)
+                              ((and (not aliased-other) next (punct-p next "."))
+                               t)
+                              (t nil)))))
+                ;; Track FROM-clause depth after inspecting prev/in-from
+                (cond
+                  ((punct-p tok "(") (incf depth))
+                  ((punct-p tok ")")
+                   (when (and from-depths (>= (car from-depths) depth))
+                     (pop from-depths))
+                   (when (> depth 0) (decf depth)))
+                  ((and (eq (token-kind tok) :ident)
+                        (string= (token-val tok) "from"))
+                   (push depth from-depths))
+                  ((and in-from
+                        (eq (token-kind tok) :ident)
+                        (member (token-val tok)
+                                '("where" "group" "having" "order" "limit" "offset"
+                                  "union" "intersect" "except")
+                                :test #'string=))
+                   (pop from-depths)))
+                (let ((seg (subseq sql prev-pos end)))
+                  (if replace-p
+                      (let ((lead (%sql-skip-ws-and-comments seg)))
+                        (setq changed t)
+                        (dotimes (k lead) (vector-push-extend (char seg k) out))
+                        (dotimes (k (length new)) (vector-push-extend (char new k) out)))
+                      (dotimes (k (length seg)) (vector-push-extend (char seg k) out))))
+                (setq prev-pos end))))
+          (if (not changed)
+              sql
+              (let ((tail (subseq sql prev-pos)))
+                (dotimes (k (length tail)) (vector-push-extend (char tail k) out))
+                (coerce out 'string)))))
+    (error () sql)))
+
+(defun %views-rename-table (db old new)
+  "Rewrite view query text in main and temp view catalogs when table OLD is
+renamed to NEW."
+  (dolist (ht (list (db-main-views db) (db-temp-views db)))
+    (when ht
+      (let ((updates nil))
+        (maphash (lambda (k v)
+                   (let* ((qtxt (asql-view-query-text v))
+                          (ntxt (%rewrite-view-table-refs qtxt old new)))
+                     (unless (string= ntxt qtxt)
+                       (let ((qs (handler-case (asql.sql:parse-sql-all ntxt)
+                                   (error () nil))))
+                         (when (and qs (null (cdr qs)))
+                           (push (cons k (make-asql-view :name (asql-view-name v)
+                                                         :query-text ntxt
+                                                         :temp (asql-view-temp v)))
+                                 updates))))))
+                 ht)
+        (dolist (u updates) (setf (gethash (car u) ht) (cdr u)))))))
+
 (defun exec-alter-rename-table (db stmt)
   "ALTER TABLE tbl RENAME TO new-name: rename the table in the catalog and
-repoint every index built over it."
+repoint every index, trigger, and view built over it."
   (let ((old (stmt-alter-rename-table-table stmt))
         (new (stmt-alter-rename-table-new-name stmt)))
     (let ((tbl (require-table db old)))
@@ -119,7 +285,10 @@ repoint every index built over it."
                                    :predicate (asql-index-predicate ix)
                                    :predicate-text (asql-index-predicate-text ix)
                                    :entries (asql-index-entries ix)
-                                   :seq (asql-index-seq ix))))))
+                                   :seq (asql-index-seq ix)
+                                   :key-exprs (asql-index-key-exprs ix)
+                                   :key-texts (asql-index-key-texts ix))))))
+      (%views-rename-table db old new)
       (triggers-rename-table db old new)
       (db-mark-schema-dirty db))
     (make-exec-result :command-p t :tag "ALTER TABLE")))
