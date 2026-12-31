@@ -48,7 +48,19 @@
 ;; (each must not evaluate to FALSE for any stored row) and REFERENCES holds the
 ;; column's FOREIGN KEY specs as (parent-table . parent-column-names) pairs
 ;; (PARENT-COLUMN-NAMES is NIL when the parent's PRIMARY KEY is meant).
-(defstruct col-def name type not-null primary-key unique default checks references)
+;;
+;; NOT-NULL is the effective NOT NULL flag the engine enforces (a PRIMARY KEY
+;; column is implicitly NOT NULL here); NOT-NULL-DECLARED records whether NOT
+;; NULL was written in the DDL, which is what PRAGMA table_info reports.
+;; DEFAULT-TEXT is the declared DEFAULT's own source text, which SQLite echoes
+;; verbatim from PRAGMA table_info.
+(defstruct col-def name type not-null primary-key unique default checks references
+  (default-text nil)
+  (not-null-declared nil)
+  (type-given nil)
+  ;; 1-based position of this column inside the table's PRIMARY KEY, or NIL
+  ;; when the column is not part of it (PRAGMA table_info's `pk' column).
+  (pk-ordinal nil))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Statements
@@ -149,6 +161,20 @@
 (defstruct stmt-show name)
 (defstruct stmt-reset name)
 
+;; SQLite compatibility: EXPLAIN [QUERY PLAN] <statement>.  The inner statement
+;; is a real parsed AST (never a re-split string) and is never executed.
+(defstruct stmt-explain inner query-plan)
+
+;; VACUUM [schema] [INTO expr]
+(defstruct stmt-vacuum schema into)
+
+;; REINDEX [[schema.]name]: NAME is NIL for a whole-database reindex.
+(defstruct stmt-reindex schema name)
+
+;; ATTACH [DATABASE] expr AS name / DETACH [DATABASE] name
+(defstruct stmt-attach target name)
+(defstruct stmt-detach name)
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; Helpers
 ;;;; ---------------------------------------------------------------------------
@@ -171,7 +197,9 @@
       (stmt-drop-table-p x) (stmt-create-index-p x)
       (stmt-drop-index-p x) (stmt-begin-p x) (stmt-commit-p x)
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
-      (stmt-release-p x) (stmt-set-p x) (stmt-show-p x) (stmt-reset-p x)))
+      (stmt-release-p x) (stmt-set-p x) (stmt-show-p x) (stmt-reset-p x)
+      (stmt-explain-p x) (stmt-vacuum-p x) (stmt-reindex-p x)
+      (stmt-attach-p x) (stmt-detach-p x)))
 
 (defun expr-subexprs (e)
   "Direct sub-expressions of expression node E (never follows subquery bodies)."

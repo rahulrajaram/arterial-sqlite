@@ -188,13 +188,16 @@ shift below stays inside the compiler's inline fixnum path."
 (defun string-to-utf8 (str)
   "UTF-8 encode STR into a fresh (unsigned-byte 8) vector of exact length.
 One allocation; a single-pass ASCII fast path avoids the length pre-scan."
+  (declare (optimize (speed 3) (safety 0) (debug 0)))
   (let* ((len (length str))
-         (out (make-octet-vec len)))
-    (dotimes (i len out)
+         (out (make-array len :element-type '(unsigned-byte 8))))
+    (do ((i 0 (1+ i)))
+        ((>= i len) out)
       (let ((code (char-code (char str i))))
-        (if (< code #x80)
-            (setf (aref out i) code)
-            (return-from string-to-utf8 (%string-to-utf8-wide str)))))))
+        (cond ((< code #x80)
+               (setf (aref out i) code))
+              (t (return-from string-to-utf8
+                   (%string-to-utf8-wide str))))))))
 
 (defun %utf8-decode-wide (buf start stop)
   "Exact-size two-pass UTF-8 decoder for BUF[START..STOP).
@@ -339,3 +342,14 @@ range to %UTF8-DECODE-WIDE, which sizes the string exactly in two passes."
         (setq start (1+ i))))
     (push (subseq s start len) out)
     (nreverse out)))
+
+;;; Heat the hot UTF-8 helpers at load time: Arterial compiles functions
+;;; lazily on their first call, and latency-sensitive paths (wire encoding,
+;;; benchmarks) must not pay that compilation cost on their first request.
+
+(eval-when (:load-toplevel :execute)
+  (string-to-utf8 "warmup")
+  (utf8-byte-length "warmup")
+  (utf8-to-string (string-to-utf8 "warmup")))
+
+
