@@ -1144,7 +1144,19 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                     ((stmt-pragma-p stmt) (exec-pragma db stmt))
                     ((asql.sql::stmt-explain-p stmt) (exec-explain db stmt pv))
                     ((asql.sql::stmt-vacuum-p stmt) (exec-vacuum db stmt))
-                    ((asql.sql::stmt-reindex-p stmt) (exec-reindex db stmt))
+                    ((asql.sql::stmt-reindex-p stmt)
+                     (let ((rschema (asql.sql::stmt-reindex-schema stmt))
+                           (rname (asql.sql::stmt-reindex-name stmt)))
+                       (if (and (null rschema)
+                                rname
+                                (%reindex-collation-p rname)
+                                (not (attached-schema db rname))
+                                (not (nth-value 1 (gethash rname (asql-db-indexes db))))
+                                (not (find-table db rname)))
+                           (progn
+                             (%reindex-collation db rname)
+                             (make-exec-result :command-p t :tag "REINDEX"))
+                           (exec-reindex db stmt))))
                     ((asql.sql::stmt-attach-p stmt) (exec-attach db stmt pv))
                     ((asql.sql::stmt-detach-p stmt) (exec-detach db stmt))
                     ((stmt-alter-rename-table-p stmt) (exec-alter-rename-table db stmt))
@@ -1205,6 +1217,355 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
       ;; keep the FTS5 inverted index of a virtual table in sync with its rows
       (fts5-sync-statement db stmt))))
 
+;;;; ---------------------------------------------------------------------------
+;;;; Catalog virtual tables (sqlite_master/sqlite_schema/sqlite_sequence/
+;;;; pragma_database_list), implicit rowid augmentation, REINDEX collations
+;;;; ---------------------------------------------------------------------------
+
+(defun %reindex-collation-p (name)
+  "True when NAME is a built-in SQLite collation name accepted by REINDEX."
+  (and (stringp name)
+       (member (string-upcase name) '("BINARY" "NOCASE" "RTRIM") :test #'string=)))
+
+(defun %reindex-collation (db coll-name)
+  "Rebuild every main-schema index referencing collation COLL-NAME."
+  (let ((target (string-upcase coll-name))
+        (ih (asql-db-indexes db))
+        (keys nil))
+    (when ih
+      (maphash (lambda (k ix)
+                 (let ((tbl (find-table db (asql-index-table ix))))
+                   (when tbl
+                     (let ((matched nil)
+                           (kexprs (asql-index-key-exprs ix)))
+                       (if kexprs
+                           (dolist (e kexprs)
+                             (when (string-equal (index-key-expr-collation e tbl db) target)
+                               (setq matched t)))
+                           (let ((cols (asql-table-columns tbl))
+                                 (cnames (table-col-names tbl)))
+                             (dolist (cn (asql-index-columns ix))
+                               (let ((pos (position cn cnames :test #'string=)))
+                                 (when (and pos
+                                            (string-equal
+                                             (or (colinfo-collation (aref cols pos)) "BINARY")
+                                             target))
+                                   (setq matched t))))))
+                       (when matched (push k keys))))))
+               ih)
+      (dolist (k keys)
+        (reindex-index-in db ih k (gethash k ih))))))
+
+(defun %catalog-sorted-entries (ht)
+  "Return ((KEY . VALUE) ...) from hash table HT sorted by KEY."
+  (let ((out nil))
+    (when ht
+      (maphash (lambda (k v) (push (cons k v) out)) ht))
+    (sort out #'string< :key #'car)))
+
+(defun %catalog-col-sql (ci)
+  "Reconstruct one column definition fragment for sqlite_schema.sql."
+  (with-output-to-string (s)
+    (write-string (colinfo-name ci) s)
+    (when (and (colinfo-type-given ci) (colinfo-type ci) (> (length (colinfo-type ci)) 0))
+      (write-char #\Space s)
+      (write-string (colinfo-type ci) s))
+    (when (colinfo-primary-key ci)
+      (write-string " PRIMARY KEY" s)
+      (when (colinfo-autoincrement ci)
+        (write-string " AUTOINCREMENT" s)))
+    (when (colinfo-not-null-declared ci)
+      (write-string " NOT NULL" s))
+    (when (colinfo-unique ci)
+      (write-string " UNIQUE" s))
+    (when (colinfo-default-text ci)
+      (write-string " DEFAULT " s)
+      (write-string (colinfo-default-text ci) s))
+    (when (and (colinfo-collation ci)
+               (not (string-equal (colinfo-collation ci) "BINARY")))
+      (write-string " COLLATE " s)
+      (write-string (colinfo-collation ci) s))
+    (when (colinfo-generated-text ci)
+      (write-string " AS (" s)
+      (write-string (colinfo-generated-text ci) s)
+      (write-string (if (colinfo-generated-stored-p ci) ") STORED" ") VIRTUAL") s))))
+
+(defun %catalog-table-sql (name tbl)
+  "Reconstruct CREATE TABLE SQL for sqlite_schema.sql."
+  (let* ((cols (asql-table-columns tbl))
+         (parts nil))
+    (dotimes (i (length cols))
+      (push (%catalog-col-sql (aref cols i)) parts))
+    (dolist (uc (asql-table-uniques tbl))
+      (push (format nil "UNIQUE(~{~A~^, ~})" uc) parts))
+    (with-output-to-string (s)
+      (format s "CREATE TABLE ~A (~{~A~^, ~})" name (nreverse parts))
+      (when (asql-table-strict tbl)
+        (write-string " STRICT" s))
+      (when (asql-table-without-rowid tbl)
+        (write-string " WITHOUT ROWID" s)))))
+
+(defun %catalog-vtab-sql (name ft)
+  "Reconstruct CREATE VIRTUAL TABLE SQL for sqlite_schema.sql."
+  (format nil "CREATE VIRTUAL TABLE ~A USING ~A(~{~A~^, ~})"
+          name (fts-table-module ft) (vec-to-list (fts-table-columns ft))))
+
+(defun %catalog-index-sql (ix)
+  "Reconstruct CREATE [UNIQUE ]INDEX SQL for sqlite_schema.sql."
+  (let ((keys (or (asql-index-key-texts ix) (asql-index-columns ix)))
+        (pred (asql-index-predicate-text ix)))
+    (with-output-to-string (s)
+      (format s "CREATE ~AINDEX ~A ON ~A(~{~A~^, ~})"
+              (if (asql-index-unique ix) "UNIQUE " "")
+              (asql-index-name ix)
+              (base-table-name (asql-index-table ix))
+              keys)
+      (when pred
+        (write-string " WHERE " s)
+        (write-string pred s)))))
+
+(defun %catalog-view-sql (v)
+  "Reconstruct CREATE VIEW SQL for sqlite_schema.sql."
+  (format nil "CREATE VIEW ~A AS ~A" (asql-view-name v) (asql-view-query-text v)))
+
+(defun %sqlite-schema-rootpage (ht key default-page)
+  (let ((entry (and ht (gethash key ht))))
+    (cond ((consp entry) (car entry))
+          ((integerp entry) entry)
+          (t default-page))))
+
+(defun %sqlite-schema-rows (db mode)
+  "Return 5-column vectors #(type name tbl_name rootpage sql) for MODE:
+:MAIN, :TEMP, or an ATTACHED-SCHEMA struct."
+  (let ((rows nil)
+        (next-page 2)
+        (fts-ht (cond ((eq mode :main) (db-fts-tables db))
+                      ((and (attached-schema-p mode) (attached-schema-db mode))
+                       (db-fts-tables (attached-schema-db mode)))
+                      (t nil)))
+        (tbl-ht (cond ((eq mode :main) (asql-db-tables db))
+                      ((eq mode :temp) (db-temp-tables db))
+                      ((attached-schema-p mode) (attached-schema-tables mode))
+                      (t nil)))
+        (idx-ht (cond ((eq mode :main) (asql-db-indexes db))
+                      ((eq mode :temp) (db-temp-indexes db))
+                      ((attached-schema-p mode) (attached-schema-indexes mode))
+                      (t nil)))
+        (view-ht (cond ((eq mode :main) (db-main-views db))
+                       ((eq mode :temp) (db-temp-views db))
+                       ((and (attached-schema-p mode) (attached-schema-db mode))
+                        (db-main-views (attached-schema-db mode)))
+                       (t nil)))
+        (trig-ht (cond ((eq mode :main) (%main-trigger-hash db))
+                       ((eq mode :temp) (db-temp-triggers db))
+                       ((and (attached-schema-p mode) (attached-schema-db mode))
+                        (%main-trigger-hash (attached-schema-db mode)))
+                       (t nil)))
+        (auto-ht (cond ((eq mode :main) (db-main-autoinc db))
+                       ((eq mode :temp) (db-temp-autoinc db))
+                       ((and (attached-schema-p mode) (attached-schema-db mode))
+                        (db-main-autoinc (attached-schema-db mode)))
+                       (t nil)))
+        (layout (cond ((eq mode :main) (asql-db-layout db))
+                      ((and (attached-schema-p mode) (attached-schema-db mode))
+                       (asql-db-layout (attached-schema-db mode)))
+                      (t nil)))
+        (broots (cond ((eq mode :main) (asql-db-btree-roots db))
+                      ((and (attached-schema-p mode) (attached-schema-db mode))
+                       (asql-db-btree-roots (attached-schema-db mode)))
+                      (t nil))))
+    ;; 1. Tables (regular + virtual)
+    (let ((has-autoinc (and auto-ht (> (hash-table-count auto-ht) 0))))
+      (dolist (pair (%catalog-sorted-entries tbl-ht))
+        (let* ((k (car pair))
+               (tbl (cdr pair))
+               (bname (base-table-name k))
+               (ft (and fts-ht (or (gethash k fts-ht)
+                                   (gethash (string-downcase k) fts-ht)))))
+          (multiple-value-bind (sc base) (db-schema-qualifier k)
+            (declare (ignore base))
+            (when (or (not (eq mode :main))
+                      (null (db-normal-schema-name sc)))
+              (if ft
+                  (push (vector "table" bname bname 0 (%catalog-vtab-sql bname ft)) rows)
+                  (let ((rp (%sqlite-schema-rootpage layout k next-page)))
+                    (when (= rp next-page) (incf next-page))
+                    (push (vector "table" bname bname rp (%catalog-table-sql bname tbl)) rows)
+                    (when (table-autoincrement-colidx tbl)
+                      (setq has-autoinc t))
+                    ;; Implicit sqlite_autoindex_<table>_<n> entries for UNIQUE / non-IPK PK
+                    (let ((ai 0)
+                          (cols (asql-table-columns tbl))
+                          (pk-idxs (pk-column-indices tbl)))
+                      (when (and pk-idxs
+                                 (not (asql-table-without-rowid tbl))
+                                 (null (table-integer-pk-colidx tbl)))
+                        (incf ai)
+                        (let ((arp next-page))
+                          (incf next-page)
+                          (push (vector "index" (format nil "sqlite_autoindex_~A_~D" bname ai)
+                                        bname arp +sql-null+)
+                                rows)))
+                      (dotimes (i (length cols))
+                        (when (colinfo-unique (aref cols i))
+                          (incf ai)
+                          (let ((arp next-page))
+                            (incf next-page)
+                            (push (vector "index" (format nil "sqlite_autoindex_~A_~D" bname ai)
+                                          bname arp +sql-null+)
+                                  rows))))
+                      (dolist (uc (asql-table-uniques tbl))
+                        (declare (ignore uc))
+                        (incf ai)
+                        (let ((arp next-page))
+                          (incf next-page)
+                          (push (vector "index" (format nil "sqlite_autoindex_~A_~D" bname ai)
+                                        bname arp +sql-null+)
+                                rows))))))))))
+      ;; 2. Implicit sqlite_sequence entry when any table uses AUTOINCREMENT
+      (when has-autoinc
+        (let ((rp next-page))
+          (incf next-page)
+          (push (vector "table" "sqlite_sequence" "sqlite_sequence" rp
+                        "CREATE TABLE sqlite_sequence(name,seq)")
+                rows))))
+    ;; 3. Indexes
+    (dolist (pair (%catalog-sorted-entries idx-ht))
+      (let* ((ix (cdr pair))
+             (iname (asql-index-name ix))
+             (tname (base-table-name (asql-index-table ix)))
+             (rp (%sqlite-schema-rootpage broots (car pair) next-page)))
+        (when (= rp next-page) (incf next-page))
+        (push (vector "index" iname tname rp (%catalog-index-sql ix)) rows)))
+    ;; 4. Views
+    (dolist (pair (%catalog-sorted-entries view-ht))
+      (let* ((v (cdr pair))
+             (vname (asql-view-name v)))
+        (push (vector "view" vname vname 0 (%catalog-view-sql v)) rows)))
+    ;; 5. Triggers
+    (dolist (pair (%catalog-sorted-entries trig-ht))
+      (let* ((tr (cdr pair))
+             (trname (asql-trigger-name tr))
+             (tname (base-table-name (asql-trigger-table tr))))
+        (push (vector "trigger" trname tname 0 (asql-trigger-body-text tr)) rows)))
+    (nreverse rows)))
+
+(defun %sqlite-sequence-rows (db schema)
+  "Return 2-column vectors #(name seq) from DB's AUTOINCREMENT state."
+  (let* ((s (and schema (string-downcase schema)))
+         (ht (cond
+               ((and s (string= s "temp")) (asql-db-temp-autoinc db))
+               ((and s (or (string= s "main") (string= s "public"))) (db-main-autoinc db))
+               ((null s)
+                (if (and (asql-db-temp-autoinc db)
+                         (> (hash-table-count (asql-db-temp-autoinc db)) 0))
+                    (asql-db-temp-autoinc db)
+                    (db-main-autoinc db)))
+               (t nil)))
+         (rows nil))
+    (dolist (pair (%catalog-sorted-entries ht))
+      (push (vector (base-table-name (car pair)) (cdr pair)) rows))
+    (nreverse rows)))
+
+(defun %pragma-database-list-rows (db)
+  "Return 3-column vectors #(seq name file) reusing EXEC-PRAGMA \"database_list\"."
+  (let ((res (exec-pragma db (make-stmt-pragma :name "database_list"))))
+    (mapcar #'list-to-vec (exec-result-rows res))))
+
+(defun %catalog-virtual-source (db schema name)
+  "If SCHEMA.NAME names sqlite_master/sqlite_schema/sqlite_temp_master/
+sqlite_temp_schema/sqlite_sequence/pragma_database_list, return
+(values COLS-VEC ROWS-LIST T); otherwise NIL."
+  (let ((lc (string-downcase name))
+        (s (and schema (string-downcase schema))))
+    (cond
+      ((or (string= lc "sqlite_master") (string= lc "sqlite_schema"))
+       (let ((mode (cond
+                     ((or (null s) (string= s "main") (string= s "public")) :main)
+                     ((string= s "temp") :temp)
+                     (t (or (attached-schema db s)
+                            (error 'sql-runtime-error :code "HY000"
+                                   :message (format nil "unknown database ~A" schema)))))))
+         (values (vector "type" "name" "tbl_name" "rootpage" "sql")
+                 (%sqlite-schema-rows db mode)
+                 t)))
+      ((or (string= lc "sqlite_temp_master") (string= lc "sqlite_temp_schema"))
+       (when (or (null s) (string= s "temp"))
+         (values (vector "type" "name" "tbl_name" "rootpage" "sql")
+                 (%sqlite-schema-rows db :temp)
+                 t)))
+      ((string= lc "sqlite_sequence")
+       (when (or (null s) (string= s "main") (string= s "public") (string= s "temp"))
+         (values (vector "name" "seq")
+                 (%sqlite-sequence-rows db s)
+                 t)))
+      ((string= lc "pragma_database_list")
+       (when (or (null s) (string= s "main") (string= s "public"))
+         (values (vector "seq" "name" "file")
+                 (%pragma-database-list-rows db)
+                 t)))
+      (t (values nil nil nil)))))
+
+(defun %augment-table-with-rowid (tbl alias)
+  "Return an RSOURCE for TBL with missing rowid/_rowid_/oid aliases appended.
+Leaves WITHOUT ROWID tables and real columns named rowid/_rowid_/oid untouched."
+  (let ((orig-cols (table-col-name-vec tbl))
+        (rows (asql-table-rows tbl)))
+    (when (asql-table-without-rowid tbl)
+      (return-from %augment-table-with-rowid
+        (make-rsource :groups (list (cons alias orig-cols))
+                      :rows (copy-list rows))))
+    (let ((extras nil))
+      (dolist (cand '("rowid" "_rowid_" "oid"))
+        (let ((exists nil))
+          (dotimes (i (length orig-cols))
+            (when (string-equal (aref orig-cols i) cand)
+              (setq exists t)
+              (return)))
+          (unless exists (push cand extras))))
+      (setq extras (nreverse extras))
+      (if (null extras)
+          (make-rsource :groups (list (cons alias orig-cols))
+                        :rows (copy-list rows))
+          (let* ((n-orig (length orig-cols))
+                 (n-extra (length extras))
+                 (n-total (+ n-orig n-extra))
+                 (aug-cols (make-array n-total))
+                 (ipk-idx (table-integer-pk-colidx tbl))
+                 (aug-rows nil)
+                 (idx 0))
+            (dotimes (i n-orig) (setf (aref aug-cols i) (aref orig-cols i)))
+            (let ((j n-orig))
+              (dolist (ex extras)
+                (setf (aref aug-cols j) ex)
+                (incf j)))
+            (when *implicit-rowid-orig-cols*
+              (setf (gethash aug-cols *implicit-rowid-orig-cols*) orig-cols))
+            (dolist (r rows)
+              (incf idx)
+              (let ((rid (if (and ipk-idx (integerp (aref r ipk-idx)))
+                             (aref r ipk-idx)
+                             idx))
+                    (nr (make-array n-total)))
+                (dotimes (i n-orig) (setf (aref nr i) (aref r i)))
+                (dotimes (j n-extra) (setf (aref nr (+ n-orig j)) rid))
+                (push nr aug-rows)))
+            (make-rsource :groups (list (cons alias aug-cols))
+                          :rows (nreverse aug-rows)))))))
+
+(defun %strip-rowid-rsource (rs)
+  "Return a shallow RSOURCE whose group name vectors strip synthetic rowid
+aliases (for NATURAL JOIN column matching)."
+  (if (and *implicit-rowid-orig-cols*
+           (> (hash-table-count *implicit-rowid-orig-cols*) 0))
+      (make-rsource
+       :groups (mapcar (lambda (g)
+                         (let ((orig (gethash (cdr g) *implicit-rowid-orig-cols*)))
+                           (if orig (cons (car g) orig) g)))
+                       (rsource-groups rs))
+       :rows (rsource-rows rs))
+      rs))
+
 (defun build-from (ref db params outers)
   (cond
     ((table-ref-p ref)
@@ -1219,20 +1580,28 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
              (cond
                ((eq kind :view) (expand-view-source db obj alias params))
                ((eq kind :table)
-                (make-rsource :groups (list (cons alias (table-col-name-vec obj)))
-                              :rows (copy-list (asql-table-rows obj))))
-               ((pg-catalog-ref-p schema name)
-                (multiple-value-bind (cols rows) (pg-catalog-table db name)
-                  (if cols
-                      (make-rsource :groups (list (cons alias (list-to-vec cols)))
-                                    :rows (copy-list rows))
-                      (error 'sql-runtime-error :code "42P01"
-                             :message (format nil "no such table: pg_catalog.~A" name)))))
-               (t (error 'sql-runtime-error :code "42P01"
-                         :message (format nil "no such table: ~A"
-                                          (if (or (null schema) (string= schema "public"))
-                                              name
-                                              (concatenate 'string schema "." name))))))))))
+                (if *implicit-rowid-active*
+                    (%augment-table-with-rowid obj alias)
+                    (make-rsource :groups (list (cons alias (table-col-name-vec obj)))
+                                  :rows (copy-list (asql-table-rows obj)))))
+               (t (multiple-value-bind (ccols crows cfound)
+                      (%catalog-virtual-source db schema name)
+                    (cond
+                      (cfound
+                       (make-rsource :groups (list (cons alias ccols))
+                                     :rows crows))
+                      ((pg-catalog-ref-p schema name)
+                       (multiple-value-bind (cols rows) (pg-catalog-table db name)
+                         (if cols
+                             (make-rsource :groups (list (cons alias (list-to-vec cols)))
+                                           :rows (copy-list rows))
+                             (error 'sql-runtime-error :code "42P01"
+                                    :message (format nil "no such table: pg_catalog.~A" name)))))
+                      (t (error 'sql-runtime-error :code "42P01"
+                                :message (format nil "no such table: ~A"
+                                                 (if (or (null schema) (string= schema "public"))
+                                                     name
+                                                     (concatenate 'string schema "." name)))))))))))))
     ((subquery-ref-p ref)
      (let ((inner (make-ectx :frame (make-rowframe :groups nil) :outers outers
                              :db db :params params)))
@@ -1255,7 +1624,9 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
             (rwidth (rsource-width r))
             (on (join-ref-on ref))
             (keys nil) (residual nil) (plan nil) (rows nil))
-       (when natural (setq using (natural-join-columns l r)))
+       (when natural
+         (setq using (natural-join-columns (%strip-rowid-rsource l)
+                                           (%strip-rowid-rsource r))))
        (cond
          ((eq jtype :cross)
           (let ((acc nil))
@@ -1309,18 +1680,24 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                  (list (cons alias (coerce (prepare-view-cols db obj) 'vector))))
                 ((eq kind :table)
                  (list (cons alias (table-col-name-vec obj))))
-                ((pg-catalog-ref-p schema name)
-                 (multiple-value-bind (cols rows) (pg-catalog-table db name)
-                   (declare (ignore rows))
-                   (if cols
-                       (list (cons alias (list-to-vec cols)))
-                       (error 'sql-runtime-error :code "42P01"
-                              :message (format nil "no such table: pg_catalog.~A" name)))))
-                (t (error 'sql-runtime-error :code "42P01"
-                          :message (format nil "no such table: ~A"
-                                           (if (or (null schema) (string= schema "public"))
-                                               name
-                                               (concatenate 'string schema "." name)))))))))))
+                (t (multiple-value-bind (ccols crows cfound)
+                       (%catalog-virtual-source db schema name)
+                     (declare (ignore crows))
+                     (cond
+                       (cfound
+                        (list (cons alias ccols)))
+                       ((pg-catalog-ref-p schema name)
+                        (multiple-value-bind (cols rows) (pg-catalog-table db name)
+                          (declare (ignore rows))
+                          (if cols
+                              (list (cons alias (list-to-vec cols)))
+                              (error 'sql-runtime-error :code "42P01"
+                                     :message (format nil "no such table: pg_catalog.~A" name)))))
+                       (t (error 'sql-runtime-error :code "42P01"
+                                 :message (format nil "no such table: ~A"
+                                                  (if (or (null schema) (string= schema "public"))
+                                                      name
+                                                      (concatenate 'string schema "." name))))))))))))))
     ((asql.sql::subquery-ref-p ref)
      (let ((cols (prepare-query (asql.sql::subquery-ref-query ref) db env frames)))
        (list (cons (asql.sql::subquery-ref-alias ref) (list-to-vec cols)))))
