@@ -81,7 +81,7 @@ A declared default that cannot be rendered is a loud error, never NULL."
                         (colinfo-name c)
                         (if (colinfo-type-given c) (colinfo-type c) "")
                         nn
-                        (if dflt (sql-to-text dflt) "NULL")
+                        (if dflt (sql-to-text dflt) *sql-null*)
                         pk)
                   rows)))))
     (make-exec-result :columns '("cid" "name" "type" "notnull" "dflt_value" "pk")
@@ -1293,4 +1293,476 @@ otherwise drops an attached schema and everything in it."
              :message (format nil "no such database: ~A" raw-name)))
     (remhash name (asql-db-attached db))
     (make-exec-result :command-p t :tag "DETACH")))
+
+;;;; ---------------------------------------------------------------------------
+;;;; ANALYZE / sqlite_stat1 (SQLite 3.53.1 compatible)
+;;;; ---------------------------------------------------------------------------
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export 'exec-analyze '#:asql.exec))
+
+(defun %analyze-sqlite-system-table-p (name)
+  "True when NAME (or its base name) is an internal sqlite_* table."
+  (let* ((base (base-table-name name))
+         (len (length base)))
+    (and (>= len 7)
+         (string-equal (subseq base 0 7) "sqlite_"))))
+
+(defun %analyze-stat1-key (sc-kind sc-name)
+  "Canonical catalog key of sqlite_stat1 in schema SC-KIND/SC-NAME."
+  (if (eq sc-kind :attached)
+      (concatenate 'string sc-name ".sqlite_stat1")
+      "sqlite_stat1"))
+
+(defun %analyze-schema-hashes (db sc-kind sc-name)
+  "Return (values TBL-HT IDX-HT) strictly for schema SC-KIND/SC-NAME."
+  (cond
+    ((eq sc-kind :main)
+     (values (asql-db-tables db) (asql-db-indexes db)))
+    ((eq sc-kind :temp)
+     (values (db-temp-tables db) (db-temp-indexes db)))
+    (t
+     (let ((sc (attached-schema db sc-name)))
+       (unless sc
+         (error 'sql-runtime-error :code "HY000"
+                :message (format nil "unknown database ~A" sc-name)))
+       (values (attached-schema-tables sc) (attached-schema-indexes sc))))))
+
+(defun %analyze-ensure-stat1 (db sc-kind sc-name tbl-ht)
+  "Ensure sqlite_stat1(tbl,idx,stat) exists in TBL-HT.
+Returns (values TABLE EXISTED-P)."
+  (declare (ignore db))
+  (let* ((key (%analyze-stat1-key sc-kind sc-name))
+         (existing (or (gethash key tbl-ht)
+                       (let ((found nil))
+                         (maphash (lambda (k v)
+                                    (when (string-equal (base-table-name k) "sqlite_stat1")
+                                      (setq found v)))
+                                  tbl-ht)
+                         found))))
+    (if existing
+        (values existing t)
+        (let* ((cols (vector (make-colinfo :name "tbl" :type "" :type-given nil)
+                             (make-colinfo :name "idx" :type "" :type-given nil)
+                             (make-colinfo :name "stat" :type "" :type-given nil)))
+               (tbl (make-asql-table :name key :columns cols :rows nil)))
+          (setf (gethash key tbl-ht) tbl)
+          (values tbl nil)))))
+
+(defun %analyze-schema-aux-hashes (db sc-kind sc-name)
+  "Return (values VIEW-HT FTS-HT) strictly for schema SC-KIND/SC-NAME."
+  (cond
+    ((eq sc-kind :main)
+     (values (db-main-views db) (db-fts-tables db)))
+    ((eq sc-kind :temp)
+     (values (db-temp-views db) nil))
+    (t
+     (let* ((sc (attached-schema db sc-name))
+            (sdb (and sc (attached-schema-db sc))))
+       (if sdb
+           (values (db-main-views sdb) (db-fts-tables sdb))
+           (values nil nil))))))
+
+(defun %analyze-virtual-table-p (fts-ht name)
+  "True when NAME identifies a virtual table in FTS-HT."
+  (and fts-ht
+       (or (gethash name fts-ht)
+           (gethash (base-table-name name) fts-ht))
+       t))
+
+(defun %analyze-mark-stat1-dirty (db sc-kind sc-name existed-p)
+  "Mark sqlite_stat1 dirty in the owning schema's persistence tracker."
+  (cond
+    ((eq sc-kind :main)
+     (if existed-p
+         (db-mark-table-dirty db "sqlite_stat1")
+         (db-mark-schema-dirty db)))
+    ((eq sc-kind :attached)
+     (if (and existed-p (fboundp 'attach-mark-table-dirty))
+         (funcall 'attach-mark-table-dirty db sc-name "sqlite_stat1")
+         (when (fboundp 'attach-mark-schema-dirty)
+           (funcall 'attach-mark-schema-dirty db sc-name))))))
+
+(defun %analyze-set-stat1-rows (stat-tbl rows)
+  "Replace STAT-TBL's rows cleanly, invalidating cached tails/indexes."
+  (setf (asql-table-rows stat-tbl) rows
+        (asql-table-rows-tail stat-tbl) nil
+        (asql-table-col-hash stat-tbl) nil
+        (asql-table-unique-cache stat-tbl) nil)
+  stat-tbl)
+
+(defun %analyze-format-stat (count seen-hts)
+  "Format SQLite sqlite_stat1.stat string: \"<count> <avg_1> [<avg_2> ...]\".
+Uses exact SQLite analyze.c integer ceiling division: (n + d - 1) / d.
+When COUNT is 0 (empty partial index on a non-empty table), emits all 0s."
+  (let ((parts (list (format nil "~D" count))))
+    (dolist (ht seen-hts)
+      (if (zerop count)
+          (push "0" parts)
+          (let* ((d (max 1 (hash-table-count ht)))
+                 (avg (floor (+ count (1- d)) d)))
+            (push (format nil "~D" avg) parts))))
+    (format nil "~{~A~^ ~}" (nreverse parts))))
+
+(defun %analyze-prefix-stats (rows n-cols key-fn)
+  "Compute SQLite sqlite_stat1.stat for ROWS using KEY-FN returning a list of
+N-COLS hash keys per row (with NULLs mapped to :ASQL-KEY-NULL so all NULLs
+compare equal for distinct counts, matching SQLite 3.53.1)."
+  (if (<= n-cols 0)
+      (format nil "~D" (length rows))
+      (let ((seen (let ((acc nil))
+                    (dotimes (i n-cols (nreverse acc))
+                      (push (make-hash-table :test 'equal) acc))))
+            (count 0))
+        (dolist (r rows)
+          (incf count)
+          (let ((keys (funcall key-fn r))
+                (prefix nil))
+            (do ((ks keys (cdr ks))
+                 (hts seen (cdr hts)))
+                ((or (null ks) (null hts)))
+              (push (car ks) prefix)
+              (setf (gethash prefix (car hts)) t))))
+        (%analyze-format-stat count seen))))
+
+(defun %analyze-col-pos (cnames name)
+  "Case-insensitive column position lookup in CNAMES list."
+  (position name cnames :test #'string-equal))
+
+(defun %analyze-columns-stat (tbl col-indices)
+  "Compute stat string for TBL across all rows over integer COL-INDICES."
+  (let* ((cols (asql-table-columns tbl))
+         (rows (asql-table-rows tbl))
+         (n-cols (length col-indices))
+         (colls (mapcar (lambda (ci)
+                          (or (colinfo-collation (aref cols ci)) "BINARY"))
+                        col-indices)))
+    (%analyze-prefix-stats
+     rows n-cols
+     (lambda (r)
+       (let ((out nil))
+         (do ((is col-indices (cdr is))
+              (cs colls (cdr cs)))
+             ((null is) (nreverse out))
+           (push (sql-collate-key (aref r (car is)) (car cs)) out)))))))
+
+(defun %analyze-index-stat (db tbl ix)
+  "Compute SQLite sqlite_stat1.stat string for index IX on table TBL.
+Respects partial-index WHERE predicates, expression keys, and collations."
+  (let* ((cols (asql-table-columns tbl))
+         (cnames (table-col-names tbl))
+         (pred (asql-index-predicate ix))
+         (matched (if (null pred)
+                      (asql-table-rows tbl)
+                      (let ((out nil))
+                        (dolist (r (asql-table-rows tbl) (nreverse out))
+                          (when (index-predicate-matches-p ix tbl r db nil)
+                            (push r out))))))
+         (kexprs (asql-index-key-exprs ix)))
+    (if kexprs
+        (let* ((n-cols (length kexprs))
+               (bname (base-table-name (asql-table-name tbl)))
+               (cnamev (table-col-name-vec tbl))
+               (groups (list (cons bname cnamev)))
+               (colls (mapcar (lambda (e) (index-key-expr-collation e tbl db)) kexprs)))
+          (%analyze-prefix-stats
+           matched n-cols
+           (lambda (r)
+             (let ((ec (make-ectx :frame (row->frame groups r) :db db :params nil))
+                   (out nil))
+               (do ((es kexprs (cdr es))
+                    (cs colls (cdr cs)))
+                   ((null es) (nreverse out))
+                 (push (sql-collate-key (eval-expr (car es) ec) (car cs)) out))))))
+        (let* ((idx-cols (asql-index-columns ix))
+               (positions (mapcar (lambda (cn) (%analyze-col-pos cnames cn)) idx-cols))
+               (valid-p (every #'integerp positions)))
+          (if (not valid-p)
+              (format nil "~D" (length matched))
+              (let ((colls (mapcar (lambda (ci)
+                                     (or (colinfo-collation (aref cols ci)) "BINARY"))
+                                   positions)))
+                (%analyze-prefix-stats
+                 matched (length positions)
+                 (lambda (r)
+                   (let ((out nil))
+                     (do ((is positions (cdr is))
+                          (cs colls (cdr cs)))
+                         ((null is) (nreverse out))
+                       (push (sql-collate-key (aref r (car is)) (car cs)) out)))))))))))
+
+(defun %analyze-table-autoindexes (tbl)
+  "Return list of (INDEX-NAME . COL-INDICES) for TBL's implicit PK/UNIQUE indexes.
+Matches SQLite 3.53.1 naming: WITHOUT ROWID PK uses base table name; other
+non-INTEGER PKs and UNIQUE constraints use sqlite_autoindex_<tbl>_<n>."
+  (let* ((cols (asql-table-columns tbl))
+         (cnames (table-col-names tbl))
+         (bname (base-table-name (asql-table-name tbl)))
+         (pk-idxs (pk-column-indices tbl))
+         (ai 0)
+         (out nil))
+    (when pk-idxs
+      (let ((is-ipk (and (= (length pk-idxs) 1)
+                         (integer-primary-key-p (aref cols (first pk-idxs)))))
+            (wor (asql-table-without-rowid tbl)))
+        (unless is-ipk
+          (incf ai))
+        (when (or wor (not is-ipk))
+          (push (cons (if wor
+                          bname
+                          (format nil "sqlite_autoindex_~A_~D" bname ai))
+                      pk-idxs)
+                out))))
+    (dotimes (i (length cols))
+      (when (colinfo-unique (aref cols i))
+        (incf ai)
+        (push (cons (format nil "sqlite_autoindex_~A_~D" bname ai) (list i))
+              out)))
+    (dolist (uc (asql-table-uniques tbl))
+      (incf ai)
+      (let ((positions (mapcar (lambda (cn) (%analyze-col-pos cnames cn)) uc)))
+        (when (every #'integerp positions)
+          (push (cons (format nil "sqlite_autoindex_~A_~D" bname ai) positions)
+                out))))
+    (nreverse out)))
+
+(defun %analyze-table-explicit-indexes (idx-ht tbl)
+  "Return explicit indexes in IDX-HT belonging to TBL, sorted by name."
+  (let ((bname (base-table-name (asql-table-name tbl)))
+        (tname (asql-table-name tbl))
+        (out nil))
+    (when idx-ht
+      (maphash (lambda (k ix)
+                 (declare (ignore k))
+                 (let ((it (asql-index-table ix)))
+                   (when (or (string-equal it tname)
+                             (string-equal (base-table-name it) bname))
+                     (push ix out))))
+               idx-ht))
+    (sort out #'string< :key #'asql-index-name)))
+
+(defun %analyze-table-stat-rows (db tbl idx-ht)
+  "Compute all sqlite_stat1 row vectors for TBL (NIL when TBL is empty)."
+  (let ((rows (asql-table-rows tbl)))
+    (when (null rows)
+      (return-from %analyze-table-stat-rows nil))
+    (let* ((bname (base-table-name (asql-table-name tbl)))
+           (explicit (%analyze-table-explicit-indexes idx-ht tbl))
+           (autos (%analyze-table-autoindexes tbl))
+           (has-non-partial (not (null autos)))
+           (out nil))
+      (dolist (ix explicit)
+        (when (null (asql-index-predicate ix))
+          (setq has-non-partial t))
+        (push (vector bname (asql-index-name ix) (%analyze-index-stat db tbl ix))
+              out))
+      (dolist (ai autos)
+        (push (vector bname (car ai) (%analyze-columns-stat tbl (cdr ai)))
+              out))
+      (unless has-non-partial
+        (push (vector bname *sql-null* (format nil "~D" (length rows))) out))
+      (nreverse out))))
+
+(defun %analyze-schema-all (db sc-kind sc-name)
+  "Rebuild sqlite_stat1 for every non-system, non-virtual table in schema SC-KIND/SC-NAME."
+  (multiple-value-bind (tbl-ht idx-ht) (%analyze-schema-hashes db sc-kind sc-name)
+    (multiple-value-bind (view-ht fts-ht) (%analyze-schema-aux-hashes db sc-kind sc-name)
+      (declare (ignore view-ht))
+      (multiple-value-bind (stat-tbl existed-p)
+          (%analyze-ensure-stat1 db sc-kind sc-name tbl-ht)
+        (let ((new-rows nil))
+          (dolist (k (sorted-hash-keys tbl-ht))
+            (unless (or (%analyze-sqlite-system-table-p k)
+                        (%analyze-virtual-table-p fts-ht k))
+              (let ((tbl (gethash k tbl-ht)))
+                (dolist (sr (%analyze-table-stat-rows db tbl idx-ht))
+                  (push sr new-rows)))))
+          (%analyze-set-stat1-rows stat-tbl (nreverse new-rows))
+          (%analyze-mark-stat1-dirty db sc-kind sc-name existed-p)))))
+  t)
+
+(defun %analyze-find-target-in-schema (tbl-ht idx-ht target &optional view-ht)
+  "Find table, explicit index, implicit autoindex, or view named TARGET
+(case-insensitive) strictly inside TBL-HT/IDX-HT/VIEW-HT.
+Returns (values KIND OBJ EXTRA) where KIND is :table, :index, :autoindex, :view, or NIL."
+  ;; 1. Table (including sqlite_stat1)
+  (when tbl-ht
+    (maphash (lambda (k tbl)
+               (when (or (string-equal k target)
+                         (string-equal (base-table-name k) target))
+                 (return-from %analyze-find-target-in-schema
+                   (values :table tbl nil))))
+             tbl-ht))
+  ;; 2. Explicit index
+  (when idx-ht
+    (maphash (lambda (k ix)
+               (when (or (string-equal k target)
+                         (string-equal (asql-index-name ix) target))
+                 (return-from %analyze-find-target-in-schema
+                   (values :index ix nil))))
+             idx-ht))
+  ;; 3. Implicit autoindex (sqlite_autoindex_* or WITHOUT ROWID PK)
+  (when tbl-ht
+    (maphash (lambda (k tbl)
+               (unless (%analyze-sqlite-system-table-p k)
+                 (dolist (ai (%analyze-table-autoindexes tbl))
+                   (when (string-equal (car ai) target)
+                     (return-from %analyze-find-target-in-schema
+                       (values :autoindex tbl ai))))))
+             tbl-ht))
+  ;; 4. View (no-op target in SQLite 3.53.1)
+  (when view-ht
+    (maphash (lambda (k v)
+               (when (or (string-equal k target)
+                         (string-equal (base-table-name k) target))
+                 (return-from %analyze-find-target-in-schema
+                   (values :view v nil))))
+             view-ht))
+  (values nil nil nil))
+
+(defun %analyze-apply-target (db sc-kind sc-name tbl-ht idx-ht kind obj extra &optional fts-ht)
+  "Update sqlite_stat1 in schema SC-KIND/SC-NAME for a single target."
+  (cond
+    ((eq kind :view)
+     (multiple-value-bind (stat-tbl existed-p)
+         (%analyze-ensure-stat1 db sc-kind sc-name tbl-ht)
+       (declare (ignore stat-tbl))
+       (unless existed-p
+         (%analyze-mark-stat1-dirty db sc-kind sc-name nil))))
+    ((eq kind :table)
+     (let ((tname (asql-table-name obj))
+           (bname (base-table-name (asql-table-name obj))))
+       (when (or (%analyze-sqlite-system-table-p bname)
+                 (%analyze-virtual-table-p fts-ht tname))
+         (return-from %analyze-apply-target t))
+       (multiple-value-bind (stat-tbl existed-p)
+           (%analyze-ensure-stat1 db sc-kind sc-name tbl-ht)
+         (let ((kept nil))
+           (dolist (r (asql-table-rows stat-tbl))
+             (unless (and (stringp (aref r 0))
+                          (string-equal (aref r 0) bname))
+               (push r kept)))
+           (dolist (sr (%analyze-table-stat-rows db obj idx-ht))
+             (push sr kept))
+           (%analyze-set-stat1-rows stat-tbl (nreverse kept))
+           (%analyze-mark-stat1-dirty db sc-kind sc-name existed-p)))))
+    ((eq kind :index)
+     (let* ((itname (asql-index-table obj))
+            (ibname (base-table-name itname))
+            (iname (asql-index-name obj))
+            (tbl (or (gethash itname tbl-ht)
+                     (let ((found nil))
+                       (maphash (lambda (k v)
+                                  (when (string-equal (base-table-name k) ibname)
+                                    (setq found v)))
+                                tbl-ht)
+                       found))))
+       (unless tbl
+         (error 'sql-runtime-error :code "42P01"
+                :message (format nil "no such table: ~A" itname)))
+       (multiple-value-bind (stat-tbl existed-p)
+           (%analyze-ensure-stat1 db sc-kind sc-name tbl-ht)
+         (let ((kept nil))
+           (dolist (r (asql-table-rows stat-tbl))
+             (unless (and (stringp (aref r 0))
+                          (string-equal (aref r 0) ibname)
+                          (stringp (aref r 1))
+                          (string-equal (aref r 1) iname))
+               (push r kept)))
+           (when (asql-table-rows tbl)
+             (push (vector ibname iname (%analyze-index-stat db tbl obj)) kept))
+           (%analyze-set-stat1-rows stat-tbl (nreverse kept))
+           (%analyze-mark-stat1-dirty db sc-kind sc-name existed-p)))))
+    ((eq kind :autoindex)
+     (let* ((bname (base-table-name (asql-table-name obj)))
+            (iname (car extra))
+            (col-idxs (cdr extra)))
+       (multiple-value-bind (stat-tbl existed-p)
+           (%analyze-ensure-stat1 db sc-kind sc-name tbl-ht)
+         (let ((kept nil))
+           (dolist (r (asql-table-rows stat-tbl))
+             (unless (and (stringp (aref r 0))
+                          (string-equal (aref r 0) bname)
+                          (stringp (aref r 1))
+                          (string-equal (aref r 1) iname))
+               (push r kept)))
+           (when (asql-table-rows obj)
+             (push (vector bname iname (%analyze-columns-stat obj col-idxs)) kept))
+           (%analyze-set-stat1-rows stat-tbl (nreverse kept))
+           (%analyze-mark-stat1-dirty db sc-kind sc-name existed-p))))))
+  t)
+
+(defun %analyze-unqualified (db name)
+  "Resolve unqualified ANALYZE NAME across temp, main, then attached schemas
+(matching SQLite 3.53.1 precedence)."
+  ;; 1. Schema name?
+  (cond
+    ((or (string-equal name "main") (string-equal name "public"))
+     (%analyze-schema-all db :main nil))
+    ((string-equal name "temp")
+     (%analyze-schema-all db :temp nil))
+    ((attached-schema db name)
+     (%analyze-schema-all db :attached (string-downcase name)))
+    (t
+     ;; 2. Search temp -> main -> attached schemas in sorted order
+     (let ((candidates (list (list :temp nil) (list :main nil)))
+           (att (asql-db-attached db)))
+       (when att
+         (dolist (sc-name (sorted-hash-keys att))
+           (setq candidates (nconc candidates (list (list :attached sc-name))))))
+       (dolist (cand candidates)
+         (let ((sc-kind (first cand))
+               (sc-name (second cand)))
+           (multiple-value-bind (tbl-ht idx-ht)
+               (%analyze-schema-hashes db sc-kind sc-name)
+             (multiple-value-bind (view-ht fts-ht)
+                 (%analyze-schema-aux-hashes db sc-kind sc-name)
+               (multiple-value-bind (kind obj extra)
+                   (%analyze-find-target-in-schema tbl-ht idx-ht name view-ht)
+                 (when kind
+                   (%analyze-apply-target db sc-kind sc-name tbl-ht idx-ht kind obj extra fts-ht)
+                   (return-from %analyze-unqualified t)))))))
+       (error 'sql-runtime-error :code "42P01"
+              :message (format nil "no such table: ~A" name))))))
+
+(defun %analyze-qualified (db schema target)
+  "Resolve schema-qualified ANALYZE SCHEMA.TARGET strictly within SCHEMA."
+  (let* ((sc (pragma-resolve-schema db schema))
+         (sc-kind (cond ((eq sc :temp) :temp)
+                        (sc :attached)
+                        (t :main)))
+         (sc-name (when (eq sc-kind :attached) (attached-schema-name sc))))
+    (multiple-value-bind (tbl-ht idx-ht)
+        (%analyze-schema-hashes db sc-kind sc-name)
+      (multiple-value-bind (view-ht fts-ht)
+          (%analyze-schema-aux-hashes db sc-kind sc-name)
+        (multiple-value-bind (kind obj extra)
+            (%analyze-find-target-in-schema tbl-ht idx-ht target view-ht)
+          (unless kind
+            (error 'sql-runtime-error :code "42P01"
+                   :message (format nil "no such table: ~A.~A" schema target)))
+          (%analyze-apply-target db sc-kind sc-name tbl-ht idx-ht kind obj extra fts-ht))))))
+
+(defun exec-analyze (db &optional schema target)
+  "ANALYZE [schema | tbl | idx | schema.tbl | schema.idx].
+Creates and populates sqlite_stat1(tbl, idx, stat) in the owning schema
+matching SQLite 3.53.1 statistics format and integer ceiling division."
+  (cond
+    ((and (null schema) (null target))
+     ;; Bare ANALYZE: main + all attached schemas (NOT temp, matching SQLite 3.53.1)
+     (%analyze-schema-all db :main nil)
+     (let ((att (asql-db-attached db)))
+       (when att
+         (dolist (sc-name (sorted-hash-keys att))
+           (%analyze-schema-all db :attached sc-name)))))
+    ((and schema target)
+     (%analyze-qualified db schema target))
+    (t
+     (let ((raw (or schema target)))
+       (multiple-value-bind (sc-part name-part) (db-schema-qualifier raw)
+         (if sc-part
+             (%analyze-qualified db sc-part name-part)
+             (%analyze-unqualified db name-part))))))
+  (make-exec-result :command-p t :tag "ANALYZE"))
+
 
