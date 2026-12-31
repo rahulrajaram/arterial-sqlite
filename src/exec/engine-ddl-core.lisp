@@ -2016,12 +2016,12 @@ form otherwise."
       (push (%catalog-col-sql (aref cols i) multi-pk-p) parts))
     (when multi-pk-p
       (push (format nil "PRIMARY KEY(~{~A~^, ~})"
-                    (mapcar (lambda (idx) (colinfo-name (aref cols idx))) pk-idxs))
+                    (mapcar (lambda (idx) (%sql-quote-ident (colinfo-name (aref cols idx)))) pk-idxs))
             parts))
     (dolist (uc (asql-table-uniques tbl))
-      (push (format nil "UNIQUE(~{~A~^, ~})" uc) parts))
+      (push (format nil "UNIQUE(~{~A~^, ~})" (mapcar #'%sql-quote-ident uc)) parts))
     (with-output-to-string (s)
-      (format s "CREATE TABLE ~A (~{~A~^, ~})" name (nreverse parts))
+      (format s "CREATE TABLE ~A (~{~A~^, ~})" (%sql-quote-ident name) (nreverse parts))
       (when (asql-table-strict tbl)
         (write-string " STRICT" s))
       (when (asql-table-without-rowid tbl)
@@ -2034,13 +2034,14 @@ form otherwise."
 
 (defun %catalog-index-sql (ix)
   "Reconstruct CREATE [UNIQUE ]INDEX SQL for sqlite_schema.sql."
-  (let ((keys (or (asql-index-key-texts ix) (asql-index-columns ix)))
+  (let ((keys (or (asql-index-key-texts ix)
+                  (mapcar #'%sql-quote-ident (asql-index-columns ix))))
         (pred (asql-index-predicate-text ix)))
     (with-output-to-string (s)
       (format s "CREATE ~AINDEX ~A ON ~A(~{~A~^, ~})"
               (if (asql-index-unique ix) "UNIQUE " "")
-              (asql-index-name ix)
-              (base-table-name (asql-index-table ix))
+              (%sql-quote-ident (asql-index-name ix))
+              (%sql-quote-ident (base-table-name (asql-index-table ix)))
               keys)
       (when pred
         (write-string " WHERE " s)
@@ -2051,9 +2052,12 @@ form otherwise."
   (let ((cols (asql-view-columns v)))
     (if cols
         (format nil "CREATE VIEW ~A(~{~A~^, ~}) AS ~A"
-                (asql-view-name v) cols (asql-view-query-text v))
+                (%sql-quote-ident (asql-view-name v))
+                (mapcar #'%sql-quote-ident cols)
+                (asql-view-query-text v))
         (format nil "CREATE VIEW ~A AS ~A"
-                (asql-view-name v) (asql-view-query-text v)))))
+                (%sql-quote-ident (asql-view-name v))
+                (asql-view-query-text v)))))
 
 (defun %sqlite-schema-rootpage (ht key default-page)
   (let ((entry (and ht (gethash key ht))))
