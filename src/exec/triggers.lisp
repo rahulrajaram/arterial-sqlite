@@ -15,6 +15,23 @@
 re-firing for changes to that table when recursive_triggers is off.")
 (defvar *trigger-bindings* nil
   "Alist of (ALIAS . (COLUMN-NAMES . VALUES)) for NEW / OLD inside a trigger.")
+(defvar *validated-trigger-key* nil
+  "List (TABLE-KEY EVENT VALIDATED-SET-COLS) already validated for active
+triggers in the current frame; VALIDATED-SET-COLS is T when all columns were
+validated (non-UPDATE events or UPDATE with unspecified columns).")
+
+(defun %validated-trigger-key-covers-p (key table event set-cols)
+  "T when KEY already covers validation of active triggers on TABLE for EVENT
+(and SET-COLS, when EVENT is :UPDATE)."
+  (and key
+       (string= (first key) table)
+       (eq (second key) event)
+       (or (not (eq event :update))
+           (let ((vcols (third key)))
+             (or (eq vcols t)
+                 (and set-cols vcols
+                      (every (lambda (c) (member c vcols :test #'string=))
+                             set-cols)))))))
 
 (define-condition trigger-ignore (error) ())
 
@@ -159,12 +176,18 @@ BEFORE trigger raised RAISE(IGNORE)."
   (when (and (null (asql-db-recursive-triggers db))
              (equal table *trigger-source-table*))
     (return-from fire-trigger-phase nil))
-  (dolist (tr (collect-triggers db table event timing set-cols))
-    (let ((ignored nil))
-      (handler-case (fire-one-trigger db tr old-row new-row params)
-        (trigger-ignore () (setq ignored t)))
-      (when ignored
-        (return-from fire-trigger-phase :ignore))))
+  (unless (%validated-trigger-key-covers-p *validated-trigger-key* table event set-cols)
+    (let ((tbl (or (find-table-for-query db table) (find-table db table))))
+      (when tbl
+        (validate-active-triggers db tbl event set-cols))))
+  (let ((*validated-trigger-key*
+          (list table event (if (eq event :update) (or set-cols t) t))))
+    (dolist (tr (collect-triggers db table event timing set-cols))
+      (let ((ignored nil))
+        (handler-case (fire-one-trigger db tr old-row new-row params)
+          (trigger-ignore () (setq ignored t)))
+        (when ignored
+          (return-from fire-trigger-phase :ignore)))))
   nil)
 
 ;;;; ---------------------------------------------------------------------------
@@ -307,35 +330,170 @@ error rolls every table back to its pre-statement rows, unless RAISE(FAIL)."
      (dolist (it (stmt-delete-returning q))
        (trigger-scan-expr fn (select-item-expr it))))))
 
-(defun validate-trigger-references (stmt tbl)
-  "Check NEW/OLD column references of a CREATE TRIGGER against its target
-table, as SQLite does at CREATE TRIGGER time."
+(defun %trigger-from-aliases (ref)
+  "Lower-cased table names/aliases introduced by FROM clause REF."
+  (cond
+    ((null ref) nil)
+    ((table-ref-p ref)
+     (let ((a (or (table-ref-alias ref) (table-ref-name ref))))
+       (when a (list (string-downcase a)))))
+    ((subquery-ref-p ref)
+     (when (subquery-ref-alias ref)
+       (list (string-downcase (subquery-ref-alias ref)))))
+    ((join-ref-p ref)
+     (nconc (%trigger-from-aliases (join-ref-left ref))
+            (%trigger-from-aliases (join-ref-right ref))))))
+
+(defun %validate-trigger-col (x cnames allow-new allow-old shadowed)
+  (when (col-expr-p x)
+    (let ((tt (col-expr-table x))
+          (cn (col-expr-name x)))
+      (cond
+        ((and tt (string-equal tt "new")
+              (not (member "new" shadowed :test #'string=)))
+         (unless (and allow-new (member cn cnames :test #'string-equal))
+           (error 'sql-runtime-error :code "42703"
+                  :message (format nil "no such column: NEW.~A" cn))))
+        ((and tt (string-equal tt "old")
+              (not (member "old" shadowed :test #'string=)))
+         (unless (and allow-old (member cn cnames :test #'string-equal))
+           (error 'sql-runtime-error :code "42703"
+                  :message (format nil "no such column: OLD.~A" cn))))))))
+
+(defun %validate-trigger-expr (e cnames allow-new allow-old shadowed)
+  (when e
+    (%validate-trigger-col e cnames allow-new allow-old shadowed)
+    (cond
+      ((in-expr-p e)
+       (%validate-trigger-expr (in-expr-arg e) cnames allow-new allow-old shadowed)
+       (dolist (i (in-expr-items e))
+         (%validate-trigger-expr i cnames allow-new allow-old shadowed))
+       (when (in-expr-query e)
+         (%validate-trigger-query (in-expr-query e) cnames allow-new allow-old shadowed)))
+      ((exists-expr-p e)
+       (%validate-trigger-query (exists-expr-query e) cnames allow-new allow-old shadowed))
+      ((subquery-expr-p e)
+       (%validate-trigger-query (subquery-expr-query e) cnames allow-new allow-old shadowed))
+      (t
+       (dolist (c (expr-subexprs e))
+         (%validate-trigger-expr c cnames allow-new allow-old shadowed))))))
+
+(defun %validate-trigger-from (ref cnames allow-new allow-old outer-shadowed join-shadowed)
+  (cond
+    ((subquery-ref-p ref)
+     (%validate-trigger-query (subquery-ref-query ref) cnames allow-new allow-old outer-shadowed))
+    ((join-ref-p ref)
+     (%validate-trigger-from (join-ref-left ref) cnames allow-new allow-old outer-shadowed join-shadowed)
+     (%validate-trigger-from (join-ref-right ref) cnames allow-new allow-old outer-shadowed join-shadowed)
+     (when (join-ref-on ref)
+       (%validate-trigger-expr (join-ref-on ref) cnames allow-new allow-old join-shadowed)))))
+
+(defun %validate-trigger-query (q cnames allow-new allow-old shadowed)
+  (cond
+    ((stmt-select-p q)
+     (let ((sh (append (%trigger-from-aliases (stmt-select-from q)) shadowed)))
+       (dolist (it (stmt-select-columns q))
+         (%validate-trigger-expr (select-item-expr it) cnames allow-new allow-old sh))
+       (when (stmt-select-from q)
+         (%validate-trigger-from (stmt-select-from q) cnames allow-new allow-old shadowed sh))
+       (when (stmt-select-where q)
+         (%validate-trigger-expr (stmt-select-where q) cnames allow-new allow-old sh))
+       (dolist (g (stmt-select-group-by q))
+         (%validate-trigger-expr g cnames allow-new allow-old sh))
+       (when (stmt-select-having q)
+         (%validate-trigger-expr (stmt-select-having q) cnames allow-new allow-old sh))
+       (dolist (oi (stmt-select-order-by q))
+         (%validate-trigger-expr (order-item-expr oi) cnames allow-new allow-old sh))
+       (when (stmt-select-limit q)
+         (%validate-trigger-expr (stmt-select-limit q) cnames allow-new allow-old sh))
+       (when (stmt-select-offset q)
+         (%validate-trigger-expr (stmt-select-offset q) cnames allow-new allow-old sh))))
+    ((stmt-setop-p q)
+     (%validate-trigger-query (stmt-setop-left q) cnames allow-new allow-old shadowed)
+     (%validate-trigger-query (stmt-setop-right q) cnames allow-new allow-old shadowed)
+     (dolist (oi (stmt-setop-order-by q))
+       (%validate-trigger-expr (order-item-expr oi) cnames allow-new allow-old shadowed))
+     (when (stmt-setop-limit q)
+       (%validate-trigger-expr (stmt-setop-limit q) cnames allow-new allow-old shadowed))
+     (when (stmt-setop-offset q)
+       (%validate-trigger-expr (stmt-setop-offset q) cnames allow-new allow-old shadowed)))
+    ((stmt-with-p q)
+     (dolist (cte (stmt-with-ctes q))
+       (%validate-trigger-query (cte-def-query cte) cnames allow-new allow-old shadowed))
+     (%validate-trigger-query (stmt-with-query q) cnames allow-new allow-old shadowed))
+    ((stmt-values-p q)
+     (dolist (row (stmt-values-rows q))
+       (dolist (e row)
+         (%validate-trigger-expr e cnames allow-new allow-old shadowed))))
+    ((stmt-insert-p q)
+     (dolist (row (stmt-insert-rows q))
+       (dolist (e row)
+         (%validate-trigger-expr e cnames allow-new allow-old shadowed)))
+     (when (stmt-insert-query q)
+       (%validate-trigger-query (stmt-insert-query q) cnames allow-new allow-old shadowed))
+     (dolist (s (stmt-insert-upsert-sets q))
+       (%validate-trigger-expr (cdr s) cnames allow-new allow-old shadowed))
+     (when (stmt-insert-upsert-where q)
+       (%validate-trigger-expr (stmt-insert-upsert-where q) cnames allow-new allow-old shadowed))
+     (dolist (it (stmt-insert-returning q))
+       (%validate-trigger-expr (select-item-expr it) cnames allow-new allow-old shadowed)))
+    ((stmt-update-p q)
+     (let* ((ta (or (stmt-update-alias q) (stmt-update-table q)))
+            (sh (append (when ta (list (string-downcase ta)))
+                        (%trigger-from-aliases (stmt-update-from q))
+                        shadowed)))
+       (dolist (s (stmt-update-sets q))
+         (%validate-trigger-expr (cdr s) cnames allow-new allow-old sh))
+       (when (stmt-update-from q)
+         (%validate-trigger-from (stmt-update-from q) cnames allow-new allow-old shadowed sh))
+       (when (stmt-update-where q)
+         (%validate-trigger-expr (stmt-update-where q) cnames allow-new allow-old sh))
+       (dolist (it (stmt-update-returning q))
+         (%validate-trigger-expr (select-item-expr it) cnames allow-new allow-old sh))))
+    ((stmt-delete-p q)
+     (let* ((ta (or (stmt-delete-alias q) (stmt-delete-table q)))
+            (sh (if ta (cons (string-downcase ta) shadowed) shadowed)))
+       (when (stmt-delete-where q)
+         (%validate-trigger-expr (stmt-delete-where q) cnames allow-new allow-old sh))
+       (dolist (it (stmt-delete-returning q))
+         (%validate-trigger-expr (select-item-expr it) cnames allow-new allow-old sh))))))
+
+(defun %validate-trigger-spec (event when-expr body-stmts tbl)
+  "Validate NEW/OLD column references for a trigger against target table TBL,
+matching SQLite 3.53.1 (raises 42703 `no such column: NEW/OLD.<col>' on invalid
+qualifier or missing column)."
   (let ((cnames (table-col-names tbl))
-        (allow-new (not (eq (stmt-create-trigger-event stmt) :delete)))
-        (allow-old (not (eq (stmt-create-trigger-event stmt) :insert))))
-    (flet ((check (x)
-             (when (col-expr-p x)
-               (let ((tt (col-expr-table x))
-                     (cn (col-expr-name x)))
-                 (cond
-                   ((and tt (string-equal tt "new"))
-                    (unless allow-new
-                      (error 'sql-runtime-error :code "HY000"
-                             :message "the NEW.xxx values are not available on DELETE triggers"))
-                    (unless (member cn cnames :test #'string=)
-                      (error 'sql-runtime-error :code "42703"
-                             :message (format nil "no such column: NEW.~A" cn))))
-                   ((and tt (string-equal tt "old"))
-                    (unless allow-old
-                      (error 'sql-runtime-error :code "HY000"
-                             :message "the OLD.xxx values are not available on INSERT triggers"))
-                    (unless (member cn cnames :test #'string=)
-                      (error 'sql-runtime-error :code "42703"
-                             :message (format nil "no such column: OLD.~A" cn)))))))))
-      (when (stmt-create-trigger-when stmt)
-        (trigger-scan-expr #'check (stmt-create-trigger-when stmt)))
-      (dolist (s (stmt-create-trigger-body-stmts stmt))
-        (trigger-scan-query #'check s))))
+        (allow-new (not (eq event :delete)))
+        (allow-old (not (eq event :insert))))
+    (when when-expr
+      (%validate-trigger-expr when-expr cnames allow-new allow-old nil))
+    (dolist (s body-stmts)
+      (%validate-trigger-query s cnames allow-new allow-old nil)))
+  t)
+
+(defun validate-trigger-references (stmt tbl)
+  "Check NEW/OLD column references of a CREATE TRIGGER statement against TBL."
+  (%validate-trigger-spec (stmt-create-trigger-event stmt)
+                          (stmt-create-trigger-when stmt)
+                          (stmt-create-trigger-body-stmts stmt)
+                          tbl))
+
+(defun validate-trigger-for-table (tr tbl)
+  "Check NEW/OLD column references of compiled trigger TR against TBL."
+  (%validate-trigger-spec (asql-trigger-event tr)
+                          (asql-trigger-when tr)
+                          (asql-trigger-body-stmts tr)
+                          tbl))
+
+(defun validate-active-triggers (db tbl event &optional set-cols)
+  "Validate all matching triggers (BEFORE and AFTER) on TBL for EVENT before
+DML executes, matching SQLite 3.53.1 prepare-time trigger validation even for
+0-row statements or false WHEN clauses."
+  (let ((tkey (asql-table-name tbl)))
+    (unless (and (null (asql-db-recursive-triggers db))
+                 (equal tkey *trigger-source-table*))
+      (dolist (tr (collect-triggers db tkey event nil set-cols))
+        (validate-trigger-for-table tr tbl))))
   t)
 
 (defun exec-create-trigger (db stmt)
@@ -378,7 +536,8 @@ table, as SQLite does at CREATE TRIGGER time."
              (error 'sql-runtime-error :code "42P01"
                     :message (format nil "no such table: main.~A" table))))))
     (let ((tbl (find-table-for-query db table)))
-      (validate-trigger-references stmt tbl)
+      ;; SQLite 3.53.1 defers NEW/OLD column validation until a triggering
+      ;; DML statement is prepared/executed rather than rejecting CREATE TRIGGER.
       (let ((seq (incf (asql-db-trigger-seq db))))
         (setf (gethash name th)
               (make-asql-trigger :name name
@@ -580,10 +739,12 @@ per inserted row with autoincrement values already assigned."
             (stmt-cols (stmt-insert-columns stmt))
             (returning (stmt-insert-returning stmt))
             (idxs (resolve-insert-columns tbl stmt-cols))
-            (new-rows (insert-candidate-rows db stmt tbl idxs params))
-            (inserted nil)
-            (count 0)
             (tkey (asql-table-name tbl)))
+       (validate-active-triggers db tbl :insert nil)
+       (let ((*validated-trigger-key* (list tkey :insert t))
+             (new-rows (insert-candidate-rows db stmt tbl idxs params))
+             (inserted nil)
+             (count 0))
        (when new-rows
          (let ((h (db-main-or-temp-autoinc db tbl))
                (nm tkey)
@@ -631,7 +792,7 @@ per inserted row with autoincrement values already assigned."
                  (make-exec-result :columns rcnames :rows rrows :command-p t
                                    :tag (format nil "INSERT 0 ~D" count))))
              (make-exec-result :command-p t
-                               :tag (format nil "INSERT 0 ~D" count)))))))))
+                               :tag (format nil "INSERT 0 ~D" count))))))))))
 
 (defun set-column-names (tbl resolved)
   (let ((cols (asql-table-columns tbl)))
@@ -660,6 +821,8 @@ per inserted row with autoincrement values already assigned."
             (allgroups (when src (append groups fgroups)))
             (count 0)
             (changed nil))
+       (validate-active-triggers db tbl :update setcols)
+       (let ((*validated-trigger-key* (list tkey :update (or setcols t))))
        (dolist (r orig)
          (let ((matched nil)
                (newrow nil))
@@ -709,7 +872,7 @@ per inserted row with autoincrement values already assigned."
                                                                db params))
                                              changed)
                                :command-p t :tag (format nil "UPDATE ~D" count))
-             (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count))))))))
+             (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count)))))))))
 
 (defun exec-delete-triggered (db stmt params)
   (call-triggered-statement
@@ -727,6 +890,8 @@ per inserted row with autoincrement values already assigned."
             (orig (copy-list (asql-table-rows tbl)))
             (count 0)
             (gone nil))
+       (validate-active-triggers db tbl :delete nil)
+       (let ((*validated-trigger-key* (list tkey :delete t)))
        (dolist (r orig)
          (let ((ec (make-ectx :frame (row->frame groups r)
                               :outers nil :db db :params params)))
@@ -752,4 +917,4 @@ per inserted row with autoincrement values already assigned."
                                                                db params))
                                              gone)
                                :command-p t :tag (format nil "DELETE ~D" count))
-             (make-exec-result :command-p t :tag (format nil "DELETE ~D" count))))))))
+             (make-exec-result :command-p t :tag (format nil "DELETE ~D" count)))))))))
