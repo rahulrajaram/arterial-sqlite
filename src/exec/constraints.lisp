@@ -250,13 +250,9 @@ clean foreign key mismatch error when the parent table or key cannot be resolved
     (values ptable (if (null (cdr pcols)) (first pcols) pcols))))
 
 (defun %table-has-checks-p (tbl)
-  "Zero-allocation check whether TBL has any column- or table-level CHECK constraint."
+  "Cached check whether TBL has any column- or table-level CHECK constraint."
   (or (asql-table-checks tbl)
-      (let* ((cols (asql-table-columns tbl))
-             (ncols (length cols)))
-        (dotimes (i ncols nil)
-          (when (colinfo-checks (aref cols i))
-            (return t))))))
+      (svref (%cached-table-col-meta (asql-table-columns tbl)) 2)))
 
 (defun validate-checks (tbl rows db params)
   "Evaluate every CHECK constraint of TBL against ROWS.  A CHECK fails only when
@@ -852,17 +848,31 @@ affinity keyword vector.  ALTER TABLE installs a fresh column vector, so entries
 invalidate automatically.")
 
 (defun %cached-table-affs (cols)
-  (let ((cached (gethash cols *table-affs-cache*)))
-    (when cached
-      (return-from %cached-table-affs cached)))
-  (let* ((ncols (length cols))
-         (v (make-array ncols)))
-    (dotimes (i ncols)
-      (setf (aref v i) (sql-type-affinity (colinfo-type (aref cols i)))))
-    (when (>= (hash-table-count *table-affs-cache*) 4096)
-      (clrhash *table-affs-cache*))
-    (setf (gethash cols *table-affs-cache*) v)
-    v))
+  (svref (%cached-table-col-meta cols) 0))
+
+(defun %table-has-unique-or-expr-index-p (db tbl)
+  "Zero-list-allocation check returning (values HAS-UNIQ-IX HAS-EXPR-IX) for TBL."
+  (let* ((tname (asql-table-name tbl))
+         (tt (db-temp-tables db))
+         (temp (and tt (> (hash-table-count tt) 0)
+                    (eq tbl (gethash tname tt))))
+         (att (unless temp (asql-db-attached db)))
+         (ih (cond (temp (db-temp-indexes db))
+                   ((and att (> (hash-table-count att) 0))
+                    (db-index-hash-for-table db tname))
+                   (t (asql-db-indexes db))))
+         (has-uniq-ix nil)
+         (has-expr-ix nil))
+    (when (and ih (> (hash-table-count ih) 0))
+      (maphash (lambda (k ix)
+                 (declare (ignore k))
+                 (when (and (asql-index-unique ix)
+                            (string= (asql-index-table ix) tname))
+                   (if (asql-index-key-exprs ix)
+                       (setq has-expr-ix t)
+                       (setq has-uniq-ix t))))
+               ih))
+    (values has-uniq-ix has-expr-ix)))
 
 (defun insert-append-rows-fast (tbl new-rows db params)
   "Validate NEW-ROWS against TBL in O(|NEW-ROWS|) amortized time using the
@@ -882,7 +892,9 @@ every check succeeds.  Leaves TBL untouched on any error."
                 (error 'sql-runtime-error :code "23502"
                        :message (format nil "NOT NULL constraint failed: ~A.~A"
                                         tname (colinfo-name c)))))))
-        (let ((affs (%cached-table-affs cols)))
+        (let* ((meta (%cached-table-col-meta cols))
+               (affs (svref meta 0))
+               (any-nn (svref meta 1)))
           (dolist (r new-rows)
             (dotimes (i ncols)
               (let ((aff (aref affs i))
@@ -895,7 +907,7 @@ every check succeeds.  Leaves TBL untouched on any error."
                     (unless (eq nv ov)
                       (setf (aref r i) nv)
                       (setq ov nv))))
-                (when (and (colinfo-not-null (aref cols i)) (sql-null-p ov))
+                (when (and any-nn (colinfo-not-null (aref cols i)) (sql-null-p ov))
                   (error 'sql-runtime-error :code "23502"
                          :message (format nil "NOT NULL constraint failed: ~A.~A"
                                           tname (colinfo-name (aref cols i))))))))))
@@ -938,20 +950,13 @@ every check succeeds.  Leaves TBL untouched on any error."
                       (when batch-seen (setf (gethash k batch-seen) t))
                       (push k ekeys)))))
               (push (cons ht ekeys) pending-keys))))
-      ;; 3. Unique/expression indexes (skip immediately if none exist on TBL)
-      (let ((has-uniq-ix nil)
-            (has-expr-ix nil)
-            (ixs (table-indexes db tbl)))
-        (when ixs
-          (dolist (ix ixs)
-            (when (asql-index-unique ix)
-              (if (asql-index-key-exprs ix)
-                  (setq has-expr-ix t)
-                  (setq has-uniq-ix t))))
-          (when (or has-uniq-ix has-expr-ix)
-            (let ((all (append (asql-table-rows tbl) new-rows)))
-              (when has-uniq-ix (validate-unique-indexes tbl all db params))
-              (when has-expr-ix (check-expression-indexes tbl all db params))))))
+      ;; 3. Unique/expression indexes (skip with zero list allocation when none apply)
+      (multiple-value-bind (has-uniq-ix has-expr-ix)
+          (%table-has-unique-or-expr-index-p db tbl)
+        (when (or has-uniq-ix has-expr-ix)
+          (let ((all (append (asql-table-rows tbl) new-rows)))
+            (when has-uniq-ix (validate-unique-indexes tbl all db params))
+            (when has-expr-ix (check-expression-indexes tbl all db params)))))
       ;; 4. CHECK & FOREIGN KEY on new rows only
       (when (%table-has-checks-p tbl)
         (validate-checks tbl new-rows db params))
@@ -966,10 +971,13 @@ every check succeeds.  Leaves TBL untouched on any error."
       (let ((old (asql-table-rows tbl))
             (new-last (if single-row-p new-rows (last new-rows))))
         (if old
-            (let* ((rt (asql-table-rows-tail tbl))
-                   (tail (if (and rt (eq (car rt) old)) (cdr rt) (last old))))
-              (setf (cdr tail) new-rows
-                    (asql-table-rows-tail tbl) (cons old new-last)))
+            (let ((rt (asql-table-rows-tail tbl)))
+              (if (and rt (eq (car rt) old))
+                  (setf (cdr (cdr rt)) new-rows
+                        (cdr rt) new-last)
+                  (let ((tail (last old)))
+                    (setf (cdr tail) new-rows
+                          (asql-table-rows-tail tbl) (cons old new-last)))))
             (setf (asql-table-rows tbl) new-rows
                   (asql-table-rows-tail tbl) (cons new-rows new-last)
                   (asql-table-unique-cache tbl) (cons new-rows entries)))
