@@ -1,8 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="arterial-sql logo">
-  <rect width="128" height="128" rx="22" fill="#0d4a8a"/>
-  <ellipse cx="64" cy="36" rx="34" ry="12" fill="#ffffff"/>
-  <path d="M30 36v20c0 6.6 15.2 12 34 12s34-5.4 34-12V36" fill="none" stroke="#ffffff" stroke-width="6"/>
-  <path d="M30 56v20c0 6.6 15.2 12 34 12s34-5.4 34-12V56" fill="none" stroke="#ffffff" stroke-width="6"/>
-  <path d="M30 76v16c0 6.6 15.2 12 34 12s34-5.4 34-12V76" fill="none" stroke="#8a0d0d" stroke-width="8"/>
-  <ellipse cx="64" cy="92" rx="34" ry="12" fill="none" stroke="#ffffff" stroke-width="4" opacity="0.85"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="420" viewBox="580 147 660 420" role="img" aria-labelledby="title" fill="#EF3024">
+  <title id="title">Arterial SQL — SQL wordmark</title>
+  <path transform="translate(607 192) scale(2.06 2.7)" d="M18 61 C33 72 62 80 62 68 C62 58 2 62 2 31 C2 -3 57 -10 90 11 L76 30 C59 20 37 19 37 27 C37 37 94 32 94 65 C94 98 37 107 0 81 Z"/>
+  <path d="M1015 403 L1050 446 L1003 484 L962 442 C879 479 806 410 806 319 C806 229 861 174 929 174 C1040 174 1080 318 1015 403Z"/>
+  <path d="M1058 196 H1134 V367 H1210 V446 H1058Z"/>
+  <path d="M850 439 Q872 455 903 460 L895 506 L903 539 H797 L808 500 L832 497Z M933 460 Q948 459 961 453 L986 482 L991 493 L1021 496 L1034 539 H932 L941 506Z"/>
+  <ellipse fill="#18161E" cx="928" cy="306" rx="81" ry="62"/>
+  <g fill="#FFF9ED" transform="translate(933 306) scale(0.81)">
+    <path d="M-8 -35 C-21 -57 -50 -42 -57 -7 C-67 42 -25 66 -8 22 C-29 23 -26 -16 -8 -35Z"/>
+    <path d="M59 -35 C46 -57 17 -42 10 -7 C0 42 42 66 59 22 C38 23 41 -16 59 -35Z"/>
+  </g>
 </svg>
