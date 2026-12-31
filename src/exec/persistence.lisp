@@ -182,6 +182,371 @@ whenever no prior page mapping exists)."
     (db-clear-dirty db)
     t))
 
+(defun %fast-put-u32-le (buf pos val)
+  "Write 32-bit little-endian VAL into BUF at POS without positive ASH."
+  (setf (aref buf pos) (logand val #xff)
+        (aref buf (+ pos 1)) (logand (ash val -8) #xff)
+        (aref buf (+ pos 2)) (logand (ash val -16) #xff)
+        (aref buf (+ pos 3)) (logand (ash val -24) #xff))
+  (+ pos 4))
+
+(defun %fast-put-u64-le (buf pos val)
+  "Write 64-bit little-endian VAL into BUF at POS using 32-bit lo/hi split
+to avoid allocating a 64-bit unsigned mask/bignum on Arterial c55."
+  (let ((lo (logand val #xffffffff))
+        (hi (logand (ash val -32) #xffffffff)))
+    (setf (aref buf pos) (logand lo #xff)
+          (aref buf (+ pos 1)) (logand (ash lo -8) #xff)
+          (aref buf (+ pos 2)) (logand (ash lo -16) #xff)
+          (aref buf (+ pos 3)) (logand (ash lo -24) #xff)
+          (aref buf (+ pos 4)) (logand hi #xff)
+          (aref buf (+ pos 5)) (logand (ash hi -8) #xff)
+          (aref buf (+ pos 6)) (logand (ash hi -16) #xff)
+          (aref buf (+ pos 7)) (logand (ash hi -24) #xff)))
+  (+ pos 8))
+
+(defun %fast-put-value (buf pos v)
+  "Write typed tuple value V into BUF at POS; returns next offset.
+Fast-paths NULL and INTEGER inline; delegates REAL/TEXT/BLOB to storage codec."
+  (cond
+    ((or (null v) (eq v :sql-null))
+     (setf (aref buf pos) asql.storage::+tv-null+)
+     (1+ pos))
+    ((integerp v)
+     (setf (aref buf pos) asql.storage::+tv-int+)
+     (%fast-put-u64-le buf (1+ pos) v))
+    (t
+     (asql.storage::%put-value buf pos v))))
+
+(defun %fast-row-encoded-length (row)
+  "Exact encoded tuple byte length for vector or list ROW."
+  (let ((total 0))
+    (if (vectorp row)
+        (dotimes (i (length row) total)
+          (let ((v (aref row i)))
+            (incf total
+                  (cond
+                    ((or (null v) (eq v :sql-null)) 1)
+                    ((integerp v) 9)
+                    ((floatp v) 9)
+                    ((stringp v) (+ 5 (asql.storage::%utf8-length v)))
+                    ((arrayp v) (+ 5 (length v)))
+                    (t (asql.storage::%value-encoded-length v))))))
+        (dolist (v row total)
+          (incf total
+                (cond
+                  ((or (null v) (eq v :sql-null)) 1)
+                  ((integerp v) 9)
+                  ((floatp v) 9)
+                  ((stringp v) (+ 5 (asql.storage::%utf8-length v)))
+                  ((arrayp v) (+ 5 (length v)))
+                  (t (asql.storage::%value-encoded-length v))))))))
+
+(defun %fast-encode-row-into (buf pos row)
+  "Encode vector or list ROW directly into BUF at POS; returns end offset."
+  (if (vectorp row)
+      (dotimes (i (length row) pos)
+        (setq pos (%fast-put-value buf pos (aref row i))))
+      (dolist (v row pos)
+        (setq pos (%fast-put-value buf pos v)))))
+
+(defun %fast-heap-build (pager rows)
+  "Build a fresh slotted-page heap holding ROWS with the exact same layout and
+rowids as ASQL.STORAGE::HEAP-BUILD, avoiding make-heap allocation and per-value
+multi-level codec dispatch for NULL/INTEGER columns.
+Returns (values first-page last-page rowids)."
+  (multiple-value-bind (f pid) (asql.storage::%pager-alloc-and-pin pager asql.storage::+pt-heap+)
+    (let ((first-pid pid)
+          (last-pid pid)
+          (ids nil)
+          (max-cell (- asql.storage::+page-size+ asql.storage::+page-header-size+)))
+      (when (null rows)
+        (asql.storage::pager-unpin-frame pager f)
+        (return-from %fast-heap-build (values first-pid last-pid nil)))
+      (let ((buf (asql.storage::bframe-data f))
+            (pid-base (* pid 65536))
+            (nslots 0)
+            (free-start asql.storage::+page-header-size+)
+            (free-end asql.storage::+page-size+))
+        (unwind-protect
+             (dolist (r rows)
+               (let* ((len (%fast-row-encoded-length r))
+                      (need (+ asql.storage::+slot-size+ len)))
+                 (when (> need max-cell)
+                   (error 'sql-runtime-error
+                          :message (format nil "row of ~D bytes does not fit a ~D byte page"
+                                           len asql.storage::+page-size+)))
+                 (when (> need (- free-end free-start))
+                   (asql.storage::page-set-nslots buf nslots)
+                   (asql.storage::page-set-free-start buf free-start)
+                   (asql.storage::page-set-free-end buf free-end)
+                   (multiple-value-bind (nf npid)
+                       (asql.storage::%pager-alloc-and-pin pager asql.storage::+pt-heap+)
+                     (let ((nbuf (asql.storage::bframe-data nf)))
+                       (asql.storage::page-set-next buf npid)
+                       (asql.storage::page-set-extra nbuf pid)
+                       (setf (asql.storage::bframe-dirty f) t)
+                       (asql.storage::pager-unpin-frame pager f)
+                       (setq last-pid npid
+                             f nf pid npid buf nbuf
+                             pid-base (* npid 65536)
+                             nslots 0
+                             free-start asql.storage::+page-header-size+
+                             free-end asql.storage::+page-size+))))
+                 (let ((end (- free-end len)))
+                   (%fast-encode-row-into buf end r)
+                   (setf (aref buf free-start) (logand end #xff)
+                         (aref buf (+ free-start 1)) (logand (ash end -8) #xff)
+                         (aref buf (+ free-start 2)) (logand len #xff)
+                         (aref buf (+ free-start 3)) (logand (ash len -8) #xff))
+                   (push (+ pid-base nslots) ids)
+                   (incf nslots)
+                   (setq free-end end)
+                   (incf free-start asql.storage::+slot-size+))))
+          (when f
+            (asql.storage::page-set-nslots buf nslots)
+            (asql.storage::page-set-free-start buf free-start)
+            (asql.storage::page-set-free-end buf free-end)
+            (setf (asql.storage::bframe-dirty f) t)
+            (asql.storage::pager-unpin-frame pager f))))
+      (values first-pid last-pid (nreverse ids)))))
+
+(defun %fast-int1-entry-less-p (a b)
+  "Comparator for B+tree entries guaranteed to have 1-column integer keys."
+  (let ((xa (aref (car a) 0))
+        (xb (aref (car b) 0)))
+    (cond ((< xa xb) t)
+          ((> xa xb) nil)
+          (t (< (cdr a) (cdr b))))))
+
+(defun %fast-index-entries-for (ix tbl rowids)
+  "Fast equivalent of INDEX-ENTRIES-FOR for persistence builds.
+Specializes 1-column unpredicated indexes to avoid per-row NTH/DOTIMES.
+Returns (values entries all-int1-p)."
+  (if (null (asql-index-predicate ix))
+      (let* ((positions (index-positions ix tbl))
+             (entries nil)
+             (all-int1 t))
+        (if (and positions (null (cdr positions)))
+            (let ((p0 (car positions)))
+              (do ((rs (asql-table-rows tbl) (cdr rs))
+                   (ids rowids (cdr ids)))
+                  ((or (null rs) (null ids)))
+                (let ((v (aref (car rs) p0))
+                      (key (make-array 1)))
+                  (unless (integerp v) (setq all-int1 nil))
+                  (setf (aref key 0) v)
+                  (push (cons key (car ids)) entries)))
+              (values (nreverse entries) all-int1))
+            (values (index-entries-for ix tbl rowids) nil)))
+      (values (index-entries-for ix tbl rowids) nil)))
+
+(defun %fast-encode-int1-key-bytes (k-int1)
+  "Encode a single-column integer key into a fresh 9-byte tuple vector."
+  (let ((kb (asql.storage::make-octet-vec 9)))
+    (setf (aref kb 0) asql.storage::+tv-int+)
+    (%fast-put-u64-le kb 1 k-int1)
+    kb))
+
+(defun %fast-write-int1-leaf-cell (buf end lo hi rowid)
+  "Write a 19-byte B+tree leaf cell for a 1-column integer key at BUF[END..].
+Layout: [u16le len=9][u8 tag=1][u64le key][u64le rowid]."
+  (let ((b0 (logand lo #xff))
+        (b1 (logand (ash lo -8) #xff))
+        (b2 (logand (ash lo -16) #xff))
+        (b3 (logand (ash lo -24) #xff))
+        (b4 (logand hi #xff))
+        (b5 (logand (ash hi -8) #xff))
+        (b6 (logand (ash hi -16) #xff))
+        (b7 (logand (ash hi -24) #xff)))
+    (setf (aref buf end) 9
+          (aref buf (+ end 1)) 0
+          (aref buf (+ end 2)) asql.storage::+tv-int+
+          (aref buf (+ end 3)) b0
+          (aref buf (+ end 4)) b1
+          (aref buf (+ end 5)) b2
+          (aref buf (+ end 6)) b3
+          (aref buf (+ end 7)) b4
+          (aref buf (+ end 8)) b5
+          (aref buf (+ end 9)) b6
+          (aref buf (+ end 10)) b7)
+    (%fast-put-u64-le buf (+ end 11) rowid)))
+
+(defun %fast-bulk-leaf-pages (pager sorted)
+  "Pack SORTED entries into fresh chained B+tree leaf pages, byte-identical to
+ASQL.STORAGE::%BULK-LEAF-PAGES.  For single-column integer keys, encodes
+directly into pinned page buffers without per-entry ENCODE-TUPLE allocations or
+%COPY-OCTETS calls; allocates the 9-byte separator key only once per leaf page."
+  (let ((budget (- asql.storage::+page-size+ asql.storage::+page-header-size+))
+        (nodes nil)
+        (cur sorted))
+    (multiple-value-bind (f pid)
+        (asql.storage::%pager-alloc-and-pin pager asql.storage::+pt-btree-leaf+)
+      (let ((buf (asql.storage::bframe-data f))
+            (nslots 0)
+            (free-start asql.storage::+page-header-size+)
+            (free-end asql.storage::+page-size+)
+            (used 0)
+            (first-key nil))
+        (unwind-protect
+             (loop while cur
+                   do (let* ((e0 (car cur))
+                             (k (car e0))
+                             (run-end (cdr cur))
+                             (k-int1 (when (and (= (length k) 1) (integerp (aref k 0)))
+                                       (aref k 0))))
+                        (if k-int1
+                            ;; Fast path: 1-column integer key -> cell-len=19, need=23.
+                            (let ((cell-len 19)
+                                  (need 23)
+                                  (run-count 1)
+                                  (lo (logand k-int1 #xffffffff))
+                                  (hi (logand (ash k-int1 -32) #xffffffff)))
+                              (loop while (and run-end
+                                               (let ((rk (caar run-end)))
+                                                 (and (= (length rk) 1)
+                                                      (integerp (aref rk 0))
+                                                      (= (aref rk 0) k-int1))))
+                                    do (incf run-count)
+                                       (setq run-end (cdr run-end)))
+                              (let ((rbytes (* run-count need)))
+                                (when (and (> nslots 0) (<= rbytes budget) (> (+ used rbytes) budget))
+                                  (asql.storage::page-set-nslots buf nslots)
+                                  (asql.storage::page-set-free-start buf free-start)
+                                  (asql.storage::page-set-free-end buf free-end)
+                                  (push (cons first-key pid) nodes)
+                                  (multiple-value-bind (nf npid)
+                                      (asql.storage::%pager-alloc-and-pin
+                                       pager asql.storage::+pt-btree-leaf+)
+                                    (asql.storage::page-set-next buf npid)
+                                    (setf (asql.storage::bframe-dirty f) t)
+                                    (asql.storage::pager-unpin-frame pager f)
+                                    (setq f nf pid npid buf (asql.storage::bframe-data nf)
+                                          nslots 0 free-start asql.storage::+page-header-size+
+                                          free-end asql.storage::+page-size+ used 0 first-key nil)))
+                                (do ((p cur (cdr p)))
+                                    ((eq p run-end))
+                                  (when (and (> nslots 0) (> (+ used need) budget))
+                                    (asql.storage::page-set-nslots buf nslots)
+                                    (asql.storage::page-set-free-start buf free-start)
+                                    (asql.storage::page-set-free-end buf free-end)
+                                    (push (cons first-key pid) nodes)
+                                    (multiple-value-bind (nf npid)
+                                        (asql.storage::%pager-alloc-and-pin
+                                         pager asql.storage::+pt-btree-leaf+)
+                                      (asql.storage::page-set-next buf npid)
+                                      (setf (asql.storage::bframe-dirty f) t)
+                                      (asql.storage::pager-unpin-frame pager f)
+                                      (setq f nf pid npid buf (asql.storage::bframe-data nf)
+                                            nslots 0 free-start asql.storage::+page-header-size+
+                                            free-end asql.storage::+page-size+ used 0 first-key nil)))
+                                  (when (zerop nslots)
+                                    (setq first-key (%fast-encode-int1-key-bytes k-int1)))
+                                  (let ((end (- free-end cell-len)))
+                                    (%fast-write-int1-leaf-cell buf end lo hi (cdar p))
+                                    (setf (aref buf free-start) (logand end #xff)
+                                          (aref buf (+ free-start 1)) (logand (ash end -8) #xff)
+                                          (aref buf (+ free-start 2)) 19
+                                          (aref buf (+ free-start 3)) 0)
+                                    (incf nslots)
+                                    (setq free-end end)
+                                    (incf free-start asql.storage::+slot-size+)
+                                    (incf used need)))))
+                            ;; General path: preserve exact encoding for REAL/TEXT/BLOB/NULL/composite keys.
+                            (let* ((kb (asql.storage::encode-tuple k))
+                                   (kl (length kb))
+                                   (cell-len (+ 2 kl 8))
+                                   (need (+ asql.storage::+slot-size+ cell-len)))
+                              (when (> need budget)
+                                (error 'io-error
+                                       :message "B+tree key too large to fit in a page"))
+                              (let ((items (list (cons kb (cdr e0))))
+                                    (rbytes need))
+                                (loop while (and run-end (= 0 (asql.storage::key-compare (caar run-end) k)))
+                                      do (let* ((ekb (asql.storage::encode-tuple (caar run-end)))
+                                                (ekl (length ekb))
+                                                (eneed (+ asql.storage::+slot-size+ 2 ekl 8)))
+                                           (when (> eneed budget)
+                                             (error 'io-error
+                                                    :message "B+tree key too large to fit in a page"))
+                                           (incf rbytes eneed)
+                                           (push (cons ekb (cdar run-end)) items)
+                                           (setq run-end (cdr run-end))))
+                                (setq items (nreverse items))
+                                (when (and (> nslots 0) (<= rbytes budget) (> (+ used rbytes) budget))
+                                  (asql.storage::page-set-nslots buf nslots)
+                                  (asql.storage::page-set-free-start buf free-start)
+                                  (asql.storage::page-set-free-end buf free-end)
+                                  (push (cons first-key pid) nodes)
+                                  (multiple-value-bind (nf npid)
+                                      (asql.storage::%pager-alloc-and-pin
+                                       pager asql.storage::+pt-btree-leaf+)
+                                    (asql.storage::page-set-next buf npid)
+                                    (setf (asql.storage::bframe-dirty f) t)
+                                    (asql.storage::pager-unpin-frame pager f)
+                                    (setq f nf pid npid buf (asql.storage::bframe-data nf)
+                                          nslots 0 free-start asql.storage::+page-header-size+
+                                          free-end asql.storage::+page-size+ used 0 first-key nil)))
+                                (dolist (it items)
+                                  (let* ((ekb (car it))
+                                         (ekl (length ekb))
+                                         (ecell-len (+ 2 ekl 8))
+                                         (eneed (+ asql.storage::+slot-size+ ecell-len)))
+                                    (when (and (> nslots 0) (> (+ used eneed) budget))
+                                      (asql.storage::page-set-nslots buf nslots)
+                                      (asql.storage::page-set-free-start buf free-start)
+                                      (asql.storage::page-set-free-end buf free-end)
+                                      (push (cons first-key pid) nodes)
+                                      (multiple-value-bind (nf npid)
+                                          (asql.storage::%pager-alloc-and-pin
+                                           pager asql.storage::+pt-btree-leaf+)
+                                        (asql.storage::page-set-next buf npid)
+                                        (setf (asql.storage::bframe-dirty f) t)
+                                        (asql.storage::pager-unpin-frame pager f)
+                                        (setq f nf pid npid buf (asql.storage::bframe-data nf)
+                                              nslots 0 free-start asql.storage::+page-header-size+
+                                              free-end asql.storage::+page-size+ used 0 first-key nil)))
+                                    (when (zerop nslots)
+                                      (setq first-key ekb))
+                                    (let ((end (- free-end ecell-len)))
+                                      (asql.storage::u16le-set buf end ekl)
+                                      (asql.storage::%copy-octets buf (+ end 2) ekb 0 ekl)
+                                      (asql.storage::u64le-set buf (+ end 2 ekl) (cdr it))
+                                      (asql.storage::page-set-slot buf nslots end ecell-len)
+                                      (incf nslots)
+                                      (setq free-end end)
+                                      (incf free-start asql.storage::+slot-size+)
+                                      (incf used eneed)))))))
+                        (setq cur run-end)))
+          (when f
+            (asql.storage::page-set-nslots buf nslots)
+            (asql.storage::page-set-free-start buf free-start)
+            (asql.storage::page-set-free-end buf free-end)
+            (setf (asql.storage::bframe-dirty f) t)
+            (asql.storage::pager-unpin-frame pager f)))
+        (when (> nslots 0)
+          (push (cons first-key pid) nodes))))
+    (nreverse nodes)))
+
+(defun %fast-btree-build (pager entries &optional all-int1-p)
+  "Build a B+tree from fresh ENTRIES using %FAST-BULK-LEAF-PAGES.
+Sorts ENTRIES in place (caller supplies a fresh list) and returns
+(values root-pid sorted-entries)."
+  (when (null entries)
+    (return-from %fast-btree-build (values (asql.storage::btree-create pager) nil)))
+  (let* ((sorted (sort entries (if all-int1-p
+                                   #'%fast-int1-entry-less-p
+                                   #'asql.storage::%entry-less-p)))
+         (level (%fast-bulk-leaf-pages pager sorted)))
+    (loop
+      (when (= (length level) 1)
+        (return (values (cdar level) sorted)))
+      (let ((up (asql.storage::%bulk-internal-pages pager level)))
+        (when (>= (length up) (length level))
+          (error 'io-error
+                 :message "B+tree bulk build cannot shrink a level (keys too large)"))
+        (setq level up)))))
+
 (defun persist-db-incremental (db pager)
   "Publish only what changed since the last persist: the dirty tables get a
 fresh heap (their old chain is recycled onto the free list), the indexes built
@@ -192,7 +557,9 @@ untouched heap/B+tree page is left exactly as it is."
          (dirty-tables (asql-db-dirty-tables db))
          (dirty-indexes (asql-db-dirty-indexes db))
          (names (sorted-hash-keys (asql-db-tables db)))
-         (inames (sorted-hash-keys (asql-db-indexes db)))
+         (inames (if (> (hash-table-count (asql-db-indexes db)) 0)
+                     (sorted-hash-keys (asql-db-indexes db))
+                     nil))
          (new-heaps (make-hash-table :test 'equal))
          (new-roots (make-hash-table :test 'equal))
          (rowids (make-hash-table :test 'equal))
@@ -216,11 +583,9 @@ untouched heap/B+tree page is left exactly as it is."
             (progn
               (when old
                 (asql.storage::heap-free-chain pager (car old)))
-              (multiple-value-bind (heap ids)
-                  (asql.storage::heap-build pager (asql-table-rows tbl))
-                (setf (gethash name new-heaps)
-                      (cons (asql.storage::heap-first-page heap)
-                            (asql.storage::heap-last-page heap))
+              (multiple-value-bind (first-pid last-pid ids)
+                  (%fast-heap-build pager (asql-table-rows tbl))
+                (setf (gethash name new-heaps) (cons first-pid last-pid)
                       (gethash name rowids) ids)))
             (setf (gethash name new-heaps) old))))
     ;; 2. indexes: rebuild those over a rebuilt table, reuse every other root
@@ -230,14 +595,17 @@ untouched heap/B+tree page is left exactly as it is."
              (tbl (find-table db tname)))
         (if (or (gethash tname rebuild)
                 (gethash iname dirty-indexes))
-            (let* ((entries (when (and tbl (null (asql-index-key-exprs ix)))
-                              (index-entries-for ix tbl (gethash tname rowids))))
-                   (old-root (gethash iname roots)))
-              (when tbl (setf (asql-index-entries ix) entries))
-              (when old-root
-                (asql.storage::btree-free-tree pager old-root))
-              (setf (gethash iname new-roots)
-                    (asql.storage::btree-build pager entries)))
+            (multiple-value-bind (entries all-int1)
+                (if (and tbl (null (asql-index-key-exprs ix)))
+                    (%fast-index-entries-for ix tbl (gethash tname rowids))
+                    (values nil nil))
+              (let ((old-root (gethash iname roots)))
+                (when old-root
+                  (asql.storage::btree-free-tree pager old-root))
+                (multiple-value-bind (new-root sorted-entries)
+                    (%fast-btree-build pager entries all-int1)
+                  (when tbl (setf (asql-index-entries ix) sorted-entries))
+                  (setf (gethash iname new-roots) new-root))))
             (setf (gethash iname new-roots) (gethash iname roots)))))
     ;; 3. recycle the old catalog chain and lay down the new one
     (asql.storage::heap-free-chain pager (asql.storage::pg-catalog-root pager))
