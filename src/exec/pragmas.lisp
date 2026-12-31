@@ -263,6 +263,17 @@ engine can honour are accepted; anything else is refused loudly."
                                :rows (list (list (if (asql-db-recursive-triggers db) 1 0)))
                                :command-p nil
                                :tag "PRAGMA")))
+        ((string= name "busy_timeout")
+         (when value
+           (let ((ms (handler-case (parse-integer (string-trim-ws value))
+                       (error ()
+                         (error 'sql-runtime-error :code "22023"
+                                :message (format nil "invalid value for PRAGMA busy_timeout: ~S" value))))))
+             (setf (asql-db-busy-timeout db) (max 0 ms))))
+         (make-exec-result :columns (list "timeout")
+                           :rows (list (list (or (asql-db-busy-timeout db) 0)))
+                           :command-p nil
+                           :tag "PRAGMA"))
         (t (error 'sql-unsupported-error
                   :message (format nil "PRAGMA ~A is not supported" name)))))))
 
