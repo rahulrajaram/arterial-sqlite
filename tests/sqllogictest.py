@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import time
 
 DEFAULT_ARTERIAL = os.environ.get("ARTERIAL", "/tmp/arterial-c55/arterial")
 DEFAULT_SBCL = "sbcl"
+_ASCII_HEX_RE = re.compile(rb"[0-9a-fA-F]*")
 
 
 class SltClient:
@@ -37,6 +39,7 @@ class SltClient:
         else:
             raise ValueError(f"unknown cl: {cl}")
         self._stderr_file = tempfile.TemporaryFile()
+        ok = False
         try:
             self.proc = subprocess.Popen(
                 cmd,
@@ -50,18 +53,32 @@ class SltClient:
             if not banner or not banner.startswith(b"READY"):
                 stderr = self._read_stderr()
                 raise RuntimeError(f"engine failed to start: banner={banner!r} stderr={stderr}")
-        except Exception:
+            ok = True
+        except BaseException:
             if hasattr(self, "proc") and self.proc.poll() is None:
                 self.proc.kill()
-                self.proc.wait(timeout=3)
-            self._stderr_file.close()
+                try:
+                    self.proc.wait(timeout=3)
+                except BaseException:
+                    pass
             raise
+        finally:
+            if not ok and not self._stderr_file.closed:
+                self._stderr_file.close()
 
     def _read_stderr(self) -> str:
         if self._stderr_file is None or self._stderr_file.closed:
             return ""
-        self._stderr_file.seek(0)
-        return self._stderr_file.read().decode("utf-8", errors="replace")
+        fd = self._stderr_file.fileno()
+        chunks = []
+        offset = 0
+        while True:
+            chunk = os.pread(fd, 65536, offset)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            offset += len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
 
     def _send(self, kind: str, sql: str) -> None:
         raw = sql.encode("utf-8")
@@ -106,14 +123,29 @@ class SltClient:
                 if cell_hdr == "NULL":
                     row.append(None)
                 elif cell_hdr.startswith("BLOBHEX "):
-                    hlen = int(cell_hdr.split()[1])
+                    hdr_parts = cell_hdr.split()
+                    if len(hdr_parts) != 2:
+                        stderr = self._read_stderr()
+                        raise RuntimeError(f"malformed BLOBHEX header: {cell_hdr!r}; stderr={stderr}")
+                    try:
+                        hlen = int(hdr_parts[1])
+                    except ValueError as exc:
+                        stderr = self._read_stderr()
+                        raise RuntimeError(f"malformed BLOBHEX header: {cell_hdr!r}; stderr={stderr}") from exc
+                    if hlen < 0 or (hlen % 2) != 0:
+                        stderr = self._read_stderr()
+                        raise RuntimeError(f"invalid BLOBHEX length {hlen}: {cell_hdr!r}; stderr={stderr}")
                     raw_hex = self.proc.stdout.read(hlen)
                     if len(raw_hex) != hlen:
                         stderr = self._read_stderr()
                         raise RuntimeError(f"truncated BLOBHEX payload: expected {hlen}, got {len(raw_hex)}; stderr={stderr}")
                     trail = self.proc.stdout.read(1)  # trailing newline
                     if trail != b"\n":
-                        raise RuntimeError(f"missing BLOBHEX newline terminator: got {trail!r}")
+                        stderr = self._read_stderr()
+                        raise RuntimeError(f"missing BLOBHEX newline terminator: got {trail!r}; stderr={stderr}")
+                    if _ASCII_HEX_RE.fullmatch(raw_hex) is None:
+                        stderr = self._read_stderr()
+                        raise RuntimeError(f"invalid BLOBHEX payload: {raw_hex!r}; stderr={stderr}")
                     row.append(bytes.fromhex(raw_hex.decode("ascii")))
                 elif cell_hdr.startswith("BLOB "):
                     blen = int(cell_hdr.split()[1])
