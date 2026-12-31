@@ -712,9 +712,33 @@ A statement ends at \";\" or at end of input; anything else is a syntax error."
                           (asql.sql::cpunct-at-p 0 asql.sql::*p-semi*))
                 (asql.sql::syntax-err "expected \";\" or end of input"))))))))
 
+(defun %parse-sql-text-cached-slow (db sql)
+  (if (or (null db) (not (stringp sql))
+          (> (length sql) *parse-cache-max-sql-length*))
+      (parse-sql-text sql)
+      (let ((cache (or (asql-db-stmt-cache db)
+                       (setf (asql-db-stmt-cache db)
+                             (make-hash-table :test 'equal)))))
+        (multiple-value-bind (hit found) (gethash sql cache)
+          (if found
+              hit
+              (let ((stmts (parse-sql-text sql)))
+                (when (>= (hash-table-count cache) *parse-cache-max-entries*)
+                  (clrhash cache))
+                (setf (gethash sql cache) stmts)
+                stmts))))))
+
 (defun parse-sql-text-cached (db sql)
   "Parse SQL text through DB's bounded parsed-statement cache.
 The returned statement list is shared and must be treated as read-only."
+  ;; Bypass hash-table lookup/eviction/insert churn on one-shot literal INSERTs.
+  (when (and (stringp sql) (>= (length sql) 20))
+    (let ((c0 (char-code (char sql 0))))
+      (when (or (= (logior c0 32) 105)
+                (= c0 32) (= c0 9) (= c0 10) (= c0 12) (= c0 13))
+        (let ((fast (asql.sql::try-parse-fast-insert sql)))
+          (when fast
+            (return-from parse-sql-text-cached (list fast)))))))
   (if (or (null db) (not (stringp sql))
           (> (length sql) *parse-cache-max-sql-length*))
       (parse-sql-text sql)
@@ -732,7 +756,14 @@ The returned statement list is shared and must be treated as read-only."
 
 (defun execute-sql (db sql &optional params)
   "Execute SQL text (one or more statements); return the last statement's result."
-  (let ((stmts (parse-sql-text-cached db sql)))
+  (when (and (stringp sql) (>= (length sql) 20))
+    (let ((c0 (char-code (char sql 0))))
+      (when (or (= (logior c0 32) 105)
+                (= c0 32) (= c0 9) (= c0 10) (= c0 12) (= c0 13))
+        (let ((fast (asql.sql::try-parse-fast-insert sql)))
+          (when fast
+            (return-from execute-sql (exec-statement-safe db fast params)))))))
+  (let ((stmts (%parse-sql-text-cached-slow db sql)))
     (cond
       ((null stmts) (make-exec-result :command-p t :tag ""))
       ((null (cdr stmts)) (exec-statement-safe db (car stmts) params))
