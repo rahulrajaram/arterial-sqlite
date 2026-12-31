@@ -102,7 +102,10 @@
   ;; --- multi-process locking (P1-LOCKING) -----------------------------------
   (busy-timeout 0)                              ; PRAGMA busy_timeout (ms)
   (lock-file nil)                               ; os-file handle for <db>.lock
-  (lock-gen 0))                                 ; last observed cross-process commit gen
+  (lock-gen 0)                                  ; last observed cross-process commit gen
+  ;; --- extra PRAGMAs (P1-PRAGMAS-CORE) --------------------------------------
+  (cache-size -2000)                            ; PRAGMA cache_size (per-connection)
+  (application-id 0))                           ; PRAGMA application_id
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Dirty tracking
