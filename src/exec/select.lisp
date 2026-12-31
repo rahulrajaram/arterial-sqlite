@@ -1382,6 +1382,8 @@ Returns (values COLUMN-NAMES ROWS)."
                                  (%vtab-row-source from db where params outers)))
                              (unless (or use-rowid (%temp-shadowed-table-ref-p db from))
                                (index-source db from where params))
+                             (unless use-rowid
+                               (try-window-topk-rsource stmt db params))
                              (if (and where (%has-cross-join-p from))
                                  (%build-cross-with-preds from (conjuncts where) db params outers)
                                  (build-from from db params outers)))
@@ -1575,9 +1577,9 @@ Returns (values COLUMN-NAMES ROWS)."
                                 (push ec passing))))
                           (setq passing (nreverse passing))
                           (setq records
-                                (project-records
-                                 (attach-window-values
-                                  passing (compute-window-values win-nodes passing db params))
+                                (project-records-with-windows
+                                 passing
+                                 (compute-window-columns win-nodes passing db params)
                                  proj ncols))))
                       (let ((ecs nil))
                         (dolist (r rows)
@@ -1586,9 +1588,9 @@ Returns (values COLUMN-NAMES ROWS)."
                                 ecs))
                         (setq ecs (nreverse ecs))
                         (setq records
-                              (project-records
-                               (attach-window-values
-                                ecs (compute-window-values win-nodes ecs db params))
+                              (project-records-with-windows
+                               ecs
+                               (compute-window-columns win-nodes ecs db params)
                                proj ncols))))
                   ;; ---- DISTINCT ----------------------------------------------------------
                   (when (stmt-select-distinct stmt)

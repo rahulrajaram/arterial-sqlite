@@ -335,15 +335,26 @@ NULL, 1 equals 1.0)."
           (dotimes (i n) (push i all))
           (list (nreverse all)))
         (let ((tbl (make-hash-table :test 'equal))
-              (keys nil))
-          (dotimes (i n)
-            (let* ((ec (aref ecv i))
-                   (key (mapcar (lambda (e) (sql-value-key (eval-expr e ec)))
-                                partition)))
-              (if (nth-value 1 (gethash key tbl))
-                  (push i (gethash key tbl))
-                  (progn (setf (gethash key tbl) (list i))
-                         (push key keys)))))
+              (keys nil)
+              (single-p (null (cdr partition)))
+              (p0 (car partition)))
+          (if single-p
+              (dotimes (i n)
+                (let* ((ec (aref ecv i))
+                       (v (eval-expr p0 ec))
+                       (key (if (integerp v) v (sql-value-key v))))
+                  (if (nth-value 1 (gethash key tbl))
+                      (push i (gethash key tbl))
+                      (progn (setf (gethash key tbl) (list i))
+                             (push key keys)))))
+              (dotimes (i n)
+                (let* ((ec (aref ecv i))
+                       (key (mapcar (lambda (e) (sql-value-key (eval-expr e ec)))
+                                    partition)))
+                  (if (nth-value 1 (gethash key tbl))
+                      (push i (gethash key tbl))
+                      (progn (setf (gethash key tbl) (list i))
+                             (push key keys))))))
           (let ((out nil))
             (dolist (k (nreverse keys) (nreverse out))
               (push (nreverse (gethash k tbl)) out)))))))
@@ -863,11 +874,14 @@ an empty or all-NULL frame = NULL)."
                    (let ((v (make-array nrows)))
                      (dotimes (i nrows)
                        (setf (aref v i) (window-lag-offset node ecv i)))
-                     v))))
+                     v)))
+         (need-peers (not (member kind '(:row-number :ntile :lag :lead)))))
     (dolist (grp (window-partition-groups ecv partition))
       (let ((perm (window-sort-partition grp okeys order-items)))
         (multiple-value-bind (pstart pend dense)
-            (window-peer-info perm okeys)
+            (if need-peers
+                (window-peer-info perm okeys)
+                (values nil nil nil))
           (multiple-value-bind (gstart gend)
               (if (eq fkind :groups)
                   (window-group-bounds pstart pend dense)
@@ -877,15 +891,29 @@ an empty or all-NULL frame = NULL)."
                     (window-range-numeric-slice perm okeys)
                     (values 0 -1))
               (let ((n (length perm)))
-                (do ((p 0 (1+ p)))
-                    ((>= p n))
-                  (setf (aref out (aref perm p))
-                        (window-value-at node kind p n perm pstart pend dense
-                                         gstart gend okeys desc-p num-lo num-hi
-                                         ekind fkind skind soff eoff
-                                         (and order-items t) fexcl
-                                         argvecs filtvec offvec ecv)))))))))
+                (if (eq kind :row-number)
+                    (do ((p 0 (1+ p)))
+                        ((>= p n))
+                      (setf (aref out (aref perm p)) (1+ p)))
+                    (do ((p 0 (1+ p)))
+                        ((>= p n))
+                      (setf (aref out (aref perm p))
+                            (window-value-at node kind p n perm pstart pend dense
+                                             gstart gend okeys desc-p num-lo num-hi
+                                             ekind fkind skind soff eoff
+                                             (and order-items t) fexcl
+                                             argvecs filtvec offvec ecv))))))))))
     out))
+
+(defun compute-window-columns (nodes row-ecs db params)
+  "Evaluate every window call in NODES over ROW-ECS.
+Returns a list of (NODE . VALS-VECTOR) pairs (zero per-row hash-table allocations);
+NIL when NODES is empty."
+  (when nodes
+    (let ((ecv (coerce row-ecs 'vector))
+          (cols nil))
+      (dolist (node nodes (nreverse cols))
+        (push (cons node (compute-one-window node ecv db params)) cols)))))
 
 (defun compute-window-values (nodes row-ecs db params)
   "Evaluate every window call in NODES over the per-row contexts ROW-ECS.
@@ -938,4 +966,410 @@ contributes NULL instead of raising a spurious misuse error."
         (push (make-orow :values vals :base-frame (ectx-frame ec)
                          :agg (ectx-agg ec))
               recs)))))
+
+(defun project-records-with-windows (ecs win-cols proj ncols)
+  "Project ECS using precomputed WIN-COLS ((NODE . VALS-VEC) ...) while
+reusing a single EQ hash table across all rows instead of allocating one per row."
+  (if (null win-cols)
+      (project-records ecs proj ncols)
+      (let ((win-ht (make-hash-table :test 'eq))
+            (recs nil)
+            (ri 0))
+        (dolist (ec ecs (nreverse recs))
+          (dolist (pair win-cols)
+            (setf (gethash (car pair) win-ht) (aref (cdr pair) ri)))
+          (setf (ectx-win ec) win-ht)
+          (let ((vals (make-array ncols))
+                (i 0))
+            (dolist (p proj)
+              (setf (aref vals i) (eval-expr (car p) ec))
+              (incf i))
+            (push (make-orow :values vals :base-frame (ectx-frame ec)
+                             :agg (ectx-agg ec))
+                  recs))
+          (setf (ectx-win ec) nil)
+          (incf ri)))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Bounded Top-K per-partition ROW_NUMBER() pushdown
+;;;; ---------------------------------------------------------------------------
+
+(defstruct topk-buf count rows)
+
+(defun %topk-cmp-val (a b dir nulls)
+  "Compare two SQL values using exact SQLite ORDER BY + NULLS FIRST/LAST semantics."
+  (cond
+    ((and (integerp a) (integerp b))
+     (cond ((< a b) (if (eq dir :desc) 1 -1))
+           ((> a b) (if (eq dir :desc) -1 1))
+           (t 0)))
+    (t (order-compare-values a b dir nulls))))
+
+(defun %topk-cmp-rows-general (ra rb kcis kdirs knulls nk)
+  "Compare row vectors RA and RB on NK ORDER BY column specs."
+  (do ((j 0 (1+ j)))
+      ((>= j nk) 0)
+    (let* ((ci (aref kcis j))
+           (c (%topk-cmp-val (aref ra ci) (aref rb ci) (aref kdirs j) (aref knulls j))))
+      (unless (= c 0)
+        (return-from %topk-cmp-rows-general c)))))
+
+(defun %topk-cmp-rows-2 (ra rb k0 d0 n0 k1 d1 n1)
+  "Fast 2-key comparator with zero-allocation integer fast path."
+  (let* ((a0 (aref ra k0))
+         (b0 (aref rb k0))
+         (c0 (if (and (integerp a0) (integerp b0))
+                 (cond ((< a0 b0) (if d0 1 -1))
+                       ((> a0 b0) (if d0 -1 1))
+                       (t 0))
+                 (order-compare-values a0 b0 (if d0 :desc :asc) n0))))
+    (if (/= c0 0)
+        c0
+        (let ((a1 (aref ra k1))
+              (b1 (aref rb k1)))
+          (if (and (integerp a1) (integerp b1))
+              (cond ((< a1 b1) (if d1 1 -1))
+                    ((> a1 b1) (if d1 -1 1))
+                    (t 0))
+              (order-compare-values a1 b1 (if d1 :desc :asc) n1))))))
+
+(defun %topk-insert-2 (buf r k k0 d0 n0 k1 d1 n1)
+  "Insert row R into bounded Top-K buffer BUF for 2 ORDER BY keys.
+Preserves scan order on ties (strictly better only)."
+  (let ((cnt (topk-buf-count buf))
+        (rows (topk-buf-rows buf)))
+    (cond
+      ((< cnt k)
+       (let ((pos cnt))
+         (do () ((or (= pos 0)
+                     (>= (%topk-cmp-rows-2 r (aref rows (1- pos)) k0 d0 n0 k1 d1 n1) 0)))
+           (setf (aref rows pos) (aref rows (1- pos)))
+           (decf pos))
+         (setf (aref rows pos) r)
+         (setf (topk-buf-count buf) (1+ cnt))))
+      ((< (%topk-cmp-rows-2 r (aref rows (1- k)) k0 d0 n0 k1 d1 n1) 0)
+       (let ((pos (1- k)))
+         (do () ((or (= pos 0)
+                     (>= (%topk-cmp-rows-2 r (aref rows (1- pos)) k0 d0 n0 k1 d1 n1) 0)))
+           (setf (aref rows pos) (aref rows (1- pos)))
+           (decf pos))
+         (setf (aref rows pos) r))))))
+
+(defun %topk-insert-general (buf r k kcis kdirs knulls nk)
+  "Insert row R into bounded Top-K buffer BUF for general NK ORDER BY keys.
+Preserves scan order on ties (strictly better only)."
+  (let ((cnt (topk-buf-count buf))
+        (rows (topk-buf-rows buf)))
+    (cond
+      ((< cnt k)
+       (let ((pos cnt))
+         (do () ((or (= pos 0)
+                     (>= (%topk-cmp-rows-general r (aref rows (1- pos)) kcis kdirs knulls nk) 0)))
+           (setf (aref rows pos) (aref rows (1- pos)))
+           (decf pos))
+         (setf (aref rows pos) r)
+         (setf (topk-buf-count buf) (1+ cnt))))
+      ((< (%topk-cmp-rows-general r (aref rows (1- k)) kcis kdirs knulls nk) 0)
+       (let ((pos (1- k)))
+         (do () ((or (= pos 0)
+                     (>= (%topk-cmp-rows-general r (aref rows (1- pos)) kcis kdirs knulls nk) 0)))
+           (setf (aref rows pos) (aref rows (1- pos)))
+           (decf pos))
+         (setf (aref rows pos) r))))))
+
+(defun %topk-new-buf (r k)
+  (let ((a (make-array k)))
+    (setf (aref a 0) r)
+    (make-topk-buf :count 1 :rows a)))
+
+(defun %topk-project-row (r rn-val out-cis rn-pos ncols)
+  "Build one projected output row vector from winning row R and its 1-based RN-VAL."
+  (let ((v (make-array ncols)))
+    (dotimes (j ncols v)
+      (setf (aref v j)
+            (if (= j rn-pos)
+                rn-val
+                (aref r (aref out-cis j)))))))
+
+(defun %topk-emit-partitions (parts out-cis rn-pos ncols)
+  "Emit projected rows with 1-based ROW_NUMBER() from partition buffer list PARTS."
+  (let ((out nil))
+    (if (= ncols 4)
+        (let ((c0 (aref out-cis 0))
+              (c1 (aref out-cis 1))
+              (c2 (aref out-cis 2))
+              (c3 (aref out-cis 3)))
+          (dolist (buf parts (nreverse out))
+            (let ((cnt (topk-buf-count buf))
+                  (rows (topk-buf-rows buf)))
+              (do ((i 0 (1+ i)))
+                  ((>= i cnt))
+                (let ((r (aref rows i))
+                      (v (make-array 4)))
+                  (setf (aref v 0) (if (= rn-pos 0) (1+ i) (aref r c0))
+                        (aref v 1) (if (= rn-pos 1) (1+ i) (aref r c1))
+                        (aref v 2) (if (= rn-pos 2) (1+ i) (aref r c2))
+                        (aref v 3) (if (= rn-pos 3) (1+ i) (aref r c3)))
+                  (push v out))))))
+        (dolist (buf parts (nreverse out))
+          (let ((cnt (topk-buf-count buf))
+                (rows (topk-buf-rows buf)))
+            (do ((i 0 (1+ i)))
+                ((>= i cnt))
+              (push (%topk-project-row (aref rows i) (1+ i) out-cis rn-pos ncols)
+                    out)))))))
+
+(defun %window-topk-exec-2key (lrows k part-ci k0 d0 n0 k1 d1 n1 out-cis rn-pos ncols)
+  "Specialized single-pass O(N*K) Top-K per-partition ROW_NUMBER() for 1 partition
+column and 2 ORDER BY columns.  Rejects dominated rows with a single integer compare."
+  (let ((ht (make-hash-table :test 'equal))
+        (parts nil)
+        (km1 (1- k)))
+    (dolist (r lrows)
+      (let* ((pv (aref r part-ci))
+             (pk (if (integerp pv) pv (sql-value-key pv)))
+             (buf (gethash pk ht)))
+        (cond
+          ((null buf)
+           (let ((nb (%topk-new-buf r k)))
+             (setf (gethash pk ht) nb)
+             (push nb parts)))
+          ((< (topk-buf-count buf) k)
+           (%topk-insert-2 buf r k k0 d0 n0 k1 d1 n1))
+          (t
+           (let* ((worst (aref (topk-buf-rows buf) km1))
+                  (a0 (aref r k0))
+                  (b0 (aref worst k0)))
+             (if (and (integerp a0) (integerp b0))
+                 (when (if d0
+                           (or (> a0 b0)
+                               (and (= a0 b0)
+                                    (let ((a1 (aref r k1))
+                                          (b1 (aref worst k1)))
+                                      (if (and (integerp a1) (integerp b1))
+                                          (if d1 (> a1 b1) (< a1 b1))
+                                          (< (order-compare-values a1 b1 (if d1 :desc :asc) n1) 0)))))
+                           (or (< a0 b0)
+                               (and (= a0 b0)
+                                    (let ((a1 (aref r k1))
+                                          (b1 (aref worst k1)))
+                                      (if (and (integerp a1) (integerp b1))
+                                          (if d1 (> a1 b1) (< a1 b1))
+                                          (< (order-compare-values a1 b1 (if d1 :desc :asc) n1) 0))))))
+                   (%topk-insert-2 buf r k k0 d0 n0 k1 d1 n1))
+                 (when (< (%topk-cmp-rows-2 r worst k0 d0 n0 k1 d1 n1) 0)
+                   (%topk-insert-2 buf r k k0 d0 n0 k1 d1 n1))))))))
+    (%topk-emit-partitions (nreverse parts) out-cis rn-pos ncols)))
+
+(defun %window-topk-exec-general (lrows k part-ci kcis kdirs knulls nk out-cis rn-pos ncols)
+  "General single-pass O(N*K) Top-K per-partition ROW_NUMBER() for 0/1 partition
+column and any number of ORDER BY columns."
+  (if (null part-ci)
+      (if (null lrows)
+          nil
+          (let ((buf (%topk-new-buf (car lrows) k)))
+            (dolist (r (cdr lrows))
+              (%topk-insert-general buf r k kcis kdirs knulls nk))
+            (%topk-emit-partitions (list buf) out-cis rn-pos ncols)))
+      (let ((ht (make-hash-table :test 'equal))
+            (parts nil))
+        (dolist (r lrows)
+          (let* ((pv (aref r part-ci))
+                 (pk (if (integerp pv) pv (sql-value-key pv)))
+                 (buf (gethash pk ht)))
+            (if (null buf)
+                (let ((nb (%topk-new-buf r k)))
+                  (setf (gethash pk ht) nb)
+                  (push nb parts)))
+            (when buf
+              (%topk-insert-general buf r k kcis kdirs knulls nk))))
+        (%topk-emit-partitions (nreverse parts) out-cis rn-pos ncols))))
+
+(defun %topk-binary-col-idx (expr cnames cols alias)
+  "Return the column index when EXPR is a plain BINARY-collated column reference
+on ALIAS (and not an implicit rowid alias), else NIL."
+  (when (col-expr-p expr)
+    (let ((ctbl (col-expr-table expr))
+          (cname (col-expr-name expr)))
+      (when (and (or (null ctbl) (string= ctbl alias))
+                 (not (%implicit-rowid-col-name-p cname)))
+        (let ((ci (position cname cnames :test #'string=)))
+          (when (and ci (string-equal (colinfo-collation (aref cols ci)) "BINARY"))
+            ci))))))
+
+(defun %topk-plain-col-idx (expr cnames alias)
+  "Return the column index when EXPR is a plain column reference on ALIAS
+(and not an implicit rowid alias), else NIL."
+  (when (col-expr-p expr)
+    (let ((ctbl (col-expr-table expr))
+          (cname (col-expr-name expr)))
+      (when (and (or (null ctbl) (string= ctbl alias))
+                 (not (%implicit-rowid-col-name-p cname)))
+        (position cname cnames :test #'string=)))))
+
+(defun %topk-extract-upper-bound (where sub-alias rn-name params)
+  "Extract the tightest integer upper bound K from top-level AND conjuncts of
+WHERE that bound RN-NAME (`rn <= K`, `rn < K`, `rn = K`, or flipped).
+Returns (values K T) when at least one bound is found, else (values NIL NIL)."
+  (let ((best nil)
+        (found nil))
+    (dolist (c (conjuncts where))
+      (when (binary-expr-p c)
+        (let ((op (binary-expr-op c)))
+          (when (member op '(:le :lt :eq))
+            (let ((wl (binary-expr-left c))
+                  (wr (binary-expr-right c))
+                  (col nil) (rhs nil) (flip nil))
+              (cond
+                ((and (col-expr-p wl)
+                      (or (lit-expr-p wr) (and (param-expr-p wr) (param-expr-index wr))))
+                 (setq col wl rhs wr))
+                ((and (or (lit-expr-p wl) (and (param-expr-p wl) (param-expr-index wl)))
+                      (col-expr-p wr))
+                 (setq col wr rhs wl flip t)))
+              (when (and col
+                         (string= (col-expr-name col) rn-name)
+                         (or (null (col-expr-table col))
+                             (string= (col-expr-table col) sub-alias)))
+                (let ((eff-op (if flip (index-flip-op op) op)))
+                  (when (member eff-op '(:le :lt :eq))
+                    (multiple-value-bind (val ok) (%simple-lit-or-param-val rhs params)
+                      (when (and ok (integerp val))
+                        (let ((ub (if (eq eff-op :lt) (1- val) val)))
+                          (when (or (not found) (< ub best))
+                            (setq best ub found t)))))))))))))
+    (values best found)))
+
+(defun try-window-topk-rsource (outer-stmt db params)
+  "When OUTER-STMT selects from a subquery computing a single
+ROW_NUMBER() OVER ([PARTITION BY col] ORDER BY col1 [dir], ...) and filters
+the row-number column with an integer upper bound <= 100 (e.g. `WHERE rn <= 3`),
+return an RSOURCE holding only the <= K winning rows per partition.
+Returns NIL to fall back cleanly to the general window path."
+  (when *cte-env* (return-from try-window-topk-rsource nil))
+  (let ((from (stmt-select-from outer-stmt))
+        (owhere (stmt-select-where outer-stmt)))
+    (unless (and (subquery-ref-p from) owhere)
+      (return-from try-window-topk-rsource nil))
+    (let ((inner (subquery-ref-query from))
+          (sub-alias (subquery-ref-alias from)))
+      (unless (stmt-select-p inner)
+        (return-from try-window-topk-rsource nil))
+      (when (or (stmt-select-distinct inner)
+                (stmt-select-where inner)
+                (stmt-select-group-by inner)
+                (stmt-select-having inner)
+                (stmt-select-order-by inner)
+                (stmt-select-limit inner)
+                (stmt-select-offset inner))
+        (return-from try-window-topk-rsource nil))
+      (let ((ifrom (stmt-select-from inner)))
+        (unless (table-ref-p ifrom)
+          (return-from try-window-topk-rsource nil))
+        (when (%temp-shadowed-table-ref-p db ifrom)
+          (return-from try-window-topk-rsource nil))
+        (let ((fts (asql-db-fts-tables db)))
+          (when (and fts (> (hash-table-count fts) 0))
+            (return-from try-window-topk-rsource nil)))
+        (let ((schema (asql.sql::table-ref-schema ifrom))
+              (tname (table-ref-name ifrom))
+              (talias (or (table-ref-alias ifrom) (table-ref-name ifrom))))
+          (unless (pg-real-schema-name-p schema)
+            (return-from try-window-topk-rsource nil))
+          (let ((tbl (find-table db (db-qual-name schema tname))))
+            (unless tbl
+              (return-from try-window-topk-rsource nil))
+            (let* ((cnames (table-col-name-vec tbl))
+                   (cols (asql-table-columns tbl))
+                   (items (stmt-select-columns inner))
+                   (ncols (length items))
+                   (out-cis (make-array ncols :initial-element -1))
+                   (out-names (make-array ncols))
+                   (rn-pos nil)
+                   (rn-node nil)
+                   (idx 0))
+              (when (= ncols 0)
+                (return-from try-window-topk-rsource nil))
+              ;; Validate every inner SELECT item: plain col refs + exactly one ROW_NUMBER()
+              (dolist (it items)
+                (let ((e (select-item-expr it))
+                      (oname (select-item-outname it)))
+                  (setf (aref out-names idx) oname)
+                  (cond
+                    ((window-func-node-p e)
+                     (when rn-node
+                       (return-from try-window-topk-rsource nil))
+                     (unless (and (string-equal (func-expr-name e) "row_number")
+                                  (null (func-expr-args e))
+                                  (null (func-expr-distinct e))
+                                  (null (func-expr-filter e)))
+                       (return-from try-window-topk-rsource nil))
+                     (setq rn-node e rn-pos idx))
+                    ((expr-has-window-p e)
+                     (return-from try-window-topk-rsource nil))
+                    (t
+                     (let ((ci (%topk-plain-col-idx e cnames talias)))
+                       (unless ci
+                         (return-from try-window-topk-rsource nil))
+                       (setf (aref out-cis idx) ci)))))
+                (incf idx))
+              (unless (and rn-node rn-pos)
+                (return-from try-window-topk-rsource nil))
+              ;; Ensure the rn output column name is unambiguous in the inner projection
+              (let ((rn-name (aref out-names rn-pos))
+                    (matches 0))
+                (dotimes (j ncols)
+                  (when (string= (aref out-names j) rn-name)
+                    (incf matches)))
+                (unless (= matches 1)
+                  (return-from try-window-topk-rsource nil))
+                ;; Extract integer upper bound K from outer WHERE
+                (multiple-value-bind (k has-k)
+                    (%topk-extract-upper-bound owhere sub-alias rn-name params)
+                  (unless (and has-k (<= k 100))
+                    (return-from try-window-topk-rsource nil))
+                  ;; Validate window spec: no frame clause, no exclusion, <= 1 partition col, plain ORDER BY cols
+                  (let* ((spec (func-expr-over rn-node))
+                         (part-exprs (window-spec-partition spec))
+                         (order-items (window-spec-order-by spec)))
+                    (when (or (window-spec-frame-kind spec)
+                              (window-spec-frame-exclude spec)
+                              (> (length part-exprs) 1))
+                      (return-from try-window-topk-rsource nil))
+                    (let ((part-ci nil))
+                      (when part-exprs
+                        (setq part-ci (%topk-binary-col-idx (car part-exprs) cnames cols talias))
+                        (unless part-ci
+                          (return-from try-window-topk-rsource nil)))
+                      (let* ((nk (length order-items))
+                             (kcis (make-array nk))
+                             (kdirs (make-array nk))
+                             (knulls (make-array nk))
+                             (oi-idx 0))
+                        (dolist (oi order-items)
+                          (let ((ci (%topk-binary-col-idx (order-item-expr oi) cnames cols talias)))
+                            (unless ci
+                              (return-from try-window-topk-rsource nil))
+                            (setf (aref kcis oi-idx) ci
+                                  (aref kdirs oi-idx) (order-item-dir oi)
+                                  (aref knulls oi-idx) (order-item-nulls oi))
+                            (incf oi-idx)))
+                        ;; K <= 0: ROW_NUMBER() starts at 1, so zero rows can satisfy rn <= K
+                        (when (<= k 0)
+                          (return-from try-window-topk-rsource
+                            (make-rsource :groups (list (cons sub-alias out-names))
+                                          :rows nil)))
+                        (let* ((lrows (asql-table-rows tbl))
+                               (result-rows
+                                 (if (and part-ci (= nk 2))
+                                     (%window-topk-exec-2key
+                                      lrows k part-ci
+                                      (aref kcis 0) (eq (aref kdirs 0) :desc) (aref knulls 0)
+                                      (aref kcis 1) (eq (aref kdirs 1) :desc) (aref knulls 1)
+                                      out-cis rn-pos ncols)
+                                     (%window-topk-exec-general
+                                      lrows k part-ci kcis kdirs knulls nk
+                                      out-cis rn-pos ncols))))
+                          (make-rsource :groups (list (cons sub-alias out-names))
+                                        :rows result-rows))))))))))))))
 
