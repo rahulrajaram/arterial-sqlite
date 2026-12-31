@@ -2201,8 +2201,11 @@ Returns (values val ok-p).  Supports literals, $N params, and `col +/- (lit|$N)`
                               (values nil nil))))
                        (t (values nil nil)))
                    (when (and rok (integerp rv))
-                     (return-from %update-pk-eval-simple-expr
-                       (values (if (eq op :add) (+ lv rv) (- lv rv)) t))))))))))
+                     (let ((res (if (eq op :add) (+ lv rv) (- lv rv))))
+                       (when (and (>= res +sql-int64-min+)
+                                  (<= res +sql-int64-max+))
+                         (return-from %update-pk-eval-simple-expr
+                           (values res t))))))))))))
      (values nil nil))
     (t (values nil nil))))
 
