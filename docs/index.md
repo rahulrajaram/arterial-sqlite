@@ -1,8 +1,8 @@
-# arterial-sql
+# arterial-sqlite
 
-> [!WARNING] arterial-sql is early pre-alpha software and will change significantly, with no backward compatibility guarantees before 1.0. It is built in [Arterial](https://rahulrajaram.github.io/arterial/) on Linux x86-64. Review [LIMITS.md](../LIMITS.md) and [SECURITY.md](../SECURITY.md) before deploying.
+> [!WARNING] arterial-sqlite is early pre-alpha software and will change significantly, with no backward compatibility guarantees before 1.0. It is built in [Arterial](https://rahulrajaram.github.io/arterial/) on Linux x86-64. Review [LIMITS.md](../LIMITS.md) and [SECURITY.md](../SECURITY.md) before deploying.
 
-arterial-sql is a standalone relational SQL database engine written in Arterial Common Lisp speaking the PostgreSQL v3 wire protocol. It runs as an embedded Common Lisp library or as a concurrent Linux `io_uring` TCP server.
+arterial-sqlite is a standalone relational SQL database engine written in Arterial Common Lisp speaking the PostgreSQL v3 wire protocol. Its current verified SQL compliance is **SQLite 3.53.1** (full PostgreSQL SQL dialect compliance is not implemented yet).
 
 If you are evaluating performance, see [Benchmarks vs SQLite 3.53.1 and SBCL 2.7.0](guides/benchmarks.md).
 

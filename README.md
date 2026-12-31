@@ -1,13 +1,40 @@
-# arterial-sql
+# arterial-sqlite
 
-> [!WARNING] arterial-sql is early pre-alpha software and will change significantly, with no backward compatibility guarantees before 1.0. It is built in [Arterial Common Lisp](https://rahulrajaram.github.io/arterial/) on Linux x86-64. Review [LIMITS.md](LIMITS.md) and [SECURITY.md](SECURITY.md) before deploying.
+> [!WARNING] arterial-sqlite is early pre-alpha software and will change significantly, with no backward compatibility guarantees before 1.0. It is built in [Arterial](https://rahulrajaram.github.io/arterial/) on Linux x86-64. Review [LIMITS.md](LIMITS.md) and [SECURITY.md](SECURITY.md) before deploying.
 
 A standalone relational SQL database engine written in **Arterial Common Lisp** speaking the **PostgreSQL v3 wire protocol (`pgwire`)**. It runs both as an embedded Common Lisp library and as a concurrent multi-worker `SO_REUSEPORT` `io_uring` TCP server.
 
 - **Documentation:** [https://rahulrajaram.github.io/arterial-sqlite/](https://rahulrajaram.github.io/arterial-sqlite/)
-- **Compatibility:** Full SQLite 3.53.1 parity across 621/621 upstream `sqllogictest` files, 169/169 DDL and semantics checks, 66/66 PRAGMAs, 10/10 modules, and 3/3 collations.
 - **Durability:** CRC32-protected write-ahead log (`AWAL`) with compact row-patch frames, checkpointing, savepoints, and SIGKILL redo/undo crash recovery.
 - **License:** [MIT](LICENSE) (see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for bundled documentation fonts and runtime dependencies).
+
+## Intent and current status
+
+- **Long-term intent:** Build a standalone native-Lisp relational database engine accessible over the PostgreSQL v3 wire protocol.
+- **Current verified SQL compliance:** **SQLite 3.53.1 parity** — 621/621 upstream `sqllogictest` files, 169/169 DDL and semantics checks, 66/66 PRAGMAs, 10/10 modules, and 3/3 collations.
+- **Wire protocol vs. SQL dialect:** The **network protocol** is PostgreSQL v3 (`pgwire`: simple `Q` and extended `P`/`B`/`D`/`E`/`S` flows), so standard clients like `psql` and `psycopg` can connect. Full PostgreSQL SQL dialect compliance (PG type/operator system, PL/pgSQL, roles/grants, and PG regression suite parity) is **not** implemented yet.
+
+*(Internal Common Lisp packages and system files keep the `asql.*` / `arterial-sql` identifiers.)*
+
+## Benchmarks (summary)
+
+Median milliseconds (lower is faster). Aggregate checksums match across every engine. See [Benchmarks & methodology](https://rahulrajaram.github.io/arterial-sqlite/guides/benchmarks/) for full context, **ext4 WAL preallocation** and **KVM CPU scaling** caveats, and the runtime C boundary breakdown.
+
+| Workload | Arterial | SBCL 2.7.0 | Stock SQLite 3.46.1 | Tuned SQLite 3.53.1 | Arterial vs C |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Top 3 per team, 100k rows (`:memory:`) | 5.714 | 4.000 | 155.792 | 150.296 | 26.3x faster (vs Tuned) |
+| 32 updates, 32 commits (WAL `FULL`) | 285.847 | 600.000 | 600.682 | 577.410 | 2.02x faster (vs Tuned) |
+| 32 updates, 1 commit (WAL `FULL`) | 9.083 | 20.000 | 16.642 | 18.671 | 2.06x faster (vs Tuned) |
+| 32 updates, 32 commits (WAL `NORMAL`) | 1.937 (min 0.982) | 16.000 | 1.035 | 0.937 | 2.07x slower med (vs Tuned) |
+| 32 updates, 1 commit (WAL `NORMAL`) | 0.607 (min 0.401) | 4.000 | 0.121 | 0.099 | 6.13x slower (vs Tuned) |
+| Bulk insert, 1,000 rows (WAL `FULL`, prepared) | 14.677 | 22.251 | 20.999 | — | 1.43x faster (vs Stock) |
+| Bulk insert, 1,000 rows (`:memory:`, prepared) | 0.668 | 0.372 | 0.892 | — | 1.34x faster (vs Stock) |
+| Point lookup, 200 queries (file, `NORMAL`) | 1.065 | 0.898 | 2.210 | — | 2.08x faster (vs Stock) |
+| Point lookup, 200 queries (file, `EXCLUSIVE`) | 0.318 | 0.247 | 0.635 | — | 2.00x faster (vs Stock) |
+| Point lookup, 200 queries (`:memory:`) | 0.226 | 0.116 | 0.608 | — | 2.69x faster (vs Stock) |
+| Range scan, 20 queries (file) | 0.375 | 0.522 | 2.146 | — | 5.72x faster (vs Stock) |
+| Range scan, 20 queries (`:memory:`) | 0.205 | 0.172 | 0.925 | — | 4.51x faster (vs Stock) |
+| Hash join (`:memory:`) | 0.102 | 0.072 | 0.975 | — | 9.56x faster (vs Stock) |
 
 ## Architecture
 
@@ -30,11 +57,11 @@ A standalone relational SQL database engine written in **Arterial Common Lisp** 
 
 ```sh
 export ARTERIAL_BIN=arterial
-arterial-sql --help
+ASQL_MODE=eval ASQL_DB=":memory:" ASQL_SQL="SELECT 1 + 2 AS answer;" arterial load.lisp
 python3 tests/sqllogictest.py --suite tests/suites/m1_core.slt --cl arterial --repo . --db ":memory:"
 ```
 
-For full build instructions, pgwire server setup, benchmarks vs SQLite 3.53.1 and SBCL 2.7.0, and CLI reference, see the [documentation site](docs/index.md).
+For full build instructions, pgwire server setup, durability tradeoffs, and CLI reference, see the [documentation site](docs/index.md).
 
 ## Environment protocol (`src/main.lisp`)
 

@@ -44,12 +44,12 @@ class Page:
 
 PAGES: list[Page] = [
     Page(DOCS / "index.md", "index.html", "index.md", "/",
-         "arterial-sql — SQL database engine in Arterial Common Lisp",
+         "arterial-sqlite — SQL database engine in Arterial Common Lisp",
          "Standalone relational SQL database engine written in Arterial Common Lisp speaking the PostgreSQL v3 wire protocol (pgwire), with SQLite 3.53.1 compatibility and CRC32 WAL crash recovery.",
          "Start", "home overview sql database pgwire sqlite wal common lisp arterial", "", is_home=True),
     Page(DOCS / "getting-started.md", "getting-started/index.html", "getting-started.md", "/getting-started/",
          "Getting started",
-         "Prerequisites, running SQL queries, embedding arterial-sql from Common Lisp, and verifying your local checkout.",
+         "Prerequisites, running SQL queries, embedding arterial-sqlite from Common Lisp, and verifying your local checkout.",
          "Get started", "install quickstart eval open-db verify tests", "guides"),
     Page(DOCS / "guides" / "pgwire.md", "guides/pgwire/index.html", "guides/pgwire.md", "/guides/pgwire/",
          "PostgreSQL wire server",
@@ -738,9 +738,9 @@ def render_topbar(base: str, page: Page, page_by_url: dict[str, Page]) -> str:
     drawer_nav = render_sidenav(base, page.url_path, page_by_url, "drawer")
     return f'''<header class="ar-topbar">
   <div class="ar-topbar-inner">
-    <a class="ar-brand" href="{base}/" aria-label="arterial-sql documentation home">
+    <a class="ar-brand" href="{base}/" aria-label="arterial-sqlite documentation home">
       {render_brand_svg(base)}
-      <span>arterial-sql</span>
+      <span>arterial-sqlite</span>
     </a>
     <nav class="ar-topnav" aria-label="Primary">{nav_html}</nav>
     <div class="ar-topbar-actions">
@@ -805,7 +805,7 @@ def render_home(base: str, page: Page, body_html: str, page_by_url: dict[str, Pa
       <section class="hero-copy" aria-labelledby="hero-title">
         <div class="hero-heading">
           <img class="hero-logo" src="{base}/assets/arterial-sql-logo.svg" width="155" height="155" alt="">
-          <h1 id="hero-title">arterial-sql</h1>
+          <h1 id="hero-title">arterial-sqlite</h1>
         </div>
         <p class="hero-lede">A standalone SQL database engine in Arterial Common Lisp speaking the PostgreSQL v3 wire protocol.</p>
         <div class="hero-install">
@@ -899,7 +899,7 @@ def render_shell(base: str, page: Page, content_html: str, page_by_url: dict[str
             + json.dumps({
                 "@context": "https://schema.org",
                 "@type": "SoftwareApplication",
-                "name": "arterial-sql",
+                "name": "arterial-sqlite",
                 "applicationCategory": "DeveloperApplication",
                 "operatingSystem": "Linux x86-64",
                 "description": page.description,
@@ -917,10 +917,10 @@ def render_shell(base: str, page: Page, content_html: str, page_by_url: dict[str
   <meta name="theme-color" content="#8A0D0D">
   <link rel="icon" type="image/svg+xml" href="{base}/assets/arterial-sql-logo.svg">
   <link rel="canonical" href="{canonical}">
-  <title>{html.escape(page.title)} | arterial-sql</title>
+  <title>{html.escape(page.title)} | arterial-sqlite</title>
   <meta property="og:type" content="{'website' if page.is_home else 'article'}">
-  <meta property="og:site_name" content="arterial-sql">
-  <meta property="og:title" content="{html.escape(page.title, quote=True)} | arterial-sql">
+  <meta property="og:site_name" content="arterial-sqlite">
+  <meta property="og:title" content="{html.escape(page.title, quote=True)} | arterial-sqlite">
   <meta property="og:description" content="{html.escape(page.description, quote=True)}">
   <meta property="og:url" content="{canonical}">
   <link rel="preload" href="{base}/assets/fonts/roboto-latin.woff2" as="font" type="font/woff2" crossorigin>
@@ -937,7 +937,7 @@ def render_shell(base: str, page: Page, content_html: str, page_by_url: dict[str
   {content_html}
   <footer class="ar-footer">
     <div class="ar-footer-inner">
-      <p>arterial-sql &middot; MIT License &middot; Built in <a href="https://rahulrajaram.github.io/arterial/">Arterial Common Lisp</a></p>
+      <p>arterial-sqlite &middot; MIT License &middot; Built in <a href="https://rahulrajaram.github.io/arterial/">Arterial Common Lisp</a></p>
       <p><a href="{GITHUB_REPO}">GitHub</a> &middot; <a href="{base}/LICENSE">MIT License</a> &middot; <a href="{base}/SECURITY.md">Security</a> &middot; <a href="{base}/THIRD-PARTY-NOTICES.md">Notices</a> &middot; <a href="{base}/llms.txt">llms.txt</a></p>
     </div>
   </footer>
@@ -1016,7 +1016,7 @@ def rewrite_raw_md_links(md: str, page: Page, base: str, link_map: dict[str, str
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base-url", default="", help="URL prefix for GitHub Pages (e.g. /arterial-sql)")
+    ap.add_argument("--base-url", default="", help="URL prefix for GitHub Pages (e.g. /arterial-sqlite)")
     ap.add_argument("--out", default="_site", help="Output directory")
     args = ap.parse_args()
     base = args.base_url.rstrip("/")

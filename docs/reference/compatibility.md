@@ -1,6 +1,6 @@
 # Compatibility & limits
 
-arterial-sql targets semantic parity with SQLite 3.53.1 while speaking the PostgreSQL v3 wire protocol (`pgwire`).
+arterial-sqlite targets the PostgreSQL v3 wire protocol (`pgwire`) so standard PostgreSQL clients can connect, while its **current verified SQL compliance is SQLite 3.53.1** (full PostgreSQL SQL dialect compliance is not implemented yet).
 
 ## SQLite 3.53.1 parity results
 
