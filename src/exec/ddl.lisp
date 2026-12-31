@@ -636,10 +636,61 @@ whose parent table is TNAME."
                    (member pcol (fk-def-cols fk) :test #'string=))
           (return-from table-references-parent-col-p t))))))
 
+(defun %rewrite-col-in-sql-expr (sql old new tname)
+  "Rewrite column references to OLD (unqualified or qualified with TNAME) in
+expression SQL text to NEW, quoting NEW when needed.  String literals, partial
+identifier matches, function names, and COLLATE names are left untouched."
+  (handler-case
+      (let* ((toks (coerce (tokenize sql) 'simple-vector))
+             (n (length toks))
+             (old-l (string-downcase old))
+             (tname-l (string-downcase tname))
+             (new-sql (%sql-quote-ident new))
+             (out (make-array (length sql) :element-type 'character
+                                           :fill-pointer 0 :adjustable t))
+             (prev-pos 0)
+             (changed nil))
+        (dotimes (i n)
+          (let* ((tok (aref toks i))
+                 (end (token-pos tok)))
+            (when (eq (token-kind tok) :eof) (return))
+            (let* ((prev (and (> i 0) (aref toks (1- i))))
+                   (prev2 (and (> i 1) (aref toks (- i 2))))
+                   (next (and (< (1+ i) n) (aref toks (1+ i))))
+                   (is-ident (or (eq (token-kind tok) :ident)
+                                 (eq (token-kind tok) :qident)))
+                   (replace-p
+                     (and is-ident
+                          (string= (token-val tok) old-l)
+                          (not (and next (punct-p next "(")))
+                          (not (and next (punct-p next ".")))
+                          (not (and prev (eq (token-kind prev) :ident)
+                                    (string= (token-val prev) "collate")))
+                          (or (not (and prev (punct-p prev ".")))
+                              (and prev2
+                                   (or (eq (token-kind prev2) :ident)
+                                       (eq (token-kind prev2) :qident))
+                                   (string= (token-val prev2) tname-l)))))
+                   (seg (subseq sql prev-pos end)))
+              (if replace-p
+                  (let ((lead (%sql-skip-ws-and-comments seg)))
+                    (setq changed t)
+                    (dotimes (k lead) (vector-push-extend (char seg k) out))
+                    (dotimes (k (length new-sql))
+                      (vector-push-extend (char new-sql k) out)))
+                  (dotimes (k (length seg)) (vector-push-extend (char seg k) out))))
+            (setq prev-pos end)))
+        (if (not changed)
+            sql
+            (let ((tail (subseq sql prev-pos)))
+              (dotimes (k (length tail)) (vector-push-extend (char tail k) out))
+              (coerce out 'string))))
+    (error () sql)))
+
 (defun exec-alter-rename-column (db stmt)
   "ALTER TABLE tbl RENAME COLUMN old TO new: rename the column in the catalog,
-in every CHECK constraint and FOREIGN KEY that names it, and in every index
-whose column list names it."
+in every CHECK constraint, generated column expression, and FOREIGN KEY that
+names it, and in every index whose column list names it."
   (let* ((tname (stmt-alter-rename-column-table stmt))
          (old (stmt-alter-rename-column-old-name stmt))
          (new (stmt-alter-rename-column-new-name stmt))
@@ -681,8 +732,10 @@ whose column list names it."
                  :pk-desc (colinfo-pk-desc c)
                  :autoincrement (colinfo-autoincrement c)
                  :collation (colinfo-collation c)
-                 :generated-expr (colinfo-generated-expr c)
-                 :generated-text (colinfo-generated-text c)
+                 :generated-expr (let ((ge (colinfo-generated-expr c)))
+                                   (and ge (rename-col-in-expr ge old new tname)))
+                 :generated-text (let ((gt (colinfo-generated-text c)))
+                                   (and gt (%rewrite-col-in-sql-expr gt old new tname)))
                  :generated-stored-p (colinfo-generated-stored-p c)))))
       (setf (asql-table-columns tbl) newcols
             (asql-table-col-names-cache tbl) nil))
