@@ -273,6 +273,22 @@ would be refused as nested."
       (commit-tx tm)))
   (values))
 
+(defun %db-wal-checkpoint-bytes (db)
+  "Byte threshold from PRAGMA wal_autocheckpoint (pages * 4096; 0 disables),
+or NIL when Tier-B PRAGMAs are not loaded."
+  (when (fboundp 'tier-b-wal-autocheckpoint)
+    (let ((pages (funcall 'tier-b-wal-autocheckpoint db)))
+      (when (integerp pages)
+        (if (<= pages 0) 0 (* pages 4096))))))
+
+(defun %db-wal-retire-bytes (db)
+  "Byte limit from PRAGMA journal_size_limit when non-negative, else NIL
+so *WAL-RETIRE-BYTES* continues to govern log retirement."
+  (when (fboundp 'tier-b-journal-size-limit)
+    (let ((lim (funcall 'tier-b-journal-size-limit db)))
+      (when (and (integerp lim) (>= lim 0))
+        lim))))
+
 (defun persist-db (db)
   "Publish DB's state to the database file.  Only the tables, indexes and pages
 that actually changed since the last commit are rebuilt, WAL-logged and written
@@ -280,22 +296,24 @@ back; a schema change (or a database without a prior page mapping) still
 rebuilds the whole image.  A statement that changed nothing writes nothing."
   (let ((pager (asql-db-pager db)))
     (when pager
-      (handler-case
-          (cond
-            ((or (asql-db-schema-dirty db)
-                 (not (asql-db-persist-valid db))
-                 (not (db-incremental-capable-p db)))
-             (persist-db-full db pager))
-            ((not (db-dirty-p db))
-             ;; nothing changed since the last commit: no page is rewritten, no
-             ;; log record appended and nothing is fsynced -- but the open
-             ;; transaction still ends here.
-             (db-end-empty-tx db)
-             nil)
-            (t (persist-db-incremental db pager)))
-        (asql-error (e) (error e))
-        (error (e)
-          (error 'io-error :message (format nil "persistence failed: ~A" e)))))))
+      (let ((asql.wal::*wal-checkpoint-bytes-override* (%db-wal-checkpoint-bytes db))
+            (asql.wal::*wal-retire-bytes-override* (%db-wal-retire-bytes db)))
+        (handler-case
+            (cond
+              ((or (asql-db-schema-dirty db)
+                   (not (asql-db-persist-valid db))
+                   (not (db-incremental-capable-p db)))
+               (persist-db-full db pager))
+              ((not (db-dirty-p db))
+               ;; nothing changed since the last commit: no page is rewritten, no
+               ;; log record appended and nothing is fsynced -- but the open
+               ;; transaction still ends here.
+               (db-end-empty-tx db)
+               nil)
+              (t (persist-db-incremental db pager)))
+          (asql-error (e) (error e))
+          (error (e)
+            (error 'io-error :message (format nil "persistence failed: ~A" e))))))))
 
 
 

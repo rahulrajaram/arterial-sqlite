@@ -41,13 +41,15 @@
   (views nil) (autoinc nil) (triggers nil) (temp-triggers nil)
   (temp-tables nil) (temp-indexes nil) (temp-views nil) (temp-autoinc nil)
   (fts-tables nil))
-;; One ATTACHed in-memory database: it owns its own tables, indexes and
-;; per-database PRAGMA state, so DETACH simply drops the whole record.
+;; One ATTACHed database: owns its own tables, indexes and per-database
+;; PRAGMA state, plus optional file-backed DB handle and path (Wave 4).
 (defstruct attached-schema name
-  (tables nil)
-  (indexes nil)
+  (tables (make-hash-table :test 'equal))
+  (indexes (make-hash-table :test 'equal))
   (user-version 0)
-  (journal-mode "memory"))
+  (journal-mode "memory")
+  (db nil)
+  (path nil))
 
 (defun result-columns (r) (exec-result-columns r))
 (defun result-rows (r) (exec-result-rows r))
@@ -363,8 +365,17 @@ A file-backed database replays its write-ahead log before its catalog is read."
             (setf (asql-db-lock-file db) lf)
             (unwind-protect
                  (progn
-                   (unless (asql.storage::os-flock lf asql.storage::+lock-ex+)
-                     (error 'io-error :message (format nil "cannot acquire lock for ~A" p)))
+                   ;; open-db runs before a caller can set PRAGMA busy_timeout:
+                   ;; use a short bounded wait (250 ms) so transient autocommit
+                   ;; writers succeed while an active EXCLUSIVE tx still fails
+                   ;; fast with 55P03 instead of hanging indefinitely.
+                   (let ((prev-bt (asql-db-busy-timeout db)))
+                     (unwind-protect
+                          (progn
+                            (when (zerop (or prev-bt 0))
+                              (setf (asql-db-busy-timeout db) 250))
+                            (db-acquire-lock db))
+                       (setf (asql-db-busy-timeout db) prev-bt)))
                    (setq held t)
                    (let ((pager (open-pager p :buffer-pages (buffer-pages-config)))
                          (wal nil))
@@ -490,17 +501,51 @@ A file-backed database replays its write-ahead log before its catalog is read."
 (defun wal-path-for (db-path)
   (concatenate 'string db-path ".wal"))
 
+(defun close-attached-dbs (db)
+  "Close any file-backed ASQL-DB handles owned by DB's ATTACHed schemas."
+  (let ((h (and db (asql-db-attached db))))
+    (when h
+      (maphash (lambda (k sc)
+                 (declare (ignore k))
+                 (let ((adb (and sc (attached-schema-db sc))))
+                   (when (and adb (not (eq adb db)))
+                     (ignore-errors (close-db adb))
+                     (setf (attached-schema-db sc) nil))))
+               h)))
+  (values))
+
+(defun %db-reset-tx-manager (db)
+  "Clear DB's transaction manager state in memory without appending an ABORT
+record to the WAL.  Safe when no page was ever written to the pager/WAL or when
+another process may have advanced the WAL."
+  (let ((tm (asql-db-txm db)))
+    (when tm
+      (setf (asql.wal::tx-manager-current tm) nil
+            (asql.wal::tx-manager-active tm) nil
+            (asql.wal::tx-manager-undo-entries tm) nil
+            (asql.wal::tx-manager-undo-count tm) 0
+            (asql.wal::tx-manager-savepoints tm) nil)))
+  (values))
+
 (defun close-db (db)
   (when db
     ;; an unfinished transaction is rolled back, never published
     (when (and (asql-db-tx-active db) (asql-db-tx-snapshot db))
       (ignore-errors (restore-snapshot db (asql-db-tx-snapshot db)))
-      (ignore-errors (rollback-tx (asql-db-txm db)))
+      (let ((tm (asql-db-txm db)))
+        (if (and tm (> (asql.wal::tx-manager-undo-count tm) 0))
+            (ignore-errors (rollback-tx tm))
+            (%db-reset-tx-manager db)))
       ;; back at the last published state: nothing left to write out
       (db-clear-dirty db)
       (setf (asql-db-tx-active db) nil
             (asql-db-tx-snapshot db) nil
             (asql-db-savepoints db) nil))
+    ;; Release any cross-process tx locks BEFORE acquiring close-db's lock
+    ;; and BEFORE closing lock-file.
+    (when (fboundp 'tx-lock-end)
+      (ignore-errors (funcall 'tx-lock-end db)))
+    (close-attached-dbs db)
     (when (asql-db-pager db)
       (let ((lf (asql-db-lock-file db))
             (held nil)
@@ -508,8 +553,8 @@ A file-backed database replays its write-ahead log before its catalog is read."
         (unwind-protect
              (progn
                (when lf
-                 (setq held (ignore-errors
-                              (asql.storage::os-flock lf asql.storage::+lock-ex+)))
+                 (setq held (handler-case (db-acquire-lock db)
+                              (error () nil)))
                  (if (not held)
                      ;; Never flush or append to the WAL without holding the lock.
                      (setq stale t)
@@ -544,6 +589,10 @@ A file-backed database replays its write-ahead log before its catalog is read."
     (when (asql-db-lock-file db)
       (ignore-errors (asql.storage::os-close (asql-db-lock-file db)))
       (setf (asql-db-lock-file db) nil))
+    (when (fboundp 'pragma-clear-db-state)
+      (ignore-errors (funcall 'pragma-clear-db-state db)))
+    (when (fboundp 'clear-db-tier-b-settings)
+      (ignore-errors (funcall 'clear-db-tier-b-settings db)))
     (setf (asql-db-tx-active db) nil
           (asql-db-savepoints db) nil))
   (values))
@@ -1431,6 +1480,8 @@ statement is atomic: an error restores the pre-statement rows."
     (setq new-rows (nreverse new-rows)
           changed (nreverse changed))
     (when (> count 0)
+      (when (fboundp 'fts5-reject-locale-blob)
+        (funcall 'fts5-reject-locale-blob db tbl changed))
       ;; NOT NULL / CHECK / FOREIGN KEY only apply to the rows this UPDATE
       ;; rewrote; uniqueness is checked against the whole post-update row set
       (validate-row-set tbl new-rows changed db params)
@@ -1899,7 +1950,10 @@ refused COMMIT publishes nothing at all."
     (error 'sql-runtime-error :code "25P01"
            :message "cannot rollback - no transaction is active"))
   (restore-snapshot db (asql-db-tx-snapshot db))
-  (rollback-tx (asql-db-txm db))
+  (let ((tm (asql-db-txm db)))
+    (if (and tm (> (asql.wal::tx-manager-undo-count tm) 0))
+        (rollback-tx tm)
+        (%db-reset-tx-manager db)))
   ;; the snapshot is the last published state: nothing is dirty any more
   (db-clear-dirty db)
   (setf (asql-db-tx-active db) nil
@@ -1967,62 +2021,221 @@ refused COMMIT publishes nothing at all."
       (asql.sql::stmt-set-p stmt) (asql.sql::stmt-show-p stmt)
       (asql.sql::stmt-reset-p stmt)))
 
+(defun pragma-base-name (stmt)
+  "Lower-cased base name of a possibly schema-qualified PRAGMA statement."
+  (let* ((raw (and (stmt-pragma-p stmt) (asql.sql::stmt-pragma-name stmt)))
+         (dot (and (stringp raw) (position #\. raw :from-end t))))
+    (if (stringp raw)
+        (string-downcase (if dot (subseq raw (1+ dot)) raw))
+        "")))
+
+(defun stmt-mutating-p (stmt)
+  "T when STMT mutates data or schema (blocked under PRAGMA query_only=1)."
+  (not (or (stmt-read-only-p stmt)
+           (stmt-begin-p stmt)
+           (stmt-commit-p stmt)
+           (stmt-rollback-p stmt)
+           (stmt-rollback-to-p stmt)
+           (stmt-savepoint-p stmt)
+           (stmt-release-p stmt)
+           (asql.sql::stmt-attach-p stmt)
+           (asql.sql::stmt-detach-p stmt))))
+
+(defun db-tx-locking-enabled-p (db)
+  "T when DB uses the POSIX flock(2) transaction lock state machine."
+  (and db
+       (asql-db-pager db)
+       (null (asql-db-shared db))
+       (asql-db-lock-file db)
+       (fboundp 'tx-lock-begin)
+       (fboundp 'tx-lock-on-read)
+       (fboundp 'tx-lock-on-write)
+       (fboundp 'tx-lock-end)))
+
+(defun %db-refresh-reserved-if-stale (db)
+  "Reload DB from disk while holding :reserved (.wlock EX + .lock SH),
+temporarily upgrading .lock to EX around DB-RELOAD-FROM-DISK."
+  (let ((lf (asql-db-lock-file db))
+        (upgraded nil)
+        (restored nil))
+    (unwind-protect
+         (progn
+           (db-acquire-lock db)
+           (setq upgraded t)
+           (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+             (declare (ignore pid))
+             (when (/= g (asql-db-lock-gen db))
+               (db-reload-from-disk db)))
+           (unless (asql.storage::os-flock
+                    lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
+             (error 'sql-runtime-error :code "55P03"
+                    :message "database is locked"))
+           (setq restored t))
+      (when (and (not restored) lf)
+        (when (not upgraded)
+          (ignore-errors
+            (asql.storage::os-flock
+             lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))))
+        (funcall 'tx-lock-end db))))
+  (values))
+
+(defun %db-reload-tx-snapshot-if-stale (db)
+  "Reload DB from disk under exclusive .lock and refresh TX-SNAPSHOT for a
+fresh DEFERRED transaction that has not yet dirtied any table."
+  (let ((lf (asql-db-lock-file db))
+        (ex-held nil))
+    (unwind-protect
+         (progn
+           (funcall 'tx-lock-end db)
+           (db-acquire-lock db)
+           (setq ex-held t)
+           (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+             (declare (ignore pid))
+             (when (/= g (asql-db-lock-gen db))
+               (db-reload-from-disk db)
+               (when (asql-db-tx-active db)
+                 (setf (asql-db-tx-snapshot db) (take-snapshot db))))))
+      (when ex-held
+        (db-release-lock db))))
+  (values))
+
+(defun %db-bump-lock-gen (db)
+  "Increment DB's on-disk lock-stamp generation and mirror it in memory."
+  (let ((lf (asql-db-lock-file db)))
+    (when lf
+      (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+        (declare (ignore pid))
+        (let ((ng (1+ g)))
+          (db-write-lock-stamp lf ng (asql.storage::os-getpid))
+          (setf (asql-db-lock-gen db) ng)))))
+  (values))
+
 (defun exec-statement (db stmt params)
+  (when (and (fboundp 'tier-b-query-only-p)
+             (funcall 'tier-b-query-only-p db)
+             (stmt-mutating-p stmt))
+    (error 'sql-runtime-error :code "25006"
+           :message "read-only transaction"))
   (let* ((autocommit (not (asql-db-tx-active db)))
-         (is-busy-pragma (and (stmt-pragma-p stmt)
-                              (string-equal (asql.sql::stmt-pragma-name stmt) "busy_timeout")))
+         (pname (pragma-base-name stmt))
+         (is-busy-pragma (string= pname "busy_timeout"))
+         (is-wal-ckpt-pragma (string= pname "wal_checkpoint"))
          (is-commit (stmt-commit-p stmt))
+         (is-rollback (stmt-rollback-p stmt))
          (is-tx-ctrl (or (stmt-begin-p stmt) (stmt-commit-p stmt)
-                         (stmt-rollback-p stmt) (stmt-savepoint-p stmt)
-                         (stmt-release-p stmt)))
-         (use-lock (and (asql-db-pager db)
+                         (stmt-rollback-p stmt) (stmt-rollback-to-p stmt)
+                         (stmt-savepoint-p stmt) (stmt-release-p stmt)))
+         (use-tx-lock (and (db-tx-locking-enabled-p db)
+                           (not is-busy-pragma)
+                           (not (and autocommit is-wal-ckpt-pragma))))
+         (use-lock (and (not use-tx-lock)
+                        (asql-db-pager db)
                         (null (asql-db-shared db))
                         (asql-db-lock-file db)
                         (not is-busy-pragma)
+                        (not (and autocommit is-wal-ckpt-pragma))
                         (or autocommit is-commit)))
          (read-only (stmt-read-only-p stmt))
          (locked nil)
+         (tx-write-locked nil)
+         (end-tx-lock nil)
+         (release-on-no-tx nil)
          (defer-check (and autocommit (db-deferred-fk-active-p db)
                            (or (stmt-insert-p stmt) (stmt-update-p stmt)
                                (stmt-delete-p stmt))))
          (snap (when defer-check (snapshot-all-table-rows db))))
     (unwind-protect
          (progn
-           (when use-lock
-             (cond
-               (read-only
-                (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
-                  (declare (ignore pid))
-                  (when (/= g (asql-db-lock-gen db))
-                    (db-acquire-lock db)
-                    (setq locked t)
-                    (db-reload-from-disk db)
-                    (db-release-lock db)
-                    (setq locked nil))))
-               ((stmt-begin-p stmt)
-                (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
-                  (declare (ignore pid))
-                  (when (/= g (asql-db-lock-gen db))
-                    (db-acquire-lock db)
-                    (setq locked t)
-                    (db-reload-from-disk db)
-                    (db-release-lock db)
-                    (setq locked nil))))
-               (is-commit
-                (db-acquire-lock db)
-                (setq locked t)
-                (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
-                  (declare (ignore pid))
-                  (when (/= g (asql-db-lock-gen db))
-                    (error 'sql-runtime-error :code "40001"
-                           :message "database changed by another process during transaction"))))
-               ((not is-tx-ctrl)
-                (db-acquire-lock db)
-                (setq locked t)
-                (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
-                  (declare (ignore pid))
-                  (when (/= g (asql-db-lock-gen db))
-                    (db-reload-from-disk db))))))
+           (cond
+             (use-tx-lock
+              (cond
+                ;; --- Autocommit statements ---
+                ((and autocommit (stmt-begin-p stmt))
+                 (let ((mode (or (asql.sql::stmt-begin-mode stmt) :deferred)))
+                   (setq release-on-no-tx t)
+                   (multiple-value-bind (lvl stale) (funcall 'tx-lock-begin db mode)
+                     (when stale
+                       (cond
+                         ((eq lvl :exclusive)
+                          (db-reload-from-disk db))
+                         ((eq lvl :reserved)
+                          (%db-refresh-reserved-if-stale db)))))))
+                ((and autocommit (stmt-savepoint-p stmt))
+                 (setq release-on-no-tx t)
+                 (funcall 'tx-lock-begin db :deferred))
+                ((and autocommit read-only)
+                 (setq end-tx-lock t)
+                 (multiple-value-bind (lvl stale) (funcall 'tx-lock-on-read db)
+                   (declare (ignore lvl))
+                   (when stale
+                     (funcall 'tx-lock-end db)
+                     (setq end-tx-lock nil)
+                     (db-acquire-lock db)
+                     (setq locked t)
+                     (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
+                       (declare (ignore pid))
+                       (when (/= g (asql-db-lock-gen db))
+                         (db-reload-from-disk db))))))
+                ((and autocommit (not is-tx-ctrl))
+                 (setq end-tx-lock t
+                       tx-write-locked t)
+                 (multiple-value-bind (lvl stale) (funcall 'tx-lock-begin db :exclusive)
+                   (declare (ignore lvl))
+                   (when stale
+                     (db-reload-from-disk db))))
+                ;; --- Active transaction statements ---
+                ((and (not autocommit) read-only)
+                 (multiple-value-bind (lvl stale) (funcall 'tx-lock-on-read db)
+                   (when (and stale (eq lvl :shared) (not (db-dirty-p db)))
+                     (%db-reload-tx-snapshot-if-stale db)
+                     (funcall 'tx-lock-on-read db))))
+                ((and (not autocommit) is-commit)
+                 (setq release-on-no-tx t)
+                 (funcall 'tx-lock-on-write db)
+                 (setq tx-write-locked t))
+                ((and (not autocommit) is-rollback)
+                 (setq release-on-no-tx t))
+                ((and (not autocommit) (not is-tx-ctrl))
+                 (setq release-on-no-tx t)
+                 (funcall 'tx-lock-on-write db)
+                 (setq tx-write-locked t))
+                ((not autocommit)
+                 (setq release-on-no-tx t))))
+             (use-lock
+              (cond
+                (read-only
+                 (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
+                   (declare (ignore pid))
+                   (when (/= g (asql-db-lock-gen db))
+                     (db-acquire-lock db)
+                     (setq locked t)
+                     (db-reload-from-disk db)
+                     (db-release-lock db)
+                     (setq locked nil))))
+                ((stmt-begin-p stmt)
+                 (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
+                   (declare (ignore pid))
+                   (when (/= g (asql-db-lock-gen db))
+                     (db-acquire-lock db)
+                     (setq locked t)
+                     (db-reload-from-disk db)
+                     (db-release-lock db)
+                     (setq locked nil))))
+                (is-commit
+                 (db-acquire-lock db)
+                 (setq locked t)
+                 (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
+                   (declare (ignore pid))
+                   (when (/= g (asql-db-lock-gen db))
+                     (error 'sql-runtime-error :code "40001"
+                            :message "database changed by another process during transaction"))))
+                ((not is-tx-ctrl)
+                 (db-acquire-lock db)
+                 (setq locked t)
+                 (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
+                   (declare (ignore pid))
+                   (when (/= g (asql-db-lock-gen db))
+                     (db-reload-from-disk db)))))))
            (handler-case
                (let ((res (exec-statement-1 db stmt params)))
                  ;; inside an isolated session transaction, remember the change so COMMIT
@@ -2030,18 +2243,20 @@ refused COMMIT publishes nothing at all."
                  (tx-log-record db stmt params)
                  (unless (or read-only
                              (stmt-begin-p stmt)
+                             is-rollback
+                             (stmt-rollback-to-p stmt)
+                             (stmt-release-p stmt)
                              (stmt-savepoint-p stmt)
                              (asql.sql::stmt-attach-p stmt) (asql.sql::stmt-detach-p stmt))
                    ;; an autocommit statement commits implicitly: deferred FKs are due
                    (when (and autocommit (asql-db-deferred-fk-pending db))
                      (fk-deferred-commit db))
-                   (maybe-persist db)
-                   (when (and locked (not (asql-db-tx-active db)))
-                     (multiple-value-bind (g pid) (db-read-lock-stamp (asql-db-lock-file db))
-                       (declare (ignore pid))
-                       (let ((ng (1+ g)))
-                         (db-write-lock-stamp (asql-db-lock-file db) ng (asql.storage::os-getpid))
-                         (setf (asql-db-lock-gen db) ng)))))
+                   (let ((had-dirty (db-dirty-p db)))
+                     (maybe-persist db)
+                     (when (and (or locked tx-write-locked)
+                                (not (asql-db-tx-active db))
+                                (or had-dirty (and locked (not is-commit))))
+                       (%db-bump-lock-gen db))))
                  res)
              (error (e)
                (when (and snap (asql-db-deferred-fk-pending db))
@@ -2049,7 +2264,11 @@ refused COMMIT publishes nothing at all."
                  (restore-table-rows-snapshot snap)
                  (setf (asql-db-deferred-fk-pending db) nil))
                (error e))))
-      (when locked (db-release-lock db)))))
+      (when locked (db-release-lock db))
+      (when (and use-tx-lock
+                 (or end-tx-lock
+                     (and release-on-no-tx (not (asql-db-tx-active db)))))
+        (funcall 'tx-lock-end db)))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Session configuration (SET / SHOW / RESET)
