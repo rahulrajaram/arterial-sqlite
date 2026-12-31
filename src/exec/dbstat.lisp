@@ -77,23 +77,34 @@
           (t
            (concatenate 'string parent-path digits "/")))))
 
+(defun dbstat-clamped-nslots (buf bound)
+  "Return BUF's slot count clamped to the maximum slot array fitting in BOUND."
+  (let ((hdr asql.storage::+page-header-size+)
+        (slot-sz asql.storage::+slot-size+))
+    (if (< bound (+ hdr slot-sz))
+        0
+        (min (asql.storage::page-nslots buf)
+             (floor (- bound hdr) slot-sz)))))
+
 (defun dbstat-slotted-page-stats (buf)
   "Return (values NCELL PAYLOAD UNUSED MX-PAYLOAD) for slotted page BUF."
   (let* ((pgsize (dbstat-page-size))
+         (bound (min pgsize (length buf)))
          (hdr asql.storage::+page-header-size+)
          (slot-sz asql.storage::+slot-size+)
-         (nslots (asql.storage::page-nslots buf))
+         (nslots (dbstat-clamped-nslots buf bound))
          (ncell 0)
          (payload 0)
          (mx-payload 0))
     (dotimes (i nslots)
-      (let ((len (asql.storage::page-slot-length buf i)))
-        (when (> len 0)
+      (let ((off (asql.storage::page-slot-offset buf i))
+            (len (asql.storage::page-slot-length buf i)))
+        (when (and (> len 0) (>= off 0) (<= (+ off len) bound))
           (incf ncell)
           (incf payload len)
           (when (> len mx-payload)
             (setq mx-payload len)))))
-    (let ((unused (max 0 (- pgsize hdr (* nslots slot-sz) payload))))
+    (let ((unused (max 0 (- bound hdr (* nslots slot-sz) payload))))
       (values ncell payload unused mx-payload))))
 
 (defun dbstat-catalog-payload-len (buf has-next-p)
@@ -198,17 +209,19 @@
 
 (defun dbstat-btree-internal-children (buf page-count)
   "Extract child page ids from internal B+tree page BUF in left-to-right order."
-  (let ((children nil)
-        (leftmost (asql.storage::page-extra buf))
-        (nslots (asql.storage::page-nslots buf))
-        (pgsize (dbstat-page-size)))
+  (let* ((pgsize (dbstat-page-size))
+         (bound (min pgsize (length buf)))
+         (hdr asql.storage::+page-header-size+)
+         (children nil)
+         (leftmost (if (>= bound hdr) (asql.storage::page-extra buf) 0))
+         (nslots (dbstat-clamped-nslots buf bound)))
     (when (dbstat-valid-pid-p leftmost page-count)
       (push leftmost children))
     (dotimes (i nslots)
       (let ((len (asql.storage::page-slot-length buf i))
             (off (asql.storage::page-slot-offset buf i)))
         ;; Internal cell layout: [u16le key-len][key octets][u32le child]
-        (when (and (>= len 6) (>= off 0) (<= (+ off len) pgsize))
+        (when (and (>= len 6) (>= off 0) (<= (+ off len) bound))
           (let ((kl (u16le-ref buf off)))
             (when (<= (+ 2 kl 4) len)
               (let ((child (u32le-ref buf (+ off 2 kl))))
@@ -350,7 +363,7 @@ Calls NEXT-PID-FN to allocate each sequential logical page number."
                      (push klen lens))))))))))
     (dbstat-logical-pack-rows name (nreverse lens) next-pid-fn file-backed-p)))
 
-(defun dbstat-logical-schema-row (db next-pid-fn)
+(defun dbstat-logical-schema-row (db next-pid-fn &optional file-backed-p)
   "Compute one logical `sqlite_schema' dbstat row for an in-memory DB."
   (let* ((pgsize (dbstat-page-size))
          (hdr asql.storage::+page-header-size+)
@@ -382,7 +395,8 @@ Calls NEXT-PID-FN to allocate each sequential logical page number."
            (unused (max 0 (- pgsize hdr (* ncell slot-sz) payload))))
       (dbstat-make-row "sqlite_schema" "/" pid "leaf"
                        ncell payload unused mx
-                       (* (1- pid) pgsize) pgsize))))
+                       (if file-backed-p (* pid pgsize) (* (1- pid) pgsize))
+                       pgsize))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Aggregate mode (dbstat(schema, TRUE))
@@ -453,7 +467,7 @@ per object matching SQLite 3.53.1's `dbstat(schema, TRUE)'."
         (if (and file-backed-p
                  (dbstat-valid-pid-p (asql.storage::pg-catalog-root pager) page-count))
             (setq rows (nconc rows (dbstat-catalog-rows pager db)))
-            (setq rows (nconc rows (list (dbstat-logical-schema-row db #'alloc-logical-pid)))))
+            (setq rows (nconc rows (list (dbstat-logical-schema-row db #'alloc-logical-pid file-backed-p)))))
         ;; 2. tables (ascending name order)
         (dolist (tname (dbstat-sorted-keys tables))
           (let* ((tbl (gethash tname tables))
