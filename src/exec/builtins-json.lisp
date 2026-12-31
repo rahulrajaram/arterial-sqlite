@@ -560,7 +560,10 @@ arguments propagate to NULL before any parsing."
 
 (defun fn-json-valid (args)
   (let ((n (length args)))
-    (unless (or (= n 1) (= n 2)) (wrong-arg-count "json_valid"))
+    (unless (= n 1)
+      (if (= n 2)
+          (error 'sql-unsupported-error :message "json_valid() flags argument is not supported")
+          (wrong-arg-count "json_valid")))
     (if (sql-null-p (first args))
         +sql-null+
         (handler-case
@@ -573,9 +576,11 @@ arguments propagate to NULL before any parsing."
       +sql-null+
       (let* ((s (sql-to-text (first args)))
              (p (make-jparse :src s :pos 0 :len (length s))))
+        (jp-skip-ws p)
+        (when (>= (jparse-pos p) (jparse-len p))
+          (return-from fn-json-error-position 1))
         (handler-case
             (progn
-              (jp-skip-ws p)
               (jp-parse-value p 0)
               (jp-skip-ws p)
               (if (< (jparse-pos p) (jparse-len p))
@@ -646,7 +651,10 @@ arguments propagate to NULL before any parsing."
 (defun %json-mutate (node steps mode val)
   "Apply MODE (:set, :insert, :replace, :remove) at STEPS on NODE."
   (when (null steps)
-    (return-from %json-mutate (if (eq mode :replace) val (if (eq mode :set) val node))))
+    (return-from %json-mutate
+      (cond ((eq mode :remove) nil)
+            ((or (eq mode :replace) (eq mode :set)) val)
+            (t node))))
   (let ((st (first steps))
         (rest-steps (rest steps)))
     (cond
@@ -672,7 +680,18 @@ arguments propagate to NULL before any parsing."
            (hit
             (setf (cdr hit) (%json-mutate (cdr hit) rest-steps mode val))
             node)
+           ((and (or (eq mode :set) (eq mode :insert))
+                 (eq (car (first rest-steps)) :key))
+            (let ((child (%json-mutate (make-jnode :kind :object :items nil)
+                                       rest-steps mode val)))
+              (make-jnode :kind :object
+                          :items (append items (list (cons key child))))))
            (t node))))
+      ((and (eq (car st) :count) (eq (jnode-kind node) :array) (null rest-steps))
+       (if (or (eq mode :set) (eq mode :insert))
+           (make-jnode :kind :array
+                       :items (append (jnode-items node) (list val)))
+           node))
       ((and (or (eq (car st) :index) (eq (car st) :last))
             (eq (jnode-kind node) :array))
        (let* ((items (jnode-items node))
@@ -720,8 +739,11 @@ arguments propagate to NULL before any parsing."
   (when (sql-null-p (first args)) (return-from fn-json-remove +sql-null+))
   (let ((root (json-parse-document (sql-to-text (first args)))))
     (dolist (p (rest args))
-      (unless (sql-null-p p)
-        (setq root (%json-mutate root (jp-parse-path (sql-to-text p)) :remove nil))))
+      (when (sql-null-p p)
+        (return-from fn-json-remove +sql-null+))
+      (setq root (%json-mutate root (jp-parse-path (sql-to-text p)) :remove nil))
+      (when (null root)
+        (return-from fn-json-remove +sql-null+)))
     (%json-render root)))
 
 (defun %json-merge-patch (target patch)

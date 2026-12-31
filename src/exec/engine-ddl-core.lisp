@@ -1068,7 +1068,7 @@
           (unless keys
             (setq plan (when on (analyze-join-on on groups (combined-group-offsets groups) lwidth))
                   keys (car plan) residual (cadr plan)))
-          (setq rows (if keys
+          (setq rows (if (and keys (not (nocase-join-p on using db)))
                          (hash-join-rows lrows rrows keys residual groups outers db params
                                          jtype lwidth rwidth)
                          (nested-loop-join lrows rrows on groups outers db params
