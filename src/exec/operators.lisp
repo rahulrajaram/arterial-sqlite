@@ -1525,9 +1525,13 @@ has no usable sorted index (the caller then falls back to a sequential scan)."
         (values colidx (between-expr-low c) (between-expr-high c))))))
 
 (defun index-lookup-rows (db tbl alias where params)
-  "Rows of TBL worth testing against WHERE (values ROWS T), or (values NIL NIL)."
-  (let ((cnames (table-col-name-vec tbl)))
-    (dolist (c (conjuncts where) (values nil nil))
+  "Rows of TBL worth testing against WHERE (values ROWS T), or (values NIL NIL).
+Combines all single-column range bounds (e.g. `k >= lo AND k < hi') into a
+single [start, end) binary search on the sorted bucket vector."
+  (let ((cnames (table-col-name-vec tbl))
+        (bounds (make-hash-table :test 'eql))
+        (bound-cols nil))
+    (dolist (c (conjuncts where))
       ;; --- one comparison against a constant -------------------------------
       (when (binary-expr-p c)
         (let ((hit (index-cmp-hit c cnames alias)))
@@ -1537,15 +1541,33 @@ has no usable sorted index (the caller then falls back to a sequential scan)."
                               "BINARY"))
             (let ((v (index-const-value (third hit) db params)))
               ;; a constant that cannot be evaluated here falls back to the scan
-              (when (eq v :asql-index-bail)
-                (return-from index-lookup-rows (values nil nil)))
-              (if (eq (second hit) :eq)
-                  (return-from index-lookup-rows
-                    (values (index-eq-rows tbl (first hit) v) t))
-                  (multiple-value-bind (rows found)
-                      (index-range-rows tbl (first hit) (second hit) v)
-                    (when found
-                      (return-from index-lookup-rows (values rows t)))))))))
+              (unless (eq v :asql-index-bail)
+                (let ((colidx (first hit))
+                      (op (second hit)))
+                  (if (eq op :eq)
+                      (return-from index-lookup-rows
+                        (values (index-eq-rows tbl colidx v) t))
+                      (let ((entry (gethash colidx bounds)))
+                        (unless entry
+                          (setq entry (list nil nil nil nil))
+                          (setf (gethash colidx bounds) entry)
+                          (push colidx bound-cols))
+                        ;; entry = (lo-val lo-strict hi-val hi-strict)
+                        (cond
+                          ((or (eq op :gt) (eq op :ge))
+                           (let ((strict (eq op :gt)))
+                             (when (or (null (first entry))
+                                       (let ((cmp (sql-value-compare v (first entry))))
+                                         (or (> cmp 0) (and (= cmp 0) strict (not (second entry))))))
+                               (setf (first entry) v
+                                     (second entry) strict))))
+                          ((or (eq op :lt) (eq op :le))
+                           (let ((strict (eq op :lt)))
+                             (when (or (null (third entry))
+                                       (let ((cmp (sql-value-compare v (third entry))))
+                                         (or (< cmp 0) (and (= cmp 0) strict (not (fourth entry))))))
+                               (setf (third entry) v
+                                     (fourth entry) strict)))))))))))))
       ;; --- col BETWEEN low AND high ----------------------------------------
       (when (between-expr-p c)
         (multiple-value-bind (colidx lo hi) (index-between-hit c cnames alias)
@@ -1567,7 +1589,26 @@ has no usable sorted index (the caller then falls back to a sequential scan)."
                                  sv
                                  (sorted-bucket-lower sv lv nil)
                                  (sorted-bucket-upper sv hv nil))
-                                t))))))))))))
+                                t))))))))))
+    ;; Pick the tightest bounded column (prefer two-sided bounds).
+    (let ((best-col nil) (best-entry nil) (best-span most-positive-fixnum))
+      (dolist (colidx bound-cols)
+        (let* ((entry (gethash colidx bounds))
+               (lo (first entry)) (lo-s (second entry))
+               (hi (third entry)) (hi-s (fourth entry))
+               (sv (table-col-sorted tbl colidx)))
+          (when sv
+            (let* ((n (length sv))
+                   (start (if lo (sorted-bucket-lower sv lo lo-s) 0))
+                   (end (if hi (sorted-bucket-upper sv hi hi-s) n))
+                   (span (max 0 (- end start))))
+              (when (or (null best-col) (< span best-span))
+                (setq best-col colidx
+                      best-entry (list sv start end)
+                      best-span span))))))
+      (if best-col
+          (values (sorted-bucket-rows (first best-entry) (second best-entry) (third best-entry)) t)
+          (values nil nil)))))
 
 (defun index-source (db ref where params)
   "An RSOURCE reading single-table REF through the value index, or NIL."

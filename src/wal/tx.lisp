@@ -100,12 +100,13 @@ record, fsyncs nothing and writes no page."
          (changed (and pager (asql.storage::pager-changed-pages pager))))
     (when changed
       (when wal
-        ;; 1. write-ahead: describe the change before touching the data file
-        (wal-append wal :begin txid)
-        (dolist (c changed)
-          (wal-append wal :page-before txid :page-id (first c) :payload (second c))
-          (wal-append wal :page-after txid :page-id (first c) :payload (third c)))
-        (wal-append wal :commit txid)
+        ;; 1. write-ahead: frame the whole transaction in one coalesced pwrite
+        (let ((batch (list (list :begin txid 0 nil))))
+          (dolist (c changed)
+            (push (list :page-before txid (first c) (second c)) batch)
+            (push (list :page-after txid (first c) (third c)) batch))
+          (push (list :commit txid 0 nil) batch)
+          (wal-append-batch wal (nreverse batch)))
         ;; 2. durability point: fsync the log, then the commit is acknowledged
         (wal-sync wal)))
     ;; 3. deterministic fault hook: log durable, data pages still untouched

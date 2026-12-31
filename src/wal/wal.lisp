@@ -315,9 +315,52 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
   "The durability barrier: fsync everything appended so far."
   (when (and w (wal-file w))
     (wal-fsync-file (wal-file w))
-    (wal-fdatasync-file (wal-file w))
     (setf (wal-unsynced w) 0))
   t)
+
+(defun wal-append-batch (w specs)
+  "Frame a list of (RTYPE TX-ID PAGE-ID PAYLOAD) records into one contiguous
+buffer and emit a single pwrite, advancing LSN/pos/size/unsynced identically to
+calling WAL-APPEND for each record."
+  (when (null specs) (return-from wal-append-batch nil))
+  (let ((total-bytes 0))
+    (dolist (sp specs)
+      (let ((plen (if (fourth sp) (length (fourth sp)) 0)))
+        (when (> plen +wal-max-payload+)
+          (error 'sql-unsupported-error
+                 :message (format nil "WAL payload of ~D octets exceeds the frame limit" plen)))
+        (incf total-bytes (+ +wal-header-size+ plen +wal-crc-size+))))
+    (let ((buf (make-octet-vec total-bytes))
+          (off 0)
+          (lsn (wal-lsn w)))
+      (dolist (sp specs)
+        (let* ((rtype (first sp))
+               (tx-id (second sp))
+               (page-id (or (third sp) 0))
+               (payload (fourth sp))
+               (plen (if payload (length payload) 0))
+               (crc-off (+ off +wal-header-size+ plen)))
+          (setf (aref buf (+ off +wal-off-magic+ 0)) (char-code #\A)
+                (aref buf (+ off +wal-off-magic+ 1)) (char-code #\W)
+                (aref buf (+ off +wal-off-magic+ 2)) (char-code #\A)
+                (aref buf (+ off +wal-off-magic+ 3)) (char-code #\L)
+                (aref buf (+ off +wal-off-version+)) +wal-version+)
+          (u64le-set buf (+ off +wal-off-lsn+) lsn)
+          (u64le-set buf (+ off +wal-off-txid+) tx-id)
+          (setf (aref buf (+ off +wal-off-type+)) (wal-type-code rtype))
+          (u32le-set buf (+ off +wal-off-page+) page-id)
+          (u32le-set buf (+ off +wal-off-len+) plen)
+          (when (> plen 0)
+            (replace buf payload :start1 (+ off +wal-header-size+) :end2 plen))
+          (u32le-set buf crc-off (crc32 buf off crc-off))
+          (incf off (+ +wal-header-size+ plen +wal-crc-size+))
+          (incf lsn)))
+      (wal-write-file (wal-file w) buf (wal-pos w) total-bytes)
+      (incf (wal-pos w) total-bytes)
+      (setf (wal-size w) (max (wal-size w) (wal-pos w)))
+      (incf (wal-unsynced w) total-bytes)
+      (setf (wal-lsn w) lsn)
+      lsn)))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Checkpoint + recovery
