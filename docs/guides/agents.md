@@ -15,6 +15,7 @@ arterial-sql exposes deterministic exit codes, environment-driven execution mode
 
 Set `ASQL_MODE` to select the entry point behavior:
 
+- `shell`: open an interactive SQL REPL with dot commands (`.help`, `.tables`, `.schema`, `.quit`).
 - `eval`: execute `ASQL_SQL` once and print formatted results.
 - `batch`: execute newline- or semicolon-separated statements from stdin or `ASQL_SQL_FILE`.
 - `slt`: run the line-oriented `sqllogictest` protocol over stdin/stdout.

@@ -85,6 +85,7 @@
 
 ## 5. Exit Codes & CLI Output Contract
 
+- `ASQL_MODE=shell`: interactive SQL REPL (`arterial-sql> ` prompt, `          ...> ` continuation prompt for multi-line statements terminated by `;`), pipe-delimited row output, dot commands (`.help`, `.tables`, `.schema`, `.quit`, `.exit`), and non-fatal SQL error reporting on stderr keeping the session open until EOF or `.quit`/`.exit`.
 - `ASQL_MODE=eval`: executes `ASQL_SQL` (or stdin) and prints rows tab-separated (`\N` for `NULL`, `0x...` hex for `BLOB`), or `ERROR: ...` on stderr with exit `1`/`2`/`3`.
 - `ASQL_MODE=slt`: persistent interactive protocol reading framed requests on stdin and responding on stdout for fast `sqllogictest` execution (or one-shot mode).
 - `ASQL_MODE=server`: binds `ASQL_HOST:ASQL_PORT`, prints `READY <port>\n` (flushed) to stdout once listeners are bound, serves pgwire v3 until signal.
