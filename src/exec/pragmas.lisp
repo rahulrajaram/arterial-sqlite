@@ -229,6 +229,385 @@ PRIMARY KEY constraints, as (NAME UNIQUE ORIGIN) lists in report order."
                       :command-p nil
                       :tag "PRAGMA")))
 
+(defconstant +pragma-max-page-count+ 4294967294
+  "Maximum page count reported by SQLite 3.53.1 PRAGMA max_page_count.")
+
+(defvar *pragma-temp-store* (make-hash-table :test 'eq)
+  "Per-connection PRAGMA temp_store setting (0=DEFAULT, 2=MEMORY).
+Stored separately from ASQL-DB-SETTINGS so SHOW/RESET ALL cannot disturb it.")
+
+(defun pragma-clear-db-state (db)
+  "Drop per-connection extended PRAGMA state for DB."
+  (remhash db *pragma-temp-store*)
+  (values))
+
+(export 'pragma-clear-db-state)
+
+(defun pragma-reject-unsupported-bool (name value supported-val)
+  "Validate boolean PRAGMA VALUE; accept SUPPORTED-VAL as command-only and
+refuse the opposite value with SQLSTATE 0A000."
+  (let ((on (pragma-boolean value name)))
+    (unless (eq on supported-val)
+      (error 'sql-unsupported-error
+             :message (format nil "PRAGMA ~A=~A is not supported"
+                              name (if on "ON" "OFF"))))
+    (make-exec-result :command-p t :tag "PRAGMA")))
+
+(defun exec-pragma-encoding (db schema value)
+  "PRAGMA [schema.]encoding [= name]: only UTF-8 is supported."
+  (pragma-resolve-schema db schema)
+  (if value
+      (let ((enc (string-downcase (string-trim-ws value))))
+        (cond
+          ((string= enc "utf-8")
+           (make-exec-result :command-p t :tag "PRAGMA"))
+          ((member enc '("utf-16" "utf-16le" "utf-16be") :test #'string=)
+           (error 'sql-unsupported-error
+                  :message (format nil "only encoding=UTF-8 is supported (got ~A)" value)))
+          (t
+           (error 'sql-runtime-error :code "22023"
+                  :message (format nil "unsupported encoding: ~A" value)))))
+      (make-exec-result :columns '("encoding")
+                        :rows '(("UTF-8"))
+                        :command-p nil :tag "PRAGMA")))
+
+(defun pragma-freelist-count (pager)
+  "Walk PAGER's free-list chain and return the number of free pages.
+Guards against cycles and unpins every frame cleanly."
+  (if (null pager)
+      0
+      (let ((pid (asql.storage::pg-free-head pager))
+            (n-pages (asql.storage::pager-page-count pager))
+            (seen (make-hash-table :test 'eql))
+            (count 0))
+        (do ()
+            ((or (<= pid 0) (>= pid n-pages) (gethash pid seen)) count)
+          (setf (gethash pid seen) t)
+          (incf count)
+          (let ((f (asql.storage::pager-pin-frame pager pid)))
+            (unwind-protect
+                 (setq pid (asql.storage::u32le-ref (asql.storage::bframe-data f) 0))
+              (asql.storage::pager-unpin-frame pager f)))))))
+
+(defun exec-pragma-freelist-count (db schema)
+  "PRAGMA [schema.]freelist_count: number of unused pages in the database."
+  (let* ((sc (pragma-resolve-schema db schema))
+         (cnt (if (null sc)
+                  (pragma-freelist-count (asql-db-pager db))
+                  0)))
+    (make-exec-result :columns '("freelist_count")
+                      :rows (list (list cnt))
+                      :command-p nil :tag "PRAGMA")))
+
+(defun pragma-parent-key-ok-in-schema-p (ih ptbl pos)
+  "True when PTBL column POS is a valid FK parent key in index hash IH:
+column PK/UNIQUE flag, or a non-partial single-column UNIQUE index in IH.
+Never falls back to MAIN's index hash when checking TEMP or attached schemas."
+  (let ((c (aref (asql-table-columns ptbl) pos)))
+    (or (colinfo-primary-key c)
+        (colinfo-unique c)
+        (when ih
+          (let ((cname (colinfo-name c))
+                (tname (asql-table-name ptbl))
+                (found nil))
+            (maphash (lambda (k ix)
+                       (declare (ignore k))
+                       (when (and (asql-index-unique ix)
+                                  (null (asql-index-predicate ix))
+                                  (string= (asql-index-table ix) tname)
+                                  (equal (asql-index-columns ix) (list cname)))
+                         (setq found t)))
+                     ih)
+            found)))))
+
+(defun pragma-fk-find-parent (db sc th pname)
+  "Find parent table PNAME strictly inside schema SC (hash TH)."
+  (cond
+    ((eq sc :temp)
+     (and th (gethash pname th)))
+    (sc
+     (or (and th (gethash pname th))
+         (when (and th (not (position #\. pname)))
+           (gethash (concatenate 'string (attached-schema-name sc) "." pname) th))))
+    (t
+     (find-table db pname))))
+
+(defun pragma-fk-parent-col (ptbl fk)
+  "Parent column name for FK-DEF FK on PTBL (defaults to parent's first PK)."
+  (let ((pcols (asql.sql::fk-def-cols fk)))
+    (if pcols
+        (first pcols)
+        (let* ((pcs (asql-table-columns ptbl))
+               (n (length pcs))
+               (name nil))
+          (dotimes (i n name)
+            (when (and (null name) (colinfo-primary-key (aref pcs i)))
+              (setq name (colinfo-name (aref pcs i)))))))))
+
+(defun pragma-table-ipk-index (tbl)
+  "Column index of TBL's single INTEGER PRIMARY KEY rowid alias, or NIL."
+  (let ((pk (pk-column-indices tbl)))
+    (when (and pk (= (length pk) 1)
+               (integer-primary-key-p (aref (asql-table-columns tbl) (first pk))))
+      (first pk))))
+
+(defun pragma-check-table-fks (db sc th ih tbl)
+  "Return reversed list of (table rowid parent fkid) violations for TBL."
+  (let* ((cols (asql-table-columns tbl))
+         (rows (asql-table-rows tbl))
+         (tname (base-table-name (asql-table-name tbl)))
+         (without-rowid (asql-table-without-rowid tbl))
+         (ipk-idx (and (not without-rowid) (pragma-table-ipk-index tbl)))
+         (out nil)
+         (fkid 0))
+    (dotimes (cidx (length cols))
+      (let ((c (aref cols cidx)))
+        (dolist (fk (colinfo-fks c))
+          (let* ((pname (asql.sql::fk-def-parent fk))
+                 (ptbl (pragma-fk-find-parent db sc th pname)))
+            (if (null ptbl)
+                ;; Missing parent table: every non-NULL child row violates FK
+                (let ((ridx 1))
+                  (dolist (r rows)
+                    (let ((v (aref r cidx)))
+                      (unless (sql-null-p v)
+                        (let ((rid (cond (without-rowid *sql-null*)
+                                         (ipk-idx (aref r ipk-idx))
+                                         (t ridx))))
+                          (push (list tname rid pname fkid) out))))
+                    (incf ridx)))
+                (let* ((pcol (pragma-fk-parent-col ptbl fk))
+                       (ppos (and pcol
+                                  (position pcol (table-col-names ptbl) :test #'string=))))
+                  (unless (and ppos (pragma-parent-key-ok-in-schema-p ih ptbl ppos))
+                    (fk-foreign-key-mismatch tname (base-table-name (asql-table-name ptbl))))
+                  (let ((buckets (table-col-buckets ptbl ppos))
+                        (pbname (base-table-name (asql-table-name ptbl)))
+                        (ridx 1))
+                    (dolist (r rows)
+                      (let ((v (aref r cidx)))
+                        (unless (sql-null-p v)
+                          (when (or (null buckets)
+                                    (not (nth-value 1 (gethash (sql-value-key v) buckets))))
+                            (let ((rid (cond (without-rowid *sql-null*)
+                                             (ipk-idx (aref r ipk-idx))
+                                             (t ridx))))
+                              (push (list tname rid pbname fkid) out)))))
+                      (incf ridx))))))
+          (incf fkid))))
+    out))
+
+(defun exec-pragma-foreign-key-check (db schema value)
+  "PRAGMA [schema.]foreign_key_check[(table)]: (table rowid parent fkid)."
+  (let* ((sc (pragma-resolve-schema db schema))
+         (eff-sc sc)
+         (eff-th (cond ((eq sc :temp) (db-temp-tables db))
+                       (sc (attached-schema-tables sc))
+                       (t (asql-db-tables db))))
+         (eff-ih (cond ((eq sc :temp) (db-temp-indexes db))
+                       (sc (attached-schema-indexes sc))
+                       (t (asql-db-indexes db))))
+         (tables nil)
+         (errs nil))
+    (if value
+        (let ((tbl (cond
+                     ((eq sc :temp) (and eff-th (gethash value eff-th)))
+                     (sc (let ((k (pragma-table-key db schema value)))
+                           (and eff-th k (or (gethash value eff-th) (gethash k eff-th)))))
+                     ;; Unqualified lookup lets TEMP shadow MAIN (matching SQLite 3.53.1);
+                     ;; explicit main.foreign_key_check(tbl) checks MAIN only.
+                     ((and (null schema) (gethash value (db-temp-tables db)))
+                      (setq eff-sc :temp
+                            eff-th (db-temp-tables db)
+                            eff-ih (db-temp-indexes db))
+                      (gethash value eff-th))
+                     (t (let ((k (pragma-table-key db schema value)))
+                          (and k (find-table db k)))))))
+          (unless tbl
+            (error 'sql-runtime-error :code "42P01"
+                   :message (format nil "no such table: ~A" value)))
+          (push tbl tables))
+        (when eff-th
+          (maphash (lambda (k v)
+                     (declare (ignore k))
+                     (push v tables))
+                   eff-th)
+          (setq tables (nreverse tables))))
+    (dolist (tbl tables)
+      (dolist (row (nreverse (pragma-check-table-fks db eff-sc eff-th eff-ih tbl)))
+        (push row errs)))
+    (make-exec-result :columns '("table" "rowid" "parent" "fkid")
+                      :rows (nreverse errs)
+                      :command-p nil :tag "PRAGMA")))
+
+(defun exec-pragma-locking-mode (db schema value)
+  "PRAGMA [schema.]locking_mode [= mode]: only NORMAL is supported."
+  (pragma-resolve-schema db schema)
+  (when value
+    (let ((m (string-downcase (string-trim-ws value))))
+      (cond
+        ((string= m "normal") nil)
+        ((string= m "exclusive")
+         (error 'sql-unsupported-error
+                :message "PRAGMA locking_mode=EXCLUSIVE is not supported"))
+        (t
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "invalid value for PRAGMA locking_mode: ~S" value))))))
+  (make-exec-result :columns '("locking_mode")
+                    :rows '(("normal"))
+                    :command-p nil :tag "PRAGMA"))
+
+(defun exec-pragma-max-page-count (db schema value)
+  "PRAGMA [schema.]max_page_count [= n]: always returns one row."
+  (pragma-resolve-schema db schema)
+  (when value
+    (let ((n (pragma-parse-int value "max_page_count")))
+      (cond
+        ((< n 0)
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "invalid value for PRAGMA max_page_count: ~S" value)))
+        ((or (= n 0) (>= n +pragma-max-page-count+)) nil)
+        (t
+         (error 'sql-unsupported-error
+                :message "PRAGMA max_page_count limit enforcement is not supported by this pager")))))
+  (make-exec-result :columns '("max_page_count")
+                    :rows (list (list +pragma-max-page-count+))
+                    :command-p nil :tag "PRAGMA"))
+
+(defun exec-pragma-temp-store (db schema value)
+  "PRAGMA [schema.]temp_store [= DEFAULT|FILE|MEMORY]: temp tables are in memory."
+  (pragma-resolve-schema db schema)
+  (if value
+      (let ((m (string-downcase (string-trim-ws value))))
+        (cond
+          ((member m '("0" "default") :test #'string=)
+           (setf (gethash db *pragma-temp-store*) 0)
+           (make-exec-result :command-p t :tag "PRAGMA"))
+          ((member m '("2" "memory") :test #'string=)
+           (setf (gethash db *pragma-temp-store*) 2)
+           (make-exec-result :command-p t :tag "PRAGMA"))
+          ((member m '("1" "file") :test #'string=)
+           (error 'sql-unsupported-error
+                  :message "PRAGMA temp_store=FILE is not supported; temporary tables are stored in memory"))
+          (t
+           (error 'sql-runtime-error :code "22023"
+                  :message (format nil "invalid value for PRAGMA temp_store: ~S" value)))))
+      (make-exec-result :columns '("temp_store")
+                        :rows (list (list (or (gethash db *pragma-temp-store*) 0)))
+                        :command-p nil :tag "PRAGMA")))
+
+(defun exec-pragma-wal-checkpoint (db schema value)
+  "PRAGMA [schema.]wal_checkpoint[(PASSIVE|FULL|RESTART|TRUNCATE)].
+Returns (busy log checkpointed); (0 -1 -1) when database is not in WAL mode."
+  (let* ((sc (pragma-resolve-schema db schema))
+         (mode (if value (string-downcase (string-trim-ws value)) "passive"))
+         (pager (and (null sc) (asql-db-pager db)))
+         (wal (and (null sc) (asql-db-wal db))))
+    (unless (member mode '("passive" "full" "restart" "truncate") :test #'string=)
+      (error 'sql-runtime-error :code "22023"
+             :message (format nil "unknown wal_checkpoint mode: ~A" value)))
+    (if (or (null pager) (null wal))
+        (make-exec-result :columns '("busy" "log" "checkpointed")
+                          :rows '((0 -1 -1))
+                          :command-p nil :tag "PRAGMA")
+        (progn
+          (when (asql-db-tx-active db)
+            (error 'sql-runtime-error :code "55P03"
+                   :message "cannot checkpoint WAL while a transaction is active"))
+          (let ((lf (and (null (asql-db-shared db)) (asql-db-lock-file db)))
+                (locked nil)
+                (n-ckpt 0)
+                (did-reset nil))
+            (unwind-protect
+                 (progn
+                   (when lf
+                     (db-acquire-lock db)
+                     (setq locked t)
+                     (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+                       (declare (ignore pid))
+                       (when (/= g (asql-db-lock-gen db))
+                         (db-reload-from-disk db)
+                         (setq pager (asql-db-pager db)
+                               wal (asql-db-wal db)))))
+                   (let* ((pending (asql.storage::pager-all-pending-pages pager))
+                          (n-pages (asql.storage::pager-page-count pager)))
+                     (setq n-ckpt 0)
+                     (dolist (pg pending)
+                       (when (and (>= (car pg) 0) (< (car pg) n-pages))
+                         (incf n-ckpt)))
+                     (when pending
+                       (asql.wal::wal-sync wal)
+                       (asql.wal::wal-checkpoint wal pager)))
+                   (when (and (member mode '("truncate" "restart") :test #'string=)
+                              (> (asql.wal::wal-pos wal) 0))
+                     (asql.wal::wal-reset wal)
+                     (setq did-reset t))
+                   (when (and locked (or (> n-ckpt 0) did-reset))
+                     (multiple-value-bind (g pid) (db-read-lock-stamp lf)
+                       (declare (ignore pid))
+                       (let ((ng (1+ g)))
+                         (db-write-lock-stamp lf ng (asql.storage::os-getpid))
+                         (setf (asql-db-lock-gen db) ng)))))
+              (when locked (db-release-lock db)))
+            (if (string= mode "truncate")
+                (make-exec-result :columns '("busy" "log" "checkpointed")
+                                  :rows '((0 0 0))
+                                  :command-p nil :tag "PRAGMA")
+                (make-exec-result :columns '("busy" "log" "checkpointed")
+                                  :rows (list (list 0 n-ckpt n-ckpt))
+                                  :command-p nil :tag "PRAGMA")))))))
+
+(defun exec-pragma-secure-delete (db schema value)
+  "PRAGMA [schema.]secure_delete [= 0|1|FAST|ON|OFF]: only OFF/0 is supported."
+  (pragma-resolve-schema db schema)
+  (when value
+    (let ((sv (string-downcase (string-trim-ws value))))
+      (cond
+        ((member sv '("0" "off" "false" "no") :test #'string=) nil)
+        ((member sv '("1" "on" "true" "yes" "2" "fast") :test #'string=)
+         (error 'sql-unsupported-error
+                :message (format nil "PRAGMA secure_delete=~A is not supported by this pager" value)))
+        (t
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "invalid value for PRAGMA secure_delete: ~S" value))))))
+  (make-exec-result :columns '("secure_delete")
+                    :rows '((0))
+                    :command-p nil :tag "PRAGMA"))
+
+(defun exec-pragma-auto-vacuum (db schema value)
+  "PRAGMA [schema.]auto_vacuum [= NONE|FULL|INCREMENTAL]: only NONE/0 is supported."
+  (pragma-resolve-schema db schema)
+  (if value
+      (let ((av (string-downcase (string-trim-ws value))))
+        (cond
+          ((member av '("0" "none") :test #'string=)
+           (make-exec-result :command-p t :tag "PRAGMA"))
+          ((member av '("1" "full" "2" "incremental") :test #'string=)
+           (error 'sql-unsupported-error
+                  :message (format nil "PRAGMA auto_vacuum=~A is not supported by this pager" value)))
+          (t
+           (error 'sql-runtime-error :code "22023"
+                  :message (format nil "invalid value for PRAGMA auto_vacuum: ~S" value)))))
+      (make-exec-result :columns '("auto_vacuum")
+                        :rows '((0))
+                        :command-p nil :tag "PRAGMA")))
+
+(defun exec-pragma-mmap-size (db schema value)
+  "PRAGMA [schema.]mmap_size [= n]: 0 rows on :memory:/temp/aux, 0 on file DB."
+  (let ((sc (pragma-resolve-schema db schema)))
+    (when value
+      (let ((n (pragma-parse-int value "mmap_size")))
+        (when (< n 0)
+          (error 'sql-runtime-error :code "22023"
+                 :message (format nil "invalid value for PRAGMA mmap_size: ~S" value)))))
+    (if (or sc (null (asql-db-pager db)))
+        (make-exec-result :columns '("mmap_size")
+                          :rows nil
+                          :command-p nil :tag "PRAGMA")
+        (make-exec-result :columns '("mmap_size")
+                          :rows '((0))
+                          :command-p nil :tag "PRAGMA"))))
+
 (defun exec-pragma (db stmt)
   "PRAGMA name = value sets, PRAGMA name returns one row.  Only the pragmas this
 engine can honour are accepted; anything else is refused loudly."
@@ -444,12 +823,52 @@ engine can honour are accepted; anything else is refused loudly."
                                  (:set-default "SET DEFAULT")
                                  (t "NO ACTION"))))
                        (push (list id 0 (asql.sql::fk-def-parent fk) (colinfo-name c)
-                                   (or (first (asql.sql::fk-def-cols fk)) :null)
+                                   (or (first (asql.sql::fk-def-cols fk)) *sql-null*)
                                    "NO ACTION" od "NONE")
                              rows)
                        (incf id)))))))
            (make-exec-result :columns '("id" "seq" "table" "from" "to" "on_update" "on_delete" "match")
                              :rows (nreverse rows) :command-p nil :tag "PRAGMA")))
+        ((string= name "encoding") (exec-pragma-encoding db schema value))
+        ((string= name "foreign_key_check") (exec-pragma-foreign-key-check db schema value))
+        ((string= name "freelist_count") (exec-pragma-freelist-count db schema))
+        ((string= name "legacy_alter_table")
+         (pragma-resolve-schema db schema)
+         (if value
+             (pragma-reject-unsupported-bool name value nil)
+             (make-exec-result :columns '("legacy_alter_table")
+                               :rows '((0)) :command-p nil :tag "PRAGMA")))
+        ((string= name "locking_mode") (exec-pragma-locking-mode db schema value))
+        ((string= name "max_page_count") (exec-pragma-max-page-count db schema value))
+        ((string= name "temp_store") (exec-pragma-temp-store db schema value))
+        ((string= name "wal_checkpoint") (exec-pragma-wal-checkpoint db schema value))
+        ((string= name "secure_delete") (exec-pragma-secure-delete db schema value))
+        ((string= name "auto_vacuum") (exec-pragma-auto-vacuum db schema value))
+        ((string= name "mmap_size") (exec-pragma-mmap-size db schema value))
+        ((string= name "reverse_unordered_selects")
+         (pragma-resolve-schema db schema)
+         (if value
+             (pragma-reject-unsupported-bool name value nil)
+             (make-exec-result :columns '("reverse_unordered_selects")
+                               :rows '((0)) :command-p nil :tag "PRAGMA")))
+        ((string= name "ignore_check_constraints")
+         (pragma-resolve-schema db schema)
+         (if value
+             (pragma-reject-unsupported-bool name value nil)
+             (make-exec-result :columns '("ignore_check_constraints")
+                               :rows '((0)) :command-p nil :tag "PRAGMA")))
+        ((string= name "trusted_schema")
+         (pragma-resolve-schema db schema)
+         (if value
+             (pragma-reject-unsupported-bool name value t)
+             (make-exec-result :columns '("trusted_schema")
+                               :rows '((1)) :command-p nil :tag "PRAGMA")))
+        ((string= name "cell_size_check")
+         (pragma-resolve-schema db schema)
+         (if value
+             (pragma-reject-unsupported-bool name value nil)
+             (make-exec-result :columns '("cell_size_check")
+                               :rows '((0)) :command-p nil :tag "PRAGMA")))
         (t (error 'sql-unsupported-error
                   :message (format nil "PRAGMA ~A is not supported" name)))))))
 
