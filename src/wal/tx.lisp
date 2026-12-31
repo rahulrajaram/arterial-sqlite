@@ -4,14 +4,15 @@
 ;;; The manager owns the WAL transaction id, the page undo log and the savepoint
 ;;; marks of one database.  A commit performs the full write-ahead sequence:
 ;;;
-;;;   BEGIN(tx) -> PAGE_BEFORE/PAGE_AFTER per staged page -> COMMIT(tx)
-;;;   -> fsync WAL  (durability: the COMMIT is acknowledged here)
+;;;   BEGIN(tx) -> PAGE_AFTER per staged page -> COMMIT(tx)
+;;;   -> fdatasync WAL  (durability: the COMMIT is acknowledged here)
 ;;;   -> checkpoint the data file (wal-checkpoint) -> fsync data file
 ;;;
-;;; so a crash can always be repaired: committed pages are redone from the log,
-;;; and an interrupted transaction's before-images are undone in reverse LSN
-;;; order.  CL conditions/restarts integrate as ABORT-TRANSACTION (a rollback)
-;;; and ROLLBACK-TO-SAVEPOINT.
+;;; Because the pager stages every write until after the WAL is synced, the data
+;;; file is untouched for an uncommitted transaction, so recovery only needs to
+;;; redo committed PAGE_AFTER frames (and still honors any PAGE_BEFORE frames if
+;;; written externally).  CL conditions/restarts integrate as ABORT-TRANSACTION
+;;; (a rollback) and ROLLBACK-TO-SAVEPOINT.
 
 (define-condition tx-error (asql-error) ()
   (:default-initargs :code "25000"))
@@ -100,10 +101,12 @@ record, fsyncs nothing and writes no page."
          (changed (and pager (asql.storage::pager-changed-pages pager))))
     (when changed
       (when wal
-        ;; 1. write-ahead: frame the whole transaction in one coalesced pwrite
+        ;; 1. write-ahead: frame the whole transaction in one coalesced pwrite.
+        ;;    Only :page-after images are needed: staging keeps the data file
+        ;;    untouched until after wal-sync, so any torn batch lacking :commit
+        ;;    is ignored on recovery without undo frames.
         (let ((batch (list (list :begin txid 0 nil))))
           (dolist (c changed)
-            (push (list :page-before txid (first c) (second c)) batch)
             (push (list :page-after txid (first c) (third c)) batch))
           (push (list :commit txid 0 nil) batch)
           (wal-append-batch wal (nreverse batch)))
