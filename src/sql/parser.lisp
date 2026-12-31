@@ -246,6 +246,13 @@
          (make-exists-expr :query q :not-p nil)))
       ((kw-p tok "case") (parse-case))
       ((kw-p tok "cast") (parse-cast))
+      ;; CHAR(...) is a function call even though "char" is a reserved word
+      ;; for type names; only treat it as a call when immediately followed by
+      ;; "(" so CREATE TABLE t(c CHAR(10)) and CAST(x AS CHAR) keep using
+      ;; parse-type-name and a bare CHAR column reference stays a syntax error.
+      ((and (kw-p tok "char") (punct-p (peek 1) "("))
+       (next-tok)
+       (parse-func-call "char"))
       ((kw-p tok "null") (next-tok) (make-lit-expr :value :null))
       ((kw-p tok "true") (next-tok) (make-lit-expr :value 1))
       ((kw-p tok "false") (next-tok) (make-lit-expr :value 0))

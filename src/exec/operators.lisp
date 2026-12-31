@@ -134,11 +134,13 @@ holds COALESCE(left.c, right.c) as SQLite requires."
 (defun aggregate-func-node-p (e)
   "True when E is an aggregate function call node (not a scalar MIN/MAX)."
   (and (func-expr-p e)
-       (let ((nm (func-expr-name e))
+       (let ((nm (string-downcase (func-expr-name e)))
              (nargs (length (func-expr-args e))))
          (cond ((string= nm "count") (or (func-expr-star e) (= nargs 1)))
-               ((member nm '("sum" "avg" "total" "group_concat") :test #'string=)
+               ((member nm '("sum" "avg" "total") :test #'string=)
                 (= nargs 1))
+               ((string= nm "group_concat")
+                (or (= nargs 1) (= nargs 2)))
                ((member nm '("min" "max") :test #'string=) (= nargs 1))
                (t nil)))))
 
@@ -158,9 +160,12 @@ holds COALESCE(left.c, right.c) as SQLite requires."
 
 (defun compute-aggregate (node rows groups db params outers)
   "Evaluate aggregate call NODE over the group's ROWS."
-  (let ((nm (func-expr-name node))
+  (let ((nm (string-downcase (func-expr-name node)))
         (distinct (func-expr-distinct node))
         (star (func-expr-star node)))
+    (when (and distinct (/= (length (func-expr-args node)) 1))
+      (error 'sql-runtime-error
+             :message "DISTINCT aggregates must have exactly one argument"))
     (cond
       ((string= nm "count")
        (if star
@@ -180,12 +185,11 @@ holds COALESCE(left.c, right.c) as SQLite requires."
                            (incf cnt)))
                        (incf cnt)))))
              cnt)))
-      ((or (string= nm "sum") (string= nm "avg") (string= nm "total")
-           (string= nm "group_concat"))
+      ((string= nm "group_concat")
        (let ((arg (first (func-expr-args node)))
-             (total +sql-null+)
+             (sep-expr (second (func-expr-args node)))
              (cnt 0)
-             (texts nil)
+             (parts nil)
              (seen (make-hash-table :test 'equal)))
          (dolist (r rows)
            (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
@@ -195,15 +199,37 @@ holds COALESCE(left.c, right.c) as SQLite requires."
                (let ((k (sql-value-key v)))
                  (when (or (not distinct) (not (nth-value 1 (gethash k seen))))
                    (when distinct (setf (gethash k seen) t))
-                   (if (string= nm "group_concat")
-                       (push (sql-to-text v) texts)
-                       (setq total (if (sql-null-p total)
-                                       v
-                                       (sql-arith :add total v))))
+                   ;; The separator is evaluated in the same per-row context as
+                   ;; the value; a NULL separator contributes no text.
+                   (when (> cnt 0)
+                     (if sep-expr
+                         (let ((sv (eval-expr sep-expr ec)))
+                           (unless (sql-null-p sv)
+                             (push (sql-to-text sv) parts)))
+                         (push "," parts)))
+                   (push (sql-to-text v) parts)
                    (incf cnt))))))
-         (cond ((string= nm "group_concat")
-                (if (= cnt 0) +sql-null+ (apply-join (nreverse texts))))
-               ((string= nm "total") (if (= cnt 0) 0.0d0 (sql-to-float total)))
+         (if (= cnt 0)
+             +sql-null+
+             (apply #'concatenate 'string (nreverse parts)))))
+      ((or (string= nm "sum") (string= nm "avg") (string= nm "total"))
+       (let ((arg (first (func-expr-args node)))
+             (total +sql-null+)
+             (cnt 0)
+             (seen (make-hash-table :test 'equal)))
+         (dolist (r rows)
+           (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                                 :db db :params params))
+                  (v (eval-expr arg ec)))
+             (unless (sql-null-p v)
+               (let ((k (sql-value-key v)))
+                 (when (or (not distinct) (not (nth-value 1 (gethash k seen))))
+                   (when distinct (setf (gethash k seen) t))
+                   (setq total (if (sql-null-p total)
+                                   v
+                                   (sql-arith :add total v)))
+                   (incf cnt))))))
+         (cond ((string= nm "total") (if (= cnt 0) 0.0d0 (sql-to-float total)))
                ((string= nm "avg")
                 (if (= cnt 0)
                     +sql-null+
@@ -234,10 +260,314 @@ holds COALESCE(left.c, right.c) as SQLite requires."
           (setq out (concatenate 'string out "," p))))))
 
 ;;;; ---------------------------------------------------------------------------
+;;;; Helpers for the core built-in scalar functions
+;;;; ---------------------------------------------------------------------------
+
+(defun wrong-arg-count (name)
+  "Signal the standard wrong-arity runtime error for function NAME."
+  (error 'sql-runtime-error
+         :message (format nil "wrong number of arguments to function ~A()"
+                          (string-downcase name))))
+
+(defun require-exact-args (name args n)
+  (unless (= (length args) n) (wrong-arg-count name)))
+
+(defun require-min-args (name args n)
+  (when (< (length args) n) (wrong-arg-count name)))
+
+(defun finite-double-p (x)
+  "True when X is a float that is neither NaN nor an infinity."
+  (and (floatp x)
+       (/= #x7ff (logand (ash (double-to-u64-bits (float x 1.0d0)) -52) #x7ff))))
+
+(defun strict-string-number (s)
+  "Parse S as a complete numeric literal (optional surrounding whitespace,
+optional sign, digits/fraction/exponent).  Returns a DOUBLE-FLOAT, or NIL when
+the whole string is not numeric -- unlike PARSE-NUMERIC-PREFIX this rejects
+trailing junk such as \"2.5abc\"."
+  (let* ((n (length s))
+         (i 0)
+         (j n))
+    (do () ((or (>= i j) (not (sql-ws-p (char s i))))) (incf i))
+    (do () ((or (<= j i) (not (sql-ws-p (char s (1- j)))))) (decf j))
+    (when (>= i j) (return-from strict-string-number nil))
+    (let ((start i)
+          (digits 0))
+      (when (or (char= (char s i) #\-) (char= (char s i) #\+)) (incf i))
+      (do () ((or (>= i j) (not (digit-char-p (char s i)))))
+        (incf i) (incf digits))
+      (when (and (< i j) (char= (char s i) #\.))
+        (incf i)
+        (do () ((or (>= i j) (not (digit-char-p (char s i)))))
+          (incf i) (incf digits)))
+      (when (= digits 0) (return-from strict-string-number nil))
+      (when (and (< i j) (let ((c (char s i))) (or (char= c #\e) (char= c #\E))))
+        (incf i)
+        (when (and (< i j) (let ((c (char s i))) (or (char= c #\+) (char= c #\-))))
+          (incf i))
+        (let ((ed 0))
+          (do () ((or (>= i j) (not (digit-char-p (char s i)))))
+            (incf i) (incf ed))
+          (when (= ed 0) (return-from strict-string-number nil))))
+      (unless (= i j) (return-from strict-string-number nil))
+      (let ((*read-default-float-format* 'double-float))
+        (handler-case
+            (let ((v (float (read-from-string (subseq s start i)) 1.0d0)))
+              (if (finite-double-p v) v nil))
+          (error () nil))))))
+
+(defun math-coerced-number (v)
+  "Strict numeric coercion for the SQLite math functions.
+INTEGER/REAL pass through; TEXT is numeric only when the whole string parses;
+NULL, BLOB and non-finite floats yield NIL."
+  (cond ((sql-null-p v) nil)
+        ((integerp v) v)
+        ((floatp v) (if (finite-double-p v) v nil))
+        ((stringp v) (strict-string-number v))
+        (t nil)))
+
+(defun bytes-to-upper-hex (buf)
+  "Uppercase hex string of the octets in BUF."
+  (string-upcase (bytes-to-hex buf)))
+
+(defun char-from-codepoint (code)
+  "Character for Unicode code point CODE, or U+FFFD when invalid/unavailable."
+  (let ((ch (handler-case
+                (and (integerp code) (<= 0 code #x10ffff) (code-char code))
+              (error () nil))))
+    (or ch (code-char #xfffd))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PRINTF / FORMAT
+;;;; ---------------------------------------------------------------------------
+
+(defun printf-unsigned-digits (n base upper-p)
+  "Render the 64-bit pattern of N in BASE (10 or 16), unsigned."
+  (let ((u (logand n #xffffffffffffffff))
+        (tbl (if upper-p "0123456789ABCDEF" "0123456789abcdef")))
+    (if (= u 0)
+        "0"
+        (let ((acc nil))
+          (do ()
+              ((= u 0))
+            (push (char tbl (rem u base)) acc)
+            (setq u (floor u base)))
+          (let* ((chars acc)
+                 (len (length chars))
+                 (out (make-string len)))
+            (do ((l chars (cdr l))
+                 (k 0 (1+ k)))
+                ((null l) out)
+              (setf (char out k) (car l))))))))
+
+(defun printf-zero-extend (digits prec)
+  "Left-pad DIGITS with zeros to PREC digits when PREC is specified."
+  (if (and prec (> prec (length digits)))
+      (concatenate 'string
+                   (make-string (- prec (length digits)) :initial-element #\0)
+                   digits)
+      digits))
+
+(defun printf-pad-cell (prefix body width zero-p left-p)
+  "Assemble PREFIX+BODY padded to WIDTH.  Zero padding follows PREFIX; LEFT-P
+right-pads with spaces; otherwise (with ZERO-P) pads with zeros or spaces."
+  (let* ((core (concatenate 'string prefix body))
+         (clen (length core)))
+    (if (or (null width) (<= width clen))
+        core
+        (let ((pad (- width clen))
+              (out (make-string width)))
+          (cond
+            (left-p
+             (dotimes (k clen) (setf (char out k) (char core k)))
+             (dotimes (k pad) (setf (char out (+ clen k)) #\Space)))
+            (zero-p
+             (let ((pl (length prefix))
+                   (bl (length body)))
+               (dotimes (k pl) (setf (char out k) (char prefix k)))
+               (dotimes (k pad) (setf (char out (+ pl k)) #\0))
+               (dotimes (k bl) (setf (char out (+ pl pad k)) (char body k)))))
+            (t
+             (dotimes (k pad) (setf (char out k) #\Space))
+             (dotimes (k clen) (setf (char out (+ pad k)) (char core k)))))
+          out))))
+
+(defun printf-to-integer (arg)
+  "Integer argument for %d/%i/%u/%x/%X/%c: missing/NULL -> 0, SQLite coercion."
+  (cond ((or (eq arg :printf-missing) (null arg) (sql-null-p arg)) 0)
+        (t (sql-to-integer arg))))
+
+(defun printf-to-float (arg)
+  "Double argument for %f: missing/NULL -> 0.0, numeric prefix for text."
+  (cond ((or (eq arg :printf-missing) (null arg) (sql-null-p arg)) 0.0d0)
+        ((floatp arg) arg)
+        ((integerp arg) (float arg 1.0d0))
+        ((stringp arg) (float (parse-numeric-prefix arg) 1.0d0))
+        (t 0.0d0)))
+
+(defun printf-fixed-parts (x prec)
+  "Return (values SIGN DIGITS) rendering float X with PREC fractional digits,
+never in exponent form."
+  (cond
+    ((/= x x) (values "" "NaN"))
+    ((not (finite-double-p x))
+     (if (< x 0.0d0) (values "-" "Inf") (values "" "Inf")))
+    (t
+     (let* ((neg (< x 0.0d0))
+            (mag (abs x))
+            (ctrl (concatenate 'string "~," (format nil "~D" prec) "F"))
+            (body (handler-case (format nil ctrl mag)
+                    (error () (format-sql-float mag)))))
+       (when (and (= prec 0) (> (length body) 0)
+                  (char= (char body (1- (length body))) #\.))
+         (setq body (subseq body 0 (1- (length body)))))
+       (values (if neg "-" "") body)))))
+
+(defun printf-format-string (fmt args)
+  "SQLite-style printf formatting of FMT with SQL value ARGS."
+  (let ((n (length fmt))
+        (i 0)
+        (out nil)
+        (rest args))
+    (labels ((next-arg () (if rest (pop rest) :printf-missing)))
+      (do ()
+          ((>= i n))
+        (let ((ch (char fmt i)))
+          (if (char/= ch #\%)
+              (progn (push (string ch) out) (incf i))
+              (let ((start i))
+                (incf i)
+                (cond
+                  ((>= i n) (push "%" out))
+                  ((char= (char fmt i) #\%)
+                   (push "%" out) (incf i))
+                  (t
+                   (let ((left nil) (zero nil) (plus nil) (space nil) (alt nil))
+                     (do ()
+                         ((>= i n))
+                       (let ((f (char fmt i)))
+                         (cond ((char= f #\-) (setq left t) (incf i))
+                               ((char= f #\0) (setq zero t) (incf i))
+                               ((char= f #\+) (setq plus t) (incf i))
+                               ((char= f #\Space) (setq space t) (incf i))
+                               ((char= f #\#) (setq alt t) (incf i))
+                               (t (return)))))
+                     (let ((width nil))
+                       (do () ((or (>= i n) (not (digit-char-p (char fmt i)))))
+                         (setq width (if width
+                                         (+ (* width 10) (digit-char-p (char fmt i)))
+                                         (digit-char-p (char fmt i))))
+                         (incf i))
+                       (let ((prec nil))
+                         (when (and (< i n) (char= (char fmt i) #\.))
+                           (incf i)
+                           (setq prec 0)
+                           (do () ((or (>= i n) (not (digit-char-p (char fmt i)))))
+                             (setq prec (+ (* prec 10) (digit-char-p (char fmt i))))
+                             (incf i)))
+                         (cond
+                           ((>= i n) (push (subseq fmt start) out))
+                           (t
+                            (let ((conv (char fmt i)))
+                              (incf i)
+                              (when left (setq zero nil))
+                              (cond
+                                ((char= conv #\d)
+                                 (let* ((v (next-arg))
+                                        (num (printf-to-integer v))
+                                        (neg (< num 0))
+                                        (digits (printf-zero-extend
+                                                 (format nil "~D" (if neg (- num) num))
+                                                 prec))
+                                        (sign (cond (neg "-")
+                                                    (plus "+")
+                                                    (space " ")
+                                                    (t ""))))
+                                   (push (printf-pad-cell sign digits width
+                                                          (and zero (null prec)) left)
+                                         out)))
+                                ((char= conv #\i)
+                                 (let* ((v (next-arg))
+                                        (num (printf-to-integer v))
+                                        (neg (< num 0))
+                                        (digits (printf-zero-extend
+                                                 (format nil "~D" (if neg (- num) num))
+                                                 prec))
+                                        (sign (cond (neg "-")
+                                                    (plus "+")
+                                                    (space " ")
+                                                    (t ""))))
+                                   (push (printf-pad-cell sign digits width
+                                                          (and zero (null prec)) left)
+                                         out)))
+                                ((char= conv #\u)
+                                 (let* ((num (printf-to-integer (next-arg)))
+                                        (digits (printf-zero-extend
+                                                 (printf-unsigned-digits num 10 nil)
+                                                 prec)))
+                                   (push (printf-pad-cell "" digits width
+                                                          (and zero (null prec)) left)
+                                         out)))
+                                ((or (char= conv #\x) (char= conv #\X))
+                                 (let* ((num (printf-to-integer (next-arg)))
+                                        (upper (char= conv #\X))
+                                        (digits (printf-zero-extend
+                                                 (printf-unsigned-digits num 16 upper)
+                                                 prec))
+                                        (prefix (if (and alt (/= num 0))
+                                                    (if upper "0X" "0x")
+                                                    "")))
+                                   (push (printf-pad-cell prefix digits width
+                                                          (and zero (null prec)) left)
+                                         out)))
+                                ((char= conv #\f)
+                                 (let* ((x (printf-to-float (next-arg)))
+                                        (p (or prec 6)))
+                                   (multiple-value-bind (sign body)
+                                       (printf-fixed-parts x p)
+                                     (when (and (string= sign "") (or plus space))
+                                       (setq sign (if plus "+" " ")))
+                                     (push (printf-pad-cell sign body width zero left)
+                                           out))))
+                                ((char= conv #\s)
+                                 (let* ((v (next-arg))
+                                        (s (cond ((eq v :printf-missing) "")
+                                                 ((sql-null-p v) "")
+                                                 (t (sql-to-text v)))))
+                                   (when (and prec (< prec (length s)))
+                                     (setq s (subseq s 0 prec)))
+                                   (push (printf-pad-cell "" s width nil left) out)))
+                                ((char= conv #\c)
+                                 (let* ((v (next-arg))
+                                        (s0 (cond ((or (eq v :printf-missing) (null v) (sql-null-p v)) "")
+                                                  (t (sql-to-text v))))
+                                        (ch (if (> (length s0) 0) (char s0 0) (code-char 0)))
+                                        (cnt (max 0 (or prec 1)))
+                                        (s (make-string cnt :initial-element ch)))
+                                   (push (printf-pad-cell "" s width nil left) out)))
+                                ((char= conv #\%)
+                                 (push "%" out))
+                                (t
+                                 (push (subseq fmt start i) out)))))))))))))))
+      (let ((parts (nreverse out)))
+        (if (null parts)
+            ""
+            (apply #'concatenate 'string parts))))))
+
+(defun fn-printf (name args)
+  "PRINTF/FORMAT entry: ARGS holds FMT plus the conversion arguments."
+  (require-min-args name args 1)
+  (let ((fmt (first args)))
+    (if (sql-null-p fmt)
+        +sql-null+
+        (printf-format-string (sql-to-text fmt) (rest args)))))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; Scalar functions
 ;;;; ---------------------------------------------------------------------------
 
 (defun scalar-func (name args)
+  (setq name (string-downcase name))
   (cond
     ((string= name "abs")
      (let ((v (first args)))
@@ -346,8 +676,110 @@ holds COALESCE(left.c, right.c) as SQLite requires."
              (if (= 0 (length tf))
                  ts
                  (sql-replace-all ts tf tt))))))
+    ;; ---- core built-in functions (P1) ------------------------------------
+    ((string= name "group_concat")
+     ;; A valid GROUP_CONCAT is evaluated by the aggregate path; reaching the
+     ;; scalar path means the argument count is outside 1..2.
+     (wrong-arg-count name))
+    ((string= name "iif")
+     ;; IIF is short-circuited in EVAL-IIF; this is only a safety net.
+     (wrong-arg-count name))
+    ((or (string= name "printf") (string= name "format"))
+     (fn-printf name args))
+    ((string= name "hex")
+     (require-exact-args name args 1)
+     (let ((v (first args)))
+       (cond ((sql-null-p v) +sql-null+)
+             ((sql-blob-p v) (bytes-to-upper-hex v))
+             ((stringp v) (bytes-to-upper-hex (string-to-utf8 v)))
+             ((integerp v)
+              (bytes-to-upper-hex (string-to-utf8 (format nil "~D" v))))
+             ((floatp v)
+              (bytes-to-upper-hex (string-to-utf8 (format-sql-float v))))
+             (t +sql-null+))))
+    ((string= name "unicode")
+     (require-exact-args name args 1)
+     (let ((v (first args)))
+       (cond ((sql-null-p v) +sql-null+)
+             ((stringp v)
+              (if (= 0 (length v)) +sql-null+ (char-code (char v 0))))
+             ((sql-blob-p v)
+              (let ((s (handler-case (utf8-to-string v) (error () nil))))
+                (if (or (null s) (= 0 (length s)))
+                    +sql-null+
+                    (char-code (char s 0)))))
+             (t (let ((s (sql-to-text v)))
+                  (if (= 0 (length s)) +sql-null+ (char-code (char s 0))))))))
+    ((string= name "char")
+     (let* ((n (length args))
+            (s (make-string n))
+            (i 0))
+       (dolist (a args s)
+         (setf (char s i) (char-from-codepoint (sql-to-integer a)))
+         (incf i))))
+    ((string= name "zeroblob")
+     (require-exact-args name args 1)
+     (let ((v (first args)))
+       (if (sql-null-p v)
+           +sql-null+
+           (let ((n (sql-to-integer v)))
+             (when (> n 16777216)
+               (error 'sql-runtime-error :message "string or blob too big"))
+             (make-octet-vec (max 0 n) 0)))))
+    ((string= name "sqrt")
+     (require-exact-args name args 1)
+     (let ((num (math-coerced-number (first args))))
+       (cond
+         ((null num) +sql-null+)
+         ((< num 0) +sql-null+)
+         (t (handler-case
+                (let ((r (sqrt (float num 1.0d0))))
+                  (if (finite-double-p r) r +sql-null+))
+              (error () +sql-null+))))))
+    ((member name '("floor" "ceil" "ceiling") :test #'string=)
+     (require-exact-args name args 1)
+     (let ((num (math-coerced-number (first args))))
+       (cond
+         ((null num) +sql-null+)
+         ((integerp num) num)
+         (t (handler-case
+                (let ((r (float (if (string= name "floor")
+                                    (floor (float num 1.0d0))
+                                    (ceiling (float num 1.0d0)))
+                                1.0d0)))
+                  (if (finite-double-p r) r +sql-null+))
+              (error () +sql-null+))))))
+    ((string= name "sign")
+     (require-exact-args name args 1)
+     (let ((num (math-coerced-number (first args))))
+       (cond ((null num) +sql-null+)
+             ((< num 0) -1)
+             ((> num 0) 1)
+             (t 0))))
+    ((string= name "mod")
+     (require-exact-args name args 2)
+     (let ((a (math-coerced-number (first args)))
+           (b (math-coerced-number (second args))))
+       (cond
+         ((or (null a) (null b)) +sql-null+)
+         ((= b 0) +sql-null+)
+         (t (handler-case
+                (let ((r (rem (float a 1.0d0) (float b 1.0d0))))
+                  (if (finite-double-p r) r +sql-null+))
+              (error () +sql-null+))))))
     (t (error 'sql-runtime-error :code "42883"
               :message (format nil "no such function: ~A" name)))))
+
+(defun eval-iif (e ec)
+  "Evaluate IIF(COND, A, B) with short-circuiting: only the taken branch is
+evaluated, so IIF(1,'a',no_such_col) does not resolve the untaken column."
+  (let ((args (func-expr-args e)))
+    (unless (= (length args) 3)
+      (wrong-arg-count "iif"))
+    (let ((c (eval-expr (first args) ec)))
+      (if (sql-truthy-p c)
+          (eval-expr (second args) ec)
+          (eval-expr (third args) ec)))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Expression evaluation
@@ -386,7 +818,10 @@ holds COALESCE(left.c, right.c) as SQLite requires."
                   ((member op '(:eq :ne :lt :le :gt :ge)) (sql-compare-op op l r))
                   (t (error 'sql-runtime-error
                             :message (format nil "unknown operator ~S" op)))))))))
-    ((func-expr-p e) (eval-func e ec))
+    ((func-expr-p e)
+     (if (string= (string-downcase (func-expr-name e)) "iif")
+         (eval-iif e ec)
+         (eval-func e ec)))
     ((case-expr-p e) (eval-case e ec))
     ((cast-expr-p e) (sql-cast (eval-expr (cast-expr-arg e) ec) (cast-expr-type e)))
     ((between-expr-p e)

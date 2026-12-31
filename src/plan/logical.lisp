@@ -40,7 +40,7 @@
 ;;;; Aggregates
 ;;;; ---------------------------------------------------------------------------
 
-(defparameter *aggregate-names* '("count" "sum" "avg" "min" "max"))
+(defparameter *aggregate-names* '("count" "sum" "avg" "min" "max" "group_concat"))
 
 (defun aggregate-name-p (name)
   (and (stringp name)
