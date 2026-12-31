@@ -26,11 +26,17 @@
 (defstruct window-bound kind expr)
 
 ;; The `OVER (...)' specification of a window function call.
-;;   PARTITION  - list of PARTITION BY expressions
-;;   ORDER-BY   - list of ORDER-ITEM nodes (ASC/DESC/NULLS FIRST/LAST reuse)
-;;   FRAME-KIND - NIL (no explicit frame clause), :rows or :range
-;;   START/END  - WINDOW-BOUND descriptors of an explicit frame
-(defstruct window-spec partition order-by frame-kind start end)
+;;   PARTITION     - list of PARTITION BY expressions
+;;   ORDER-BY      - list of ORDER-ITEM nodes (ASC/DESC/NULLS FIRST/LAST reuse)
+;;   FRAME-KIND    - NIL (no explicit frame clause), :rows, :range or :groups
+;;   START/END     - WINDOW-BOUND descriptors of an explicit frame
+;;   FRAME-EXCLUDE - NIL (or :no-others), :current-row, :group or :ties
+;;   BASE-NAME     - optional named window reference (cleared once resolved)
+;;   PAREN-P       - T for OVER (w ...) / WINDOW w2 AS (w1 ...), NIL for OVER w
+(defstruct window-spec partition order-by frame-kind start end
+  (frame-exclude nil)
+  (base-name nil)
+  (paren-p nil))
 (defstruct case-expr operand whens else)
 (defstruct cast-expr arg type)
 (defstruct between-expr arg low high not-p)
@@ -107,7 +113,8 @@
 ;;;; ---------------------------------------------------------------------------
 
 (defstruct stmt-select
-  distinct columns from where group-by having order-by limit offset)
+  distinct columns from where group-by having order-by limit offset
+  (windows nil))
 
 ;; A compound SELECT: OP is :union, :union-all, :intersect or :except; LEFT and
 ;; RIGHT are SELECT statements (simple or compound).  ORDER-BY / LIMIT / OFFSET
@@ -231,7 +238,12 @@
 
 (defstruct stmt-begin (mode :deferred))
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(stmt-begin-mode) '#:asql.sql))
+  (export '(stmt-begin-mode
+            window-spec-frame-exclude
+            window-spec-base-name
+            window-spec-paren-p
+            stmt-select-windows)
+          '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
 (defstruct stmt-rollback-to name)

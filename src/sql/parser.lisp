@@ -115,11 +115,19 @@ unchanged."
 an implicit alias (so `UPDATE t SET ... FROM u RETURNING x' keeps RETURNING
 out of the alias position).")
 
+(defun window-clause-start-p ()
+  "True when the upcoming tokens start a SELECT `WINDOW name AS (...)' clause."
+  (and (kw-p (peek) "window")
+       (name-token-p (peek 1))
+       (kw-p (peek 2) "as")
+       (punct-p (peek 3) "(")))
+
 (defun parse-opt-alias ()
   (cond
     ((accept-kw "as") (parse-name "alias"))
     ((and (ident-token-p (peek))
-          (not (member (token-val (peek)) *no-alias-words* :test #'string=)))
+          (not (member (token-val (peek)) *no-alias-words* :test #'string=))
+          (not (window-clause-start-p)))
      (token-val (next-tok)))
     (t nil)))
 
@@ -654,49 +662,192 @@ UNBOUNDED PRECEDING | N PRECEDING | CURRENT ROW | N FOLLOWING | UNBOUNDED FOLLOW
               (make-window-bound :kind :following :expr e))
              (t (syntax-err "expected PRECEDING or FOLLOWING in window frame")))))))
 
+(defun parse-frame-exclude ()
+  "Parse the optional `EXCLUDE NO OTHERS | CURRENT ROW | GROUP | TIES' tail of
+a window frame clause.  Returns :no-others, :current-row, :group, :ties, or NIL."
+  (unless (accept-kw "exclude")
+    (return-from parse-frame-exclude nil))
+  (cond
+    ((accept-kw "no")
+     (expect-kw "others")
+     :no-others)
+    ((accept-kw "current")
+     (expect-kw "row")
+     :current-row)
+    ((accept-kw "group") :group)
+    ((accept-kw "ties") :ties)
+    (t (syntax-err "expected NO OTHERS, CURRENT ROW, GROUP or TIES after EXCLUDE"))))
+
 (defun parse-frame-clause ()
-  "Parse the optional `ROWS|RANGE|GROUPS [BETWEEN] <bound> [AND <bound>]' frame
-specification of a window.  Returns (values FRAME-KIND START-BOUND END-BOUND),
-all NIL when no frame clause is present.  The single-bound shorthand
-`ROWS <bound>' means `BETWEEN <bound> AND CURRENT ROW'."
+  "Parse the optional `ROWS|RANGE|GROUPS [BETWEEN] <bound> [AND <bound>]
+[EXCLUDE ...]' frame specification of a window.  Returns (values FRAME-KIND
+START-BOUND END-BOUND FRAME-EXCLUDE), all NIL when no frame clause is present.
+The single-bound shorthand `ROWS <bound>' means `BETWEEN <bound> AND CURRENT ROW'."
   (let ((kind nil))
     (cond ((kw-p (peek) "rows") (next-tok) (setq kind :rows))
           ((kw-p (peek) "range") (next-tok) (setq kind :range))
           ((kw-p (peek) "groups") (next-tok) (setq kind :groups)))
-    (unless kind (return-from parse-frame-clause (values nil nil nil)))
-    (if (accept-kw "between")
-        (let* ((start (parse-frame-bound)))
-          (expect-kw "and")
-          (values kind start (parse-frame-bound)))
-        (values kind (parse-frame-bound) (make-window-bound :kind :current-row)))))
+    (unless kind (return-from parse-frame-clause (values nil nil nil nil)))
+    (let (start end)
+      (if (accept-kw "between")
+          (progn
+            (setq start (parse-frame-bound))
+            (expect-kw "and")
+            (setq end (parse-frame-bound)))
+          (progn
+            (setq start (parse-frame-bound))
+            (setq end (make-window-bound :kind :current-row))))
+      (values kind start end (parse-frame-exclude)))))
 
-(defun parse-over-clause ()
-  "Parse the optional `OVER ([PARTITION BY ...] [ORDER BY ...] [frame])' of a
-window function call, returning a WINDOW-SPEC or NIL.  OVER is not a reserved
-word: it only introduces a window when the next token is \"(\", mirroring the
-FILTER idiom, so `SELECT count(*) over FROM t' keeps parsing OVER as an alias."
-  (unless (and (kw-p (peek) "over") (punct-p (peek 1) "("))
-    (return-from parse-over-clause nil))
-  (next-tok)                              ; over
-  (expect-punct "(")
-  (let ((tok (peek)))
-    (when (and (name-token-p tok)
-               (not (member (token-val tok)
-                            '("partition" "order" "rows" "range" "groups")
-                            :test #'string=)))
-      ;; a bare window name (OVER w) or a base window specification
-      (unsupported "named window specifications are not supported")))
-  (let ((partition nil) (order-by nil))
+(defun parse-window-spec-body ()
+  "Parse `[base-name] [PARTITION BY ...] [ORDER BY ...] [frame]' inside parens."
+  (let ((base-name nil)
+        (partition nil)
+        (order-by nil))
+    (let ((tok (peek)))
+      (when (and (ident-token-p tok)
+                 (not (and (eq (token-kind tok) :ident)
+                           (member (token-val tok)
+                                   '("partition" "order" "rows" "range" "groups")
+                                   :test #'string=))))
+        (setq base-name (token-val (next-tok)))))
     (when (accept-kw "partition")
       (expect-kw "by")
       (setq partition (parse-expr-list)))
     (when (accept-kw "order")
       (expect-kw "by")
       (setq order-by (parse-order-list)))
-    (multiple-value-bind (kind start end) (parse-frame-clause)
-      (expect-punct ")")
+    (multiple-value-bind (kind start end excl) (parse-frame-clause)
       (make-window-spec :partition partition :order-by order-by
-                        :frame-kind kind :start start :end end))))
+                        :frame-kind kind :start start :end end
+                        :frame-exclude excl
+                        :base-name base-name
+                        :paren-p t))))
+
+(defun over-clause-start-p ()
+  "True when the upcoming tokens introduce `OVER (...)' or `OVER <win-name>'."
+  (and (kw-p (peek) "over")
+       (or (punct-p (peek 1) "(")
+           (ident-token-p (peek 1)))))
+
+(defun parse-over-clause ()
+  "Parse the optional `OVER (...)' or `OVER <win-name>' of a window function
+call, returning a WINDOW-SPEC or NIL.  OVER is not a reserved word: it only
+introduces a window when followed by \"(\" or a window name, mirroring the
+FILTER idiom, so `SELECT count(*) over FROM t' keeps parsing OVER as an alias."
+  (unless (over-clause-start-p)
+    (return-from parse-over-clause nil))
+  (next-tok)                              ; over
+  (if (accept-punct "(")
+      (let ((spec (parse-window-spec-body)))
+        (expect-punct ")")
+        spec)
+      (make-window-spec :base-name (token-val (next-tok)) :paren-p nil)))
+
+(defun parse-window-clause ()
+  "Parse `WINDOW name AS (spec) [, name AS (spec) ...]'.  Returns a list of
+(name . window-spec) pairs in declaration order."
+  (expect-kw "window")
+  (parse-comma-list
+   (lambda ()
+     (let ((name (parse-name "window name")))
+       (expect-kw "as")
+       (expect-punct "(")
+       (let ((spec (parse-window-spec-body)))
+         (expect-punct ")")
+         (cons name spec))))))
+
+(defun merge-window-spec (child base base-name)
+  "Resolve CHILD against BASE (named BASE-NAME), validating SQLite's window
+inheritance and override rules and returning a fresh resolved WINDOW-SPEC."
+  (when (window-spec-paren-p child)
+    (when (window-spec-frame-kind base)
+      (error 'sql-runtime-error :code "42803"
+             :message (format nil "cannot override frame specification of window: ~A"
+                              base-name)))
+    (when (window-spec-partition child)
+      (error 'sql-runtime-error :code "42803"
+             :message (format nil "cannot override PARTITION clause of window: ~A"
+                              base-name)))
+    (when (and (window-spec-order-by base) (window-spec-order-by child))
+      (error 'sql-runtime-error :code "42803"
+             :message (format nil "cannot override ORDER BY clause of window: ~A"
+                              base-name))))
+  (let ((child-frame-p (not (null (window-spec-frame-kind child)))))
+    (make-window-spec
+     :partition (or (window-spec-partition child) (window-spec-partition base))
+     :order-by (or (window-spec-order-by child) (window-spec-order-by base))
+     :frame-kind (if child-frame-p
+                     (window-spec-frame-kind child)
+                     (window-spec-frame-kind base))
+     :start (if child-frame-p
+                (window-spec-start child)
+                (window-spec-start base))
+     :end (if child-frame-p
+              (window-spec-end child)
+              (window-spec-end base))
+     :frame-exclude (if child-frame-p
+                        (window-spec-frame-exclude child)
+                        (window-spec-frame-exclude base))
+     :base-name nil
+     :paren-p nil)))
+
+(defun resolve-named-windows (columns windows)
+  "Resolve every named window definition in WINDOWS (validating duplicates,
+circular/forward/unknown references, and override conflicts) and inline every
+named window reference in COLUMNS' expressions."
+  (let ((all-names (mapcar #'car windows))
+        (resolved nil))
+    (dolist (entry windows)
+      (let ((name (car entry))
+            (spec (cdr entry)))
+        (when (assoc name resolved :test #'string-equal)
+          (error 'sql-syntax-error
+                 :message (format nil "window ~A is already defined" name)))
+        (let ((base-name (window-spec-base-name spec)))
+          (if base-name
+              (let ((pair (assoc base-name resolved :test #'string-equal)))
+                (cond
+                  (pair
+                   (push (cons name (merge-window-spec spec (cdr pair) base-name))
+                         resolved))
+                  ((string-equal base-name name)
+                   (error 'sql-syntax-error
+                          :message (format nil "circular reference to window ~A"
+                                           base-name)))
+                  ((member base-name all-names :test #'string-equal)
+                   (error 'sql-syntax-error
+                          :message (format nil "forward reference to window ~A is not allowed"
+                                           base-name)))
+                  (t
+                   (error 'sql-runtime-error :code "42704"
+                          :message (format nil "no such window: ~A" base-name)))))
+              (push (cons name (make-window-spec
+                                :partition (window-spec-partition spec)
+                                :order-by (window-spec-order-by spec)
+                                :frame-kind (window-spec-frame-kind spec)
+                                :start (window-spec-start spec)
+                                :end (window-spec-end spec)
+                                :frame-exclude (window-spec-frame-exclude spec)
+                                :base-name nil
+                                :paren-p nil))
+                    resolved)))))
+    (dolist (it columns)
+      (let ((e (select-item-expr it)))
+        (when e
+          (walk-expr
+           (lambda (x)
+             (when (and (func-expr-p x) (func-expr-over x))
+               (let* ((spec (func-expr-over x))
+                      (base-name (window-spec-base-name spec)))
+                 (when base-name
+                   (let ((pair (assoc base-name resolved :test #'string-equal)))
+                     (unless pair
+                       (error 'sql-runtime-error :code "42704"
+                              :message (format nil "no such window: ~A" base-name)))
+                     (setf (func-expr-over x)
+                           (merge-window-spec spec (cdr pair) base-name)))))))
+           e))))))
 
 (defun parse-func-call (name)
   (expect-punct "(")
@@ -789,7 +940,8 @@ FILTER idiom, so `SELECT count(*) over FROM t' keeps parsing OVER as an alias."
   "Parse a single SELECT without set operations or ORDER BY / LIMIT."
   (expect-kw "select")
   (let ((distinct nil)
-        (columns nil) (from nil) (where nil) (group-by nil) (having nil))
+        (columns nil) (from nil) (where nil) (group-by nil) (having nil)
+        (windows nil))
     (cond ((accept-kw "distinct") (setq distinct t))
           ((accept-kw "all") nil))
     (setq columns (parse-select-list))
@@ -799,8 +951,11 @@ FILTER idiom, so `SELECT count(*) over FROM t' keeps parsing OVER as an alias."
       (expect-kw "by")
       (setq group-by (parse-expr-list)))
     (when (accept-kw "having") (setq having (parse-expr)))
+    (when (window-clause-start-p)
+      (setq windows (parse-window-clause)))
+    (resolve-named-windows columns windows)
     (make-stmt-select :distinct distinct :columns columns :from from :where where
-                      :group-by group-by :having having)))
+                      :group-by group-by :having having :windows windows)))
 
 (defun parse-select ()
   "Parse a full SELECT query: a select core, any trailing set operations
