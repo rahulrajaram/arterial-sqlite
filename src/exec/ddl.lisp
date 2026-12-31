@@ -75,6 +75,7 @@
                              :rows nil
                              :uniques (stmt-create-table-uniques stmt)
                              :checks (stmt-create-table-checks stmt)
+                             :foreign-keys (asql.sql::stmt-create-table-foreign-keys stmt)
                              :strict strict
                              :without-rowid without-rowid))
       (unless temp (db-mark-schema-dirty db))

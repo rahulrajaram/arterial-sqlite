@@ -303,24 +303,13 @@ collation (NOCASE / RTRIM / BINARY).  Returns :NULL if any key part is NULL."
             (make-exec-result :command-p t :tag "CREATE VIEW"))
           (error 'sql-runtime-error :code "42P07"
                  :message (format nil "table ~A already exists" name))))
-    (let ((qs nil))
-      (handler-case
-          (progn
-            (setq qs (asql.sql:parse-sql-all text))
-            (unless (and qs (null (cdr qs)))
-              (error 'sql-syntax-error :message "CREATE VIEW requires one SELECT")))
-        (sql-syntax-error (e) (error e))
-        (asql-error (e) (error e))
-        (error (e) (error 'sql-syntax-error :message (format nil "~A" e))))
-      (when cols
-        (let ((qcols (handler-case
-                         (let ((*view-stack* (cons name *view-stack*)))
-                           (prepare-query (first qs) db nil nil))
-                       (error () nil))))
-          (when (and qcols (/= (length cols) (length qcols)))
-            (error 'sql-runtime-error :code "42601"
-                   :message (format nil "expected ~D columns for '~A' but got ~D"
-                                    (length cols) name (length qcols)))))))
+    (handler-case
+        (let ((qs (asql.sql:parse-sql-all text)))
+          (unless (and qs (null (cdr qs)))
+            (error 'sql-syntax-error :message "CREATE VIEW requires one SELECT")))
+      (sql-syntax-error (e) (error e))
+      (asql-error (e) (error e))
+      (error (e) (error 'sql-syntax-error :message (format nil "~A" e))))
     (setf (gethash name (if temp (db-temp-views db) (db-main-views db)))
           (if cols
               (make-asql-view :name name :query-text text :temp temp :columns cols)
@@ -626,8 +615,8 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
 
 (defun %reindex-owner-info (db ih tname)
   "Resolve index hash IH and table TNAME to (values SCHEMA-KIND SCHEMA-NAME TBL)."
-  (when (and (db-temp-indexes db) (eq ih (db-temp-indexes db)))
-    (let ((ht (db-temp-tables db)))
+  (when (and (asql-db-temp-indexes db) (eq ih (asql-db-temp-indexes db)))
+    (let ((ht (asql-db-temp-tables db)))
       (return-from %reindex-owner-info
         (values :temp nil (and ht (or (gethash tname ht)
                                       (gethash (base-table-name tname) ht)))))))
@@ -734,6 +723,7 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                         :not-null-declared (colinfo-not-null-declared c)
                         :primary-key (colinfo-primary-key c)
                         :pk-ordinal (colinfo-pk-ordinal c)
+                        :pk-desc (colinfo-pk-desc c)
                         :autoincrement (colinfo-autoincrement c)
                         :unique (colinfo-unique c)
                         :default (let ((d (colinfo-default c))) (when d (expr->text d)))
@@ -858,14 +848,34 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
         (let ((cols (getf v :columns)))
           (asql.storage::%cat-u32 out (length cols))
           (dolist (c cols) (asql.storage::%cat-str out c)))))
-    (let ((vcols-entries (remove-if-not (lambda (v) (getf v :columns)) views)))
-      (when vcols-entries
+    (let ((vcols-entries (remove-if-not (lambda (v) (getf v :columns)) views))
+          (pkdesc-entries nil))
+      (dolist (tbl tables)
+        (let ((tname (getf tbl :name))
+              (idxs nil)
+              (ci 0))
+          (dolist (c (getf tbl :columns))
+            (when (getf c :pk-desc) (push ci idxs))
+            (incf ci))
+          (when idxs
+            (push (cons tname (nreverse idxs)) pkdesc-entries))))
+      (setq pkdesc-entries (nreverse pkdesc-entries))
+      (when (or vcols-entries pkdesc-entries)
+        ;; Always emit the view-columns count header when any later trailing
+        ;; section is present so decoders distinguish vcols from pk-desc.
         (asql.storage::%cat-u32 out (length vcols-entries))
         (dolist (v vcols-entries)
           (asql.storage::%cat-str out (getf v :name))
           (let ((cols (getf v :columns)))
             (asql.storage::%cat-u32 out (length cols))
-            (dolist (c cols) (asql.storage::%cat-str out c))))))
+            (dolist (c cols) (asql.storage::%cat-str out c))))
+        (when pkdesc-entries
+          (asql.storage::%cat-u32 out (length pkdesc-entries))
+          (dolist (e pkdesc-entries)
+            (asql.storage::%cat-str out (car e))
+            (let ((idxs (cdr e)))
+              (asql.storage::%cat-u32 out (length idxs))
+              (dolist (ci idxs) (asql.storage::%cat-u32 out ci)))))))
     (let ((res (make-octet-vec (length out))))
       (dotimes (i (length out) res) (setf (aref res i) (aref out i))))))
 
@@ -973,6 +983,32 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                                 (append v (list :columns cs))
                                 v)))
                         views))))
+      (unless (>= (asql.storage::cat-rdr-pos r) (asql.storage::cat-rdr-end r))
+        (let ((npd (asql.storage::%rd-u32 r))
+              (pd-map (make-hash-table :test 'equal)))
+          (dotimes (i npd)
+            (let* ((tn (asql.storage::%rd-str r))
+                   (ni (asql.storage::%rd-u32 r))
+                   (idxs nil))
+              (dotimes (j ni) (push (asql.storage::%rd-u32 r) idxs))
+              (setf (gethash tn pd-map) (nreverse idxs))))
+          (setq tables
+                (mapcar (lambda (tbl)
+                          (let ((idxs (gethash (getf tbl :name) pd-map)))
+                            (if (null idxs)
+                                tbl
+                                (let ((newcols nil)
+                                      (ci 0))
+                                  (dolist (c (getf tbl :columns))
+                                    (push (if (member ci idxs :test #'=)
+                                              (append c (list :pk-desc t))
+                                              c)
+                                          newcols)
+                                    (incf ci))
+                                  (let ((copy (copy-list tbl)))
+                                    (setf (getf copy :columns) (nreverse newcols))
+                                    copy)))))
+                        tables))))
       (list :tables (nreverse tables) :indexes (nreverse indexes)
             :views (nreverse views) :autoinc (nreverse ainc)
             :triggers (nreverse triggers)
@@ -1003,6 +1039,7 @@ matching SQLite 3.53.1 (fts5_locale() requires locale=1)."
                                   :primary-key (getf cspec :primary-key)
                                   :pk-ordinal (or (getf cspec :pk-ordinal)
                                                   (if (getf cspec :primary-key) 1 0))
+                                  :pk-desc (getf cspec :pk-desc)
                                   :autoincrement (getf cspec :autoincrement)
                                   :unique (getf cspec :unique)
                                   :default (load-default-expr (getf cspec :default))
