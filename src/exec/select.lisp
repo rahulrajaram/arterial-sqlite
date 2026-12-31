@@ -761,22 +761,36 @@ recorded in ORIG-MAP, never synthetic rowid/_rowid_/oid columns."
       (case ncols
         (1 (let ((c0 (aref cis 0)))
              (dolist (r bucket)
-               (push (vector (aref r c0)) acc))))
+               (let ((v (make-array 1)))
+                 (setf (aref v 0) (aref r c0))
+                 (push v acc)))))
         (2 (let ((c0 (aref cis 0))
                  (c1 (aref cis 1)))
              (dolist (r bucket)
-               (push (vector (aref r c0) (aref r c1)) acc))))
+               (let ((v (make-array 2)))
+                 (setf (aref v 0) (aref r c0)
+                       (aref v 1) (aref r c1))
+                 (push v acc)))))
         (3 (let ((c0 (aref cis 0))
                  (c1 (aref cis 1))
                  (c2 (aref cis 2)))
              (dolist (r bucket)
-               (push (vector (aref r c0) (aref r c1) (aref r c2)) acc))))
+               (let ((v (make-array 3)))
+                 (setf (aref v 0) (aref r c0)
+                       (aref v 1) (aref r c1)
+                       (aref v 2) (aref r c2))
+                 (push v acc)))))
         (4 (let ((c0 (aref cis 0))
                  (c1 (aref cis 1))
                  (c2 (aref cis 2))
                  (c3 (aref cis 3)))
              (dolist (r bucket)
-               (push (vector (aref r c0) (aref r c1) (aref r c2) (aref r c3)) acc))))
+               (let ((v (make-array 4)))
+                 (setf (aref v 0) (aref r c0)
+                       (aref v 1) (aref r c1)
+                       (aref v 2) (aref r c2)
+                       (aref v 3) (aref r c3))
+                 (push v acc)))))
         (otherwise
          (dolist (r bucket)
            (let ((v (make-array ncols)))
@@ -881,6 +895,35 @@ else NIL."
                  (or (and tt (> (hash-table-count tt) 0) (gethash name tt))
                      (and tv (> (hash-table-count tv) 0) (gethash name tv)))))))))
 
+(defvar *prepared-point-lookup-cache* (make-hash-table :test 'eq)
+  "Bounded EQ-keyed cache (max 1024 entries) mapping a simple single-table
+equality SELECT statement to a resolved plan vector:
+  0: tbl       (asql-table, EQ checked against (gethash name (asql-db-tables db)))
+  1: cols      (column vector, EQ checked; ALTER TABLE replaces it)
+  2: name      (unqualified table name string, no dot)
+  3: wci       (WHERE column index)
+  4: caff      (WHERE column affinity keyword)
+  5: cis       (projected column index vector)
+  6: outnames  (projected output column name vector)
+  7: param-idx (1-based parameter index for $N, or NIL for literal)
+  8: lit-val   (literal value when param-idx is NIL)
+  9: ncols     (number of projected columns)
+ 10: ch        (last seen asql-table-col-hash, EQ checked)
+ 11: rows      (last seen asql-table-rows, EQ checked)
+ 12: buckets   (last seen bucket hash table for wci)
+ 13: c0        (first projected column index, when ncols >= 1)
+ 14: c1        (second projected column index, when ncols >= 2)")
+
+(defun %project-bucket-2 (bucket c0 c1)
+  "Project a 2-column row bucket into fresh 2-element vectors, preserving order."
+  (let ((acc nil))
+    (dolist (r bucket)
+      (let ((v (make-array 2)))
+        (setf (aref v 0) (aref r c0)
+              (aref v 1) (aref r c1))
+        (push v acc)))
+    (nreverse acc)))
+
 (defun %exec-simple-point-lookup (stmt db params)
   "Zero-overhead fast path for single-table `SELECT col1, ... FROM tbl WHERE col = val`
 or `WHERE col op1 val1 AND col op2 val2` (range on one BINARY column), where val is a
@@ -888,8 +931,60 @@ literal or numbered parameter ($1..$N), with no aggregates, windows, GROUP BY, H
 ORDER BY, LIMIT, OFFSET, DISTINCT, CTEs, virtual tables, implicit rowid refs, or
 affinity-converting comparisons.
 Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to fall back."
-  (when (or *cte-env*
-            (stmt-select-group-by stmt)
+  (when *cte-env*
+    (return-from %exec-simple-point-lookup (values nil nil nil)))
+  ;; Fast path: bounded EQ-keyed cache hit for single-table `col = $N` / `col = lit`.
+  (let ((plan (gethash stmt *prepared-point-lookup-cache*)))
+    (when plan
+      (let ((tt (asql-db-temp-tables db))
+            (tv (asql-db-temp-views db))
+            (fts (asql-db-fts-tables db))
+            (att (asql-db-attached db)))
+        (when (and (or (null tt) (= (hash-table-count tt) 0))
+                   (or (null tv) (= (hash-table-count tv) 0))
+                   (or (null fts) (= (hash-table-count fts) 0))
+                   (or (null att) (= (hash-table-count att) 0)))
+          (let* ((tbl (svref plan 0))
+                 (name (svref plan 2)))
+            (when (and (eq tbl (gethash name (asql-db-tables db)))
+                       (eq (asql-table-columns tbl) (svref plan 1)))
+              (let* ((pidx (svref plan 7))
+                     (lval nil)
+                     (ok nil))
+                (cond
+                  ((null pidx)
+                   (setq lval (svref plan 8) ok t))
+                  ((and (vectorp params) (>= pidx 1) (<= pidx (length params)))
+                   (setq lval (aref params (1- pidx)) ok t)))
+                (when ok
+                  (let ((outnames (svref plan 6)))
+                    (when (or (eq lval :null) (eq lval +sql-null+))
+                      (return-from %exec-simple-point-lookup (values outnames nil t)))
+                    (let ((caff (svref plan 4)))
+                      (when (or (and (integerp lval) (not (eq caff :text)))
+                                (and (stringp lval) (not (sql-numeric-affinity-p caff))))
+                        (let* ((ch (asql-table-col-hash tbl))
+                               (rows (asql-table-rows tbl))
+                               (buckets (if (and ch
+                                                 (eq ch (svref plan 10))
+                                                 (eq rows (svref plan 11)))
+                                            (svref plan 12)
+                                            (let ((b (table-col-buckets tbl (svref plan 3))))
+                                              (setf (svref plan 10) (asql-table-col-hash tbl)
+                                                    (svref plan 11) (asql-table-rows tbl)
+                                                    (svref plan 12) b)
+                                              b)))
+                               (bucket (gethash lval buckets))
+                               (ncols (svref plan 9)))
+                          (return-from %exec-simple-point-lookup
+                            (values outnames
+                                    (if (null bucket)
+                                        nil
+                                        (if (= ncols 2)
+                                            (%project-bucket-2 bucket (svref plan 13) (svref plan 14))
+                                            (%project-row-list-fast bucket (svref plan 5))))
+                                    t))))))))))))))
+  (when (or (stmt-select-group-by stmt)
             (stmt-select-having stmt)
             (stmt-select-order-by stmt)
             (stmt-select-limit stmt)
@@ -934,6 +1029,40 @@ Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to fall b
                     (%resolve-simple-proj-cols items cnames alias)
                   (unless cis
                     (return-from %exec-simple-point-lookup (values nil nil nil)))
+                  ;; Populate bounded cache when unqualified, non-dotted, no ATTACH/TEMP/FTS.
+                  (let ((tt (asql-db-temp-tables db))
+                        (tv (asql-db-temp-views db))
+                        (att (asql-db-attached db)))
+                    (when (and (null schema)
+                               (not (find #\. name))
+                               (or (null tt) (= (hash-table-count tt) 0))
+                               (or (null tv) (= (hash-table-count tv) 0))
+                               (or (null att) (= (hash-table-count att) 0))
+                               (eq tbl (gethash name (asql-db-tables db)))
+                               (or (lit-expr-p rhs)
+                                   (and (param-expr-p rhs) (param-expr-index rhs))))
+                      (let* ((ncols (length cis))
+                             (pidx (if (param-expr-p rhs) (param-expr-index rhs) nil))
+                             (lval-cache (if (lit-expr-p rhs) (lit-expr-value rhs) nil))
+                             (new-plan (make-array 15)))
+                        (setf (aref new-plan 0) tbl
+                              (aref new-plan 1) cols
+                              (aref new-plan 2) name
+                              (aref new-plan 3) wci
+                              (aref new-plan 4) caff
+                              (aref new-plan 5) cis
+                              (aref new-plan 6) outnames
+                              (aref new-plan 7) pidx
+                              (aref new-plan 8) lval-cache
+                              (aref new-plan 9) ncols
+                              (aref new-plan 10) nil
+                              (aref new-plan 11) nil
+                              (aref new-plan 12) nil
+                              (aref new-plan 13) (if (>= ncols 1) (aref cis 0) 0)
+                              (aref new-plan 14) (if (>= ncols 2) (aref cis 1) 0))
+                        (when (>= (hash-table-count *prepared-point-lookup-cache*) 1024)
+                          (clrhash *prepared-point-lookup-cache*))
+                        (setf (gethash stmt *prepared-point-lookup-cache*) new-plan))))
                   (multiple-value-bind (lval ok)
                       (%simple-lit-or-param-val rhs params)
                     (unless ok
