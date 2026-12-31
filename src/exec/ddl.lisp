@@ -52,6 +52,7 @@
                               :primary-key (col-def-primary-key cd)
                               :pk-ordinal (or (asql.sql::col-def-pk-ordinal cd)
                                               (if (col-def-primary-key cd) 1 0))
+                              :pk-desc (asql.sql::col-def-pk-desc cd)
                               :autoincrement (asql.sql::col-def-autoincrement cd)
                               :unique (col-def-unique cd)
                               :default (col-def-default cd)
@@ -74,6 +75,7 @@
                              :rows nil
                              :uniques (stmt-create-table-uniques stmt)
                              :checks (stmt-create-table-checks stmt)
+                             :foreign-keys (asql.sql::stmt-create-table-foreign-keys stmt)
                              :strict strict
                              :without-rowid without-rowid))
       (unless temp (db-mark-schema-dirty db))
@@ -360,9 +362,14 @@ rolling back any candidate that fails to prepare."
                          (when (and qs (null (cdr qs)))
                            (push (cons k v) originals)
                            (setf (gethash k ht)
-                                 (make-asql-view :name (asql-view-name v)
-                                                 :query-text ntxt
-                                                 :temp (asql-view-temp v))))))))
+                                 (if (asql-view-columns v)
+                                     (make-asql-view :name (asql-view-name v)
+                                                     :query-text ntxt
+                                                     :temp (asql-view-temp v)
+                                                     :columns (asql-view-columns v))
+                                     (make-asql-view :name (asql-view-name v)
+                                                     :query-text ntxt
+                                                     :temp (asql-view-temp v)))))))))
                  ht)
         ;; Roll back any rewritten view that fails PREPARE-VIEW-COLS (repeat
         ;; until fixed point in case another view depended on a reverted view).
@@ -418,7 +425,10 @@ OLD rewritten to NEW."
                                            (window-spec-order-by w))
                                 :frame-kind (window-spec-frame-kind w)
                                 :start (window-spec-start w)
-                                :end (window-spec-end w))))))
+                                :end (window-spec-end w)
+                                :frame-exclude (window-spec-frame-exclude w)
+                                :base-name (window-spec-base-name w)
+                                :paren-p (window-spec-paren-p w))))))
     ((case-expr-p e)
      (let ((operand (case-expr-operand e))
            (els (case-expr-else e)))
@@ -551,7 +561,10 @@ it."
                                            (window-spec-order-by w))
                                 :frame-kind (window-spec-frame-kind w)
                                 :start (window-spec-start w)
-                                :end (window-spec-end w))))))
+                                :end (window-spec-end w)
+                                :frame-exclude (window-spec-frame-exclude w)
+                                :base-name (window-spec-base-name w)
+                                :paren-p (window-spec-paren-p w))))))
     ((case-expr-p e)
      (let ((operand (case-expr-operand e))
            (els (case-expr-else e)))
@@ -655,6 +668,7 @@ whose column list names it."
                  :type (colinfo-type c)
                  :not-null (colinfo-not-null c)
                  :primary-key (colinfo-primary-key c)
+                 :pk-desc (colinfo-pk-desc c)
                  :unique (colinfo-unique c)
                  :default (colinfo-default c)
                  :checks (mapcar (lambda (e)
@@ -692,6 +706,7 @@ whose column list names it."
                          :type (colinfo-type c)
                          :not-null (colinfo-not-null c)
                          :primary-key (colinfo-primary-key c)
+                         :pk-desc (colinfo-pk-desc c)
                          :unique (colinfo-unique c)
                          :default (colinfo-default c)
                          :collation (colinfo-collation c)
