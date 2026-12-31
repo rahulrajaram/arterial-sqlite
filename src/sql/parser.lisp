@@ -417,7 +417,7 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
 (defun parse-in-tail (left notp)
   (cond
     ((accept-punct "(")
-     (if (or (kw-p (peek) "select") (kw-p (peek) "with"))
+     (if (or (kw-p (peek) "select") (kw-p (peek) "with") (kw-p (peek) "values"))
          (let ((q (parse-select)))
            (expect-punct ")")
            (make-in-expr :arg left :items nil :query q :not-p notp))
@@ -523,13 +523,22 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
             (next-tok) (make-unary-expr :op :plus :arg (parse-expr *unary-prec*)))
            ((string= v "(")
             (next-tok)
-            (if (or (kw-p (peek) "select") (kw-p (peek) "with"))
+            (if (or (kw-p (peek) "select") (kw-p (peek) "with") (kw-p (peek) "values"))
                 (let ((q (parse-select)))
                   (expect-punct ")")
                   (make-subquery-expr :query q))
                 (let ((e (parse-expr)))
-                  (expect-punct ")")
-                  e)))
+                  (if (accept-punct ",")
+                      (let ((items (list e)))
+                        (do ()
+                            (nil)
+                          (push (parse-expr) items)
+                          (unless (accept-punct ",") (return)))
+                        (expect-punct ")")
+                        (make-row-expr :items (nreverse items)))
+                      (progn
+                        (expect-punct ")")
+                        e)))))
            (t (syntax-err "expected an expression")))))
       ((eq kind :int)
        (next-tok)
@@ -958,7 +967,9 @@ conflicts) and inline every named window reference in COLUMNS' expressions."
        t))
 
 (defun parse-select-core ()
-  "Parse a single SELECT without set operations or ORDER BY / LIMIT."
+  "Parse a single SELECT or VALUES without set operations or ORDER BY / LIMIT."
+  (when (kw-p (peek) "values")
+    (return-from parse-select-core (parse-values-statement)))
   (expect-kw "select")
   (let ((distinct nil)
         (columns nil) (from nil) (where nil) (group-by nil) (having nil)
@@ -1010,15 +1021,24 @@ the whole query."
                (setq limit e))))
         ((accept-kw "offset") (setq offset (parse-expr)))
         (t nil)))
-    (if (stmt-setop-p left)
-        (progn (setf (stmt-setop-order-by left) order-by
-                     (stmt-setop-limit left) limit
-                     (stmt-setop-offset left) offset)
-               left)
-        (progn (setf (stmt-select-order-by left) order-by
-                     (stmt-select-limit left) limit
-                     (stmt-select-offset left) offset)
-               left))))
+    (cond
+      ((stmt-setop-p left)
+       (setf (stmt-setop-order-by left) order-by
+             (stmt-setop-limit left) limit
+             (stmt-setop-offset left) offset)
+       left)
+      ((stmt-values-p left)
+       (if (or order-by limit offset)
+           (make-stmt-select
+            :columns (list (make-select-item :expr (make-star-expr :table nil)))
+            :from (make-subquery-ref :query left :alias nil)
+            :order-by order-by :limit limit :offset offset)
+           left))
+      (t
+       (setf (stmt-select-order-by left) order-by
+             (stmt-select-limit left) limit
+             (stmt-select-offset left) offset)
+       left))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; FROM / JOIN
@@ -1074,13 +1094,15 @@ token does not start a join.  KIND is :inner, :left, :right, :full or :cross."
 (defun parse-table-factor ()
   (cond
     ((accept-punct "(")
-     (let ((inner (cond ((or (kw-p (peek) "select") (kw-p (peek) "with"))
+     (let ((inner (cond ((or (kw-p (peek) "select")
+                             (kw-p (peek) "with")
+                             (kw-p (peek) "values"))
                          (parse-select))
-                        ((kw-p (peek) "values") (parse-values-statement))
                         (t (parse-from-clause)))))
        (expect-punct ")")
        (let ((alias (parse-opt-alias)))
-         (if (stmt-select-p inner)
+         (if (or (stmt-select-p inner) (stmt-values-p inner)
+                 (stmt-setop-p inner) (stmt-with-p inner))
              (make-subquery-ref :query inner :alias alias)
              (progn
                (when alias
@@ -1136,14 +1158,11 @@ source text."
 (defun parse-returning-list ()
   (parse-comma-list #'parse-returning-item))
 
-(defun parse-upsert-clause ()
-  "Parse an optional `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ...
-[WHERE expr]'.  Returns (values TARGET ACTION SETS WHERE) where TARGET is :any
-when the conflict target was omitted, ACTION is NIL, :nothing or :update, and
-SETS is a list of (COLUMN . EXPRESSION) pairs."
+(defun parse-one-upsert-clause ()
+  "Parse a single `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ... [WHERE expr]'
+after the leading ON keyword has already been consumed.
+Returns (list TARGET ACTION SETS WHERE)."
   (let ((target nil) (action nil) (sets nil) (where nil))
-    (unless (accept-kw "on")
-      (return-from parse-upsert-clause (values nil nil nil nil)))
     (expect-kw "conflict")
     (if (accept-punct "(")
         (progn
@@ -1162,18 +1181,36 @@ SETS is a list of (COLUMN . EXPRESSION) pairs."
        (expect-kw "set")
        (setq sets (parse-assignment-list))
        ;; the WHERE binds to the DO UPDATE action (never to a following
-       ;; RETURNING: RETURNING is not an expression operator, so parse-expr stops)
+       ;; RETURNING or next ON CONFLICT: neither is an expression operator)
        (when (accept-kw "where") (setq where (parse-expr))))
       (t (syntax-err "expected NOTHING or UPDATE after DO")))
-    (values target action sets where)))
+    (list target action sets where)))
+
+(defun parse-upsert-clause ()
+  "Parse zero or more chained `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ...
+[WHERE expr]' clauses.  Returns (values TARGET ACTION SETS WHERE EXTRA) where
+TARGET..WHERE describe the first clause and EXTRA is a list of
+(target action sets where) for any subsequent chained clauses."
+  (unless (accept-kw "on")
+    (return-from parse-upsert-clause (values nil nil nil nil nil)))
+  (let ((first (parse-one-upsert-clause))
+        (extra nil))
+    (do ()
+        ((not (accept-kw "on")))
+      (push (parse-one-upsert-clause) extra))
+    (when extra
+      (unsupported "chained ON CONFLICT clauses are not supported"))
+    (values (first first) (second first) (third first) (fourth first)
+            (nreverse extra))))
 
 (defun parse-insert-body (or-clause)
-  "Parse `INTO tbl [(cols)] VALUES ... | SELECT ... [ON CONFLICT ...]
-[RETURNING ...]' after the INSERT [OR ...] / REPLACE introducer."
+  "Parse `INTO tbl [(cols)] VALUES ... | SELECT ... | DEFAULT VALUES
+[ON CONFLICT ...] [RETURNING ...]' after the INSERT [OR ...] / REPLACE introducer."
   (expect-kw "into")
   (let ((table (parse-table-name "table name"))
-        (columns nil) (rows nil) (query nil)
-        (target nil) (action nil) (sets nil) (uwhere nil) (returning nil))
+        (columns nil) (rows nil) (query nil) (default-values nil)
+        (target nil) (action nil) (sets nil) (uwhere nil) (extra nil)
+        (returning nil))
     (when (and (punct-p (peek) "(")
                (not (kw-p (peek 1) "select"))
                (not (kw-p (peek 1) "with")))
@@ -1192,14 +1229,21 @@ SETS is a list of (COLUMN . EXPRESSION) pairs."
        (setq rows (nreverse rows)))
       ((or (kw-p (peek) "select") (kw-p (peek) "with"))
        (setq query (parse-select)))
+      ((accept-kw "default")
+       (expect-kw "values")
+       (setq rows (list nil)
+             default-values t)
+       (when (null columns)
+         (unsupported "INSERT ... DEFAULT VALUES is not supported")))
       (t (syntax-err "expected VALUES or SELECT in INSERT")))
-    (multiple-value-setq (target action sets uwhere) (parse-upsert-clause))
+    (multiple-value-setq (target action sets uwhere extra) (parse-upsert-clause))
     (when (accept-kw "returning")
       (setq returning (parse-returning-list)))
     (make-stmt-insert :table table :columns columns :rows rows :query query
                       :or-clause or-clause :upsert-target target
                       :upsert-action action :upsert-sets sets
-                      :upsert-where uwhere :returning returning)))
+                      :upsert-where uwhere :extra-conflicts extra
+                      :default-values default-values :returning returning)))
 
 (defun parse-insert ()
   (let ((or-clause nil))
@@ -1297,6 +1341,7 @@ silently ignored."
   (let ((parent (parse-table-name "referenced table name"))
         (pcols nil)
         (on-delete :no-action)
+        (on-update :no-action)
         (deferrable nil)
         (initially-deferred nil))
     (when (accept-punct "(")
@@ -1311,6 +1356,7 @@ silently ignored."
             (setq on-delete (parse-fk-action "DELETE")))
            ((accept-kw "update")
             (let ((act (parse-fk-action "UPDATE")))
+              (setq on-update act)
               ;; ON UPDATE referential actions are not implemented: say so
               ;; loudly rather than silently treating them as NO ACTION.
               (unless (eq act :no-action)
@@ -1332,6 +1378,7 @@ silently ignored."
     (when (and pcols (/= (length pcols) 1))
       (unsupported "composite FOREIGN KEY constraints are not supported"))
     (make-fk-def :parent parent :cols pcols :on-delete on-delete
+                 :on-update on-update
                  :deferrable deferrable
                  :initially-deferred (and deferrable initially-deferred))))
 
@@ -1361,7 +1408,7 @@ silently ignored."
   (let ((name (parse-name "column name"))
         (type "BLOB")
         (type-given nil)
-        (notnull nil) (pk nil) (uniq nil) (default nil)
+        (notnull nil) (pk nil) (pk-desc nil) (uniq nil) (default nil)
         (default-text nil) (autoincrement nil)
         (checks nil) (refs nil)
         (collation "BINARY")
@@ -1372,7 +1419,11 @@ silently ignored."
     (do ((more t))
         ((not more))
       (cond
-        ((accept-kw "primary") (expect-kw "key") (setq pk t))
+        ((accept-kw "primary")
+         (expect-kw "key")
+         (setq pk t)
+         (cond ((accept-kw "asc") (setq pk-desc nil))
+               ((accept-kw "desc") (setq pk-desc t))))
         ((accept-kw "not") (expect-kw "null") (setq notnull t))
         ((accept-kw "null") nil)
         ((accept-kw "unique") (setq uniq t))
@@ -1411,6 +1462,7 @@ silently ignored."
                   :generated-text gen-text
                   :generated-stored-p gen-stored
                   :pk-ordinal (if pk 1 nil)
+                  :pk-desc pk-desc
                   :autoincrement autoincrement
                   :checks (nreverse checks)
                   :references (nreverse refs))))
@@ -1420,20 +1472,42 @@ silently ignored."
     (unsupported "composite ~A constraints are not supported" kind))
   (first cols))
 
+(defun parse-indexed-column-name ()
+  "Parse `col [COLLATE name] [ASC|DESC]' inside a table-level PK / UNIQUE list.
+Returns (values NAME DESC-P)."
+  (let ((name (parse-name "column name"))
+        (desc nil))
+    (when (accept-kw "collate")
+      (parse-collation-name))
+    (cond ((accept-kw "asc") (setq desc nil))
+          ((accept-kw "desc") (setq desc t)))
+    (values name desc)))
+
 (defun parse-table-constraint (mark-pk mark-uniques)
   "Parse a table level PRIMARY KEY / UNIQUE constraint; return updated marks.
-MARK-PK is the list of PRIMARY KEY column names (in key order), MARK-UNIQUES
-the accumulated list of UNIQUE column-name lists."
+MARK-PK is the list of (COLUMN-NAME . DESC-P) pairs (in key order),
+MARK-UNIQUES the accumulated list of UNIQUE column-name lists."
   (cond
     ((accept-kw "primary")
      (expect-kw "key")
      (expect-punct "(")
-     (let ((cols (parse-name-list)))
+     (let ((cols nil) (go-on t))
+       (do ()
+           ((not go-on) (setq cols (nreverse cols)))
+         (multiple-value-bind (nm desc) (parse-indexed-column-name)
+           (push (cons nm desc) cols))
+         (setq go-on (accept-punct ",")))
        (expect-punct ")")
        (values cols mark-uniques)))
     ((accept-kw "unique")
      (expect-punct "(")
-     (let ((cols (parse-name-list)))
+     (let ((cols nil) (go-on t))
+       (do ()
+           ((not go-on) (setq cols (nreverse cols)))
+         (multiple-value-bind (nm desc) (parse-indexed-column-name)
+           (declare (ignore desc))
+           (push nm cols))
+         (setq go-on (accept-punct ",")))
        (expect-punct ")")
        (values mark-pk (cons cols mark-uniques))))
     (t (unsupported "table CONSTRAINT form is not supported"))))
@@ -1514,20 +1588,23 @@ FOREIGN keyword; return (child-column-names . FK-DEF)."
     (when mark-pk
       (let ((seen (make-hash-table :test 'equal))
             (ord 0))
-        (dolist (nm mark-pk)
-          (incf ord)
-          (when (nth-value 1 (gethash nm seen))
-            (error 'sql-runtime-error :code "42701"
-                   :message (format nil "duplicate column name: ~A" nm)))
-          (setf (gethash nm seen) t)
-          (let ((col (find nm cols :key #'col-def-name :test #'string=)))
-            (cond ((null col)
-                   (unsupported "PRIMARY KEY names unknown column ~A" nm))
-                  ((col-def-primary-key col)
-                   (unsupported "table ~A has more than one primary key" name))
-                  (t (setf (col-def-primary-key col) t
-                           (col-def-not-null col) t
-                           (col-def-pk-ordinal col) ord)))))))
+        (dolist (entry mark-pk)
+          (let ((nm (car entry))
+                (desc (cdr entry)))
+            (incf ord)
+            (when (nth-value 1 (gethash nm seen))
+              (error 'sql-runtime-error :code "42701"
+                     :message (format nil "duplicate column name: ~A" nm)))
+            (setf (gethash nm seen) t)
+            (let ((col (find nm cols :key #'col-def-name :test #'string=)))
+              (cond ((null col)
+                     (unsupported "PRIMARY KEY names unknown column ~A" nm))
+                    ((col-def-primary-key col)
+                     (unsupported "table ~A has more than one primary key" name))
+                    (t (setf (col-def-primary-key col) t
+                             (col-def-not-null col) t
+                             (col-def-pk-ordinal col) ord
+                             (col-def-pk-desc col) desc))))))))
     (dolist (ulist (nreverse mark-uniques))
       (dolist (nm ulist)
         (unless (find nm cols :key #'col-def-name :test #'string=)
@@ -1593,12 +1670,15 @@ Returns (values EXPRESSION SOURCE-TEXT)."
     (cons (nreverse exprs) (nreverse texts))))
 
 (defun parse-create-view (temp)
-  "Parse `VIEW [IF NOT EXISTS] name AS <select>' after CREATE [TEMP] VIEW."
+  "Parse `VIEW [IF NOT EXISTS] name [(cols)] AS <select>' after CREATE [TEMP] VIEW."
   (let ((ine (parse-if-not-exists))
-        (name (parse-name "view name")))
+        (name (parse-name "view name"))
+        (columns nil))
     (when (accept-punct ".")
       (unsupported "schema-qualified view names are not supported"))
-    (when (punct-p (peek) "(")
+    (when (accept-punct "(")
+      (setq columns (parse-name-list))
+      (expect-punct ")")
       (unsupported "CREATE VIEW with a column list is not supported"))
     (expect-kw "as")
     (let* ((start *tpos*)
@@ -1608,7 +1688,8 @@ Returns (values EXPRESSION SOURCE-TEXT)."
       (when (or (null text) (= (length text) 0))
         (syntax-err "CREATE VIEW requires a SELECT statement"))
       (make-stmt-create-view :name name :query-text text
-                             :temp temp :if-not-exists ine))))
+                             :temp temp :if-not-exists ine
+                             :columns columns))))
 
 (defun parse-create-trigger (temp start-idx)
   "Parse `TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER] (INSERT|DELETE|UPDATE
@@ -2034,7 +2115,7 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
       (expect-punct ")")
       (make-cte-def :name name :columns cols :query q :recursive recursive))))
 
-(defun parse-with ()
+(defun parse-with (&optional allow-dml)
   (expect-kw "with")
   (let ((recursive nil)
         (ctes nil))
@@ -2049,7 +2130,22 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
         ((not more))
       (push (parse-cte-def recursive) ctes)
       (setq more (accept-punct ",")))
-    (make-stmt-with :ctes (nreverse ctes) :query (parse-select))))
+    (let ((cte-list (nreverse ctes)))
+      (cond
+        ((and allow-dml (or (kw-p (peek) "insert") (kw-p (peek) "replace")))
+         (let ((st (parse-insert)))
+           (setf (stmt-insert-ctes st) cte-list)
+           (unsupported "WITH clause on INSERT/UPDATE/DELETE is not supported")))
+        ((and allow-dml (kw-p (peek) "update"))
+         (let ((st (parse-update)))
+           (setf (stmt-update-ctes st) cte-list)
+           (unsupported "WITH clause on INSERT/UPDATE/DELETE is not supported")))
+        ((and allow-dml (kw-p (peek) "delete"))
+         (let ((st (parse-delete)))
+           (setf (stmt-delete-ctes st) cte-list)
+           (unsupported "WITH clause on INSERT/UPDATE/DELETE is not supported")))
+        (t
+         (make-stmt-with :ctes cte-list :query (parse-select)))))))
 
 (defun select-start-token-p (tok)
   "True when TOK starts a query: SELECT or a WITH clause."
@@ -2128,13 +2224,28 @@ exactly as it would be on its own."
 ;;;; Statements / entry points
 ;;;; ---------------------------------------------------------------------------
 
+(defun parse-analyze ()
+  "ANALYZE [[schema.]name].  AST-ready; executor hook is not yet wired."
+  (expect-kw "analyze")
+  (let ((stmt (cond
+                ((or (eof-p (peek)) (punct-p (peek) ";"))
+                 (make-stmt-analyze))
+                ((name-token-p (peek))
+                 (let ((name (parse-name "object name")))
+                   (if (accept-punct ".")
+                       (make-stmt-analyze :schema name :name (parse-name "object name"))
+                       (make-stmt-analyze :name name))))
+                (t (syntax-err "expected an object name after ANALYZE")))))
+    (declare (ignore stmt))
+    (unsupported "statement ANALYZE is not supported")))
+
 (defparameter *unsupported-statement-words*
-  '("analyze" "truncate" "grant" "revoke" "merge" "call" "prepare"
+  '("truncate" "grant" "revoke" "merge" "call" "prepare"
     "execute" "deallocate" "copy" "do" "listen" "notify"))
 
 (defparameter *statement-char-table*
   (let ((pairs '(("select" . :select)
-                 ("with" . :select)
+                 ("with" . :with)
                  ("values" . :values)
                  ("pragma" . :pragma)
                  ("insert" . :insert)
@@ -2150,6 +2261,7 @@ exactly as it would be on its own."
                  ("explain" . :explain)
                  ("vacuum" . :vacuum)
                  ("reindex" . :reindex)
+                 ("analyze" . :analyze)
                  ("attach" . :attach)
                  ("detach" . :detach)
                  ("begin" . :tx)
@@ -2168,10 +2280,11 @@ exactly as it would be on its own."
         (let ((tag (%char-bucket-get *statement-char-table* (token-val tok))))
           (cond
             ((eq tag :select) (parse-select))
+            ((eq tag :with) (parse-with t))
             ((eq tag :insert) (parse-insert))
             ((eq tag :update) (parse-update))
             ((eq tag :delete) (parse-delete))
-            ((eq tag :values) (parse-values-statement))
+            ((eq tag :values) (parse-select))
             ((eq tag :pragma) (parse-pragma))
             ((eq tag :create) (parse-create))
             ((eq tag :alter) (parse-alter))
@@ -2182,6 +2295,7 @@ exactly as it would be on its own."
             ((eq tag :explain) (parse-explain))
             ((eq tag :vacuum) (parse-vacuum))
             ((eq tag :reindex) (parse-reindex))
+            ((eq tag :analyze) (parse-analyze))
             ((eq tag :attach) (parse-attach))
             ((eq tag :detach) (parse-detach))
             ((eq tag :tx) (parse-tx))
