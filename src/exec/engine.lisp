@@ -480,12 +480,17 @@ Returns 0 on missing/short/unreadable lock file, matching DB-READ-LOCK-STAMP."
           g))))
 
 (defun db-write-lock-stamp (lf gen pid)
-  "Write (gen writer-pid) into the first 16 bytes of lock file LF."
+  "Write (gen writer-pid) into the first 16 bytes of lock file LF.
+Signals IO-ERROR if the write fails or is short, so other handles can never
+miss a generation bump."
   (when lf
     (let ((buf *lock-stamp-buf*))
       (u64le-set buf 0 gen)
       (u64le-set buf 8 pid)
-      (ignore-errors (asql.storage::os-pwrite lf buf 0 16))))
+      (let ((n (asql.storage::os-pwrite lf buf 0 16)))
+        (unless (and (integerp n) (= n 16))
+          (error 'io-error
+                 :message (format nil "short lock-stamp write (~A of 16 bytes)" n))))))
   gen)
 
 (defun db-acquire-lock (db)
@@ -495,13 +500,15 @@ Returns 0 on missing/short/unreadable lock file, matching DB-READ-LOCK-STAMP."
     (let* ((timeout-ms (max 0 (or (asql-db-busy-timeout db) 0)))
            (deadline (+ (get-internal-real-time)
                         (floor (* timeout-ms internal-time-units-per-second) 1000)))
-           (op (logior asql.storage::+lock-ex+ asql.storage::+lock-nb+)))
+           (op (logior asql.storage::+lock-ex+ asql.storage::+lock-nb+))
+           (delay 0.0005))
       (loop
         (when (asql.storage::os-flock lf op)
           (return t))
         (when (>= (get-internal-real-time) deadline)
           (error 'sql-runtime-error :code "55P03" :message "database is locked"))
-        (sleep 0.002)))))
+        (sleep delay)
+        (setq delay (min 0.005 (* delay 2.0)))))))
 
 (defun db-release-lock (db)
   (let ((lf (asql-db-lock-file db)))
@@ -570,6 +577,7 @@ unlocking <db>.lock so the retained LOCK_EX is never dropped."
       (setf (asql-db-pager db) nil
             (asql-db-wal db) nil
             (asql-db-txm db) nil))
+    (%evict-db-global-caches db)
     (clrhash (asql-db-tables db))
     (clrhash (asql-db-indexes db))
     (when (asql-db-views db) (clrhash (asql-db-views db)))
@@ -628,6 +636,63 @@ another process may have advanced the WAL."
             (asql.wal::tx-manager-undo-entries tm) nil
             (asql.wal::tx-manager-undo-count tm) 0
             (asql.wal::tx-manager-savepoints tm) nil)))
+  (values))
+
+(defun %evict-db-global-caches (db)
+  "Remove strong references to DB's tables, columns, and index hash table from
+process-global caches so closed or reloaded databases can be garbage collected."
+  (when db
+    (let ((tbls (asql-db-tables db)))
+      (when (and tbls (> (hash-table-count tbls) 0))
+        (let ((uc (and (boundp '*update-pk-row-cache*)
+                       (symbol-value '*update-pk-row-cache*)))
+              (ic (and (boundp '*insert-cols-cache*)
+                       (symbol-value '*insert-cols-cache*)))
+              (mc (and (boundp '*table-col-meta-cache*)
+                       (symbol-value '*table-col-meta-cache*)))
+              (rc (and (boundp '*rowid-col-info-cache*)
+                       (symbol-value '*rowid-col-info-cache*))))
+          (maphash (lambda (name tbl)
+                     (declare (ignore name))
+                     (when tbl
+                       (when uc (remhash tbl uc))
+                       (let ((cols (asql-table-columns tbl)))
+                         (when cols
+                           (when ic (remhash cols ic))
+                           (when mc (remhash cols mc))
+                           (when rc (remhash cols rc))))))
+                   tbls))
+        (let ((pic (and (boundp '*prepared-insert-cache*)
+                        (symbol-value '*prepared-insert-cache*))))
+          (when (and pic (> (hash-table-count pic) 0))
+            (let ((stale nil))
+              (maphash (lambda (k plan)
+                         (when (and (vectorp plan) (> (length plan) 0))
+                           (let ((t0 (svref plan 0)))
+                             (when (and (asql-table-p t0)
+                                        (stringp (asql-table-name t0))
+                                        (eq t0 (gethash (asql-table-name t0) tbls)))
+                               (push k stale)))))
+                       pic)
+              (dolist (k stale) (remhash k pic)))))
+        (let ((plc (and (boundp '*prepared-point-lookup-cache*)
+                        (symbol-value '*prepared-point-lookup-cache*))))
+          (when (and plc (> (hash-table-count plc) 0))
+            (let ((stale nil))
+              (maphash (lambda (k plan)
+                         (when (and (vectorp plan) (> (length plan) 0))
+                           (let ((t0 (svref plan 0)))
+                             (when (and (asql-table-p t0)
+                                        (stringp (asql-table-name t0))
+                                        (eq t0 (gethash (asql-table-name t0) tbls)))
+                               (push k stale)))))
+                       plc)
+              (dolist (k stale) (remhash k plc)))))))
+    (let ((ih (asql-db-indexes db))
+          (ifc (and (boundp '*index-flags-cache*)
+                    (symbol-value '*index-flags-cache*))))
+      (when (and ih ifc)
+        (remhash ih ifc))))
   (values))
 
 (defun close-db (db)
@@ -708,6 +773,8 @@ another process may have advanced the WAL."
       (ignore-errors (funcall 'pragma-clear-db-state db)))
     (when (fboundp 'clear-db-tier-b-settings)
       (ignore-errors (funcall 'clear-db-tier-b-settings db)))
+    (%evict-db-global-caches db)
+    (when (asql-db-stmt-cache db) (clrhash (asql-db-stmt-cache db)))
     (setf (asql-db-tx-active db) nil
           (asql-db-savepoints db) nil))
   (values))

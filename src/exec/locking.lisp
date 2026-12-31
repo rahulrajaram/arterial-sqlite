@@ -99,13 +99,15 @@
 (defun %tx-lock-flock-wait (file lock-op deadline)
   "Acquire non-blocking flock LOCK-OP on FILE, retrying until DEADLINE.
 Signals SQL-RUNTIME-ERROR 55P03 on timeout."
-  (let ((op (logior lock-op asql.storage::+lock-nb+)))
+  (let ((op (logior lock-op asql.storage::+lock-nb+))
+        (delay 0.0005))
     (loop
       (when (asql.storage::os-flock file op)
         (return t))
       (when (>= (get-internal-real-time) deadline)
         (error 'sql-runtime-error :code "55P03" :message "database is locked"))
-      (sleep 0.002))))
+      (sleep delay)
+      (setq delay (min 0.005 (* delay 2.0))))))
 
 (defun %tx-lock-open-wlock (db)
   "Open the `<db>.wlock` sidecar file as a POSIX fd handle."
