@@ -24,8 +24,8 @@
 (defstruct ectx frame outers db params agg excluded win)
 (defstruct rsource groups rows)
 (defstruct colref-node gi ci)          ; (group index, column index) inside a frame
-(defstruct cmp-node op left right coll) ; comparison with pre-resolved collation
-(defstruct between-node arg low high not-p coll) ; BETWEEN with pre-resolved collation
+(defstruct cmp-node op left right coll laff raff) ; comparison with pre-resolved collation and affinity
+(defstruct between-node arg low high not-p coll a-lo lo-a a-hi hi-a) ; BETWEEN with pre-resolved collation and affinity
 (defstruct gbucket rep rows)
 (defstruct orow values base-frame agg)
 
@@ -223,6 +223,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
        (if star
            (length rows)
            (let ((arg (first (func-expr-args node)))
+                 (coll (and distinct (expr-collation-name (first (func-expr-args node)) db groups)))
                  (cnt 0)
                  (seen (make-hash-table :test 'equal)))
              (dolist (r rows)
@@ -231,7 +232,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                       (v (eval-expr arg ec)))
                  (unless (sql-null-p v)
                    (if distinct
-                       (let ((k (sql-value-key v)))
+                       (let ((k (sql-collate-key v coll)))
                          (unless (nth-value 1 (gethash k seen))
                            (setf (gethash k seen) t)
                            (incf cnt)))
@@ -240,6 +241,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
       ((string= nm "group_concat")
        (let ((arg (first (func-expr-args node)))
              (sep-expr (second (func-expr-args node)))
+             (coll (and distinct (expr-collation-name (first (func-expr-args node)) db groups)))
              (cnt 0)
              (parts nil)
              (seen (make-hash-table :test 'equal)))
@@ -248,7 +250,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                                  :db db :params params))
                   (v (eval-expr arg ec)))
              (unless (sql-null-p v)
-               (let ((k (sql-value-key v)))
+               (let ((k (if distinct (sql-collate-key v coll) nil)))
                  (when (or (not distinct) (not (nth-value 1 (gethash k seen))))
                    (when distinct (setf (gethash k seen) t))
                    ;; The separator is evaluated in the same per-row context as
@@ -266,6 +268,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
              (apply #'concatenate 'string (nreverse parts)))))
       ((or (string= nm "sum") (string= nm "avg") (string= nm "total"))
        (let ((arg (first (func-expr-args node)))
+             (coll (and distinct (expr-collation-name (first (func-expr-args node)) db groups)))
              (total +sql-null+)
              (cnt 0)
              (seen (make-hash-table :test 'equal)))
@@ -274,7 +277,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                                  :db db :params params))
                   (v (eval-expr arg ec)))
              (unless (sql-null-p v)
-               (let ((k (sql-value-key v)))
+               (let ((k (if distinct (sql-collate-key v coll) nil)))
                  (when (or (not distinct) (not (nth-value 1 (gethash k seen))))
                    (when distinct (setf (gethash k seen) t))
                    (setq total (if (sql-null-p total)
@@ -289,6 +292,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                (t total))))
       ((or (string= nm "min") (string= nm "max"))
        (let ((arg (first (func-expr-args node)))
+             (coll (expr-collation-name (first (func-expr-args node)) db groups))
              (best +sql-null+)
              (ismin (string= nm "min")))
          (dolist (r rows)
@@ -298,12 +302,13 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
              (unless (sql-null-p v)
                (if (sql-null-p best)
                    (setq best v)
-                   (let ((c (sql-value-compare v best)))
+                   (let ((c (sql-value-compare v best coll)))
                      (when (if ismin (< c 0) (> c 0)) (setq best v)))))))
          best))
       ((and (string= nm "geopoly_group_bbox")
             (fboundp 'geopoly-agg-group-bbox))
        (let ((arg (first (func-expr-args node)))
+             (coll (and distinct (expr-collation-name (first (func-expr-args node)) db groups)))
              (vals nil)
              (seen (make-hash-table :test 'equal)))
          (dolist (r rows)
@@ -311,7 +316,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                                  :db db :params params))
                   (v (eval-expr arg ec)))
              (if distinct
-                 (let ((k (sql-value-key v)))
+                 (let ((k (sql-collate-key v coll)))
                    (unless (nth-value 1 (gethash k seen))
                      (setf (gethash k seen) t)
                      (push v vals)))
@@ -326,6 +331,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
            (wrong-arg-count nm))
          (if (= nargs 1)
              (let ((arg (first args))
+                   (coll (and distinct (expr-collation-name (first args) db groups)))
                    (vals nil)
                    (seen (make-hash-table :test 'equal)))
                (dolist (r rows)
@@ -333,7 +339,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                                        :db db :params params))
                         (v (eval-expr arg ec)))
                    (if distinct
-                       (let ((k (sql-value-key v)))
+                       (let ((k (sql-collate-key v coll)))
                          (unless (nth-value 1 (gethash k seen))
                            (setf (gethash k seen) t)
                            (push v vals)))
@@ -734,6 +740,359 @@ evaluated, so IIF(1,'a',no_such_col) does not resolve the untaken column."
 ;;;; Expression evaluation
 ;;;; ---------------------------------------------------------------------------
 
+;;;; ---------------------------------------------------------------------------
+;;;; SQLite type affinity (storage & comparison)
+;;;; ---------------------------------------------------------------------------
+
+(defun sql-type-affinity (decl)
+  "Determine SQLite column affinity (:integer, :text, :blob, :real, or :numeric)
+from declared column datatype DECL (datatypes3.html section 3.1)."
+  (let ((trimmed (and (stringp decl)
+                      (string-trim '(#\Space #\Tab #\Newline #\Return) decl))))
+    (if (or (null trimmed) (= (length trimmed) 0))
+        :blob
+        (let ((u (string-upcase trimmed)))
+          (cond
+            ((search "INT" u) :integer)
+            ((or (search "CHAR" u) (search "CLOB" u) (search "TEXT" u)) :text)
+            ((search "BLOB" u) :blob)
+            ((or (search "REAL" u) (search "FLOA" u) (search "DOUB" u)) :real)
+            (t :numeric))))))
+
+(defun %sql-float-exact-int (v)
+  "When double-float V is finite, within safe exact integer range, and has zero
+fractional part, return its integer value; otherwise NIL."
+  (when (and (floatp v) (= v v) (<= (abs v) 9007199254740992.0d0))
+    (let ((tr (truncate v)))
+      (when (= v (float tr 1.0d0)) tr))))
+
+(defun sql-parse-affinity-number (s)
+  "Parse S as a complete well-formed SQL numeric literal for column affinity
+conversion (optional surrounding SQL whitespace including \\v/\\f, sign,
+digits/fraction/exponent).  Returns an INTEGER (when no fraction/exponent and
+within int64 range), a DOUBLE-FLOAT (with underflow classifying to 0.0d0 via
+%JP-CLASSIFY-FLOAT-RANGE when loaded), or NIL when S is not a complete numeric
+literal."
+  (let* ((slen (length s))
+         (start 0)
+         (end slen))
+    (do () ((or (>= start end) (not (sql-ws-p (char s start))))) (incf start))
+    (do () ((or (<= end start) (not (sql-ws-p (char s (1- end)))))) (decf end))
+    (let* ((t1 (if (and (= start 0) (= end slen)) s (subseq s start end)))
+           (n (length t1)))
+      (when (> n 0)
+        (let ((i 0) (isfloat nil) (digits 0))
+          (when (and (< i n) (let ((c (char t1 i))) (or (char= c #\+) (char= c #\-))))
+            (incf i))
+          (do () ((or (>= i n) (not (digit-char-p (char t1 i))))) (incf i) (incf digits))
+          (when (and (< i n) (char= (char t1 i) #\.))
+            (setq isfloat t)
+            (incf i)
+            (do () ((or (>= i n) (not (digit-char-p (char t1 i))))) (incf i) (incf digits)))
+          (when (and (> digits 0) (< i n)
+                     (let ((c (char t1 i))) (or (char= c #\e) (char= c #\E))))
+            (setq isfloat t)
+            (incf i)
+            (when (and (< i n) (let ((c (char t1 i))) (or (char= c #\+) (char= c #\-))))
+              (incf i))
+            (let ((ed 0))
+              (do () ((or (>= i n) (not (digit-char-p (char t1 i))))) (incf i) (incf ed))
+              (when (= ed 0) (return-from sql-parse-affinity-number nil))))
+          (when (and (> digits 0) (= i n))
+            (if isfloat
+                (let ((*read-default-float-format* 'double-float))
+                  (handler-case
+                      (let ((v (float (read-from-string t1) 1.0d0)))
+                        (if (finite-double-p v) v nil))
+                    (error ()
+                      (when (fboundp '%jp-classify-float-range)
+                        (let ((ft (if (char= (char t1 0) #\+) (subseq t1 1) t1)))
+                          (when (member (funcall '%jp-classify-float-range ft)
+                                        '(:zero :underflow))
+                            0.0d0))))))
+                (handler-case
+                    (let ((iv (parse-integer t1)))
+                      (if (and (>= iv +sql-int64-min+) (<= iv +sql-int64-max+))
+                          iv
+                          (float iv 1.0d0)))
+                  (error ()
+                    (let ((*read-default-float-format* 'double-float))
+                      (handler-case
+                          (let ((v (float (read-from-string (concatenate 'string t1 ".0")) 1.0d0)))
+                            (if (finite-double-p v) v nil))
+                        (error () nil))))))))))))
+
+(defun sql-apply-affinity (v aff)
+  "Apply SQLite non-STRICT affinity AFF (:integer, :numeric, :real, :text,
+:blob, :none, or NIL) to value V."
+  (cond
+    ((or (null aff) (eq aff :blob) (eq aff :none) (sql-null-p v) (sql-blob-p v)) v)
+    ((eq aff :text)
+     (cond ((stringp v) v)
+           ((or (integerp v) (floatp v)) (sql-to-text v))
+           (t v)))
+    ((eq aff :real)
+     (cond ((floatp v) v)
+           ((integerp v) (float v 1.0d0))
+           ((stringp v)
+            (let ((n (sql-parse-affinity-number v)))
+              (cond ((null n) v)
+                    ((floatp n) n)
+                    (t (float n 1.0d0)))))
+           (t v)))
+    ((or (eq aff :integer) (eq aff :numeric))
+     (cond ((integerp v) v)
+           ((floatp v) (or (%sql-float-exact-int v) v))
+           ((stringp v)
+            (let ((n (sql-parse-affinity-number v)))
+              (cond ((null n) v)
+                    ((integerp n) n)
+                    ((floatp n) (or (%sql-float-exact-int n) n))
+                    (t v))))
+           (t v)))
+    (t v)))
+
+(defun sql-numeric-affinity-p (aff)
+  (or (eq aff :integer) (eq aff :real) (eq aff :numeric)))
+
+(defun sql-comparison-affinities (laff raff)
+  "Given operand affinities (:integer/:real/:numeric/:text/:blob/:none), return
+(values APPLY-TO-LEFT APPLY-TO-RIGHT), each NIL, :numeric, or :text
+(SQLite datatypes3.html section 4.2)."
+  (let ((ln (sql-numeric-affinity-p laff))
+        (rn (sql-numeric-affinity-p raff)))
+    (cond
+      ((and ln (not rn)) (values nil :numeric))
+      ((and rn (not ln)) (values :numeric nil))
+      ((and (eq laff :text) (eq raff :none)) (values nil :text))
+      ((and (eq raff :text) (eq laff :none)) (values :text nil))
+      (t (values nil nil)))))
+
+(defvar *query-affinity-cache* nil
+  "Optional per-query cache (DB . ENTRIES) for DB-COLUMN-AFFINITY.
+Each entry is (TABLE NAME AFFINITY-OR-NIL); bound fresh per SELECT/statement so
+DDL changes between statements can never observe stale affinities.  When NIL
+and *QUERY-COLLATION-CACHE* is bound for DB, affinity entries share that
+per-query cache tagged with :AFF (and owner-table mappings tagged with :CVEC).")
+
+(defun %cvec-owner-table (db alias cnames)
+  "Return the catalog table in DB whose cached column-name vector is EQ to
+CNAMES, or NIL when CNAMES belongs to a derived subquery, CTE, view, or USING
+merged group.  Resolves table aliases (e.g. `FROM leak a') cleanly and caches
+results per query inside *QUERY-COLLATION-CACHE* when bound."
+  (when (and db cnames)
+    (when (and (stringp alias) (not (cte-lookup alias)))
+      (let ((tbl (find-table db alias)))
+        (when (and tbl (eq cnames (table-col-name-vec tbl)))
+          (return-from %cvec-owner-table tbl))))
+    (let ((cache *query-collation-cache*))
+      (when (and cache (eq (car cache) db))
+        (dolist (e (cdr cache))
+          (when (and (eq (car e) :cvec) (eq (cadr e) cnames))
+            (return-from %cvec-owner-table (caddr e))))))
+    (let ((hit nil))
+      (maphash (lambda (k tbl)
+                 (declare (ignore k))
+                 (when (and (null hit) (eq cnames (table-col-name-vec tbl)))
+                   (setq hit tbl)))
+               (asql-db-tables db))
+      (when (and (null hit) (asql-db-temp-tables db))
+        (maphash (lambda (k tbl)
+                   (declare (ignore k))
+                   (when (and (null hit) (eq cnames (table-col-name-vec tbl)))
+                     (setq hit tbl)))
+                 (asql-db-temp-tables db)))
+      (let ((cache *query-collation-cache*))
+        (when (and cache (eq (car cache) db))
+          (setf (cdr cache) (cons (list :cvec cnames hit) (cdr cache)))))
+      hit)))
+
+(defun %groups-colinfo (db groups table name)
+  "Unambiguous COLINFO for TABLE.NAME within GROUPS (list of (ALIAS . NAMES-VEC))
+in DB.  Returns (values COLINFO RESOLVED-P): RESOLVED-P is T whenever TABLE.NAME
+matched a group in GROUPS (including derived subquery/CTE/view/ambiguous groups,
+for which COLINFO is NIL so callers MUST NOT fall back to searching unrelated
+catalog tables)."
+  (when (and db groups)
+    (let ((found nil)
+          (count 0))
+      (dolist (g groups)
+        (let ((alias (car g))
+              (cnames (cdr g)))
+          (when (or (null table) (and alias (stringp alias) (string= alias table)))
+            (let ((n (length cnames)))
+              (dotimes (i n)
+                (when (string= (aref cnames i) name)
+                  (incf count)
+                  (when (= count 1)
+                    (let ((tbl (%cvec-owner-table db alias cnames)))
+                      (when tbl
+                        (setq found (aref (asql-table-columns tbl) i)))))
+                  (return)))))))
+      (cond ((= count 1) (values found t))
+            ((> count 1) (values nil t))
+            (t (values nil nil))))))
+
+(defun %rowframe-colinfo (db frame table name)
+  "Resolve TABLE.NAME inside a single ROWFRAME without allocating.
+Returns (values COLINFO RESOLVED-P)."
+  (when (and db frame)
+    (let ((groups (rowframe-groups frame))
+          (found nil)
+          (count 0))
+      (when groups
+        (dolist (cg groups)
+          (let ((alias (colgroup-alias cg))
+                (cnames (colgroup-names cg)))
+            (when (or (null table) (and alias (stringp alias) (string= alias table)))
+              (let ((n (length cnames)))
+                (dotimes (i n)
+                  (when (string= (aref cnames i) name)
+                    (incf count)
+                    (when (= count 1)
+                      (let ((tbl (%cvec-owner-table db alias cnames)))
+                        (when tbl
+                          (setq found (aref (asql-table-columns tbl) i)))))
+                    (return)))))))
+        (cond ((= count 1) (values found t))
+              ((> count 1) (values nil t))
+              (t (values nil nil)))))))
+
+(defun %ectx-colinfo (db ec table name)
+  "Resolve TABLE.NAME against EC's frame and outer frames.
+Returns (values COLINFO RESOLVED-P)."
+  (when (and db ec)
+    (multiple-value-bind (ci ok) (%rowframe-colinfo db (ectx-frame ec) table name)
+      (when ok (return-from %ectx-colinfo (values ci t))))
+    (dolist (of (ectx-outers ec))
+      (multiple-value-bind (ci ok) (%rowframe-colinfo db of table name)
+        (when ok (return-from %ectx-colinfo (values ci t))))))
+  (values nil nil))
+
+(defun %resolve-colinfo-scoped (db table name groups ec)
+  "Resolve TABLE.NAME in GROUPS or EC.  Returns (values COLINFO RESOLVED-P)."
+  (when groups
+    (multiple-value-bind (ci ok) (%groups-colinfo db groups table name)
+      (when ok (return-from %resolve-colinfo-scoped (values ci t)))))
+  (when ec
+    (multiple-value-bind (ci ok) (%ectx-colinfo db ec table name)
+      (when ok (return-from %resolve-colinfo-scoped (values ci t)))))
+  (values nil nil))
+
+(defun %db-column-affinity-uncached (db name table)
+  "Declared SQLite affinity of column NAME (of TABLE when qualified) in DB, or
+NIL when it cannot be determined unambiguously."
+  (when db
+    (let ((found nil) (ambiguous nil) (count 0))
+      (maphash
+       (lambda (k tbl)
+         (declare (ignore k))
+         (let* ((tn (asql-table-name tbl))
+                (base (let ((dot (position #\. tn :from-end t)))
+                        (if dot (subseq tn (1+ dot)) tn))))
+           (when (or (null table) (string= base table) (string= tn table))
+             (let* ((cols (asql-table-columns tbl))
+                    (n (length cols)))
+               (dotimes (i n)
+                 (let ((c (aref cols i)))
+                   (when (string= (colinfo-name c) name)
+                     (incf count)
+                     (let ((aff (sql-type-affinity (colinfo-type c))))
+                       (if (null found)
+                           (setq found aff)
+                           (unless (eq found aff)
+                             (setq ambiguous t)))))))))))
+       (asql-db-tables db))
+      (if (or ambiguous (zerop count)) nil found))))
+
+(defun %db-column-affinity-cached (db name table)
+  "Cached catalog lookup for DB-COLUMN-AFFINITY when no GROUPS/EC matched."
+  (let ((acache *query-affinity-cache*))
+    (cond
+      ((and acache (eq (car acache) db))
+       (let ((entries (cdr acache)))
+         (dolist (e entries
+                  (let ((v (%db-column-affinity-uncached db name table)))
+                    (setf (cdr acache) (cons (list table name v) entries))
+                    v))
+           (when (and (equal (car e) table) (string= (cadr e) name))
+             (return (caddr e))))))
+      ((and *query-collation-cache* (eq (car *query-collation-cache*) db))
+       (let ((entries (cdr *query-collation-cache*)))
+         (dolist (e entries
+                  (let ((v (%db-column-affinity-uncached db name table)))
+                    (setf (cdr *query-collation-cache*)
+                          (cons (list :aff table name v) entries))
+                    v))
+           (when (and (eq (car e) :aff)
+                      (equal (cadr e) table)
+                      (string= (caddr e) name))
+             (return (cadddr e))))))
+      (t (%db-column-affinity-uncached db name table)))))
+
+(defun db-column-affinity (db name table &optional groups ec)
+  "Declared SQLite affinity of column NAME (of TABLE when qualified) in DB,
+preferring unambiguous resolution within GROUPS / EC.  When GROUPS or EC
+matches a derived subquery/CTE/view column, returns NIL instead of leaking an
+unrelated catalog table's affinity."
+  (when db
+    (multiple-value-bind (ci resolved) (%resolve-colinfo-scoped db table name groups ec)
+      (if resolved
+          (and ci (sql-type-affinity (colinfo-type ci)))
+          (%db-column-affinity-cached db name table)))))
+
+(defun %select-expr-affinity (q db)
+  "Affinity of the single projected column of SELECT Q, or :none.
+Only resolves column affinity from an explicit base table in Q's FROM clause,
+never by searching unrelated catalog tables (so derived subqueries such as
+`SELECT b FROM (SELECT 10 AS b)' stay :none, matching SQLite)."
+  (when (and (stmt-select-p q)
+             (= (length (stmt-select-columns q)) 1))
+    (let ((it (first (stmt-select-columns q))))
+      (when (select-item-p it)
+        (let ((e (select-item-expr it))
+              (from (stmt-select-from q)))
+          (do () ((not (collate-expr-p e)))
+            (setq e (collate-expr-arg e)))
+          (cond
+            ((cast-expr-p e) (sql-type-affinity (cast-expr-type e)))
+            ((subquery-expr-p e)
+             (or (%select-expr-affinity (subquery-expr-query e) db) :none))
+            ((col-expr-p e)
+             (let* ((ctbl (col-expr-table e))
+                    (cname (col-expr-name e)))
+               (if (and (table-ref-p from)
+                        (not (cte-lookup (table-ref-name from))))
+                   (let* ((alias (or (table-ref-alias from) (table-ref-name from)))
+                          (tbl (find-table db (db-qual-name
+                                               (asql.sql::table-ref-schema from)
+                                               (table-ref-name from)))))
+                     (if (and tbl
+                              (or (null ctbl)
+                                  (string= ctbl alias)
+                                  (string= ctbl (asql-table-name tbl))))
+                         (let* ((cols (asql-table-columns tbl))
+                                (n (length cols)))
+                           (or (dotimes (i n nil)
+                                 (let ((c (aref cols i)))
+                                   (when (string= (colinfo-name c) cname)
+                                     (return (sql-type-affinity (colinfo-type c))))))
+                               :none))
+                         :none))
+                   :none)))
+            (t :none)))))))
+
+(defun expr-affinity (e db &optional groups ec)
+  "SQLite expression affinity of E (:integer, :real, :numeric, :text, :blob, or :none)."
+  (cond
+    ((collate-expr-p e) (expr-affinity (collate-expr-arg e) db groups ec))
+    ((col-expr-p e)
+     (or (db-column-affinity db (col-expr-name e) (col-expr-table e) groups ec) :none))
+    ((cast-expr-p e) (sql-type-affinity (cast-expr-type e)))
+    ((subquery-expr-p e)
+     (or (%select-expr-affinity (subquery-expr-query e) db) :none))
+    (t :none)))
+
 (defvar *query-collation-cache* nil
   "Optional per-query cache (DB . ENTRIES) for DB-COLUMN-COLLATION.
 Each entry is (TABLE NAME COLLATION-OR-NIL); bound fresh per SELECT so DDL
@@ -764,44 +1123,49 @@ when it cannot be determined unambiguously."
        (asql-db-tables db))
       (if (or ambiguous (zerop count)) nil found))))
 
-(defun db-column-collation (db name table)
+(defun db-column-collation (db name table &optional groups ec)
   "Declared collation of column NAME (of TABLE when qualified) in DB, or NIL
-when it cannot be determined unambiguously.  Uses the per-query cache when bound."
+when it cannot be determined unambiguously.  Prefers unambiguous resolution
+within GROUPS / EC; when GROUPS or EC matches a derived subquery/CTE/view
+column, returns NIL instead of leaking an unrelated catalog table's collation."
   (when db
-    (let ((cache *query-collation-cache*))
-      (if (and cache (eq (car cache) db))
-          (let ((entries (cdr cache)))
-            (dolist (e entries
-                     (let ((v (%db-column-collation-uncached db name table)))
-                       (setf (cdr cache) (cons (list table name v) entries))
-                       v))
-              (when (and (equal (car e) table) (string= (cadr e) name))
-                (return (caddr e)))))
-          (%db-column-collation-uncached db name table)))))
+    (multiple-value-bind (ci resolved) (%resolve-colinfo-scoped db table name groups ec)
+      (if resolved
+          (and ci (colinfo-collation ci))
+          (let ((cache *query-collation-cache*))
+            (if (and cache (eq (car cache) db))
+                (let ((entries (cdr cache)))
+                  (dolist (e entries
+                           (let ((v (%db-column-collation-uncached db name table)))
+                             (setf (cdr cache) (cons (list table name v) entries))
+                             v))
+                    (when (and (equal (car e) table) (string= (cadr e) name))
+                      (return (caddr e)))))
+                (%db-column-collation-uncached db name table)))))))
 
-(defun expr-collation-name (e db)
+(defun expr-collation-name (e db &optional groups ec)
   "The collation expression E uses: an explicit COLLATE, else the declared
 collation of the column it names, else BINARY."
   (cond ((collate-expr-p e) (collate-expr-collation e))
         ((col-expr-p e)
-         (or (db-column-collation db (col-expr-name e) (col-expr-table e)) "BINARY"))
+         (or (db-column-collation db (col-expr-name e) (col-expr-table e) groups ec) "BINARY"))
         (t "BINARY")))
 
 (defun expr-explicit-collation (e)
   "The collation an explicit COLLATE node carries, or NIL."
   (and (collate-expr-p e) (collate-expr-collation e)))
 
-(defun compare-collation (db left right)
+(defun compare-collation (db left right &optional groups ec)
   "Collation of `LEFT <op> RIGHT': an explicit COLLATE wins (left first), then
 the declared collation of a named column, else BINARY."
   (or (expr-explicit-collation left)
       (expr-explicit-collation right)
       (let ((lc (and (col-expr-p left)
-                     (db-column-collation db (col-expr-name left) (col-expr-table left)))))
+                     (db-column-collation db (col-expr-name left) (col-expr-table left) groups ec))))
         (if (and lc (not (string= lc "BINARY")))
             lc
             (let ((rc (and (col-expr-p right)
-                           (db-column-collation db (col-expr-name right) (col-expr-table right)))))
+                           (db-column-collation db (col-expr-name right) (col-expr-table right) groups ec))))
               (if (and rc (not (string= rc "BINARY")))
                   rc
                   "BINARY"))))))
@@ -869,10 +1233,14 @@ CMP-NODE / BETWEEN-NODE.  Never mutates cached AST nodes."
             (orig-l (binary-expr-left e))
             (orig-r (binary-expr-right e)))
        (if (member op '(:eq :ne :lt :le :gt :ge))
-           (let ((coll (%normalize-coll (compare-collation db orig-l orig-r)))
-                 (nl (compile-query-expr orig-l groups db))
-                 (nr (compile-query-expr orig-r groups db)))
-             (make-cmp-node :op op :left nl :right nr :coll coll))
+           (let* ((coll (%normalize-coll (compare-collation db orig-l orig-r groups)))
+                  (la (expr-affinity orig-l db groups))
+                  (ra (expr-affinity orig-r db groups)))
+             (multiple-value-bind (al ar) (sql-comparison-affinities la ra)
+               (let ((nl (compile-query-expr orig-l groups db))
+                     (nr (compile-query-expr orig-r groups db)))
+                 (make-cmp-node :op op :left nl :right nr :coll coll
+                                :laff al :raff ar))))
            (let ((nl (compile-query-expr orig-l groups db))
                  (nr (compile-query-expr orig-r groups db)))
              (if (and (eq nl orig-l) (eq nr orig-r))
@@ -890,12 +1258,18 @@ CMP-NODE / BETWEEN-NODE.  Never mutates cached AST nodes."
      (let* ((oa (between-expr-arg e))
             (ol (between-expr-low e))
             (oh (between-expr-high e))
-            (coll (%normalize-coll (compare-collation db oa ol)))
-            (na (compile-query-expr oa groups db))
-            (nl (compile-query-expr ol groups db))
-            (nh (compile-query-expr oh groups db)))
-       (make-between-node :arg na :low nl :high nh
-                          :not-p (between-expr-not-p e) :coll coll)))
+            (coll (%normalize-coll (compare-collation db oa ol groups)))
+            (aa (expr-affinity oa db groups))
+            (la (expr-affinity ol db groups))
+            (ha (expr-affinity oh db groups)))
+       (multiple-value-bind (a-lo lo-a) (sql-comparison-affinities aa la)
+         (multiple-value-bind (a-hi hi-a) (sql-comparison-affinities aa ha)
+           (let ((na (compile-query-expr oa groups db))
+                 (nl (compile-query-expr ol groups db))
+                 (nh (compile-query-expr oh groups db)))
+             (make-between-node :arg na :low nl :high nh
+                                :not-p (between-expr-not-p e) :coll coll
+                                :a-lo a-lo :lo-a lo-a :a-hi a-hi :hi-a hi-a))))))
     ((is-null-expr-p e)
      (let* ((orig (is-null-expr-arg e))
             (na (compile-query-expr orig groups db)))
@@ -1022,16 +1396,31 @@ collated column through a collation-blind hash key."
             (g (if (= gi 0) (car gs) (nth gi gs))))
        (aref (colgroup-values g) (colref-node-ci e))))
     ((cmp-node-p e)
-     (sql-compare-op (cmp-node-op e)
-                     (eval-expr (cmp-node-left e) ec)
-                     (eval-expr (cmp-node-right e) ec)
-                     (cmp-node-coll e)))
+     (let ((l (eval-expr (cmp-node-left e) ec))
+           (r (eval-expr (cmp-node-right e) ec))
+           (al (cmp-node-laff e))
+           (ar (cmp-node-raff e)))
+       (sql-compare-op (cmp-node-op e)
+                       (if al (sql-apply-affinity l al) l)
+                       (if ar (sql-apply-affinity r ar) r)
+                       (cmp-node-coll e))))
     ((between-node-p e)
      (let* ((v (eval-expr (between-node-arg e) ec))
             (lo (eval-expr (between-node-low e) ec))
             (hi (eval-expr (between-node-high e) ec))
             (coll (between-node-coll e))
-            (r (sql-and (sql-compare-op :ge v lo coll) (sql-compare-op :le v hi coll))))
+            (a-lo (between-node-a-lo e))
+            (lo-a (between-node-lo-a e))
+            (a-hi (between-node-a-hi e))
+            (hi-a (between-node-hi-a e))
+            (r (sql-and (sql-compare-op :ge
+                                        (if a-lo (sql-apply-affinity v a-lo) v)
+                                        (if lo-a (sql-apply-affinity lo lo-a) lo)
+                                        coll)
+                        (sql-compare-op :le
+                                        (if a-hi (sql-apply-affinity v a-hi) v)
+                                        (if hi-a (sql-apply-affinity hi hi-a) hi)
+                                        coll))))
        (if (between-node-not-p e) (sql-not r) r)))
     ((collate-expr-p e) (eval-expr (collate-expr-arg e) ec))
     ((raise-expr-p e) (eval-raise-expr e ec))
@@ -1094,10 +1483,16 @@ collated column through a collation-blind hash key."
                              (- u #x10000000000000000)
                              u))))
                   ((member op '(:eq :ne :lt :le :gt :ge))
-                   (sql-compare-op op l r
-                                   (compare-collation (ectx-db ec)
-                                                      (binary-expr-left e)
-                                                      (binary-expr-right e))))
+                   (let* ((db (ectx-db ec))
+                          (le (binary-expr-left e))
+                          (re (binary-expr-right e))
+                          (la (expr-affinity le db nil ec))
+                          (ra (expr-affinity re db nil ec)))
+                     (multiple-value-bind (al ar) (sql-comparison-affinities la ra)
+                       (sql-compare-op op
+                                       (if al (sql-apply-affinity l al) l)
+                                       (if ar (sql-apply-affinity r ar) r)
+                                       (compare-collation db le re nil ec)))))
                   (t (error 'sql-runtime-error
                             :message (format nil "unknown operator ~S" op)))))))))
     ((func-expr-p e)
@@ -1107,12 +1502,28 @@ collated column through a collation-blind hash key."
     ((case-expr-p e) (eval-case e ec))
     ((cast-expr-p e) (sql-cast (eval-expr (cast-expr-arg e) ec) (cast-expr-type e)))
     ((between-expr-p e)
-     (let* ((v (eval-expr (between-expr-arg e) ec))
-            (lo (eval-expr (between-expr-low e) ec))
-            (hi (eval-expr (between-expr-high e) ec))
-            (coll (compare-collation (ectx-db ec) (between-expr-arg e) (between-expr-low e)))
-            (r (sql-and (sql-compare-op :ge v lo coll) (sql-compare-op :le v hi coll))))
-       (if (between-expr-not-p e) (sql-not r) r)))
+     (let* ((db (ectx-db ec))
+            (ae (between-expr-arg e))
+            (le (between-expr-low e))
+            (he (between-expr-high e))
+            (v (eval-expr ae ec))
+            (lo (eval-expr le ec))
+            (hi (eval-expr he ec))
+            (coll (compare-collation db ae le nil ec))
+            (aa (expr-affinity ae db nil ec))
+            (la (expr-affinity le db nil ec))
+            (ha (expr-affinity he db nil ec)))
+       (multiple-value-bind (a-lo lo-a) (sql-comparison-affinities aa la)
+         (multiple-value-bind (a-hi hi-a) (sql-comparison-affinities aa ha)
+           (let ((r (sql-and (sql-compare-op :ge
+                                             (if a-lo (sql-apply-affinity v a-lo) v)
+                                             (if lo-a (sql-apply-affinity lo lo-a) lo)
+                                             coll)
+                             (sql-compare-op :le
+                                             (if a-hi (sql-apply-affinity v a-hi) v)
+                                             (if hi-a (sql-apply-affinity hi hi-a) hi)
+                                             coll))))
+             (if (between-expr-not-p e) (sql-not r) r))))))
     ((in-expr-p e) (eval-in e ec))
     ((like-expr-p e)
      (let* ((v (eval-expr (like-expr-arg e) ec))
@@ -1196,15 +1607,20 @@ collated column through a collation-blind hash key."
 (defun eval-case (e ec)
   (let ((operand (case-expr-operand e)))
     (if operand
-        (let ((ov (eval-expr operand ec)))
+        (let ((ov (eval-expr operand ec))
+              (db (ectx-db ec))
+              (oa (expr-affinity operand (ectx-db ec) nil ec)))
           (dolist (w (case-expr-whens e))
             (let ((tv (eval-expr (car w) ec)))
               (when (and (not (sql-null-p ov))
-                         (not (sql-null-p tv))
-                         (= 0 (sql-value-compare
-                               ov tv
-                               (compare-collation (ectx-db ec) operand (car w)))))
-                (return-from eval-case (eval-expr (cdr w) ec)))))
+                         (not (sql-null-p tv)))
+                (multiple-value-bind (al ar)
+                    (sql-comparison-affinities oa (expr-affinity (car w) db nil ec))
+                  (when (= 0 (sql-value-compare
+                              (if al (sql-apply-affinity ov al) ov)
+                              (if ar (sql-apply-affinity tv ar) tv)
+                              (compare-collation db operand (car w) nil ec)))
+                    (return-from eval-case (eval-expr (cdr w) ec)))))))
           (if (case-expr-else e) (eval-expr (case-expr-else e) ec) +sql-null+))
         (progn
           (dolist (w (case-expr-whens e))
@@ -1338,7 +1754,7 @@ and no non-deterministic functions (any nested subquery is checked recursively).
               (%expr-local-p (stmt-select-limit q) al cs db)
               (%expr-local-p (stmt-select-offset q) al cs db)))))
 
-(defun %in-eval-cached-query (q db params ec coll)
+(defun %in-eval-cached-query (q db params ec coll raff-apply)
   "Evaluate uncorrelated IN subquery Q once per statement and cache an O(1) hash set."
   (declare (ignore ec))
   (let* ((cache *in-subquery-cache*)
@@ -1346,7 +1762,7 @@ and no non-deterministic functions (any nested subquery is checked recursively).
          (ckw (cond ((and coll (string-equal coll "NOCASE")) :nocase)
                     ((and coll (string-equal coll "RTRIM")) :rtrim)
                     (t :binary)))
-         (ckey (cons q ckw))
+         (ckey (list q ckw raff-apply))
          (entry (and ht-cache (gethash ckey ht-cache))))
     (unless entry
       (multiple-value-bind (cols rows)
@@ -1363,7 +1779,8 @@ and no non-deterministic functions (any nested subquery is checked recursively).
             (let ((rv (aref r 0)))
               (if (sql-null-p rv)
                   (setq has-null t)
-                  (setf (gethash (sql-collate-key rv coll) ht) t))))
+                  (let ((cv (if raff-apply (sql-apply-affinity rv raff-apply) rv)))
+                    (setf (gethash (sql-collate-key cv coll) ht) t)))))
           (setq entry (list empty has-null ht))
           (when cache
             (let ((ht-store (if (eq cache :lazy)
@@ -1373,44 +1790,63 @@ and no non-deterministic functions (any nested subquery is checked recursively).
     entry))
 
 (defun eval-in (e ec)
-  (let* ((v (eval-expr (in-expr-arg e) ec))
+  (let* ((db (ectx-db ec))
+         (arg-e (in-expr-arg e))
+         (v (eval-expr arg-e ec))
+         (vaff (expr-affinity arg-e db nil ec))
          (notp (in-expr-not-p e))
-         (coll (expr-collation-name (in-expr-arg e) (ectx-db ec)))
+         (coll (expr-collation-name arg-e db nil ec))
          (found nil)
          (has-null nil)
          (empty nil)
          (q (in-expr-query e)))
     (cond
-      ((and q *in-subquery-cache* (%in-select-uncorrelated-p q (ectx-db ec)))
-       (let* ((entry (%in-eval-cached-query q (ectx-db ec) (ectx-params ec) ec coll))
-              (ht (third entry)))
-         (setq empty (first entry)
-               has-null (second entry))
-         (unless (or empty (sql-null-p v))
-           (setq found (nth-value 1 (gethash (sql-collate-key v coll) ht))))))
+      ((and q *in-subquery-cache* (%in-select-uncorrelated-p q db))
+       (let ((qaff (or (%select-expr-affinity q db) :none)))
+         (multiple-value-bind (laff-apply raff-apply)
+             (sql-comparison-affinities vaff qaff)
+           (let* ((entry (%in-eval-cached-query q db (ectx-params ec) ec coll raff-apply))
+                  (ht (third entry))
+                  (lv (if laff-apply (sql-apply-affinity v laff-apply) v)))
+             (setq empty (first entry)
+                   has-null (second entry))
+             (unless (or empty (sql-null-p lv))
+               (setq found (nth-value 1 (gethash (sql-collate-key lv coll) ht))))))))
       (q
-       (multiple-value-bind (cols rows)
-           (exec-select q (ectx-db ec) (ectx-params ec) ec)
-         (unless (= (length cols) 1)
-           (error 'sql-runtime-error :code "21000"
-                  :message (format nil "sub-select returns ~D columns - expected 1"
-                                   (length cols))))
-         (when (null rows) (setq empty t))
-         (dolist (r rows)
-           (let ((rv (aref r 0)))
-             (cond ((sql-null-p rv) (setq has-null t))
-                   ((and (not (sql-null-p v))
-                         (= 0 (sql-value-compare v rv coll)))
-                    (setq found t)))))))
+       (let ((qaff (or (%select-expr-affinity q db) :none)))
+         (multiple-value-bind (laff-apply raff-apply)
+             (sql-comparison-affinities vaff qaff)
+           (let ((lv (if laff-apply (sql-apply-affinity v laff-apply) v)))
+             (multiple-value-bind (cols rows)
+                 (exec-select q db (ectx-params ec) ec)
+               (unless (= (length cols) 1)
+                 (error 'sql-runtime-error :code "21000"
+                        :message (format nil "sub-select returns ~D columns - expected 1"
+                                         (length cols))))
+               (when (null rows) (setq empty t))
+               (dolist (r rows)
+                 (let ((rv (aref r 0)))
+                   (cond ((sql-null-p rv) (setq has-null t))
+                         ((and (not (sql-null-p lv))
+                               (= 0 (sql-value-compare
+                                     lv
+                                     (if raff-apply (sql-apply-affinity rv raff-apply) rv)
+                                     coll)))
+                          (setq found t))))))))))
       (t
        (let ((items (in-expr-items e)))
          (when (null items) (setq empty t))
          (dolist (it items)
            (let ((rv (eval-expr it ec)))
              (cond ((sql-null-p rv) (setq has-null t))
-                   ((and (not (sql-null-p v))
-                         (= 0 (sql-value-compare v rv coll)))
-                    (setq found t))))))))
+                   ((not (sql-null-p v))
+                    (multiple-value-bind (laff-apply raff-apply)
+                        (sql-comparison-affinities vaff (expr-affinity it db nil ec))
+                      (when (= 0 (sql-value-compare
+                                  (if laff-apply (sql-apply-affinity v laff-apply) v)
+                                  (if raff-apply (sql-apply-affinity rv raff-apply) rv)
+                                  coll))
+                        (setq found t))))))))))
     (cond
       (empty (if notp 1 0))
       ((sql-null-p v) +sql-null+)
@@ -2083,8 +2519,15 @@ single [start, end) binary search on the sorted bucket vector."
             (let ((v (index-const-value (third hit) db params)))
               ;; a constant that cannot be evaluated here falls back to the scan
               (unless (eq v :asql-index-bail)
-                (let ((colidx (first hit))
-                      (op (second hit)))
+                (let* ((colidx (first hit))
+                       (op (second hit))
+                       (caff (sql-type-affinity
+                              (colinfo-type (aref (asql-table-columns tbl) colidx))))
+                       (rhs-aff (expr-affinity (third hit) db)))
+                  (multiple-value-bind (c-apply v-apply)
+                      (sql-comparison-affinities caff rhs-aff)
+                    (when c-apply (return-from index-lookup-rows (values nil nil)))
+                    (when v-apply (setq v (sql-apply-affinity v v-apply))))
                   (if (eq op :eq)
                       (return-from index-lookup-rows
                         (values (index-eq-rows tbl colidx v) t))
@@ -2120,6 +2563,18 @@ single [start, end) binary search on the sorted bucket vector."
                   (hv (index-const-value hi db params)))
               (when (or (eq lv :asql-index-bail) (eq hv :asql-index-bail))
                 (return-from index-lookup-rows (values nil nil)))
+              (let ((caff (sql-type-affinity
+                           (colinfo-type (aref (asql-table-columns tbl) colidx))))
+                    (laff (expr-affinity lo db))
+                    (haff (expr-affinity hi db)))
+                (multiple-value-bind (c-lo lo-apply)
+                    (sql-comparison-affinities caff laff)
+                  (multiple-value-bind (c-hi hi-apply)
+                      (sql-comparison-affinities caff haff)
+                    (when (or c-lo c-hi)
+                      (return-from index-lookup-rows (values nil nil)))
+                    (when lo-apply (setq lv (sql-apply-affinity lv lo-apply)))
+                    (when hi-apply (setq hv (sql-apply-affinity hv hi-apply))))))
               ;; a NULL bound makes every BETWEEN comparison unknown
               (if (or (sql-null-p lv) (sql-null-p hv))
                   (return-from index-lookup-rows (values nil t))
