@@ -341,6 +341,53 @@ written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
               (%flatten-cross-leaves (join-ref-right ref)))
       (list ref)))
 
+(defun %restore-cross-leaf-order (acc orig-leaves joined-leaves)
+  "Restore ORIG-LEAVES group and column order on ACC when greedy joining
+reordered leaves into JOINED-LEAVES.  Returns ACC untouched when the order
+already matches."
+  (let ((same t))
+    (do ((x orig-leaves (cdr x))
+         (y joined-leaves (cdr y)))
+        ((or (null x) (null y))
+         (when (or x y) (setq same nil)))
+      (unless (eq (car x) (car y))
+        (setq same nil)
+        (return)))
+    (when same
+      (return-from %restore-cross-leaf-order acc)))
+  (let ((src-info nil)
+        (src-off 0))
+    (dolist (lf joined-leaves)
+      (let ((w (rsource-width lf)))
+        (push (list lf src-off w) src-info)
+        (incf src-off w)))
+    (let ((orig-groups nil)
+          (segs nil)
+          (dst-off 0))
+      (dolist (lf orig-leaves)
+        (setq orig-groups (append orig-groups (rsource-groups lf)))
+        (let* ((info (assoc lf src-info :test #'eq))
+               (s (second info))
+               (w (third info)))
+          (when (> w 0)
+            (push (list s dst-off w) segs))
+          (incf dst-off w)))
+      (setq segs (nreverse segs))
+      (let ((rows (rsource-rows acc)))
+        (if (null rows)
+            (make-rsource :groups orig-groups :rows nil)
+            (let ((out nil))
+              (dolist (r rows)
+                (let ((nr (make-array dst-off)))
+                  (dolist (seg segs)
+                    (let ((s (first seg))
+                          (d (second seg))
+                          (w (third seg)))
+                      (dotimes (i w)
+                        (setf (aref nr (+ d i)) (aref r (+ s i))))))
+                  (push nr out)))
+              (make-rsource :groups orig-groups :rows (nreverse out))))))))
+
 (defun %build-cross-with-preds (ref preds db params outers)
   "Flatten :CROSS joins, apply single-table WHERE filters to every leaf first,
 then greedily order joins: start with the smallest filtered leaf and repeatedly
@@ -379,6 +426,7 @@ multi-way joins like SQLite's 17-table select5.test queries."
         (when (< (length (rsource-rows lf)) (length (rsource-rows best)))
           (setq best lf)))
       (let ((acc best)
+            (joined-leaves (list best))
             (rem (remove best leaves :test #'eq :count 1)))
         ;; 3. Greedily attach the next best remaining leaf.
         (loop while rem do
@@ -446,8 +494,9 @@ multi-way joins like SQLite's 17-table select5.test queries."
                                 (dolist (rr rrows) (push (concat-rows lr rr) out)))
                               (nreverse out))))))
               (setq acc (make-rsource :groups groups :rows rows)
+                    joined-leaves (cons chosen joined-leaves)
                     rem (remove chosen rem :test #'eq :count 1)))))
-        acc))))
+        (%restore-cross-leaf-order acc leaves (nreverse joined-leaves))))))
 
 (defun make-reusable-frame (groups)
   "Build a mutable ROWFRAME skeleton matching RSource GROUPS."
