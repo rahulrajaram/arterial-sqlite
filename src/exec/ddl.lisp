@@ -24,11 +24,15 @@
     (let ((defs (stmt-create-table-columns stmt))
           (infos nil)
           (seen (make-hash-table :test 'equal)))
-      ;; WITHOUT ROWID requires an explicit PRIMARY KEY
+      ;; WITHOUT ROWID requires an explicit PRIMARY KEY and forbids AUTOINCREMENT
       (when (and without-rowid
                  (not (some (lambda (cd) (col-def-primary-key cd)) defs)))
         (error 'sql-runtime-error :code "42000"
                :message (format nil "PRIMARY KEY missing on table ~A" name)))
+      (when (and without-rowid
+                 (some (lambda (cd) (asql.sql::col-def-autoincrement cd)) defs))
+        (error 'sql-runtime-error :code "42000"
+               :message "AUTOINCREMENT not allowed on WITHOUT ROWID tables"))
       (dolist (cd defs)
         (let ((cn (col-def-name cd)))
           (when (nth-value 1 (gethash cn seen))
@@ -90,9 +94,381 @@ non-NULL value so the catalog stays informative, defaulting to BLOB."
                 (t "BLOB")))))))
 
 
+(defun %sql-skip-ws-and-comments (seg)
+  "Index in SEG after leading whitespace and SQL comments (-- ... / /* ... */)."
+  (let ((len (length seg))
+        (i 0))
+    (loop while (< i len) do
+      (let ((ch (char seg i)))
+        (cond
+          ((or (char= ch #\Space) (char= ch #\Tab)
+               (char= ch #\Newline) (char= ch #\Return))
+           (incf i))
+          ((and (char= ch #\-) (< (1+ i) len) (char= (char seg (1+ i)) #\-))
+           (incf i 2)
+           (loop while (and (< i len) (char/= (char seg i) #\Newline)) do (incf i)))
+          ((and (char= ch #\/) (< (1+ i) len) (char= (char seg (1+ i)) #\*))
+           (incf i 2)
+           (loop while (and (< (1+ i) len)
+                            (not (and (char= (char seg i) #\*)
+                                      (char= (char seg (1+ i)) #\/))))
+                 do (incf i))
+           (when (< (1+ i) len) (incf i 2)))
+          (t (return i)))))
+    i))
+
+(defun %sql-quote-ident (name)
+  "Return NAME formatted as an SQL identifier, double-quoting if it contains
+non-identifier characters, starts with a digit, is empty, or is a SQL keyword."
+  (let ((len (length name)))
+    (if (and (> len 0)
+             (let ((c0 (char name 0)))
+               (or (alpha-char-p c0) (char= c0 #\_)))
+             (let ((ok t))
+               (dotimes (i len ok)
+                 (let ((ch (char name i)))
+                   (unless (or (and (char>= ch #\a) (char<= ch #\z))
+                               (and (char>= ch #\A) (char<= ch #\Z))
+                               (and (char>= ch #\0) (char<= ch #\9))
+                               (char= ch #\_))
+                     (setq ok nil)
+                     (return nil)))))
+             (not (asql.sql::keyword-p name)))
+        name
+        (with-output-to-string (s)
+          (write-char #\" s)
+          (dotimes (i len)
+            (let ((ch (char name i)))
+              (when (char= ch #\") (write-char #\" s))
+              (write-char ch s)))
+          (write-char #\" s)))))
+
+(defun %sql-main-schema-tok-p (tok)
+  "T when TOK names the main/public schema (unquoted or quoted)."
+  (and tok
+       (or (eq (token-kind tok) :ident) (eq (token-kind tok) :qident))
+       (member (token-val tok) '("main" "public") :test #'string=)))
+
+(defun %sql-from-clause-end-p (tok)
+  (and (eq (token-kind tok) :ident)
+       (member (token-val tok)
+               '("where" "group" "having" "order" "limit" "offset"
+                 "union" "intersect" "except")
+               :test #'string=)))
+
+(defun %sql-join-kw-p (tok)
+  (and (eq (token-kind tok) :ident)
+       (member (token-val tok)
+               '("join" "inner" "left" "right" "full" "outer" "cross" "natural")
+               :test #'string=)))
+
+(defun %rewrite-view-table-refs (sql old new)
+  "Rewrite table references and qualifier references to OLD in view query SQL
+to NEW (quoted when needed), with per-SELECT/subquery alias shadowing so
+`FROM other AS old' or `FROM other old' only shadows OLD in its own scope."
+  (handler-case
+      (let* ((toks (coerce (tokenize sql) 'simple-vector))
+             (n (length toks))
+             (old-l (string-downcase old))
+             (new-sql (%sql-quote-ident new))
+             ;; Each scope entry is (list id parent has-table-ref aliased-other)
+             (scopes nil)
+             (tok-scope (make-array n :initial-element nil))
+             (tok-table-replace (make-array n :initial-element nil)))
+        (labels ((new-scope (parent)
+                   (let ((sc (list (length scopes) parent nil nil)))
+                     (push sc scopes)
+                     sc))
+                 (scope-resolves-to-old-p (sc)
+                   (loop while sc do
+                     (when (fourth sc) (return nil))
+                     (when (third sc) (return t))
+                     (setq sc (second sc)))))
+          ;; Pass 1: assign each token a scope and mark table slots / alias shadows.
+          (let ((cur-scope (new-scope nil))
+                (depth 0)
+                ;; Stack of (depth cur-scope from-stack) saved at `('
+                (paren-stack nil)
+                ;; Stack of (cons depth state) for active FROM clauses
+                (from-stack nil))
+            (dotimes (i n)
+              (let ((tok (aref toks i)))
+                (when (eq (token-kind tok) :eof) (return))
+                (setf (aref tok-scope i) cur-scope)
+                (let* ((prev (and (> i 0) (aref toks (1- i))))
+                       (prev2 (and (> i 1) (aref toks (- i 2))))
+                       (top-from (car from-stack))
+                       (in-from (and top-from (= (car top-from) depth)))
+                       (fstate (and in-from (cdr top-from)))
+                       (is-ident (or (eq (token-kind tok) :ident)
+                                     (eq (token-kind tok) :qident)))
+                       (is-old (and is-ident (string= (token-val tok) old-l))))
+                  (cond
+                    ((punct-p tok "(")
+                     (push (list depth cur-scope from-stack) paren-stack)
+                     (incf depth)
+                     (let ((next (and (< (1+ i) n) (aref toks (1+ i)))))
+                       (when (and next (eq (token-kind next) :ident)
+                                  (member (token-val next) '("select" "with") :test #'string=))
+                         (setq cur-scope (new-scope cur-scope)
+                               from-stack nil))))
+                    ((punct-p tok ")")
+                     (when paren-stack
+                       (let ((saved (pop paren-stack)))
+                         (setq depth (first saved)
+                               cur-scope (second saved)
+                               from-stack (third saved))
+                         ;; Closing a derived table `(SELECT ...) alias' puts the
+                         ;; enclosing FROM clause in :after-table state.
+                         (when (and from-stack (= (caar from-stack) depth)
+                                    (eq (cdar from-stack) :expect-table))
+                           (setf (cdr (car from-stack)) :after-table)))))
+                    ((and (eq (token-kind tok) :ident)
+                          (string= (token-val tok) "union")
+                          (not in-from))
+                     (setq cur-scope (new-scope nil)
+                           from-stack nil))
+                    ((and (eq (token-kind tok) :ident)
+                          (member (token-val tok) '("intersect" "except") :test #'string=)
+                          (not in-from))
+                     (setq cur-scope (new-scope nil)
+                           from-stack nil))
+                    ((and (eq (token-kind tok) :ident)
+                          (string= (token-val tok) "from"))
+                     (push (cons depth :expect-table) from-stack))
+                    ((and in-from (%sql-from-clause-end-p tok))
+                     (pop from-stack)
+                     (when (member (token-val tok) '("union" "intersect" "except") :test #'string=)
+                       (setq cur-scope (new-scope nil))))
+                    (in-from
+                     (cond
+                       ((eq fstate :expect-table)
+                        (cond
+                          ((and prev (punct-p prev "."))
+                           (when (and is-old (%sql-main-schema-tok-p prev2))
+                             (setf (third cur-scope) t)
+                             (setf (aref tok-table-replace i) t))
+                           (setf (cdr top-from) :after-table))
+                          ((and prev (punct-p prev "."))
+                           (setf (cdr top-from) :after-table))
+                          (is-ident
+                           (let ((next (and (< (1+ i) n) (aref toks (1+ i)))))
+                             (cond
+                               ((and next (punct-p next "."))
+                                ;; Schema qualifier, wait for `.table'.
+                                nil)
+                               (t
+                                (when is-old
+                                  (setf (third cur-scope) t)
+                                  (setf (aref tok-table-replace i) t))
+                                (setf (cdr top-from) :after-table)))))))
+                       ((eq fstate :after-table)
+                        (cond
+                          ((and (eq (token-kind tok) :ident)
+                                (string= (token-val tok) "as"))
+                           (setf (cdr top-from) :after-as))
+                          ((punct-p tok ",")
+                           (setf (cdr top-from) :expect-table))
+                          ((%sql-join-kw-p tok)
+                           (when (string= (token-val tok) "join")
+                             (setf (cdr top-from) :expect-table)))
+                          ((and (eq (token-kind tok) :ident)
+                                (member (token-val tok) '("on" "using") :test #'string=))
+                           (setf (cdr top-from) :in-on))
+                          (is-ident
+                           ;; Implicit table alias without AS (e.g. `FROM other t1')
+                           (when is-old
+                             (setf (fourth cur-scope) t))
+                           (setf (cdr top-from) :after-alias))))
+                       ((eq fstate :after-as)
+                        (when is-ident
+                          (when is-old
+                            (setf (fourth cur-scope) t))
+                          (setf (cdr top-from) :after-alias)))
+                       ((eq fstate :after-alias)
+                        (cond
+                          ((punct-p tok ",")
+                           (setf (cdr top-from) :expect-table))
+                          ((%sql-join-kw-p tok)
+                           (when (string= (token-val tok) "join")
+                             (setf (cdr top-from) :expect-table)))
+                          ((and (eq (token-kind tok) :ident)
+                                (member (token-val tok) '("on" "using") :test #'string=))
+                           (setf (cdr top-from) :in-on))))
+                       ((eq fstate :in-on)
+                        (cond
+                          ((punct-p tok ",")
+                           (setf (cdr top-from) :expect-table))
+                          ((%sql-join-kw-p tok)
+                           (when (string= (token-val tok) "join")
+                             (setf (cdr top-from) :expect-table))))))))))))
+          ;; Quick bail if OLD never appeared as a table anywhere.
+          (unless (some #'third scopes)
+            (return-from %rewrite-view-table-refs sql))
+          ;; Pass 2: emit SQL replacing table slots and unshadowed qualifier slots.
+          (let ((out (make-array (length sql) :element-type 'character
+                                              :fill-pointer 0 :adjustable t))
+                (prev-pos 0)
+                (changed nil))
+            (dotimes (i n)
+              (let* ((tok (aref toks i))
+                     (end (token-pos tok)))
+                (when (eq (token-kind tok) :eof) (return))
+                (let* ((prev (and (> i 0) (aref toks (1- i))))
+                       (prev2 (and (> i 1) (aref toks (- i 2))))
+                       (next (and (< (1+ i) n) (aref toks (1+ i))))
+                       (sc (aref tok-scope i))
+                       (is-ident (or (eq (token-kind tok) :ident)
+                                     (eq (token-kind tok) :qident)))
+                       (replace-p
+                         (or (aref tok-table-replace i)
+                             (and is-ident
+                                  (string= (token-val tok) old-l)
+                                  (or (not (and prev (punct-p prev ".")))
+                                      (%sql-main-schema-tok-p prev2))
+                                  next (punct-p next ".")
+                                  (scope-resolves-to-old-p sc))))
+                       (seg (subseq sql prev-pos end)))
+                  (if replace-p
+                      (let ((lead (%sql-skip-ws-and-comments seg)))
+                        (setq changed t)
+                        (dotimes (k lead) (vector-push-extend (char seg k) out))
+                        (dotimes (k (length new-sql))
+                          (vector-push-extend (char new-sql k) out)))
+                      (dotimes (k (length seg)) (vector-push-extend (char seg k) out))))
+                (setq prev-pos end)))
+            (if (not changed)
+                sql
+                (let ((tail (subseq sql prev-pos)))
+                  (dotimes (k (length tail)) (vector-push-extend (char tail k) out))
+                  (coerce out 'string))))))
+    (error () sql)))
+
+(defun %views-rename-table (db old new)
+  "Rewrite view query text in main and temp view catalogs when table OLD is
+renamed to NEW, validating every rewritten view with PREPARE-VIEW-COLS and
+rolling back any candidate that fails to prepare."
+  (dolist (ht (list (db-main-views db) (db-temp-views db)))
+    (when ht
+      (let ((originals nil))
+        (maphash (lambda (k v)
+                   (let* ((qtxt (asql-view-query-text v))
+                          (ntxt (%rewrite-view-table-refs qtxt old new)))
+                     (unless (string= ntxt qtxt)
+                       (let ((qs (handler-case (asql.sql:parse-sql-all ntxt)
+                                   (error () nil))))
+                         (when (and qs (null (cdr qs)))
+                           (push (cons k v) originals)
+                           (setf (gethash k ht)
+                                 (make-asql-view :name (asql-view-name v)
+                                                 :query-text ntxt
+                                                 :temp (asql-view-temp v))))))))
+                 ht)
+        ;; Roll back any rewritten view that fails PREPARE-VIEW-COLS (repeat
+        ;; until fixed point in case another view depended on a reverted view).
+        (loop with reverted-any = t
+              while reverted-any do
+          (setq reverted-any nil)
+          (dolist (orig originals)
+            (let* ((k (car orig))
+                   (old-v (cdr orig))
+                   (cur-v (gethash k ht)))
+              (unless (eq cur-v old-v)
+                (unless (handler-case (progn (prepare-view-cols db cur-v) t)
+                          (error () nil))
+                  (setf (gethash k ht) old-v
+                        reverted-any t))))))))))
+
+(defun rename-table-in-expr (e old new)
+  "A non-mutating copy of expression E with col-expr table qualifiers matching
+OLD rewritten to NEW."
+  (cond
+    ((col-expr-p e)
+     (if (and (col-expr-table e) (string= (col-expr-table e) old))
+         (make-col-expr :table new :name (col-expr-name e))
+         e))
+    ((unary-expr-p e)
+     (make-unary-expr :op (unary-expr-op e)
+                      :arg (rename-table-in-expr (unary-expr-arg e) old new)))
+    ((binary-expr-p e)
+     (make-binary-expr :op (binary-expr-op e)
+                       :left (rename-table-in-expr (binary-expr-left e) old new)
+                       :right (rename-table-in-expr (binary-expr-right e) old new)))
+    ((func-expr-p e)
+     (make-func-expr :name (func-expr-name e)
+                     :args (mapcar (lambda (a) (rename-table-in-expr a old new))
+                                   (func-expr-args e))
+                     :distinct (func-expr-distinct e)
+                     :star (func-expr-star e)
+                     :filter (let ((f (func-expr-filter e)))
+                               (and f (rename-table-in-expr f old new)))
+                     :over (let ((w (func-expr-over e)))
+                             (when w
+                               (make-window-spec
+                                :partition (mapcar
+                                            (lambda (x) (rename-table-in-expr x old new))
+                                            (window-spec-partition w))
+                                :order-by (mapcar
+                                           (lambda (oi)
+                                             (make-order-item
+                                              :expr (rename-table-in-expr
+                                                     (order-item-expr oi) old new)
+                                              :dir (order-item-dir oi)
+                                              :nulls (order-item-nulls oi)))
+                                           (window-spec-order-by w))
+                                :frame-kind (window-spec-frame-kind w)
+                                :start (window-spec-start w)
+                                :end (window-spec-end w))))))
+    ((case-expr-p e)
+     (let ((operand (case-expr-operand e))
+           (els (case-expr-else e)))
+       (make-case-expr
+        :operand (and operand (rename-table-in-expr operand old new))
+        :whens (mapcar (lambda (p)
+                         (cons (rename-table-in-expr (car p) old new)
+                               (rename-table-in-expr (cdr p) old new)))
+                       (case-expr-whens e))
+        :else (and els (rename-table-in-expr els old new)))))
+    ((cast-expr-p e)
+     (make-cast-expr :arg (rename-table-in-expr (cast-expr-arg e) old new)
+                     :type (cast-expr-type e)))
+    ((between-expr-p e)
+     (make-between-expr :arg (rename-table-in-expr (between-expr-arg e) old new)
+                        :low (rename-table-in-expr (between-expr-low e) old new)
+                        :high (rename-table-in-expr (between-expr-high e) old new)
+                        :not-p (between-expr-not-p e)))
+    ((in-expr-p e)
+     (make-in-expr :arg (rename-table-in-expr (in-expr-arg e) old new)
+                   :items (mapcar (lambda (x) (rename-table-in-expr x old new))
+                                  (in-expr-items e))
+                   :query (in-expr-query e)
+                   :not-p (in-expr-not-p e)))
+    ((like-expr-p e)
+     (let ((esc (like-expr-escape e)))
+       (make-like-expr :arg (rename-table-in-expr (like-expr-arg e) old new)
+                       :pattern (rename-table-in-expr (like-expr-pattern e) old new)
+                       :escape (and esc (rename-table-in-expr esc old new))
+                       :not-p (like-expr-not-p e)
+                       :glob-p (like-expr-glob-p e))))
+    ((is-null-expr-p e)
+     (make-is-null-expr :arg (rename-table-in-expr (is-null-expr-arg e) old new)
+                        :not-p (is-null-expr-not-p e)))
+    ((is-distinct-expr-p e)
+     (make-is-distinct-expr
+      :left (rename-table-in-expr (is-distinct-expr-left e) old new)
+      :right (rename-table-in-expr (is-distinct-expr-right e) old new)
+      :not-p (is-distinct-expr-not-p e)))
+    ((collate-expr-p e)
+     (make-collate-expr :arg (rename-table-in-expr (collate-expr-arg e) old new)
+                        :collation (collate-expr-collation e)))
+    ((match-expr-p e)
+     (make-match-expr :left (rename-table-in-expr (match-expr-left e) old new)
+                      :right (rename-table-in-expr (match-expr-right e) old new)))
+    (t e)))
+
 (defun exec-alter-rename-table (db stmt)
   "ALTER TABLE tbl RENAME TO new-name: rename the table in the catalog and
-repoint every index built over it."
+repoint every index, trigger, and view built over it."
   (let ((old (stmt-alter-rename-table-table stmt))
         (new (stmt-alter-rename-table-new-name stmt)))
     (let ((tbl (require-table db old)))
@@ -116,10 +492,18 @@ repoint every index built over it."
                                    :table new
                                    :columns (asql-index-columns ix)
                                    :unique (asql-index-unique ix)
-                                   :predicate (asql-index-predicate ix)
+                                   :predicate (let ((p (asql-index-predicate ix)))
+                                                (and p (rename-table-in-expr p old new)))
                                    :predicate-text (asql-index-predicate-text ix)
                                    :entries (asql-index-entries ix)
-                                   :seq (asql-index-seq ix))))))
+                                   :seq (asql-index-seq ix)
+                                   :key-exprs (let ((ks (asql-index-key-exprs ix)))
+                                                (and ks
+                                                     (mapcar (lambda (e)
+                                                               (rename-table-in-expr e old new))
+                                                             ks)))
+                                   :key-texts (asql-index-key-texts ix))))))
+      (%views-rename-table db old new)
       (triggers-rename-table db old new)
       (db-mark-schema-dirty db))
     (make-exec-result :command-p t :tag "ALTER TABLE")))
