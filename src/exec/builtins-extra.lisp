@@ -150,6 +150,9 @@
         (loop while (< i len)
               do (let ((ch (char text i)))
                    (cond
+                     ((= (char-code ch) 0)
+                      (write-string text out :start i)
+                      (return))
                      ((char/= ch #\\)
                       (write-char ch out)
                       (incf i))
@@ -227,13 +230,18 @@
          (msg-arg (second args))
          (code (if (sql-null-p errcode-arg)
                    0
-                   (let ((n (sql-to-number errcode-arg)))
-                     (if (or (integerp n) (finite-double-p n))
+                   (let ((n (ignore-errors (sql-to-number errcode-arg))))
+                     (if (and (numberp n) (or (integerp n) (finite-double-p n)))
                          (truncate n)
                          0)))))
     (unless (sql-null-p msg-arg)
-      (format *error-output* "sqlite_log(~D): ~A~%" code (sql-to-text msg-arg))
-      (finish-output *error-output*))
+      (ignore-errors
+        (let ((msg (if (sql-blob-p msg-arg)
+                       (or (ignore-errors (utf8-to-string msg-arg))
+                           (concatenate 'string "X'" (string-upcase (bytes-to-hex msg-arg)) "'"))
+                       (sql-to-text msg-arg))))
+          (format *error-output* "sqlite_log(~D): ~A~%" code msg)
+          (finish-output *error-output*))))
     +sql-null+))
 
 (defun %extra-load-extension (args)
