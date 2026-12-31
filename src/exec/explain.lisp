@@ -689,7 +689,9 @@ access path return zero rows rather than a fabricated plan line."
                (error (e)
                  (error 'sql-runtime-error :message (format nil "~A" e))))))
     ;; deterministic fault hook: crash while a transaction is still open
-    (when (and (asql-db-tx-active db) (not (stmt-begin-p stmt)))
+    (when (and asql.wal::*crash-point-name*
+               (asql-db-tx-active db)
+               (not (stmt-begin-p stmt)))
       (asql.wal::crash-point "mid-tx"))
     res))
 
