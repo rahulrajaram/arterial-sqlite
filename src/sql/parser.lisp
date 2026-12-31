@@ -527,7 +527,9 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
        (next-tok)
        (let ((v (token-val tok)))
          (make-lit-expr :value (if (> v 9223372036854775807)
-                                   (float v 1.0d0)
+                                   (handler-case (float v 1.0d0)
+                                     (arithmetic-error ()
+                                       (unsupported "integer literal overflows double-float")))
                                    v))))
       ((or (eq kind :float) (eq kind :str) (eq kind :blob))
        (next-tok) (make-lit-expr :value (token-val tok)))
@@ -1500,6 +1502,7 @@ module option.  Returns (:column . NAME) or (:option . (KEY . VALUE))."
     (cond
       ((eq (token-kind tok) :str)
        (next-tok)
+       (accept-kw "unindexed")
        (cons :column (token-val tok)))
       ((name-token-p tok)
        (let ((nm (parse-name "virtual table argument")))
