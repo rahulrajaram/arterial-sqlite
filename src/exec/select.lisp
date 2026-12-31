@@ -436,6 +436,25 @@ multi-way joins like SQLite's 17-table select5.test queries."
                     rem (remove chosen rem :test #'eq :count 1)))))
         acc))))
 
+(defun make-reusable-frame (groups)
+  "Build a mutable ROWFRAME skeleton matching RSource GROUPS."
+  (let ((cgs nil))
+    (dolist (g groups (make-rowframe :groups (nreverse cgs)))
+      (push (make-colgroup :alias (car g)
+                           :names (cdr g)
+                           :values (make-array (length (cdr g))))
+            cgs))))
+
+(defun fill-reusable-frame (frame row)
+  "Populate a multi-group reusable FRAME from combined ROW vector."
+  (let ((off 0))
+    (dolist (cg (rowframe-groups frame))
+      (let* ((vals (colgroup-values cg))
+             (n (length vals)))
+        (dotimes (i n)
+          (setf (aref vals i) (aref row (+ off i))))
+        (incf off n)))))
+
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
@@ -443,151 +462,245 @@ Returns (values COLUMN-NAMES ROWS)."
                     (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
                     nil))
         ;; a MATCH evaluated anywhere in this statement records itself here,
-        ;; which is what bm25()/rank/highlight()/snippet() read back
+        ;; which is what bm25()/rank/highlight()/snippet() read back.
+        ;; Hash tables are allocated lazily on first use.
         (*fts5-match-context* nil)
-        (*fts5-match-ctx-cache* (make-hash-table :test 'equal))
-        (*in-subquery-cache* (make-hash-table :test 'equal)))
+        (*fts5-match-ctx-cache* :lazy)
+        (*in-subquery-cache* :lazy)
+        (*query-collation-cache* (cons db nil)))
     (multiple-value-bind (fcols frows fused)
         (fused-join-aggregate stmt db params outers)
       (if fused
           (values fcols frows)
           (let* ((from (stmt-select-from stmt))
-         (where (stmt-select-where stmt))
-         (rs (if from
-                 (or (index-source db from where params)
-                     (if (and where (%has-cross-join-p from))
-                         (%build-cross-with-preds from (conjuncts where) db params outers)
-                         (build-from from db params outers)))
-                 (make-rsource :groups nil :rows (list (make-array 0)))))
-         (groups (rsource-groups rs))
-         (width (rsource-width rs))
-         (rows (rsource-rows rs))
-         (proj (expand-projection (stmt-select-columns stmt) groups))
-         (outnames (coerce (mapcar #'cdr proj) 'vector))
-         (ncols (length proj))
-         (having (stmt-select-having stmt))
-         (group-by (expand-group-by (stmt-select-group-by stmt) stmt))
-         (agg-nodes (collect-agg-nodes stmt))
-         (is-agg (or group-by agg-nodes))
-         (records nil))
-    ;; ---- WHERE filter ------------------------------------------------------
-    (when where
-      (let ((acc nil))
-        (dolist (r rows)
-          (let ((ec (make-ectx :frame (row->frame groups r) :outers outers
-                               :db db :params params)))
-            (when (sql-truthy-p (eval-expr where ec)) (push r acc))))
-        (setq rows (nreverse acc))))
-    ;; ---- window function validation (before any row is touched) -------------
-    (let ((win-nodes (validate-window-usage stmt)))
-    ;; ---- grouping / aggregation + projection --------------------------------
-    ;; Windows run over the post-WHERE / post-GROUP-BY / post-HAVING row set:
-    ;; the evaluation context of every surviving row is collected first, the
-    ;; window calls are computed over exactly that set, and only then are the
-    ;; projection expressions evaluated with the window values attached.
-    (if is-agg
-        (let ((buckets nil))
-          (if group-by
-              (let ((tbl (make-hash-table :test 'equal))
-                    (all nil))
-                (dolist (r rows)
-                  (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
-                                        :db db :params params))
-                         (key (mapcar (lambda (e)
-                                        (sql-collate-key (eval-expr e ec)
-                                                         (expr-collation-name e db)))
-                                      group-by)))
-                    (let ((b (gethash key tbl)))
-                      (if b
-                          (push r (gbucket-rows b))
-                          (let ((nb (make-gbucket :rep r :rows (list r))))
-                            (setf (gethash key tbl) nb)
-                            (push nb all))))))
-                (setq buckets (nreverse all)))
-              (setq buckets
-                    (list (make-gbucket :rep (or (first rows) (make-null-vector width))
-                                        :rows rows))))
-          (let ((having-aliases (when having
-                                  (let ((aliases nil))
-                                    (dolist (si (stmt-select-columns stmt))
-                                      (let ((a (select-item-alias si)))
-                                        (when a (push a aliases))))
-                                    (when aliases
-                                      (let ((found nil))
-                                        (walk-expr
-                                         (lambda (e)
-                                           (when (and (col-expr-p e)
-                                                      (null (col-expr-table e))
-                                                      (member (col-expr-name e) aliases
-                                                              :test #'string=))
-                                             (setq found t)))
-                                         having)
-                                        (when found t))))))
-                (passing nil))
-            (dolist (b buckets)
-              (let* ((amap (let ((ht (make-hash-table :test 'eq)))
-                             (dolist (node agg-nodes)
-                               (setf (gethash node ht)
-                                     (compute-aggregate node (gbucket-rows b) groups
-                                                        db params outers)))
-                             ht))
-                     (frame (row->frame groups (gbucket-rep b)))
-                     (ec (make-ectx :frame frame :outers outers :db db :params params
-                                    :agg amap)))
-                (when (if having-aliases
-                          (let* ((vals (provisional-project-values proj ec ncols))
-                                 (alias-frame (make-rowframe
-                                               :groups (list (make-colgroup
-                                                              :alias nil
-                                                              :names outnames
-                                                              :values vals))))
-                                 (hec (make-ectx :frame frame
-                                                 :outers (cons alias-frame outers)
-                                                 :db db :params params :agg amap)))
-                            (sql-truthy-p (eval-expr having hec)))
-                          (or (null having) (sql-truthy-p (eval-expr having ec))))
-                  (push ec passing))))
-            (setq passing (nreverse passing))
-            (setq records
-                  (project-records
-                   (attach-window-values
-                    passing (compute-window-values win-nodes passing db params))
-                   proj ncols))))
-        (let ((ecs nil))
-          (dolist (r rows)
-            (push (make-ectx :frame (row->frame groups r) :outers outers
-                             :db db :params params)
-                  ecs))
-          (setq ecs (nreverse ecs))
-          (setq records
-                (project-records
-                 (attach-window-values
-                  ecs (compute-window-values win-nodes ecs db params))
-                 proj ncols))))
-    )
-    ;; ---- DISTINCT ----------------------------------------------------------
-    (when (stmt-select-distinct stmt)
-      (let ((seen (make-hash-table :test 'equal))
-            (colls (mapcar (lambda (p) (expr-collation-name (car p) db)) proj))
-            (acc nil))
-        (dolist (rec records)
-          (let* ((vals (orow-values rec))
-                 (n (length vals))
-                 (key nil))
-            (dotimes (i n)
-              (push (sql-collate-key (aref vals i) (nth i colls)) key))
-            (setq key (nreverse key))
-            (unless (nth-value 1 (gethash key seen))
-              (setf (gethash key seen) t)
-              (push rec acc))))
-        (setq records (nreverse acc))))
-    ;; ---- ORDER BY ----------------------------------------------------------
-    (when (stmt-select-order-by stmt)
-      (setq records (sort-records records outnames
-                                  (stmt-select-order-by stmt) db params outers)))
-    ;; ---- LIMIT / OFFSET ----------------------------------------------------
-    (setq records (apply-limit-offset records
-                                      (stmt-select-limit stmt)
-                                      (stmt-select-offset stmt)
-                                      db params outers))
-    (values outnames (mapcar #'orow-values records)))))))
+                 (where (stmt-select-where stmt))
+                 (rs (if from
+                         (or (index-source db from where params)
+                             (if (and where (%has-cross-join-p from))
+                                 (%build-cross-with-preds from (conjuncts where) db params outers)
+                                 (build-from from db params outers)))
+                         (make-rsource :groups nil :rows (list (make-array 0)))))
+                 (groups (rsource-groups rs))
+                 (width (rsource-width rs))
+                 (rows (rsource-rows rs))
+                 (proj (expand-projection (stmt-select-columns stmt) groups))
+                 (outnames (coerce (mapcar #'cdr proj) 'vector))
+                 (ncols (length proj))
+                 (having (stmt-select-having stmt))
+                 (group-by (expand-group-by (stmt-select-group-by stmt) stmt))
+                 (agg-nodes (collect-agg-nodes stmt))
+                 (is-agg (or group-by agg-nodes))
+                 (cwhere (when where (compile-query-expr where groups db)))
+                 (single-group-p (and groups (null (cdr groups))))
+                 (win-nodes (validate-window-usage stmt)))
+            (if (and (null is-agg) (null win-nodes))
+                ;; ---- Fused non-aggregate, non-window fast path -------------
+                ;; Reuses one mutable ROWFRAME/ECTX across all scanned rows,
+                ;; compiles projection expressions once, and skips OROW wrapping
+                ;; whenever ORDER BY is absent.  Output row vectors are always
+                ;; freshly allocated per surviving row.
+                (let* ((cproj (make-array ncols))
+                       (frame (make-reusable-frame groups))
+                       (cg0 (when single-group-p (car (rowframe-groups frame))))
+                       (ec (make-ectx :frame frame :outers outers
+                                      :db db :params params))
+                       (order-by (stmt-select-order-by stmt))
+                       (distinct (stmt-select-distinct stmt))
+                       (acc nil))
+                  (let ((pidx 0))
+                    (dolist (p proj)
+                      (setf (aref cproj pidx) (compile-query-expr (car p) groups db))
+                      (incf pidx)))
+                  (if order-by
+                      (progn
+                        (dolist (r rows)
+                          (when groups
+                            (if single-group-p
+                                (setf (colgroup-values cg0) r)
+                                (fill-reusable-frame frame r)))
+                          (when (or (null cwhere) (sql-truthy-p (eval-expr cwhere ec)))
+                            (let ((vals (make-array ncols)))
+                              (dotimes (i ncols)
+                                (setf (aref vals i) (eval-expr (aref cproj i) ec)))
+                              (push (make-orow :values vals
+                                               :base-frame (row->frame groups r)
+                                               :agg nil)
+                                    acc))))
+                        (let ((records (nreverse acc)))
+                          (when distinct
+                            (let ((seen (make-hash-table :test 'equal))
+                                  (colls (mapcar (lambda (p) (expr-collation-name (car p) db)) proj))
+                                  (dacc nil))
+                              (dolist (rec records)
+                                (let* ((vals (orow-values rec))
+                                       (n (length vals))
+                                       (key nil))
+                                  (dotimes (i n)
+                                    (push (sql-collate-key (aref vals i) (nth i colls)) key))
+                                  (setq key (nreverse key))
+                                  (unless (nth-value 1 (gethash key seen))
+                                    (setf (gethash key seen) t)
+                                    (push rec dacc))))
+                              (setq records (nreverse dacc))))
+                          (setq records (sort-records records outnames order-by db params outers))
+                          (setq records (apply-limit-offset records
+                                                            (stmt-select-limit stmt)
+                                                            (stmt-select-offset stmt)
+                                                            db params outers))
+                          (values outnames (mapcar #'orow-values records))))
+                      ;; No ORDER BY: emit plain fresh row vectors without OROW wrapping.
+                      (progn
+                        (dolist (r rows)
+                          (when groups
+                            (if single-group-p
+                                (setf (colgroup-values cg0) r)
+                                (fill-reusable-frame frame r)))
+                          (when (or (null cwhere) (sql-truthy-p (eval-expr cwhere ec)))
+                            (let ((vals (make-array ncols)))
+                              (dotimes (i ncols)
+                                (setf (aref vals i) (eval-expr (aref cproj i) ec)))
+                              (push vals acc))))
+                        (let ((out-rows (nreverse acc)))
+                          (when distinct
+                            (let ((seen (make-hash-table :test 'equal))
+                                  (colls (mapcar (lambda (p) (expr-collation-name (car p) db)) proj))
+                                  (dacc nil))
+                              (dolist (vals out-rows)
+                                (let ((n (length vals))
+                                      (key nil))
+                                  (dotimes (i n)
+                                    (push (sql-collate-key (aref vals i) (nth i colls)) key))
+                                  (setq key (nreverse key))
+                                  (unless (nth-value 1 (gethash key seen))
+                                    (setf (gethash key seen) t)
+                                    (push vals dacc))))
+                              (setq out-rows (nreverse dacc))))
+                          (setq out-rows (apply-limit-offset out-rows
+                                                             (stmt-select-limit stmt)
+                                                             (stmt-select-offset stmt)
+                                                             db params outers))
+                          (values outnames out-rows)))))
+                ;; ---- Aggregate and/or windowed path ------------------------
+                (let ((records nil))
+                  (when cwhere
+                    (let* ((frame (make-reusable-frame groups))
+                           (cg0 (when single-group-p (car (rowframe-groups frame))))
+                           (ec (make-ectx :frame frame :outers outers
+                                          :db db :params params))
+                           (acc nil))
+                      (dolist (r rows)
+                        (when groups
+                          (if single-group-p
+                              (setf (colgroup-values cg0) r)
+                              (fill-reusable-frame frame r)))
+                        (when (sql-truthy-p (eval-expr cwhere ec)) (push r acc)))
+                      (setq rows (nreverse acc))))
+                  ;; Windows run over the post-WHERE / post-GROUP-BY / post-HAVING row set:
+                  ;; the evaluation context of every surviving row is collected first, the
+                  ;; window calls are computed over exactly that set, and only then are the
+                  ;; projection expressions evaluated with the window values attached.
+                  (if is-agg
+                      (let ((buckets nil))
+                        (if group-by
+                            (let ((tbl (make-hash-table :test 'equal))
+                                  (all nil))
+                              (dolist (r rows)
+                                (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                                                      :db db :params params))
+                                       (key (mapcar (lambda (e)
+                                                      (sql-collate-key (eval-expr e ec)
+                                                                       (expr-collation-name e db)))
+                                                    group-by)))
+                                  (let ((b (gethash key tbl)))
+                                    (if b
+                                        (push r (gbucket-rows b))
+                                        (let ((nb (make-gbucket :rep r :rows (list r))))
+                                          (setf (gethash key tbl) nb)
+                                          (push nb all))))))
+                              (setq buckets (nreverse all)))
+                            (setq buckets
+                                  (list (make-gbucket :rep (or (first rows) (make-null-vector width))
+                                                      :rows rows))))
+                        (let ((having-aliases (when having
+                                                (let ((aliases nil))
+                                                  (dolist (si (stmt-select-columns stmt))
+                                                    (let ((a (select-item-alias si)))
+                                                      (when a (push a aliases))))
+                                                  (when aliases
+                                                    (let ((found nil))
+                                                      (walk-expr
+                                                       (lambda (e)
+                                                         (when (and (col-expr-p e)
+                                                                    (null (col-expr-table e))
+                                                                    (member (col-expr-name e) aliases
+                                                                            :test #'string=))
+                                                           (setq found t)))
+                                                       having)
+                                                      (when found t))))))
+                              (passing nil))
+                          (dolist (b buckets)
+                            (let* ((amap (let ((ht (make-hash-table :test 'eq)))
+                                           (dolist (node agg-nodes)
+                                             (setf (gethash node ht)
+                                                   (compute-aggregate node (gbucket-rows b) groups
+                                                                      db params outers)))
+                                           ht))
+                                   (frame (row->frame groups (gbucket-rep b)))
+                                   (ec (make-ectx :frame frame :outers outers :db db :params params
+                                                  :agg amap)))
+                              (when (if having-aliases
+                                        (let* ((vals (provisional-project-values proj ec ncols))
+                                               (alias-frame (make-rowframe
+                                                             :groups (list (make-colgroup
+                                                                            :alias nil
+                                                                            :names outnames
+                                                                            :values vals))))
+                                               (hec (make-ectx :frame frame
+                                                               :outers (cons alias-frame outers)
+                                                               :db db :params params :agg amap)))
+                                          (sql-truthy-p (eval-expr having hec)))
+                                        (or (null having) (sql-truthy-p (eval-expr having ec))))
+                                (push ec passing))))
+                          (setq passing (nreverse passing))
+                          (setq records
+                                (project-records
+                                 (attach-window-values
+                                  passing (compute-window-values win-nodes passing db params))
+                                 proj ncols))))
+                      (let ((ecs nil))
+                        (dolist (r rows)
+                          (push (make-ectx :frame (row->frame groups r) :outers outers
+                                           :db db :params params)
+                                ecs))
+                        (setq ecs (nreverse ecs))
+                        (setq records
+                              (project-records
+                               (attach-window-values
+                                ecs (compute-window-values win-nodes ecs db params))
+                               proj ncols))))
+                  ;; ---- DISTINCT ----------------------------------------------------------
+                  (when (stmt-select-distinct stmt)
+                    (let ((seen (make-hash-table :test 'equal))
+                          (colls (mapcar (lambda (p) (expr-collation-name (car p) db)) proj))
+                          (acc nil))
+                      (dolist (rec records)
+                        (let* ((vals (orow-values rec))
+                               (n (length vals))
+                               (key nil))
+                          (dotimes (i n)
+                            (push (sql-collate-key (aref vals i) (nth i colls)) key))
+                          (setq key (nreverse key))
+                          (unless (nth-value 1 (gethash key seen))
+                            (setf (gethash key seen) t)
+                            (push rec acc))))
+                      (setq records (nreverse acc))))
+                  ;; ---- ORDER BY ----------------------------------------------------------
+                  (when (stmt-select-order-by stmt)
+                    (setq records (sort-records records outnames
+                                                (stmt-select-order-by stmt) db params outers)))
+                  ;; ---- LIMIT / OFFSET ----------------------------------------------------
+                  (setq records (apply-limit-offset records
+                                                    (stmt-select-limit stmt)
+                                                    (stmt-select-offset stmt)
+                                                    db params outers))
+                  (values outnames (mapcar #'orow-values records)))))))))
