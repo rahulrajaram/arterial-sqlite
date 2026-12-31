@@ -178,7 +178,9 @@
 
 ;;; --- Encoding: jnode -> JSONB blob -----------------------------------------
 
-(defun %jbuf-emit-jnode (jb node)
+(defun %jbuf-emit-jnode (jb node &optional (depth 0))
+  (when (> depth +jsonb-max-depth+)
+    (error 'sql-runtime-error :message "JSON nesting depth exceeded"))
   (case (jnode-kind node)
     (:null (%jbuf-emit-header-only jb +jsonb-null+ 0))
     (:true (%jbuf-emit-header-only jb +jsonb-true+ 0))
@@ -194,14 +196,14 @@
     (:array
      (let ((child-buf (make-jbuf)))
        (dolist (it (jnode-items node))
-         (%jbuf-emit-jnode child-buf it))
+         (%jbuf-emit-jnode child-buf it (1+ depth)))
        (%jbuf-emit-header-only jb +jsonb-array+ (jbuf-len child-buf))
        (%jbuf-push-bytes jb (%jbuf-to-bytes child-buf))))
     (:object
      (let ((child-buf (make-jbuf)))
        (dolist (kv (jnode-items node))
          (%jbuf-emit-string child-buf (car kv))
-         (%jbuf-emit-jnode child-buf (cdr kv)))
+         (%jbuf-emit-jnode child-buf (cdr kv) (1+ depth)))
        (%jbuf-emit-header-only jb +jsonb-object+ (jbuf-len child-buf))
        (%jbuf-push-bytes jb (%jbuf-to-bytes child-buf))))
     (t (error 'sql-runtime-error :message "invalid jnode kind for JSONB encoding"))))
@@ -209,7 +211,7 @@
 (defun jnode->jsonb-blob (node)
   "Encode a JNODE tree as a SQLite JSONB binary BLOB."
   (let ((jb (make-jbuf)))
-    (%jbuf-emit-jnode jb node)
+    (%jbuf-emit-jnode jb node 0)
     (%jbuf-to-bytes jb)))
 
 ;;; --- Encoding directly from validated JSON text (byte-exact SQLite match) --
@@ -346,9 +348,8 @@
       (t
        (when (> (+ pos 9) limit) (jp-fail))
        (setq pstart (+ pos 9) plen (%jsonb-u64be-ref blob (1+ pos)))))
-    (let ((pend (+ pstart plen)))
-      (when (> pend limit) (jp-fail))
-      (values type pstart pend))))
+    (when (> plen (- limit pstart)) (jp-fail))
+    (values type pstart (+ pstart plen))))
 
 (defun %jsonb-decode-utf8 (blob start end)
   (handler-case (utf8-to-string blob start end)
@@ -375,52 +376,190 @@
           (make-jnode :kind :int :val v)))))
 
 (defun %jsonb-decode-int5 (text)
-  "Decode JSON5 hex integer payload (e.g. '0xA' / '0X10'); reject negative hex."
-  (let ((n (length text)))
-    (when (or (< n 3)
-              (not (char= (char text 0) #\0))
-              (not (let ((c (char text 1))) (or (char= c #\x) (char= c #\X)))))
+  "Decode JSON5 hex integer payload (e.g. '0xA', '0Xff', '-0xA'); reject '+0xA', '0x', '-0x'."
+  (let* ((n (length text))
+         (i 0)
+         (neg nil))
+    (when (and (< i n) (char= (char text i) #\-))
+      (setq neg t)
+      (incf i))
+    (when (or (> (+ i 3) n)
+              (not (char= (char text i) #\0))
+              (not (let ((c (char text (1+ i)))) (or (char= c #\x) (char= c #\X)))))
       (jp-fail))
+    (incf i 2)
     (let ((v 0))
-      (do ((i 2 (1+ i)))
-          ((>= i n)
+      (do ((k i (1+ k)))
+          ((>= k n)
+           (when neg (setq v (- v)))
            (if (or (> v 9223372036854775807) (< v -9223372036854775808))
                (make-jnode :kind :real :val (float v 1.0d0))
                (make-jnode :kind :int :val v)))
-        (let ((d (digit-char-p (char text i) 16)))
+        (let ((d (digit-char-p (char text k) 16)))
           (when (null d) (jp-fail))
           (setq v (+ (* v 16) d)))))))
 
+(defun %jsonb-validate-json-number (text)
+  "Validate strict RFC 8259 number syntax without triggering float overflow."
+  (let* ((n (length text))
+         (i 0))
+    (when (and (< i n) (char= (char text i) #\-)) (incf i))
+    (when (>= i n) (jp-fail))
+    (cond
+      ((char= (char text i) #\0) (incf i))
+      ((and (>= (char-code (char text i)) 49) (<= (char-code (char text i)) 57))
+       (incf i)
+       (loop while (and (< i n) (digit-char-p (char text i))) do (incf i)))
+      (t (jp-fail)))
+    (when (and (< i n) (char= (char text i) #\.))
+      (incf i)
+      (let ((ds i))
+        (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+        (when (= i ds) (jp-fail))))
+    (when (and (< i n) (let ((c (char text i))) (or (char= c #\e) (char= c #\E))))
+      (incf i)
+      (when (and (< i n) (let ((c (char text i))) (or (char= c #\+) (char= c #\-))))
+        (incf i))
+      (let ((ds i))
+        (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+        (when (= i ds) (jp-fail))))
+    (unless (= i n) (jp-fail))))
+
 (defun %jsonb-decode-float (text)
-  (let* ((p (make-jparse :src text :pos 0 :len (length text)))
-         (node (jp-parse-number p)))
-    (when (< (jparse-pos p) (jparse-len p)) (jp-fail))
-    (if (eq (jnode-kind node) :int)
-        (make-jnode :kind :real :val (float (jnode-val node) 1.0d0))
-        node)))
+  (%jsonb-validate-json-number text)
+  (let ((*read-default-float-format* 'double-float))
+    (handler-case
+        (let ((v (float (read-from-string text) 1.0d0)))
+          (if (finite-double-p v)
+              (make-jnode :kind :real :val v)
+              (error 'sql-unsupported-error :code "0A000"
+                     :message "non-finite JSON float is not supported on this runtime")))
+      (asql-error (c) (error c))
+      (error ()
+        (error 'sql-unsupported-error :code "0A000"
+               :message "non-finite JSON float is not supported on this runtime")))))
 
 (defun %jsonb-decode-float5 (text)
-  "Decode JSON5 float payloads accepted by SQLite 3.53.1 ('.5', '1.', 'Infinity', '-Infinity')."
-  (cond
-    ((string= text "Infinity")
-     (make-jnode :kind :real :val (u64-bits-to-double #x7ff0000000000000)))
-    ((string= text "-Infinity")
-     (make-jnode :kind :real :val (u64-bits-to-double #xfff0000000000000)))
-    ((string= text "+Infinity")
-     (make-jnode :kind :real :val (u64-bits-to-double #x7ff0000000000000)))
-    (t
-     (let ((s text))
-       (when (and (> (length s) 0) (char= (char s 0) #\+))
-         (setq s (subseq s 1)))
-       (when (and (> (length s) 0) (char= (char s 0) #\.))
-         (setq s (concatenate 'string "0" s)))
-       (when (and (> (length s) 1)
-                  (char= (char s 0) #\-)
-                  (char= (char s 1) #\.))
-         (setq s (concatenate 'string "-0" (subseq s 1))))
-       (when (and (> (length s) 0) (char= (char s (1- (length s))) #\.))
-         (setq s (concatenate 'string s "0")))
-       (%jsonb-decode-float s)))))
+  "Decode JSON5 float payloads matching SQLite 3.53.1 jsonb_extract().
+Rejects 'Infinity', '+Infinity', '-Infinity', 'NaN', '.', '+.', '-.', '+-5', '+.5', '+1.'.
+Accepts '.5', '-.5', '1.', '1.e5', '-1.e5', '+1.0', etc."
+  (let* ((n (length text))
+         (i 0)
+         (has-plus nil))
+    (when (= n 0) (jp-fail))
+    (cond
+      ((char= (char text i) #\+) (setq has-plus t) (incf i))
+      ((char= (char text i) #\-) (incf i)))
+    (when (>= i n) (jp-fail))
+    (let ((c (char text i)))
+      (cond
+        ((char= c #\.)
+         ;; Reject '+.5', '+.', '-.', '.'
+         (when has-plus (jp-fail))
+         (incf i)
+         (let ((ds i))
+           (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+           (when (= i ds) (jp-fail))))
+        ((digit-char-p c)
+         (incf i)
+         (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+         (when (and (< i n) (char= (char text i) #\.))
+           (incf i)
+           (let ((ds i))
+             (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+             ;; Reject '+1.' (trailing dot with no fraction digits after leading '+')
+             (when (and has-plus (= i ds)) (jp-fail)))))
+        (t (jp-fail))))
+    (when (and (< i n) (let ((c (char text i))) (or (char= c #\e) (char= c #\E))))
+      (incf i)
+      (when (and (< i n) (let ((c (char text i))) (or (char= c #\+) (char= c #\-))))
+        (incf i))
+      (let ((ds i))
+        (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+        (when (= i ds) (jp-fail))))
+    (unless (= i n) (jp-fail))
+    ;; Normalize validated JSON5 float into strict RFC 8259 form
+    (let* ((s (if has-plus (subseq text 1) text))
+           (slen (length s))
+           (norm (with-output-to-string (out)
+                   (let ((k 0))
+                     (when (and (< k slen) (char= (char s k) #\-))
+                       (write-char #\- out)
+                       (incf k))
+                     (when (and (< k slen) (char= (char s k) #\.))
+                       (write-char #\0 out))
+                     (loop while (< k slen) do
+                       (let ((ch (char s k)))
+                         (write-char ch out)
+                         (incf k)
+                         (when (and (char= ch #\.)
+                                    (or (>= k slen)
+                                        (let ((nx (char s k)))
+                                          (or (char= nx #\e) (char= nx #\E)))))
+                           (write-char #\0 out))))))))
+      ;; Strip leading redundant zeros in integer part (e.g. '00.5' -> fail? keep strict)
+      (%jsonb-decode-float norm))))
+
+(defun %jsonb-hex2 (s i n)
+  (when (> (+ i 2) n) (jp-fail))
+  (let ((d1 (digit-char-p (char s i) 16))
+        (d2 (digit-char-p (char s (1+ i)) 16)))
+    (when (or (null d1) (null d2)) (jp-fail))
+    (values (+ (* d1 16) d2) (+ i 2))))
+
+(defun %jsonb-unescape-text5 (raw)
+  "Decode JSON5 string escape sequences (\\xHH, \\', \\v, \\0, line continuations, \\uXXXX)."
+  (let ((n (length raw))
+        (i 0)
+        (acc nil))
+    (loop while (< i n) do
+      (let ((c (char raw i)))
+        (cond
+          ((char= c #\\)
+           (incf i)
+           (when (>= i n) (jp-fail))
+           (let ((e (char raw i)))
+             (incf i)
+             (cond
+               ((char= e #\") (push #\" acc))
+               ((char= e #\') (push #\' acc))
+               ((char= e #\\) (push #\\ acc))
+               ((char= e #\/) (push #\/ acc))
+               ((char= e #\b) (push (code-char 8) acc))
+               ((char= e #\f) (push (code-char 12) acc))
+               ((char= e #\n) (push #\Newline acc))
+               ((char= e #\r) (push #\Return acc))
+               ((char= e #\t) (push #\Tab acc))
+               ((char= e #\v) (push (code-char 11) acc))
+               ((char= e #\0) (push (code-char 0) acc))
+               ((char= e #\Newline) nil)
+               ((char= e #\Return)
+                (when (and (< i n) (char= (char raw i) #\Newline)) (incf i)))
+               ((char= e #\x)
+                (multiple-value-bind (code i2) (%jsonb-hex2 raw i n)
+                  (setq i i2)
+                  (push (char-from-codepoint code) acc)))
+               ((char= e #\u)
+                (multiple-value-bind (code i2) (jp-hex4 raw i n)
+                  (setq i i2)
+                  (cond
+                    ((<= #xd800 code #xdbff)
+                     (multiple-value-bind (low i3) (jp-peek-u raw i n)
+                       (if (and low (<= #xdc00 low #xdfff))
+                           (progn
+                             (setq i i3)
+                             (push (char-from-codepoint
+                                    (+ #x10000
+                                       (ash (- code #xd800) 10)
+                                       (- low #xdc00)))
+                                   acc))
+                           (push (char-from-codepoint #xfffd) acc))))
+                    ((<= #xdc00 code #xdfff)
+                     (push (char-from-codepoint #xfffd) acc))
+                    (t (push (char-from-codepoint code) acc)))))
+               (t (jp-fail)))))
+          (t (push c acc) (incf i)))))
+    (dt-chars-to-text (nreverse acc))))
 
 (defun %jsonb-unescape-textj (raw)
   (let* ((wrapped (concatenate 'string "\"" raw "\""))
@@ -438,8 +577,7 @@
       ((= type +jsonb-textj+)
        (values (%jsonb-unescape-textj (%jsonb-decode-utf8 blob pstart pend)) pend))
       ((= type +jsonb-text5+)
-       ;; Match SQLite 3.53.1: reject unsupported JSON5 escapes such as \x41
-       (values (%jsonb-unescape-textj (%jsonb-decode-utf8 blob pstart pend)) pend))
+       (values (%jsonb-unescape-text5 (%jsonb-decode-utf8 blob pstart pend)) pend))
       (t (jp-fail)))))
 
 (defun %jsonb-decode-at (blob pos limit depth)
@@ -466,9 +604,13 @@
          (values (%jsonb-decode-float5 (%jsonb-decode-utf8 blob pstart pend)) pend))
         ((or (= type +jsonb-text+) (= type +jsonb-textraw+))
          (values (make-jnode :kind :string :val (%jsonb-decode-utf8 blob pstart pend)) pend))
-        ((or (= type +jsonb-textj+) (= type +jsonb-text5+))
+        ((= type +jsonb-textj+)
          (values (make-jnode :kind :string
                              :val (%jsonb-unescape-textj (%jsonb-decode-utf8 blob pstart pend)))
+                 pend))
+        ((= type +jsonb-text5+)
+         (values (make-jnode :kind :string
+                             :val (%jsonb-unescape-text5 (%jsonb-decode-utf8 blob pstart pend)))
                  pend))
         ((= type +jsonb-array+)
          (let ((cur pstart)
@@ -506,9 +648,10 @@ Signals SQL-RUNTIME-ERROR ('malformed JSON') on any invalid or truncated blob."
     node))
 
 (defun %jsonb-try-decode (blob)
-  "Return (values jnode t) if BLOB is a valid JSONB value, else (values nil nil)."
+  "Return (values jnode t) if BLOB is a valid JSONB value, else (values nil nil).
+Propagates SQL-UNSUPPORTED-ERROR instead of silently falling through to UTF-8."
   (handler-case (values (jsonb-blob->jnode blob) t)
-    (error () (values nil nil))))
+    (sql-runtime-error () (values nil nil))))
 
 ;;; --- Input coercion helpers ------------------------------------------------
 
@@ -534,13 +677,26 @@ non-JSONB blobs raise 'JSON cannot hold BLOB values'."
       (%sql->jnode v)))
 
 (defun %jsonb-parse-path (path-val)
-  "Parse a JSON path, rejecting negative literal array indices like '$[-1]'."
+  "Parse a JSON path, rejecting signed literal array indices like '$[+0]' or '$[-1]'."
   (let* ((text (sql-to-text path-val))
-         (steps (jp-parse-path text)))
-    (dolist (st steps)
-      (when (and (eq (car st) :index) (< (cdr st) 0))
-        (jp-path-fail text)))
-    (values steps text)))
+         (n (length text))
+         (i 0))
+    (loop while (< i n) do
+      (let ((c (char text i)))
+        (cond
+          ((and (char= c #\.) (< (1+ i) n) (char= (char text (1+ i)) #\"))
+           (incf i 2)
+           (loop while (< i n) do
+             (let ((cc (char text i)))
+               (cond ((char= cc #\\) (incf i 2))
+                     ((char= cc #\") (incf i) (return))
+                     (t (incf i))))))
+          ((char= c #\[)
+           (incf i)
+           (when (and (< i n) (let ((cc (char text i))) (or (char= cc #\+) (char= cc #\-))))
+             (jp-path-fail text)))
+          (t (incf i)))))
+    (values (jp-parse-path text) text)))
 
 (defun %jsonb-eval-path (root steps)
   "Evaluate STEPS for jsonb_extract(): '$[#]' yields NIL (NULL) as in SQLite 3.53.1."
@@ -849,12 +1005,34 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
               (return-from fn-jsonb-remove +sql-null+))))))
     (jnode->jsonb-blob root)))
 
+(defun %jsonb-merge-patch (target patch)
+  "Non-mutating RFC 7396 merge patch using SQLite first-match duplicate-key semantics."
+  (if (not (eq (jnode-kind patch) :object))
+      patch
+      (let ((base (if (eq (jnode-kind target) :object)
+                      (copy-list (jnode-items target))
+                      nil)))
+        (dolist (kv (jnode-items patch))
+          (let ((k (car kv))
+                (pv (cdr kv)))
+            (if (eq (jnode-kind pv) :null)
+                (setq base (%jsonb-remove-first-key base k))
+                (let ((hit (assoc k base :test #'string=)))
+                  (if hit
+                      (setq base (%jsonb-replace-first-key base k
+                                                           (%jsonb-merge-patch (cdr hit) pv)))
+                      (setq base (append base
+                                         (list (cons k (%jsonb-merge-patch
+                                                        (make-jnode :kind :object :items nil)
+                                                        pv))))))))))
+        (make-jnode :kind :object :items base))))
+
 (defun fn-jsonb-patch (args)
   (require-exact-args "jsonb_patch" args 2)
   (if (builtin-null-arg-p args)
       +sql-null+
-      (jnode->jsonb-blob (%json-merge-patch (%jsonb-parse-doc-arg (first args))
-                                            (%jsonb-parse-doc-arg (second args))))))
+      (jnode->jsonb-blob (%jsonb-merge-patch (%jsonb-parse-doc-arg (first args))
+                                             (%jsonb-parse-doc-arg (second args))))))
 
 ;;; --- Public dispatcher for Wave 3 wiring -----------------------------------
 
