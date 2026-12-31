@@ -1,21 +1,55 @@
 # arterial-sql Specification (Authoritative)
 
-## 1. SQL Language & Semantics (SQLite-compatible core)
+## 0. North Star & Completion Bar
 
-- **Types:** `NULL`, `INTEGER` (signed 64-bit), `REAL` (IEEE-754 double), `TEXT` (UTF-8 string), `BLOB` (byte vector).
-- **DDL:** `CREATE TABLE [IF NOT EXISTS] name (col type [PRIMARY KEY] [NOT NULL] [UNIQUE] [DEFAULT expr], ...)`, `DROP TABLE [IF EXISTS] name`, `CREATE [UNIQUE] INDEX [IF NOT EXISTS] idx ON tbl (col [, col...])`, `DROP INDEX [IF EXISTS] idx`.
-- **DML:** `INSERT INTO tbl [(cols)] VALUES (...), (...)`, `INSERT INTO tbl [(cols)] SELECT ...`, `UPDATE tbl SET col = expr [, ...] [WHERE expr]`, `DELETE FROM tbl [WHERE expr]`, `SELECT [DISTINCT|ALL] select-list [FROM table-ref ...] [WHERE expr] [GROUP BY exprs] [HAVING expr] [ORDER BY expr [ASC|DESC] [NULLS FIRST|LAST], ...] [LIMIT n [OFFSET m]]`.
-- **Joins:** Comma cross join, `CROSS JOIN`, `[INNER] JOIN ... ON expr`, `LEFT [OUTER] JOIN ... ON expr`, table/column aliases (`AS`).
+`arterial-sql` has two ordered, mandatory phases. **Neither phase is complete until measured against its external authoritative oracle.**
+
+1. **Phase 1 — 100% SQLite 3.53.1 Feature & Semantic Parity**
+   - Full SQLite 3.53.1 SQL language, type affinity/coercion, collation, DDL, DML, views, triggers, CTEs, window functions, built-in functions (core, string, blob, math, date/time, JSON1), constraints, foreign keys, `STRICT`/`WITHOUT ROWID`/generated columns, `PRAGMA`/`EXPLAIN`/`VACUUM`/`REINDEX`/`ATTACH`/`DETACH`, virtual tables (`FTS5`, `R-Tree`), transactions, and multi-process WAL locking/durability.
+   - **Authoritative Oracle:** The upstream SQLite `sqllogictest` corpus (`select1..5.test`, `evidence/`, `index/`, `random/` from mirror `gregrahn/sqllogictest`) differentially verified against live Python `sqlite3` 3.53.1, plus targeted tests for SQLite features outside `sqllogictest` (triggers, FTS5, R-Tree, multi-process locking, crash recovery, pgwire v3).
+   - **Parity Exit Criteria:** Zero silent divergences (`SILENT_DIVERGENCE=0`), zero crashes (`CRASH=0`), zero unexpected runtime or syntax errors, and full coverage of SQLite 3.53.1 semantics (no remaining `0A000` refusals for SQLite features).
+   - **Explicit Non-Equivalence:** Curated local suites (`tests/*.slt`, 94-probe deficit matrix) are **smoke and regression gates only**. Passing them never constitutes SQLite parity completion.
+
+2. **Phase 2 — Performance Outcompetition vs SQLite 3.53.1**
+   - Beat embedded SQLite 3.53.1 across bulk inserts, point lookups, range scans, and hash joins on **both** durability-matched disk modes (`journal_mode=WAL` and `journal_mode=DELETE` with `synchronous=FULL`) and `:memory:`.
+   - Maintain or improve concurrent pgwire v3 throughput (QPS), tail latency (p50/p95/p99), and RSS/VmHWM memory footprint.
+   - Track baselines and deltas in `results.json` (recording exact commit, compiler binary, SQLite version, and durability settings; never compare unlike durability modes silently).
+   - Performance work that unblocks development or testing speed (e.g., fixing `O(N²)` regressions) is permitted during Phase 1; dedicated outcompetition tuning follows Phase 1 parity.
+
+---
+
+## 1. SQL Language & Semantics (SQLite 3.53.1 Parity Target)
+
+- **Types & Affinity:** `NULL`, `INTEGER` (signed 64-bit), `REAL` (IEEE-754 double), `TEXT` (UTF-8 string), `BLOB` (byte vector); SQLite dynamic typing and column type affinity (`INTEGER`, `TEXT`, `BLOB`, `REAL`, `NUMERIC`), plus `STRICT` table enforcement.
+- **DDL:**
+  - `CREATE [TEMP|TEMPORARY] TABLE [IF NOT EXISTS]` with column/table constraints (`PRIMARY KEY [AUTOINCREMENT]`, `NOT NULL`, `UNIQUE`, `CHECK`, `DEFAULT`, `COLLATE`, `REFERENCES ... ON DELETE/UPDATE ... [DEFERRABLE INITIALLY DEFERRED/IMMEDIATE]`, `GENERATED ALWAYS AS ... [STORED|VIRTUAL]`, composite PK/UNIQUE), `WITHOUT ROWID`, `STRICT`, `CREATE TABLE ... AS SELECT`.
+  - `DROP TABLE [IF EXISTS]`, `ALTER TABLE` (`RENAME TO`, `RENAME COLUMN`, `ADD COLUMN`, `DROP COLUMN` with SQLite constraint/FK/index/view/trigger checks).
+  - `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` (single, composite, partial `WHERE`, expression indexes, `COLLATE`), `DROP INDEX [IF EXISTS]`.
+  - `CREATE [TEMP|TEMPORARY] VIEW`, `DROP VIEW`, `CREATE [TEMP|TEMPORARY] TRIGGER` (`BEFORE`/`AFTER`/`INSTEAD OF`, `INSERT`/`UPDATE [OF cols]`/`DELETE`, `FOR EACH ROW`, `WHEN`, `NEW`/`OLD`, `RAISE(...)`, recursion limit), `DROP TRIGGER`.
+  - Virtual tables: `FTS5` and `R-Tree` (matching SQLite syntax and query semantics).
+- **DML:**
+  - `INSERT [OR ABORT|FAIL|IGNORE|REPLACE|ROLLBACK] INTO ... VALUES / SELECT / DEFAULT VALUES`, `REPLACE INTO`, `ON CONFLICT (...) DO NOTHING | DO UPDATE SET ... [WHERE ...]` (`excluded.<col>`), `RETURNING`.
+  - `UPDATE [OR ...] ... SET ... [FROM ...] [WHERE ...] [RETURNING ...]`, `DELETE FROM ... [WHERE ...] [RETURNING ...]`.
+  - `SELECT [DISTINCT|ALL] ... [FROM ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [WINDOW ...] [UNION [ALL] | INTERSECT | EXCEPT ...] [ORDER BY ...] [LIMIT n [OFFSET m]]`.
+  - Standalone `VALUES (...), (...)`, CTEs (`WITH [RECURSIVE]`), correlated and uncorrelated subqueries (`IN`, `EXISTS`, scalar, row-value comparisons).
+- **Joins:** Comma join, `CROSS JOIN`, `[INNER] JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, `FULL [OUTER] JOIN`, `NATURAL [LEFT|RIGHT|FULL] JOIN`, `ON`, `USING`.
 - **Expressions & 3VL:**
-  - Arithmetic (`+`, `-`, `*`, `/`, `%`, unary `-`/`+`), string concat (`||`).
-  - Comparisons (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`) — yield `NULL` if either operand is `NULL`.
-  - `IS NULL`, `IS NOT NULL`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, `[NOT] IN (list | subquery)`, `[NOT] LIKE` (with optional `ESCAPE`), `[NOT] EXISTS (subquery)`, scalar subqueries.
-  - Boolean logic (`AND`, `OR`, `NOT`) with strict SQL three-valued logic (`TRUE`, `FALSE`, `NULL`).
-  - `CASE WHEN ... THEN ... [ELSE ...] END`, `CASE expr WHEN ... END`, `CAST(expr AS type)`, `COALESCE(...)`, `NULLIF(...)`, `ABS(...)`, `LENGTH(...)`, `LOWER(...)`, `UPPER(...)`.
-- **Aggregates:** `COUNT(*)`, `COUNT(expr)`, `COUNT(DISTINCT expr)`, `SUM`, `AVG`, `MIN`, `MAX` (ignoring `NULL`; `COUNT(*)`/`COUNT(x)` return `0` on empty set; others return `NULL`).
-- **Transactions:** `BEGIN [TRANSACTION]`, `COMMIT [TRANSACTION]`, `ROLLBACK [TRANSACTION]`, `SAVEPOINT name`, `RELEASE [SAVEPOINT] name`, `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`.
-- **Ordering:** `NULL` sorts smallest (`NULLS FIRST` default for `ASC`, `NULLS LAST` default for `DESC`, matching SQLite). Type sort rank: `NULL < numeric (INTEGER/REAL compared numerically) < TEXT (UTF-8 lexicographic) < BLOB (byte lexicographic)`.
-- **Loud refusal:** Unsupported SQL syntax/features signal `sql-unsupported-error` (exit 3 in CLI, `ErrorResponse` SQLSTATE `0A000` in pgwire). Runtime errors signal `sql-runtime-error` (exit 1, SQLSTATE `XX000`/`22000`/`23505`/`42P01`). Syntax errors signal `sql-syntax-error` (SQLSTATE `42601`).
+  - Arithmetic (`+`, `-`, `*`, `/`, `%`, unary `-`/`+`), bitwise (`&`, `|`, `~`, `<<`, `>>`), concat (`||`), JSON extract (`->`, `->>`).
+  - Comparisons (`=`, `==`, `!=`, `<>`, `<`, `<=`, `>`, `>=`) yielding `NULL` if either operand is `NULL`.
+  - `IS [NOT] NULL`, `IS [NOT]`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, `[NOT] IN (list | subquery | table)`, `[NOT] LIKE` (optional `ESCAPE`), `[NOT] GLOB`, `[NOT] REGEXP`/`MATCH`, `[NOT] EXISTS`, `COLLATE`.
+  - Boolean logic (`AND`, `OR`, `NOT`) under strict SQL three-valued logic (`TRUE`, `FALSE`, `NULL`).
+  - `CASE WHEN ... THEN ... [ELSE ...] END`, `CASE expr WHEN ... END`, `CAST(expr AS type)`.
+- **Built-in Functions:**
+  - Core/scalar: `COALESCE`, `IFNULL`, `NULLIF`, `IIF`, `ABS`, `LENGTH`, `OCTET_LENGTH`, `CHAR_LENGTH`, `LOWER`, `UPPER`, `TRIM`/`LTRIM`/`RTRIM`, `SUBSTR`/`SUBSTRING`, `REPLACE`, `INSTR`, `HEX`, `UNHEX`, `UNICODE`, `CHAR`, `PRINTF`/`FORMAT`, `TYPEOF`, `ZEROBLOB`, `QUOTE`, `RANDOM`, `RANDOMBLOB`, `TOTAL_CHANGES`, `CHANGES`, `LAST_INSERT_ROWID`, `SQLITE_VERSION`, `LIKE`, `GLOB`.
+  - Math: `ROUND`, `SQRT`, `FLOOR`, `CEIL`/`CEILING`, `SIGN`, `MOD`, `POW`/`POWER`, `EXP`, `LN`, `LOG`/`LOG10`/`LOG2`, `SIN`/`COS`/`TAN`/`ASIN`/`ACOS`/`ATAN`/`ATAN2`, `PI`, `RADIANS`/`DEGREES`, `TRUNC`.
+  - Aggregates: `COUNT(*)`, `COUNT(expr)`, `COUNT(DISTINCT expr)`, `SUM`, `TOTAL`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT`/`STRING_AGG` (with `FILTER (WHERE ...)` and `DISTINCT`).
+  - Window functions: `OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE|GROUPS BETWEEN ...])`, `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `PERCENT_RANK`, `CUME_DIST`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, and aggregate window frames.
+  - Date/Time: `DATE`, `TIME`, `DATETIME`, `JULIANDAY`, `UNIXEPOCH`, `STRFTIME`, `TIMEDIFF`, with full SQLite modifiers.
+  - JSON1: `JSON`, `JSON_ARRAY`, `JSON_OBJECT`, `JSON_EXTRACT`, `JSON_TYPE`, `JSON_VALID`, `JSON_ARRAY_LENGTH`, `JSON_SET`, `JSON_INSERT`, `JSON_REPLACE`, `JSON_REMOVE`, `JSON_PATCH`, `JSON_EACH`, `JSON_TREE`, `JSON_GROUP_ARRAY`, `JSON_GROUP_OBJECT`.
+- **Admin & Introspection:** `PRAGMA` (`table_info`, `table_xinfo`, `index_list`, `index_info`, `foreign_keys`, `foreign_key_check`, `integrity_check`, `user_version`, `journal_mode`, `synchronous`, `cache_size`, `busy_timeout`, `encoding`, `database_list`, etc.), `EXPLAIN`, `EXPLAIN QUERY PLAN`, `VACUUM`, `REINDEX`, `ANALYZE`, `ATTACH DATABASE`, `DETACH DATABASE`.
+- **Transactions:** `BEGIN [DEFERRED|IMMEDIATE|EXCLUSIVE] [TRANSACTION]`, `COMMIT`/`END [TRANSACTION]`, `ROLLBACK [TRANSACTION]`, `SAVEPOINT name`, `RELEASE [SAVEPOINT] name`, `ROLLBACK [TRANSACTION] TO [SAVEPOINT] name`.
+- **Ordering:** `NULL` sorts smallest (`NULLS FIRST` default for `ASC`, `NULLS LAST` default for `DESC`, matching SQLite). Type sort rank: `NULL < numeric (INTEGER/REAL compared numerically) < TEXT (UTF-8 / collation) < BLOB (byte lexicographic)`.
+- **Loud Refusal:** Unimplemented syntax/features MUST signal `sql-unsupported-error` (exit 3 in CLI, `ErrorResponse` SQLSTATE `0A000` in pgwire) — never silently return wrong results. Runtime errors signal `sql-runtime-error` (exit 1, SQLSTATE `XX000`/`22000`/`23505`/`42P01`). Syntax errors signal `sql-syntax-error` (SQLSTATE `42601`).
 
 ## 2. Storage & Indexing
 
@@ -24,6 +58,7 @@
 - Buffer pool with configurable capacity (`ASQL_BUFFER_PAGES`, default 256), pin counts, dirty tracking, and clock/LRU eviction.
 - Slotted-page heap for row storage; persistent B+tree primary/secondary indexes supporting point lookup, range scan, insert, delete, and page splits.
 - Exact typed binary tuple encoding (`NULL`, i64 little-endian, f64 IEEE-754 bits, UTF-8 byte length + bytes, BLOB byte length + bytes).
+- **Modularity & Hygiene:** New SQL/storage/exec subsystems live in focused modules rather than expanding `src/exec/engine.lisp` or `src/exec/operators.lisp`. Duplicate shadowed `defun`s are forbidden.
 
 ## 3. WAL, Transactions, and Crash Recovery
 
@@ -34,6 +69,7 @@
   - Truncated trailing partial frame from crash mid-write is ignored safely only at EOF tail; **bit-flip/checksum mismatch** inside a complete record signals `wal-corrupt-error` loudly (exit 2).
   - Redo all `PAGE_AFTER` records from committed transactions (since last completed checkpoint); undo `PAGE_BEFORE` records from uncommitted transactions in reverse LSN order.
 - Savepoints track undo marks within an active transaction and restore modified pages/catalog cleanly on `ROLLBACK TO`.
+- Multi-process locking parity (`busy_timeout`, reader/writer coordination across OS processes on the same DB file) for Phase 1.
 - Top-level CL conditions and restarts (`abort-transaction`, `rollback-to-savepoint`, `continue`).
 
 ## 4. PostgreSQL v3 Wire Protocol (pgwire) & Server
