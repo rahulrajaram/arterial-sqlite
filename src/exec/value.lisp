@@ -148,12 +148,10 @@
     (or (= code 32) (= code 9) (= code 10) (= code 13) (= code 11) (= code 12))))
 
 (defun sql-blob-ascii-prefix (buf)
-  "Leading ASCII prefix of byte vector BUF, stopping at NUL or any byte >= 128."
+  "Leading bytes < 128 of byte vector BUF (preserves NUL for numeric checks)."
   (let ((n (length buf))
         (len 0))
-    (do () ((or (>= len n)
-                (let ((b (aref buf len)))
-                  (or (= b 0) (>= b 128)))))
+    (do () ((or (>= len n) (>= (aref buf len) 128)))
       (incf len))
     (let ((s (make-string len)))
       (dotimes (i len s)
@@ -213,6 +211,11 @@ Non-numeric text yields 0."
                 (do () ((or (>= j n) (not (digit-char-p (char s j))))) (incf j))
                 (setq i j))
               (setq i save))))
+      (when (and (> digits 0) (not isfloat))
+        (let ((j i))
+          (do () ((or (>= j n) (not (sql-ws-p (char s j))))) (incf j))
+          (when (and (< j n) (= (char-code (char s j)) 0))
+            (setq isfloat t))))
       (if (= digits 0)
           0
           (numeric-text-to-number (subseq s start i) isfloat)))))
@@ -222,7 +225,7 @@ Non-numeric text yields 0."
       (let ((*read-default-float-format* 'double-float))
         (handler-case (float (read-from-string text) 1.0d0)
           (error () 0.0d0)))
-      (handler-case (parse-integer text)
+      (handler-case (sql-int64-or-real (parse-integer text))
         (error () 0))))
 
 (defun sql-to-number (v)
@@ -439,10 +442,10 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
                  (if (= fy 0.0d0) +sql-null+ (/ (sql-to-float x) fy)))))
           ((eq op :mod)
            (if (and (integerp x) (integerp y))
-               (if (zerop y) +sql-null+ (rem x y))
-               (let ((ix (truncate (sql-to-float x)))
-                     (iy (truncate (sql-to-float y))))
-                 (if (zerop iy) +sql-null+ (rem ix iy)))))
+               (if (zerop y) +sql-null+ (sql-int64-or-real (rem x y)))
+               (let ((ix (sql-to-integer x))
+                     (iy (sql-to-integer y)))
+                 (if (zerop iy) +sql-null+ (float (rem ix iy) 1.0d0)))))
           (t (error 'sql-runtime-error
                     :message (format nil "unknown arithmetic operator ~S" op)))))))
 
