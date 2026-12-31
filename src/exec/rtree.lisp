@@ -77,13 +77,51 @@
 
 (defun rtree-coerce-coord (val i32p)
   (cond
-    ((sql-null-p val) 0.0d0)
-    ((numberp val)
+    ((sql-null-p val) (if i32p 0 0.0d0))
+    ((integerp val)
      (if i32p
-         (truncate val)
+         (progn
+           (when (or (< val -2147483648) (> val 2147483647))
+             (error 'sql-runtime-error :code "22003"
+                    :message (format nil "rtree_i32 coordinate ~D out of 32-bit range" val)))
+           val)
          (float val 1.0d0)))
-    (t (let ((num (sql-to-number val)))
-         (if i32p (truncate num) (float num 1.0d0))))))
+    ((floatp val)
+     (if i32p
+         (let ((iv (truncate val)))
+           (when (or (< iv -2147483648) (> iv 2147483647))
+             (error 'sql-runtime-error :code "22003"
+                    :message (format nil "rtree_i32 coordinate ~D out of 32-bit range" iv)))
+           iv)
+         (float val 1.0d0)))
+    ((stringp val)
+     (let ((parsed (handler-case (read-from-string val) (error () nil))))
+       (if (numberp parsed)
+           (rtree-coerce-coord parsed i32p)
+           (error 'sql-runtime-error :code "22P02"
+                  :message (format nil "invalid rtree coordinate: ~S" val)))))
+    (t (error 'sql-runtime-error :code "22P02"
+              :message (format nil "invalid rtree coordinate: ~S" val)))))
+
+(defun exec-with-rtree-check (db name fn)
+  "Run DML mutator FN; if NAME is an R-Tree table, validate min<=max and restore
+prior rows on any error so invalid rows are never left behind."
+  (let* ((key (and name (db-catalog-key db name)))
+         (ht (db-fts-tables db))
+         (ft (and key ht (gethash key ht))))
+    (if (not (and ft (rtree-module-p (fts-table-module ft))))
+        (funcall fn)
+        (let* ((tbl (find-table db key))
+               (snap (and tbl (mapcar #'vec-copy (asql-table-rows tbl)))))
+          (handler-case
+              (let ((res (funcall fn)))
+                (rtree-validate-table db key ft)
+                res)
+            (error (e)
+              (when tbl
+                (setf (asql-table-rows tbl) snap)
+                (clear-table-row-caches tbl))
+              (error e)))))))
 
 (defun rtree-validate-table (db key ft)
   "Validate and normalize coordinate pairs (min <= max) for every row of R-Tree table KEY."

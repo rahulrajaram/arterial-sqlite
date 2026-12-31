@@ -963,8 +963,12 @@
                                 :rows (mapcar (lambda (r) (vec-to-list r)) rows)
                                 :command-p nil
                                 :tag (format nil "SELECT ~D" (length rows)))))
-           ((stmt-insert-p stmt) (exec-insert db stmt pv))
-           ((stmt-update-p stmt) (exec-update db stmt pv))
+           ((stmt-insert-p stmt)
+            (exec-with-rtree-check db (stmt-insert-table stmt)
+                                   (lambda () (exec-insert db stmt pv))))
+           ((stmt-update-p stmt)
+            (exec-with-rtree-check db (stmt-update-table stmt)
+                                   (lambda () (exec-update db stmt pv))))
            ((stmt-delete-p stmt) (exec-delete db stmt pv))
            ((stmt-create-table-p stmt) (exec-create-table db stmt))
            ((stmt-create-table-as-p stmt) (exec-create-table-as db stmt pv))
@@ -999,14 +1003,8 @@
                      :message (format nil "unsupported statement ~S" stmt)))))
     (when (stmt-schema-mutating-p stmt)
       (db-clear-parse-cache db))
-    ;; keep the FTS5 inverted index in sync and validate R-Tree constraints
-    (let* ((rt-name (cond ((stmt-insert-p stmt) (stmt-insert-table stmt))
-                          ((stmt-update-p stmt) (stmt-update-table stmt))
-                          (t nil)))
-           (rt-key (and rt-name (db-catalog-key db rt-name)))
-           (rt-ft (and rt-key (db-fts-tables db) (gethash rt-key (db-fts-tables db)))))
-      (declare (ignore rt-ft))
-      (fts5-sync-statement db stmt))))
+    ;; keep the FTS5 inverted index of a virtual table in sync with its rows
+    (fts5-sync-statement db stmt)))
 
 (defun build-from (ref db params outers)
   (cond
