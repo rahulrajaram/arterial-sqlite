@@ -4,7 +4,7 @@
 
 A standalone relational SQL database engine written in **Arterial Common Lisp** speaking the **PostgreSQL v3 wire protocol (`pgwire`)**. It runs both as an embedded Common Lisp library and as a concurrent multi-worker `SO_REUSEPORT` `io_uring` TCP server.
 
-- **Documentation:** [https://rahulrajaram.github.io/arterial-sql/](https://rahulrajaram.github.io/arterial-sql/)
+- **Documentation:** [https://rahulrajaram.github.io/arterial-sqlite/](https://rahulrajaram.github.io/arterial-sqlite/)
 - **Compatibility:** Full SQLite 3.53.1 parity across 621/621 upstream `sqllogictest` files, 169/169 DDL and semantics checks, 66/66 PRAGMAs, 10/10 modules, and 3/3 collations.
 - **Durability:** CRC32-protected write-ahead log (`AWAL`) with compact row-patch frames, checkpointing, savepoints, and SIGKILL redo/undo crash recovery.
 - **License:** [MIT](LICENSE) (see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for bundled documentation fonts and runtime dependencies).
@@ -50,6 +50,6 @@ For full build instructions, pgwire server setup, benchmarks vs SQLite 3.53.1 an
 - Storage engine: `python3 tests/test_storage_m2.py --cl arterial --repo .`
 - WAL and SIGKILL crash recovery: `python3 tests/test_wal_crash_m3.py --cl arterial --repo .`
 - PostgreSQL v3 wire server: `python3 tests/test_pgwire_m4.py --cl arterial --repo .`
-- Documentation site: `python3 scripts/build_docs.py --base-url "/arterial-sql" --out _site`
+- Documentation site: `python3 scripts/build_docs.py --base-url "/arterial-sqlite" --out _site`
 
 For underlying runtime limits and compiler notes, see [Arterial's documentation](https://rahulrajaram.github.io/arterial/reference/compatibility/).

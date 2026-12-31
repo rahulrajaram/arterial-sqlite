@@ -22,7 +22,7 @@ from dataclasses import dataclass
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
 ASSETS = DOCS / "_assets"
-GITHUB_REPO = "https://github.com/rahulrajaram/arterial-sql"
+GITHUB_REPO = "https://github.com/rahulrajaram/arterial-sqlite"
 CANONICAL_HOST = "https://rahulrajaram.github.io"
 
 

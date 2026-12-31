@@ -15,7 +15,7 @@ Run the smallest test set that exercises your change:
 - Storage engine: `python3 tests/test_storage_m2.py --cl arterial --repo .`
 - WAL and SIGKILL crash recovery: `python3 tests/test_wal_crash_m3.py --cl arterial --repo .`
 - PostgreSQL v3 wire server: `python3 tests/test_pgwire_m4.py --cl arterial --repo .`
-- Documentation site: `python3 scripts/build_docs.py --base-url "/arterial-sql" --out _site`
+- Documentation site: `python3 scripts/build_docs.py --base-url "/arterial-sqlite" --out _site`
 
 ## Style and expectations
 
