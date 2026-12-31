@@ -147,8 +147,57 @@ Advances past the closing quote and returns the decoded TEXT."
     (setf (jparse-pos p) i)
     (dt-chars-to-text (nreverse acc))))
 
+(defun %jp-classify-float-range (text)
+  "Classify validated JSON number TEXT when native float parsing fails.
+Returns :ZERO (all-zero mantissa), :UNDERFLOW (negative effective exponent),
+or :OVERFLOW (positive effective exponent)."
+  (let* ((n (length text))
+         (i 0)
+         (has-nz nil)
+         (seen-dot nil)
+         (int-nz-pos 0)
+         (frac-pos 0)
+         (mant-exp 0))
+    (when (and (< i n) (char= (char text i) #\-)) (incf i))
+    (do ()
+        ((or (>= i n)
+             (let ((c (char text i))) (or (char= c #\e) (char= c #\E)))))
+      (let ((c (char text i)))
+        (cond
+          ((char= c #\.) (setq seen-dot t))
+          ((not seen-dot)
+           (if has-nz
+               (incf int-nz-pos)
+               (when (char/= c #\0)
+                 (setq has-nz t int-nz-pos 0))))
+          (t
+           (unless has-nz
+             (incf frac-pos)
+             (when (char/= c #\0)
+               (setq has-nz t mant-exp (- frac-pos)))))))
+      (incf i))
+    (unless has-nz (return-from %jp-classify-float-range :zero))
+    (when (> int-nz-pos 0) (setq mant-exp int-nz-pos))
+    (let ((exp-val 0)
+          (exp-neg nil))
+      (when (< i n)
+        (incf i)
+        (when (< i n)
+          (cond ((char= (char text i) #\-) (setq exp-neg t) (incf i))
+                ((char= (char text i) #\+) (incf i))))
+        (do () ((>= i n))
+          (let ((d (digit-char-p (char text i))))
+            (when d
+              ;; Clamp magnitude to avoid bignum bloat on absurd exponents
+              (setq exp-val (min 1000000 (+ (* exp-val 10) d)))))
+          (incf i)))
+      (let ((eff (+ mant-exp (if exp-neg (- exp-val) exp-val))))
+        (if (< eff 0) :underflow :overflow)))))
+
 (defun jp-text-to-double (text)
-  "Convert a validated JSON number TEXT to a finite double, or signal 0A000 on overflow."
+  "Convert a validated JSON number TEXT to a finite double.
+Underflow (e.g. 1e-999, 1e-325) and zero mantissa (0e999) return 0.0d0;
+true overflow (e.g. 1e999, 1e309) signals SQL-UNSUPPORTED-ERROR (0A000)."
   (let ((*read-default-float-format* 'double-float))
     (handler-case
         (let ((v (float (read-from-string text) 1.0d0)))
@@ -158,8 +207,10 @@ Advances past the closing quote and returns the decoded TEXT."
                      :message "non-finite JSON float is not supported on this runtime")))
       (asql-error (c) (error c))
       (error ()
-        (error 'sql-unsupported-error :code "0A000"
-               :message "non-finite JSON float is not supported on this runtime")))))
+        (if (member (%jp-classify-float-range text) '(:zero :underflow))
+            0.0d0
+            (error 'sql-unsupported-error :code "0A000"
+                   :message "non-finite JSON float is not supported on this runtime"))))))
 
 (defun jp-parse-number (p)
   "Parse a strict JSON number (no leading '+', no '01', no bare '.5'/'1.')."
@@ -604,6 +655,43 @@ matching SQLite 3.53.1 json_valid(x, 1)).  Propagates SQL-UNSUPPORTED-ERROR."
     (sql-unsupported-error (c) (error c))
     (error () nil)))
 
+(defun %json-valid-jsonb-superficial-p (arg)
+  "Superficial SQLite 3.53.1 JSONB check (flag 0x04): verifies ARG is a
+non-empty BLOB with valid top-level element type (0..12), exact encoded
+payload length, and zero-length payload for null/true/false (0..2).
+Does NOT recurse into container children (flag 0x08 does)."
+  (when (not (sql-blob-p arg))
+    (return-from %json-valid-jsonb-superficial-p nil))
+  (let ((len (length arg)))
+    (when (= len 0)
+      (return-from %json-valid-jsonb-superficial-p nil))
+    (let* ((hdr (aref arg 0))
+           (etype (logand hdr #x0f))
+           (sz-code (ash hdr -4)))
+      (when (> etype 12)
+        (return-from %json-valid-jsonb-superficial-p nil))
+      (let ((hdr-len 1)
+            (payload-len 0))
+        (cond
+          ((<= sz-code 11)
+           (setq hdr-len 1 payload-len sz-code))
+          ((= sz-code 12)
+           (when (< len 2) (return-from %json-valid-jsonb-superficial-p nil))
+           (setq hdr-len 2 payload-len (aref arg 1)))
+          ((= sz-code 13)
+           (when (< len 3) (return-from %json-valid-jsonb-superficial-p nil))
+           (setq hdr-len 3 payload-len (u16be-ref arg 1)))
+          ((= sz-code 14)
+           (when (< len 5) (return-from %json-valid-jsonb-superficial-p nil))
+           (setq hdr-len 5 payload-len (u32be-ref arg 1)))
+          (t
+           (when (< len 9) (return-from %json-valid-jsonb-superficial-p nil))
+           (setq hdr-len 9
+                 payload-len (logior (ash (u32be-ref arg 1) 32)
+                                     (u32be-ref arg 5)))))
+        (and (= (+ hdr-len payload-len) len)
+             (or (> etype 2) (= payload-len 0)))))))
+
 (defun fn-json-valid (args)
   (let ((n (length args)))
     (unless (or (= n 1) (= n 2))
@@ -613,10 +701,15 @@ matching SQLite 3.53.1 json_valid(x, 1)).  Propagates SQL-UNSUPPORTED-ERROR."
         +sql-null+
         (let* ((arg (first args))
                (flags (if (= n 2) (sql-to-integer (second args)) 1)))
+          (when (or (< flags 1) (> flags 15))
+            (error 'sql-runtime-error :code "22023"
+                   :message "FLAGS parameter to json_valid() must be between 1 and 15"))
           (when (and (logtest flags 12) (not (fboundp 'jsonb-blob->jnode)))
             (error 'sql-unsupported-error :code "0A000"
                    :message "json_valid() JSONB flags require JSONB support"))
-          (let ((ok (or (and (logtest flags 12)
+          (let ((ok (or (and (logtest flags 4)
+                             (%json-valid-jsonb-superficial-p arg))
+                        (and (logtest flags 8)
                              (nth-value 1 (%json-decode-jsonb-opt arg)))
                         (and (logtest flags 1)
                              (%json-valid-rfc8259-p arg)))))
