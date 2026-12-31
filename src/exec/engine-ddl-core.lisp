@@ -1071,8 +1071,22 @@
           (setq rows (if (and keys (not (nocase-join-p on using db)))
                          (hash-join-rows lrows rrows keys residual groups outers db params
                                          jtype lwidth rwidth)
-                         (nested-loop-join lrows rrows on groups outers db params
-                                           jtype lwidth rwidth)))
+                         (let ((eff-on (if (and (null on) using)
+                                           (let ((eqs nil)
+                                                 (la (car (first lgroups)))
+                                                 (ra (car (first (last rgroups)))))
+                                             (dolist (col using)
+                                               (push (make-binary-expr
+                                                      :op :eq
+                                                      :left (make-col-expr :table la :name col)
+                                                      :right (make-col-expr :table ra :name col))
+                                                     eqs))
+                                             (reduce (lambda (a b)
+                                                       (make-binary-expr :op :and :left a :right b))
+                                                     (nreverse eqs)))
+                                           on)))
+                           (nested-loop-join lrows rrows eff-on groups outers db params
+                                             jtype lwidth rwidth))))
           (when using
             (multiple-value-setq (rows groups)
               (add-using-group rows lwidth lgroups rgroups using keys)))))
