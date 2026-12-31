@@ -196,9 +196,109 @@ parent delivers SIGKILL.  Never returns."
       (incf s))
     c))
 
-(defvar *wal-hdr-buf* (make-octet-vec +wal-header-size+))
-(defvar *wal-ctrl-buf* (make-octet-vec +wal-min-record-size+))
+(defvar *wal-hdr-buf* (let ((b (make-octet-vec +wal-header-size+)))
+                        (setf (aref b 0) (char-code #\A)
+                              (aref b 1) (char-code #\W)
+                              (aref b 2) (char-code #\A)
+                              (aref b 3) (char-code #\L)
+                              (aref b 4) +wal-version+)
+                        b))
+(defvar *wal-ctrl-buf* (let ((b (make-octet-vec +wal-min-record-size+)))
+                         (setf (aref b 0) (char-code #\A)
+                               (aref b 1) (char-code #\W)
+                               (aref b 2) (char-code #\A)
+                               (aref b 3) (char-code #\L)
+                               (aref b 4) +wal-version+)
+                         b))
 (defvar *wal-crc-buf* (make-octet-vec +wal-crc-size+))
+;;; Pre-initialized staging slices for the 3-record autocommit fast path:
+;;;   *wal-begin-hdr-buf*  (64B): :begin header+CRC (0..34) + :page-after header (34..64)
+;;;   *wal-crc-commit-buf* (38B): :page-after CRC (0..4)    + :commit header+CRC (4..38)
+(defvar *wal-begin-hdr-buf*
+  (let ((b (make-octet-vec (+ +wal-min-record-size+ +wal-header-size+))))
+    (setf (aref b 0) (char-code #\A)
+          (aref b 1) (char-code #\W)
+          (aref b 2) (char-code #\A)
+          (aref b 3) (char-code #\L)
+          (aref b 4) +wal-version+
+          (aref b +wal-off-type+) +rec-begin+
+          (aref b +wal-min-record-size+) (char-code #\A)
+          (aref b (+ +wal-min-record-size+ 1)) (char-code #\W)
+          (aref b (+ +wal-min-record-size+ 2)) (char-code #\A)
+          (aref b (+ +wal-min-record-size+ 3)) (char-code #\L)
+          (aref b (+ +wal-min-record-size+ 4)) +wal-version+
+          (aref b (+ +wal-min-record-size+ +wal-off-type+)) +rec-page-after+)
+    b))
+(defvar *wal-crc-commit-buf*
+  (let ((b (make-octet-vec (+ +wal-crc-size+ +wal-min-record-size+))))
+    (setf (aref b +wal-crc-size+) (char-code #\A)
+          (aref b (+ +wal-crc-size+ 1)) (char-code #\W)
+          (aref b (+ +wal-crc-size+ 2)) (char-code #\A)
+          (aref b (+ +wal-crc-size+ 3)) (char-code #\L)
+          (aref b (+ +wal-crc-size+ 4)) +wal-version+
+          (aref b (+ +wal-crc-size+ +wal-off-type+)) +rec-commit+)
+    b))
+(defparameter *wal-magic-crc32*
+  (%wal-crc32-s8 #xffffffff *wal-hdr-buf* 0 5))
+
+(defun %wal-crc32-s8-hdr-tail (buf off)
+  "Compute finalized IEEE 802.3 CRC32 of a 30-byte WAL header at BUF[OFF..OFF+30)
+whose bytes 0..4 are the constant \"AWAL\\x01\" prefix."
+  (let ((c *wal-magic-crc32*)
+        (t0 *wal-crc32-t0*)
+        (t1 *wal-crc32-t1*)
+        (t2 *wal-crc32-t2*)
+        (t3 *wal-crc32-t3*)
+        (t4 *wal-crc32-t4*)
+        (t5 *wal-crc32-t5*)
+        (t6 *wal-crc32-t6*)
+        (t7 *wal-crc32-t7*)
+        (s (+ off 5)))
+    ;; Bytes 5..12 (LSN u64)
+    (let* ((x0 (logxor (svref t7 (logand (logxor c (aref buf s)) #xff))
+                       (svref t6 (logand (logxor (ash c -8) (aref buf (+ s 1))) #xff))))
+           (x1 (logxor (svref t5 (logand (logxor (ash c -16) (aref buf (+ s 2))) #xff))
+                       (svref t4 (logand (logxor (ash c -24) (aref buf (+ s 3))) #xff))))
+           (x2 (logxor (svref t3 (aref buf (+ s 4)))
+                       (svref t2 (aref buf (+ s 5)))))
+           (x3 (logxor (svref t1 (aref buf (+ s 6)))
+                       (svref t0 (aref buf (+ s 7))))))
+      (setq c (logxor (logxor x0 x1) (logxor x2 x3))))
+    (incf s 8)
+    ;; Bytes 13..20 (tx_id u64)
+    (let* ((x0 (logxor (svref t7 (logand (logxor c (aref buf s)) #xff))
+                       (svref t6 (logand (logxor (ash c -8) (aref buf (+ s 1))) #xff))))
+           (x1 (logxor (svref t5 (logand (logxor (ash c -16) (aref buf (+ s 2))) #xff))
+                       (svref t4 (logand (logxor (ash c -24) (aref buf (+ s 3))) #xff))))
+           (x2 (logxor (svref t3 (aref buf (+ s 4)))
+                       (svref t2 (aref buf (+ s 5)))))
+           (x3 (logxor (svref t1 (aref buf (+ s 6)))
+                       (svref t0 (aref buf (+ s 7))))))
+      (setq c (logxor (logxor x0 x1) (logxor x2 x3))))
+    (incf s 8)
+    ;; Bytes 21..28 (rtype u8, page_id u32, payload_len bytes 0..2)
+    (let* ((x0 (logxor (svref t7 (logand (logxor c (aref buf s)) #xff))
+                       (svref t6 (logand (logxor (ash c -8) (aref buf (+ s 1))) #xff))))
+           (x1 (logxor (svref t5 (logand (logxor (ash c -16) (aref buf (+ s 2))) #xff))
+                       (svref t4 (logand (logxor (ash c -24) (aref buf (+ s 3))) #xff))))
+           (x2 (logxor (svref t3 (aref buf (+ s 4)))
+                       (svref t2 (aref buf (+ s 5)))))
+           (x3 (logxor (svref t1 (aref buf (+ s 6)))
+                       (svref t0 (aref buf (+ s 7))))))
+      (setq c (logxor (logxor x0 x1) (logxor x2 x3))))
+    ;; Byte 29 (payload_len msb)
+    (let ((b (aref buf (+ s 8))))
+      (setq c (logxor (svref t0 (logand (logxor c b) #xff)) (ash c -8))))
+    (logand (logxor c #xffffffff) #xffffffff)))
+
+(defun %wal-write-header-body (buf off lsn tx-id type-code page-id plen)
+  "Write mutable WAL header fields at BUF[OFF+5..OFF+30).
+Caller ensures BUF[OFF..OFF+5) already holds \"AWAL\\x01\"."
+  (u64le-set buf (+ off +wal-off-lsn+) lsn)
+  (u64le-set buf (+ off +wal-off-txid+) tx-id)
+  (setf (aref buf (+ off +wal-off-type+)) type-code)
+  (u32le-set buf (+ off +wal-off-page+) page-id)
+  (u32le-set buf (+ off +wal-off-len+) plen))
 
 #+arterial
 (defconstant +wal-prealloc-chunk+ (* 256 1024))
@@ -285,31 +385,48 @@ CRC-32 (matching ASQL.UTIL:CRC32 on \"123456789\" -> #xCBF43926)."
 #+arterial
 (defun %wal-pwrite-foreign-all (fd ptr off total-bytes)
   "Write all TOTAL-BYTES from foreign PTR to FD starting at OFF, retrying short writes."
-  (let ((sym (or *wal-pwrite-sym*
-                 (setq *wal-pwrite-sym* (asql.storage::%libc-symbol "pwrite"))))
-        (base (arterial:foreign-address ptr))
-        (written 0))
-    (loop while (< written total-bytes) do
-      (let* ((cur-ptr (if (zerop written)
-                          ptr
-                          (arterial:make-foreign-pointer (+ base written))))
-             (r (arterial:foreign-call sym :long
-                                       :int fd
-                                       :pointer cur-ptr
-                                       :long (- total-bytes written)
-                                       :long (+ off written))))
-        (cond
-          ((< r 0)
-           (let ((err (arterial:foreign-errno)))
-             (unless (= err 4) ;; EINTR
-               (error 'io-error :message (format nil "pwrite failed (errno ~A)" err)))))
-          ((= r 0)
-           (error 'io-error
-                  :message (format nil "pwrite returned 0 (short write at ~D/~D bytes)"
-                                   written total-bytes)))
-          (t
-           (incf written r)))))
-    written))
+  (let* ((sym (or *wal-pwrite-sym*
+                  (setq *wal-pwrite-sym* (asql.storage::%libc-symbol "pwrite"))))
+         (r (arterial:foreign-call sym :long
+                                   :int fd
+                                   :pointer ptr
+                                   :long total-bytes
+                                   :long off)))
+    (when (= r total-bytes)
+      (return-from %wal-pwrite-foreign-all total-bytes))
+    (let ((base (arterial:foreign-address ptr))
+          (written 0))
+      (cond
+        ((< r 0)
+         (let ((err (arterial:foreign-errno)))
+           (unless (= err 4) ;; EINTR
+             (error 'io-error :message (format nil "pwrite failed (errno ~A)" err)))))
+        ((= r 0)
+         (error 'io-error
+                :message (format nil "pwrite returned 0 (short write at 0/~D bytes)"
+                                 total-bytes)))
+        (t (setq written r)))
+      (loop while (< written total-bytes) do
+        (let* ((cur-ptr (if (zerop written)
+                            ptr
+                            (arterial:make-foreign-pointer (+ base written))))
+               (nr (arterial:foreign-call sym :long
+                                          :int fd
+                                          :pointer cur-ptr
+                                          :long (- total-bytes written)
+                                          :long (+ off written))))
+          (cond
+            ((< nr 0)
+             (let ((err (arterial:foreign-errno)))
+               (unless (= err 4) ;; EINTR
+                 (error 'io-error :message (format nil "pwrite failed (errno ~A)" err)))))
+            ((= nr 0)
+             (error 'io-error
+                    :message (format nil "pwrite returned 0 (short write at ~D/~D bytes)"
+                                     written total-bytes)))
+            (t
+             (incf written nr)))))
+      written)))
 
 (defun %wal-copy-and-crc32 (crc dst dstart src sstart n)
   "Copy N octets from SRC[SSTART..SSTART+N) into distinct DST[DSTART..DSTART+N)
@@ -572,22 +689,103 @@ and WAL-UNSYNCED remains non-zero so the next checkpoint fdatasyncs the WAL firs
 buffer and emit a single pwrite, advancing LSN/pos/size/unsynced identically to
 calling WAL-APPEND for each record."
   (when (null specs) (return-from wal-append-batch nil))
-  (let ((total-bytes 0))
-    (dolist (sp specs)
-      (let* ((payload (cadddr sp))
-             (plen (if payload (length payload) 0)))
-        (when (> plen +wal-max-payload+)
-          (error 'sql-unsupported-error
-                 :message (format nil "WAL payload of ~D octets exceeds the frame limit" plen)))
-        (incf total-bytes (+ +wal-header-size+ plen +wal-crc-size+))))
-    (let ((f (wal-file w)))
+  (let ((f (wal-file w)))
+    #+arterial
+    (when (asql.storage::os-fd-p f)
+      ;; Fast path for the dominant 3-record autocommit shape:
+      ;;   (:begin tx 0 nil) (:page-after tx pid payload) (:commit tx 0 nil)
+      ;; Coalesces adjacent small FFI writes (5 -> 3 foreign-write-bytes calls,
+      ;; 5 -> 3 make-foreign-pointer calls) and uses the unrolled header-tail CRC.
+      (let ((s0 (car specs))
+            (r1 (cdr specs)))
+        (when (and r1 (eq (car s0) :begin) (null (cadddr s0)))
+          (let ((s1 (car r1))
+                (r2 (cdr r1)))
+            (when (and r2 (null (cdr r2)) (eq (car s1) :page-after))
+              (let ((s2 (car r2)))
+                (when (and (eq (car s2) :commit) (null (cadddr s2)))
+                  (let* ((payload (cadddr s1))
+                         (plen (if payload (length payload) 0)))
+                    (when (and (> plen 0) (<= plen +wal-max-payload+))
+                      (let* ((total-bytes (+ (* 2 +wal-min-record-size+)
+                                             +wal-header-size+ plen +wal-crc-size+))
+                             (use-zlib (if (eq *wal-zlib-crc32-state* :ok)
+                                           t
+                                           (%wal-probe-zlib-crc32)))
+                             (zsym *wal-zlib-crc32-sym*)
+                             (ptr (asql.storage::%arterial-stage f total-bytes))
+                             (base (arterial:foreign-address ptr))
+                             (bh *wal-begin-hdr-buf*)
+                             (cc *wal-crc-commit-buf*)
+                             (lsn (wal-lsn w))
+                             (pos (wal-pos w))
+                             (need-end (+ pos total-bytes)))
+                        ;; Pack :begin (34B) + :page-after header (30B) -> 1 FFI copy (64B).
+                        ;; Magic, version, and record type bytes are pre-initialized once.
+                        (u64le-set bh +wal-off-lsn+ lsn)
+                        (u64le-set bh +wal-off-txid+ (cadr s0))
+                        (u32le-set bh +wal-off-page+ (or (caddr s0) 0))
+                        (u32le-set bh +wal-header-size+ (%wal-crc32-s8-hdr-tail bh 0))
+                        (u64le-set bh (+ +wal-min-record-size+ +wal-off-lsn+) (1+ lsn))
+                        (u64le-set bh (+ +wal-min-record-size+ +wal-off-txid+) (cadr s1))
+                        (u32le-set bh (+ +wal-min-record-size+ +wal-off-page+) (or (caddr s1) 0))
+                        (u32le-set bh (+ +wal-min-record-size+ +wal-off-len+) plen)
+                        (arterial:foreign-write-bytes ptr bh 0
+                                                      (+ +wal-min-record-size+ +wal-header-size+))
+                        ;; Copy payload at offset 64
+                        (arterial:foreign-write-bytes
+                         (arterial:make-foreign-pointer (+ base +wal-min-record-size+ +wal-header-size+))
+                         payload 0 plen)
+                        ;; CRC32 over :page-after header+payload starting at offset 34
+                        (let* ((dptr (arterial:make-foreign-pointer (+ base +wal-min-record-size+)))
+                               (crc-val (if use-zlib
+                                            (logand (arterial:foreign-call
+                                                     zsym :ulong
+                                                     :ulong 0
+                                                     :pointer dptr
+                                                     :uint (+ +wal-header-size+ plen))
+                                                    #xffffffff)
+                                            (let ((c (%wal-crc32-s8 #xffffffff bh +wal-min-record-size+ +wal-header-size+)))
+                                              (setq c (%wal-crc32-s8 c payload 0 plen))
+                                              (logand (logxor c #xffffffff) #xffffffff)))))
+                          ;; Pack :page-after CRC (4B) + :commit (34B) -> 1 FFI copy (38B)
+                          (u32le-set cc 0 crc-val)
+                          (u64le-set cc (+ +wal-crc-size+ +wal-off-lsn+) (+ lsn 2))
+                          (u64le-set cc (+ +wal-crc-size+ +wal-off-txid+) (cadr s2))
+                          (u32le-set cc (+ +wal-crc-size+ +wal-off-page+) (or (caddr s2) 0))
+                          (u32le-set cc (+ +wal-crc-size+ +wal-header-size+)
+                                     (%wal-crc32-s8-hdr-tail cc +wal-crc-size+))
+                          (arterial:foreign-write-bytes
+                           (arterial:make-foreign-pointer
+                            (+ base +wal-min-record-size+ +wal-header-size+ plen))
+                           cc 0 (+ +wal-crc-size+ +wal-min-record-size+)))
+                        (when (> need-end (wal-size w))
+                          (%wal-ensure-prealloc w need-end))
+                        (%wal-pwrite-foreign-all (asql.storage::os-file-fd f) ptr pos total-bytes)
+                        (setf (wal-pos w) need-end)
+                        (when (> need-end (wal-size w))
+                          (setf (wal-size w) need-end))
+                        (incf (wal-unsynced w) total-bytes)
+                        (let ((new-lsn (+ lsn 3)))
+                          (setf (wal-lsn w) new-lsn)
+                          (return-from wal-append-batch new-lsn))))))))))))
+    (let ((total-bytes 0))
+      (dolist (sp specs)
+        (let* ((payload (cadddr sp))
+               (plen (if payload (length payload) 0)))
+          (when (> plen +wal-max-payload+)
+            (error 'sql-unsupported-error
+                   :message (format nil "WAL payload of ~D octets exceeds the frame limit" plen)))
+          (incf total-bytes (+ +wal-header-size+ plen +wal-crc-size+))))
       #+arterial
       (when (asql.storage::os-fd-p f)
-        ;; Fast path: frame directly into F's reusable foreign staging buffer
-        ;; (eliminating the Lisp 115KB octet-vec allocation & byte-by-byte copy),
+        ;; General fast path: frame directly into F's reusable foreign staging buffer
+        ;; (eliminating the Lisp octet-vec allocation & byte-by-byte copy),
         ;; computing IEEE 802.3 CRC32 via verified foreign crc32 when available
         ;; (falling back to slicing-by-8), then emit one pwrite.
-        (let* ((use-zlib (%wal-probe-zlib-crc32))
+        (let* ((use-zlib (if (eq *wal-zlib-crc32-state* :ok)
+                             t
+                             (%wal-probe-zlib-crc32)))
                (zsym *wal-zlib-crc32-sym*)
                (ptr (asql.storage::%arterial-stage f total-bytes))
                (base (arterial:foreign-address ptr))
@@ -595,7 +793,9 @@ calling WAL-APPEND for each record."
                (ctrl *wal-ctrl-buf*)
                (crcb *wal-crc-buf*)
                (off 0)
-               (lsn (wal-lsn w)))
+               (lsn (wal-lsn w))
+               (pos (wal-pos w))
+               (need-end (+ pos total-bytes)))
           (dolist (sp specs)
             (let* ((rtype (car sp))
                    (tx-id (cadr sp))
@@ -609,14 +809,12 @@ calling WAL-APPEND for each record."
                   (progn
                     ;; Zero-payload control frame (:begin/:commit/:abort/:checkpoint):
                     ;; pack header + CRC32 into one 34-byte buffer -> 1 FFI copy.
-                    (%wal-write-header-into ctrl 0 lsn tx-id rtype page-id 0)
-                    (let* ((c (%wal-crc32-s8 #xffffffff ctrl 0 +wal-header-size+))
-                           (crc-val (logand (logxor c #xffffffff) #xffffffff)))
-                      (u32le-set ctrl +wal-header-size+ crc-val)
-                      (arterial:foreign-write-bytes hptr ctrl 0 +wal-min-record-size+))
+                    (%wal-write-header-body ctrl 0 lsn tx-id (wal-type-code rtype) page-id 0)
+                    (u32le-set ctrl +wal-header-size+ (%wal-crc32-s8-hdr-tail ctrl 0))
+                    (arterial:foreign-write-bytes hptr ctrl 0 +wal-min-record-size+)
                     (incf off +wal-min-record-size+))
                   (progn
-                    (%wal-write-header-into hdr 0 lsn tx-id rtype page-id plen)
+                    (%wal-write-header-body hdr 0 lsn tx-id (wal-type-code rtype) page-id plen)
                     (arterial:foreign-write-bytes hptr hdr 0 +wal-header-size+)
                     (arterial:foreign-write-bytes
                      (arterial:make-foreign-pointer (+ base off +wal-header-size+))
@@ -637,10 +835,12 @@ calling WAL-APPEND for each record."
                        crcb 0 +wal-crc-size+))
                     (incf off (+ +wal-header-size+ plen +wal-crc-size+))))
               (incf lsn)))
-          (%wal-ensure-prealloc w (+ (wal-pos w) total-bytes))
-          (%wal-pwrite-foreign-all (asql.storage::os-file-fd f) ptr (wal-pos w) total-bytes)
-          (incf (wal-pos w) total-bytes)
-          (setf (wal-size w) (max (wal-size w) (wal-pos w)))
+          (when (> need-end (wal-size w))
+            (%wal-ensure-prealloc w need-end))
+          (%wal-pwrite-foreign-all (asql.storage::os-file-fd f) ptr pos total-bytes)
+          (setf (wal-pos w) need-end)
+          (when (> need-end (wal-size w))
+            (setf (wal-size w) need-end))
           (incf (wal-unsynced w) total-bytes)
           (setf (wal-lsn w) lsn)
           (return-from wal-append-batch lsn)))
