@@ -66,7 +66,9 @@
             tx-lock-level
             tx-lock-observed-gen
             tx-lock-wlock-path
-            tx-lock-release-cached-wlock)
+            tx-lock-release-cached-wlock
+            tx-lock-acquire-fast-ex
+            tx-lock-release-fast-ex)
           '#:asql.exec))
 
 (defstruct tx-lock-state
@@ -165,6 +167,14 @@ Signals SQL-RUNTIME-ERROR 55P03 on timeout."
 Keeps cached `<db>.wlock` fds open across transactions (they are closed on CLOSE-DB)."
   (let ((wf (tx-lock-state-wlock-file st)))
     (when wf
+      #+arterial
+      (let ((sym asql.storage::*libc-sym-flock*))
+        (if (and sym (eq (asql.storage::os-file-backend wf) :fd))
+            (let ((fd (asql.storage::os-file-fd wf)))
+              (when (>= fd 0)
+                (arterial:foreign-call sym :int :int fd :int asql.storage::+lock-un+)))
+            (ignore-errors (%tx-flock wf asql.storage::+lock-un+))))
+      #-arterial
       (ignore-errors (%tx-flock wf asql.storage::+lock-un+))
       (unless (tx-lock-state-wlock-cached st)
         (ignore-errors (asql.storage::os-close wf)))
@@ -176,7 +186,79 @@ Keeps cached `<db>.wlock` fds open across transactions (they are closed on CLOSE
   "Release any flock held on DB's main `<db>.lock` file."
   (let ((lf (and db (asql-db-lock-file db))))
     (when lf
+      #+arterial
+      (let ((sym asql.storage::*libc-sym-flock*))
+        (if (and sym (eq (asql.storage::os-file-backend lf) :fd))
+            (let ((fd (asql.storage::os-file-fd lf)))
+              (when (>= fd 0)
+                (arterial:foreign-call sym :int :int fd :int asql.storage::+lock-un+)))
+            (ignore-errors (%tx-flock lf asql.storage::+lock-un+))))
+      #-arterial
       (ignore-errors (%tx-flock lf asql.storage::+lock-un+))))
+  (values))
+
+#+arterial
+(defparameter *tx-lock-ex-nb-op* (logior asql.storage::+lock-ex+ asql.storage::+lock-nb+))
+
+(defun tx-lock-acquire-fast-ex (db lf)
+  "Fast autocommit exclusive lock acquire (.wlock EX then .lock EX) without
+allocating a TX-LOCK-STATE struct or inserting into *TX-LOCK-STATES*.
+Caller must guarantee DB is file-backed and has no active *TX-LOCK-STATES* entry.
+Returns (values wf stale-p) where WF is the cached `<db>.wlock` os-file handle."
+  (let ((wf (%tx-lock-open-wlock db)))
+    #+arterial
+    (let ((sym asql.storage::*libc-sym-flock*)
+          (ex-nb *tx-lock-ex-nb-op*)
+          (un-op asql.storage::+lock-un+))
+      (when (and sym
+                 (eq (asql.storage::os-file-backend wf) :fd)
+                 (eq (asql.storage::os-file-backend lf) :fd))
+        (let ((wfd (asql.storage::os-file-fd wf))
+              (lfd (asql.storage::os-file-fd lf)))
+          (when (and (>= wfd 0) (>= lfd 0))
+            (unless (= 0 (arterial:foreign-call sym :int :int wfd :int ex-nb))
+              (%tx-lock-flock-wait wf asql.storage::+lock-ex+ (%tx-lock-deadline db)))
+            (let ((got-lf nil))
+              (unwind-protect
+                   (progn
+                     (unless (= 0 (arterial:foreign-call sym :int :int lfd :int ex-nb))
+                       (%tx-lock-flock-wait lf asql.storage::+lock-ex+ (%tx-lock-deadline db)))
+                     (setq got-lf t))
+                (unless got-lf
+                  (arterial:foreign-call sym :int :int wfd :int un-op))))
+            (let ((g (%db-read-lock-gen-fast db lf))
+                  (cur (or (asql-db-lock-gen db) 0)))
+              (return-from tx-lock-acquire-fast-ex (values wf (/= g cur))))))))
+    (%tx-lock-flock-wait-db db wf asql.storage::+lock-ex+)
+    (let ((got-lf nil))
+      (unwind-protect
+           (progn
+             (%tx-lock-flock-wait-db db lf asql.storage::+lock-ex+)
+             (setq got-lf t))
+        (unless got-lf
+          (ignore-errors (%tx-flock wf asql.storage::+lock-un+)))))
+    (let ((g (%db-read-lock-gen-fast db lf))
+          (cur (or (asql-db-lock-gen db) 0)))
+      (values wf (/= g cur)))))
+
+(defun tx-lock-release-fast-ex (lf wf)
+  "Release locks acquired by TX-LOCK-ACQUIRE-FAST-EX (.lock then .wlock)."
+  #+arterial
+  (let ((sym asql.storage::*libc-sym-flock*)
+        (un-op asql.storage::+lock-un+))
+    (when (and sym
+               lf (eq (asql.storage::os-file-backend lf) :fd)
+               wf (eq (asql.storage::os-file-backend wf) :fd))
+      (let ((lfd (asql.storage::os-file-fd lf))
+            (wfd (asql.storage::os-file-fd wf)))
+        (when (and (>= lfd 0) (>= wfd 0))
+          (arterial:foreign-call sym :int :int lfd :int un-op)
+          (arterial:foreign-call sym :int :int wfd :int un-op)
+          (return-from tx-lock-release-fast-ex (values))))))
+  (when lf
+    (ignore-errors (%tx-flock lf asql.storage::+lock-un+)))
+  (when wf
+    (ignore-errors (%tx-flock wf asql.storage::+lock-un+)))
   (values))
 
 (defun %tx-lock-validate-mode (mode)

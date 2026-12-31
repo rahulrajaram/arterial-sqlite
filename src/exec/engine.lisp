@@ -232,8 +232,8 @@ Overflows cleanly to :OVERFLOW when > *DIRTY-ROWS-MAX* entries are tracked."
   "Forget every pending change: the durable image now matches memory."
   (let ((dt (asql-db-dirty-tables db))
         (di (asql-db-dirty-indexes db)))
-    (when dt (clrhash dt))
-    (when di (clrhash di)))
+    (when (and dt (> (hash-table-count dt) 0)) (clrhash dt))
+    (when (and di (> (hash-table-count di) 0)) (clrhash di)))
   (db-clear-dirty-rows db)
   (setf (asql-db-schema-dirty db) nil)
   db)
@@ -531,6 +531,12 @@ Returns 0 on missing/short/unreadable lock file, matching DB-READ-LOCK-STAMP."
 (defvar *cached-pid* nil
   "Lazily cached OS PID for lock-stamp writes.")
 
+(defparameter *lock-stamp-write-buf* (make-octet-vec 16)
+  "Dedicated 16-byte scratch buffer for lock-stamp pwrite.")
+
+(defvar *lock-stamp-written-pid* nil
+  "Last PID encoded into bytes 8..15 of *LOCK-STAMP-WRITE-BUF*.")
+
 (defun %cached-os-pid ()
   (or *cached-pid*
       (setq *cached-pid* (asql.storage::os-getpid))))
@@ -540,9 +546,28 @@ Returns 0 on missing/short/unreadable lock file, matching DB-READ-LOCK-STAMP."
 Signals IO-ERROR if the write fails or is short, so other handles can never
 miss a generation bump."
   (when lf
-    (let ((buf *lock-stamp-buf*))
+    (let ((buf *lock-stamp-write-buf*))
       (u64le-set buf 0 gen)
-      (u64le-set buf 8 pid)
+      (unless (eql pid *lock-stamp-written-pid*)
+        (u64le-set buf 8 pid)
+        (setq *lock-stamp-written-pid* pid))
+      #+arterial
+      (when (eq (asql.storage::os-file-backend lf) :fd)
+        (let ((fd (asql.storage::os-file-fd lf))
+              (stage (asql.storage::os-file-stage lf))
+              (psym asql.storage::*libc-sym-pwrite*))
+          (when (and (>= fd 0)
+                     stage
+                     (>= (asql.storage::os-file-stage-len lf) 16)
+                     psym)
+            (arterial:foreign-write-bytes stage buf 0 16)
+            (let ((r (arterial:foreign-call psym :long
+                                            :int fd :pointer stage
+                                            :long 16 :long 0)))
+              (unless (= r 16)
+                (error 'io-error
+                       :message (format nil "short lock-stamp write (~A of 16 bytes)" r)))
+              (return-from db-write-lock-stamp gen)))))
       (let ((n (asql.storage::os-pwrite lf buf 0 16)))
         (unless (and (integerp n) (= n 16))
           (error 'io-error
@@ -731,6 +756,19 @@ process-global caches so closed or reloaded databases can be garbage collected."
                                (push k stale)))))
                        pic)
               (dolist (k stale) (remhash k pic)))))
+        (let ((puc (and (boundp '*prepared-update-pk-cache*)
+                        (symbol-value '*prepared-update-pk-cache*))))
+          (when (and puc (> (hash-table-count puc) 0))
+            (let ((stale nil))
+              (maphash (lambda (k plan)
+                         (when (and (vectorp plan) (> (length plan) 0))
+                           (let ((t0 (svref plan 0)))
+                             (when (and (asql-table-p t0)
+                                        (stringp (asql-table-name t0))
+                                        (eq t0 (gethash (asql-table-name t0) tbls)))
+                               (push k stale)))))
+                       puc)
+              (dolist (k stale) (remhash k puc)))))
         (let ((plc (and (boundp '*prepared-point-lookup-cache*)
                         (symbol-value '*prepared-point-lookup-cache*))))
           (when (and plc (> (hash-table-count plc) 0))
@@ -2273,6 +2311,206 @@ Invalidates automatically whenever ROWS-HEAD changes (DELETE, slow UPDATE,
 ROLLBACK, ALTER TABLE).  If an INSERT appends after LAST-CELL, (CDR LAST-CELL)
 becomes non-NIL so a cache miss falls through to the general UPDATE path.")
 
+(defvar *prepared-update-pk-cache* (make-hash-table :test 'eq)
+  "Bounded cache mapping STMT-UPDATE AST (EQ identity) to a compiled single-SET
+PK-UPDATE plan vector:
+  #(tbl cols ih index-flags-gen index-count pk-col pk-key-kind pk-key-val
+    tname-dirty target-col target-not-null target-aff rhs-kind rhs-src rhs-val).")
+
+(defun %compile-update-pk-plan (db stmt tname tbl alias cols pk-col key-expr resolved affs)
+  "Compile a single-SET PK-UPDATE plan vector and cache it under STMT."
+  (when (and (consp resolved) (null (cdr resolved)))
+    (let* ((s (car resolved))
+           (target-col (car s))
+           (rhs-expr (cdr s))
+           (pk-key-kind nil)
+           (pk-key-val nil)
+           (rhs-kind nil)
+           (rhs-src nil)
+           (rhs-val nil))
+      (cond
+        ((asql.sql::lit-expr-p key-expr)
+         (setq pk-key-kind :lit
+               pk-key-val (asql.sql::lit-expr-value key-expr)))
+        ((asql.sql::param-expr-p key-expr)
+         (let ((idx (asql.sql::param-expr-index key-expr)))
+           (when (and idx (> idx 0))
+             (setq pk-key-kind :param
+                   pk-key-val (1- idx))))))
+      (when pk-key-kind
+        (cond
+          ((asql.sql::lit-expr-p rhs-expr)
+           (setq rhs-kind :lit
+                 rhs-val (asql.sql::lit-expr-value rhs-expr)))
+          ((asql.sql::param-expr-p rhs-expr)
+           (let ((idx (asql.sql::param-expr-index rhs-expr)))
+             (when (and idx (> idx 0))
+               (setq rhs-kind :param
+                     rhs-val (1- idx)))))
+          ((asql.sql::binary-expr-p rhs-expr)
+           (let ((op (asql.sql::binary-expr-op rhs-expr))
+                 (l (asql.sql::binary-expr-left rhs-expr))
+                 (r (asql.sql::binary-expr-right rhs-expr)))
+             (when (and (or (eq op :add) (eq op :sub))
+                        (asql.sql::col-expr-p l)
+                        (or (null (asql.sql::col-expr-table l))
+                            (string= (asql.sql::col-expr-table l) alias)))
+               (let* ((cnames (table-col-name-vec tbl))
+                      (src (position (asql.sql::col-expr-name l) cnames :test #'string=)))
+                 (when src
+                   (cond
+                     ((and (asql.sql::lit-expr-p r)
+                           (integerp (asql.sql::lit-expr-value r)))
+                      (setq rhs-kind (if (eq op :add) :col-add-lit :col-sub-lit)
+                            rhs-src src
+                            rhs-val (asql.sql::lit-expr-value r)))
+                     ((asql.sql::param-expr-p r)
+                      (let ((idx (asql.sql::param-expr-index r)))
+                        (when (and idx (> idx 0))
+                          (setq rhs-kind (if (eq op :add) :col-add-param :col-sub-param)
+                                rhs-src src
+                                rhs-val (1- idx))))))))))))
+        (when rhs-kind
+          (let* ((ih (asql-db-indexes db))
+                 (tname-dirty (if (%sql-name-has-dot-p tname)
+                                  (db-catalog-key db tname)
+                                  tname))
+                 (plan (make-array 15)))
+            (setf (aref plan 0) tbl
+                  (aref plan 1) cols
+                  (aref plan 2) ih
+                  (aref plan 3) *index-flags-gen*
+                  (aref plan 4) (if ih (hash-table-count ih) 0)
+                  (aref plan 5) pk-col
+                  (aref plan 6) pk-key-kind
+                  (aref plan 7) pk-key-val
+                  (aref plan 8) tname-dirty
+                  (aref plan 9) target-col
+                  (aref plan 10) (colinfo-not-null (aref cols target-col))
+                  (aref plan 11) (aref affs target-col)
+                  (aref plan 12) rhs-kind
+                  (aref plan 13) rhs-src
+                  (aref plan 14) rhs-val)
+            (when (>= (hash-table-count *prepared-update-pk-cache*) 128)
+              (clrhash *prepared-update-pk-cache*))
+            (setf (gethash stmt *prepared-update-pk-cache*) plan)
+            plan))))))
+
+(defun %exec-update-pk-plan (db stmt plan params)
+  "Execute a cached single-SET PK-UPDATE plan vector.
+Returns *UPDATE-0-1-RESULT* or *UPDATE-0-0-result* on hit, or NIL to fall back
+with zero mutation.  Preserves copy-on-write row vectors for SAVEPOINT safety."
+  (let* ((tbl (svref plan 0))
+         (tname-stmt (stmt-update-table stmt))
+         (ih (asql-db-indexes db)))
+    (when (and (eq tbl (gethash tname-stmt (asql-db-tables db)))
+               (eq (asql-table-columns tbl) (svref plan 1))
+               (eq ih (svref plan 2))
+               (= *index-flags-gen* (svref plan 3))
+               (= (if ih (hash-table-count ih) 0) (svref plan 4)))
+      (let* ((pk-key-kind (svref plan 6))
+             (pk-key-val (svref plan 7))
+             (pk-val (cond
+                       ((eq pk-key-kind :lit) pk-key-val)
+                       ((and (vectorp params) (< pk-key-val (length params)))
+                        (aref params pk-key-val))
+                       (t nil))))
+        (when (integerp pk-val)
+          (let ((rows (asql-table-rows tbl)))
+            (unless rows
+              (when (= *trigger-depth* 0)
+                (setf (asql-db-last-changes db) 0))
+              (setq *exec-update-pk-fast-hit* t)
+              (return-from %exec-update-pk-plan *update-0-0-result*))
+            (let ((ent (gethash tbl *update-pk-row-cache*))
+                  (pk-col (svref plan 5)))
+              (when (and ent
+                         (eq (svref ent 0) rows)
+                         (eql (svref ent 1) pk-col))
+                (let ((cell (gethash pk-val (svref ent 2))))
+                  (unless cell
+                    (let ((last-cell (svref ent 3)))
+                      (when (and last-cell (null (cdr last-cell)))
+                        (when (= *trigger-depth* 0)
+                          (setf (asql-db-last-changes db) 0))
+                        (setq *exec-update-pk-fast-hit* t)
+                        (return-from %exec-update-pk-plan *update-0-0-result*))
+                      (return-from %exec-update-pk-plan nil)))
+                  (let* ((old-row (car cell))
+                         (rhs-kind (svref plan 12))
+                         (rhs-src (svref plan 13))
+                         (rhs-val (svref plan 14))
+                         (val nil)
+                         (ok nil))
+                    (cond
+                      ((eq rhs-kind :col-add-lit)
+                       (let ((lv (aref old-row rhs-src)))
+                         (when (integerp lv)
+                           (let ((res (+ lv rhs-val)))
+                             (when (and (>= res +sql-int64-min+)
+                                        (<= res +sql-int64-max+))
+                               (setq val res ok t))))))
+                      ((eq rhs-kind :col-sub-lit)
+                       (let ((lv (aref old-row rhs-src)))
+                         (when (integerp lv)
+                           (let ((res (- lv rhs-val)))
+                             (when (and (>= res +sql-int64-min+)
+                                        (<= res +sql-int64-max+))
+                               (setq val res ok t))))))
+                      ((eq rhs-kind :lit)
+                       (setq val rhs-val ok t))
+                      ((eq rhs-kind :param)
+                       (when (and (vectorp params) (< rhs-val (length params)))
+                         (setq val (aref params rhs-val) ok t)))
+                      ((eq rhs-kind :col-add-param)
+                       (let ((lv (aref old-row rhs-src)))
+                         (when (and (integerp lv) (vectorp params) (< rhs-val (length params)))
+                           (let ((rv (aref params rhs-val)))
+                             (when (integerp rv)
+                               (let ((res (+ lv rv)))
+                                 (when (and (>= res +sql-int64-min+)
+                                            (<= res +sql-int64-max+))
+                                   (setq val res ok t))))))))
+                      ((eq rhs-kind :col-sub-param)
+                       (let ((lv (aref old-row rhs-src)))
+                         (when (and (integerp lv) (vectorp params) (< rhs-val (length params)))
+                           (let ((rv (aref params rhs-val)))
+                             (when (integerp rv)
+                               (let ((res (- lv rv)))
+                                 (when (and (>= res +sql-int64-min+)
+                                            (<= res +sql-int64-max+))
+                                   (setq val res ok t)))))))))
+                    (when (and ok
+                               (not (and (svref plan 10) (sql-null-p val)))
+                               (%val-matches-aff-fast-p val (svref plan 11)))
+                      (let* ((new-row (vec-copy old-row))
+                             (tname-dirty (svref plan 8)))
+                        (setf (aref new-row (svref plan 9)) val)
+                        (setf (car cell) new-row)
+                        (when (asql-table-col-hash tbl)
+                          (setf (asql-table-col-hash tbl) nil))
+                        (if (asql-db-shared db)
+                            (progn
+                              (db-mark-table-dirty db tname-dirty)
+                              (db-record-dirty-row db tname-dirty cell))
+                            (when (asql-db-pager db)
+                              (let ((ht (asql-db-dirty-tables db)))
+                                (when (and ht (not (gethash tname-dirty ht)))
+                                  (setf (gethash tname-dirty ht) t)))
+                              (when (not (eq (asql-db-dirty-rows db) :overflow))
+                                (let ((cnt (asql-db-dirty-rows-count db)))
+                                  (if (>= cnt *dirty-rows-max*)
+                                      (db-invalidate-dirty-rows db)
+                                      (progn
+                                        (push (cons tname-dirty cell) (asql-db-dirty-rows db))
+                                        (setf (asql-db-dirty-rows-count db) (1+ cnt))))))))
+                        (when (= *trigger-depth* 0)
+                          (setf (asql-db-last-changes db) 1
+                                (asql-db-total-changes db)
+                                (+ (or (asql-db-total-changes db) 0) 1)))
+                        (setq *exec-update-pk-fast-hit* t)
+                        *update-0-1-result*))))))))))))
+
 (defun %update-pk-extract-eq (where alias cols pk-col)
   "If WHERE is strictly `<pk-col> = <lit-or-$N>` (either operand order),
 return the RHS/LHS value expression; otherwise NIL."
@@ -2477,13 +2715,19 @@ through to general EXEC-UPDATE with zero mutation."
                 (setf (car cell) new-row)
                 (when (asql-table-col-hash tbl)
                   (setf (asql-table-col-hash tbl) nil))
-                (if (asql-db-shared db)
-                    (db-mark-table-dirty db tname)
-                    (when (asql-db-pager db)
-                      (let ((ht (asql-db-dirty-tables db)))
-                        (when (and ht (not (gethash tname ht)))
-                          (setf (gethash tname ht) t)))))
-                (db-record-dirty-row db tname cell)
+                (let ((tname-dirty (if (%sql-name-has-dot-p tname)
+                                       (db-catalog-key db tname)
+                                       tname)))
+                  (if (asql-db-shared db)
+                      (db-mark-table-dirty db tname-dirty)
+                      (when (asql-db-pager db)
+                        (let ((ht (asql-db-dirty-tables db)))
+                          (when (and ht (not (gethash tname-dirty ht)))
+                            (setf (gethash tname-dirty ht) t)))))
+                  (db-record-dirty-row db tname-dirty cell))
+                (when (and (null (cdr resolved))
+                           (not (asql-db-shared db)))
+                  (%compile-update-pk-plan db stmt tname tbl alias cols pk-col key-expr resolved affs))
                 (setq *exec-update-pk-fast-hit* t)
                 *update-0-1-result*))))))))
 
@@ -2493,24 +2737,40 @@ EXEC-STATEMENT-1, EXEC-UPDATE, and closure wrappers (%EXEC-DML-WITH-COUNTERS,
 %CALL-WITH-CTES, EXEC-WITH-RTREE-CHECK) when safe.  Returns the exec-result
 and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
   (when (and (null (stmt-update-ctes stmt))
+             (null (asql-db-foreign-keys db))
+             (null (asql-db-deferred-fk-pending db))
              (let ((att (asql-db-attached db)))
                (or (null att) (= (hash-table-count att) 0))))
-    (let* ((tname (stmt-update-table stmt))
-           (tbl (and tname (gethash tname (asql-db-tables db)))))
-      (when tbl
-        (let* ((pv (cond ((null params) nil)
-                         ((vectorp params) params)
-                         (t (coerce params 'vector))))
-               (res (%exec-update-pk-fast db stmt pv tname tbl
-                                          (or (stmt-update-alias stmt) tname))))
+    (let* ((pv (cond ((null params) nil)
+                     ((vectorp params) params)
+                     (t (coerce params 'vector))))
+           (plan (and (null (asql-db-shared db))
+                      (let ((tt (asql-db-temp-tables db))
+                            (fts (asql-db-fts-tables db))
+                            (trg (asql-db-triggers db))
+                            (ttrg (asql-db-temp-triggers db)))
+                        (and (or (null tt) (= (hash-table-count tt) 0))
+                             (or (null fts) (= (hash-table-count fts) 0))
+                             (or (null trg) (= (hash-table-count trg) 0))
+                             (or (null ttrg) (= (hash-table-count ttrg) 0))))
+                      (gethash stmt *prepared-update-pk-cache*))))
+      (when plan
+        (let ((res (%exec-update-pk-plan db stmt plan pv)))
           (when res
-            (when (= *trigger-depth* 0)
-              (if (eq res *update-0-1-result*)
-                  (setf (asql-db-last-changes db) 1
-                        (asql-db-total-changes db)
-                        (+ (or (asql-db-total-changes db) 0) 1))
-                  (setf (asql-db-last-changes db) 0)))
-            res))))))
+            (return-from %try-exec-update-pk-fast-direct res))))
+      (let* ((tname (stmt-update-table stmt))
+             (tbl (and tname (gethash tname (asql-db-tables db)))))
+        (when tbl
+          (let ((res (%exec-update-pk-fast db stmt pv tname tbl
+                                           (or (stmt-update-alias stmt) tname))))
+            (when res
+              (when (= *trigger-depth* 0)
+                (if (eq res *update-0-1-result*)
+                    (setf (asql-db-last-changes db) 1
+                          (asql-db-total-changes db)
+                          (+ (or (asql-db-total-changes db) 0) 1))
+                    (setf (asql-db-last-changes db) 0)))
+              res)))))))
 
 (defun exec-update (db stmt params)
   (let ((tname (stmt-update-table stmt)))
@@ -3283,7 +3543,15 @@ refused COMMIT publishes nothing at all."
                (asql.sql::stmt-detach-p stmt)))))
 
 (defvar *tx-lock-api-bound* nil
-  "Monotonic cache: T once all four TX-LOCK-* functions are loaded.")
+  "Monotonic cache: T once all TX-LOCK-* functions are loaded.")
+(defvar *fn-tx-lock-begin* nil)
+(defvar *fn-tx-lock-on-read* nil)
+(defvar *fn-tx-lock-on-write* nil)
+(defvar *fn-tx-lock-end* nil)
+(defvar *fn-tx-lock-level* nil)
+(defvar *fn-tx-lock-acquire-fast-ex* nil)
+(defvar *fn-tx-lock-release-fast-ex* nil)
+(defvar *ref-tx-lock-states* nil)
 
 (defun %tx-lock-api-ready-p ()
   (or *tx-lock-api-bound*
@@ -3291,7 +3559,19 @@ refused COMMIT publishes nothing at all."
                  (fboundp 'tx-lock-on-read)
                  (fboundp 'tx-lock-on-write)
                  (fboundp 'tx-lock-end))
-        (setq *tx-lock-api-bound* t))))
+        (setq *fn-tx-lock-begin* (symbol-function 'tx-lock-begin)
+              *fn-tx-lock-on-read* (symbol-function 'tx-lock-on-read)
+              *fn-tx-lock-on-write* (symbol-function 'tx-lock-on-write)
+              *fn-tx-lock-end* (symbol-function 'tx-lock-end)
+              *fn-tx-lock-level* (when (fboundp 'tx-lock-level)
+                                   (symbol-function 'tx-lock-level))
+              *fn-tx-lock-acquire-fast-ex* (when (fboundp 'tx-lock-acquire-fast-ex)
+                                             (symbol-function 'tx-lock-acquire-fast-ex))
+              *fn-tx-lock-release-fast-ex* (when (fboundp 'tx-lock-release-fast-ex)
+                                             (symbol-function 'tx-lock-release-fast-ex))
+              *ref-tx-lock-states* (when (boundp '*tx-lock-states*)
+                                     (symbol-value '*tx-lock-states*))
+              *tx-lock-api-bound* t))))
 
 (defun db-tx-locking-enabled-p (db)
   "T when DB uses the POSIX flock(2) transaction lock state machine."
@@ -3437,6 +3717,14 @@ reads on Arterial.  Call only after a pread has confirmed FD holds >= 16 bytes."
       (let ((ng (1+ (%db-read-lock-gen-fast db lf))))
         (db-write-lock-stamp lf ng (%cached-os-pid))
         (setf (asql-db-lock-gen db) ng))))
+  (values))
+
+(defun %db-bump-lock-gen-held (db lf)
+  "Increment DB's on-disk lock-stamp generation assuming LF is held exclusively
+and (ASQL-DB-LOCK-GEN DB) was already verified fresh under the lock."
+  (let ((ng (1+ (or (asql-db-lock-gen db) 0))))
+    (db-write-lock-stamp lf ng (%cached-os-pid))
+    (setf (asql-db-lock-gen db) ng))
   (values))
 
 (defvar *sh-flock-contention* (list :sh-flock-contention)
@@ -3707,13 +3995,82 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                      (db-release-exclusive-hold db))))))
           ((and (eq (asql-db-locking-mode db) :normal)
                 (%tx-lock-api-ready-p)
-                (or (not (and (boundp '*tx-lock-states*)
-                              (> (hash-table-count (symbol-value '*tx-lock-states*)) 0)))
-                    (null (funcall 'tx-lock-level db))))
+                (or (null *ref-tx-lock-states*)
+                    (= (hash-table-count *ref-tx-lock-states*) 0)
+                    (null (funcall *fn-tx-lock-level* db))))
            (let ((res (%exec-normal-sh-read db file-backed stmt params t)))
              (if (eq res *sh-flock-contention*)
                  (setq sh-flock-failed t)
                  (return-from exec-statement res)))))))
+    ;; Hot path C: file-backed STMT-UPDATE-P skips stmt-read-only-p, pragma
+    ;; checks, and tx-ctrl dispatch on both active :exclusive tx and autocommit
+    ;; :normal cached PK UPDATEs.
+    (when (and file-backed (stmt-update-p stmt))
+      (when (asql-db-query-only db)
+        (error 'sql-runtime-error :code "25006"
+               :message "read-only transaction"))
+      (let ((tx-active (asql-db-tx-active db)))
+        (cond
+          ((and tx-active
+                (%tx-lock-api-ready-p)
+                (eq (funcall *fn-tx-lock-level* db) :exclusive))
+           (let* ((*exec-update-pk-fast-hit* nil)
+                  (fast-res (%try-exec-update-pk-fast-direct db stmt params)))
+             (when fast-res
+               (return-from exec-statement fast-res))))
+          ((and (not tx-active)
+                (eq (asql-db-locking-mode db) :normal)
+                (not (asql-db-exclusive-held db))
+                (null (asql-db-foreign-keys db))
+                (null (asql-db-deferred-fk-pending db))
+                (not (asql-db-defer-fk-all db))
+                (%tx-lock-api-ready-p)
+                *fn-tx-lock-acquire-fast-ex*
+                *fn-tx-lock-release-fast-ex*
+                (or (null *ref-tx-lock-states*)
+                    (= (hash-table-count *ref-tx-lock-states*) 0)))
+           (let ((plan (gethash stmt *prepared-update-pk-cache*)))
+             (when (and plan
+                        (null (stmt-update-ctes stmt))
+                        (let ((att (asql-db-attached db))
+                              (tt (asql-db-temp-tables db))
+                              (fts (asql-db-fts-tables db))
+                              (trg (asql-db-triggers db))
+                              (ttrg (asql-db-temp-triggers db)))
+                          (and (or (null att) (= (hash-table-count att) 0))
+                               (or (null tt) (= (hash-table-count tt) 0))
+                               (or (null fts) (= (hash-table-count fts) 0))
+                               (or (null trg) (= (hash-table-count trg) 0))
+                               (or (null ttrg) (= (hash-table-count ttrg) 0)))))
+               (let ((wf nil)
+                     (acquired nil)
+                     (fast-res nil)
+                     (pv (cond ((null params) nil)
+                               ((vectorp params) params)
+                               (t (coerce params 'vector)))))
+                 (unwind-protect
+                      (progn
+                        (multiple-value-bind (w stale)
+                            (funcall *fn-tx-lock-acquire-fast-ex* db file-backed)
+                          (setq wf w acquired t)
+                          (when stale
+                            (db-reload-from-disk db)))
+                        (let ((*exec-update-pk-fast-hit* nil))
+                          (setq fast-res (%exec-update-pk-plan db stmt plan pv))
+                          (unless fast-res
+                            (setq fast-res (%try-exec-update-pk-fast-direct db stmt pv)))
+                          (when fast-res
+                            (cond
+                              ((eq fast-res *update-0-1-result*)
+                               (maybe-persist db)
+                               (%db-bump-lock-gen-held db file-backed))
+                              ((not (asql-db-persist-valid db))
+                               (maybe-persist db)
+                               (%db-bump-lock-gen-held db file-backed))))))
+                   (when acquired
+                     (funcall *fn-tx-lock-release-fast-ex* file-backed wf)))
+                 (when fast-res
+                   (return-from exec-statement fast-res)))))))))
     ;; Hot path B: non-file-backed INSERT skips stmt-read-only-p/stmt-mutating-p.
     ;; Pure :memory: DBs (no pager, no shared) try %exec-mem-insert-fast first,
     ;; bypassing exec-statement-1 and exec-insert wrapper overhead for cached plans.
@@ -3775,7 +4132,7 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                    file-backed
                    (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt))
                    (%tx-lock-api-ready-p)
-                   (eq (funcall 'tx-lock-level db) :exclusive))
+                   (eq (funcall *fn-tx-lock-level* db) :exclusive))
           (when (stmt-update-p stmt)
             (let* ((*exec-update-pk-fast-hit* nil)
                    (fast-res (%try-exec-update-pk-fast-direct db stmt params)))
@@ -3790,7 +4147,7 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                    (tx-log-record db stmt params)
                    res)
               (unless (asql-db-tx-active db)
-                (funcall 'tx-lock-end db)))))
+                (funcall *fn-tx-lock-end* db)))))
         ;; Fast path 4: file-backed autocommit non-PRAGMA read-only statement (NORMAL mode only).
         (when (and (not sh-flock-failed)
                    autocommit
@@ -3800,9 +4157,9 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                    (not (asql-db-exclusive-held db))
                    (not (stmt-pragma-p stmt))
                    (%tx-lock-api-ready-p)
-                   (or (not (and (boundp '*tx-lock-states*)
-                                 (> (hash-table-count (symbol-value '*tx-lock-states*)) 0)))
-                       (null (funcall 'tx-lock-level db))))
+                   (or (null *ref-tx-lock-states*)
+                       (= (hash-table-count *ref-tx-lock-states*) 0)
+                       (null (funcall *fn-tx-lock-level* db))))
           (let ((res (%exec-normal-sh-read db file-backed stmt params)))
             (if (eq res *sh-flock-contention*)
                 (setq sh-flock-failed t)
@@ -3857,7 +4214,7 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                     ((and autocommit (stmt-begin-p stmt))
                      (let ((mode (or (asql.sql::stmt-begin-mode stmt) :deferred)))
                        (setq release-on-no-tx t)
-                       (multiple-value-bind (lvl stale) (funcall 'tx-lock-begin db mode)
+                       (multiple-value-bind (lvl stale) (funcall *fn-tx-lock-begin* db mode)
                          (when stale
                            (cond
                              ((eq lvl :exclusive)
@@ -3866,11 +4223,11 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                               (%db-refresh-reserved-if-stale db)))))))
                     ((and autocommit (stmt-savepoint-p stmt))
                      (setq release-on-no-tx t)
-                     (funcall 'tx-lock-begin db :deferred))
+                     (funcall *fn-tx-lock-begin* db :deferred))
                     ((and autocommit read-only)
                      (let ((lf (asql-db-lock-file db)))
                        (if (and (not sh-flock-failed)
-                                (null (funcall 'tx-lock-level db))
+                                (null (funcall *fn-tx-lock-level* db))
                                 (asql.storage::os-flock
                                  lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+)))
                            (progn
@@ -3888,10 +4245,10 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                                      (db-reload-from-disk db))))))
                            (progn
                              (setq end-tx-lock t)
-                             (multiple-value-bind (lvl stale) (funcall 'tx-lock-on-read db)
+                             (multiple-value-bind (lvl stale) (funcall *fn-tx-lock-on-read* db)
                                (declare (ignore lvl))
                                (when stale
-                                 (funcall 'tx-lock-end db)
+                                 (funcall *fn-tx-lock-end* db)
                                  (setq end-tx-lock nil)
                                  (db-acquire-lock db)
                                  (setq locked t)
@@ -3902,13 +4259,13 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                     ((and autocommit (not is-tx-ctrl))
                      (setq end-tx-lock t
                            tx-write-locked t)
-                     (multiple-value-bind (lvl stale) (funcall 'tx-lock-begin db :exclusive)
+                     (multiple-value-bind (lvl stale) (funcall *fn-tx-lock-begin* db :exclusive)
                        (declare (ignore lvl))
                        (when stale
                          (db-reload-from-disk db))))
                     ;; --- Active transaction statements ---
                     ((and (not autocommit) read-only)
-                     (multiple-value-bind (lvl stale) (funcall 'tx-lock-on-read db)
+                     (multiple-value-bind (lvl stale) (funcall *fn-tx-lock-on-read* db)
                        (when (and stale (eq lvl :shared) (not (db-dirty-p db)))
                          (%db-reload-tx-snapshot-if-stale db))))
                     ((and (not autocommit) is-commit)
@@ -3919,8 +4276,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                      (setq release-on-no-tx t))
                     ((and (not autocommit) (not is-tx-ctrl))
                      (setq release-on-no-tx t)
-                     (unless (eq (funcall 'tx-lock-level db) :exclusive)
-                       (funcall 'tx-lock-on-write db))
+                     (unless (eq (funcall *fn-tx-lock-level* db) :exclusive)
+                       (funcall *fn-tx-lock-on-write* db))
                      (setq tx-write-locked t))
                     ((not autocommit)
                      (setq release-on-no-tx t))))
