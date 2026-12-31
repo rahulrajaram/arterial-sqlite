@@ -36,8 +36,9 @@
     (nreverse out)))
 
 (defun fk-parent-col-name (db spec)
-  "Parent column of FOREIGN KEY SPEC; the parent's PRIMARY KEY when the
-REFERENCES clause named no column, exactly like SQLite."
+  "Parent column of FOREIGN KEY SPEC; the parent's single-column PRIMARY KEY
+when the REFERENCES clause named no column, matching SQLite.  Returns NIL when
+the parent has a composite PRIMARY KEY."
   (let ((pcols (third spec)))
     (if pcols
         (first pcols)
@@ -45,9 +46,11 @@ REFERENCES clause named no column, exactly like SQLite."
           (when ptbl
             (let* ((pcs (asql-table-columns ptbl))
                    (n (length pcs))
-                   (name nil))
-              (dotimes (i n name)
-                (when (and (null name) (colinfo-primary-key (aref pcs i)))
+                   (name nil)
+                   (pk-count 0))
+              (dotimes (i n (when (= pk-count 1) name))
+                (when (colinfo-primary-key (aref pcs i))
+                  (incf pk-count)
                   (setq name (colinfo-name (aref pcs i)))))))))))
 
 (defun fk-foreign-key-mismatch (child parent)
@@ -58,21 +61,25 @@ REFERENCES clause named no column, exactly like SQLite."
 
 (defun fk-parent-key-ok-p (db ptbl pos)
   "T when PTBL's column at POS may be the target of a FOREIGN KEY: it must be
-part of a PRIMARY KEY or UNIQUE constraint (column-level or a unique index)."
-  (let ((c (aref (asql-table-columns ptbl) pos)))
-    (or (colinfo-primary-key c)
+a single-column PRIMARY KEY, a single-column UNIQUE constraint, or covered by
+a non-partial, non-expression single-column UNIQUE index on PTBL."
+  (let* ((cols (asql-table-columns ptbl))
+         (c (aref cols pos))
+         (pk-count 0))
+    (dotimes (i (length cols))
+      (when (colinfo-primary-key (aref cols i))
+        (incf pk-count)))
+    (or (and (colinfo-primary-key c) (= pk-count 1))
         (colinfo-unique c)
-        (let ((cname (colinfo-name c))
-              (tname (asql-table-name ptbl))
-              (found nil))
-          (maphash (lambda (k ix)
-                     (declare (ignore k))
-                     (when (and (asql-index-unique ix)
-                                (string= (asql-index-table ix) tname)
-                                (equal (asql-index-columns ix) (list cname)))
-                       (setq found t)))
-                   (asql-db-indexes db))
-          found))))
+        (when db
+          (let ((cname (colinfo-name c))
+                (found nil))
+            (dolist (ix (table-indexes db ptbl) found)
+              (when (and (asql-index-unique ix)
+                         (null (asql-index-predicate ix))
+                         (null (asql-index-key-exprs ix))
+                         (equal (asql-index-columns ix) (list cname)))
+                (setq found t))))))))
 
 (defun fk-parent-target-error (db child-name spec)
   "NIL when SPEC's referenced parent key resolves to a PRIMARY KEY or UNIQUE
@@ -222,7 +229,7 @@ the implicit commit of an autocommit statement."
 
 (defparameter *non-deterministic-funcs*
   '("random" "randomblob" "changes" "last_insert_rowid" "total_changes"
-    "sqlite_version" "sqlite_source_id")
+    "sqlite_version" "sqlite_source_id" "fts5_locale")
   "SQL functions that may not appear in a generated column or index key.")
 
 (defun strict-value-kind (v)
@@ -335,6 +342,52 @@ tables and unknown columns."
    e)
   t)
 
+(defun %generated-col-deps (expr cnames)
+  "Deduplicated list of column indices referenced by generated-column EXPR."
+  (let ((deps nil))
+    (walk-expr
+     (lambda (x)
+       (when (col-expr-p x)
+         (let ((pos (position (col-expr-name x) cnames :test #'string=)))
+           (when pos (pushnew pos deps)))))
+     expr)
+    (nreverse deps)))
+
+(defun %generated-column-order (tname cols)
+  "Return generated column indices of COLS in topological dependency order
+(dependencies before dependents).  Signals SQLSTATE 42000 on self-references
+or circular dependencies."
+  (let* ((cvec (if (vectorp cols) cols (coerce cols 'vector)))
+         (n (length cvec))
+         (cnames (make-array n))
+         (state (make-array n :initial-element 0)) ; 0=unvisited, 1=visiting, 2=done
+         (post nil))
+    (dotimes (i n)
+      (setf (aref cnames i) (colinfo-name (aref cvec i))))
+    (labels ((visit (i)
+               (let ((c (aref cvec i)))
+                 (when (colinfo-generated-expr c)
+                   (setf (aref state i) 1)
+                   (dolist (dep (%generated-col-deps (colinfo-generated-expr c) cnames))
+                     (cond
+                       ((= dep i)
+                        (error 'sql-runtime-error :code "42000"
+                               :message (format nil "generated column ~A.~A may not reference itself"
+                                                tname (colinfo-name c))))
+                       ((colinfo-generated-expr (aref cvec dep))
+                        (case (aref state dep)
+                          (1 (error 'sql-runtime-error :code "42000"
+                                    :message (format nil "generated column ~A.~A has a circular reference through ~A"
+                                                     tname (colinfo-name c)
+                                                     (colinfo-name (aref cvec dep)))))
+                          (0 (visit dep))))))
+                   (setf (aref state i) 2)
+                   (push i post)))))
+      (dotimes (i n)
+        (when (= (aref state i) 0)
+          (visit i))))
+    (nreverse post)))
+
 (defun validate-generated-columns (tname infos)
   "Refuse an ill-formed generated column definition at CREATE TABLE time."
   (let ((cnames (mapcar #'colinfo-name infos)))
@@ -346,47 +399,27 @@ tables and unknown columns."
                    :message (format nil "generated column ~A.~A cannot be a PRIMARY KEY"
                                     tname (colinfo-name c))))
           (validate-key-expression e tname cnames "generated column"
-                                   (concatenate 'string tname "." (colinfo-name c)))
-          ;; a generated column may not reference itself, a STORED generated
-          ;; column may not reference any generated column, and a reference to a
-          ;; later generated column is a circular reference
-          (let ((self (position (colinfo-name c) cnames :test #'string=)))
-            (walk-expr
-             (lambda (x)
-               (when (col-expr-p x)
-                 (let ((pos (position (col-expr-name x) cnames :test #'string=)))
-                   (when pos
-                     (let ((other (nth pos infos)))
-                       (when (colinfo-generated-expr other)
-                         (cond
-                           ((= pos self)
-                            (error 'sql-runtime-error :code "42000"
-                                   :message (format nil "generated column ~A.~A may not reference itself"
-                                                    tname (colinfo-name c))))
-                           ((colinfo-generated-stored-p c)
-                            (error 'sql-runtime-error :code "42000"
-                                   :message (format nil "STORED generated column ~A.~A may not reference generated column ~A"
-                                                    tname (colinfo-name c)
-                                                    (colinfo-name other))))
-                           ((>= pos self)
-                            (error 'sql-runtime-error :code "42000"
-                                   :message (format nil "generated column ~A.~A has a circular reference through ~A"
-                                                    tname (colinfo-name c)
-                                                    (colinfo-name other)))))))))))
-             e))))))
+                                   (concatenate 'string tname "." (colinfo-name c))))))
+    (%generated-column-order tname infos))
   t)
 
 (defun compute-generated-columns (tbl row db params)
-  "Fill in every generated column of ROW, in declaration order."
+  "Fill in every generated column of ROW in topological dependency order."
   (let* ((cols (asql-table-columns tbl))
          (n (length cols))
-         (groups (list (cons (asql-table-name tbl) (table-col-name-vec tbl)))))
+         (has-gen nil))
     (dotimes (i n)
-      (let ((c (aref cols i)))
-        (when (colinfo-generated-expr c)
+      (when (colinfo-generated-expr (aref cols i))
+        (setq has-gen t)
+        (return)))
+    (when has-gen
+      (let* ((tname (asql-table-name tbl))
+             (order (%generated-column-order tname cols))
+             (groups (list (cons tname (table-col-name-vec tbl)))))
+        (dolist (i order)
           (let ((ec (make-ectx :frame (row->frame groups row)
                                :outers nil :db db :params params)))
-            (setf (aref row i) (eval-expr (colinfo-generated-expr c) ec)))))))
+            (setf (aref row i) (eval-expr (colinfo-generated-expr (aref cols i)) ec)))))))
   row)
 
 (defun check-expression-indexes (tbl all-rows db params)
