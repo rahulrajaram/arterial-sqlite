@@ -509,8 +509,8 @@ A file-backed database replays its write-ahead log before its catalog is read."
                  (declare (ignore k))
                  (let ((adb (and sc (attached-schema-db sc))))
                    (when (and adb (not (eq adb db)))
-                     (ignore-errors (close-db adb))
-                     (setf (attached-schema-db sc) nil))))
+                     (setf (attached-schema-db sc) nil)
+                     (ignore-errors (close-db adb)))))
                h)))
   (values))
 
@@ -2029,17 +2029,31 @@ refused COMMIT publishes nothing at all."
         (string-downcase (if dot (subseq raw (1+ dot)) raw))
         "")))
 
+(defparameter *mutating-pragmas*
+  '("wal_checkpoint" "user_version" "application_id" "schema_version"
+    "journal_mode" "auto_vacuum" "page_size")
+  "PRAGMAs blocked under PRAGMA query_only=1 (wal_checkpoint always; others when setting a value).")
+
+(defun pragma-mutating-p (stmt)
+  "T when PRAGMA statement STMT mutates persistent or WAL state."
+  (when (stmt-pragma-p stmt)
+    (let ((nm (pragma-base-name stmt)))
+      (or (string= nm "wal_checkpoint")
+          (and (asql.sql::stmt-pragma-value stmt)
+               (member nm *mutating-pragmas* :test #'string=))))))
+
 (defun stmt-mutating-p (stmt)
-  "T when STMT mutates data or schema (blocked under PRAGMA query_only=1)."
-  (not (or (stmt-read-only-p stmt)
-           (stmt-begin-p stmt)
-           (stmt-commit-p stmt)
-           (stmt-rollback-p stmt)
-           (stmt-rollback-to-p stmt)
-           (stmt-savepoint-p stmt)
-           (stmt-release-p stmt)
-           (asql.sql::stmt-attach-p stmt)
-           (asql.sql::stmt-detach-p stmt))))
+  "T when STMT mutates data, schema, or persistent PRAGMA state (blocked under PRAGMA query_only=1)."
+  (or (pragma-mutating-p stmt)
+      (not (or (stmt-read-only-p stmt)
+               (stmt-begin-p stmt)
+               (stmt-commit-p stmt)
+               (stmt-rollback-p stmt)
+               (stmt-rollback-to-p stmt)
+               (stmt-savepoint-p stmt)
+               (stmt-release-p stmt)
+               (asql.sql::stmt-attach-p stmt)
+               (asql.sql::stmt-detach-p stmt)))))
 
 (defun db-tx-locking-enabled-p (db)
   "T when DB uses the POSIX flock(2) transaction lock state machine."
@@ -2080,23 +2094,27 @@ temporarily upgrading .lock to EX around DB-RELOAD-FROM-DISK."
   (values))
 
 (defun %db-reload-tx-snapshot-if-stale (db)
-  "Reload DB from disk under exclusive .lock and refresh TX-SNAPSHOT for a
-fresh DEFERRED transaction that has not yet dirtied any table."
+  "Reload DB from disk for a fresh DEFERRED transaction that has not yet
+dirtied any table, upgrading .lock SH->EX and downgrading EX->SH directly
+without releasing the lock in between."
   (let ((lf (asql-db-lock-file db))
-        (ex-held nil))
+        (restored nil))
     (unwind-protect
          (progn
-           (funcall 'tx-lock-end db)
            (db-acquire-lock db)
-           (setq ex-held t)
            (multiple-value-bind (g pid) (db-read-lock-stamp lf)
              (declare (ignore pid))
              (when (/= g (asql-db-lock-gen db))
                (db-reload-from-disk db)
                (when (asql-db-tx-active db)
-                 (setf (asql-db-tx-snapshot db) (take-snapshot db))))))
-      (when ex-held
-        (db-release-lock db))))
+                 (setf (asql-db-tx-snapshot db) (take-snapshot db)))))
+           (unless (asql.storage::os-flock
+                    lf (logior asql.storage::+lock-sh+ asql.storage::+lock-nb+))
+             (error 'sql-runtime-error :code "55P03"
+                    :message "database is locked"))
+           (setq restored t))
+      (when (and (not restored) lf)
+        (funcall 'tx-lock-end db))))
   (values))
 
 (defun %db-bump-lock-gen (db)
@@ -2187,8 +2205,7 @@ fresh DEFERRED transaction that has not yet dirtied any table."
                 ((and (not autocommit) read-only)
                  (multiple-value-bind (lvl stale) (funcall 'tx-lock-on-read db)
                    (when (and stale (eq lvl :shared) (not (db-dirty-p db)))
-                     (%db-reload-tx-snapshot-if-stale db)
-                     (funcall 'tx-lock-on-read db))))
+                     (%db-reload-tx-snapshot-if-stale db))))
                 ((and (not autocommit) is-commit)
                  (setq release-on-no-tx t)
                  (funcall 'tx-lock-on-write db)
@@ -2251,11 +2268,12 @@ fresh DEFERRED transaction that has not yet dirtied any table."
                    ;; an autocommit statement commits implicitly: deferred FKs are due
                    (when (and autocommit (asql-db-deferred-fk-pending db))
                      (fk-deferred-commit db))
-                   (let ((had-dirty (db-dirty-p db)))
+                   (let ((had-dirty (db-dirty-p db))
+                         (need-persist-full (not (asql-db-persist-valid db))))
                      (maybe-persist db)
                      (when (and (or locked tx-write-locked)
                                 (not (asql-db-tx-active db))
-                                (or had-dirty (and locked (not is-commit))))
+                                (or had-dirty need-persist-full (and locked (not is-commit))))
                        (%db-bump-lock-gen db))))
                  res)
              (error (e)
