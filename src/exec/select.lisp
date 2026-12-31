@@ -4,6 +4,15 @@
 ;;;; SELECT execution
 ;;;; ---------------------------------------------------------------------------
 
+;; The FTS5 MATCH query active for the SELECT being evaluated.  It is defined
+;; here (rather than only in fts5.lisp, which is loaded later) so that the
+;; binding below is a special binding; see the FTS5 auxiliary-function section
+;; of fts5.lisp for the bm25()/rank/highlight()/snippet() implementation.
+(defvar *fts5-match-context* nil
+  "The FTS5 MATCH query active for the SELECT being evaluated, or NIL.")
+(defvar *fts5-match-ctx-cache* nil
+  "Per-SELECT hash table mapping (FT CIDX NODE) -> FTS5-QUERY-CTX, or NIL.")
+
 (defun values-column-names (ncols)
   "The SQLite column names of a VALUES result: column1, column2, ..."
   (let ((out nil))
@@ -432,7 +441,11 @@ multi-way joins like SQLite's 17-table select5.test queries."
 Returns (values COLUMN-NAMES ROWS)."
   (let ((outers (if outer-ectx
                     (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
-                    nil)))
+                    nil))
+        ;; a MATCH evaluated anywhere in this statement records itself here,
+        ;; which is what bm25()/rank/highlight()/snippet() read back
+        (*fts5-match-context* nil)
+        (*fts5-match-ctx-cache* (make-hash-table :test 'equal)))
     (multiple-value-bind (fcols frows fused)
         (fused-join-aggregate stmt db params outers)
       (if fused

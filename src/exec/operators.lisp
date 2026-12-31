@@ -684,8 +684,13 @@ collated column through a collation-blind hash key."
     ((raise-expr-p e) (eval-raise-expr e ec))
     ((match-expr-p e) (fts5-eval-match e ec))
     ((col-expr-p e)
-     (multiple-value-bind (vals idx) (resolve-column ec (col-expr-table e) (col-expr-name e))
-       (aref vals idx)))
+     ;; the hidden `rank' column of an FTS5 virtual table carries bm25(TABLE)
+     (multiple-value-bind (hv hidden) (fts5-hidden-column-value e ec)
+       (if hidden
+           hv
+           (multiple-value-bind (vals idx)
+               (resolve-column ec (col-expr-table e) (col-expr-name e))
+             (aref vals idx)))))
     ((colref-node-p e)
      (let ((g (nth (colref-node-gi e) (rowframe-groups (ectx-frame ec)))))
        (aref (colgroup-values g) (colref-node-ci e))))
@@ -815,10 +820,13 @@ collated column through a collation-blind hash key."
                                       (func-expr-name e))))
             (multiple-value-bind (v found) (gethash e agg)
               (if found v +sql-null+)))
-          (let ((args nil))
-            (dolist (a (func-expr-args e))
-              (push (eval-expr a ec) args))
-            (scalar-func (func-expr-name e) (nreverse args))))))
+          (multiple-value-bind (fv handled) (fts5-scalar-function (func-expr-name e) e ec)
+            (if handled
+                fv
+                (let ((args nil))
+                  (dolist (a (func-expr-args e))
+                    (push (eval-expr a ec) args))
+                  (scalar-func (func-expr-name e) (nreverse args))))))))
 
 (defun eval-case (e ec)
   (let ((operand (case-expr-operand e)))

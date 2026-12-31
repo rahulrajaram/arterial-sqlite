@@ -523,4 +523,521 @@ matches nothing yields 0."
                 (fts5-tokenize-value (if (< i (length vals))
                                          (aref vals i)
                                          :null))))
+        ;; make the query visible to bm25()/rank/highlight()/snippet()
+        (fts5-note-match ft node cidx cnames db)
         (if (fts5-eval-query-node node coltok cnames cidx) 1 0)))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Auxiliary functions: bm25(), the hidden rank column, highlight(), snippet()
+;;;; (P1-FTS5-B)
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; The auxiliary functions read the MATCH query that is active for the SELECT
+;;; currently being evaluated from *FTS5-MATCH-CONTEXT*.  EXEC-SELECT-SIMPLE
+;;; binds that variable to NIL for the whole statement (so a sub-select never
+;;; inherits the outer query) and FTS5-EVAL-MATCH records every MATCH it
+;;; evaluates in it, which makes the query visible to the WHERE filter that
+;;; contains the MATCH, to the projection and to ORDER BY.  Outside a MATCH
+;;; context bm25() returns 0.0 and highlight() returns the column text
+;;; unchanged - both exactly as SQLite 3.53.1 does.
+
+(defvar *fts5-match-context* nil
+  "The FTS5 MATCH query active for the SELECT being evaluated, or NIL.")
+
+(defvar *fts5-match-ctx-cache* nil
+  "Per-SELECT hash table mapping (FT CIDX NODE) -> FTS5-QUERY-CTX, or NIL
+outside SELECT evaluation.  When NIL, FTS5-NOTE-MATCH does not mutate global
+state, preventing MATCH in UPDATE/DELETE/triggers from leaking into later queries.")
+
+(defparameter *fts5-bm25-k1* 1.2d0
+  "BM25 term-frequency saturation parameter (SQLite's default).")
+(defparameter *fts5-bm25-b* 0.75d0
+  "BM25 document-length normalisation parameter (SQLite's default).")
+
+(defstruct fts5-query-ctx
+  ft                                    ; the fts-table record the MATCH applies to
+  node                                  ; the parsed MATCH query node
+  cidx                                  ; column the MATCH was restricted to, or NIL
+  cnames                                ; vector of the table's column names
+  db                                    ; database the query runs against
+  (stats-valid nil)                     ; true once STATS has been computed
+  (stats nil))                          ; (NROWS AVGDL DOCHITS LEAVES)
+
+(defun fts5-note-match (ft node cidx cnames db)
+  "Record the MATCH query (FT NODE CIDX) as the one active for the SELECT being
+evaluated.  Only mutates state when *FTS5-MATCH-CTX-CACHE* is bound by SELECT,
+and caches one context per query node so multiple MATCH clauses never thrash."
+  (let ((cache *fts5-match-ctx-cache*))
+    (if (null cache)
+        nil
+        (let* ((key (list (fts-table-name ft) cidx node))
+               (existing (gethash key cache)))
+          (if existing
+              (setf *fts5-match-context* existing)
+              (setf *fts5-match-context*
+                    (setf (gethash key cache)
+                          (make-fts5-query-ctx :ft ft :node node :cidx cidx
+                                               :cnames cnames :db db))))))))
+
+;;;; --- query leaves, row tokenization, hit counting ------------------------
+
+(defun fts5-query-leaves (node cnames default-ci)
+  "The phrase leaves of query NODE as a list of (COLIDX TOKENS PREFIX).
+COLIDX is the 0-based column the phrase is restricted to, or NIL for any."
+  (let ((out nil))
+    (labels ((rec (nd ci)
+               (cond
+                 ((or (null nd) (eq nd :empty)) nil)
+                 ((eq (car nd) :term)
+                  (push (list ci (list (second nd)) (third nd)) out))
+                 ((eq (car nd) :phrase)
+                  (push (list ci (second nd) (third nd)) out))
+                 ((eq (car nd) :col)
+                  (rec (third nd)
+                       (or (position (second nd) cnames :test #'string=) ci)))
+                 ((member (car nd) '(:and :or :not))
+                  (rec (second nd) ci)
+                  (rec (third nd) ci))
+                 (t nil))))
+      (rec node default-ci)
+      (nreverse out))))
+
+(defun fts5-row-tokens (rowvals cnames)
+  "Vector of per-column token lists for the row values ROWVALS."
+  (let* ((n (length cnames))
+         (coltok (make-array n)))
+    (dotimes (i n)
+      (setf (aref coltok i)
+            (fts5-tokenize-value (if (and rowvals (< i (length rowvals)))
+                                     (aref rowvals i)
+                                     :null))))
+    coltok))
+
+(defun fts5-token-row-size (coltok)
+  "The total number of tokens of a tokenized row."
+  (let ((n 0))
+    (dotimes (i (length coltok) n)
+      (incf n (length (aref coltok i))))))
+
+(defun fts5-seq-hits (toks seq prefix)
+  "Number of times the token sequence SEQ occurs in the token list TOKS."
+  (let* ((tv (if (vectorp toks) toks (coerce toks 'vector)))
+         (sv (if (vectorp seq) seq (coerce seq 'vector)))
+         (m (length sv))
+         (n (length tv))
+         (hits 0))
+    (if (and (> n 0) (>= n m) (> m 0))
+        (dotimes (start (1+ (- n m)) hits)
+          (let ((ok t))
+            (dotimes (k m)
+              (when ok
+                (let ((tk (aref tv (+ start k)))
+                      (want (aref sv k)))
+                  (if (and prefix (= k (1- m)))
+                      (unless (fts5-token-region-eq tk want) (setq ok nil))
+                      (unless (string= tk want) (setq ok nil))))))
+            (when ok (incf hits))))
+        0)))
+
+(defun fts5-leaf-hits (coltok ci seq prefix)
+  "Hits of the phrase SEQ in the tokenized row COLTOK, in column CI or, when CI
+is NIL, summed over every column."
+  (let ((ncols (length coltok))
+        (total 0))
+    (cond
+      ((and ci (>= ci 0) (< ci ncols))
+       (fts5-seq-hits (aref coltok ci) seq prefix))
+      (ci 0)
+      (t (dotimes (i ncols total)
+           (incf total (fts5-seq-hits (aref coltok i) seq prefix)))))))
+
+;;;; --- BM25 -----------------------------------------------------------------
+
+(defun fts5-ctx-stats (c)
+  "Per-query statistics of the match context C: (NROWS AVGDL DOCHITS LEAVES).
+NROWS/AVGDL describe the whole virtual table; DOCHITS holds, for every leaf,
+the number of rows containing that phrase."
+  (if (fts5-query-ctx-stats-valid c)
+      (fts5-query-ctx-stats c)
+      (let* ((ft (fts5-query-ctx-ft c))
+             (db (fts5-query-ctx-db c))
+             (tbl (and db (find-table db (fts-table-name ft))))
+             (rows (and tbl (asql-table-rows tbl)))
+             (cnames (fts5-query-ctx-cnames c))
+             (leaves (fts5-query-leaves (fts5-query-ctx-node c) cnames
+                                        (fts5-query-ctx-cidx c)))
+             (n (length rows))
+             (total 0)
+             (dochits (make-array (length leaves) :initial-element 0)))
+        (dolist (row rows)
+          (let ((coltok (fts5-row-tokens row cnames)))
+            (incf total (fts5-token-row-size coltok))
+            (let ((li 0))
+              (dolist (lf leaves)
+                (when (> (fts5-leaf-hits coltok (first lf) (second lf) (third lf)) 0)
+                  (incf (aref dochits li)))
+                (incf li)))))
+        (setf (fts5-query-ctx-stats c)
+              (list n
+                    (if (> n 0) (/ (float total 0.0d0) n) 0.0d0)
+                    dochits
+                    leaves)
+              (fts5-query-ctx-stats-valid c) t)
+        (fts5-query-ctx-stats c))))
+
+(defun fts5-bm25-score (c rowvals k1 b)
+  "The BM25 score of the row ROWVALS under the match context C.  Lower (more
+negative) is a better match; the score is never positive."
+  (let* ((stats (fts5-ctx-stats c))
+         (n (first stats))
+         (avgdl (second stats))
+         (dochits (third stats))
+         (leaves (fourth stats))
+         (coltok (fts5-row-tokens rowvals (fts5-query-ctx-cnames c)))
+         (D (float (fts5-token-row-size coltok) 0.0d0))
+         (k1 (float k1 0.0d0))
+         (b (float b 0.0d0))
+         (score 0.0d0)
+         (li 0))
+    (if (or (<= n 0) (null leaves))
+        0.0d0
+        (progn
+          (dolist (lf leaves)
+            (let ((hits (fts5-leaf-hits coltok (first lf) (second lf) (third lf))))
+              (when (> hits 0)
+                (let* ((nq (aref dochits li))
+                       (idf (log (/ (+ (- n nq) 0.5d0) (+ nq 0.5d0))))
+                       (f (float hits 0.0d0))
+                       (norm (if (> avgdl 0.0d0) (/ D avgdl) 1.0d0))
+                       (tf (/ (* f (+ k1 1.0d0))
+                              (+ f (* k1 (+ (- 1.0d0 b) (* b norm)))))))
+                  ;; SQLite clamps a non-positive idf so bm25 stays <= 0
+                  (when (<= idf 0.0d0) (setq idf 1.0d-6))
+                  (setq score (- score (* idf tf))))))
+            (incf li))
+          score))))
+
+;;;; --- locating the FTS5 table of the current row ---------------------------
+
+(defun fts5-row-group (ec table-name)
+  "The colgroup visible from EC that belongs to the FTS5 table called
+TABLE-NAME, or NIL.  TABLE-NAME NIL accepts any FTS5 table.  A colgroup that
+carries a table alias always wins over the fallback that recognises an FTS5
+colgroup by its column names, so the projected output group built for ORDER BY
+can never shadow the scanned table (an unqualified `rank' in ORDER BY is then
+scored from the row itself, not from the projected values)."
+  (let ((db (ectx-db ec)))
+    (dolist (aliased '(t nil) nil)
+      (dolist (f (cons (ectx-frame ec) (ectx-outers ec)))
+        (dolist (g (rowframe-groups f))
+          (let ((alias (colgroup-alias g)))
+            (when (and (or (null table-name)
+                           (and (stringp alias) (string-equal alias table-name)))
+                       (not (and (stringp alias)
+                                 (string= alias *using-group-alias*)))
+                       (if aliased (stringp alias) t)
+                       (fts5-group-fts-table db g))
+              (return-from fts5-row-group g))))))))
+
+(defun fts5-match-group (ec table-name)
+  "The colgroup and the match context of the active MATCH query on TABLE-NAME
+visible from EC, or (values NIL NIL) when no such MATCH is active."
+  (let* ((c *fts5-match-context*)
+         (group (and c (fts5-row-group ec table-name)))
+         (ft (and group (fts5-group-fts-table (ectx-db ec) group))))
+    (if (and c group ft (eq ft (fts5-query-ctx-ft c)))
+        (values group c)
+        (values nil nil))))
+
+(defun fts5-bm25-value (ec table-name k1 b)
+  "The bm25 score of the current row of the FTS5 table TABLE-NAME; 0.0 when no
+MATCH query is active for that table."
+  (multiple-value-bind (group c) (fts5-match-group ec table-name)
+    (if group
+        (fts5-bm25-score c (colgroup-values group) k1 b)
+        0.0d0)))
+
+(defun fts5-hidden-column-value (e ec)
+  "The hidden `rank' column of an FTS5 virtual table: its value for a row is
+bm25(TABLE), exactly as in SQLite.  Returns (values VALUE T) when E references
+the hidden column and (values NIL NIL) otherwise; a real column called `rank'
+always wins."
+  (when (and (col-expr-p e)
+             (string-equal (col-expr-name e) "rank"))
+    (let ((table (col-expr-table e))
+          (name (col-expr-name e)))
+      (unless (or (frame-lookup (ectx-frame ec) table name)
+                  (some (lambda (f) (frame-lookup f table name))
+                        (ectx-outers ec)))
+        (when (fts5-row-group ec table)
+          (values (fts5-bm25-value ec table *fts5-bm25-k1* *fts5-bm25-b*) t))))))
+
+;;;; --- highlighting ---------------------------------------------------------
+
+(defun fts5-aux-text (v)
+  "The text of a string argument of an FTS5 auxiliary function."
+  (if (or (null v) (sql-null-p v)) "" (sql-to-text v)))
+
+(defun fts5-aux-table-name (arg ec)
+  "The table name an FTS5 auxiliary function call refers to: the identifier
+argument as written, or the text of a string expression."
+  (if (col-expr-p arg)
+      (col-expr-name arg)
+      (let ((v (eval-expr arg ec)))
+        (and (stringp v) (string-downcase v)))))
+
+(defun fts5-raw-column-value (group ci)
+  "Column CI of GROUP, or +SQL-NULL+ when CI is out of range."
+  (let ((vals (colgroup-values group)))
+    (if (and (integerp ci) (>= ci 0) (< ci (length vals)))
+        (aref vals ci)
+        +sql-null+)))
+
+(defun fts5-column-text (v)
+  "The TEXT content of the SQL value V, or NIL for NULL."
+  (cond ((sql-null-p v) nil)
+        ((stringp v) v)
+        (t (sql-to-text v))))
+
+(defun fts5-token-spans (text)
+  "The word tokens of TEXT as a list of (START END LOWER-TOKEN)."
+  (when (stringp text)
+    (let ((out nil)
+          (n (length text))
+          (i 0))
+      (do ()
+          ((>= i n) (nreverse out))
+        (if (fts5-word-char-p (char text i))
+            (let ((start i))
+              (incf i)
+              (do () ((or (>= i n) (not (fts5-word-char-p (char text i)))))
+                (incf i))
+              (push (list start i (string-downcase (subseq text start i))) out))
+            (incf i))))))
+
+(defun fts5-column-marks (spans leaves ci)
+  "Boolean vector marking the tokens of SPANS that are part of a query phrase
+applicable to column CI."
+  (let* ((n (length spans))
+         (marks (make-array n :initial-element nil))
+         (toks (coerce (mapcar #'third spans) 'vector)))
+    (dolist (lf leaves marks)
+      (let ((lci (first lf))
+            (seq (coerce (second lf) 'vector))
+            (prefix (third lf)))
+        (when (or (null lci) (eql lci ci))
+          (let ((m (length seq)))
+            (when (and (>= n m) (> m 0))
+              (dotimes (start (1+ (- n m)))
+                (let ((ok t))
+                  (dotimes (k m)
+                    (when ok
+                      (let ((tk (aref toks (+ start k)))
+                            (want (aref seq k)))
+                        (if (and prefix (= k (1- m)))
+                            (unless (fts5-token-region-eq tk want) (setq ok nil))
+                            (unless (string= tk want) (setq ok nil))))))
+                  (when ok
+                    (dotimes (k m) (setf (aref marks (+ start k)) t))))))))))))
+
+(defun fts5-render-span-range (text spans marks open close i-from i-to
+                               keep-prefix keep-suffix)
+  "TEXT from token I-FROM through token I-TO with every marked token wrapped in
+OPEN ... CLOSE; runs of adjacent marked tokens share one OPEN/CLOSE pair,
+exactly like SQLite's highlight().  KEEP-PREFIX keeps the column text that
+precedes token I-FROM and KEEP-SUFFIX the text that follows token I-TO, so
+punctuation and whitespace at the edges of the column are only dropped when
+the caller replaces them with an ellipsis."
+  (let* ((spv (coerce spans 'vector))
+         (parts nil)
+         (pos (if keep-prefix 0 (first (aref spv i-from))))
+         (in-run nil))
+    (do ((i i-from (1+ i)))
+        ((> i i-to))
+      (let* ((sp (aref spv i))
+             (start (first sp))
+             (end (second sp))
+             (marked (aref marks i)))
+        (when (and in-run (not marked))
+          (push close parts)
+          (setq in-run nil))
+        (when (> start pos) (push (subseq text pos start) parts))
+        (when marked
+          (unless in-run (push open parts) (setq in-run t)))
+        (push (subseq text start end) parts)
+        (setq pos end)))
+    (when in-run (push close parts))
+    (when (and keep-suffix (< pos (length text)))
+      (push (subseq text pos) parts))
+    (with-output-to-string (s)
+      (dolist (p (nreverse parts)) (write-string p s)))))
+
+(defun fts5-highlight-text (text spans marks open close)
+  "TEXT with every marked token wrapped in OPEN ... CLOSE.  The rest of the
+column - leading and trailing punctuation and whitespace included - is copied
+unmodified, exactly as SQLite's highlight() does."
+  (if (zerop (length spans))
+      text
+      (fts5-render-span-range text spans marks open close
+                              0 (1- (length spans)) t t)))
+
+;;;; --- snippets -------------------------------------------------------------
+
+(defun fts5-snippet-window (marks w)
+  "The token range (values START END) of at most W tokens that holds the most
+marked tokens, centred on the best matching token."
+  (let* ((n (length marks))
+         (m (max 1 (min w n)))
+         (best 0)
+         (best-count -1))
+    (if (<= n m)
+        (values 0 (1- n))
+        (let ((starts (list 0)))
+          (dotimes (i n)
+            (when (aref marks i)
+              (push (max 0 (min (- i (floor (1- m) 2)) (- n m))) starts)))
+          (dolist (s (nreverse starts))
+            (let ((cnt 0))
+              (dotimes (k m) (when (aref marks (+ s k)) (incf cnt)))
+              (when (> cnt best-count)
+                (setq best-count cnt best s))))
+          (values best (+ best m -1))))))
+
+(defun fts5-snippet-build (text leaves ci open close ellipsis maxtok)
+  "A snippet of TEXT: at most MAXTOK tokens around the best match, highlighted
+with OPEN/CLOSE and marked as truncated with ELLIPSIS.  A side of the window
+that reaches the edge of the column keeps the column text there (and gets no
+ellipsis); a truncated side drops the text beyond the window boundary and is
+marked with ELLIPSIS instead."
+  (let ((spans (fts5-token-spans text)))
+    (if (zerop (length spans))
+        text
+        (let* ((ntok (length spans))
+               (marks (fts5-column-marks spans leaves ci)))
+          (multiple-value-bind (s e) (fts5-snippet-window marks maxtok)
+            (let ((out nil))
+              (when (> s 0) (push ellipsis out))
+              (push (fts5-render-span-range text spans marks open close s e
+                                            (zerop s) (= e (1- ntok)))
+                    out)
+              (when (< e (1- ntok)) (push ellipsis out))
+              (with-output-to-string (s)
+                (dolist (p (nreverse out)) (write-string p s)))))))))
+
+(defun fts5-best-snippet-column (group leaves)
+  "The index of the column of GROUP holding the most query phrase hits."
+  (let ((vals (colgroup-values group))
+        (n (length (colgroup-values group)))
+        (best 0)
+        (best-count -1))
+    (dotimes (i n best)
+      (let* ((text (fts5-column-text (aref vals i)))
+             (count (if text
+                        (count-if #'identity
+                                  (fts5-column-marks (fts5-token-spans text)
+                                                     leaves i))
+                        0)))
+        (when (> count best-count)
+          (setq best-count count best i))))))
+
+;;;; --- the auxiliary functions themselves ------------------------------------
+
+(defun fts5-eval-bm25 (e ec)
+  "bm25(TABLE): the BM25 score of the current row using SQLite defaults (k1=1.2, b=0.75)."
+  (let* ((args (func-expr-args e))
+         (nargs (length args)))
+    (unless (= nargs 1)
+      (error 'sql-unsupported-error
+             :message (if (< nargs 1)
+                          "wrong number of arguments to function bm25()"
+                          "bm25() per-column weights are not supported")))
+    (let* ((tname (fts5-aux-table-name (first args) ec))
+           (group (and tname (fts5-row-group ec tname))))
+      (unless group
+        (error 'sql-runtime-error :code "42703"
+               :message (format nil "unable to use function bm25 in the requested context: ~A"
+                                (or tname ""))))
+      (let ((c *fts5-match-context*)
+            (ft (fts5-group-fts-table (ectx-db ec) group)))
+        (if (and c ft (eq ft (fts5-query-ctx-ft c)))
+            (fts5-bm25-score c (colgroup-values group) *fts5-bm25-k1* *fts5-bm25-b*)
+            0.0d0)))))
+
+(defun fts5-eval-highlight (e ec)
+  "highlight(TABLE, COLIDX, OPEN, CLOSE): the column text with every matching
+token wrapped in OPEN ... CLOSE, original casing and punctuation preserved."
+  (let* ((args (func-expr-args e))
+         (nargs (length args)))
+    (unless (= nargs 4)
+      (error 'sql-runtime-error :code "42725"
+             :message "wrong number of arguments to function highlight()"))
+    (let* ((tname (fts5-aux-table-name (first args) ec))
+           (ci (truncate (sql-to-number (eval-expr (second args) ec))))
+           (open (fts5-aux-text (eval-expr (third args) ec)))
+           (close (fts5-aux-text (eval-expr (fourth args) ec)))
+           (group (and tname (fts5-row-group ec tname))))
+      (unless group
+        (error 'sql-runtime-error :code "42703"
+               :message (format nil "unable to use function highlight in the requested context: ~A"
+                                (or tname ""))))
+      (let ((text (fts5-column-text (fts5-raw-column-value group ci))))
+        (if (null text)
+            +sql-null+
+            (multiple-value-bind (mgroup c) (fts5-match-group ec tname)
+              (declare (ignore mgroup))
+              (if (null c)
+                  text                  ; no MATCH context: text unchanged
+                  (let* ((leaves (fts5-query-leaves (fts5-query-ctx-node c)
+                                                    (fts5-query-ctx-cnames c)
+                                                    (fts5-query-ctx-cidx c)))
+                         (spans (fts5-token-spans text))
+                         (marks (fts5-column-marks spans leaves ci)))
+                    (fts5-highlight-text text spans marks open close)))))))))
+
+(defun fts5-eval-snippet (e ec)
+  "snippet(TABLE, COLIDX, OPEN, CLOSE [, ELLIPSIS [, MAXTOKENS]]): a window of
+at most MAXTOKENS tokens around the best match, highlighted and ellipsized.
+COLIDX -1 selects the column with the most matches."
+  (let* ((args (func-expr-args e))
+         (nargs (length args)))
+    (unless (and (>= nargs 3) (<= nargs 6))
+      (error 'sql-runtime-error :code "42725"
+             :message "wrong number of arguments to function snippet()"))
+    (let* ((tname (fts5-aux-table-name (first args) ec))
+           (ci (truncate (sql-to-number (eval-expr (second args) ec))))
+           (open (fts5-aux-text (eval-expr (third args) ec)))
+           (close (if (>= nargs 4) (fts5-aux-text (eval-expr (fourth args) ec)) ""))
+           (ellipsis (if (>= nargs 5)
+                         (fts5-aux-text (eval-expr (fifth args) ec))
+                         "..."))
+           (maxtok (if (>= nargs 6)
+                       (truncate (sql-to-number (eval-expr (sixth args) ec)))
+                       64))
+           (group (and tname (fts5-row-group ec tname))))
+      (unless group
+        (error 'sql-runtime-error :code "42703"
+               :message (format nil "unable to use function snippet in the requested context: ~A"
+                                (or tname ""))))
+      (multiple-value-bind (mgroup c) (fts5-match-group ec tname)
+        (declare (ignore mgroup))
+        (let* ((leaves (when c
+                         (fts5-query-leaves (fts5-query-ctx-node c)
+                                            (fts5-query-ctx-cnames c)
+                                            (fts5-query-ctx-cidx c))))
+               (ci (if (< ci 0) (fts5-best-snippet-column group leaves) ci))
+               (text (fts5-column-text (fts5-raw-column-value group ci))))
+          (if (null text)
+              +sql-null+
+              (fts5-snippet-build text leaves ci open close ellipsis maxtok)))))))
+
+(defun fts5-scalar-function (name e ec)
+  "Evaluate the FTS5 auxiliary function call E when NAME (the function name as
+written) is bm25/highlight/snippet.  Returns (values VALUE T) when handled and
+(values NIL NIL) otherwise, so EVAL-FUNC falls through to the ordinary scalar
+functions for every other name."
+  (let ((nm (string-downcase (string name))))
+    (cond
+      ((string= nm "bm25") (values (fts5-eval-bm25 e ec) t))
+      ((string= nm "highlight") (values (fts5-eval-highlight e ec) t))
+      ((string= nm "snippet") (values (fts5-eval-snippet e ec) t))
+      (t (values nil nil)))))
