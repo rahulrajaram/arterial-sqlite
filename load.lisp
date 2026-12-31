@@ -29,6 +29,7 @@
     "src/exec/builtins-printf.lisp"
     "src/exec/builtins-date.lisp"
     "src/exec/builtins-json.lisp"
+    "src/exec/builtins-extra.lisp"
     "src/exec/windows.lisp"
     "src/exec/operators.lisp"
     "src/exec/select.lisp"

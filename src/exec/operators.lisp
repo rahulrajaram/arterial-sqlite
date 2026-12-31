@@ -587,8 +587,12 @@ NULL, BLOB and non-finite floats yield NIL."
                 (let ((r (rem (float a 1.0d0) (float b 1.0d0))))
                   (if (finite-double-p r) r +sql-null+))
               (error () +sql-null+))))))
-    (t (error 'sql-runtime-error :code "42883"
-              :message (format nil "no such function: ~A" name)))))
+    (t
+     (multiple-value-bind (val ok) (extra-scalar-func name args)
+       (if ok
+           val
+           (error 'sql-runtime-error :code "42883"
+                  :message (format nil "no such function: ~A" name)))))))
 
 (defun eval-iif (e ec)
   "Evaluate IIF(COND, A, B) with short-circuiting: only the taken branch is
