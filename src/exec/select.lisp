@@ -685,6 +685,8 @@ Returns (values COLUMN-NAMES ROWS)."
                                         (let ((nb (make-gbucket :rep r :rows (list r))))
                                           (setf (gethash key tbl) nb)
                                           (push nb all))))))
+                              (dolist (b all)
+                                (setf (gbucket-rows b) (nreverse (gbucket-rows b))))
                               (setq buckets (nreverse all)))
                             (setq buckets
                                   (list (make-gbucket :rep (or (first rows) (make-null-vector width))

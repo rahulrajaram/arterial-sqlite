@@ -437,7 +437,7 @@ table, as SQLite does at CREATE TRIGGER time."
   "Rewrite identifier tokens of SQL whose lower-cased spelling is a key of
 MAPPING (an alist of (OLD . NEW)) to the new name."
   (handler-case
-      (let* ((toks (coerce (tokenize sql) 'simple-vector))
+      (let* ((toks (asql.sql::tokenize-vec sql))
              (n (length toks))
              (out (make-array 64 :element-type 'character :fill-pointer 0 :adjustable t))
              (prev 0)
@@ -600,7 +600,11 @@ per inserted row with autoincrement values already assigned."
                        (newmark nil))
                    (dolist (r new-rows)
                      (let ((v (aref r idx)))
-                       (cond ((sql-null-p v) (incf next) (setf (aref r idx) next)
+                       (cond ((sql-null-p v)
+                              (when (and auto-idx (>= next +sqlite-max-rowid+))
+                                (error 'sql-runtime-error :code "53000"
+                                       :message "database or disk is full"))
+                              (incf next) (setf (aref r idx) next)
                               (when auto-idx (setq newmark next)))
                              ((integerp v) (when (> v next) (setq next v))
                               (when auto-idx (setq newmark next))))))
@@ -679,6 +683,8 @@ per inserted row with autoincrement values already assigned."
                      (compute-generated-columns tbl nr db params)
                      (setq matched t newrow nr)))))
            (when matched
+             (when (fboundp 'fts5-reject-locale-blob)
+               (funcall 'fts5-reject-locale-blob db tbl (list newrow)))
              (unless (eq (fire-trigger-phase db tkey :before :update setcols params
                                              r newrow)
                          :ignore)

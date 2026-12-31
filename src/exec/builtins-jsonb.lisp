@@ -436,8 +436,10 @@
                      :message "non-finite JSON float is not supported on this runtime")))
       (asql-error (c) (error c))
       (error ()
-        (error 'sql-unsupported-error :code "0A000"
-               :message "non-finite JSON float is not supported on this runtime")))))
+        (if (member (%jp-classify-float-range text) '(:zero :underflow))
+            (make-jnode :kind :real :val 0.0d0)
+            (error 'sql-unsupported-error :code "0A000"
+                   :message "non-finite JSON float is not supported on this runtime"))))))
 
 (defun %jsonb-decode-float5 (text)
   "Decode JSON5 float payloads matching SQLite 3.53.1 jsonb_extract().

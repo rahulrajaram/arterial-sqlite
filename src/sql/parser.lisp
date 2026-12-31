@@ -599,9 +599,16 @@ The scalar two-argument form of MIN/MAX and every non-aggregate function
   (let ((nm (string-downcase name))
         (n (length args)))
     (cond ((string= nm "count") (or star (= n 1)))
-          ((member nm '("sum" "avg" "total") :test #'string=) (= n 1))
+          ((member nm '("sum" "avg" "total" "geopoly_group_bbox"
+                        "json_group_array" "jsonb_group_array" "median")
+                   :test #'string=)
+           (= n 1))
           ((member nm '("min" "max") :test #'string=) (= n 1))
           ((string= nm "group_concat") (or (= n 1) (= n 2)))
+          ((member nm '("string_agg" "json_group_object" "jsonb_group_object"
+                        "percentile" "percentile_cont" "percentile_disc")
+                   :test #'string=)
+           (= n 2))
           (t nil))))
 
 (defun parse-filter-clause (name args star)
