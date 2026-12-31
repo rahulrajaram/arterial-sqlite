@@ -995,12 +995,16 @@ Specs:
       (t nil))))
 
 (defun %facc-sum-add-val (total v)
-  (cond
-    ((eq v :sql-null) total)
-    ((eq total :sql-null) v)
-    ((and (integerp total) (integerp v))
-     (sql-int64-or-real (+ total v)))
-    (t (sql-arith :add total v))))
+  (let ((nv (if (eq v :sql-null) v (sql-to-number v))))
+    (cond
+      ((eq nv :sql-null) total)
+      ((eq total :sql-null) nv)
+      ((and (integerp total) (integerp nv))
+       (let ((s (+ total nv)))
+         (if (or (< s +sql-int64-min+) (> s +sql-int64-max+))
+             (error 'sql-runtime-error :code "22003" :message "integer overflow")
+             s)))
+      (t (sql-arith :add total nv)))))
 
 (defun %facc-spec-update (resv i sp lr rr)
   "Apply one compiled fast-eval spec SP to accumulator slot I of RESV for pair (LR, RR).
