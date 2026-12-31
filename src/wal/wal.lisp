@@ -133,6 +133,38 @@ parent delivers SIGKILL.  Never returns."
          (unless (= (aref a i) (aref b i))
            (return-from octets-equal-p nil)))))
 
+(defun %wal-copy-and-crc32 (crc dst dstart src sstart n)
+  "Copy N octets from SRC[SSTART..SSTART+N) into distinct DST[DSTART..DSTART+N)
+while folding them into the running CRC32 state CRC.  Returns the updated CRC."
+  (let ((c (logand crc #xffffffff))
+        (tbl asql.util::*crc32-table*)
+        (d dstart)
+        (s sstart)
+        (rem n))
+    (do () ((< rem 4))
+      (let ((b0 (aref src s))
+            (b1 (aref src (+ s 1)))
+            (b2 (aref src (+ s 2)))
+            (b3 (aref src (+ s 3))))
+        (setf (aref dst d) b0
+              (aref dst (+ d 1)) b1
+              (aref dst (+ d 2)) b2
+              (aref dst (+ d 3)) b3)
+        (setq c (logxor (svref tbl (logand (logxor c b0) #xff)) (ash c -8)))
+        (setq c (logxor (svref tbl (logand (logxor c b1) #xff)) (ash c -8)))
+        (setq c (logxor (svref tbl (logand (logxor c b2) #xff)) (ash c -8)))
+        (setq c (logxor (svref tbl (logand (logxor c b3) #xff)) (ash c -8))))
+      (incf d 4)
+      (incf s 4)
+      (decf rem 4))
+    (do () ((<= rem 0) c)
+      (let ((b (aref src s)))
+        (setf (aref dst d) b)
+        (setq c (logxor (svref tbl (logand (logxor c b) #xff)) (ash c -8))))
+      (incf d)
+      (incf s)
+      (decf rem))))
+
 (defun wal-zero-magic-p (buf off)
   (and (zerop (aref buf off)) (zerop (aref buf (+ off 1)))
        (zerop (aref buf (+ off 2))) (zerop (aref buf (+ off 3)))))
@@ -189,7 +221,7 @@ region is blanked instead of removed and reads as the end of the log."
         (when (or (null n) (<= n 0))
           (return))
         (let ((piece (make-octet-vec n)))
-          (replace piece buf :end2 n)
+          (asql.storage::%copy-octets piece 0 buf 0 n)
           (push piece chunks)
           (incf total n)
           (incf off n))
@@ -198,8 +230,10 @@ region is blanked instead of removed and reads as the end of the log."
     (let ((out (make-octet-vec total))
           (pos 0))
       (dolist (c (nreverse chunks) out)
-        (replace out c :start1 pos)
-        (incf pos (length c))))))
+        (let ((clen (length c)))
+          (when (> clen 0)
+            (asql.storage::%copy-octets out pos c 0 clen))
+          (incf pos clen))))))
 
 (defun wal-scan-bytes (bytes)
   "Parse BYTES into WALREC frames.  Returns (values RECORDS VALID-END) where
@@ -240,9 +274,7 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
                            off stored computed))
             (let ((payload (make-octet-vec plen)))
               (when (> plen 0)
-                (replace payload bytes
-                         :start2 (+ off +wal-header-size+)
-                         :end2 (+ off +wal-header-size+ plen)))
+                (asql.storage::%copy-octets payload 0 bytes (+ off +wal-header-size+) plen))
               (push (make-walrec
                      :lsn (u64le-ref bytes (+ off +wal-off-lsn+))
                      :txid (u64le-ref bytes (+ off +wal-off-txid+))
@@ -274,9 +306,13 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
     w))
 
 (defun wal-reset (w)
-  "Retire every record: the whole log region becomes zeros (the end of log)."
+  "Retire every record: truncate the log file to zero bytes on fd backends,
+falling back to zeroing when shrinking is unavailable."
   (when (and w (wal-file w))
-    (wal-zero-region (wal-file w) 0 (wal-size w))
+    (if (and (asql.storage::os-fd-p (wal-file w))
+             (ignore-errors (wal-truncate-file (wal-file w) 0)))
+        (setf (wal-size w) 0)
+        (wal-zero-region (wal-file w) 0 (wal-size w)))
     (ignore-errors (wal-fsync-file (wal-file w)))
     (setf (wal-pos w) 0
           (wal-lsn w) 0
@@ -318,11 +354,12 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
       (setf (aref buf +wal-off-type+) (wal-type-code rtype))
       (u32le-set buf +wal-off-page+ (or page-id 0))
       (u32le-set buf +wal-off-len+ plen)
-      (when (> plen 0)
-        ;; :END2 is an index into PAYLOAD, :START1 into BUF
-        (replace buf payload :start1 +wal-header-size+ :end2 plen))
-      (u32le-set buf (+ +wal-header-size+ plen)
-                 (crc32 buf 0 (+ +wal-header-size+ plen)))
+      (let ((c (crc32-update #xffffffff buf 0 +wal-header-size+)))
+        (when (> plen 0)
+          ;; BUF is freshly allocated, so it never overlaps PAYLOAD
+          (setq c (%wal-copy-and-crc32 c buf +wal-header-size+ payload 0 plen)))
+        (u32le-set buf (+ +wal-header-size+ plen)
+                   (logand (logxor c #xffffffff) #xffffffff)))
       (wal-write-file (wal-file w) buf (wal-pos w) total)
       (incf (wal-pos w) total)
       (setf (wal-size w) (max (wal-size w) (wal-pos w)))
@@ -370,9 +407,11 @@ calling WAL-APPEND for each record."
           (setf (aref buf (+ off +wal-off-type+)) (wal-type-code rtype))
           (u32le-set buf (+ off +wal-off-page+) page-id)
           (u32le-set buf (+ off +wal-off-len+) plen)
-          (when (> plen 0)
-            (replace buf payload :start1 (+ off +wal-header-size+) :end2 plen))
-          (u32le-set buf crc-off (crc32 buf off crc-off))
+          (let ((c (crc32-update #xffffffff buf off (+ off +wal-header-size+))))
+            (when (> plen 0)
+              ;; BUF is freshly allocated, so it never overlaps PAYLOAD
+              (setq c (%wal-copy-and-crc32 c buf (+ off +wal-header-size+) payload 0 plen)))
+            (u32le-set buf crc-off (logand (logxor c #xffffffff) #xffffffff)))
           (incf off (+ +wal-header-size+ plen +wal-crc-size+))
           (incf lsn)))
       (wal-write-file (wal-file w) buf (wal-pos w) total-bytes)
