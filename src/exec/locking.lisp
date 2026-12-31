@@ -26,10 +26,19 @@
 ;;;   :exclusive   | :exclusive (.wlock EX,     | BLOCKED | BLOCKED (55P03)
 ;;;                |             .lock EX)      | (55P03) |
 ;;;
-;;; Lock acquisition order is always `.wlock` BEFORE `.lock` to avoid cycles
-;;; between IMMEDIATE and EXCLUSIVE transactions.  All waits share a single
-;;; deadline derived from `(asql-db-busy-timeout db)` (ms) and signal
-;;; SQL-RUNTIME-ERROR with SQLSTATE "55P03" on timeout.
+;;; Lock acquisition order is `.wlock` BEFORE `.lock` for :immediate, :exclusive,
+;;; and :none -> :exclusive transitions (avoiding cycles between IMMEDIATE and
+;;; EXCLUSIVE transactions).  Those waits share a single deadline derived from
+;;; `(asql-db-busy-timeout db)` (ms) and signal SQL-RUNTIME-ERROR with SQLSTATE
+;;; "55P03" on timeout.
+;;;
+;;; Upgrade deadlock rule (:shared -> :exclusive):
+;;;   A DEFERRED transaction that already holds `.lock` SH attempts `.wlock` EX
+;;;   non-blocking once and fails fast with SQLSTATE "55P03" on contention
+;;;   (matching SQLite's SQLITE_BUSY upgrade-deadlock rule), avoiding full
+;;;   busy_timeout ABBA stalls against IMMEDIATE, EXCLUSIVE, or another
+;;;   upgrading DEFERRED transaction.  Once `.wlock` EX is acquired, upgrading
+;;;   `.lock` SH -> EX waits up to the busy_timeout deadline for active readers.
 ;;;
 ;;; Optimistic staleness guard on TX-LOCK-ON-WRITE:
 ;;;   After acquiring `.lock` EXCLUSIVELY, the lock stamp generation is
@@ -280,23 +289,32 @@ Returns (values :exclusive nil) on success (or (values :none nil) on :memory:)."
         ((eq lvl :shared)
          (let ((wf (tx-lock-state-wlock-file st))
                (got-wlock nil)
+               (attempted-lf-upgrade nil)
                (ok nil))
            (unwind-protect
                 (progn
                   (unless wf
                     (setq wf (%tx-lock-open-wlock db))
-                    (setf (tx-lock-state-wlock-file st) wf)
-                    (setq got-wlock t))
+                    (setf (tx-lock-state-wlock-file st) wf
+                          got-wlock t))
+                  ;; Fail fast on .wlock contention to match SQLite's SQLITE_BUSY
+                  ;; upgrade-deadlock rule instead of stalling for busy_timeout.
                   (when got-wlock
-                    (%tx-lock-flock-wait wf asql.storage::+lock-ex+ deadline))
+                    (unless (asql.storage::os-flock
+                             wf
+                             (logior asql.storage::+lock-ex+ asql.storage::+lock-nb+))
+                      (error 'sql-runtime-error :code "55P03" :message "database is locked")))
+                  (setq attempted-lf-upgrade t)
                   (%tx-lock-flock-wait lf asql.storage::+lock-ex+ deadline)
                   (setf (tx-lock-state-level st) :exclusive)
                   (setq ok t))
              (unless ok
                (when got-wlock
                  (%tx-lock-close-wlock st))
-               (unless (%tx-lock-try-restore-sh lf)
-                 (setf (tx-lock-state-level st) :none))))))
+               (when attempted-lf-upgrade
+                 (unless (%tx-lock-try-restore-sh lf)
+                   (%tx-lock-close-wlock st)
+                   (setf (tx-lock-state-level st) :none)))))))
         ((eq lvl :reserved)
          (let ((ok nil))
            (unwind-protect
@@ -306,8 +324,10 @@ Returns (values :exclusive nil) on success (or (values :none nil) on :memory:)."
                   (setq ok t))
              (unless ok
                ;; Keep .wlock (this tx is still IMMEDIATE); restore .lock SH if
-               ;; a failed Linux flock conversion dropped it.
+               ;; a failed Linux flock conversion dropped it.  If restoring SH
+               ;; fails, release .wlock too so level=:none never leaks .wlock.
                (unless (%tx-lock-try-restore-sh lf)
+                 (%tx-lock-close-wlock st)
                  (setf (tx-lock-state-level st) :none))))))
         ((eq lvl :exclusive)
          nil))
