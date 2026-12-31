@@ -10,3 +10,6 @@ scratch/
 .cache/
 __pycache__/
 *.pyc
+
+# Local workflow notes
+.local-notes/
