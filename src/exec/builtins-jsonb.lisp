@@ -777,6 +777,13 @@ non-JSONB blobs raise 'JSON cannot hold BLOB values'."
         (push it acc))
       (incf i))))
 
+(defun %jsonb-snoc (items x)
+  "Return a new list with X appended to ITEMS without mutating ITEMS."
+  (let ((acc nil))
+    (dolist (it items) (push it acc))
+    (push x acc)
+    (nreverse acc)))
+
 (defun %jsonb-make-intermediate (next-step)
   (if (eq (car next-step) :key)
       (make-jnode :kind :object :items nil)
@@ -819,7 +826,7 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
               (t
                (if (or (eq mode :set) (eq mode :insert))
                    (values (make-jnode :kind :object
-                                       :items (append items (list (cons key val))))
+                                       :items (%jsonb-snoc items (cons key val)))
                            t)
                    (values node nil)))))
            (hit
@@ -836,14 +843,14 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
                                rest-steps mode val path-str)
               (if changed
                   (values (make-jnode :kind :object
-                                      :items (append items (list (cons key new-child))))
+                                      :items (%jsonb-snoc items (cons key new-child)))
                           t)
                   (values node nil))))
            (t (values node nil)))))
       ((and (eq (car st) :count) (eq (jnode-kind node) :array) (null rest-steps))
        (if create-p
            (values (make-jnode :kind :array
-                               :items (append (jnode-items node) (list val)))
+                               :items (%jsonb-snoc (jnode-items node) val))
                    t)
            (values node nil)))
       ((and (or (eq (car st) :index) (eq (car st) :last))
@@ -873,7 +880,7 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
                  (t (values node nil))))
               ((and (= idx len) (or (eq mode :set) (eq mode :insert)))
                (values (make-jnode :kind :array
-                                   :items (append items (list val)))
+                                   :items (%jsonb-snoc items val))
                        t))
               (t (values node nil))))
            ((and (>= idx 0) (< idx len))
@@ -890,7 +897,7 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
                                rest-steps mode val path-str)
               (if changed
                   (values (make-jnode :kind :array
-                                      :items (append items (list new-child)))
+                                      :items (%jsonb-snoc items new-child))
                           t)
                   (values node nil))))
            (t (values node nil)))))
@@ -1011,22 +1018,31 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
   "Non-mutating RFC 7396 merge patch using SQLite first-match duplicate-key semantics."
   (if (not (eq (jnode-kind patch) :object))
       patch
-      (let ((base (if (eq (jnode-kind target) :object)
-                      (copy-list (jnode-items target))
-                      nil)))
+      (let* ((base (if (eq (jnode-kind target) :object)
+                       (copy-list (jnode-items target))
+                       nil))
+             (tail (last base)))
         (dolist (kv (jnode-items patch))
           (let ((k (car kv))
                 (pv (cdr kv)))
             (if (eq (jnode-kind pv) :null)
-                (setq base (%jsonb-remove-first-key base k))
+                (progn
+                  (setq base (%jsonb-remove-first-key base k))
+                  (setq tail (last base)))
                 (let ((hit (assoc k base :test #'string=)))
                   (if hit
-                      (setq base (%jsonb-replace-first-key base k
-                                                           (%jsonb-merge-patch (cdr hit) pv)))
-                      (setq base (append base
-                                         (list (cons k (%jsonb-merge-patch
-                                                        (make-jnode :kind :object :items nil)
-                                                        pv))))))))))
+                      (progn
+                        (setq base (%jsonb-replace-first-key base k
+                                                             (%jsonb-merge-patch (cdr hit) pv)))
+                        (setq tail (last base)))
+                      (let ((cell (list (cons k (%jsonb-merge-patch
+                                                 (make-jnode :kind :object :items nil)
+                                                 pv)))))
+                        (if tail
+                            (setf (cdr tail) cell
+                                  tail cell)
+                            (setf base cell
+                                  tail cell))))))))
         (make-jnode :kind :object :items base))))
 
 (defun fn-jsonb-patch (args)

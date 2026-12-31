@@ -291,25 +291,35 @@ Returns T if any :INSTEAD-OF trigger existed for (VIEW-NAME, EVENT), else NIL."
                    (return-from exec-instead-of-triggers nil)))))))))
     t))
 
-(defun fire-trigger-phase (db table timing event set-cols params old-row new-row)
-  "Fire the matching triggers for one row at TIMING.  Returns :IGNORE when a
-BEFORE trigger raised RAISE(IGNORE)."
-  (when (and (null (asql-db-recursive-triggers db))
-             (equal table *trigger-source-table*))
-    (return-from fire-trigger-phase nil))
+(defun %fire-trigger-list (db trs table event set-cols params old-row new-row)
+  "Fire precollected TRS for one row.  Returns :IGNORE when a BEFORE trigger
+raised RAISE(IGNORE)."
+  (when (or (null trs)
+            (and (null (asql-db-recursive-triggers db))
+                 (equal table *trigger-source-table*)))
+    (return-from %fire-trigger-list nil))
   (unless (%validated-trigger-key-covers-p *validated-trigger-key* table event set-cols)
     (let ((tbl (or (find-table-for-query db table) (find-table db table))))
       (when tbl
         (validate-active-triggers db tbl event set-cols))))
   (let ((*validated-trigger-key*
           (list table event (if (eq event :update) (or set-cols t) t))))
-    (dolist (tr (collect-triggers db table event timing set-cols))
+    (dolist (tr trs)
       (let ((ignored nil))
         (handler-case (fire-one-trigger db tr old-row new-row params)
           (trigger-ignore () (setq ignored t)))
         (when ignored
-          (return-from fire-trigger-phase :ignore)))))
+          (return-from %fire-trigger-list :ignore)))))
   nil)
+
+(defun fire-trigger-phase (db table timing event set-cols params old-row new-row)
+  "Fire the matching triggers for one row at TIMING.  Returns :IGNORE when a
+BEFORE trigger raised RAISE(IGNORE)."
+  (when (and (null (asql-db-recursive-triggers db))
+             (equal table *trigger-source-table*))
+    (return-from fire-trigger-phase nil))
+  (%fire-trigger-list db (collect-triggers db table event timing set-cols)
+                      table event set-cols params old-row new-row))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Statement snapshot / atomicity
@@ -871,6 +881,8 @@ per inserted row with autoincrement values already assigned."
             (tkey (asql-table-name tbl)))
        (validate-active-triggers db tbl :insert nil)
        (let ((*validated-trigger-key* (list tkey :insert t))
+             (before-trs (collect-triggers db tkey :insert :before nil))
+             (after-trs (collect-triggers db tkey :insert :after nil))
              (new-rows (insert-candidate-rows db stmt tbl idxs params))
              (inserted nil)
              (count 0))
@@ -902,7 +914,7 @@ per inserted row with autoincrement values already assigned."
                      (setf (gethash nm h) newmark)))))))
        (dolist (r new-rows)
          (let ((ignored nil))
-           (when (eq (fire-trigger-phase db tkey :before :insert nil params nil r)
+           (when (eq (%fire-trigger-list db before-trs tkey :insert nil params nil r)
                      :ignore)
              (setq ignored t))
            (unless ignored
@@ -910,7 +922,7 @@ per inserted row with autoincrement values already assigned."
              (%record-inserted-rowid db tbl r 1)
              (incf count)
              (push r inserted)
-             (fire-trigger-phase db tkey :after :insert nil params nil r))))
+             (%fire-trigger-list db after-trs tkey :insert nil params nil r))))
        (when (> count 0)
          (when (fboundp 'sort-without-rowid-rows)
            (funcall 'sort-without-rowid-rows tbl))
@@ -954,7 +966,9 @@ per inserted row with autoincrement values already assigned."
             (count 0)
             (changed nil))
        (validate-active-triggers db tbl :update setcols)
-       (let ((*validated-trigger-key* (list tkey :update (or setcols t))))
+       (let ((*validated-trigger-key* (list tkey :update (or setcols t)))
+             (before-trs (collect-triggers db tkey :update :before setcols))
+             (after-trs (collect-triggers db tkey :update :after setcols)))
        (dolist (r orig)
          (let ((matched nil)
                (newrow nil))
@@ -980,7 +994,7 @@ per inserted row with autoincrement values already assigned."
            (when matched
              (when (fboundp 'fts5-reject-locale-blob)
                (funcall 'fts5-reject-locale-blob db tbl (list newrow)))
-             (unless (eq (fire-trigger-phase db tkey :before :update setcols params
+             (unless (eq (%fire-trigger-list db before-trs tkey :update setcols params
                                              r newrow)
                          :ignore)
                (let ((rows (asql-table-rows tbl)))
@@ -991,7 +1005,7 @@ per inserted row with autoincrement values already assigned."
                (validate-row-set tbl (asql-table-rows tbl) (list newrow) db params)
                (incf count)
                (push newrow changed)
-               (fire-trigger-phase db tkey :after :update setcols params
+               (%fire-trigger-list db after-trs tkey :update setcols params
                                    r newrow)))))
        (when (> count 0)
          (fk-enforce-parent-change db tname orig (asql-table-rows tbl) params :update)
@@ -1025,12 +1039,14 @@ per inserted row with autoincrement values already assigned."
             (count 0)
             (gone nil))
        (validate-active-triggers db tbl :delete nil)
-       (let ((*validated-trigger-key* (list tkey :delete t)))
+       (let ((*validated-trigger-key* (list tkey :delete t))
+             (before-trs (collect-triggers db tkey :delete :before nil))
+             (after-trs (collect-triggers db tkey :delete :after nil)))
        (dolist (r orig)
          (let ((ec (make-ectx :frame (row->frame groups r)
                               :outers nil :db db :params params)))
            (when (or (null where) (sql-truthy-p (eval-expr where ec)))
-             (unless (eq (fire-trigger-phase db tkey :before :delete nil params r nil)
+             (unless (eq (%fire-trigger-list db before-trs tkey :delete nil params r nil)
                          :ignore)
                (setf (asql-table-rows tbl)
                      (remove r (asql-table-rows tbl) :test #'eq :count 1))
@@ -1039,7 +1055,7 @@ per inserted row with autoincrement values already assigned."
                (clear-table-row-caches tbl)
                (incf count)
                (push r gone)
-               (fire-trigger-phase db tkey :after :delete nil params r nil)))))
+               (%fire-trigger-list db after-trs tkey :delete nil params r nil)))))
        (when (> count 0)
          (fk-enforce-parent-change db tname orig (asql-table-rows tbl) params)
          (db-mark-table-dirty db tname))

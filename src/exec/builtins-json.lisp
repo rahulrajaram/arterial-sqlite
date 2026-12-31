@@ -804,6 +804,37 @@ Does NOT recurse into container children (flag 0x08 does)."
         (%json-render (%json-decode-doc-arg (first args))
                       (if (= n 2) (%json-pretty-indent (second args)) "    ")))))
 
+(defun %json-snoc (items x)
+  "Return a new list with X appended to ITEMS without mutating ITEMS."
+  (let ((acc nil))
+    (dolist (it items) (push it acc))
+    (push x acc)
+    (nreverse acc)))
+
+(defun %json-delete-nth (items idx)
+  "Return a new list with element IDX removed without mutating ITEMS."
+  (let ((acc nil)
+        (i 0))
+    (dolist (it items (nreverse acc))
+      (unless (= i idx)
+        (push it acc))
+      (incf i))))
+
+(defun %json-insert-nth (items idx val)
+  "Return a new list with VAL inserted at IDX without mutating ITEMS."
+  (let ((acc nil)
+        (i 0)
+        (inserted nil))
+    (dolist (it items)
+      (when (= i idx)
+        (push val acc)
+        (setq inserted t))
+      (push it acc)
+      (incf i))
+    (unless inserted
+      (push val acc))
+    (nreverse acc)))
+
 (defun %json-mutate (node steps mode val)
   "Apply MODE (:set, :insert, :replace, :remove) at STEPS on NODE."
   (when (null steps)
@@ -831,7 +862,7 @@ Does NOT recurse into container children (flag 0x08 does)."
               (t
                (if (or (eq mode :set) (eq mode :insert))
                    (make-jnode :kind :object
-                               :items (append items (list (cons key val))))
+                               :items (%json-snoc items (cons key val)))
                    node))))
            (hit
             (setf (cdr hit) (%json-mutate (cdr hit) rest-steps mode val))
@@ -841,12 +872,12 @@ Does NOT recurse into container children (flag 0x08 does)."
             (let ((child (%json-mutate (make-jnode :kind :object :items nil)
                                        rest-steps mode val)))
               (make-jnode :kind :object
-                          :items (append items (list (cons key child))))))
+                          :items (%json-snoc items (cons key child)))))
            (t node))))
       ((and (eq (car st) :count) (eq (jnode-kind node) :array) (null rest-steps))
        (if (or (eq mode :set) (eq mode :insert))
            (make-jnode :kind :array
-                       :items (append (jnode-items node) (list val)))
+                       :items (%json-snoc (jnode-items node) val))
            node))
       ((and (or (eq (car st) :index) (eq (car st) :last))
             (eq (jnode-kind node) :array))
@@ -859,7 +890,7 @@ Does NOT recurse into container children (flag 0x08 does)."
                 (cond
                   ((eq mode :remove)
                    (make-jnode :kind :array
-                               :items (append (subseq items 0 idx) (subseq items (1+ idx)))))
+                               :items (%json-delete-nth items idx)))
                   ((or (eq mode :set) (eq mode :replace))
                    (setf (nth idx items) val)
                    node)
@@ -905,18 +936,26 @@ Does NOT recurse into container children (flag 0x08 does)."
 (defun %json-merge-patch (target patch)
   (if (not (eq (jnode-kind patch) :object))
       patch
-      (let ((base (if (eq (jnode-kind target) :object)
-                      (copy-list (jnode-items target))
-                      nil)))
+      (let* ((base (if (eq (jnode-kind target) :object)
+                       (copy-list (jnode-items target))
+                       nil))
+             (tail (last base)))
         (dolist (kv (jnode-items patch))
           (let ((k (car kv))
                 (pv (cdr kv)))
             (if (eq (jnode-kind pv) :null)
-                (setq base (remove k base :key #'car :test #'string=))
+                (progn
+                  (setq base (remove k base :key #'car :test #'string=))
+                  (setq tail (last base)))
                 (let ((hit (assoc k base :test #'string=)))
                   (if hit
                       (setf (cdr hit) (%json-merge-patch (cdr hit) pv))
-                      (setq base (append base (list (cons k (%json-merge-patch (make-jnode :kind :object) pv))))))))))
+                      (let ((cell (list (cons k (%json-merge-patch (make-jnode :kind :object) pv)))))
+                        (if tail
+                            (setf (cdr tail) cell
+                                  tail cell)
+                            (setf base cell
+                                  tail cell))))))))
         (make-jnode :kind :object :items base))))
 
 (defun fn-json-patch (args)
@@ -978,7 +1017,7 @@ Returns (values NEW-NODE CHANGED-P)."
                    (%json-array-insert-at seed rest-steps val path-str)
                  (if changed
                      (values (make-jnode :kind :object
-                                         :items (append items (list (cons (cdr st) child))))
+                                         :items (%json-snoc items (cons (cdr st) child)))
                              t)
                      (values node nil)))))))
       ((and (member (car st) '(:index :last :count))
@@ -992,9 +1031,7 @@ Returns (values NEW-NODE CHANGED-P)."
            ((null rest-steps)
             (if (and (>= idx 0) (<= idx len))
                 (values (make-jnode :kind :array
-                                    :items (append (subseq items 0 idx)
-                                                   (list val)
-                                                   (subseq items idx)))
+                                    :items (%json-insert-nth items idx val))
                         t)
                 (values node nil)))
            ((and (>= idx 0) (< idx len))
@@ -1012,7 +1049,7 @@ Returns (values NEW-NODE CHANGED-P)."
                   (%json-array-insert-at seed rest-steps val path-str)
                 (if changed
                     (values (make-jnode :kind :array
-                                        :items (append items (list child)))
+                                        :items (%json-snoc items child))
                             t)
                     (values node nil)))))
            (t (values node nil)))))
