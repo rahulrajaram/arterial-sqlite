@@ -14,7 +14,9 @@
 (defstruct star-expr table)
 (defstruct unary-expr op arg)
 (defstruct binary-expr op left right)
-(defstruct func-expr name args distinct star)
+;; FILTER holds the optional `FILTER (WHERE expr)' predicate of an aggregate
+;; call: only rows for which it is SQL-truthy take part in the accumulation.
+(defstruct func-expr name args distinct star filter)
 (defstruct case-expr operand whens else)
 (defstruct cast-expr arg type)
 (defstruct between-expr arg low high not-p)
@@ -38,8 +40,10 @@
 (defstruct subquery-ref query alias)
 ;; TYPE is :inner, :left, :right, :full or :cross.  A join carries either an ON
 ;; expression (ON) or, for `JOIN ... USING (c1, c2)', the list of USING column
-;; names (USING); the two are mutually exclusive.
-(defstruct join-ref type left right on using)
+;; names (USING); the two are mutually exclusive.  NATURAL marks a
+;; `NATURAL [INNER | LEFT | RIGHT | FULL] JOIN': the USING column list is
+;; derived at run time from the two input schemas (never from the parse).
+(defstruct join-ref type left right on using natural)
 ;; A column definition.  CHECKS holds the column's CHECK constraint expressions
 ;; (each must not evaluate to FALSE for any stored row) and REFERENCES holds the
 ;; column's FOREIGN KEY specs as (parent-table . parent-column-names) pairs
@@ -117,7 +121,9 @@
 
 ;; One common table expression of a WITH clause:
 ;;   name [(col, ...)] AS (query)
-(defstruct cte-def name columns query)
+;; RECURSIVE is T when the CTE belongs to a `WITH RECURSIVE' clause, which is
+;; what permits the query to reference the CTE itself.
+(defstruct cte-def name columns query recursive)
 
 ;; WITH name1 AS (...), name2 AS (...) <query>
 (defstruct stmt-with ctes query)
@@ -172,7 +178,9 @@
   (cond
     ((unary-expr-p e) (list (unary-expr-arg e)))
     ((binary-expr-p e) (list (binary-expr-left e) (binary-expr-right e)))
-    ((func-expr-p e) (func-expr-args e))
+    ((func-expr-p e)
+     (let ((f (func-expr-filter e)))
+       (if f (append (func-expr-args e) (list f)) (func-expr-args e))))
     ((case-expr-p e)
      (let ((out (if (case-expr-operand e) (list (case-expr-operand e)) nil)))
        (dolist (p (case-expr-whens e))

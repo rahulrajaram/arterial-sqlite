@@ -51,6 +51,7 @@
    #:binary-expr-op #:binary-expr-left #:binary-expr-right
    #:func-expr #:make-func-expr #:func-expr-p
    #:func-expr-name #:func-expr-args #:func-expr-distinct #:func-expr-star
+   #:func-expr-filter
    #:case-expr #:make-case-expr #:case-expr-p
    #:case-expr-operand #:case-expr-whens #:case-expr-else
    #:cast-expr #:make-cast-expr #:cast-expr-p #:cast-expr-arg #:cast-expr-type
@@ -82,6 +83,7 @@
    #:subquery-ref-query #:subquery-ref-alias
    #:join-ref #:make-join-ref #:join-ref-p
    #:join-ref-type #:join-ref-left #:join-ref-right #:join-ref-on #:join-ref-using
+   #:join-ref-natural
    #:col-def #:make-col-def #:col-def-p
    #:col-def-name #:col-def-type #:col-def-not-null
    #:col-def-primary-key #:col-def-unique #:col-def-default
@@ -140,7 +142,7 @@
    #:stmt-pragma #:make-stmt-pragma #:stmt-pragma-p
    #:stmt-pragma-name #:stmt-pragma-value
    #:cte-def #:make-cte-def #:cte-def-p
-   #:cte-def-name #:cte-def-columns #:cte-def-query
+   #:cte-def-name #:cte-def-columns #:cte-def-query #:cte-def-recursive
    #:stmt-with #:make-stmt-with #:stmt-with-p
    #:stmt-with-ctes #:stmt-with-query))
 

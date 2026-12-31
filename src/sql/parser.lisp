@@ -297,7 +297,9 @@ out of the alias position).")
       ((eq (token-kind tok) :str) (next-tok) (make-lit-expr :value (token-val tok)))
       ((eq (token-kind tok) :blob) (next-tok) (make-lit-expr :value (token-val tok)))
       ((eq (token-kind tok) :param) (next-tok) (make-param-expr :index (token-val tok)))
-      ((ident-token-p tok) (parse-ident-expr))
+      ;; NATURAL is a join keyword but stays usable as a column / function name
+      ;; inside expressions (it can never start an expression otherwise).
+      ((or (ident-token-p tok) (kw-p tok "natural")) (parse-ident-expr))
       (t (syntax-err "expected an expression")))))
 
 (defun parse-ident-expr ()
@@ -322,6 +324,37 @@ out of the alias position).")
            (t (syntax-err "expected a column name after \".\"")))))
       (t (make-col-expr :table nil :name name)))))
 
+(defun filter-applicable-p (name args star)
+  "True when NAME(...) is an aggregate call that can carry a FILTER clause.
+The scalar two-argument form of MIN/MAX and every non-aggregate function
+(ABS, ...) are excluded, matching SQLite."
+  (let ((nm (string-downcase name))
+        (n (length args)))
+    (cond ((string= nm "count") (or star (= n 1)))
+          ((member nm '("sum" "avg" "total") :test #'string=) (= n 1))
+          ((member nm '("min" "max") :test #'string=) (= n 1))
+          ((string= nm "group_concat") (or (= n 1) (= n 2)))
+          (t nil))))
+
+(defun parse-filter-clause (name args star)
+  "Parse the optional `FILTER (WHERE expr)' that may follow a call's closing
+parenthesis, returning the predicate expression or NIL.  FILTER is not a
+reserved word: it is only the clause introducer when the next token is `filter'
+AND the one after it is \"(\", so `SELECT count(*) filter FROM t' keeps
+parsing FILTER as an alias."
+  (unless (and (kw-p (peek) "filter") (punct-p (peek 1) "("))
+    (return-from parse-filter-clause nil))
+  (unless (filter-applicable-p name args star)
+    (error 'sql-unsupported-error
+           :message (format nil "FILTER clause is not valid on ~A()"
+                            (string-downcase name))))
+  (next-tok)                              ; filter
+  (expect-punct "(")
+  (expect-kw "where")
+  (let ((e (parse-expr)))
+    (expect-punct ")")
+    e))
+
 (defun parse-func-call (name)
   (expect-punct "(")
   (let ((distinct nil) (star nil) (args nil))
@@ -332,7 +365,9 @@ out of the alias position).")
        (when (accept-kw "distinct") (setq distinct t))
        (setq args (parse-expr-list))))
     (expect-punct ")")
-    (make-func-expr :name name :args args :distinct distinct :star star)))
+    (let ((filter (parse-filter-clause name args star)))
+      (make-func-expr :name name :args args :distinct distinct :star star
+                      :filter filter))))
 
 (defun parse-case ()
   (expect-kw "case")
@@ -362,10 +397,16 @@ out of the alias position).")
 ;;;; ---------------------------------------------------------------------------
 
 (defun parse-select-item ()
-  (let ((expr (if (punct-p (peek) "*")
-                  (progn (next-tok) (make-star-expr :table nil))
-                  (parse-expr))))
-    (make-select-item :expr expr :alias (parse-opt-alias))))
+  (let* ((start *tpos*)
+         (expr (if (punct-p (peek) "*")
+                   (progn (next-tok) (make-star-expr :table nil))
+                   (parse-expr)))
+         (alias (parse-opt-alias)))
+    ;; SQLite names an unnamed filtered aggregate after the full text of the
+    ;; expression, FILTER clause included.
+    (when (and (null alias) (func-expr-p expr) (func-expr-filter expr))
+      (setq alias (token-span-text start)))
+    (make-select-item :expr expr :alias alias)))
 
 (defun parse-select-list ()
   (parse-comma-list #'parse-select-item))
@@ -463,9 +504,11 @@ the whole query."
 
 (defun parse-join-chain ()
   (let ((left (parse-table-factor)))
-    (do ((jtype (parse-join-type) (parse-join-type)))
-        ((null jtype) left)
-      (let* ((right (parse-table-factor))
+    (do ((jinfo (parse-join-type) (parse-join-type)))
+        ((null jinfo) left)
+      (let* ((jtype (car jinfo))
+             (natural (cdr jinfo))
+             (right (parse-table-factor))
              (on nil)
              (using nil))
         (cond
@@ -474,20 +517,30 @@ the whole query."
            (expect-punct "(")
            (setq using (parse-name-list))
            (expect-punct ")")))
+        ;; A NATURAL join derives its own column list from the two inputs, so
+        ;; an explicit ON / USING would silently contradict it: refuse loudly.
+        (when (and natural (or on using))
+          (syntax-err "a NATURAL join may not have an ON or USING clause"))
         (setq left (make-join-ref :type jtype :left left :right right
-                                  :on on :using using))))))
+                                  :on on :using using :natural natural))))))
 
 (defun parse-join-type ()
-  "Consume a join introducer; return :inner, :left, :right, :full, :cross or NIL."
-  (cond
-    ((accept-kw "cross") (expect-kw "join") :cross)
-    ((accept-kw "natural") (unsupported "NATURAL JOIN is not supported"))
-    ((accept-kw "inner") (expect-kw "join") :inner)
-    ((accept-kw "left") (accept-kw "outer") (expect-kw "join") :left)
-    ((accept-kw "right") (accept-kw "outer") (expect-kw "join") :right)
-    ((accept-kw "full") (accept-kw "outer") (expect-kw "join") :full)
-    ((accept-kw "join") :inner)
-    (t nil)))
+  "Consume a join introducer.  Returns (KIND . NATURAL-P), or NIL when the next
+token does not start a join.  KIND is :inner, :left, :right, :full or :cross."
+  (let ((natural (accept-kw "natural")))
+    (cond
+      ((accept-kw "cross")
+       (when natural
+         (syntax-err "NATURAL cannot be combined with CROSS JOIN"))
+       (expect-kw "join")
+       (cons :cross nil))
+      ((accept-kw "inner") (expect-kw "join") (cons :inner natural))
+      ((accept-kw "left") (accept-kw "outer") (expect-kw "join") (cons :left natural))
+      ((accept-kw "right") (accept-kw "outer") (expect-kw "join") (cons :right natural))
+      ((accept-kw "full") (accept-kw "outer") (expect-kw "join") (cons :full natural))
+      ((accept-kw "join") (cons :inner natural))
+      (natural (syntax-err "expected JOIN after NATURAL"))
+      (t nil))))
 
 (defun parse-table-factor ()
   (cond
@@ -1082,11 +1135,11 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
 ;;;; WITH (common table expressions)
 ;;;; ---------------------------------------------------------------------------
 ;;;
-;;; WITH name [(cols)] AS (query), name2 AS (query) <select>.  Only
-;;; non-recursive CTEs are supported: RECURSIVE is refused loudly rather than
-;;; evaluated as if it were a plain WITH.
+;;; WITH [RECURSIVE] name [(cols)] AS (query), name2 AS (query) <select>.  The
+;;; RECURSIVE flag is recorded on every CTE of the clause; it only permits a CTE
+;;; to reference itself (the executor decides whether the query really recurses).
 
-(defun parse-cte-def ()
+(defun parse-cte-def (recursive)
   (let ((name (parse-name "CTE name"))
         (cols nil))
     (when (accept-punct "(")
@@ -1098,16 +1151,22 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
     (expect-punct "(")
     (let ((q (parse-select)))
       (expect-punct ")")
-      (make-cte-def :name name :columns cols :query q))))
+      (make-cte-def :name name :columns cols :query q :recursive recursive))))
 
 (defun parse-with ()
   (expect-kw "with")
-  (when (accept-kw "recursive")
-    (unsupported "WITH RECURSIVE is not supported"))
-  (let ((ctes nil))
+  (let ((recursive nil)
+        (ctes nil))
+    ;; `recursive' is the WITH modifier only when it is not itself the CTE name
+    ;; (a CTE called RECURSIVE is followed by its column list or by AS).
+    (when (and (kw-p (peek) "recursive")
+               (not (kw-p (peek 1) "as"))
+               (not (punct-p (peek 1) "(")))
+      (next-tok)
+      (setq recursive t))
     (do ((more t))
         ((not more))
-      (push (parse-cte-def) ctes)
+      (push (parse-cte-def recursive) ctes)
       (setq more (accept-punct ",")))
     (make-stmt-with :ctes (nreverse ctes) :query (parse-select))))
 

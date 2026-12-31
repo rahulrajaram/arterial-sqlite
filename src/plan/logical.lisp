@@ -40,7 +40,11 @@
 ;;;; Aggregates
 ;;;; ---------------------------------------------------------------------------
 
-(defparameter *aggregate-names* '("count" "sum" "avg" "min" "max" "group_concat"))
+;; Kept in sync with ASQL.EXEC::*AGGREGATE-NAMES* (which is the executor's list
+;; and includes TOTAL): any divergence would make a plan-level aggregate
+;; detection (GROUP BY / FILTER / aggregate collection) miss a real aggregate.
+(defparameter *aggregate-names*
+  '("count" "sum" "avg" "total" "min" "max" "group_concat"))
 
 (defun aggregate-name-p (name)
   (and (stringp name)
@@ -82,7 +86,8 @@
                           (plan-from (join-ref-right ref)))
             :info (list :join-type (join-ref-type ref)
                         :on (join-ref-on ref)
-                        :using (join-ref-using ref))))
+                        :using (join-ref-using ref)
+                        :natural (join-ref-natural ref))))
     (t (error 'sql-unsupported-error
               :message "unsupported FROM item in plan lowering"))))
 

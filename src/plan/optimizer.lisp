@@ -128,7 +128,9 @@
             (name (string-downcase (func-expr-name e)))
             (n (make-func-expr :name (func-expr-name e) :args args
                                :distinct (func-expr-distinct e)
-                               :star (func-expr-star e))))
+                               :star (func-expr-star e)
+                                :filter (let ((f (func-expr-filter e)))
+                                          (and f (fold-expr f))))))
        (cond
          ((and (string= name "coalesce") args (every #'lit-expr-p args))
           (let ((hit (find-if-not #'lit-null-p args)))

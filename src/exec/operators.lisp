@@ -168,11 +168,32 @@ holds COALESCE(left.c, right.c) as SQLite requires."
       (dolist (oi (stmt-select-order-by stmt)) (scan (order-item-expr oi))))
     (nreverse acc)))
 
+(defun aggregate-filter-rows (node rows groups db params outers)
+  "The rows of ROWS accepted by the FILTER (WHERE ...) clause of aggregate NODE.
+A row is accumulated only when the predicate is SQL-truthy (NULL, FALSE and 0
+are all excluded).  The predicate is evaluated per input row with that row's
+columns in scope; aggregate calls inside it are refused loudly, exactly as
+SQLite forbids them (an aggregate cannot be nested in a FILTER)."
+  (let ((fil (func-expr-filter node)))
+    (when (null fil) (return-from aggregate-filter-rows rows))
+    (walk-expr (lambda (x)
+                 (when (aggregate-func-node-p x)
+                   (error 'sql-runtime-error :code "42803"
+                          :message "misuse of aggregate function in FILTER clause")))
+               fil)
+    (let ((kept nil))
+      (dolist (r rows)
+        (let ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                             :db db :params params)))
+          (when (sql-truthy-p (eval-expr fil ec)) (push r kept))))
+      (nreverse kept))))
+
 (defun compute-aggregate (node rows groups db params outers)
   "Evaluate aggregate call NODE over the group's ROWS."
   (let ((nm (string-downcase (func-expr-name node)))
         (distinct (func-expr-distinct node))
         (star (func-expr-star node)))
+    (setq rows (aggregate-filter-rows node rows groups db params outers))
     (when (and distinct (/= (length (func-expr-args node)) 1))
       (error 'sql-runtime-error
              :message "DISTINCT aggregates must have exactly one argument"))
@@ -2179,6 +2200,39 @@ the synthetic merged column group."
             (append lgroups rgroups
                     (list (cons *using-group-alias* names))))))
 
+;;; --- NATURAL JOIN --------------------------------------------------------
+;;;
+;;; `NATURAL JOIN' is `JOIN ... USING (c1, c2, ...)' where the USING column list
+;;; is every column name the two inputs have in common.  Which names those are
+;;; depends on the run-time schemas of the inputs (a subquery, a CTE or a
+;;; parenthesised join on the right has no parse-time schema), so the list is
+;;; computed here from the materialised RSOURCEs and then fed through the USING
+;;; machinery unchanged: same NULL-sensitive key comparison, same merged
+;;; COALESCE column group, same NULL-extended outer rows.
+
+(defun rsource-column-name-list (rs)
+  "The distinct column names of RSOURCE RS, in first-occurrence order."
+  (let ((seen (make-hash-table :test 'equal))
+        (out nil))
+    (dolist (g (rsource-groups rs) (nreverse out))
+      (let ((names (cdr g)))
+        (dotimes (i (length names))
+          (let* ((nm (aref names i))
+                 (k (string-downcase nm)))
+            (unless (gethash k seen)
+              (setf (gethash k seen) t)
+              (push nm out))))))))
+
+(defun natural-join-columns (l r)
+  "The column names shared by RSOURCEs L and R (a NATURAL join's USING list).
+Names are matched case-insensitively, reported once each and in left-table
+column order; an empty list means the join degenerates to a cross join."
+  (let ((rn (make-hash-table :test 'equal)))
+    (dolist (nm (rsource-column-name-list r))
+      (setf (gethash (string-downcase nm) rn) t))
+    (remove-if-not (lambda (nm) (gethash (string-downcase nm) rn))
+                   (rsource-column-name-list l))))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; pg_catalog: minimal PostgreSQL introspection tables
 ;;;; ---------------------------------------------------------------------------
@@ -2284,6 +2338,7 @@ the synthetic merged column group."
      (let* ((l (build-from (join-ref-left ref) db params outers))
             (r (build-from (join-ref-right ref) db params outers))
             (jtype (join-ref-type ref))
+            (natural (join-ref-natural ref))
             (using (join-ref-using ref))
             (lgroups (rsource-groups l))
             (rgroups (rsource-groups r))
@@ -2297,6 +2352,12 @@ the synthetic merged column group."
             (residual nil)
             (plan nil)
             (rows nil))
+       ;; A NATURAL join's USING list is the set of common column names, known
+       ;; only now that both inputs are materialised.  With no common column it
+       ;; stays NIL and the join degenerates to a cross join (never the "column
+       ;; not present in both tables" error of an explicit USING).
+       (when natural
+         (setq using (natural-join-columns l r)))
        (cond
          ((eq jtype :cross)
           (let ((acc nil))
@@ -2799,7 +2860,10 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
   "Accumulator kind for select-item expression E, or NIL to fall back."
   (when (and (func-expr-p e)
              (aggregate-func-node-p e)
-             (not (func-expr-distinct e)))
+             (not (func-expr-distinct e))
+             ;; a FILTER (WHERE ...) aggregate needs the per-row predicate the
+             ;; fused fast path does not evaluate: fall back to the general path
+             (null (func-expr-filter e)))
     (let ((nm (func-expr-name e)))
       (cond
         ((string= nm "count")
@@ -2828,6 +2892,7 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
       (when (and (join-ref-p from)
                  (eq (join-ref-type from) :inner)
                  (null (join-ref-using from))
+                 (not (join-ref-natural from))
                  (join-ref-on from)
                  items)
         (multiple-value-bind (ltbl lalias) (fused-table-info (join-ref-left from) db)
@@ -2995,6 +3060,160 @@ standalone VALUES query.  Returns (values COLUMN-NAMES ROWS)."
     ((stmt-setop-p stmt) (exec-setop stmt db params outer-ectx))
     (t (exec-select-simple stmt db params outer-ectx))))
 
+;;;; --- WITH RECURSIVE -------------------------------------------------------
+
+(defparameter *recursive-cte-max-iterations* 10000
+  "Iteration cap for a recursive CTE; exceeding it signals SQL-RUNTIME-ERROR
+instead of looping forever.")
+(defparameter *recursive-cte-max-rows* 1000000
+  "Row cap for a recursive CTE's accumulated result.")
+
+(defun flatten-union-arms (stmt)
+  "Flatten a left-associative UNION / UNION ALL chain into (ARMS OPS), where
+ARMS are the branch statements in source order and OPS the operators joining
+consecutive arms.  Returns NIL when STMT is not such a chain."
+  (unless (stmt-setop-p stmt) (return-from flatten-union-arms nil))
+  (let ((op (stmt-setop-op stmt)))
+    (unless (member op '(:union :union-all))
+      (return-from flatten-union-arms nil))
+    (let ((split (flatten-union-arms (stmt-setop-left stmt)))
+          (right (stmt-setop-right stmt)))
+      (if split
+          (list (append (first split) (list right))
+                (append (second split) (list op)))
+          (list (list (stmt-setop-left stmt) right) (list op))))))
+
+(defun from-references-name-p (ref name)
+  "True when the FROM item REF mentions the table NAME anywhere inside it."
+  (cond
+    ((table-ref-p ref) (and (string-equal (table-ref-name ref) name) t))
+    ((subquery-ref-p ref) (stmt-references-name-p (subquery-ref-query ref) name))
+    ((join-ref-p ref)
+     (or (from-references-name-p (join-ref-left ref) name)
+         (from-references-name-p (join-ref-right ref) name)))
+    (t nil)))
+
+(defun stmt-references-name-p (stmt name)
+  "True when the query STMT reads the table NAME anywhere in its FROM items."
+  (cond
+    ((stmt-select-p stmt)
+     (and (stmt-select-from stmt)
+          (from-references-name-p (stmt-select-from stmt) name)))
+    ((stmt-setop-p stmt)
+     (or (stmt-references-name-p (stmt-setop-left stmt) name)
+         (stmt-references-name-p (stmt-setop-right stmt) name)))
+    ((stmt-with-p stmt)
+     (or (some (lambda (c) (stmt-references-name-p (cte-def-query c) name))
+               (stmt-with-ctes stmt))
+         (stmt-references-name-p (stmt-with-query stmt) name)))
+    (t nil)))
+
+(defun row-set-keys (rows)
+  "Hash table of the deduplication keys of ROWS (NULLs equal, like UNION)."
+  (let ((seen (make-hash-table :test 'equal)))
+    (dolist (r rows seen) (setf (gethash (row-value-key r) seen) t))))
+
+(defun cte-declared-columns (def cols)
+  "Apply the optional column list declared on CTE DEF to the evaluated anchor
+column names COLS.  The declared names are what the recursive term (and any
+self-reference) must see, so they are installed before the fixpoint loop runs.
+Signals SQL-RUNTIME-ERROR when the counts disagree."
+  (let ((names (cte-def-columns def)))
+    (if (null names)
+        cols
+        (let ((nv (list-to-vec names)))
+          (unless (= (length nv) (length cols))
+            (error 'sql-runtime-error :code "42601"
+                   :message (format nil "table ~A has ~D values for ~D columns"
+                                    (cte-def-name def) (length cols)
+                                    (length nv))))
+          nv))))
+
+(defun exec-cte-def (def db params env)
+  "Evaluate one CTE definition DEF.  A CTE of a WITH RECURSIVE clause whose
+body is an anchor UNION [ALL] recursive-term chain is evaluated as a fixpoint:
+the anchor arms run once into the working and result tables, then the recursive
+arm is re-evaluated against the current working table until it yields no rows.
+Returns (values COLUMN-NAMES ROWS)."
+  (let* ((body (cte-def-query def))
+         (name (cte-def-name def))
+         (split (and (cte-def-recursive def) (flatten-union-arms body)))
+         (arms (first split))
+         (ops (second split))
+         (last-arm (and arms (car (last arms)))))
+    (cond
+      ;; no compound body, or the final arm never reads the CTE name: evaluate
+      ;; the whole body as a plain query with the CTE name unbound, so a
+      ;; self-reference falls through to a base table of that name or errors
+      ;; ("no such table"), exactly like a non-recursive WITH.
+      ((null split)
+       (let ((*cte-env* env)) (exec-select body db params nil)))
+      ((not (stmt-references-name-p last-arm name))
+       (dolist (a (butlast arms))
+         (when (stmt-references-name-p a name)
+           (error 'sql-runtime-error :code "42P19"
+                  :message (format nil "circular reference: ~A" name))))
+       (let ((*cte-env* env)) (exec-select body db params nil)))
+      (t
+       ;; ---- anchor: the arms before the recursive one, evaluated once ------
+       (let ((cols nil)
+             (anchor nil)
+             (idx 0))
+         (dolist (a (butlast arms))
+           (let ((*cte-env* env))
+             (multiple-value-bind (c rs) (exec-select a db params nil)
+               (if (null cols)
+                   (setq cols c anchor (copy-list rs))
+                   (progn
+                     (unless (= (length c) (length cols))
+                       (error 'sql-runtime-error :code "42601"
+                              :message "SELECTs to the left and right of UNION do not have the same number of result columns"))
+                     (setq anchor (setop-combine (nth (1- idx) ops) anchor rs))))))
+           (incf idx))
+         ;; the CTE's declared column names (if any) are what a self-reference
+         ;; sees: install them before the recursive term ever runs
+         (setq cols (cte-declared-columns def cols))
+         ;; ---- fixpoint loop ------------------------------------------------
+         (let ((rec-op (car (last ops)))
+               (working (copy-list anchor))
+               (result (copy-list anchor))
+               (seen (make-hash-table :test 'equal))
+               (iter 0))
+           (when (eq rec-op :union)
+             (dolist (r result) (setf (gethash (row-value-key r) seen) t)))
+           (do ()
+               ((null working) (values cols result))
+             (incf iter)
+             (when (> iter *recursive-cte-max-iterations*)
+               (error 'sql-runtime-error :code "54001"
+                      :message (format nil "recursive query ~A exceeded the maximum of ~D iterations"
+                                       name *recursive-cte-max-iterations*)))
+             (let ((newrows nil))
+               ;; the CTE name is bound to the CURRENT working table before the
+               ;; recursive arm runs: it shadows any base table of the same name
+               ;; (and disables the index / fused pushdowns gated on CTE-LOOKUP)
+               (let ((*cte-env* (acons name (cons (vec-copy cols)
+                                                  (mapcar #'vec-copy working))
+                                       env)))
+                 (multiple-value-bind (rcols rrows) (exec-select last-arm db params nil)
+                   (unless (= (length rcols) (length cols))
+                     (error 'sql-runtime-error :code "42601"
+                            :message "SELECTs to the left and right of UNION do not have the same number of result columns"))
+                   (if (eq rec-op :union)
+                       (dolist (r rrows)
+                         (let ((k (row-value-key r)))
+                           (unless (nth-value 1 (gethash k seen))
+                             (setf (gethash k seen) t)
+                             (push r newrows))))
+                       (setq newrows (copy-list rrows)))))
+               (setq newrows (nreverse newrows))
+               (when (> (+ (length result) (length newrows)) *recursive-cte-max-rows*)
+                 (error 'sql-runtime-error :code "54001"
+                        :message (format nil "recursive query ~A produced more than ~D rows"
+                                         name *recursive-cte-max-rows*)))
+               (setq result (append result newrows)
+                     working newrows)))))))))
+
 (defun exec-with (stmt db params outer-ectx)
   "Execute a WITH query: materialise each CTE in order (so a later CTE sees the
 earlier ones), then run the main query with all of them in scope.  Nothing is
@@ -3002,8 +3221,7 @@ written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
   (let ((env *cte-env*))
     (dolist (c (stmt-with-ctes stmt))
       (let ((*cte-env* env))
-        (multiple-value-bind (cols rows)
-            (exec-select (cte-def-query c) db params nil)
+        (multiple-value-bind (cols rows) (exec-cte-def c db params env)
           (let ((names (cte-def-columns c)))
             (when names
               (let ((nv (list-to-vec names)))
