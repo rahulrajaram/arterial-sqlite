@@ -50,6 +50,8 @@
 (defstruct exists-expr query not-p)
 (defstruct subquery-expr query)
 (defstruct param-expr index)
+;; `(e1, e2, ...)': row-value (tuple) expression with 2 or more elements.
+(defstruct row-expr items)
 ;; `expr COLLATE <name>': the postfix collation operator.  COLLATION is an
 ;; upper-case collation name ("BINARY", "NOCASE").
 (defstruct collate-expr arg collation)
@@ -89,7 +91,8 @@
 ;; column list (NIL = the parent's PRIMARY KEY).  ON-DELETE is :no-action,
 ;; :cascade or :set-null; DEFERRABLE / INITIALLY-DEFERRED record the SQLite
 ;; DEFERRABLE clause (a deferred FK is checked at COMMIT, not per statement).
-(defstruct fk-def parent cols (on-delete :no-action) deferrable initially-deferred)
+(defstruct fk-def parent cols (on-delete :no-action) (on-update :no-action)
+  deferrable initially-deferred)
 
 (defstruct col-def name type not-null primary-key unique default checks references
   (default-text nil)
@@ -106,6 +109,8 @@
   ;; 1-based position of this column inside the table's PRIMARY KEY, or NIL
   ;; when the column is not part of it (PRAGMA table_info's `pk' column).
   (pk-ordinal nil)
+  ;; T when the column's PRIMARY KEY sort direction was declared DESC.
+  (pk-desc nil)
   (autoincrement nil))
 
 ;;;; ---------------------------------------------------------------------------
@@ -140,14 +145,21 @@
   (upsert-action nil)
   (upsert-sets nil)
   (upsert-where nil)
+  ;; Additional chained ON CONFLICT clauses beyond the first, each stored as
+  ;; (target action sets where).
+  (extra-conflicts nil)
+  (default-values nil)
+  (ctes nil)
   (returning nil))
 
 ;; UPDATE tbl [alias] SET col = expr [, ...] [FROM from-clause] [WHERE expr]
 (defstruct stmt-update table alias sets where
   (from nil)
+  (ctes nil)
   (returning nil))
 
 (defstruct stmt-delete table alias where
+  (ctes nil)
   (returning nil))
 
 ;; A standalone VALUES (e1, e2), (e3, e4) query: ROWS is a list of expression
@@ -172,10 +184,11 @@
 ;; from the query's output columns and every returned row is inserted.
 (defstruct stmt-create-table-as name if-not-exists query (temp nil))
 
-;; CREATE [TEMP|TEMPORARY] VIEW [IF NOT EXISTS] name AS <select>
+;; CREATE [TEMP|TEMPORARY] VIEW [IF NOT EXISTS] name [(cols)] AS <select>
 ;; QUERY-TEXT holds the verbatim SELECT source, which is what the catalog
 ;; persists and re-parses on demand.
-(defstruct stmt-create-view name query-text (temp nil) (if-not-exists nil))
+(defstruct stmt-create-view name query-text (temp nil) (if-not-exists nil)
+  (columns nil))
 
 ;; DROP VIEW [IF EXISTS] name
 (defstruct stmt-drop-view name if-exists)
@@ -242,7 +255,18 @@
             window-spec-frame-exclude
             window-spec-base-name
             window-spec-paren-p
-            stmt-select-windows)
+            stmt-select-windows
+            row-expr make-row-expr row-expr-p row-expr-items
+            fk-def-on-update
+            col-def-pk-desc
+            stmt-insert-extra-conflicts
+            stmt-insert-default-values
+            stmt-insert-ctes
+            stmt-update-ctes
+            stmt-delete-ctes
+            stmt-create-view-columns
+            stmt-analyze make-stmt-analyze stmt-analyze-p
+            stmt-analyze-schema stmt-analyze-name)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -268,6 +292,9 @@
 ;; REINDEX [[schema.]name]: NAME is NIL for a whole-database reindex.
 (defstruct stmt-reindex schema name)
 
+;; ANALYZE [[schema.]name]: NAME is NIL for a whole-database analyze.
+(defstruct stmt-analyze schema name)
+
 ;; ATTACH [DATABASE] expr AS name / DETACH [DATABASE] name
 (defstruct stmt-attach target name)
 (defstruct stmt-detach name)
@@ -283,7 +310,7 @@
       (between-expr-p x) (in-expr-p x) (like-expr-p x) (is-null-expr-p x)
       (is-distinct-expr-p x) (exists-expr-p x) (subquery-expr-p x)
       (param-expr-p x) (collate-expr-p x) (raise-expr-p x)
-      (match-expr-p x)))
+      (match-expr-p x) (row-expr-p x)))
 
 (defun stmt-node-p (x)
   "True when X is any statement AST node."
@@ -300,7 +327,7 @@
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
       (stmt-release-p x) (stmt-set-p x) (stmt-show-p x) (stmt-reset-p x)
       (stmt-explain-p x) (stmt-vacuum-p x) (stmt-reindex-p x)
-      (stmt-attach-p x) (stmt-detach-p x)))
+      (stmt-analyze-p x) (stmt-attach-p x) (stmt-detach-p x)))
 
 (defun window-spec-subexprs (w)
   "The expressions reachable from the window specification W: every PARTITION
@@ -335,6 +362,7 @@ BY term and every window ORDER BY term (frame offsets are kept as bounds)."
                                   (is-distinct-expr-right e)))
     ((collate-expr-p e) (list (collate-expr-arg e)))
     ((match-expr-p e) (list (match-expr-left e) (match-expr-right e)))
+    ((row-expr-p e) (row-expr-items e))
     ((raise-expr-p e) (if (raise-expr-message-expr e)
                           (list (raise-expr-message-expr e))
                           nil))
