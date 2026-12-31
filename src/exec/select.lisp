@@ -759,6 +759,18 @@ where OP is :eq/:lt/:le/:gt/:ge and LIT-VAL is integer or string, else NIL."
                        (not (%implicit-rowid-col-name-p cname)))
               (values cname (if flip (index-flip-op op) op) lval))))))))
 
+(defun %temp-shadowed-table-ref-p (db ref)
+  "T when table-ref REF names explicit schema \"temp\" or is shadowed by a TEMP table/view."
+  (when (table-ref-p ref)
+    (let ((schema (asql.sql::table-ref-schema ref))
+          (name (table-ref-name ref)))
+      (or (and schema (string-equal schema "temp"))
+          (and (or (null schema) (string= schema "") (string-equal schema "public"))
+               (let ((tt (asql-db-temp-tables db))
+                     (tv (asql-db-temp-views db)))
+                 (or (and tt (> (hash-table-count tt) 0) (gethash name tt))
+                     (and tv (> (hash-table-count tv) 0) (gethash name tv)))))))))
+
 (defun %exec-simple-point-lookup (stmt db)
   "Zero-overhead fast path for single-table `SELECT col1, ... FROM tbl WHERE col = lit`
 or `WHERE col op1 lit1 AND col op2 lit2` (range on one BINARY column) with no
@@ -782,15 +794,20 @@ Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to fall b
       (when (and fts (> (hash-table-count fts) 0))
         (return-from %exec-simple-point-lookup (values nil nil nil))))
     (let* ((name (table-ref-name from))
+           (schema (asql.sql::table-ref-schema from))
            (alias (or (table-ref-alias from) name))
            (wop (binary-expr-op where)))
+      ;; Bail to normal exec-select-simple when SCHEMA is explicit "temp", or when
+      ;; unqualified/public and a TEMP table or TEMP view shadows NAME.
+      (when (%temp-shadowed-table-ref-p db from)
+        (return-from %exec-simple-point-lookup (values nil nil nil)))
       ;; Case 1: single equality `col = lit`
       (when (eq wop :eq)
         (multiple-value-bind (wname op lval) (%extract-simple-cmp where alias)
           (declare (ignore op))
           (unless wname
             (return-from %exec-simple-point-lookup (values nil nil nil)))
-          (let ((tbl (find-table db (db-qual-name (asql.sql::table-ref-schema from) name))))
+          (let ((tbl (find-table db (db-qual-name schema name))))
             (unless tbl
               (return-from %exec-simple-point-lookup (values nil nil nil)))
             (let* ((cnames (table-col-name-vec tbl))
@@ -820,7 +837,7 @@ Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to fall b
           (multiple-value-bind (c2 op2 v2) (%extract-simple-cmp (binary-expr-right where) alias)
             (unless (and c2 (string= c1 c2) (integerp v2) (member op2 '(:gt :ge :lt :le)))
               (return-from %exec-simple-point-lookup (values nil nil nil)))
-            (let ((tbl (find-table db (db-qual-name (asql.sql::table-ref-schema from) name))))
+            (let ((tbl (find-table db (db-qual-name schema name))))
               (unless tbl
                 (return-from %exec-simple-point-lookup (values nil nil nil)))
               (let* ((cnames (table-col-name-vec tbl))
@@ -1127,7 +1144,7 @@ Returns (values COLUMN-NAMES ROWS)."
                                          (and (table-ref-p from)
                                               (string-equal (table-ref-name from) "dbstat")))
                                  (%vtab-row-source from db where params outers)))
-                             (unless use-rowid
+                             (unless (or use-rowid (%temp-shadowed-table-ref-p db from))
                                (index-source db from where params))
                              (if (and where (%has-cross-join-p from))
                                  (%build-cross-with-preds from (conjuncts where) db params outers)
