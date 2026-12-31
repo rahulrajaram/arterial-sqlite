@@ -288,6 +288,7 @@
          (dolist (k dead) (remhash k (db-temp-indexes db))))
        (remhash name (db-temp-autoinc db))
        (drop-triggers-for-table (asql-db-temp-triggers db) name)
+       (fts5-drop-table db name)
        (make-exec-result :command-p t :tag "DROP TABLE"))
       ((find-table db name)
        (remhash key (db-tables-for db name))
@@ -297,6 +298,7 @@
            (dolist (k dead) (remhash k ih))))
        (remhash key (db-main-autoinc db))
        (drop-triggers-for-table (%main-trigger-hash db) key)
+       (fts5-drop-table db key)
        (db-mark-schema-dirty db)
        (make-exec-result :command-p t :tag "DROP TABLE"))
       ((db-lookup-view db nil name)
@@ -592,7 +594,8 @@
                       :seq (asql-trigger-seq tr))
                 triggers)))
       (list :tables (nreverse tables) :indexes (nreverse indexes)
-            :views (nreverse views) :autoinc ainc :triggers (nreverse triggers)))))
+            :views (nreverse views) :autoinc ainc :triggers (nreverse triggers)
+            :virtual-tables (fts5-catalog-entries db)))))
 
 (defun p1-catalog-encode (catalog)
   (let ((out (make-array 512 :element-type '(unsigned-byte 8)
@@ -663,6 +666,14 @@
         (asql.storage::%cat-str out (getf tr :table))
         (asql.storage::%cat-str out (getf tr :text))
         (asql.storage::%cat-u32 out (or (getf tr :seq) 0))))
+    (let ((vtabs (getf catalog :virtual-tables)))
+      (asql.storage::%cat-u32 out (length vtabs))
+      (dolist (v vtabs)
+        (asql.storage::%cat-str out (getf v :name))
+        (asql.storage::%cat-str out (or (getf v :module) "fts5"))
+        (let ((cols (getf v :columns)))
+          (asql.storage::%cat-u32 out (length cols))
+          (dolist (c cols) (asql.storage::%cat-str out c)))))
     (let ((res (make-octet-vec (length out))))
       (dotimes (i (length out) res) (setf (aref res i) (aref out i))))))
 
@@ -733,9 +744,10 @@
         (let ((n (asql.storage::%rd-str r))
               (v (asql.storage::%rd-str r)))
           (push (list :name n :value v) ainc))))
-    ;; the trigger section is trailing: a catalog written before triggers existed
-    ;; simply ends here and decodes as zero triggers
-    (let ((triggers nil))
+    ;; the trigger and virtual table sections are trailing: a catalog written
+    ;; before they existed simply ends here and decodes as zero entries
+    (let ((triggers nil)
+          (vtabs nil))
       (unless (>= (asql.storage::cat-rdr-pos r) (asql.storage::cat-rdr-end r))
         (let ((ntr (asql.storage::%rd-u32 r)))
           (dotimes (i ntr)
@@ -744,9 +756,19 @@
                   (tx (asql.storage::%rd-str r))
                   (sq (asql.storage::%rd-u32 r)))
               (push (list :name n :table tb :text tx :seq sq) triggers)))))
+      (unless (>= (asql.storage::cat-rdr-pos r) (asql.storage::cat-rdr-end r))
+        (let ((nvt (asql.storage::%rd-u32 r)))
+          (dotimes (i nvt)
+            (let* ((vn (asql.storage::%rd-str r))
+                   (vm (asql.storage::%rd-str r))
+                   (nc (asql.storage::%rd-u32 r))
+                   (cs nil))
+              (dotimes (j nc) (push (asql.storage::%rd-str r) cs))
+              (push (list :name vn :module vm :columns (nreverse cs)) vtabs)))))
       (list :tables (nreverse tables) :indexes (nreverse indexes)
             :views (nreverse views) :autoinc (nreverse ainc)
-            :triggers (nreverse triggers)))))
+            :triggers (nreverse triggers)
+            :virtual-tables (nreverse vtabs)))))
 
 (setf (symbol-function 'asql.storage::catalog-encode)
       (lambda (catalog) (p1-catalog-encode catalog)))
@@ -869,6 +891,12 @@
               (error (e)
                 (error 'io-error
                        :message (format nil "corrupt catalog: bad AUTOINCREMENT mark for ~A: ~A" an e))))))
+        (dolist (vspec (getf catalog :virtual-tables))
+          (let ((vname (getf vspec :name))
+                (vmod (getf vspec :module))
+                (vcols (getf vspec :columns)))
+            (when (find-table db vname)
+              (fts5-register-table db vname vmod vcols))))
         (setf (asql-db-persist-valid db) t)
         (db-clear-dirty db))))
   db)
@@ -881,6 +909,7 @@
       (stmt-create-trigger-p stmt) (stmt-drop-trigger-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
       (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)
+      (stmt-create-virtual-table-p stmt)
       (stmt-pragma-p stmt)
       (asql.sql::stmt-attach-p stmt) (asql.sql::stmt-detach-p stmt)))
 
@@ -891,6 +920,7 @@
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
       (stmt-create-trigger-p stmt) (stmt-drop-trigger-p stmt)
+      (stmt-create-virtual-table-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
       (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)))
 
@@ -936,6 +966,7 @@
            ((stmt-delete-p stmt) (exec-delete db stmt pv))
            ((stmt-create-table-p stmt) (exec-create-table db stmt))
            ((stmt-create-table-as-p stmt) (exec-create-table-as db stmt pv))
+           ((stmt-create-virtual-table-p stmt) (exec-create-virtual-table db stmt))
            ((stmt-create-view-p stmt) (exec-create-view db stmt))
            ((stmt-drop-view-p stmt) (exec-drop-view db stmt))
            ((stmt-create-trigger-p stmt) (exec-create-trigger db stmt))
@@ -965,7 +996,9 @@
            (t (error 'sql-unsupported-error
                      :message (format nil "unsupported statement ~S" stmt)))))
     (when (stmt-schema-mutating-p stmt)
-      (db-clear-parse-cache db))))
+      (db-clear-parse-cache db))
+    ;; keep the FTS5 inverted index of a virtual table in sync with its rows
+    (fts5-sync-statement db stmt)))
 
 (defun build-from (ref db params outers)
   (cond

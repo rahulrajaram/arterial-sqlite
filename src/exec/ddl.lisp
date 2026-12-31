@@ -210,6 +210,9 @@ it."
     ((collate-expr-p e)
      (make-collate-expr :arg (rename-col-in-expr (collate-expr-arg e) old new tname)
                         :collation (collate-expr-collation e)))
+    ((match-expr-p e)
+     (make-match-expr :left (rename-col-in-expr (match-expr-left e) old new tname)
+                      :right (rename-col-in-expr (match-expr-right e) old new tname)))
     (t e)))
 
 (defun rename-parent-col-in-fks (fks old new tname)

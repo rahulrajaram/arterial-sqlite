@@ -682,6 +682,7 @@ collated column through a collation-blind hash key."
      (let ((v (lit-expr-value e))) (if (eq v :null) +sql-null+ v)))
     ((collate-expr-p e) (eval-expr (collate-expr-arg e) ec))
     ((raise-expr-p e) (eval-raise-expr e ec))
+    ((match-expr-p e) (fts5-eval-match e ec))
     ((col-expr-p e)
      (multiple-value-bind (vals idx) (resolve-column ec (col-expr-table e) (col-expr-name e))
        (aref vals idx)))

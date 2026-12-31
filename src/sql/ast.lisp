@@ -36,6 +36,9 @@
 (defstruct between-expr arg low high not-p)
 (defstruct in-expr arg items query not-p)
 (defstruct like-expr arg pattern escape not-p glob-p)
+;; `left MATCH right': the FTS5 full-text match operator.  LEFT names a virtual
+;; table or one of its columns, RIGHT is the FTS5 query text expression.
+(defstruct match-expr left right)
 (defstruct is-null-expr arg not-p)
 (defstruct is-distinct-expr left right not-p)
 (defstruct exists-expr query not-p)
@@ -192,6 +195,12 @@
 ;; ALTER TABLE tbl DROP COLUMN col
 (defstruct stmt-alter-drop-column table col)
 
+;; CREATE VIRTUAL TABLE [IF NOT EXISTS] name USING module[(args)]
+;; MODULE is the lower-case module name ("fts5").  COLUMNS lists the declared
+;; column names and OPTIONS the `key=value' module arguments as (key . value).
+(defstruct stmt-create-virtual-table name module columns options
+  if-not-exists (temp nil))
+
 ;; PRAGMA name = value / PRAGMA name(value) / PRAGMA name
 ;; VALUE is the setting's text, or NIL when the pragma is a query.
 (defstruct stmt-pragma name value)
@@ -259,7 +268,8 @@
       (binary-expr-p x) (func-expr-p x) (case-expr-p x) (cast-expr-p x)
       (between-expr-p x) (in-expr-p x) (like-expr-p x) (is-null-expr-p x)
       (is-distinct-expr-p x) (exists-expr-p x) (subquery-expr-p x)
-      (param-expr-p x) (collate-expr-p x) (raise-expr-p x)))
+      (param-expr-p x) (collate-expr-p x) (raise-expr-p x)
+      (match-expr-p x)))
 
 (defun stmt-node-p (x)
   "True when X is any statement AST node."
@@ -271,6 +281,7 @@
       (stmt-drop-table-p x) (stmt-create-index-p x)
       (stmt-drop-index-p x) (stmt-create-view-p x) (stmt-drop-view-p x)
       (stmt-create-trigger-p x) (stmt-drop-trigger-p x)
+      (stmt-create-virtual-table-p x)
       (stmt-begin-p x) (stmt-commit-p x)
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
       (stmt-release-p x) (stmt-set-p x) (stmt-show-p x) (stmt-reset-p x)
@@ -309,6 +320,7 @@ BY term and every window ORDER BY term (frame offsets are kept as bounds)."
     ((is-distinct-expr-p e) (list (is-distinct-expr-left e)
                                   (is-distinct-expr-right e)))
     ((collate-expr-p e) (list (collate-expr-arg e)))
+    ((match-expr-p e) (list (match-expr-left e) (match-expr-right e)))
     ((raise-expr-p e) (if (raise-expr-message-expr e)
                           (list (raise-expr-message-expr e))
                           nil))

@@ -96,6 +96,10 @@
              (if (like-expr-not-p e) "NOT " "")
              (if (like-expr-glob-p e) "GLOB" "LIKE")
              (expr->text (like-expr-pattern e))))
+    ((match-expr-p e)
+     (format nil "(~A MATCH ~A)"
+             (expr->text (match-expr-left e))
+             (expr->text (match-expr-right e))))
     ((is-distinct-expr-p e)
      (format nil "(~A IS ~ADISTINCT FROM ~A)"
              (expr->text (is-distinct-expr-left e))

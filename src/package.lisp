@@ -69,6 +69,8 @@
    #:like-expr #:make-like-expr #:like-expr-p
    #:like-expr-arg #:like-expr-pattern #:like-expr-escape #:like-expr-not-p
    #:like-expr-glob-p
+   #:match-expr #:make-match-expr #:match-expr-p
+   #:match-expr-left #:match-expr-right
    #:is-null-expr #:make-is-null-expr #:is-null-expr-p
    #:is-null-expr-arg #:is-null-expr-not-p
    #:is-distinct-expr #:make-is-distinct-expr #:is-distinct-expr-p
@@ -171,6 +173,11 @@
    #:stmt-alter-drop-column #:make-stmt-alter-drop-column
    #:stmt-alter-drop-column-p #:stmt-alter-drop-column-table
    #:stmt-alter-drop-column-col
+   #:stmt-create-virtual-table #:make-stmt-create-virtual-table
+   #:stmt-create-virtual-table-p #:stmt-create-virtual-table-name
+   #:stmt-create-virtual-table-module #:stmt-create-virtual-table-columns
+   #:stmt-create-virtual-table-options #:stmt-create-virtual-table-if-not-exists
+   #:stmt-create-virtual-table-temp
    #:stmt-pragma #:make-stmt-pragma #:stmt-pragma-p
    #:stmt-pragma-name #:stmt-pragma-value
    #:cte-def #:make-cte-def #:cte-def-p

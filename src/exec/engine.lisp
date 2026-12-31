@@ -38,7 +38,8 @@
 (defstruct exec-result columns rows tag command-p)
 (defstruct snapshot tables indexes (user-version 0) (attached-versions nil)
   (views nil) (autoinc nil) (triggers nil) (temp-triggers nil)
-  (temp-tables nil) (temp-indexes nil) (temp-views nil) (temp-autoinc nil))
+  (temp-tables nil) (temp-indexes nil) (temp-views nil) (temp-autoinc nil)
+  (fts-tables nil))
 ;; One ATTACHed in-memory database: it owns its own tables, indexes and
 ;; per-database PRAGMA state, so DETACH simply drops the whole record.
 (defstruct attached-schema name
@@ -95,7 +96,9 @@
   (triggers nil)                                ; main catalog triggers: name -> asql-trigger
   (temp-triggers nil)                           ; per-connection TEMP triggers
   (trigger-seq 0)                               ; creation counter (SQLite firing order)
-  (recursive-triggers nil))                     ; PRAGMA recursive_triggers
+  (recursive-triggers nil)                      ; PRAGMA recursive_triggers
+  ;; --- virtual tables (P1-FTS5-A) -------------------------------------------
+  (fts-tables nil))                             ; virtual table key -> fts-table
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Dirty tracking
@@ -287,6 +290,8 @@ so views pointing at the shared database keep seeing it."
       (setf (asql-db-views db) (copy-hash-shallow (snapshot-views snap)))))
   (when (snapshot-autoinc snap)
     (setf (asql-db-autoinc db) (copy-hash-shallow (snapshot-autoinc snap))))
+  (when (snapshot-fts-tables snap)
+    (setf (asql-db-fts-tables db) (copy-hash-shallow (snapshot-fts-tables snap))))
   (when (snapshot-triggers snap)
     (setf (asql-db-triggers db) (copy-hash-shallow (snapshot-triggers snap))))
   (when (snapshot-temp-triggers snap)
@@ -497,6 +502,15 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
         (or (asql-db-autoinc db)
             (setf (asql-db-autoinc db) (make-hash-table :test 'equal))))))
 
+(defun db-fts-tables (db)
+  "The hash of virtual-table key -> fts-table metadata (see FTS5.LISP)."
+  (let ((shared (asql-db-shared db)))
+    (if (and shared (not (db-isolated-p db)))
+        (or (asql-db-fts-tables shared)
+            (setf (asql-db-fts-tables shared) (make-hash-table :test 'equal)))
+        (or (asql-db-fts-tables db)
+            (setf (asql-db-fts-tables db) (make-hash-table :test 'equal))))))
+
 (defun find-table-for-query (db name)
   "Resolve NAME for SQL: a TEMP table shadows a main/attached table."
   (let ((name (if (and (stringp name) (>= (length name) 5)
@@ -626,6 +640,7 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
                  :temp-views (copy-hash-shallow (asql-db-temp-views db))
                  :temp-autoinc (copy-hash-shallow (asql-db-temp-autoinc db))
                  :triggers (copy-hash-shallow (db-main-triggers db))
+                 :fts-tables (copy-hash-shallow (db-fts-tables db))
                  :temp-triggers (copy-hash-shallow (asql-db-temp-triggers db))))
 
 (defun restore-snapshot (db snap)
@@ -649,6 +664,8 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
           (asql-db-temp-indexes db) (copy-hash-shallow (snapshot-temp-indexes snap))
           (asql-db-temp-views db) (copy-hash-shallow (snapshot-temp-views snap))
           (asql-db-temp-autoinc db) (copy-hash-shallow (snapshot-temp-autoinc snap))))
+  (when (snapshot-fts-tables snap)
+    (setf (asql-db-fts-tables db) (copy-hash-shallow (snapshot-fts-tables snap))))
   (when (snapshot-triggers snap)
     (setf (asql-db-triggers db) (copy-hash-shallow (snapshot-triggers snap))))
   (when (snapshot-temp-triggers snap)
