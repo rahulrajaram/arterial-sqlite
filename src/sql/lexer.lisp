@@ -458,7 +458,16 @@ Returns (values STRING NEXT-INDEX)."
                 (labels ((read-hex-cp (ndig)
                            (let ((val 0) (got 0))
                              (loop while (and (< i n) (< got ndig)) do
-                               (let ((d (digit-char-p (char sql i) 16)))
+                               (let* ((ch (char sql i))
+                                      (code (char-code ch))
+                                      (d (cond
+                                           ((and (>= code (char-code #\0)) (<= code (char-code #\9)))
+                                            (- code (char-code #\0)))
+                                           ((and (>= code (char-code #\a)) (<= code (char-code #\f)))
+                                            (+ 10 (- code (char-code #\a))))
+                                           ((and (>= code (char-code #\A)) (<= code (char-code #\F)))
+                                            (+ 10 (- code (char-code #\A))))
+                                           (t nil))))
                                  (if d
                                      (progn
                                        (setq val (+ (* val 16) d))

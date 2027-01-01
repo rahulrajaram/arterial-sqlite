@@ -3128,15 +3128,16 @@ zero mutation."
 (defun %check-delete-hidden-table-ref (tname raw-alias where returning)
   "In PostgreSQL dialect, when DELETE declares an alias that hides the base
 table name, reject references to the hidden table name in WHERE or RETURNING
-(outside subqueries) with SQLSTATE 42P01."
+(outside subqueries) with SQLSTATE 42P01.  Uses case-sensitive STRING= so
+quoted aliases like AS \"T\" stay distinct from unquoted t."
   (when (and (postgres-dialect-p) raw-alias)
     (multiple-value-bind (schema base) (db-schema-qualifier tname)
       (declare (ignore schema))
-      (unless (string-equal raw-alias base)
+      (unless (string= raw-alias base)
         (flet ((check-table-ref (tbl-ref)
                  (when (and tbl-ref
-                            (or (string-equal tbl-ref base)
-                                (string-equal tbl-ref tname)))
+                            (or (string= tbl-ref base)
+                                (string= tbl-ref tname)))
                    (error 'sql-runtime-error :code "42P01"
                           :message (format nil "invalid reference to FROM-clause entry for table \"~A\""
                                            base)))))
