@@ -905,6 +905,23 @@ invalidate automatically.")
          (tbl (if simple-name-p
                   (gethash name (asql-db-tables db))
                   (or (find-table-for-query db name) (find-table db name)))))
+    (when (and (db-isolated-p db)
+               (asql-db-tx-active db)
+               tbl
+               (not (table-temp-p db tbl))
+               (or has-tt
+                   (let ((tv (asql-db-temp-views db)))
+                     (and tv (> (hash-table-count tv) 0)))))
+      (multiple-value-bind (cte-hit cte-names)
+          (%ctes-touch-temp-p db (asql.sql::stmt-insert-ctes stmt))
+        (when (or cte-hit
+                  (and (stmt-insert-query stmt)
+                       (%query-touches-temp-p db (stmt-insert-query stmt) cte-names))
+                  (some (lambda (row)
+                          (some (lambda (e) (%expr-touches-temp-p db e cte-names)) row))
+                        (stmt-insert-rows stmt)))
+          (error 'sql-runtime-error :code "0A000"
+                 :message "cannot execute INSERT referencing a temporary table against a permanent table in an isolated transaction"))))
     (let ((plan-valid-p nil))
       ;; Ultra-fast cached path for simple single-row $1..$N prepared INSERT.
       (when (and simple-name-p tbl
@@ -1973,6 +1990,23 @@ during tx-replay-into-shared regardless of later shadowing)."
         (scan expr))
       found)))
 
+(defun %ctes-touch-temp-p (db ctes &optional outer-ctes)
+  "Walk CTES in declaration order; return (values HIT-P ALL-CTE-NAMES).
+Each CTE query is checked with earlier CTE names (plus itself when recursive)
+so a CTE shadowing a temp table name is not misclassified, while a CTE whose
+own definition reads a temp table IS caught."
+  (let ((seen outer-ctes)
+        (hit nil))
+    (dolist (c ctes (values hit seen))
+      (let* ((nm (string-downcase (asql.sql::cte-def-name c)))
+             (qscope (if (asql.sql::cte-def-recursive c)
+                         (cons nm seen)
+                         seen)))
+        (when (and (not hit)
+                   (%query-touches-temp-p db (asql.sql::cte-def-query c) qscope))
+          (setq hit t))
+        (push nm seen)))))
+
 (defun %query-touches-temp-p (db query ctes)
   "T when SELECT / SETOP / WITH query AST node QUERY references a TEMP table or view."
   (when query
@@ -1991,16 +2025,8 @@ during tx-replay-into-shared regardless of later shadowing)."
        (or (%query-touches-temp-p db (stmt-setop-left query) ctes)
            (%query-touches-temp-p db (stmt-setop-right query) ctes)))
       ((stmt-with-p query)
-       (let ((inner ctes))
-         (or (some (lambda (c)
-                     (let* ((nm (string-downcase (asql.sql::cte-def-name c)))
-                            (qscope (if (asql.sql::cte-def-recursive c)
-                                        (cons nm inner)
-                                        inner))
-                            (hit (%query-touches-temp-p db (asql.sql::cte-def-query c) qscope)))
-                       (push nm inner)
-                       hit))
-                   (stmt-with-ctes query))
+       (multiple-value-bind (cte-hit inner) (%ctes-touch-temp-p db (stmt-with-ctes query) ctes)
+         (or cte-hit
              (%query-touches-temp-p db (stmt-with-query query) inner))))
       (t nil))))
 

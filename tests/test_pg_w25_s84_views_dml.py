@@ -498,6 +498,30 @@ class TestW25S84ViewsDML(unittest.TestCase):
   (%expect-err-code "0A000"
     (lambda ()
       (execute-sql sess "DELETE FROM perm WHERE id IN (SELECT id FROM src)")))
+  ;; UPDATE SET RHS subquery referencing temp src also fails loudly with 0A000.
+  (%expect-err-code "0A000"
+    (lambda ()
+      (execute-sql sess "UPDATE perm SET v = (SELECT id FROM src LIMIT 1)")))
+  ;; WITH CTE referencing temp src in DELETE / UPDATE / INSERT fails loudly with 0A000.
+  (%expect-err-code "0A000"
+    (lambda ()
+      (let* ((cte-q (first (asql.sql:parse-sql-all "SELECT id FROM src")))
+             (cte (asql.sql::make-cte-def :name "c" :columns nil :query cte-q :recursive nil))
+             (st (asql.sql::make-stmt-delete
+                  :table "perm"
+                  :ctes (list cte)
+                  :using (asql.sql::make-table-ref :name "c")
+                  :where (asql.sql::make-binary-expr
+                          :op :eq
+                          :left (asql.sql::make-col-expr :table "perm" :name "id")
+                          :right (asql.sql::make-col-expr :table "c" :name "id")))))
+        (exec-statement sess st nil))))
+  (%expect-err-code "0A000"
+    (lambda ()
+      (execute-sql sess "WITH c AS (SELECT id FROM src) UPDATE perm SET v = 88 WHERE id IN (SELECT id FROM c)")))
+  (%expect-err-code "0A000"
+    (lambda ()
+      (execute-sql sess "INSERT INTO perm (id, v) SELECT id, 99 FROM src")))
   ;; Both session and shared perm must still have all 3 untouched rows.
   (assert (equal (exec-result-rows (execute-sql sess "SELECT id, v FROM perm ORDER BY id"))
                  '((1 10) (2 20) (3 30))))

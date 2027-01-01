@@ -3554,10 +3554,15 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
         (when (and (db-isolated-p db)
                    (asql-db-tx-active db)
                    (not (table-temp-p db tbl)))
-          (let ((cte-names (mapcar (lambda (c) (string-downcase (asql.sql::cte-def-name c)))
-                                   (stmt-update-ctes stmt))))
-            (when (or (and (stmt-update-from stmt)
+          (multiple-value-bind (cte-hit cte-names)
+              (%ctes-touch-temp-p db (stmt-update-ctes stmt))
+            (when (or cte-hit
+                      (and (stmt-update-from stmt)
                            (%from-touches-temp-p db (stmt-update-from stmt) cte-names))
+                      (some (lambda (pair)
+                              (and (not (eq (cdr pair) :default))
+                                   (%expr-touches-temp-p db (cdr pair) cte-names)))
+                            (stmt-update-sets stmt))
                       (and (stmt-update-where stmt)
                            (%expr-touches-temp-p db (stmt-update-where stmt) cte-names)))
               (error 'sql-runtime-error :code "0A000"
@@ -4052,9 +4057,10 @@ Uses case-sensitive STRING= so quoted aliases like AS \"T\" stay distinct from u
         (when (and (db-isolated-p db)
                    (asql-db-tx-active db)
                    (not (table-temp-p db tbl)))
-          (let ((cte-names (mapcar (lambda (c) (string-downcase (asql.sql::cte-def-name c)))
-                                   (stmt-delete-ctes stmt))))
-            (when (or (and using (%from-touches-temp-p db using cte-names))
+          (multiple-value-bind (cte-hit cte-names)
+              (%ctes-touch-temp-p db (stmt-delete-ctes stmt))
+            (when (or cte-hit
+                      (and using (%from-touches-temp-p db using cte-names))
                       (and (stmt-delete-where stmt)
                            (%expr-touches-temp-p db (stmt-delete-where stmt) cte-names)))
               (error 'sql-runtime-error :code "0A000"
