@@ -31,17 +31,9 @@ KNOWN_DIVERGENCE_STEPS: dict[int, str] = {
     4: "POSITION(sub IN str) syntax rejected with 42601 (expected [['7', '0']])",
     5: "SUBSTRING(s FROM a FOR b) syntax rejected with 42601 (expected [['post', 'gresql']])",
     6: "TRIM([LEADING|TRAILING|BOTH] ch FROM s) rejected with 42601 (expected [['helloxx', 'xxhello', 'hello']])",
-    15: "CHAR_LENGTH() missing: 42883 no such function: char_length (expected [['5']])",
-    17: "CEIL/CEILING/FLOOR return float strings [['3.0', '-2.0', '2.0', '-3.0']] instead of [['3', '-2', '2', '-3']]",
-    18: "ROUND(2.6)/TRUNC(2.9) return float strings [['3.0', '2.57', '2.0']] instead of [['3', '2.57', '2']]",
-    19: "TRUNC(x, n) 2-arg form rejected with XX000 wrong number of arguments (expected [['2.56']])",
-    20: "POWER/SQRT/MOD return float strings [['1024.0', '9.0', '2.0', '-2.0']] instead of [['1024', '9', '2', '-2']]",
-    21: "DIV() missing: 42883 no such function: div (expected [['3', '-3']])",
     28: "= ANY (SELECT ...) rejected with 42601 (expected [['3', 'beta'], ['4', 'gamma']])",
     29: ">= ALL (SELECT ...) rejected with 42601 (expected [['2', 'beta'], ['3', 'beta']])",
     33: "STRING_AGG(col, sep ORDER BY col) aggregate ORDER BY rejected with 42601",
-    34: "BOOL_AND() missing: 42883 no such function: bool_and (expected [['1', 't'], ['2', 'f']])",
-    35: "BOOL_OR() missing: 42883 no such function: bool_or (expected [['1', 't'], ['2', 't']])",
     38: "CAST('12.50' AS NUMERIC) strips trailing zero: got '12.5' instead of '12.50'",
     42: "CAST(TRUE/FALSE AS TEXT) returns [['1', '0']] instead of [['true', 'false']]",
     51: "FOREIGN KEY violation not enforced on INSERT: got sqlstate=None instead of '23503'",
@@ -173,34 +165,22 @@ class TestPgWave4Diff(unittest.TestCase):
         # PG: [['helloxx', 'xxhello', 'hello']]; arterial: 42601 expected ")" (near "x")
         self._assert_step_matches(6)
 
-    @unittest.expectedFailure
     def test_char_length_function(self) -> None:
-        # PG: [['5']]; arterial: 42883 no such function: char_length
         self._assert_step_matches(15)
 
-    @unittest.expectedFailure
     def test_ceil_ceiling_floor_numeric_formatting(self) -> None:
-        # PG: [['3', '-2', '2', '-3']]; arterial: [['3.0', '-2.0', '2.0', '-3.0']]
         self._assert_step_matches(17)
 
-    @unittest.expectedFailure
     def test_round_trunc_numeric_formatting(self) -> None:
-        # PG: [['3', '2.57', '2']]; arterial: [['3.0', '2.57', '2.0']]
         self._assert_step_matches(18)
 
-    @unittest.expectedFailure
     def test_trunc_two_arg(self) -> None:
-        # PG: [['2.56']]; arterial: XX000 wrong number of arguments to function trunc()
         self._assert_step_matches(19)
 
-    @unittest.expectedFailure
     def test_power_sqrt_mod_numeric_formatting(self) -> None:
-        # PG: [['1024', '9', '2', '-2']]; arterial: [['1024.0', '9.0', '2.0', '-2.0']]
         self._assert_step_matches(20)
 
-    @unittest.expectedFailure
     def test_div_function(self) -> None:
-        # PG: [['3', '-3']]; arterial: 42883 no such function: div
         self._assert_step_matches(21)
 
     @unittest.expectedFailure
@@ -218,14 +198,10 @@ class TestPgWave4Diff(unittest.TestCase):
         # PG: [['1', 'alpha,beta,delta'], ['2', 'beta,gamma']]; arterial: 42601 expected ")" (near "order")
         self._assert_step_matches(33)
 
-    @unittest.expectedFailure
     def test_bool_and_aggregate(self) -> None:
-        # PG: [['1', 't'], ['2', 'f']]; arterial: 42883 no such function: bool_and
         self._assert_step_matches(34)
 
-    @unittest.expectedFailure
     def test_bool_or_aggregate(self) -> None:
-        # PG: [['1', 't'], ['2', 't']]; arterial: 42883 no such function: bool_or
         self._assert_step_matches(35)
 
     @unittest.expectedFailure

@@ -1509,7 +1509,10 @@ Returns (values handled-p mode) where MODE is :COPY-IN or NIL."
       (and (asql.sql:unary-expr-p e)
            (eq (asql.sql:unary-expr-op e) :not))
       (and (asql.sql:cast-expr-p e)
-           (pg-bool-type-name-p (asql.sql:cast-expr-type e)))))
+           (pg-bool-type-name-p (asql.sql:cast-expr-type e)))
+      (and (asql.sql:func-expr-p e)
+           (member (string-downcase (asql.sql:func-expr-name e))
+                   '("bool_and" "every" "bool_or") :test #'string=))))
 
 (defun pg-skip-ws-and-comments (sql i n)
   (loop while (< i n) do
