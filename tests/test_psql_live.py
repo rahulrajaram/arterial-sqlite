@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import select
 import shutil
 import subprocess
 import tempfile
@@ -53,7 +54,13 @@ class TestLivePsql(unittest.TestCase):
         )
         cls._port = None
         deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([cls._srv.stdout], [], [], remaining)
+            if not ready:
+                break
             line = cls._srv.stdout.readline()
             if not line:
                 break
@@ -64,12 +71,16 @@ class TestLivePsql(unittest.TestCase):
             cls._srv.terminate()
             shutil.rmtree(cls._tmp, ignore_errors=True)
             raise RuntimeError("arterial-sql server did not emit READY <port>")
-        cls._run_psql(
+        setup = cls._run_psql(
             "CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL); "
             "INSERT INTO items VALUES (1, 'widget'); "
             "CREATE VIEW item_names AS SELECT name FROM items; "
             "CREATE INDEX idx_items_name ON items (name);"
         )
+        if setup.returncode != 0:
+            cls._srv.terminate()
+            shutil.rmtree(cls._tmp, ignore_errors=True)
+            raise RuntimeError(f"schema setup failed (rc={setup.returncode}): {setup.stderr}")
 
     @classmethod
     def tearDownClass(cls) -> None:

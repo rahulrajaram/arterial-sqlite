@@ -1,0 +1,957 @@
+{
+  "schema_version": 1,
+  "pg_version": "PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+  "input_sha256": "b7beb8015dde13837e3d3ab1942fb47c761f87755c10cebb392eafde6c31f26b",
+  "steps": [
+    {
+      "sql": "CREATE TABLE w3_depts (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "INSERT INTO w3_depts (id, name) VALUES (1, 'eng'), (2, 'sales'), (3, 'empty')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 3"
+    },
+    {
+      "sql": "CREATE TABLE w3_emp (id INTEGER PRIMARY KEY, dept_id INTEGER, name TEXT NOT NULL, salary INTEGER)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "INSERT INTO w3_emp (id, dept_id, name, salary) VALUES (1, 1, 'alice', 100), (2, 1, 'bob', 120), (3, 1, 'carol', 120), (4, 2, 'dave', 80), (5, 2, 'eve', NULL), (6, NULL, 'frank', 90)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 6"
+    },
+    {
+      "sql": "CREATE TABLE w3_tree (id INTEGER PRIMARY KEY, parent_id INTEGER, label TEXT NOT NULL)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "INSERT INTO w3_tree (id, parent_id, label) VALUES (1, NULL, 'root'), (2, 1, 'child_a'), (3, 1, 'child_b'), (4, 2, 'grand_a1')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 4"
+    },
+    {
+      "sql": "CREATE TABLE w3_upsert (id INTEGER PRIMARY KEY, val TEXT NOT NULL, cnt INTEGER NOT NULL)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "INSERT INTO w3_upsert (id, val, cnt) VALUES (1, 'a', 10), (2, 'b', 20)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 2"
+    },
+    {
+      "sql": "CREATE TABLE w3_ret (id INTEGER PRIMARY KEY, tag TEXT, qty INTEGER)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "CREATE TABLE w3_pair (code TEXT NOT NULL)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "INSERT INTO w3_pair (code) VALUES ('x'), ('y')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 2"
+    },
+    {
+      "sql": "WITH high_earners AS (SELECT id, name, salary FROM w3_emp WHERE salary >= 100) SELECT name, salary FROM high_earners ORDER BY id",
+      "columns": [
+        "name",
+        "salary"
+      ],
+      "rows": [
+        [
+          "alice",
+          "100"
+        ],
+        [
+          "bob",
+          "120"
+        ],
+        [
+          "carol",
+          "120"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 3"
+    },
+    {
+      "sql": "WITH dept_totals AS (SELECT dept_id, SUM(salary) AS total FROM w3_emp WHERE dept_id IS NOT NULL GROUP BY dept_id) SELECT d.name, dt.total FROM w3_depts d INNER JOIN dept_totals dt ON d.id = dt.dept_id ORDER BY d.id",
+      "columns": [
+        "name",
+        "total"
+      ],
+      "rows": [
+        [
+          "eng",
+          "340"
+        ],
+        [
+          "sales",
+          "80"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 2"
+    },
+    {
+      "sql": "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 5) SELECT n FROM nums ORDER BY n",
+      "columns": [
+        "n"
+      ],
+      "rows": [
+        [
+          "1"
+        ],
+        [
+          "2"
+        ],
+        [
+          "3"
+        ],
+        [
+          "4"
+        ],
+        [
+          "5"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 5"
+    },
+    {
+      "sql": "WITH RECURSIVE tree_walk(id, label, depth) AS (SELECT id, label, 0 FROM w3_tree WHERE parent_id IS NULL UNION ALL SELECT t.id, t.label, tw.depth + 1 FROM w3_tree t INNER JOIN tree_walk tw ON t.parent_id = tw.id) SELECT id, label, depth FROM tree_walk ORDER BY id",
+      "columns": [
+        "id",
+        "label",
+        "depth"
+      ],
+      "rows": [
+        [
+          "1",
+          "root",
+          "0"
+        ],
+        [
+          "2",
+          "child_a",
+          "1"
+        ],
+        [
+          "3",
+          "child_b",
+          "1"
+        ],
+        [
+          "4",
+          "grand_a1",
+          "2"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 4"
+    },
+    {
+      "sql": "SELECT id, dept_id, salary, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM w3_emp ORDER BY id",
+      "columns": [
+        "id",
+        "dept_id",
+        "salary",
+        "rn"
+      ],
+      "rows": [
+        [
+          "1",
+          "1",
+          "100",
+          "1"
+        ],
+        [
+          "2",
+          "1",
+          "120",
+          "2"
+        ],
+        [
+          "3",
+          "1",
+          "120",
+          "3"
+        ],
+        [
+          "4",
+          "2",
+          "80",
+          "4"
+        ],
+        [
+          "5",
+          "2",
+          null,
+          "5"
+        ],
+        [
+          "6",
+          null,
+          "90",
+          "6"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 6"
+    },
+    {
+      "sql": "SELECT id, dept_id, salary, RANK() OVER (PARTITION BY dept_id ORDER BY salary DESC NULLS LAST) AS rnk FROM w3_emp WHERE dept_id IS NOT NULL ORDER BY dept_id, rnk, id",
+      "columns": [
+        "id",
+        "dept_id",
+        "salary",
+        "rnk"
+      ],
+      "rows": [
+        [
+          "2",
+          "1",
+          "120",
+          "1"
+        ],
+        [
+          "3",
+          "1",
+          "120",
+          "1"
+        ],
+        [
+          "1",
+          "1",
+          "100",
+          "3"
+        ],
+        [
+          "4",
+          "2",
+          "80",
+          "1"
+        ],
+        [
+          "5",
+          "2",
+          null,
+          "2"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 5"
+    },
+    {
+      "sql": "SELECT id, dept_id, salary, SUM(salary) OVER (PARTITION BY dept_id ORDER BY id) AS running_sum FROM w3_emp WHERE dept_id IS NOT NULL ORDER BY dept_id, id",
+      "columns": [
+        "id",
+        "dept_id",
+        "salary",
+        "running_sum"
+      ],
+      "rows": [
+        [
+          "1",
+          "1",
+          "100",
+          "100"
+        ],
+        [
+          "2",
+          "1",
+          "120",
+          "220"
+        ],
+        [
+          "3",
+          "1",
+          "120",
+          "340"
+        ],
+        [
+          "4",
+          "2",
+          "80",
+          "80"
+        ],
+        [
+          "5",
+          "2",
+          null,
+          "80"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 5"
+    },
+    {
+      "sql": "INSERT INTO w3_upsert (id, val, cnt) VALUES (1, 'ignored', 99), (3, 'c', 30) ON CONFLICT DO NOTHING",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 1"
+    },
+    {
+      "sql": "SELECT id, val, cnt FROM w3_upsert ORDER BY id",
+      "columns": [
+        "id",
+        "val",
+        "cnt"
+      ],
+      "rows": [
+        [
+          "1",
+          "a",
+          "10"
+        ],
+        [
+          "2",
+          "b",
+          "20"
+        ],
+        [
+          "3",
+          "c",
+          "30"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 3"
+    },
+    {
+      "sql": "INSERT INTO w3_upsert (id, val, cnt) VALUES (2, 'b_updated', 25), (4, 'd', 40) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, cnt = w3_upsert.cnt + EXCLUDED.cnt",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 2"
+    },
+    {
+      "sql": "SELECT id, val, cnt FROM w3_upsert ORDER BY id",
+      "columns": [
+        "id",
+        "val",
+        "cnt"
+      ],
+      "rows": [
+        [
+          "1",
+          "a",
+          "10"
+        ],
+        [
+          "2",
+          "b_updated",
+          "45"
+        ],
+        [
+          "3",
+          "c",
+          "30"
+        ],
+        [
+          "4",
+          "d",
+          "40"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 4"
+    },
+    {
+      "sql": "INSERT INTO w3_upsert (id, val, cnt) VALUES (1, 'dup', 0)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23505",
+      "tx_status": "I",
+      "error_message": "duplicate key value violates unique constraint \"w3_upsert_pkey\""
+    },
+    {
+      "sql": "INSERT INTO w3_upsert (id, val, cnt) VALUES (5, NULL, 1)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23502",
+      "tx_status": "I",
+      "error_message": "null value in column \"val\" of relation \"w3_upsert\" violates not-null constraint"
+    },
+    {
+      "sql": "SELECT e.name, d.name AS dept FROM w3_emp e INNER JOIN w3_depts d ON e.dept_id = d.id ORDER BY e.id",
+      "columns": [
+        "name",
+        "dept"
+      ],
+      "rows": [
+        [
+          "alice",
+          "eng"
+        ],
+        [
+          "bob",
+          "eng"
+        ],
+        [
+          "carol",
+          "eng"
+        ],
+        [
+          "dave",
+          "sales"
+        ],
+        [
+          "eve",
+          "sales"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 5"
+    },
+    {
+      "sql": "SELECT d.name, e.name AS emp FROM w3_depts d LEFT JOIN w3_emp e ON d.id = e.dept_id ORDER BY d.id, e.id NULLS LAST",
+      "columns": [
+        "name",
+        "emp"
+      ],
+      "rows": [
+        [
+          "eng",
+          "alice"
+        ],
+        [
+          "eng",
+          "bob"
+        ],
+        [
+          "eng",
+          "carol"
+        ],
+        [
+          "sales",
+          "dave"
+        ],
+        [
+          "sales",
+          "eve"
+        ],
+        [
+          "empty",
+          null
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 6"
+    },
+    {
+      "sql": "SELECT d.name, p.code FROM w3_depts d CROSS JOIN w3_pair p ORDER BY d.id, p.code",
+      "columns": [
+        "name",
+        "code"
+      ],
+      "rows": [
+        [
+          "eng",
+          "x"
+        ],
+        [
+          "eng",
+          "y"
+        ],
+        [
+          "sales",
+          "x"
+        ],
+        [
+          "sales",
+          "y"
+        ],
+        [
+          "empty",
+          "x"
+        ],
+        [
+          "empty",
+          "y"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 6"
+    },
+    {
+      "sql": "SELECT d.name FROM w3_depts d WHERE EXISTS (SELECT 1 FROM w3_emp e WHERE e.dept_id = d.id AND e.salary > 100) ORDER BY d.id",
+      "columns": [
+        "name"
+      ],
+      "rows": [
+        [
+          "eng"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT e.name, e.salary FROM w3_emp e WHERE e.salary > (SELECT AVG(e2.salary) FROM w3_emp e2 WHERE e2.dept_id = e.dept_id) ORDER BY e.id",
+      "columns": [
+        "name",
+        "salary"
+      ],
+      "rows": [
+        [
+          "bob",
+          "120"
+        ],
+        [
+          "carol",
+          "120"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 2"
+    },
+    {
+      "sql": "INSERT INTO w3_ret (id, tag, qty) VALUES (1, 'alpha', 5), (2, 'beta', 10) RETURNING id, tag, qty",
+      "columns": [
+        "id",
+        "tag",
+        "qty"
+      ],
+      "rows": [
+        [
+          "1",
+          "alpha",
+          "5"
+        ],
+        [
+          "2",
+          "beta",
+          "10"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 2"
+    },
+    {
+      "sql": "UPDATE w3_ret SET qty = qty + 3 WHERE id = 1 RETURNING id, tag, qty",
+      "columns": [
+        "id",
+        "tag",
+        "qty"
+      ],
+      "rows": [
+        [
+          "1",
+          "alpha",
+          "8"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "UPDATE 1"
+    },
+    {
+      "sql": "DELETE FROM w3_ret WHERE id = 2 RETURNING id, tag",
+      "columns": [
+        "id",
+        "tag"
+      ],
+      "rows": [
+        [
+          "2",
+          "beta"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "DELETE 1"
+    },
+    {
+      "sql": "SELECT id, tag, qty FROM w3_ret ORDER BY id",
+      "columns": [
+        "id",
+        "tag",
+        "qty"
+      ],
+      "rows": [
+        [
+          "1",
+          "alpha",
+          "8"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT TRUE",
+      "columns": [
+        "?column?"
+      ],
+      "rows": [
+        [
+          "t"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT FALSE",
+      "columns": [
+        "?column?"
+      ],
+      "rows": [
+        [
+          "f"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT NULL",
+      "columns": [
+        "?column?"
+      ],
+      "rows": [
+        [
+          null
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT TRUE AND FALSE AS a, TRUE OR FALSE AS o, NOT FALSE AS n",
+      "columns": [
+        "a",
+        "o",
+        "n"
+      ],
+      "rows": [
+        [
+          "f",
+          "t",
+          "t"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT 1 = 1 AS eq, 1 <> 2 AS neq, NULL = 1 AS neq_null",
+      "columns": [
+        "eq",
+        "neq",
+        "neq_null"
+      ],
+      "rows": [
+        [
+          "t",
+          "t",
+          null
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT COALESCE(NULL, NULL, 'fallback') AS c1, COALESCE(NULL, 7, 9) AS c2",
+      "columns": [
+        "c1",
+        "c2"
+      ],
+      "rows": [
+        [
+          "fallback",
+          "7"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT NULLIF(10, 10) AS n1, NULLIF(10, 20) AS n2",
+      "columns": [
+        "n1",
+        "n2"
+      ],
+      "rows": [
+        [
+          null,
+          "10"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT name, CASE WHEN salary >= 120 THEN 'high' WHEN salary >= 90 THEN 'mid' WHEN salary IS NULL THEN 'unknown' ELSE 'low' END AS tier FROM w3_emp ORDER BY id",
+      "columns": [
+        "name",
+        "tier"
+      ],
+      "rows": [
+        [
+          "alice",
+          "mid"
+        ],
+        [
+          "bob",
+          "high"
+        ],
+        [
+          "carol",
+          "high"
+        ],
+        [
+          "dave",
+          "low"
+        ],
+        [
+          "eve",
+          "unknown"
+        ],
+        [
+          "frank",
+          "mid"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 6"
+    },
+    {
+      "sql": "SELECT GREATEST(3, 1, 9, 2) AS g, LEAST(3, 1, 9, 2) AS l",
+      "columns": [
+        "g",
+        "l"
+      ],
+      "rows": [
+        [
+          "9",
+          "1"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT GREATEST('a', 'c', 'b') AS gs, LEAST('a', 'c', 'b') AS ls",
+      "columns": [
+        "gs",
+        "ls"
+      ],
+      "rows": [
+        [
+          "c",
+          "a"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT dept_id, COUNT(*) AS cnt, SUM(salary) AS total FROM w3_emp GROUP BY dept_id HAVING COUNT(*) >= 1 ORDER BY total DESC NULLS FIRST, dept_id NULLS LAST",
+      "columns": [
+        "dept_id",
+        "cnt",
+        "total"
+      ],
+      "rows": [
+        [
+          "1",
+          "3",
+          "340"
+        ],
+        [
+          null,
+          "1",
+          "90"
+        ],
+        [
+          "2",
+          "2",
+          "80"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 3"
+    },
+    {
+      "sql": "SELECT dept_id, COUNT(*) AS cnt, SUM(salary) AS total FROM w3_emp GROUP BY dept_id HAVING COUNT(*) >= 2 ORDER BY dept_id NULLS LAST",
+      "columns": [
+        "dept_id",
+        "cnt",
+        "total"
+      ],
+      "rows": [
+        [
+          "1",
+          "3",
+          "340"
+        ],
+        [
+          "2",
+          "2",
+          "80"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 2"
+    },
+    {
+      "sql": "SELECT id, name, salary FROM w3_emp ORDER BY salary ASC NULLS FIRST, id ASC",
+      "columns": [
+        "id",
+        "name",
+        "salary"
+      ],
+      "rows": [
+        [
+          "5",
+          "eve",
+          null
+        ],
+        [
+          "4",
+          "dave",
+          "80"
+        ],
+        [
+          "6",
+          "frank",
+          "90"
+        ],
+        [
+          "1",
+          "alice",
+          "100"
+        ],
+        [
+          "2",
+          "bob",
+          "120"
+        ],
+        [
+          "3",
+          "carol",
+          "120"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 6"
+    },
+    {
+      "sql": "SELECT id, name, salary FROM w3_emp ORDER BY salary DESC NULLS LAST, id ASC",
+      "columns": [
+        "id",
+        "name",
+        "salary"
+      ],
+      "rows": [
+        [
+          "2",
+          "bob",
+          "120"
+        ],
+        [
+          "3",
+          "carol",
+          "120"
+        ],
+        [
+          "1",
+          "alice",
+          "100"
+        ],
+        [
+          "6",
+          "frank",
+          "90"
+        ],
+        [
+          "4",
+          "dave",
+          "80"
+        ],
+        [
+          "5",
+          "eve",
+          null
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 6"
+    }
+  ]
+}
