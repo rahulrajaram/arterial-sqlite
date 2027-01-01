@@ -7,7 +7,22 @@
             mvcc-snapshot-read-lsn
             mvcc-snapshot-read-mark
             mvcc-begin-snapshot
-            mvcc-end-snapshot)))
+            mvcc-end-snapshot
+            ssi-tracker
+            make-ssi-tracker
+            ssi-tracker-commit-seq
+            ssi-tracker-capacity
+            ssi-tracker-count
+            ssi-tx
+            make-ssi-tx
+            ssi-tx-start-seq
+            ssi-tx-read-keys
+            ssi-tx-write-keys
+            ssi-tx-snapshot
+            ssi-begin-tx
+            ssi-record-read
+            ssi-record-write
+            ssi-validate-and-commit)))
 ;;; Transaction manager, savepoints, and redo/undo coordination (M3).
 ;;;
 ;;; The manager owns the WAL transaction id, the page undo log and the savepoint
@@ -85,6 +100,97 @@
       (setf (mvcc-snapshot-read-mark snap) nil)
       (when wal
         (wal-release-read-mark wal mark)))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Opt-in single-node Serializable MVCC conflict detector (SSI / 40001)
+;;;; ---------------------------------------------------------------------------
+
+(defstruct (ssi-tracker (:constructor %make-ssi-tracker))
+  "Bounded ring of recent committed (commit-seq . write-keys) entries for
+CockroachDB-style optimistic Serializable conflict detection (SQLSTATE 40001)."
+  (commit-seq 0 :type integer)
+  (capacity 256 :type fixnum)
+  (ring nil)
+  (head 0 :type fixnum)
+  (count 0 :type fixnum))
+
+(defun make-ssi-tracker (&key (capacity 256))
+  "Create a bounded single-node serializable conflict detector."
+  (let ((cap (max 1 capacity)))
+    (%make-ssi-tracker :commit-seq 0
+                       :capacity cap
+                       :ring (make-array cap :initial-element nil)
+                       :head 0
+                       :count 0)))
+
+(defstruct ssi-tx
+  "Per-transaction read/write key sets paired with an optional MVCC snapshot."
+  (start-seq 0 :type integer)
+  (read-keys nil)
+  (write-keys nil)
+  (snapshot nil))
+
+(defun ssi-begin-tx (tracker &optional snapshot)
+  "Begin a serializable transaction tracked by TRACKER, capturing commit-seq."
+  (when (null tracker)
+    (return-from ssi-begin-tx nil))
+  (make-ssi-tx :start-seq (ssi-tracker-commit-seq tracker)
+               :read-keys nil
+               :write-keys nil
+               :snapshot snapshot))
+
+(defun ssi-record-read (tx key)
+  "Record that TX read KEY (compared with EQUAL). Returns KEY."
+  (when (and tx (not (member key (ssi-tx-read-keys tx) :test #'equal)))
+    (push key (ssi-tx-read-keys tx)))
+  key)
+
+(defun ssi-record-write (tx key)
+  "Record that TX wrote KEY (compared with EQUAL). Returns KEY."
+  (when (and tx (not (member key (ssi-tx-write-keys tx) :test #'equal)))
+    (push key (ssi-tx-write-keys tx)))
+  key)
+
+(defun %ssi-sets-overlap-p (a b)
+  "Return T if lists A and B share any element under EQUAL."
+  (dolist (k a nil)
+    (when (member k b :test #'equal)
+      (return t))))
+
+(defun ssi-validate-and-commit (tracker tx &key (strict t))
+  "Validate TX against all committed write-sets in TRACKER with commit-seq > start-seq.
+Signals SQL-RUNTIME-ERROR with SQLSTATE 40001 on rw-conflict or ww-conflict.
+When STRICT is NIL, read-only transactions skip the rw-conflict check.
+Otherwise records (new-seq . write-keys) in the bounded ring (for writing txs)
+and returns the new commit-seq."
+  (when (or (null tracker) (null tx))
+    (return-from ssi-validate-and-commit nil))
+  (let* ((start-seq (ssi-tx-start-seq tx))
+         (rkeys (ssi-tx-read-keys tx))
+         (wkeys (ssi-tx-write-keys tx))
+         (ring (ssi-tracker-ring tracker))
+         (count (ssi-tracker-count tracker))
+         (check-rw (and rkeys (or strict wkeys))))
+    (when (or check-rw wkeys)
+      (dotimes (i count)
+        (let ((entry (aref ring i)))
+          (when (and entry (> (car entry) start-seq))
+            (let ((committed-writes (cdr entry)))
+              (when (or (and check-rw (%ssi-sets-overlap-p rkeys committed-writes))
+                        (and wkeys (%ssi-sets-overlap-p wkeys committed-writes)))
+                (error 'sql-runtime-error
+                       :code "40001"
+                       :message "could not serialize access due to concurrent update")))))))
+    (if wkeys
+        (let* ((new-seq (incf (ssi-tracker-commit-seq tracker)))
+               (cap (ssi-tracker-capacity tracker))
+               (head (ssi-tracker-head tracker)))
+          (setf (aref ring head) (cons new-seq (copy-list wkeys))
+                (ssi-tracker-head tracker) (rem (1+ head) cap))
+          (when (< count cap)
+            (setf (ssi-tracker-count tracker) (1+ count)))
+          new-seq)
+        (ssi-tracker-commit-seq tracker))))
 
 (defun current-tx-id (tm)
   "The open transaction's id, or NIL."
