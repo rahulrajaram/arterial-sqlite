@@ -41,7 +41,7 @@
 (defstruct cast-expr arg type)
 (defstruct between-expr arg low high not-p)
 (defstruct in-expr arg items query not-p)
-(defstruct like-expr arg pattern escape not-p glob-p)
+(defstruct like-expr arg pattern escape not-p glob-p (ilike-p nil))
 ;; `left MATCH right': the FTS5 full-text match operator.  LEFT names a virtual
 ;; table or one of its columns, RIGHT is the FTS5 query text expression.
 (defstruct match-expr left right)
@@ -119,7 +119,8 @@
 
 (defstruct stmt-select
   distinct columns from where group-by having order-by limit offset
-  (windows nil))
+  (windows nil)
+  (distinct-on nil))
 
 ;; A compound SELECT: OP is :union, :union-all, :intersect or :except; LEFT and
 ;; RIGHT are SELECT statements (simple or compound).  ORDER-BY / LIMIT / OFFSET
@@ -256,6 +257,8 @@
             window-spec-base-name
             window-spec-paren-p
             stmt-select-windows
+            stmt-select-distinct-on
+            like-expr-ilike-p
             row-expr make-row-expr row-expr-p row-expr-items
             fk-def-on-update
             col-def-pk-desc
