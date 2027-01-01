@@ -2322,10 +2322,11 @@ aliases (for NATURAL JOIN column matching)."
 (defun %pg-unwrap-col-alias-subquery (q)
   "If Q is the parser sentinel wrapping a derived-table column alias list,
 return (values INNER-QUERY COL-ALIASES T); otherwise (values Q NIL NIL)."
-  (if (and (stmt-with-p q)
+  (if (and (postgres-dialect-p)
+           (stmt-with-p q)
            (= (length (stmt-with-ctes q)) 1)
-           (string= (cte-def-name (first (stmt-with-ctes q)))
-                    "__asql_pg_col_aliases__"))
+           (eq (asql.sql::cte-def-query (first (stmt-with-ctes q)))
+               asql.sql::*pg-col-alias-sentinel-query*))
       (values (stmt-with-query q)
               (cte-def-columns (first (stmt-with-ctes q)))
               t)
@@ -2339,9 +2340,11 @@ return (values INNER-QUERY COL-ALIASES T); otherwise (values Q NIL NIL)."
       (error 'sql-runtime-error :code "42P10"
              :message (format nil "table ~S has ~D columns available but ~D columns specified"
                               alias ncols ncal)))
-    (let ((out (vec-copy cols)))
-      (dotimes (i ncal out)
-        (setf (aref out i) (nth i col-aliases))))))
+    (let ((out (vec-copy cols))
+          (i 0))
+      (dolist (ca col-aliases out)
+        (setf (aref out i) ca)
+        (incf i)))))
 
 (defun build-from (ref db params outers)
   (cond

@@ -1971,65 +1971,77 @@ Falls back to SORT-RECORDS otherwise."
      (let ((v (aref r flat-ci)))
        (unless (sql-null-p v)
          (let ((sf (and pg-p (pg-special-float-kind v))))
-           (if sf
-               (progn
-                 (setf (fused-agg-slot-special st)
-                       (pg-special-float-add-kind (fused-agg-slot-special st) sf))
-                 (setf (fused-agg-slot-dec-ok st) nil)
-                 (setf (fused-agg-slot-cnt st) (1+ (fused-agg-slot-cnt st))))
-               (let ((nv (if (or (integerp v) (floatp v)) v (sql-to-number v)))
-                     (total (fused-agg-slot-total st)))
-                 (cond
-                   ((integerp nv)
-                    (when (and pg-p (fused-agg-slot-dec-ok st) (fused-agg-slot-dec-init st))
-                      (multiple-value-bind (nm ns)
-                          (%pg-dec-add-fast (fused-agg-slot-dec-m st)
-                                            (fused-agg-slot-dec-s st) nv 0)
-                        (setf (fused-agg-slot-dec-m st) nm
-                              (fused-agg-slot-dec-s st) ns)))
-                    (cond
-                      ((sql-null-p total)
-                       (setf (fused-agg-slot-total st) nv))
-                      ((and (not (fused-agg-slot-overflow st))
-                            (not (fused-agg-slot-approx st))
-                            (integerp total))
-                       (let ((s (+ total nv)))
-                         (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
-                             (setf (fused-agg-slot-total st) s)
-                             (setf (fused-agg-slot-overflow st) t
-                                   (fused-agg-slot-total st) (float s 1.0d0)))))
-                      (t
-                       (setf (fused-agg-slot-total st) (+ (sql-to-float total) (float nv 1.0d0))))))
-                   (t
-                    (when (and pg-p (fused-agg-slot-dec-ok st))
-                      (unless (fused-agg-slot-dec-init st)
-                        (setf (fused-agg-slot-dec-init st) t)
-                        (cond
-                          ((sql-null-p total)
-                           (setf (fused-agg-slot-dec-m st) 0
-                                 (fused-agg-slot-dec-s st) 0))
-                          ((and (integerp total) (not (fused-agg-slot-approx st)))
-                           (setf (fused-agg-slot-dec-m st) total
-                                 (fused-agg-slot-dec-s st) 0))
-                          (t
-                           (setf (fused-agg-slot-dec-ok st) nil))))
-                      (when (fused-agg-slot-dec-ok st)
-                        (if (and (floatp nv) (zerop nv))
-                            nil
-                            (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast nv)
-                              (if mn
-                                  (multiple-value-bind (nm ns)
-                                      (%pg-dec-add-fast (fused-agg-slot-dec-m st)
-                                                        (fused-agg-slot-dec-s st) mn sn)
-                                    (setf (fused-agg-slot-dec-m st) nm
-                                          (fused-agg-slot-dec-s st) ns))
-                                  (setf (fused-agg-slot-dec-ok st) nil))))))
-                    (setf (fused-agg-slot-approx st) t)
-                    (setf (fused-agg-slot-total st)
-                          (if (sql-null-p total)
-                              (sql-to-float nv)
-                              (+ (sql-to-float total) (sql-to-float nv))))))
-                 (setf (fused-agg-slot-cnt st) (1+ (fused-agg-slot-cnt st)))))))))))
+           (cond
+             (sf
+              (setf (fused-agg-slot-special st)
+                    (pg-special-float-add-kind (fused-agg-slot-special st) sf))
+              (setf (fused-agg-slot-dec-ok st) nil)
+              (setf (fused-agg-slot-cnt st) (1+ (fused-agg-slot-cnt st))))
+             ((fused-agg-slot-special st)
+              ;; Special float already established: validate numeric syntax if string,
+              ;; but skip finite accumulator arithmetic so large finite values cannot overflow.
+              (unless (or (integerp v) (floatp v)) (sql-to-number v))
+              (setf (fused-agg-slot-cnt st) (1+ (fused-agg-slot-cnt st))))
+             (t
+              (let ((nv (if (or (integerp v) (floatp v)) v (sql-to-number v)))
+                    (total (fused-agg-slot-total st)))
+                (cond
+                  ((integerp nv)
+                   (when (and pg-p (fused-agg-slot-dec-ok st) (fused-agg-slot-dec-init st))
+                     (multiple-value-bind (nm ns)
+                         (%pg-dec-add-fast (fused-agg-slot-dec-m st)
+                                           (fused-agg-slot-dec-s st) nv 0)
+                       (setf (fused-agg-slot-dec-m st) nm
+                             (fused-agg-slot-dec-s st) ns)))
+                   (cond
+                     ((sql-null-p total)
+                      (setf (fused-agg-slot-total st) nv))
+                     ((and (not (fused-agg-slot-overflow st))
+                           (not (fused-agg-slot-approx st))
+                           (integerp total))
+                      (let ((s (+ total nv)))
+                        (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
+                            (setf (fused-agg-slot-total st) s)
+                            (progn
+                              (when (and pg-p (fused-agg-slot-dec-ok st)
+                                         (not (fused-agg-slot-dec-init st)))
+                                (setf (fused-agg-slot-dec-init st) t
+                                      (fused-agg-slot-dec-m st) s
+                                      (fused-agg-slot-dec-s st) 0))
+                              (setf (fused-agg-slot-overflow st) t
+                                    (fused-agg-slot-total st) (float s 1.0d0))))))
+                     (t
+                      (setf (fused-agg-slot-total st) (+ (sql-to-float total) (float nv 1.0d0))))))
+                  (t
+                   (when (and pg-p (fused-agg-slot-dec-ok st))
+                     (unless (fused-agg-slot-dec-init st)
+                       (setf (fused-agg-slot-dec-init st) t)
+                       (cond
+                         ((sql-null-p total)
+                          (setf (fused-agg-slot-dec-m st) 0
+                                (fused-agg-slot-dec-s st) 0))
+                         ((and (integerp total) (not (fused-agg-slot-approx st)))
+                          (setf (fused-agg-slot-dec-m st) total
+                                (fused-agg-slot-dec-s st) 0))
+                         (t
+                          (setf (fused-agg-slot-dec-ok st) nil))))
+                     (when (fused-agg-slot-dec-ok st)
+                       (if (and (floatp nv) (zerop nv))
+                           nil
+                           (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast nv)
+                             (if mn
+                                 (multiple-value-bind (nm ns)
+                                     (%pg-dec-add-fast (fused-agg-slot-dec-m st)
+                                                       (fused-agg-slot-dec-s st) mn sn)
+                                   (setf (fused-agg-slot-dec-m st) nm
+                                         (fused-agg-slot-dec-s st) ns))
+                                 (setf (fused-agg-slot-dec-ok st) nil))))))
+                   (setf (fused-agg-slot-approx st) t)
+                   (setf (fused-agg-slot-total st)
+                         (if (sql-null-p total)
+                             (sql-to-float nv)
+                             (+ (sql-to-float total) (sql-to-float nv))))))
+                (setf (fused-agg-slot-cnt st) (1+ (fused-agg-slot-cnt st))))))))))))
 
 (defun %fused-gb-finalize-slot (st kind)
   (let ((cnt (fused-agg-slot-cnt st)))
@@ -2499,67 +2511,77 @@ Otherwise returns (values :flat flat-ci gi ci). Returns NIL values if missing/am
                  (setf (fgbc-slot-best st) val)))))))
     (t ; :sum / :avg / :total
      (unless (eq val :sql-null)
-       (let ((sf (and pg-p (stringp val) (pg-special-float-kind val))))
-         (if sf
-             (progn
-               (setf (fgbc-slot-special st)
-                     (pg-special-float-add-kind (fgbc-slot-special st) sf))
-               (setf (fgbc-slot-dec-ok st) nil)
-               (setf (fgbc-slot-cnt st) (1+ (fgbc-slot-cnt st))))
-             (let ((n (if (or (integerp val) (floatp val)) val (sql-to-number val)))
-                   (total (fgbc-slot-total st)))
-               (cond
-                 ((integerp n)
-                  (when (and pg-p (fgbc-slot-dec-ok st) (fgbc-slot-dec-init st))
-                    (multiple-value-bind (nm ns)
-                        (%pg-dec-add-fast (fgbc-slot-dec-m st) (fgbc-slot-dec-s st) n 0)
-                      (setf (fgbc-slot-dec-m st) nm
-                            (fgbc-slot-dec-s st) ns)))
-                  (cond
-                    ((eq total :sql-null)
-                     (setf (fgbc-slot-total st) n))
-                    ((and (not (fgbc-slot-overflow st))
-                          (not (fgbc-slot-approx st))
-                          (integerp total))
-                     (let ((s (+ total n)))
-                       (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
-                           (setf (fgbc-slot-total st) s)
-                           (setf (fgbc-slot-overflow st) t
-                                 (fgbc-slot-total st) (float s 1.0d0)))))
-                    (t
-                     (setf (fgbc-slot-total st)
-                           (+ (sql-to-float total) (float n 1.0d0))))))
-                 (t
-                  (when (and pg-p (fgbc-slot-dec-ok st))
-                    (unless (fgbc-slot-dec-init st)
-                      (setf (fgbc-slot-dec-init st) t)
-                      (cond
-                        ((eq total :sql-null)
-                         (setf (fgbc-slot-dec-m st) 0
-                               (fgbc-slot-dec-s st) 0))
-                        ((and (integerp total) (not (fgbc-slot-approx st)))
-                         (setf (fgbc-slot-dec-m st) total
-                               (fgbc-slot-dec-s st) 0))
-                        (t
-                         (setf (fgbc-slot-dec-ok st) nil))))
-                    (when (and (fgbc-slot-dec-ok st)
-                               (not (and (floatp n) (zerop n))))
-                      (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast n)
-                        (if mn
-                            (multiple-value-bind (nm ns)
-                                (%pg-dec-add-fast (fgbc-slot-dec-m st)
-                                                  (fgbc-slot-dec-s st) mn sn)
-                              (setf (fgbc-slot-dec-m st) nm
-                                    (fgbc-slot-dec-s st) ns))
-                            (setf (fgbc-slot-dec-ok st) nil)))))
-                  (setf (fgbc-slot-approx st) t)
-                  (setf (fgbc-slot-total st)
-                        (cond
-                          ((and (floatp n) (zerop n))
-                           (if (eq total :sql-null) 0.0d0 (sql-to-float total)))
-                          ((eq total :sql-null) (sql-to-float n))
-                          (t (+ (sql-to-float total) (sql-to-float n)))))))
-               (setf (fgbc-slot-cnt st) (1+ (fgbc-slot-cnt st))))))))))
+       (let ((sf (and pg-p (pg-special-float-kind val))))
+         (cond
+           (sf
+            (setf (fgbc-slot-special st)
+                  (pg-special-float-add-kind (fgbc-slot-special st) sf))
+            (setf (fgbc-slot-dec-ok st) nil)
+            (setf (fgbc-slot-cnt st) (1+ (fgbc-slot-cnt st))))
+           ((fgbc-slot-special st)
+            (unless (or (integerp val) (floatp val)) (sql-to-number val))
+            (setf (fgbc-slot-cnt st) (1+ (fgbc-slot-cnt st))))
+           (t
+            (let ((n (if (or (integerp val) (floatp val)) val (sql-to-number val)))
+                  (total (fgbc-slot-total st)))
+              (cond
+                ((integerp n)
+                 (when (and pg-p (fgbc-slot-dec-ok st) (fgbc-slot-dec-init st))
+                   (multiple-value-bind (nm ns)
+                       (%pg-dec-add-fast (fgbc-slot-dec-m st) (fgbc-slot-dec-s st) n 0)
+                     (setf (fgbc-slot-dec-m st) nm
+                           (fgbc-slot-dec-s st) ns)))
+                 (cond
+                   ((eq total :sql-null)
+                    (setf (fgbc-slot-total st) n))
+                   ((and (not (fgbc-slot-overflow st))
+                         (not (fgbc-slot-approx st))
+                         (integerp total))
+                    (let ((s (+ total n)))
+                      (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
+                          (setf (fgbc-slot-total st) s)
+                          (progn
+                            (when (and pg-p (fgbc-slot-dec-ok st)
+                                       (not (fgbc-slot-dec-init st)))
+                              (setf (fgbc-slot-dec-init st) t
+                                    (fgbc-slot-dec-m st) s
+                                    (fgbc-slot-dec-s st) 0))
+                            (setf (fgbc-slot-overflow st) t
+                                  (fgbc-slot-total st) (float s 1.0d0))))))
+                   (t
+                    (setf (fgbc-slot-total st)
+                          (+ (sql-to-float total) (float n 1.0d0))))))
+                (t
+                 (when (and pg-p (fgbc-slot-dec-ok st))
+                   (unless (fgbc-slot-dec-init st)
+                     (setf (fgbc-slot-dec-init st) t)
+                     (cond
+                       ((eq total :sql-null)
+                        (setf (fgbc-slot-dec-m st) 0
+                              (fgbc-slot-dec-s st) 0))
+                       ((and (integerp total) (not (fgbc-slot-approx st)))
+                        (setf (fgbc-slot-dec-m st) total
+                              (fgbc-slot-dec-s st) 0))
+                       (t
+                        (setf (fgbc-slot-dec-ok st) nil))))
+                   (when (and (fgbc-slot-dec-ok st)
+                              (not (and (floatp n) (zerop n))))
+                     (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast n)
+                       (if mn
+                           (multiple-value-bind (nm ns)
+                               (%pg-dec-add-fast (fgbc-slot-dec-m st)
+                                                 (fgbc-slot-dec-s st) mn sn)
+                             (setf (fgbc-slot-dec-m st) nm
+                                   (fgbc-slot-dec-s st) ns))
+                           (setf (fgbc-slot-dec-ok st) nil)))))
+                 (setf (fgbc-slot-approx st) t)
+                 (setf (fgbc-slot-total st)
+                       (cond
+                         ((and (floatp n) (zerop n))
+                          (if (eq total :sql-null) 0.0d0 (sql-to-float total)))
+                         ((eq total :sql-null) (sql-to-float n))
+                         (t (+ (sql-to-float total) (sql-to-float n)))))))
+              (setf (fgbc-slot-cnt st) (1+ (fgbc-slot-cnt st)))))))))))
 
 (defun %fgbc-finalize-slot (st kind)
   (let ((cnt (fgbc-slot-cnt st)))
@@ -2603,6 +2625,9 @@ Otherwise returns (values :flat flat-ci gi ci). Returns NIL values if missing/am
 
 (defun %fgbc-sum-add-int (st n pg-p)
   "Fast exact integer addition into FGBC-SLOT ST (for SUM/AVG/TOTAL)."
+  (when (fgbc-slot-special st)
+    (setf (fgbc-slot-cnt st) (1+ (fgbc-slot-cnt st)))
+    (return-from %fgbc-sum-add-int))
   (let ((total (fgbc-slot-total st)))
     (if (zerop n)
         (when (eq total :sql-null)
@@ -2622,8 +2647,14 @@ Otherwise returns (values :flat flat-ci gi ci). Returns NIL values if missing/am
              (let ((s (+ total n)))
                (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
                    (setf (fgbc-slot-total st) s)
-                   (setf (fgbc-slot-overflow st) t
-                         (fgbc-slot-total st) (float s 1.0d0)))))
+                   (progn
+                     (when (and pg-p (fgbc-slot-dec-ok st)
+                                (not (fgbc-slot-dec-init st)))
+                       (setf (fgbc-slot-dec-init st) t
+                             (fgbc-slot-dec-m st) s
+                             (fgbc-slot-dec-s st) 0))
+                     (setf (fgbc-slot-overflow st) t
+                           (fgbc-slot-total st) (float s 1.0d0))))))
             (t
              (setf (fgbc-slot-total st)
                    (+ (sql-to-float total) (float n 1.0d0)))))))
@@ -2631,6 +2662,9 @@ Otherwise returns (values :flat flat-ci gi ci). Returns NIL values if missing/am
 
 (defun %fgbc-sum-add-zero-float (st pg-p)
   "Fast exact addition of 0.0d0 into FGBC-SLOT ST (for SUM/AVG/TOTAL)."
+  (when (fgbc-slot-special st)
+    (setf (fgbc-slot-cnt st) (1+ (fgbc-slot-cnt st)))
+    (return-from %fgbc-sum-add-zero-float))
   (unless (and (fgbc-slot-approx st) (or (not pg-p) (fgbc-slot-dec-init st)))
     (let ((total (fgbc-slot-total st)))
       (when (and pg-p (fgbc-slot-dec-ok st) (not (fgbc-slot-dec-init st)))
@@ -2872,6 +2906,22 @@ Otherwise returns (values :flat flat-ci gi ci). Returns NIL values if missing/am
               (setq coll (expr-collation-name arg db groups)))))
         (make-fgbc-agg-plan :kind kind :filter-spec fspec :val-spec vspec :coll coll)))))
 
+(defun %fgbc-proj-spec-grouped-p (sp gsides gcis ngby)
+  "True when every :COL reference inside projection spec SP is a GROUP BY key."
+  (let ((kind (first sp)))
+    (case kind
+      (:col
+       (let ((side (second sp))
+             (ci (third sp)))
+         (dotimes (i ngby nil)
+           (when (and (eq (aref gsides i) side)
+                      (= (aref gcis i) ci))
+             (return t)))))
+      (:coalesce
+       (every (lambda (sub) (%fgbc-proj-spec-grouped-p sub gsides gcis ngby))
+              (second sp)))
+      (t t))))
+
 (defun %fgbc-compile-proj-item (expr groups offs split-p db add-agg-fn)
   "Compile one projection expression into a compact spec:
   (:col side ci gi orig-ci)
@@ -2942,7 +2992,8 @@ or :BAIL."
           ((and (lit-expr-p e) (integerp (lit-expr-value e)))
            (let ((n (lit-expr-value e)))
              (when (or (< n 1) (> n ncols))
-               (error 'sql-runtime-error :code "42601"
+               (error 'sql-runtime-error
+                      :code (if (postgres-dialect-p) "42P10" "42601")
                       :message (format nil "ORDER BY term out of range: ~D" n)))
              (setq pos (1- n))))
           ((and (col-expr-p e) (null (col-expr-table e)))
@@ -3054,7 +3105,8 @@ Plan vector slots:
               (when (star-expr-p pe)
                 (return-from %fgbc-compile-plan nil))
               (let ((sp (%fgbc-compile-proj-item pe groups offs split-p db #'add-agg)))
-                (when (eq sp :bail)
+                (when (or (eq sp :bail)
+                          (not (%fgbc-proj-spec-grouped-p sp gsides gcis ngby)))
                   (return-from %fgbc-compile-plan nil))
                 (setf (aref outnames pidx) nm
                       (aref proj-exprs pidx) pe
@@ -3163,8 +3215,9 @@ where both columns have BINARY collation and compatible affinities, else NIL."
               (aff2 (expr-affinity e2 db groups)))
           (unless (and (string-equal coll1 "BINARY")
                        (string-equal coll2 "BINARY")
-                       (or (and (eq aff1 :text) (eq aff2 :text))
-                           (and (not (eq aff1 :text)) (not (eq aff2 :text)))))
+                       (or (postgres-dialect-p)
+                           (and (eq aff1 aff2) (not (eq aff1 :text)))
+                           (and (eq aff1 :text) (eq aff2 :text))))
             (return-from %fgbc-extract-join-keys (values nil nil)))
           (if (eq s1 :left)
               (values c1 c2)
@@ -3226,6 +3279,10 @@ Returns (values OUTNAMES ROWS T) on match, or (values NIL NIL NIL) to fall back.
                        (rrows (asql-table-rows rtbl))
                        (outnames (aref plan 6)))
                   (when (or (null lrows) (null rrows))
+                    (apply-limit-offset nil
+                                        (stmt-select-limit stmt)
+                                        (stmt-select-offset stmt)
+                                        db params outers)
                     (return-from %exec-fused-join-group-by-cond (values outnames nil t)))
                   (let* ((pg-p (postgres-dialect-p))
                          (gsides (aref plan 0))

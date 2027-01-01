@@ -2076,6 +2076,10 @@ Never signals; returns (values NIL NIL) for anything dynamic or out-of-range."
           ((func-expr-p e) (string-downcase (func-expr-name e)))
           (t nil))))
 
+(defparameter *pg-col-alias-sentinel-query*
+  (make-stmt-values :rows nil)
+  "Unforgeable internal sentinel AST node marking parser-synthesized column-alias WITH wrappers.")
+
 (defun %pg-col-alias-sentinel-ref (inner alias col-aliases)
   "Wrap INNER in a sentinel WITH subquery so BUILD-FROM / PREPARE-FROM apply
 COL-ALIASES after executing INNER with its original column scope intact."
@@ -2085,7 +2089,7 @@ COL-ALIASES after executing INNER with its original column scope intact."
            :ctes (list (make-cte-def :name "__asql_pg_col_aliases__"
                                      :columns col-aliases
                                      :recursive nil
-                                     :query (make-stmt-values :rows nil)))
+                                     :query *pg-col-alias-sentinel-query*))
            :query inner)))
 
 (defun %pg-wrap-subquery-col-aliases (inner alias col-aliases)

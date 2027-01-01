@@ -256,11 +256,13 @@ row is scanned."
              :message "DISTINCT is not supported for window functions"))
     (dolist (a (func-expr-args node))
       (when (expr-has-window-p a)
-        (error 'sql-runtime-error :code "42803"
+        (error 'sql-runtime-error
+               :code (if (postgres-dialect-p) "42P20" "42803")
                :message "misuse of window function: nested window call")))
     (dolist (e (window-spec-subexprs (func-expr-over node)))
       (when (expr-has-window-p e)
-        (error 'sql-runtime-error :code "42803"
+        (error 'sql-runtime-error
+               :code (if (postgres-dialect-p) "42P20" "42803")
                :message "misuse of window function: nested window call")))
     (window-check-misuse (func-expr-filter node) "FILTER")
     (case kind

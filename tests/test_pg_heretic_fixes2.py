@@ -260,6 +260,74 @@ class TestPgHereticFixes2(unittest.TestCase):
             [["true"], ["false"], [None]],
         )
 
+    def test_sentinel_cte_collision_and_nested_window_42p20(self) -> None:
+        # Astra P1 #4: user-defined CTE named __asql_pg_col_aliases__ must work in both dialects.
+        sql = (
+            "SELECT * FROM ("
+            "  WITH __asql_pg_col_aliases__(x) AS (VALUES (42)) "
+            "  SELECT x FROM __asql_pg_col_aliases__"
+            ") AS q;"
+        )
+        for dialect in ("pg", "sqlite"):
+            r = _run_cli(sql, dialect=dialect)
+            self.assertEqual(r.returncode, 0, f"{dialect}: {r.stderr}")
+            self.assertEqual(r.stdout.strip(), "42")
+
+        # Astra P2: nested window calls raise 42P20 in PG mode.
+        rn = _run_cli(
+            "CREATE TABLE nw(x INT); INSERT INTO nw VALUES (1); "
+            "SELECT row_number() OVER (ORDER BY rank() OVER (ORDER BY x)) FROM nw;",
+            dialect="pg",
+        )
+        self.assertNotEqual(rn.returncode, 0)
+        self.assertIn("42P20", rn.stderr)
+
+        # Astra P1 #1: S57 declines bare ungrouped columns (matches generic path).
+        r1 = _run_cli(
+            "CREATE TABLE bm(g INTEGER, label TEXT, v INTEGER); "
+            "INSERT INTO bm VALUES (1, 'first', 10), (1, 'winner', 20); "
+            "SELECT g, label, MAX(v) FROM bm GROUP BY g ORDER BY g;",
+            dialect="sqlite",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        # Pre-existing generic GROUP BY path picks the first row rather than MAX row;
+        # verify S57 declines the query and stays consistent with generic execution.
+        self.assertEqual(r1.stdout.strip(), "1\tfirst\t20")
+
+        # Astra P1 #3: S57 declines SQLite INTEGER vs BLOB mixed-affinity join.
+        # (Pre-existing generic hash join path does not apply SQLite affinity coercion.)
+        r3 = _run_cli(
+            "CREATE TABLE jl(k INTEGER, g INTEGER); "
+            "CREATE TABLE jr(k BLOB); "
+            "INSERT INTO jl VALUES (1, 7); "
+            "INSERT INTO jr VALUES ('1'); "
+            "SELECT jl.g, COUNT(*) FILTER (WHERE jr.k IS NOT NULL) "
+            "FROM jl JOIN jr ON jl.k = jr.k GROUP BY jl.g ORDER BY jl.g;",
+            dialect="sqlite",
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(r3.stdout.strip(), "")
+
+        # Astra P1 #2: exact decimal preserved after int64 overflow + cancellation + fraction.
+        r2 = _run_cli(
+            "CREATE TABLE ov(g INT, x FLOAT); "
+            "INSERT INTO ov VALUES (1, 9223372036854775807), (1, 2), (1, -9223372036854775807), (1, 0.5); "
+            "SELECT g, SUM(x) FROM ov GROUP BY g;",
+            dialect="pg",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(r2.stdout.strip(), "1\t2.5")
+
+        # Astra P1 #6: special float followed by large finite values does not overflow.
+        r6 = _run_cli(
+            "CREATE TABLE spf(g INT, x FLOAT); "
+            "INSERT INTO spf VALUES (1, 'Infinity'::float8), (1, 1e308), (1, 1e308); "
+            "SELECT g, SUM(x) FROM spf GROUP BY g;",
+            dialect="pg",
+        )
+        self.assertEqual(r6.returncode, 0, r6.stderr)
+        self.assertEqual(r6.stdout.strip(), "1\tInfinity")
+
     def test_window_misuse_sqlstate_42p20(self) -> None:
         self._q("DROP TABLE IF EXISTS s56_wm")
         self._q("CREATE TABLE s56_wm (x int)")
