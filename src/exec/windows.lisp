@@ -786,11 +786,20 @@ mapping bignum-to-double and double overflow to :pos-inf / :neg-inf."
         (t (window-range-add a (- b)))))
 
 (defun %window-range-val (v sf-p)
-  "Normalize V for RANGE offset comparison: map PG special float strings to
-:neg-inf, :pos-inf, or :nan when SF-P is true (or V is compared as float)."
-  (if (and sf-p (stringp v))
-      (or (pg-special-float-kind v) v)
-      v))
+  "Normalize V for RANGE offset comparison: map PG special float strings (when
+SF-P is true) and non-finite float values to :neg-inf, :pos-inf, or :nan."
+  (cond ((and sf-p (stringp v))
+         (or (pg-special-float-kind v) v))
+        ((floatp v)
+         (if (finite-double-p v)
+             v
+             (let* ((bits (double-to-u64-bits (float v 1.0d0)))
+                    (frac (logand bits #xfffffffffffff))
+                    (neg-p (not (zerop (logand (ash bits -63) 1)))))
+               (cond ((/= frac 0) :nan)
+                     (neg-p :neg-inf)
+                     (t :pos-inf)))))
+        (t v)))
 
 (defun window-range-cmp-num (v tgt &optional sf-p)
   "Compare numeric/infinite value V with target TGT (number, :neg-inf, :pos-inf).
@@ -799,6 +808,7 @@ with float offsets never drop the current row."
   (let ((nv (%window-range-val v sf-p)))
     (cond ((eq nv :neg-inf) (if (eq tgt :neg-inf) 0 -1))
           ((eq nv :pos-inf) (if (eq tgt :pos-inf) 0 1))
+          ((eq nv :nan) 1)
           ((eq tgt :neg-inf) 1)
           ((eq tgt :pos-inf) -1)
           ((floatp tgt)
@@ -811,18 +821,19 @@ with float offsets never drop the current row."
           (t (sql-value-compare nv tgt)))))
 
 (defun window-range-numeric-slice (perm okeys &optional okey0 sf0)
-  "Return (values NUM-LO NUM-HI) of the contiguous slice of numeric (and
-+-Infinity when SF0) ORDER BY keys in PERM, or (values 0 -1) when none match."
+  "Return (values NUM-LO NUM-HI) of the contiguous slice of finite numeric (and
++-Infinity when SF0 or non-finite float) ORDER BY keys in PERM, or (values 0 -1) when none match."
   (let ((n (length perm))
         (lo nil)
         (hi -1))
     (dotimes (q n)
       (let* ((ri (aref perm q))
-             (k (if okey0 (aref okey0 ri) (first (aref okeys ri)))))
-        (when (or (sql-number-p k)
-                  (and sf0 (stringp k)
-                       (let ((sk (pg-special-float-kind k)))
-                         (or (eq sk :neg-inf) (eq sk :pos-inf)))))
+             (k (if okey0 (aref okey0 ri) (first (aref okeys ri))))
+             (nk (%window-range-val k sf0)))
+        (when (or (integerp nk)
+                  (and (floatp nk) (finite-double-p nk))
+                  (eq nk :neg-inf)
+                  (eq nk :pos-inf))
           (unless lo (setq lo q))
           (setq hi q))))
     (if lo (values lo hi) (values 0 -1))))
@@ -854,7 +865,10 @@ Returns (1- NUM-LO) when no numeric row matches."
         (if ok (setq lo (1+ mid)) (setq hi mid))))))
 
 (defun %window-range-target (cur off bkind start-p desc-p)
-  "Compute the RANGE bound target for finite/infinite CUR and non-negative OFF."
+  "Compute the RANGE bound target for finite/infinite CUR and non-negative OFF.
+When (-Inf)+(+Inf) or (+Inf)-(+Inf) occurs with an infinite offset, live PG 17.12
+in_range_float8_float8 returns true for all non-NaN values, which requires
+returning opposite extreme bounds depending on START-P and DESC-P."
   (let ((moving-up (if (eq bkind :preceding) desc-p (not desc-p))))
     (cond
       ((eq cur :neg-inf)
@@ -1125,7 +1139,208 @@ is a number or both are PG special float strings."
         (%pg-dec-to-float-fast dec-m dec-s))
        (t total)))))
 
-(defun %window-whole-part-agg (node nm star grp argvecs filtvec)
+(defun %window-expr-float-p (e db groups)
+  "True when SQL AST expression E statically has a float4/float8 result type."
+  (cond
+    ((null e) nil)
+    ((cast-expr-p e)
+     (let ((oid (pg-range-type-oid-and-name (cast-expr-type e))))
+       (not (null (member oid '(700 701))))))
+    ((col-expr-p e)
+     (multiple-value-bind (oid _name) (pg-expr-range-static-type e db groups)
+       (declare (ignore _name))
+       (not (null (member oid '(700 701))))))
+    ((unary-expr-p e)
+     (and (member (unary-expr-op e) '(:neg :plus))
+          (%window-expr-float-p (unary-expr-arg e) db groups)))
+    ((binary-expr-p e)
+     (or (%window-expr-float-p (binary-expr-left e) db groups)
+         (%window-expr-float-p (binary-expr-right e) db groups)))
+    ((func-expr-p e)
+     (let ((fn (string-downcase (func-expr-name e)))
+           (args (func-expr-args e)))
+       (cond
+         ((member fn '("sin" "cos" "tan" "asin" "acos" "atan" "atan2"
+                       "sqrt" "cbrt" "exp" "ln" "log" "log10" "pow" "power"
+                       "radians" "degrees" "pi" "random")
+                  :test #'string=)
+          t)
+         ((member fn '("sum" "avg" "abs" "round" "trunc" "nullif"
+                       "min" "max" "first_value" "last_value" "nth_value"
+                       "lag" "lead" "var_pop" "var_samp" "variance"
+                       "stddev_pop" "stddev_samp" "stddev")
+                  :test #'string=)
+          (and args (%window-expr-float-p (first args) db groups)))
+         ((member fn '("coalesce" "ifnull") :test #'string=)
+          (some (lambda (a) (%window-expr-float-p a db groups)) args))
+         (t nil))))
+    ((case-expr-p e)
+     (or (some (lambda (w) (%window-expr-float-p (cdr w) db groups))
+               (case-expr-whens e))
+         (and (case-expr-else e)
+              (%window-expr-float-p (case-expr-else e) db groups))))
+    (t nil)))
+
+(defun %window-parse-decimal-string (s)
+  "Strictly parse decimal number string S into (VALUES mantissa scale) with scale >= 0,
+or (VALUES NIL NIL) if invalid or exponent magnitude exceeds 200."
+  (let ((n (length s))
+        (i 0)
+        (neg nil)
+        (saw-dot nil)
+        (digits 0)
+        (mant 0)
+        (frac-len 0)
+        (exp-val 0))
+    (loop while (and (< i n) (window-ws-p (char s i))) do (incf i))
+    (loop while (and (> n i) (window-ws-p (char s (1- n)))) do (decf n))
+    (when (>= i n) (return-from %window-parse-decimal-string (values nil nil)))
+    (cond ((char= (char s i) #\-) (setq neg t) (incf i))
+          ((char= (char s i) #\+) (incf i)))
+    (loop while (< i n) do
+      (let ((ch (char s i)))
+        (cond
+          ((digit-char-p ch)
+           (setq mant (+ (* mant 10) (- (char-code ch) 48)))
+           (incf digits)
+           (when saw-dot (incf frac-len))
+           (incf i))
+          ((and (char= ch #\.) (not saw-dot))
+           (setq saw-dot t)
+           (incf i))
+          ((or (char= ch #\e) (char= ch #\E))
+           (incf i)
+           (let ((eneg nil)
+                 (edig 0))
+             (when (< i n)
+               (cond ((char= (char s i) #\-) (setq eneg t) (incf i))
+                     ((char= (char s i) #\+) (incf i))))
+             (loop while (< i n) do
+               (let ((ech (char s i)))
+                 (unless (digit-char-p ech)
+                   (return-from %window-parse-decimal-string (values nil nil)))
+                 (setq exp-val (+ (* exp-val 10) (- (char-code ech) 48)))
+                 (incf edig)
+                 (when (> exp-val 200)
+                   (return-from %window-parse-decimal-string (values nil nil)))
+                 (incf i)))
+             (when (= edig 0)
+               (return-from %window-parse-decimal-string (values nil nil)))
+             (when eneg (setq exp-val (- exp-val)))
+             (return)))
+          (t (return-from %window-parse-decimal-string (values nil nil))))))
+    (when (= digits 0)
+      (return-from %window-parse-decimal-string (values nil nil)))
+    (let ((scale (- frac-len exp-val))
+          (signed (if neg (- mant) mant)))
+      (if (< scale 0)
+          (if (> (- scale) 200)
+              (values nil nil)
+              (values (* signed (expt 10 (- scale))) 0))
+          (if (> scale 200)
+              (values nil nil)
+              (values signed scale))))))
+
+(defun %window-pg-exact-numeric-stats (fn-name vals)
+  "Compute exact high-precision PG 17.12 numeric string for VAR_POP/VAR_SAMP/
+VARIANCE/STDDEV_POP/STDDEV_SAMP/STDDEV over VALS using exact shifted rational
+arithmetic and PG select_div_scale + rounded integer sqrt.
+Returns (VALUES result t) when handled, or (VALUES NIL NIL) to fall back."
+  (let* ((sample-p (not (null (member fn-name '("var_samp" "variance" "stddev_samp" "stddev")
+                                      :test #'string=))))
+         (stddev-p (not (null (member fn-name '("stddev_pop" "stddev_samp" "stddev")
+                                      :test #'string=))))
+         (n 0)
+         (saw-special nil)
+         (parts nil)
+         (max-s 0))
+    (dolist (v vals)
+      (unless (sql-null-p v)
+        (incf n)
+        (let ((nv (%window-range-val v t)))
+          (cond
+            ((or (eq nv :nan) (eq nv :pos-inf) (eq nv :neg-inf))
+             (setq saw-special t))
+            ((integerp nv)
+             (unless saw-special (push (cons nv 0) parts)))
+            ((floatp nv)
+             (unless saw-special
+               (multiple-value-bind (m s) (pg-number-decimal-parts nv)
+                 (unless m (return-from %window-pg-exact-numeric-stats (values nil nil)))
+                 (when (< s 0)
+                   (when (> (- s) 200)
+                     (return-from %window-pg-exact-numeric-stats (values nil nil)))
+                   (setq m (* m (expt 10 (- s))) s 0))
+                 (when (> s 200)
+                   (return-from %window-pg-exact-numeric-stats (values nil nil)))
+                 (when (> s max-s) (setq max-s s))
+                 (push (cons m s) parts))))
+            ((stringp nv)
+             (unless saw-special
+               (multiple-value-bind (m s) (%window-parse-decimal-string nv)
+                 (unless m (return-from %window-pg-exact-numeric-stats (values nil nil)))
+                 (when (> s max-s) (setq max-s s))
+                 (push (cons m s) parts))))
+            (t (return-from %window-pg-exact-numeric-stats (values nil nil)))))))
+    (cond
+      ((= n 0) (return-from %window-pg-exact-numeric-stats (values +sql-null+ t)))
+      ((and sample-p (= n 1)) (return-from %window-pg-exact-numeric-stats (values +sql-null+ t)))
+      (saw-special (return-from %window-pg-exact-numeric-stats (values "NaN" t)))
+      ((= n 1) (return-from %window-pg-exact-numeric-stats (values "0" t))))
+    (let* ((xs (mapcar (lambda (ms)
+                         (let ((ds (- max-s (cdr ms))))
+                           (if (zerop ds) (car ms) (* (car ms) (expt 10 ds)))))
+                       parts))
+           (x0 (first xs))
+           (sum-dx 0)
+           (sum-dx2 0))
+      (dolist (x xs)
+        (let ((d (- x x0)))
+          (incf sum-dx d)
+          (incf sum-dx2 (* d d))))
+      (let ((num (- (* n sum-dx2) (* sum-dx sum-dx))))
+        (when (<= num 0)
+          (return-from %window-pg-exact-numeric-stats (values "0" t)))
+        (let* ((denom (if sample-p (1- n) n))
+               (den-base (* n denom))
+               (scale1 (* 2 max-s))
+               (pow10-scale1 (expt 10 scale1))
+               (w1 0)
+               (d1 0))
+          (if (>= num pow10-scale1)
+              (let ((cur (truncate num pow10-scale1)))
+                (loop while (>= cur 10000) do
+                  (setq cur (truncate cur 10000))
+                  (incf w1))
+                (setq d1 cur))
+              (let ((cur (* num 10000)))
+                (setq w1 -1)
+                (loop while (< cur pow10-scale1) do
+                  (setq cur (* cur 10000))
+                  (decf w1))
+                (setq d1 (truncate cur pow10-scale1))))
+          (let ((w2 0)
+                (cur den-base))
+            (loop while (>= cur 10000) do
+              (setq cur (truncate cur 10000))
+              (incf w2))
+            (let* ((d2 cur)
+                   (qweight (- w1 w2 (if (<= d1 d2) 1 0)))
+                   (rscale (max 4 scale1 (- 16 (* qweight 4)))))
+              (when (> rscale 1000)
+                (return-from %window-pg-exact-numeric-stats (values nil nil)))
+              (let* ((den (* den-base pow10-scale1))
+                     (scaled-num (* num (expt 10 rscale)))
+                     (q (truncate scaled-num den))
+                     (r (rem scaled-num den)))
+                (when (>= (* 2 r) den)
+                  (incf q))
+                (when stddev-p
+                  (let ((m (* q (expt 10 rscale))))
+                    (setq q (floor (1+ (isqrt (* 4 m))) 2))))
+                (values (pg-decimal-format-parts q rscale rscale) t)))))))))
+
+(defun %window-whole-part-agg (node nm star grp argvecs filtvec &optional pg-num-stats-p)
   "Fast O(P) whole-partition evaluation for COUNT/SUM/AVG/TOTAL/MIN/MAX when
 no rows are excluded, iterating row-index list GRP directly without PERM vector
 allocation or per-row aggregate-kind dispatch."
@@ -1240,9 +1455,11 @@ allocation or per-row aggregate-kind dispatch."
       (t
        (let ((perm (coerce grp 'vector)))
          (window-aggregate-over-frame
-          node perm 0 (1- (length perm)) 0 0 (1- (length perm)) nil argvecs filtvec))))))
+          node perm 0 (1- (length perm)) 0 0 (1- (length perm)) nil argvecs filtvec
+          pg-num-stats-p))))))
 
-(defun window-aggregate-over-frame (node perm s e p ps pe fexcl argvecs filtvec)
+(defun window-aggregate-over-frame (node perm s e p ps pe fexcl argvecs filtvec
+                                    &optional pg-num-stats-p)
   "Evaluate aggregate NODE over the frame positions S..E of the sorted
 partition PERM (applying exclusion mode FEXCL around row P, peer group PS..PE)."
   (let* ((nm (string-downcase (func-expr-name node)))
@@ -1281,14 +1498,20 @@ partition PERM (applying exclusion mode FEXCL around row P, peer group PS..PE)."
                              (window-row-excluded-p q p ps pe fexcl))
                    (push (cons (aref a0 ri) (aref a1 ri)) pairs))))
              (compute-extra-aggregate-2 nm (nreverse pairs)))
-           (let ((vals nil))
-             (do ((q s (1+ q)))
-                 ((> q e))
-               (let ((ri (aref perm q)))
-                 (unless (or (and filtvec (= 0 (aref filtvec ri)))
-                             (window-row-excluded-p q p ps pe fexcl))
-                   (push (aref a0 ri) vals))))
-             (compute-extra-aggregate nm (nreverse vals)))))
+            (let ((vals nil))
+              (do ((q s (1+ q)))
+                  ((> q e))
+                (let ((ri (aref perm q)))
+                  (unless (or (and filtvec (= 0 (aref filtvec ri)))
+                              (window-row-excluded-p q p ps pe fexcl))
+                    (push (aref a0 ri) vals))))
+              (let ((ordered-vals (nreverse vals)))
+                (when pg-num-stats-p
+                  (multiple-value-bind (res handled-p)
+                      (%window-pg-exact-numeric-stats nm ordered-vals)
+                    (when handled-p
+                      (return-from window-aggregate-over-frame res))))
+                (compute-extra-aggregate nm ordered-vals)))))
       (t
        (let ((cnt 0)
              (total +sql-null+)
@@ -1417,7 +1640,7 @@ in SQLite mode, offsets must be non-negative integers."
 (defun window-value-at (node kind p n perm pstart pend dense gstart gend
                         okeys desc-p num-lo num-hi ekind
                         fkind skind soff eoff has-order fexcl argvecs filtvec
-                        offvec ecv &optional okey0 sf0)
+                        offvec ecv &optional okey0 sf0 pg-num-stats-p)
   "The value of window call NODE for the row at position P of its partition."
   (cond
     ((eq kind :row-number) (1+ p))
@@ -1492,7 +1715,7 @@ in SQLite mode, offsets must be non-negative integers."
                               okey0 sf0)
        (window-aggregate-over-frame node perm s e p
                                     (aref pstart p) (aref pend p) fexcl
-                                    argvecs filtvec)))))
+                                    argvecs filtvec pg-num-stats-p)))))
 
 (defun window-running-agg-partition (node nm star perm pstart pend peer-mode
                                      argvecs filtvec out)
@@ -1744,6 +1967,13 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
          (skind (and sb (window-bound-kind sb)))
          (ekind (and eb (window-bound-kind eb)))
          (agg-name (when (eq kind :agg) (string-downcase (func-expr-name node))))
+         (pg-num-stats-p
+           (and (postgres-dialect-p)
+                agg-name
+                (member agg-name '("var_pop" "var_samp" "variance"
+                                   "stddev_pop" "stddev_samp" "stddev")
+                        :test #'string=)
+                (not (%window-expr-float-p (first (func-expr-args node)) db groups))))
          (order-indep-agg-p
            (and agg-name
                 (member agg-name '("count" "sum" "avg" "total" "min" "max") :test #'string=)))
@@ -1838,7 +2068,7 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
     (dolist (grp part-groups)
       (if (not need-sort)
           (let ((val (%window-whole-part-agg node agg-name (func-expr-star node)
-                                             grp argvecs filtvec)))
+                                             grp argvecs filtvec pg-num-stats-p)))
             (dolist (ri grp)
               (setf (aref out ri) val)))
           (let* ((perm (%window-sort-partition-vec grp okeys okey0 okey1
@@ -1853,7 +2083,7 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
                  (%window-emit-rank-direct kind perm n okeys okey0 okey1 out)))
               (whole-part-agg-p
                (let ((val (window-aggregate-over-frame
-                           node perm 0 (1- n) 0 0 (1- n) nil argvecs filtvec)))
+                           node perm 0 (1- n) 0 0 (1- n) nil argvecs filtvec pg-num-stats-p)))
                  (do ((p 0 (1+ p))) ((>= p n))
                    (setf (aref out (aref perm p)) val))))
               (t
@@ -1880,7 +2110,7 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
                                                   ekind fkind skind soff eoff
                                                   (and order-items t) fexcl
                                                   argvecs filtvec offvec ecv
-                                                  okey0 sf0))))))))))))
+                                                  okey0 sf0 pg-num-stats-p))))))))))))
     out))
 
 (defun compute-window-columns (nodes row-ecs db params &optional groups)

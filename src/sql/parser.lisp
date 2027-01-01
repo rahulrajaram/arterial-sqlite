@@ -678,7 +678,9 @@ out of the alias position).")
         (setq more (accept-punct ",")))
       (expect-punct ")"))
     (setq name (%parse-pg-tz-suffix name))
-    (when (and (postgres-dialect-p) (accept-punct "["))
+    (loop while (and (postgres-dialect-p) (accept-punct "[")) do
+      (when (eq (token-kind (peek)) :int)
+        (next-tok))
       (expect-punct "]")
       (setq name (concatenate 'string name "[]")))
     (normalize-type-name name)))
@@ -1315,7 +1317,7 @@ unchanged."
             (if (or (kw-at-p 0 *kw-select*) (kw-at-p 0 *kw-with*) (kw-at-p 0 *kw-values*))
                 (let ((q (parse-select)))
                   (expect-punct *p-rparen*)
-                  (make-subquery-expr :query q))
+                  (%parse-pg-postfix-subscripts (make-subquery-expr :query q)))
                 (let ((e (parse-expr)))
                   (if (accept-punct *p-comma*)
                       (let ((items (list e)))
@@ -1324,10 +1326,10 @@ unchanged."
                           (push (parse-expr) items)
                           (unless (accept-punct *p-comma*) (return)))
                         (expect-punct *p-rparen*)
-                        (make-row-expr :items (nreverse items)))
+                        (%parse-pg-postfix-subscripts (make-row-expr :items (nreverse items))))
                       (progn
                         (expect-punct *p-rparen*)
-                        e)))))
+                        (%parse-pg-postfix-subscripts e))))))
            (t (syntax-err "expected an expression")))))
       ((eq kind :param)
        (let ((v (svref *tvals* pos)))
@@ -1360,6 +1362,69 @@ program, exactly like SQLite."
                        (string-upcase (symbol-name kind)))))
     (make-raise-expr :kind kind :message-expr msg)))
 
+(defun %pg-jsonb-typed-expr-p (e)
+  "True when SQL AST expression E statically produces a JSONB value."
+  (cond
+    ((cast-expr-p e)
+     (string-equal (string-trim '(#\Space #\Tab #\Newline #\Return) (cast-expr-type e))
+                   "jsonb"))
+    ((func-expr-p e)
+     (not (null (member (string-downcase (func-expr-name e))
+                        '("jsonb" "to_jsonb" "jsonb_build_array" "jsonb_build_object"
+                          "jsonb_object" "jsonb_set" "jsonb_set_lax" "jsonb_insert"
+                          "jsonb_delete" "jsonb_delete_path" "jsonb_strip_nulls"
+                          "jsonb_concat" "jsonb_extract_path")
+                        :test #'string=))))
+    ((binary-expr-p e)
+     (let ((op (binary-expr-op e)))
+       (or (eq op :jsonb-delete-path)
+           (and (member op '(:json-arrow :json-path))
+                (%pg-jsonb-typed-expr-p (binary-expr-left e))))))
+    (t nil)))
+
+(defun %parse-pg-postfix-subscripts (base)
+  "Parse zero or more PostgreSQL `[key]' subscript suffixes after BASE.
+Rewrites JSONB subscripts (and string-keyed subscripts) to `jsonb_extract_path'
+and raises SQLSTATE 42804 on unsupported JSONB slices or float keys; preserves
+`array_element' for plain non-JSONB integer subscripts."
+  (unless (and (postgres-dialect-p) (punct-at-p 0 "["))
+    (return-from %parse-pg-postfix-subscripts base))
+  (let ((keys nil)
+        (jsonb-p (%pg-jsonb-typed-expr-p base))
+        (saw-str-key nil))
+    (loop while (punct-at-p 0 "[") do
+      (advance-tok)
+      (when (punct-at-p 0 ":")
+        (loop until (or (eof-now-p) (accept-punct "]")) do (advance-tok))
+        (if jsonb-p
+            (error 'sql-runtime-error :code "42804"
+                   :message "jsonb subscripting does not support slices")
+            (syntax-err "array slices are not supported")))
+      (let ((k (parse-expr)))
+        (when (accept-punct ":")
+          (unless (punct-at-p 0 "]")
+            (parse-expr))
+          (expect-punct "]")
+          (if (or jsonb-p (and (lit-expr-p k) (stringp (lit-expr-value k))))
+              (error 'sql-runtime-error :code "42804"
+                     :message "jsonb subscripting does not support slices")
+              (syntax-err "array slices are not supported")))
+        (expect-punct "]")
+        (when (and (lit-expr-p k) (stringp (lit-expr-value k)))
+          (setq saw-str-key t))
+        (push k keys)))
+    (setq keys (nreverse keys))
+    (if (or jsonb-p saw-str-key)
+        (progn
+          (dolist (k keys)
+            (when (and (lit-expr-p k) (floatp (lit-expr-value k)))
+              (error 'sql-runtime-error :code "42804"
+                     :message "cannot subscript type jsonb because key is not integer or text")))
+          (make-func-expr :name "jsonb_extract_path" :args (cons base keys)))
+        (let ((cur base))
+          (dolist (k keys cur)
+            (setq cur (make-func-expr :name "array_element" :args (list cur k))))))))
+
 (defun parse-ident-expr ()
   (let* ((pos *tpos*)
          (kind (svref *tkinds* pos))
@@ -1384,13 +1449,10 @@ program, exactly like SQLite."
                                 nil
                                 (parse-expr-list))))
                  (expect-punct "]")
-                 (make-func-expr :name "__asql_pg_array_lit" :args elems)))
+                 (%parse-pg-postfix-subscripts
+                  (make-func-expr :name "__asql_pg_array_lit" :args elems))))
               ((and (postgres-dialect-p) (equal nv "["))
-               (advance-tok)
-               (let ((idx (parse-expr)))
-                 (expect-punct "]")
-                 (make-func-expr :name "array_element"
-                                 :args (list (make-col-expr :name name) idx))))
+               (%parse-pg-postfix-subscripts (make-col-expr :table nil :name name)))
               ((eq nv *p-lparen*)
                (if (and (postgres-dialect-p)
                         (not (eq kind :qident))
@@ -1402,9 +1464,10 @@ program, exactly like SQLite."
                      (advance-tok)
                      (let ((q (parse-select)))
                        (expect-punct *p-rparen*)
-                       (make-func-expr :name "array"
-                                       :args (list (make-subquery-expr :query q)))))
-                   (parse-func-call name)))
+                       (%parse-pg-postfix-subscripts
+                        (make-func-expr :name "array"
+                                        :args (list (make-subquery-expr :query q))))))
+                   (%parse-pg-postfix-subscripts (parse-func-call name))))
               ((eq nv *p-dot*)
                (advance-tok)
                (let* ((p2 *tpos*)
@@ -1422,14 +1485,16 @@ program, exactly like SQLite."
                          (advance-tok)
                          (if (punct-at-p 0 *p-star*)
                              (progn (advance-tok) (make-star-expr :table second))
-                             (make-col-expr :table second :name (parse-name "column name"))))
+                             (%parse-pg-postfix-subscripts
+                              (make-col-expr :table second :name (parse-name "column name")))))
                         ((and (postgres-dialect-p)
                               (punct-at-p 0 *p-lparen*)
                               (string= name "pg_catalog"))
                          ;; pg_catalog.func(...) -> strip pg_catalog. prefix
-                         (parse-func-call second))
+                         (%parse-pg-postfix-subscripts (parse-func-call second)))
                         (t
-                         (make-col-expr :table name :name second)))))
+                         (%parse-pg-postfix-subscripts
+                          (make-col-expr :table name :name second))))))
                    (t (syntax-err "expected a column name after \".\"")))))
               ((and (eq kind :ident) ke
                     (or (eq name *kw-current-date*)
@@ -1460,6 +1525,20 @@ The scalar two-argument form of MIN/MAX and every non-aggregate function
           ((member name '("string_agg" "json_group_object" "jsonb_group_object"
                           "percentile" "percentile_cont" "percentile_disc")
                    :test #'string=)
+           (= n 2))
+          ((and (postgres-dialect-p)
+                (member name '("array_agg" "json_agg" "jsonb_agg"
+                               "bool_and" "every" "bool_or"
+                               "bit_and" "bit_or" "bit_xor"
+                               "var_pop" "var_samp" "variance"
+                               "stddev_pop" "stddev_samp" "stddev"
+                               "any_value")
+                        :test #'string=))
+           (= n 1))
+          ((and (postgres-dialect-p)
+                (member name '("json_object_agg" "jsonb_object_agg"
+                               "covar_pop" "covar_samp" "corr")
+                        :test #'string=))
            (= n 2))
           (t nil))))
 
@@ -1730,11 +1809,236 @@ return the resolved (name . window-spec) alist."
       (%resolve-window-refs-in-expr (select-item-expr it) resolved))
     resolved))
 
+(defun %pg-parse-array-text-elems (s)
+  "Parse PostgreSQL `{...}' array text into (VALUES flat-elems ok), where each
+element is :NULL or a string. Nested dimensions are flattened in row-major order."
+  (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) s))
+         (n (length trimmed)))
+    (when (or (< n 2) (char/= (char trimmed 0) #\{))
+      (return-from %pg-parse-array-text-elems (values nil nil)))
+    (let ((elems nil)
+          (i 0))
+      (labels ((skip-ws ()
+                 (loop while (and (< i n)
+                                  (member (char trimmed i) '(#\Space #\Tab #\Newline #\Return)))
+                       do (incf i)))
+               (parse-group ()
+                 (unless (and (< i n) (char= (char trimmed i) #\{))
+                   (return-from %pg-parse-array-text-elems (values nil nil)))
+                 (incf i)
+                 (skip-ws)
+                 (when (and (< i n) (char= (char trimmed i) #\}))
+                   (incf i)
+                   (return-from parse-group t))
+                 (loop
+                   (skip-ws)
+                   (when (>= i n)
+                     (return-from %pg-parse-array-text-elems (values nil nil)))
+                   (let ((ch (char trimmed i)))
+                     (cond
+                       ((char= ch #\{)
+                        (parse-group))
+                       ((char= ch #\")
+                        (incf i)
+                        (let ((chars nil) (closed nil))
+                          (loop while (< i n) do
+                            (let ((c (char trimmed i)))
+                              (cond
+                                ((and (char= c #\\) (< (1+ i) n))
+                                 (push (char trimmed (1+ i)) chars)
+                                 (incf i 2))
+                                ((char= c #\\)
+                                 (return-from %pg-parse-array-text-elems (values nil nil)))
+                                ((char= c #\")
+                                 (incf i)
+                                 (setq closed t)
+                                 (return))
+                                (t (push c chars) (incf i)))))
+                          (unless closed
+                            (return-from %pg-parse-array-text-elems (values nil nil)))
+                          (push (coerce (nreverse chars) 'string) elems)))
+                       (t
+                        (let ((chars nil) (saw-esc nil))
+                          (loop while (and (< i n)
+                                           (let ((c (char trimmed i)))
+                                             (and (char/= c #\,) (char/= c #\}))))
+                                do
+                                  (let ((c (char trimmed i)))
+                                    (cond
+                                      ((and (char= c #\\) (< (1+ i) n))
+                                       (setq saw-esc t)
+                                       (push (char trimmed (1+ i)) chars)
+                                       (incf i 2))
+                                      ((char= c #\\)
+                                       (return-from %pg-parse-array-text-elems (values nil nil)))
+                                      ((or (char= c #\") (char= c #\{))
+                                       (return-from %pg-parse-array-text-elems (values nil nil)))
+                                      (t (push c chars) (incf i)))))
+                          (let ((raw (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                                  (coerce (nreverse chars) 'string))))
+                            (when (= (length raw) 0)
+                              (return-from %pg-parse-array-text-elems (values nil nil)))
+                            (push (if (and (not saw-esc) (string-equal raw "NULL"))
+                                      :null
+                                      raw)
+                                  elems))))))
+                   (skip-ws)
+                   (cond
+                     ((>= i n) (return-from %pg-parse-array-text-elems (values nil nil)))
+                     ((char= (char trimmed i) #\,) (incf i))
+                     ((char= (char trimmed i) #\}) (incf i) (return-from parse-group t))
+                     (t (return-from %pg-parse-array-text-elems (values nil nil)))))))
+        (parse-group)
+        (skip-ws)
+        (if (= i n)
+            (values (nreverse elems) t)
+            (values nil nil))))))
+
+(defun %pg-strip-array-type-suffix (ty)
+  "Strip trailing [] dimensions from PG type name TY, or NIL."
+  (when (stringp ty)
+    (let ((s (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) ty))))
+      (loop while (and (>= (length s) 2)
+                       (string= (subseq s (- (length s) 2)) "[]"))
+            do (setq s (string-trim '(#\Space #\Tab) (subseq s 0 (- (length s) 2)))))
+      s)))
+
+(defun %pg-expand-variadic-const-arg (expr)
+  "Expand constant PG VARIADIC array expression EXPR into (VALUES kind elems):
+:NULL (for NULL array), :ELEMS with list of AST arg exprs, or :NON-CONST."
+  (let* ((ty (when (cast-expr-p expr) (cast-expr-type expr)))
+         (inner (if (cast-expr-p expr) (cast-expr-arg expr) expr))
+         (elem-ty (%pg-strip-array-type-suffix ty)))
+    (cond
+      ((and (lit-expr-p inner) (eq (lit-expr-value inner) :null))
+       (values :null nil))
+      ((and (lit-expr-p inner) (stringp (lit-expr-value inner)))
+       (multiple-value-bind (items ok) (%pg-parse-array-text-elems (lit-expr-value inner))
+         (unless ok (return-from %pg-expand-variadic-const-arg (values :non-const nil)))
+         (let ((out nil))
+           (dolist (it items (values :elems (nreverse out)))
+             (cond
+               ((eq it :null)
+                (push (make-lit-expr :value :null) out))
+               ((member elem-ty '("int" "integer" "int2" "int4" "int8" "smallint" "bigint")
+                        :test #'string=)
+                (let ((iv (handler-case (parse-integer it) (error () nil))))
+                  (unless iv (return-from %pg-expand-variadic-const-arg (values :non-const nil)))
+                  (push (make-lit-expr :value iv) out)))
+               ((member elem-ty '("bool" "boolean") :test #'string=)
+                (let ((lc (string-downcase it)))
+                  (cond ((member lc '("t" "true" "1" "y" "yes" "on") :test #'string=)
+                         (push (make-lit-expr :value 1 :bool-p t) out))
+                        ((member lc '("f" "false" "0" "n" "no" "off") :test #'string=)
+                         (push (make-lit-expr :value 0 :bool-p t) out))
+                        (t (return-from %pg-expand-variadic-const-arg (values :non-const nil))))))
+               ((and elem-ty (not (member elem-ty '("text" "varchar" "character varying" "char" "character" "bpchar")
+                                          :test #'string=)))
+                (push (pg-make-cast-expr (make-lit-expr :value it) elem-ty) out))
+               (t
+                (push (make-lit-expr :value it) out)))))))
+      ((and (func-expr-p inner)
+            (string= (string-downcase (func-expr-name inner)) "__asql_pg_array_lit"))
+       (let ((out nil))
+         (dolist (a (func-expr-args inner) (values :elems (nreverse out)))
+           (cond
+             ((and (lit-expr-p a) (eq (lit-expr-value a) :null))
+              (push (make-lit-expr :value :null) out))
+             ((and elem-ty (not (and (lit-expr-p a) (stringp (lit-expr-value a))
+                                     (member elem-ty '("text" "varchar" "character varying")
+                                             :test #'string=))))
+              (push (pg-make-cast-expr a elem-ty) out))
+             (t (push a out))))))
+      (t (values :non-const nil)))))
+
+(defun %pg-named-arg-signature (fn-name)
+  "Return (PARAMS . DEFAULTS) for PG functions supporting `name => val' calls."
+  (cond
+    ((string= fn-name "jsonb_set_lax")
+     (cons '("target" "path" "new_value" "create_if_missing" "null_value_treatment")
+           (list nil nil nil (make-lit-expr :value 1 :bool-p t)
+                 (make-lit-expr :value "use_json_null"))))
+    ((string= fn-name "jsonb_set")
+     (cons '("target" "path" "new_value" "create_if_missing")
+           (list nil nil nil (make-lit-expr :value 1 :bool-p t))))
+    ((string= fn-name "jsonb_insert")
+     (cons '("target" "path" "new_value" "insert_after")
+           (list nil nil nil (make-lit-expr :value 0 :bool-p t))))
+    (t nil)))
+
+(defun %pg-resolve-named-call-args (fn-name pos-args named-pairs)
+  "Bind POS-ARGS and NAMED-PAIRS (`name => expr') to positional arg list."
+  (let ((sig (%pg-named-arg-signature (string-downcase fn-name))))
+    (unless sig
+      (error 'sql-unsupported-error :code "0A000"
+             :message (format nil "named arguments are not supported for ~A()" fn-name)))
+    (let* ((params (car sig))
+           (defaults (cdr sig))
+           (n (length params))
+           (slots (make-array n :initial-element :unset))
+           (npos (length pos-args)))
+      (when (> npos n)
+        (error 'sql-runtime-error :code "42883"
+               :message (format nil "function ~A does not exist for given argument count" fn-name)))
+      (let ((i 0))
+        (dolist (a pos-args)
+          (setf (aref slots i) a)
+          (incf i)))
+      (dolist (pair named-pairs)
+        (let* ((pname (string-downcase (car pair)))
+               (pval (cdr pair))
+               (idx (position pname params :test #'string=)))
+          (unless idx
+            (error 'sql-runtime-error :code "42883"
+                   :message (format nil "function ~A has no parameter named ~S" fn-name pname)))
+          (unless (eq (aref slots idx) :unset)
+            (syntax-err "argument ~S specified more than once in ~A()" pname fn-name))
+          (setf (aref slots idx) pval)))
+      (let ((last-set -1))
+        (dotimes (i n)
+          (if (eq (aref slots i) :unset)
+              (let ((def (nth i defaults)))
+                (unless def
+                  (error 'sql-runtime-error :code "42883"
+                         :message (format nil "required argument ~S missing in ~A()"
+                                          (nth i params) fn-name)))
+                (setf (aref slots i) def))
+              (setq last-set i)))
+        (let ((out nil))
+          (dotimes (i (1+ last-set) (nreverse out))
+            (push (aref slots i) out)))))))
+
 (defun parse-func-call (name)
   (expect-punct "(")
   (when (postgres-dialect-p)
     (let ((saved-pos *tpos*))
       (cond
+        ;; PostgreSQL EXTRACT(field FROM expr) -> CAST(strftime(fmt, expr) AS integer)
+        ((and (string= name "extract")
+              (not (punct-p (peek) "*"))
+              (not (punct-p (peek) ")"))
+              (name-at-p 0)
+              (kw-at-p 1 "from"))
+         (let ((field (string-downcase (parse-name "extract field"))))
+           (expect-kw "from")
+           (let ((arg (parse-expr)))
+             (expect-punct ")")
+             (let ((fmt (cond ((string= field "year") "%Y")
+                              ((string= field "month") "%m")
+                              ((string= field "day") "%d")
+                              ((string= field "hour") "%H")
+                              ((string= field "minute") "%M")
+                              ((string= field "second") "%S")
+                              ((string= field "dow") "%w")
+                              ((string= field "doy") "%j")
+                              ((string= field "epoch") "%s")
+                              (t (unsupported "EXTRACT(~A FROM ...) is not supported"
+                                              (string-upcase field))))))
+               (return-from parse-func-call
+                 (pg-make-cast-expr
+                  (make-func-expr :name "strftime"
+                                  :args (list (make-lit-expr :value fmt) arg))
+                  "integer"))))))
         ;; PostgreSQL POSITION(sub IN str) -> instr(str, sub)
         ((and (string= name "position")
               (not (punct-p (peek) "*"))
@@ -1792,7 +2096,7 @@ return the resolved (name . window-spec) alist."
                     (setq *tpos* saved-pos))))
              (t
               (setq *tpos* saved-pos))))))))
-  (let ((distinct nil) (star nil) (args nil) (order-by nil))
+  (let ((distinct nil) (star nil) (args nil) (order-by nil) (variadic-null-p nil))
     (cond
       ((punct-p (peek) "*") (next-tok) (setq star t))
       ((punct-p (peek) ")") nil)
@@ -1800,13 +2104,66 @@ return the resolved (name . window-spec) alist."
        (cond
          ((accept-kw "distinct") (setq distinct t))
          ((accept-kw "all") nil))
-       (setq args (parse-expr-list))
+       (let ((pos-args nil)
+             (named-args nil)
+             (saw-named nil)
+             (saw-variadic nil))
+         (loop
+           (cond
+             ((and (postgres-dialect-p) (accept-kw "variadic"))
+              (when saw-named
+                (syntax-err "VARIADIC argument cannot follow named argument"))
+              (setq saw-variadic t)
+              (let ((vexpr (parse-expr))
+                    (lc (string-downcase name)))
+                (unless (member lc '("json_build_array" "json_build_object"
+                                     "jsonb_build_array" "jsonb_build_object")
+                                :test #'string=)
+                  (unsupported "VARIADIC is not supported for ~A()" name))
+                (multiple-value-bind (vkind velems) (%pg-expand-variadic-const-arg vexpr)
+                  (cond
+                    ((eq vkind :null)
+                     (setq variadic-null-p t))
+                    ((eq vkind :elems)
+                     (dolist (ve velems)
+                       (push ve pos-args)))
+                    (t
+                     (unsupported "VARIADIC with non-constant expression is not supported"))))))
+             ((and (postgres-dialect-p)
+                   (name-at-p 0)
+                   (punct-at-p 1 "=")
+                   (punct-at-p 2 ">"))
+              (setq saw-named t)
+              (let ((pname (parse-name "parameter name")))
+                (advance-tok) ; =
+                (advance-tok) ; >
+                (push (cons pname (parse-expr)) named-args)))
+             (t
+              (when saw-named
+                (syntax-err "positional argument cannot follow named argument"))
+              (when saw-variadic
+                (syntax-err "VARIADIC argument must be the last argument"))
+              (push (parse-expr) pos-args)))
+           (unless (accept-punct *p-comma*)
+             (return)))
+         (setq pos-args (nreverse pos-args))
+         (setq args (if named-args
+                        (%pg-resolve-named-call-args name pos-args (nreverse named-args))
+                        pos-args)))
        (when (and (postgres-dialect-p) (accept-kw *kw-order*))
          (expect-kw *kw-by*)
          (unless (filter-applicable-p name args star)
            (syntax-err "ORDER BY inside function call is not valid on ~A()" name))
          (setq order-by (parse-order-list)))))
     (expect-punct ")")
+    (when variadic-null-p
+      (let ((lc (string-downcase name)))
+        (return-from parse-func-call
+          (pg-make-cast-expr (make-lit-expr :value :null)
+                             (if (or (string= lc "jsonb_build_array")
+                                     (string= lc "jsonb_build_object"))
+                                 "jsonb"
+                                 "json")))))
     (let* ((filter (parse-filter-clause name args star))
            (over (parse-over-clause)))
       (make-func-expr :name name :args args :distinct distinct :star star
@@ -2497,14 +2854,25 @@ COL-ALIASES after executing INNER with its original column scope intact."
                     (col-aliases (when alias (parse-opt-col-alias-list))))
                (return-from parse-table-factor
                  (%pg-build-generate-series-ref (nreverse args) alias col-aliases)))))
-         (let ((alias (parse-opt-alias)))
+         (let* ((alias (parse-opt-alias))
+                (col-aliases (when (and (postgres-dialect-p)
+                                        alias
+                                        (punct-at-p 0 *p-lparen*))
+                               (parse-opt-col-alias-list))))
            ;; SQLite optional table-scan hint: NOT INDEXED
-           (when (and (eq (svref *tkinds* *tpos*) :ident)
+           (when (and (not col-aliases)
+                      (eq (svref *tkinds* *tpos*) :ident)
                       (eq (svref *tvals* *tpos*) *kw-not*)
                       (kw-at-p 1 *kw-indexed*))
              (advance-tok)
              (advance-tok))
-           (make-table-ref :name name :alias alias :schema schema))))
+           (if col-aliases
+               (%pg-col-alias-sentinel-ref
+                (make-stmt-select
+                 :columns (list (make-select-item :expr (make-star-expr)))
+                 :from (make-table-ref :name name :alias nil :schema schema))
+                alias col-aliases)
+               (make-table-ref :name name :alias alias :schema schema)))))
       (t (syntax-err "expected a table reference in FROM")))))
 
 ;;;; ---------------------------------------------------------------------------
@@ -3177,6 +3545,16 @@ after the FOREIGN keyword; return (list child-column-names FK-DEF)."
           (t (push (parse-col-def) cols))))
       (setq more (accept-punct ",")))
     (expect-punct ")")
+    ;; PostgreSQL table storage parameters: WITH (param = value, ...)
+    (when (and (postgres-dialect-p) (accept-kw "with"))
+      (expect-punct "(")
+      (unless (punct-p (peek) ")")
+        (loop
+          (parse-name "storage parameter name")
+          (when (accept-punct "=")
+            (parse-expr))
+          (unless (accept-punct ",") (return))))
+      (expect-punct ")"))
     ;; table options after the column list: STRICT / WITHOUT ROWID, comma
     ;; separated in either order
     (let ((go-on t))
@@ -3967,6 +4345,22 @@ exactly as it would be on its own."
       (push (cons w :unsupported) pairs))
     (%build-char-bucket-table pairs)))
 
+(defun parse-pg-table-query ()
+  "Parse PostgreSQL `TABLE [ONLY] [schema.]name [*]' as `SELECT * FROM [schema.]name'."
+  (expect-kw "table")
+  (accept-kw "only")
+  (let ((first (parse-name "table name"))
+        (schema nil)
+        (name nil))
+    (setq name first)
+    (when (accept-punct *p-dot*)
+      (setq schema first
+            name (parse-name "table name")))
+    (accept-punct *p-star*)
+    (make-stmt-select
+     :columns (list (make-select-item :expr (make-star-expr)))
+     :from (make-table-ref :name name :alias nil :schema schema))))
+
 (defun parse-statement ()
   (let* ((pos *tpos*)
          (kind (svref *tkinds* pos)))
@@ -3977,6 +4371,8 @@ exactly as it would be on its own."
          s))
       ((not (eq kind :ident))
        (syntax-err "expected a SQL statement"))
+      ((and (postgres-dialect-p) (kw-at-p 0 "table"))
+       (parse-pg-table-query))
       (t
        (let ((ke (svref *tkws* pos)))
          (if (null ke)
