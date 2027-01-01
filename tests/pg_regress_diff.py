@@ -12,6 +12,7 @@ Required inputs (CLI flag or environment variable):
 Optional inputs:
   --pg-lib / PG_LIB            Directory added to LD_LIBRARY_PATH for PostgreSQL.
   --arterial / ARTERIAL_BIN    Path to the arterial executable (default: arterial).
+  --setup-sql PATH             Optional SQL file executed before each suite.
   --suites                     Comma-separated suite names (without .sql).
   --limit-per-file             Max non-meta statements executed per suite file.
   --file-timeout               Per-file wall-clock timeout in seconds (default: 30).
@@ -712,9 +713,15 @@ def run_suite(
     query_timeout: float,
     limit_per_file: int | None,
     multiset: bool,
+    setup_sql: str | None = None,
 ) -> dict[str, Any]:
     with open(sql_path, "r", encoding="utf-8", errors="replace") as fh:
         raw_sql = fh.read()
+
+    setup_items: list[SqlItem] = []
+    if setup_sql is not None:
+        with open(setup_sql, "r", encoding="utf-8", errors="replace") as fh:
+            setup_items = [it for it in split_pg_sql(fh.read()) if it.kind == "sql"]
 
     all_items = split_pg_sql(raw_sql)
     meta_items = [it for it in all_items if it.kind == "meta"]
@@ -759,6 +766,14 @@ def run_suite(
             database=PG_DEFAULT_DB,
             timeout=query_timeout,
         )
+
+        for s_item in setup_items:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"setup-sql timed out after {file_timeout:.1f}s")
+            q_timeout = min(query_timeout, max(0.2, remaining))
+            run_query_safe(pg_client, s_item.sql, timeout_s=q_timeout)
+            run_query_safe(art_client, s_item.sql, timeout_s=q_timeout)
 
         for item in sql_items:
             remaining = deadline - time.monotonic()
@@ -1108,6 +1123,10 @@ SELECT $$done$$;
     assert b == SQLSTATE_DIFF and m["tx_status_mismatch"] is True
     assert classify_result(err_div, err_div)[0] == MATCH
 
+    p = _build_parser()
+    assert p.parse_args(["--self-test"]).setup_sql is None
+    assert p.parse_args(["--setup-sql", "/tmp/test_setup.sql"]).setup_sql == "/tmp/test_setup.sql"
+
     print("self-test PASS: splitter (6 sql, 4 meta, nested comments, E-string, dollar-quote, scs=off, COPY STDIN) & classifier ok")
     return 0
 
@@ -1128,6 +1147,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path or name of the arterial executable.",
     )
     p.add_argument("--suites", help="Comma-separated suite names (without .sql); defaults to all *.sql in --corpus-dir.")
+    p.add_argument("--setup-sql", default=None, help="Optional SQL file executed before each suite on both PG and arterial-sql.")
     p.add_argument("--limit-per-file", type=int, help="Maximum non-meta SQL statements to run per file.")
     p.add_argument("--file-timeout", type=float, default=DEFAULT_FILE_TIMEOUT_S, help="Per-file timeout in seconds (default: 30).")
     p.add_argument("--query-timeout", type=float, default=DEFAULT_QUERY_TIMEOUT_S, help="Per-query timeout in seconds (default: 5).")
@@ -1150,6 +1170,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--corpus-dir or PG_REGRESS_DIR is required")
     if not os.path.isdir(args.corpus_dir):
         parser.error(f"corpus directory does not exist: {args.corpus_dir}")
+    if args.setup_sql is not None and not os.path.isfile(args.setup_sql):
+        parser.error(f"setup SQL file not found: {args.setup_sql}")
 
     if args.suites:
         suite_names = [s.strip() for s in args.suites.split(",") if s.strip()]
@@ -1184,6 +1206,7 @@ def main(argv: list[str] | None = None) -> int:
                     query_timeout=args.query_timeout,
                     limit_per_file=args.limit_per_file,
                     multiset=args.multiset,
+                    setup_sql=args.setup_sql,
                 )
                 suite_results.append(res)
                 c = res["counts"]
@@ -1205,6 +1228,7 @@ def main(argv: list[str] | None = None) -> int:
                 "file_timeout_s": args.file_timeout,
                 "query_timeout_s": args.query_timeout,
                 "limit_per_file": args.limit_per_file,
+                "setup_sql": args.setup_sql,
                 "suites": suite_results,
                 "totals": _compute_totals(suite_results),
             }
