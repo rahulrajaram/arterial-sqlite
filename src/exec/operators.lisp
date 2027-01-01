@@ -209,10 +209,20 @@ over the window frame, never by the GROUP BY aggregation)."
 
 (defun collect-agg-nodes (stmt)
   "All aggregate call nodes appearing in the SELECT list, HAVING or ORDER BY."
-  (let ((acc nil))
+  (let ((acc nil)
+        (pg-p (postgres-dialect-p)))
     (labels ((scan (e)
                (when e
                  (walk-expr (lambda (x)
+                              (when (and pg-p
+                                         (func-expr-p x)
+                                         (null (func-expr-over x))
+                                         (let ((nm (string-downcase (func-expr-name x))))
+                                           (member nm '("mode" "percentile_cont" "percentile_disc")
+                                                   :test #'string=)))
+                                (error 'sql-runtime-error :code "42809"
+                                       :message (format nil "WITHIN GROUP is required for ordered-set aggregate ~A"
+                                                        (string-downcase (func-expr-name x)))))
                               (when (aggregate-func-node-p x)
                                 (pushnew x acc :test #'eq)))
                             e))))
