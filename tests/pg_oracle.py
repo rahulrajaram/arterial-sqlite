@@ -2,9 +2,9 @@
 """PostgreSQL v3 wire protocol oracle harness for arterial-sql.
 
 Modes:
-  --generate --pg-bin <dir> --out <golden.json>
+  --generate --pg-bin <dir> --out <golden.json> [--suite {core,wave2} | --script <file>]
       Spin up an ephemeral local PostgreSQL instance from --pg-bin, execute
-      the core SQL session script, and write the pinned golden transcript JSON.
+      the selected SQL session script, and write the pinned golden transcript JSON.
   --replay <golden.json> [--repo <dir>] [--arterial <bin>]
       Start arterial-sql in server mode with ASQL_DIALECT=pg, replay every
       statement in <golden.json> over TCP pgwire v3, and compare columns,
@@ -70,6 +70,43 @@ CORE_SESSION_SQL: list[str] = [
     "ROLLBACK",
     "SELECT COUNT(*) AS cnt FROM t_core",
 ]
+
+# Wave-2 golden SQL session script covering casts/overflow/errors, numeric
+# modulo and division by zero, LIKE/ILIKE, format_type(), string helpers, and
+# pg_class.relpages for a freshly created empty table.
+WAVE2_SESSION_SQL: list[str] = [
+    "SELECT CAST(2.5 AS INTEGER)",
+    "SELECT CAST(-2.5 AS INTEGER)",
+    "SELECT CAST('99999999999999999999' AS BIGINT)",
+    "SELECT CAST('abc' AS INTEGER)",
+    "SELECT CAST('not-a-date' AS DATE)",
+    "SELECT 1.5 % 0.4",
+    "SELECT 1 / 0",
+    "SELECT 'Abc' LIKE 'abc'",
+    "SELECT 'Abc' ILIKE 'abc'",
+    "SELECT format_type(1043, NULL)",
+    "SELECT format_type(1043, 64)",
+    "SELECT format_type(1043, 4)",
+    "SELECT format_type(1042, 12)",
+    "SELECT format_type(1083, -1)",
+    "SELECT format_type(700, -1)",
+    "SELECT format_type(701, -1)",
+    "SELECT btrim('  hi  ')",
+    "SELECT lpad('7', 3, '0')",
+    "SELECT rpad('7', 3, '0')",
+    "SELECT left('abcdef', 2)",
+    "SELECT right('abcdef', 2)",
+    "SELECT split_part('a,b,c', ',', 2)",
+    "SELECT repeat('ab', 3)",
+    "SELECT reverse('abc')",
+    "CREATE TABLE empty_rel (id INT)",
+    "SELECT relpages FROM pg_catalog.pg_class WHERE relname = 'empty_rel'",
+]
+
+BUILTIN_SUITES: dict[str, list[str]] = {
+    "core": CORE_SESSION_SQL,
+    "wave2": WAVE2_SESSION_SQL,
+}
 
 # Planted defect expectations for --negative-control
 NEG_WRONG_ROW_VAL = "WRONG_VALUE"
@@ -291,8 +328,29 @@ def _compare_transcripts(
     return mismatches
 
 
-def generate_golden(pg_bin: str, out_path: str) -> None:
-    """Spin up an ephemeral PG instance from pg_bin, run CORE_SESSION_SQL, write golden JSON."""
+def _load_sql_script(script_path: str) -> list[str]:
+    """Load SQL statements from a file (one statement per non-blank, non-comment line)."""
+    statements: list[str] = []
+    with open(script_path, "r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("--"):
+                continue
+            stmt = line.rstrip(";").strip()
+            if stmt:
+                statements.append(stmt)
+    if not statements:
+        raise ValueError(f"SQL script contains no statements: {script_path}")
+    return statements
+
+
+def generate_golden(
+    pg_bin: str,
+    out_path: str,
+    sql_statements: list[str] | None = None,
+) -> None:
+    """Spin up an ephemeral PG instance from pg_bin, run sql_statements, write golden JSON."""
+    session_sql = sql_statements if sql_statements is not None else CORE_SESSION_SQL
     initdb = os.path.join(pg_bin, "initdb")
     pg_ctl = os.path.join(pg_bin, "pg_ctl")
     for tool in (initdb, pg_ctl):
@@ -346,14 +404,14 @@ def generate_golden(pg_bin: str, out_path: str) -> None:
                 raise RuntimeError(f"failed to query version(): {ver_res}")
             pg_version = ver_res["rows"][0][0] or ""
 
-            steps = [client.simple_query(sql) for sql in CORE_SESSION_SQL]
+            steps = [client.simple_query(sql) for sql in session_sql]
         finally:
             client.close()
 
         golden = {
             "schema_version": PG_SCHEMA_VERSION,
             "pg_version": pg_version,
-            "input_sha256": _compute_input_sha256(CORE_SESSION_SQL),
+            "input_sha256": _compute_input_sha256(session_sql),
             "steps": steps,
         }
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -537,6 +595,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--pg-bin", help="Directory containing initdb and pg_ctl (required for --generate).")
     parser.add_argument("--out", help="Output path for generated golden JSON (required for --generate).")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--suite",
+        choices=sorted(BUILTIN_SUITES),
+        help="Built-in SQL suite to execute (for --generate; default: core).",
+    )
+    source.add_argument(
+        "--script",
+        metavar="SQL_FILE",
+        help="File containing SQL statements to execute (for --generate).",
+    )
     parser.add_argument(
         "--repo",
         default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -558,7 +627,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.generate:
         if not args.pg_bin or not args.out:
             parser.error("--generate requires both --pg-bin and --out")
-        generate_golden(args.pg_bin, args.out)
+        if args.script:
+            sql_statements = _load_sql_script(args.script)
+        else:
+            sql_statements = BUILTIN_SUITES[args.suite or "core"]
+        generate_golden(args.pg_bin, args.out, sql_statements=sql_statements)
         return 0
     return replay_golden(args.replay, args.repo, args.arterial)
 
