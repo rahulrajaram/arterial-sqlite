@@ -568,9 +568,12 @@ Falls back to CL REM if either operand is non-finite or unparseable."
       ((eq op :div)
        (cond ((and ka kb) "NaN")
              (kb
-              (let ((na (sql-to-number a)))
-                (declare (ignore na))
-                0.0d0))
+              (let* ((na (sql-to-number a))
+                     (a-neg (if (floatp na)
+                                (= (logand (ash (double-to-u64-bits (float na 1.0d0)) -63) 1) 1)
+                                (< na 0)))
+                     (b-neg (eq kb :neg-inf)))
+                (if (eq a-neg b-neg) 0.0d0 -0.0d0)))
              (t
               (let ((nb (sql-to-number b)))
                 (if (zerop nb)
@@ -578,6 +581,14 @@ Falls back to CL REM if either operand is non-finite or unparseable."
                     (if (eq (eq ka :pos-inf) (> nb 0))
                         "Infinity"
                         "-Infinity"))))))
+      ((eq op :mod)
+       (cond ((and ka kb) "NaN")
+             (kb (float (sql-to-number a) 1.0d0))
+             (t
+              (let ((nb (sql-to-number b)))
+                (when (zerop nb)
+                  (error 'sql-runtime-error :code "22012" :message "division by zero"))
+                "NaN"))))
       (t "NaN"))))
 
 (defun sql-float-arith (op x y)
@@ -830,8 +841,9 @@ ESC is NIL or a character."
         s
         (subseq s start end))))
 
-(defun pg-parse-integer (s)
-  "Strict PostgreSQL integer parser. Raises sql-runtime-error 22P02 on invalid syntax."
+(defun pg-parse-integer (s &optional (type-name "bigint"))
+  "Strict PostgreSQL integer parser. Raises sql-runtime-error 22P02 on invalid syntax
+and 22003 with TYPE-NAME when outside signed 64-bit range."
   (let* ((trimmed (pg-trim-ws s))
          (n (length trimmed))
          (i 0)
@@ -853,7 +865,7 @@ ESC is NIL or a character."
                           :message (format nil "invalid input syntax for type integer: \"~A\"" s))))))
       (when (or (< val -9223372036854775808) (> val 9223372036854775807))
         (error 'sql-runtime-error :code "22003"
-               :message (format nil "value \"~A\" is out of range for type bigint" s)))
+               :message (format nil "value \"~A\" is out of range for type ~A" s type-name)))
       val)))
 
 (defun pg-float-text-nonzero-p (s)
@@ -1063,8 +1075,8 @@ Raises sql-runtime-error 22P02 on invalid syntax and 22003 on overflow/underflow
                  ((pg-special-float-kind v)
                   (error 'sql-runtime-error :code "22003"
                          :message (format nil "~A out of range" (pg-int-type-name ty))))
-                 ((stringp v) (pg-int-cast-result (pg-parse-integer v) ty))
-                 ((sql-blob-p v) (pg-int-cast-result (pg-parse-integer (utf8-to-string v)) ty))
+                 ((stringp v) (pg-int-cast-result (pg-parse-integer v (pg-int-type-name ty)) ty))
+                 ((sql-blob-p v) (pg-int-cast-result (pg-parse-integer (utf8-to-string v) (pg-int-type-name ty)) ty))
                  (t (error 'sql-runtime-error :code "22P02"
                            :message (format nil "invalid input syntax for type ~A: \"~A\"" ty v)))))
           ((member ty '("REAL" "FLOAT4") :test #'string=)

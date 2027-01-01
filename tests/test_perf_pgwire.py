@@ -168,6 +168,9 @@ class TestPgwireEncodeEdgeCases(unittest.TestCase):
                     [b"102", None, b"12.50", b"0.0050", b"f", "café € 中 🚀".encode("utf-8"), b"\\x"],
                     [b"103", b"-42", b"-0.05", b"-12.3400", None, None, None],
                     [b"104", b"1000", b"19.99", b"1234.5678", b"t", b"1.15", b"\\xdeadbeef"],
+                    # Known PG divergence: PG 17.12 rounds 12.34567 to 12.3457 on INSERT into
+                    # NUMERIC(12,4); arterial-sql currently stores the raw double and pgwire only
+                    # enforces minimum display scale, so the unrounded value is returned here.
                     [b"105", b"-1", b"1000000.99", b"12.34567", b"f", b"plain ascii", b"\\x01"],
                 ],
             )
