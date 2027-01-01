@@ -511,9 +511,54 @@ class TestSelectGenerateSeriesParity(unittest.TestCase):
                 _exec(art, "SELECT generate_series(1, generate_series(1, 3))")["sqlstate"],
                 "0A000",
             )
+            # Astra P2: CASE containing generate_series must be rejected
+            for q_case, exp_state in [
+                ("SELECT CASE WHEN false THEN generate_series(1,3) ELSE 0 END", "0A000"),
+                ("SELECT CASE generate_series(1,3) WHEN 1 THEN 1 ELSE 0 END", "0A000"),
+                ("SELECT CASE WHEN true THEN 0 ELSE generate_series(1,3) END", "0A000"),
+                ("SELECT CASE WHEN generate_series(1,3) = 1 THEN 1 ELSE 0 END", "42804"),
+            ]:
+                self.assertEqual(_exec(art, q_case)["sqlstate"], exp_state, q_case)
+                if pg:
+                    self.assertEqual(_exec(pg, q_case)["sqlstate"], exp_state, q_case)
+
+            # Astra P1: :plain expressions evaluate per emitted expanded row (volatile + empty range)
+            vr = _must_exec(art, "SELECT random(), generate_series(1, 3)")
+            self.assertEqual(len(vr["rows"]), 3)
+            self.assertEqual(len({r[0] for r in vr["rows"]}), 3)
+            er = _must_exec(art, "SELECT 1/0, generate_series(1, 0)")
+            self.assertEqual(er["rows"], [])
+
+            # Astra P2: plain LIMIT stops before evaluating later rows
+            lr = _must_exec(art, "SELECT 1/(generate_series(1, 3)-2) LIMIT 1")
+            self.assertEqual(lr["rows"], [["-1"]])
+            if pg:
+                self.assertEqual(
+                    _must_exec(pg, "SELECT 1/(generate_series(1, 3)-2) LIMIT 1")["rows"],
+                    [["-1"]],
+                )
+            # OFFSET=1 must still evaluate row 2 (k=1) and raise 22012
+            self.assertEqual(
+                _exec(art, "SELECT 1/(generate_series(1, 3)-1) LIMIT 1 OFFSET 1")["sqlstate"],
+                "22012",
+            )
+            # LIMIT 2 across multiple input rows stops cleanly
+            self.assertEqual(
+                _must_exec(art, "SELECT generate_series(1, 3) FROM (VALUES (10), (20)) v(a) LIMIT 2")["rows"],
+                [["1"], ["2"]],
+            )
+            # LIMIT 0 skips evaluation
+            self.assertEqual(
+                _must_exec(art, "SELECT 1/0, generate_series(1, 3) LIMIT 0")["rows"],
+                [],
+            )
             if pg:
                 self.assertEqual(_exec(pg, "SELECT generate_series(1, 3, 0)")["sqlstate"], "22023")
                 self.assertEqual(_exec(pg, "SELECT generate_series(1)")["sqlstate"], "42883")
+                self.assertEqual(
+                    _exec(pg, "SELECT 1/(generate_series(1, 3)-1) LIMIT 1 OFFSET 1")["sqlstate"],
+                    "22012",
+                )
         finally:
             art.close()
             if pg:

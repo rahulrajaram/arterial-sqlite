@@ -6510,6 +6510,24 @@ generate_series(...) calls.  Returns (values col-specs srf-specs)."
              (collect-srfs (e acc)
                (cond
                  ((or (null e) (subquery-expr-p e) (exists-expr-p e)) acc)
+                 ((case-expr-p e)
+                  (when (and (case-expr-operand e) (%pg-expr-has-gs-p (case-expr-operand e)))
+                    (error 'sql-unsupported-error :code "0A000"
+                           :message "set-returning functions are not allowed in CASE"))
+                  (dolist (w (case-expr-whens e))
+                    (when (%pg-expr-has-gs-p (car w))
+                      (if (null (case-expr-operand e))
+                          (error 'sql-runtime-error :code "42804"
+                                 :message "argument of CASE/WHEN must not return a set")
+                          (error 'sql-unsupported-error :code "0A000"
+                                 :message "set-returning functions are not allowed in CASE")))
+                    (when (%pg-expr-has-gs-p (cdr w))
+                      (error 'sql-unsupported-error :code "0A000"
+                             :message "set-returning functions are not allowed in CASE")))
+                  (when (and (case-expr-else e) (%pg-expr-has-gs-p (case-expr-else e)))
+                    (error 'sql-unsupported-error :code "0A000"
+                           :message "set-returning functions are not allowed in CASE"))
+                  acc)
                  ((%pg-gs-func-node-p e)
                   (let ((idx (register-srf e)))
                     (cons (cons idx e) acc)))
@@ -6557,24 +6575,48 @@ vector of generated integer values (empty vector on NULL arg or empty range)."
           (setf (aref out i) cur)
           (incf cur step))))))
 
-(defun %pg-expand-gs-row (col-specs srf-specs ec groups db emit-fn)
+(defun %pg-gs-static-limit-cap (limit-expr offset-expr params)
+  "Return non-negative (+ OFFSET LIMIT) when LIMIT-EXPR (and optional OFFSET-EXPR)
+are static integer literals or bound parameters, else NIL."
+  (labels ((static-int (e default-val)
+             (cond
+               ((null e) default-val)
+               ((lit-expr-p e)
+                (let ((v (lit-expr-value e)))
+                  (when (and (integerp v) (>= v 0)) v)))
+               ((and (param-expr-p e) (vectorp params))
+                (let ((idx (1- (param-expr-index e))))
+                  (when (and (>= idx 0) (< idx (length params)))
+                    (let ((v (aref params idx)))
+                      (when (and (integerp v) (>= v 0)) v)))))
+               (t nil))))
+    (when limit-expr
+      (let ((lim (static-int limit-expr nil))
+            (off (static-int offset-expr 0)))
+        (when (and lim off)
+          (+ off lim))))))
+
+(defun %pg-expand-gs-row (col-specs srf-specs ec groups db emit-fn &optional remaining-cap)
   "Evaluate one surviving input row through COL-SPECS/SRF-SPECS using PG 10+
-lockstep ProjectSet semantics, calling (FUNCALL EMIT-FN VALS) per output row."
+lockstep ProjectSet semantics, calling (FUNCALL EMIT-FN VALS) per output row.
+:PLAIN expressions are evaluated once per emitted row (so volatile functions
+produce distinct values per row and empty ranges skip evaluation).
+Returns the number of emitted rows; stops once REMAINING-CAP rows are emitted."
+  (when (and remaining-cap (<= remaining-cap 0))
+    (return-from %pg-expand-gs-row 0))
   (let* ((ncols (length col-specs))
          (nsrf (length srf-specs))
-         (plain-vals (make-array ncols))
          (srf-vecs (make-array nsrf))
-         (max-len 0))
-    (dotimes (i ncols)
-      (let ((spec (aref col-specs i)))
-        (when (eq (car spec) :plain)
-          (setf (aref plain-vals i) (eval-expr (second spec) ec)))))
+         (max-len 0)
+         (emitted 0))
     (dotimes (si nsrf)
       (let* ((s (aref srf-specs si))
              (vec (%pg-eval-gs-vec (third s) ec))
              (len (length vec)))
         (setf (aref srf-vecs si) vec)
         (when (> len max-len) (setq max-len len))))
+    (when (and remaining-cap (> max-len remaining-cap))
+      (setq max-len remaining-cap))
     (when (> max-len 0)
       (let ((gs-map (make-hash-table :test 'eq)))
         (dotimes (k max-len)
@@ -6583,7 +6625,7 @@ lockstep ProjectSet semantics, calling (FUNCALL EMIT-FN VALS) per output row."
               (let ((spec (aref col-specs i)))
                 (case (car spec)
                   (:plain
-                   (setf (aref vals i) (aref plain-vals i)))
+                   (setf (aref vals i) (eval-expr (second spec) ec)))
                   (:direct
                    (let ((vec (aref srf-vecs (second spec))))
                      (setf (aref vals i)
@@ -6599,7 +6641,9 @@ lockstep ProjectSet semantics, calling (FUNCALL EMIT-FN VALS) per output row."
                    (let ((rewritten (%pg-subst-gs-expr (second spec) gs-map)))
                      (setf (aref vals i)
                            (eval-expr (compile-query-expr rewritten groups db) ec)))))))
-            (funcall emit-fn vals)))))))
+            (funcall emit-fn vals)
+            (incf emitted)))))
+    emitted))
 
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
@@ -6778,17 +6822,26 @@ Returns (values COLUMN-NAMES ROWS)."
                                                             db params outers))
                           (values outnames (mapcar #'orow-values records))))
                       ;; No ORDER BY: emit plain fresh row vectors without OROW wrapping.
-                      (progn
+                      (let ((gs-stop-cap (when (and has-gs (not distinct))
+                                           (%pg-gs-static-limit-cap
+                                            (stmt-select-limit stmt)
+                                            (stmt-select-offset stmt)
+                                            params)))
+                            (gs-emitted 0))
                         (dolist (r rows)
+                          (when (and gs-stop-cap (>= gs-emitted gs-stop-cap))
+                            (return))
                           (when groups
                             (if single-group-p
                                 (setf (colgroup-values cg0) r)
                                 (fill-reusable-frame frame r)))
                           (when (or (null cwhere) (sql-truthy-p (eval-expr cwhere ec)))
                             (if has-gs
-                                (%pg-expand-gs-row
-                                 gs-col-specs gs-srf-specs ec groups db
-                                 (lambda (vals) (push vals acc)))
+                                (incf gs-emitted
+                                      (%pg-expand-gs-row
+                                       gs-col-specs gs-srf-specs ec groups db
+                                       (lambda (vals) (push vals acc))
+                                       (when gs-stop-cap (- gs-stop-cap gs-emitted))))
                                 (let ((vals (make-array ncols)))
                                   (dotimes (i ncols)
                                     (setf (aref vals i) (eval-expr (aref cproj i) ec)))
