@@ -1859,6 +1859,349 @@ token does not start a join.  KIND is :inner, :left, :right, :full or :cross."
           (natural (syntax-err "expected JOIN after NATURAL"))
           (t nil))))))
 
+(defun parse-opt-col-alias-list ()
+  "Parse an optional PostgreSQL derived-table column alias list `(c1, c2, ...)'."
+  (when (and (postgres-dialect-p) (accept-punct *p-lparen*))
+    (prog1 (parse-name-list)
+      (expect-punct *p-rparen*))))
+
+(defun %pg-parse-strict-int-string (s)
+  "Parse optional leading/trailing ASCII whitespace, optional +/- sign, and digits.
+Returns (values INTEGER T) or (values NIL NIL)."
+  (let* ((len (length s))
+         (i 0)
+         (end len)
+         (neg nil))
+    (loop while (and (< i end) (member (char s i) '(#\Space #\Tab #\Newline #\Return)))
+          do (incf i))
+    (loop while (and (> end i) (member (char s (1- end)) '(#\Space #\Tab #\Newline #\Return)))
+          do (decf end))
+    (when (>= i end) (return-from %pg-parse-strict-int-string (values nil nil)))
+    (let ((c (char s i)))
+      (cond ((char= c #\-) (setq neg t) (incf i))
+            ((char= c #\+) (incf i))))
+    (when (>= i end) (return-from %pg-parse-strict-int-string (values nil nil)))
+    (let ((acc 0))
+      (loop while (< i end) do
+        (let ((d (digit-char-p (char s i))))
+          (unless d (return-from %pg-parse-strict-int-string (values nil nil)))
+          (setq acc (+ (* acc 10) d))
+          (incf i)))
+      (values (if neg (- acc) acc) t))))
+
+(defun %pg-int-type-bounds (type-name)
+  "Return (values MIN MAX) for PG integer type TYPE-NAME, or NIL."
+  (let ((ty (and (stringp type-name) (string-downcase type-name))))
+    (cond
+      ((member ty '("int2" "smallint") :test #'string=)
+       (values -32768 32767))
+      ((member ty '("int" "integer" "int4") :test #'string=)
+       (values -2147483648 2147483647))
+      ((member ty '("int8" "bigint") :test #'string=)
+       (values -9223372036854775808 9223372036854775807))
+      (t nil))))
+
+(defun %pg-try-fold-gs-int (expr)
+  "Conservatively fold a constant integer/NULL expression for generate_series.
+Returns (values VAL OK-P) where VAL is :null or a signed 64-bit integer.
+Never signals; returns (values NIL NIL) for anything dynamic or out-of-range."
+  (let ((i64-min -9223372036854775808)
+        (i64-max 9223372036854775807))
+    (cond
+      ((lit-expr-p expr)
+       (let ((v (lit-expr-value expr)))
+         (cond ((eq v :null) (values :null t))
+               ((and (integerp v) (<= i64-min v i64-max)) (values v t))
+               (t (values nil nil)))))
+      ((unary-expr-p expr)
+       (multiple-value-bind (v ok) (%pg-try-fold-gs-int (unary-expr-arg expr))
+         (if (and ok (integerp v))
+             (case (unary-expr-op expr)
+               (:neg (let ((nv (- v)))
+                       (if (<= i64-min nv i64-max) (values nv t) (values nil nil))))
+               (:plus (values v t))
+               (otherwise (values nil nil)))
+             (values nil nil))))
+      ((cast-expr-p expr)
+       (multiple-value-bind (lo hi) (%pg-int-type-bounds (cast-expr-type expr))
+         (if (null lo)
+             (values nil nil)
+             (let ((arg (cast-expr-arg expr)))
+               (cond
+                 ((and (lit-expr-p arg) (eq (lit-expr-value arg) :null))
+                  (values :null t))
+                 ((and (lit-expr-p arg) (stringp (lit-expr-value arg)))
+                  (multiple-value-bind (n ok) (%pg-parse-strict-int-string (lit-expr-value arg))
+                    (if (and ok (<= lo n hi))
+                        (values n t)
+                        (values nil nil))))
+                 (t
+                  (multiple-value-bind (n ok) (%pg-try-fold-gs-int arg)
+                    (cond ((and ok (eq n :null)) (values :null t))
+                          ((and ok (integerp n) (<= lo n hi)) (values n t))
+                          (t (values nil nil))))))))))
+      ((binary-expr-p expr)
+       (let ((op (binary-expr-op expr)))
+         (if (member op '(:add :sub :mul))
+             (multiple-value-bind (l lok) (%pg-try-fold-gs-int (binary-expr-left expr))
+               (multiple-value-bind (r rok) (%pg-try-fold-gs-int (binary-expr-right expr))
+                 (if (and lok rok (integerp l) (integerp r))
+                     (let ((res (case op
+                                  (:add (+ l r))
+                                  (:sub (- l r))
+                                  (:mul (* l r)))))
+                       (if (<= i64-min res i64-max) (values res t) (values nil nil)))
+                     (values nil nil))))
+             (values nil nil))))
+      (t (values nil nil)))))
+
+(defun %pg-encode-gs-token (v)
+  (cond ((eq v :null) "null")
+        ((< v 0) (format nil "n~D" (- v)))
+        (t (format nil "~D" v))))
+
+(defun %pg-build-generate-series-ref (args alias col-aliases)
+  "Build a subquery-ref implementing PostgreSQL generate_series(start, stop [, step])."
+  (when (and col-aliases (> (length col-aliases) 1))
+    (error 'sql-runtime-error :code "42P10"
+           :message (format nil "table ~S has 1 columns available but ~D columns specified"
+                            alias (length col-aliases))))
+  (let ((nargs (length args)))
+    (unless (or (= nargs 2) (= nargs 3))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function generate_series() with ~D arguments does not exist"
+                              nargs)))
+    (let* ((start-e (first args))
+           (stop-e (second args))
+           (step-e (if (= nargs 3) (third args) (make-lit-expr :value 1)))
+           (table-alias (or alias "generate_series"))
+           (col-alias (cond (col-aliases (first col-aliases))
+                            (alias alias)
+                            (t "generate_series"))))
+      (multiple-value-bind (sv sok) (%pg-try-fold-gs-int start-e)
+        (multiple-value-bind (ev eok) (%pg-try-fold-gs-int stop-e)
+          (multiple-value-bind (stv stok) (%pg-try-fold-gs-int step-e)
+            (if (and sok eok stok)
+                (let ((encoded (format nil "__asql_gs__~A_~A_~A"
+                                       (%pg-encode-gs-token sv)
+                                       (%pg-encode-gs-token ev)
+                                       (%pg-encode-gs-token stv))))
+                  (make-subquery-ref
+                   :alias table-alias
+                   :query (make-stmt-select
+                           :columns (list (make-select-item
+                                           :expr (make-col-expr :name "generate_series")
+                                           :alias col-alias))
+                           :from (make-table-ref :name encoded :schema "pg_catalog" :alias nil))))
+                ;; Dynamic fallback: evaluate original AST expressions in a recursive CTE
+                ;; so casts, overflow checks, and parameters behave identically to PG.
+                (let* ((p-cte (make-cte-def
+                               :name "__asql_gs_p"
+                               :columns '("s" "e" "st")
+                               :recursive nil
+                               :query (make-stmt-select
+                                       :columns (list
+                                                 (make-select-item :expr start-e :alias "s")
+                                                 (make-select-item :expr stop-e :alias "e")
+                                                 (make-select-item
+                                                  :expr (make-func-expr
+                                                         :name "__asql_gs_step"
+                                                         :args (list start-e stop-e step-e))
+                                                  :alias "st")))))
+                       (s-col (make-col-expr :name "s"))
+                       (e-col (make-col-expr :name "e"))
+                       (v-col (make-col-expr :name "v"))
+                       (st-col (make-col-expr :name "st"))
+                       (anchor (make-stmt-select
+                                :columns (list (make-select-item :expr s-col :alias "v")
+                                               (make-select-item :expr e-col :alias "e")
+                                               (make-select-item :expr st-col :alias "st"))
+                                :from (make-table-ref :name "__asql_gs_p")
+                                :where (make-binary-expr
+                                        :op :eq
+                                        :left (make-func-expr
+                                               :name "__asql_gs_in_range"
+                                               :args (list s-col e-col st-col))
+                                        :right (make-lit-expr :value 1))))
+                       (step-arm (make-stmt-select
+                                  :columns (list (make-select-item
+                                                  :expr (make-binary-expr :op :add :left v-col :right st-col)
+                                                  :alias "v")
+                                                 (make-select-item :expr e-col :alias "e")
+                                                 (make-select-item :expr st-col :alias "st"))
+                                  :from (make-table-ref :name "__asql_gs_r")
+                                  :where (make-binary-expr
+                                          :op :eq
+                                          :left (make-func-expr
+                                                 :name "__asql_gs_can_step"
+                                                 :args (list v-col e-col st-col))
+                                          :right (make-lit-expr :value 1))))
+                       (r-cte (make-cte-def
+                               :name "__asql_gs_r"
+                               :columns '("v" "e" "st")
+                               :recursive t
+                               :query (make-stmt-setop :op :union-all :left anchor :right step-arm)))
+                       (outer (make-stmt-select
+                               :columns (list (make-select-item :expr v-col :alias col-alias))
+                               :from (make-table-ref :name "__asql_gs_r"))))
+                  (make-subquery-ref
+                   :alias table-alias
+                   :query (make-stmt-with :ctes (list p-cte r-cte) :query outer))))))))))
+
+(defun %pg-select-item-known-name (item)
+  "Return the output column name of SELECT-ITEM if statically known, else NIL."
+  (let ((a (select-item-alias item))
+        (e (select-item-expr item)))
+    (cond (a a)
+          ((col-expr-p e) (col-expr-name e))
+          ((func-expr-p e) (string-downcase (func-expr-name e)))
+          (t nil))))
+
+(defun %pg-wrap-subquery-col-aliases (inner alias col-aliases)
+  "Wrap derived-table subquery INNER with PostgreSQL column alias list COL-ALIASES."
+  (unless col-aliases
+    (return-from %pg-wrap-subquery-col-aliases
+      (make-subquery-ref :query inner :alias alias)))
+  (cond
+    ((stmt-values-p inner)
+     (let* ((rows (stmt-values-rows inner))
+            (ncols (if rows (length (first rows)) 0)))
+       (dolist (r (rest rows))
+         (unless (= (length r) ncols)
+           (error 'sql-runtime-error :code "42601"
+                  :message "VALUES lists must all be the same length")))
+       (when (> (length col-aliases) ncols)
+         (error 'sql-runtime-error :code "42P10"
+                :message (format nil "table ~S has ~D columns available but ~D columns specified"
+                                 alias ncols (length col-aliases))))
+       (let ((items nil)
+             (ncal (length col-aliases)))
+         (dotimes (i ncols)
+           (let* ((base-name (format nil "column~D" (1+ i)))
+                  (out-name (if (< i ncal) (nth i col-aliases) base-name)))
+             (push (make-select-item :expr (make-col-expr :name base-name)
+                                     :alias out-name)
+                   items)))
+         (make-subquery-ref
+          :alias alias
+          :query (make-stmt-select
+                  :columns (nreverse items)
+                  :from (make-subquery-ref :query inner :alias nil))))))
+    ((stmt-select-p inner)
+     (let* ((cols (stmt-select-columns inner))
+            (has-star (some (lambda (it) (star-expr-p (select-item-expr it))) cols)))
+       (if has-star
+           (make-subquery-ref :query inner :alias alias)
+           (let ((ncols (length cols))
+                 (ncal (length col-aliases)))
+             (when (> ncal ncols)
+               (error 'sql-runtime-error :code "42P10"
+                      :message (format nil "table ~S has ~D columns available but ~D columns specified"
+                                       alias ncols ncal)))
+             (let* ((orig-names (mapcar #'%pg-select-item-known-name cols))
+                    (unique-known (and (every #'stringp orig-names)
+                                       (= (length (remove-duplicates
+                                                   (mapcar #'string-downcase orig-names)
+                                                   :test #'string=))
+                                          ncols))))
+               (cond
+                 ((and (null (stmt-select-order-by inner))
+                       (null (stmt-select-group-by inner))
+                       (null (stmt-select-having inner)))
+                  (let ((new-cols nil))
+                    (dotimes (i ncols)
+                      (let ((it (nth i cols)))
+                        (push (make-select-item
+                               :expr (select-item-expr it)
+                               :alias (if (< i ncal)
+                                          (nth i col-aliases)
+                                          (select-item-alias it)))
+                              new-cols)))
+                    (let ((cloned (copy-stmt-select inner)))
+                      (setf (stmt-select-columns cloned) (nreverse new-cols))
+                      (make-subquery-ref :query cloned :alias alias))))
+                 (unique-known
+                  (let ((items nil))
+                    (dotimes (i ncols)
+                      (let ((orig (nth i orig-names)))
+                        (push (make-select-item
+                               :expr (make-col-expr :name orig)
+                               :alias (if (< i ncal) (nth i col-aliases) orig))
+                              items)))
+                    (make-subquery-ref
+                     :alias alias
+                     :query (make-stmt-select
+                             :columns (nreverse items)
+                             :from (make-subquery-ref :query inner :alias nil)))))
+                 (t
+                  (let ((new-cols nil))
+                    (dotimes (i ncols)
+                      (let ((it (nth i cols)))
+                        (push (make-select-item
+                               :expr (select-item-expr it)
+                               :alias (if (< i ncal)
+                                          (nth i col-aliases)
+                                          (select-item-alias it)))
+                              new-cols)))
+                    (let ((cloned (copy-stmt-select inner)))
+                      (setf (stmt-select-columns cloned) (nreverse new-cols))
+                      (make-subquery-ref :query cloned :alias alias))))))))))
+    ((or (stmt-setop-p inner) (stmt-with-p inner))
+     (let* ((leftmost (loop for s = inner
+                            then (cond ((stmt-setop-p s) (stmt-setop-left s))
+                                       ((stmt-with-p s) (stmt-with-query s))
+                                       (t nil))
+                            while (or (stmt-setop-p s) (stmt-with-p s))
+                            finally (return s))))
+       (cond
+         ((stmt-values-p leftmost)
+          (let* ((rows (stmt-values-rows leftmost))
+                 (ncols (if rows (length (first rows)) 0))
+                 (ncal (length col-aliases)))
+            (when (> ncal ncols)
+              (error 'sql-runtime-error :code "42P10"
+                     :message (format nil "table ~S has ~D columns available but ~D columns specified"
+                                      alias ncols ncal)))
+            (let ((items nil))
+              (dotimes (i ncols)
+                (let* ((base-name (format nil "column~D" (1+ i)))
+                       (out-name (if (< i ncal) (nth i col-aliases) base-name)))
+                  (push (make-select-item :expr (make-col-expr :name base-name)
+                                          :alias out-name)
+                        items)))
+              (make-subquery-ref
+               :alias alias
+               :query (make-stmt-select
+                       :columns (nreverse items)
+                       :from (make-subquery-ref :query inner :alias nil))))))
+         ((and (stmt-select-p leftmost)
+               (not (some (lambda (it) (star-expr-p (select-item-expr it)))
+                          (stmt-select-columns leftmost))))
+          (let* ((cols (stmt-select-columns leftmost))
+                 (ncols (length cols))
+                 (ncal (length col-aliases))
+                 (orig-names (mapcar #'%pg-select-item-known-name cols)))
+            (when (> ncal ncols)
+              (error 'sql-runtime-error :code "42P10"
+                     :message (format nil "table ~S has ~D columns available but ~D columns specified"
+                                      alias ncols ncal)))
+            (if (every #'stringp orig-names)
+                (let ((items nil))
+                  (dotimes (i ncols)
+                    (let ((orig (nth i orig-names)))
+                      (push (make-select-item
+                             :expr (make-col-expr :name orig)
+                             :alias (if (< i ncal) (nth i col-aliases) orig))
+                            items)))
+                  (make-subquery-ref
+                   :alias alias
+                   :query (make-stmt-select
+                           :columns (nreverse items)
+                           :from (make-subquery-ref :query inner :alias nil))))
+                (make-subquery-ref :query inner :alias alias))))
+         (t (make-subquery-ref :query inner :alias alias)))))
+    (t (make-subquery-ref :query inner :alias alias))))
+
 (defun parse-table-factor ()
   (let* ((pos *tpos*)
          (kind (svref *tkinds* pos)))
@@ -1871,10 +2214,15 @@ token does not start a join.  KIND is :inner, :left, :right, :full or :cross."
                            (parse-select))
                           (t (parse-from-clause)))))
          (expect-punct *p-rparen*)
-         (let ((alias (parse-opt-alias)))
+         (let* ((alias (parse-opt-alias))
+                (col-aliases (when (and alias (or (stmt-select-p inner)
+                                                  (stmt-values-p inner)
+                                                  (stmt-setop-p inner)
+                                                  (stmt-with-p inner)))
+                               (parse-opt-col-alias-list))))
            (if (or (stmt-select-p inner) (stmt-values-p inner)
                    (stmt-setop-p inner) (stmt-with-p inner))
-               (make-subquery-ref :query inner :alias alias)
+               (%pg-wrap-subquery-col-aliases inner alias col-aliases)
                (progn
                  (when alias
                    (unsupported "alias on a parenthesized join is not supported"))
@@ -1890,15 +2238,29 @@ token does not start a join.  KIND is :inner, :left, :right, :full or :cross."
            (setq schema first
                  name (parse-name "table name")))
          (when (and (postgres-dialect-p)
+                    (or (null schema) (string-equal schema "pg_catalog"))
                     (string-equal name "generate_series")
                     (accept-punct *p-lparen*))
-           (let ((depth 1))
-             (loop while (and (> depth 0) (not (eof-p (peek)))) do
-               (cond ((accept-punct *p-lparen*) (incf depth))
-                     ((accept-punct *p-rparen*) (decf depth))
-                     (t (advance-tok))))
-             (when (> depth 0)
-               (syntax-err "unterminated generate_series argument list"))))
+           (let ((args nil))
+             (unless (accept-punct *p-rparen*)
+               (loop
+                 (when (eof-p (peek))
+                   (syntax-err "unterminated generate_series argument list"))
+                 (push (parse-expr) args)
+                 (cond
+                   ((accept-punct *p-comma*)
+                    (when (eof-p (peek))
+                      (syntax-err "unterminated generate_series argument list")))
+                   ((accept-punct *p-rparen*)
+                    (return))
+                   ((eof-p (peek))
+                    (syntax-err "unterminated generate_series argument list"))
+                   (t
+                    (syntax-err "expected \",\" or \")\" in generate_series argument list")))))
+             (let* ((alias (parse-opt-alias))
+                    (col-aliases (when alias (parse-opt-col-alias-list))))
+               (return-from parse-table-factor
+                 (%pg-build-generate-series-ref (nreverse args) alias col-aliases)))))
          (let ((alias (parse-opt-alias)))
            ;; SQLite optional table-scan hint: NOT INDEXED
            (when (and (eq (svref *tkinds* *tpos*) :ident)
