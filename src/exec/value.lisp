@@ -420,6 +420,50 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
 ;;;; Arithmetic & concatenation
 ;;;; ---------------------------------------------------------------------------
 
+(defun pg-float-decimal-parts (x)
+  "Return (VALUES mantissa scale) for finite double-float X using its ~F decimal
+representation so that X == mantissa / 10^scale, or NIL when non-finite/unparseable."
+  (when (and (floatp x) (= x x) (= (- x x) 0.0d0))
+    (let* ((s (format nil "~F" x))
+           (n (length s))
+           (i 0)
+           (neg nil)
+           (saw-dot nil)
+           (digits 0)
+           (scale 0)
+           (val 0))
+      (when (and (< i n) (or (char= (char s i) #\-) (char= (char s i) #\+)))
+        (setq neg (char= (char s i) #\-))
+        (incf i))
+      (do () ((>= i n))
+        (let ((ch (char s i)))
+          (cond
+            ((digit-char-p ch)
+             (setq val (+ (* val 10) (digit-char-p ch)))
+             (incf digits)
+             (when saw-dot (incf scale)))
+            ((and (char= ch #\.) (not saw-dot))
+             (setq saw-dot t))
+            (t (return-from pg-float-decimal-parts nil))))
+        (incf i))
+      (when (> digits 0)
+        (values (if neg (- val) val) scale)))))
+
+(defun pg-exact-float-mod (fx fy)
+  "Compute exact decimal remainder of double-floats FX and FY (PG numeric mod).
+Falls back to CL REM if either operand is non-finite or unparseable."
+  (multiple-value-bind (mx sx) (pg-float-decimal-parts fx)
+    (multiple-value-bind (my sy) (pg-float-decimal-parts fy)
+      (if (and mx my (not (zerop my)))
+          (let* ((max-scale (max sx sy))
+                 (ix (* mx (expt 10 (- max-scale sx))))
+                 (iy (* my (expt 10 (- max-scale sy))))
+                 (r (rem ix iy)))
+            (if (zerop r)
+                0.0d0
+                (float (/ r (expt 10 max-scale)) 1.0d0)))
+          (rem fx fy)))))
+
 (defun sql-arith (op a b)
   (if (or (sql-null-p a) (sql-null-p b))
       +sql-null+
@@ -463,7 +507,7 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
                          (fy (sql-to-float y)))
                      (if (= fy 0.0d0)
                          (error 'sql-runtime-error :code "22012" :message "division by zero")
-                         (rem fx fy)))
+                         (pg-exact-float-mod fx fy)))
                    (let ((ix (sql-to-integer x))
                          (iy (sql-to-integer y)))
                      (if (zerop iy)
