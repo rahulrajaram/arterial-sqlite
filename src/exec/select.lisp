@@ -524,30 +524,51 @@ that AGG-SPEC so bucket representative rows come from the winning MIN/MAX row."
                      (and having (%sqlite-expr-has-bare-col-p having group-by))))
         cand))))
 
-(defun %sqlite-minmax-winning-row (mm-spec rows groups frame cg0 single-group-p rec-ec default-rep)
-  "In SQLite mode, return the row from ROWS containing the winning MIN or MAX
-value for MM-SPEC (for bare ungrouped columns).  Falls back to DEFAULT-REP when
-all rows are NULL or filtered out."
-  (let ((kind (agg-spec-kind mm-spec))
-        (carg (agg-spec-carg mm-spec))
-        (cfil (agg-spec-cfilter mm-spec))
-        (coll (agg-spec-coll mm-spec))
-        (best +sql-null+)
-        (best-row nil))
-    (dolist (r rows)
-      (when groups
-        (if single-group-p
-            (setf (colgroup-values cg0) r)
-            (fill-reusable-frame frame r)))
-      (when (or (null cfil) (sql-truthy-p (eval-expr cfil rec-ec)))
-        (let ((v (eval-expr carg rec-ec)))
-          (unless (sql-null-p v)
-            (if (null best-row)
-                (setq best v best-row r)
-                (let ((c (sql-value-compare v best coll)))
-                  (when (if (eq kind :min) (< c 0) (> c 0))
-                    (setq best v best-row r))))))))
-    (or best-row default-rep)))
+(defun %compute-bucket-aggs-with-mm-row (specs mm-spec default-rep rows groups db params outers frame cg0 single-group-p ec pg-p)
+  "Compute AGG-SPECS for one bucket's ROWS in a single pass while capturing
+the winning row for MM-SPEC (for SQLite bare ungrouped columns).
+Returns (values AMAP WINNING-ROW)."
+  (let ((amap (make-hash-table :test 'eq))
+        (fast-states nil)
+        (mm-state nil)
+        (best-row nil)
+        (slow-specs nil)
+        (dup-specs nil))
+    (dolist (sp specs)
+      (cond
+        ((agg-spec-canon-node sp)
+         (push sp dup-specs))
+        ((eq (agg-spec-kind sp) :other)
+         (push sp slow-specs))
+        (t
+         (let ((st (%init-agg-state sp pg-p)))
+           (when (eq sp mm-spec)
+             (setq mm-state st))
+           (push st fast-states)))))
+    (setq fast-states (nreverse fast-states))
+    (when fast-states
+      (dolist (r rows)
+        (when groups
+          (if single-group-p
+              (setf (colgroup-values cg0) r)
+              (fill-reusable-frame frame r)))
+        (dolist (st fast-states)
+          (if (eq st mm-state)
+              (let ((prev (agg-state-best st)))
+                (%update-agg-state st ec pg-p)
+                (when (not (eq (agg-state-best st) prev))
+                  (setq best-row r)))
+              (%update-agg-state st ec pg-p))))
+      (dolist (st fast-states)
+        (setf (gethash (agg-spec-node (agg-state-spec st)) amap)
+              (%finalize-agg-state st pg-p))))
+    (dolist (sp slow-specs)
+      (setf (gethash (agg-spec-node sp) amap)
+            (compute-aggregate (agg-spec-node sp) rows groups db params outers)))
+    (dolist (sp dup-specs)
+      (setf (gethash (agg-spec-node sp) amap)
+            (gethash (agg-spec-canon-node sp) amap)))
+    (values amap (or best-row default-rep))))
 
 (defun %has-cross-join-p (ref)
   (and (join-ref-p ref)
@@ -3585,6 +3606,13 @@ and boolean AND/OR."
          (t :bail))))
     (t :bail)))
 
+(defun %fljg-bool-spec-p (sp raw-expr)
+  "True when compiled FLJG spec SP (compiled from RAW-EXPR) is provably boolean-valued."
+  (case (first sp)
+    ((:cmp :and :or :is-null :is-not-null) t)
+    (:lit (and (lit-expr-p raw-expr) (lit-expr-bool-p raw-expr)))
+    (t nil)))
+
 (defun %fljg-eval-spec (sp rep-l rep-r final-aggs)
   (let ((kind (first sp)))
     (case kind
@@ -3600,15 +3628,14 @@ and boolean AND/OR."
        (let ((op (second sp))
              (v1 (%fljg-eval-spec (third sp) rep-l rep-r final-aggs))
              (v2 (%fljg-eval-spec (fourth sp) rep-l rep-r final-aggs)))
-         (if (and (floatp v1) (floatp v2) (= v1 v1) (= v2 v2)
-                  (eq op :sub))
-             (let ((r (- v1 v2)))
-               (if (= (- r r) 0.0d0) r (sql-arith op v1 v2)))
-             (if (and (floatp v1) (floatp v2) (= v1 v1) (= v2 v2)
-                      (eq op :add))
-                 (let ((r (+ v1 v2)))
-                   (if (= (- r r) 0.0d0) r (sql-arith op v1 v2)))
-                 (sql-arith op v1 v2)))))
+         (if (and (floatp v1) (floatp v2)
+                  (finite-double-p v1) (finite-double-p v2)
+                  (or (eq op :sub) (eq op :add)))
+             (handler-case
+                 (let ((r (if (eq op :sub) (- v1 v2) (+ v1 v2))))
+                   (if (finite-double-p r) r (sql-arith op v1 v2)))
+               (arithmetic-error () (sql-arith op v1 v2)))
+             (sql-arith op v1 v2))))
       (:cmp
        (let ((op (second sp))
              (v1 (%fljg-eval-spec (third sp) rep-l rep-r final-aggs))
@@ -3688,16 +3715,28 @@ and boolean AND/OR."
                                      (t (< (order-compare-values a1 b1 d1 n1 co1) 0))))))))))
         (%fgbc-sort-rows out kcis kdirs knulls kcolls))))
 
-(defun %fljg-select-list-simple-p (cols)
-  "True when every SELECT item in an EXISTS subquery is a literal, star, or column."
+(defun %fljg-select-list-simple-p (cols s-alias s-cvec)
+  "True when every SELECT item in an EXISTS subquery is a literal, star
+(unqualified or matching S-ALIAS), or a column validated against S-CVEC."
   (dolist (it cols t)
     (let ((e (select-item-expr it)))
-      (unless (or (lit-expr-p e) (star-expr-p e) (col-expr-p e))
+      (unless (or (lit-expr-p e)
+                  (and (star-expr-p e)
+                       (or (null (star-expr-table e))
+                           (string= (star-expr-table e) s-alias)))
+                  (and (col-expr-p e)
+                       (let ((tbl (col-expr-table e))
+                             (col (col-expr-name e)))
+                         (and (or (null tbl) (string= tbl s-alias))
+                              (find col s-cvec :test #'string=)))))
         (return nil)))))
 
-(defun %fljg-resolve-exists-col (e s-alias s-name s-cvec l-alias l-name l-cvec)
-  "Resolve E in an EXISTS subquery against inner table S and outer left table L.
-Returns (values :inner ci) or (values :outer-left ci), or NIL if invalid/ambiguous."
+(defun %fljg-resolve-exists-col (e s-alias s-name s-cvec l-alias l-name l-cvec r-alias r-name r-cvec)
+  "Resolve E in an EXISTS subquery against inner table S and the full outer
+namespace (both left table L and right table R).
+Returns (values :inner ci) or (values :outer-left ci), or NIL if invalid,
+ambiguous, or referencing the outer right table."
+  (declare (ignore s-name l-name r-name))
   (when (col-expr-p e)
     (let ((tbl (col-expr-table e))
           (col (col-expr-name e)))
@@ -3708,18 +3747,32 @@ Returns (values :inner ci) or (values :outer-left ci), or NIL if invalid/ambiguo
                ((>= ci n))
              (when (string= (aref s-cvec ci) col)
                (return-from %fljg-resolve-exists-col (values :inner ci)))))
-         (let ((n (length l-cvec)))
-           (do ((ci 0 (1+ ci)))
-               ((>= ci n))
-             (when (string= (aref l-cvec ci) col)
-               (return-from %fljg-resolve-exists-col (values :outer-left ci)))))
-         nil)
+         (let ((l-ci nil)
+               (r-hit nil))
+           (let ((n (length l-cvec)))
+             (do ((ci 0 (1+ ci)))
+                 ((>= ci n))
+               (when (string= (aref l-cvec ci) col)
+                 (setq l-ci ci)
+                 (return))))
+           (let ((n (length r-cvec)))
+             (do ((ci 0 (1+ ci)))
+                 ((>= ci n))
+               (when (string= (aref r-cvec ci) col)
+                 (setq r-hit t)
+                 (return))))
+           (cond
+             ((and l-ci r-hit) nil)
+             (r-hit nil)
+             (l-ci (values :outer-left l-ci))
+             (t nil))))
         ((string= tbl s-alias)
          (let ((n (length s-cvec)))
            (do ((ci 0 (1+ ci)))
                ((>= ci n) nil)
              (when (string= (aref s-cvec ci) col)
                (return-from %fljg-resolve-exists-col (values :inner ci))))))
+        ((string= tbl r-alias) nil)
         ((string= tbl l-alias)
          (let ((n (length l-cvec)))
            (do ((ci 0 (1+ ci)))
@@ -3738,7 +3791,7 @@ without cross-type TEXT/numeric coercion."
 (defun %fljg-col-aff (tbl ci)
   (sql-type-affinity (colinfo-type (aref (asql-table-columns tbl) ci))))
 
-(defun %fljg-compile-exists-semi (ex-expr not-p lgroups ltbl l-alias l-name l-cvec db)
+(defun %fljg-compile-exists-semi (ex-expr not-p lgroups ltbl l-alias l-name l-cvec r-alias r-name r-cvec db)
   "Compile a single-table correlated EXISTS/NOT EXISTS semi-join subquery into
 (list STBL SKEY-CI LKEY-CI LOCAL-PRED-FN NOT-P), or NIL to bail."
   (let ((q (exists-expr-query ex-expr)))
@@ -3752,8 +3805,7 @@ without cross-type TEXT/numeric coercion."
                  (null (stmt-select-limit q))
                  (null (stmt-select-offset q))
                  (stmt-select-where q)
-                 (table-ref-p (stmt-select-from q))
-                 (%fljg-select-list-simple-p (stmt-select-columns q)))
+                 (table-ref-p (stmt-select-from q)))
       (return-from %fljg-compile-exists-semi nil))
     (let ((sref (stmt-select-from q)))
       (when (or (%temp-shadowed-table-ref-p db sref)
@@ -3772,6 +3824,17 @@ without cross-type TEXT/numeric coercion."
                (eq-l-ci nil)
                (local-preds nil)
                (pg-p (postgres-dialect-p)))
+          (dolist (it (stmt-select-columns q))
+            (let ((e (select-item-expr it)))
+              (when (col-expr-p e)
+                (let ((tbl (col-expr-table e))
+                      (col (col-expr-name e)))
+                  (when (and tbl (string= tbl s-alias)
+                             (not (find col s-cvec :test #'string=)))
+                    (error 'sql-runtime-error :code "42703"
+                           :message (format nil "no such column: ~A.~A" tbl col)))))))
+          (unless (%fljg-select-list-simple-p (stmt-select-columns q) s-alias s-cvec)
+            (return-from %fljg-compile-exists-semi nil))
           (dolist (conj (conjuncts (stmt-select-where q)))
             (let ((handled-eq nil))
               (when (and (binary-expr-p conj)
@@ -3781,9 +3844,9 @@ without cross-type TEXT/numeric coercion."
                 (let ((e1 (binary-expr-left conj))
                       (e2 (binary-expr-right conj)))
                   (multiple-value-bind (w1 c1)
-                      (%fljg-resolve-exists-col e1 s-alias s-name s-cvec l-alias l-name l-cvec)
+                      (%fljg-resolve-exists-col e1 s-alias s-name s-cvec l-alias l-name l-cvec r-alias r-name r-cvec)
                     (multiple-value-bind (w2 c2)
-                        (%fljg-resolve-exists-col e2 s-alias s-name s-cvec l-alias l-name l-cvec)
+                        (%fljg-resolve-exists-col e2 s-alias s-name s-cvec l-alias l-name l-cvec r-alias r-name r-cvec)
                       (when (and w1 w2 (not (eq w1 w2)))
                         (when eq-s-ci
                           (return-from %fljg-compile-exists-semi nil))
@@ -3812,7 +3875,7 @@ without cross-type TEXT/numeric coercion."
             (return-from %fljg-compile-exists-semi nil))
           (list stbl eq-s-ci eq-l-ci (nreverse local-preds) not-p))))))
 
-(defun %fljg-compile-where (where lgroups ltbl l-alias l-name l-cvec groups db)
+(defun %fljg-compile-where (where lgroups ltbl l-alias l-name l-cvec r-alias r-name r-cvec groups db)
   "Partition WHERE conjuncts into (values LEFT-PRED-FNS SEMI-JOINS OK-P)."
   (when (null where)
     (return-from %fljg-compile-where (values nil nil t)))
@@ -3822,7 +3885,7 @@ without cross-type TEXT/numeric coercion."
       (cond
         ((exists-expr-p conj)
          (let ((sm (%fljg-compile-exists-semi
-                    conj (exists-expr-not-p conj) lgroups ltbl l-alias l-name l-cvec db)))
+                    conj (exists-expr-not-p conj) lgroups ltbl l-alias l-name l-cvec r-alias r-name r-cvec db)))
            (unless sm
              (return-from %fljg-compile-where (values nil nil nil)))
            (push sm semis)))
@@ -3831,7 +3894,7 @@ without cross-type TEXT/numeric coercion."
               (exists-expr-p (unary-expr-arg conj)))
          (let* ((ex (unary-expr-arg conj))
                 (sm (%fljg-compile-exists-semi
-                     ex (not (exists-expr-not-p ex)) lgroups ltbl l-alias l-name l-cvec db)))
+                     ex (not (exists-expr-not-p ex)) lgroups ltbl l-alias l-name l-cvec r-alias r-name r-cvec db)))
            (unless sm
              (return-from %fljg-compile-where (values nil nil nil)))
            (push sm semis)))
@@ -3920,7 +3983,7 @@ duplicate aggregate evaluation. Returns (values OUTNAMES ROWS T) or (values NIL 
                 (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
               (multiple-value-bind (left-fns semis where-ok)
                   (%fljg-compile-where (stmt-select-where stmt)
-                                       lgroups ltbl l-alias l-name l-cvec groups db)
+                                       lgroups ltbl l-alias l-name l-cvec r-alias r-name r-cvec groups db)
                 (unless where-ok
                   (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
                 (let ((group-by (expand-group-by (stmt-select-group-by stmt) stmt)))
@@ -3981,7 +4044,9 @@ duplicate aggregate evaluation. Returns (values OUTNAMES ROWS T) or (values NIL 
                         (let ((hspec (when having
                                        (let ((sp (%fljg-compile-expr having groups db #'add-agg)))
                                          (when (or (eq sp :bail)
-                                                   (not (%fljg-spec-grouped-p sp gsides gcis ngby)))
+                                                   (not (%fljg-spec-grouped-p sp gsides gcis ngby))
+                                                   (and (postgres-dialect-p)
+                                                        (not (%fljg-bool-spec-p sp having))))
                                            (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
                                          sp))))
                           (multiple-value-bind (kcis kdirs knulls kcolls)
@@ -4444,31 +4509,43 @@ Returns (values COLUMN-NAMES ROWS)."
                                                       (when found t))))))
                               (mm-spec (%sqlite-minmax-bare-col-spec agg-specs proj having group-by pg-p))
                               (passing nil))
+                          (when (and pg-p having
+                                     (or (and (lit-expr-p having)
+                                              (not (lit-expr-bool-p having))
+                                              (not (sql-null-p (lit-expr-value having)))
+                                              (not (eq (lit-expr-value having) :null)))
+                                         (and (aggregate-func-node-p having)
+                                              (not (%pg-bool-ast-p having)))
+                                         (and (binary-expr-p having)
+                                              (member (binary-expr-op having) '(:add :sub :mul :div :mod)))))
+                            (error 'sql-runtime-error :code "42804"
+                                   :message "argument of HAVING must be type boolean"))
                           (dolist (b buckets)
-                            (let* ((amap (%compute-bucket-aggs agg-specs (gbucket-rows b) groups
-                                                               db params outers
-                                                               frame cg0 single-group-p rec-ec pg-p))
-                                   (rep (if mm-spec
-                                            (%sqlite-minmax-winning-row mm-spec (gbucket-rows b)
-                                                                        groups frame cg0 single-group-p
-                                                                        rec-ec (gbucket-rep b))
+                            (multiple-value-bind (amap rep)
+                                (if mm-spec
+                                    (%compute-bucket-aggs-with-mm-row
+                                     agg-specs mm-spec (gbucket-rep b) (gbucket-rows b)
+                                     groups db params outers frame cg0 single-group-p rec-ec pg-p)
+                                    (values (%compute-bucket-aggs
+                                             agg-specs (gbucket-rows b) groups
+                                             db params outers frame cg0 single-group-p rec-ec pg-p)
                                             (gbucket-rep b)))
-                                   (bframe (row->frame groups rep))
-                                   (ec (make-ectx :frame bframe :outers outers :db db :params params
-                                                  :agg amap)))
-                              (when (if having-aliases
-                                        (let* ((vals (provisional-project-values proj ec ncols))
-                                               (alias-frame (make-rowframe
-                                                             :groups (list (make-colgroup
-                                                                            :alias nil
-                                                                            :names outnames
-                                                                            :values vals))))
-                                               (hec (make-ectx :frame bframe
-                                                               :outers (cons alias-frame outers)
-                                                               :db db :params params :agg amap)))
-                                          (sql-truthy-p (eval-expr having hec)))
-                                        (or (null having) (sql-truthy-p (eval-expr having ec))))
-                                (push ec passing))))
+                              (let* ((bframe (row->frame groups rep))
+                                     (ec (make-ectx :frame bframe :outers outers :db db :params params
+                                                    :agg amap)))
+                                (when (if having-aliases
+                                          (let* ((vals (provisional-project-values proj ec ncols))
+                                                 (alias-frame (make-rowframe
+                                                               :groups (list (make-colgroup
+                                                                              :alias nil
+                                                                              :names outnames
+                                                                              :values vals))))
+                                                 (hec (make-ectx :frame bframe
+                                                                 :outers (cons alias-frame outers)
+                                                                 :db db :params params :agg amap)))
+                                            (sql-truthy-p (eval-expr having hec)))
+                                          (or (null having) (sql-truthy-p (eval-expr having ec))))
+                                  (push ec passing)))))
                           (setq passing (nreverse passing))
                           (let ((cproj (when win-nodes
                                          (let ((v (make-array ncols))
