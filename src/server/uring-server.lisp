@@ -327,6 +327,34 @@ COMMIT replays the recorded changes onto SHARED's latest committed catalog
             (conn-eof c) t))
     (values))
 
+  (defun conn-out-pending-p (c)
+    (let ((sess (conn-sess c)))
+      (or (< (conn-outstart c) (conn-outend c))
+          (and sess (> (asql.pgwire::pg-session-outtotal sess) 0)))))
+
+  (defun flush-pending-conns (conns epfd)
+    "Drain and flush pending outbound bytes for any open connection (e.g. async NOTIFY)."
+    (let ((to-close nil))
+      (maphash (lambda (fd c)
+                 (declare (ignore fd))
+                 (when (and c (not (conn-eof c)) (conn-out-pending-p c))
+                   (handler-case
+                       (progn
+                         (when (conn-sess c)
+                           (conn-drain-session-output c))
+                         (conn-flush c)
+                         (conn-update-epoll c epfd)
+                         (when (or (conn-eof c)
+                                   (and (conn-sess c) (pg-closed-p (conn-sess c))))
+                           (ignore-errors (conn-flush c))
+                           (push c to-close)))
+                     (error ()
+                       (push c to-close)))))
+               conns)
+      (dolist (c to-close)
+        (ignore-errors (close-conn c epfd conns))))
+    (values))
+
   (defun service-conn (c epfd ev conns shared-db)
     (when (or (/= 0 (logand ev +epoll-in+))
               (/= 0 (logand ev (logior +epoll-err+ +epoll-hup+))))
@@ -408,7 +436,8 @@ COMMIT replays the recorded changes onto SHARED's latest committed catalog
                                     (c (gethash data conns)))
                                 (cond
                                   (lst (accept-loop lst epfd conns shared-db))
-                                  (c (service-conn c epfd ev conns shared-db))))))
+                                  (c (service-conn c epfd ev conns shared-db)
+                                     (flush-pending-conns conns epfd))))))
                          (error ()
                            (let ((c (gethash data conns)))
                              (when c
