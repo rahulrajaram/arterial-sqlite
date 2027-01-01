@@ -1064,9 +1064,21 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
 
 ;;; --- PostgreSQL 17.12 JSONB parity helpers & scalar functions ---------------
 
+(defun %pg-check-numeric-bounds (int-len nz rlen frac-len signed-exp)
+  "Enforce PostgreSQL 17.12 NUMERIC bounds: max dscale 16383 and max dweight 131071."
+  (let ((scale (max 0 (- frac-len signed-exp))))
+    (when (> scale 16383)
+      (error 'sql-runtime-error :code "22003"
+             :message "value out of range: numeric overflow")))
+  (when (< nz rlen)
+    (let ((dweight (+ (- int-len nz 1) signed-exp)))
+      (when (> dweight 131071)
+        (error 'sql-runtime-error :code "22003"
+               :message "value out of range: numeric overflow")))))
+
 (defun %pg-jsonb-parse-num (text)
   "Parse validated JSON number TEXT into exact base-10 PG numeric representation:
-(neg-p digits scale extra-zeros). Signals 22003 when exponent exceeds PG limits."
+(neg-p digits scale extra-zeros). Signals 22003 when exponent/scale exceeds PG limits."
   (let* ((n (length text))
          (i 0)
          (neg-p nil)
@@ -1096,11 +1108,12 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
         (let ((d (digit-char-p (char text i))))
           (when d
             (setq exp-val (+ (* exp-val 10) d))
-            (when (> exp-val 524288)
+            (when (>= exp-val 1073741824)
               (error 'sql-runtime-error :code "22003"
                      :message "value out of range: numeric overflow"))))
         (incf i)))
     (let* ((signed-exp (if exp-neg (- exp-val) exp-val))
+           (int-len (- int-end int-start))
            (f (- frac-end frac-start))
            (raw-digits (concatenate 'string
                                     (subseq text int-start int-end)
@@ -1108,6 +1121,7 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
            (rlen (length raw-digits))
            (nz 0))
       (loop while (and (< nz rlen) (char= (char raw-digits nz) #\0)) do (incf nz))
+      (%pg-check-numeric-bounds int-len nz rlen f signed-exp)
       (if (= nz rlen)
           (list nil "0" (max 0 (- f signed-exp)) 0)
           (let* ((sig (subseq raw-digits nz))

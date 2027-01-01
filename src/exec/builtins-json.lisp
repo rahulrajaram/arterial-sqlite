@@ -1073,17 +1073,21 @@ Returns (values ndim dims flat-items). Empty trees collapse to (values 0 nil nil
         (unless (or (= n 1) (= n 2)) (wrong-arg-count "json_array_length")))
     (if (builtin-null-arg-p args)
         +sql-null+
-        (let* ((root (%json-decode-doc-arg (first args)))
-               (node (if (= n 1) root
-                         (jp-eval-path root (jp-parse-path (sql-to-text (second args)))))))
-          (cond ((null node) +sql-null+)
-                ((eq (jnode-kind node) :array) (length (jnode-items node)))
-                ((postgres-dialect-p)
-                 (error 'sql-runtime-error :code "22023"
-                        :message (if (eq (jnode-kind node) :object)
-                                     "cannot get array length of a non-array"
-                                     "cannot get array length of a scalar")))
-                (t 0))))))
+        (progn
+          (when (and (postgres-dialect-p) (not (stringp (first args))))
+            (error 'sql-runtime-error :code "42883"
+                   :message "function json_array_length does not exist for given argument type"))
+          (let* ((root (%json-decode-doc-arg (first args)))
+                 (node (if (= n 1) root
+                           (jp-eval-path root (jp-parse-path (sql-to-text (second args)))))))
+            (cond ((null node) +sql-null+)
+                  ((eq (jnode-kind node) :array) (length (jnode-items node)))
+                  ((postgres-dialect-p)
+                   (error 'sql-runtime-error :code "22023"
+                          :message (if (eq (jnode-kind node) :object)
+                                       "cannot get array length of a non-array"
+                                       "cannot get array length of a scalar")))
+                  (t 0)))))))
 
 (defun %json-pretty-indent (v)
   (if (or (null v) (sql-null-p v))
