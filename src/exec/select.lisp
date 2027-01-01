@@ -182,11 +182,76 @@ Signals SQL-RUNTIME-ERROR when the counts disagree."
                                     (length nv))))
           nv))))
 
-(defun exec-cte-def (def db params env)
+(defun %cte-safe-pass-through-p (stmt cte-name)
+  "True when STMT is a plain single-table SELECT reading only CTE-NAME with no
+WHERE, GROUP BY, HAVING, DISTINCT, ORDER BY, window, join, aggregate, or
+subquery — so a parent LIMIT can soundly stop CTE fixpoint evaluation early."
+  (and (stmt-select-p stmt)
+       (null (stmt-select-distinct stmt))
+       (null (stmt-select-distinct-on stmt))
+       (null (stmt-select-where stmt))
+       (null (stmt-select-group-by stmt))
+       (null (stmt-select-having stmt))
+       (null (stmt-select-order-by stmt))
+       (null (stmt-select-windows stmt))
+       (let ((from (stmt-select-from stmt)))
+         (and (table-ref-p from)
+              (let ((schema (asql.sql::table-ref-schema from)))
+                (and (or (null schema) (string= schema ""))
+                     (string-equal (table-ref-name from) cte-name)))))
+       (every (lambda (item)
+                (and (select-item-p item)
+                     (let ((e (select-item-expr item)))
+                       (or (star-expr-p e)
+                           (col-expr-p e)
+                           (lit-expr-p e)))))
+              (stmt-select-columns stmt))))
+
+(defun %cte-eval-nonneg-int (expr db params outer-ectx)
+  "Evaluate a LIMIT/OFFSET expression when it is a literal integer (or simple
+parameter) returning a non-negative integer, else NIL."
+  (declare (ignore db outer-ectx))
+  (cond
+    ((null expr) 0)
+    ((and (lit-expr-p expr) (integerp (lit-expr-value expr)) (>= (lit-expr-value expr) 0))
+     (lit-expr-value expr))
+    ((and (param-expr-p expr) params)
+     (let ((idx (param-expr-index expr)))
+       (when (and idx (> idx 0) (<= idx (length params)))
+         (let ((v (aref params (1- idx))))
+           (when (and (integerp v) (>= v 0)) v)))))
+    (t nil)))
+
+(defun %cte-outer-row-limit (stmt cte-name db params outer-ectx)
+  "Return the exact max row count needed from CTE-NAME for STMT, or NIL if
+unbounded or unsafe to short-circuit."
+  (when (and (%cte-safe-pass-through-p stmt cte-name)
+             (stmt-select-limit stmt))
+    (let ((lim (%cte-eval-nonneg-int (stmt-select-limit stmt) db params outer-ectx))
+          (off (%cte-eval-nonneg-int (stmt-select-offset stmt) db params outer-ectx)))
+      (when (and lim off)
+        (+ lim off)))))
+
+(defun %cte-nested-with-limit (stmt limit db params outer-ectx)
+  "If STMT is a WITH whose body passes through its last CTE without filtering,
+return the tighter of LIMIT and STMT's own outer limit (if any)."
+  (when (and limit (stmt-with-p stmt))
+    (let* ((ctes (stmt-with-ctes stmt))
+           (last-cte (car (last ctes))))
+      (when (and last-cte
+                 (= (length ctes) 1)
+                 (%cte-safe-pass-through-p (stmt-with-query stmt) (cte-def-name last-cte)))
+        (let ((own (%cte-outer-row-limit (stmt-with-query stmt) (cte-def-name last-cte)
+                                         db params outer-ectx)))
+          (if own (min limit own) limit))))))
+
+(defun exec-cte-def (def db params env &optional row-limit)
   "Evaluate one CTE definition DEF.  A CTE of a WITH RECURSIVE clause whose
 body is an anchor UNION [ALL] recursive-term chain is evaluated as a fixpoint:
 the anchor arms run once into the working and result tables, then the recursive
-arm is re-evaluated against the current working table until it yields no rows.
+arm is re-evaluated against the current working table until it yields no rows
+(or ROW-LIMIT rows have been accumulated when supplied by a safe pass-through
+outer LIMIT).
 Returns (values COLUMN-NAMES ROWS)."
   (let* ((body (cte-def-query def))
          (name (cte-def-name def))
@@ -227,77 +292,115 @@ Returns (values COLUMN-NAMES ROWS)."
          ;; sees: install them before the recursive term ever runs
          (setq cols (cte-declared-columns def cols))
          ;; ---- fixpoint loop ------------------------------------------------
-         (let ((rec-op (car (last ops)))
-               (working (copy-list anchor))
-               (result (copy-list anchor))
-               (seen (make-hash-table :test 'equal))
-               (iter 0))
-           (when (eq rec-op :union)
-             (let ((dedup nil))
-               (dolist (r anchor)
-                 (let ((k (row-value-key r)))
-                   (unless (nth-value 1 (gethash k seen))
-                     (setf (gethash k seen) t)
-                     (push r dedup))))
-               (setq dedup (nreverse dedup)
-                     working (copy-list dedup)
-                     result dedup)))
-           (do ()
-               ((null working) (values cols result))
-             (incf iter)
-             (when (> iter *recursive-cte-max-iterations*)
-               (error 'sql-runtime-error :code "54001"
-                      :message (format nil "recursive query ~A exceeded the maximum of ~D iterations"
-                                       name *recursive-cte-max-iterations*)))
-             (let ((newrows nil))
-               ;; the CTE name is bound to the CURRENT working table before the
-               ;; recursive arm runs: it shadows any base table of the same name
-               ;; (and disables the index / fused pushdowns gated on CTE-LOOKUP)
-               (let ((*cte-env* (acons name (cons (vec-copy cols)
-                                                  (mapcar #'vec-copy working))
-                                       env)))
-                 (multiple-value-bind (rcols rrows) (exec-select last-arm db params nil)
-                   (unless (= (length rcols) (length cols))
-                     (error 'sql-runtime-error :code "42601"
-                            :message "SELECTs to the left and right of UNION do not have the same number of result columns"))
-                   (if (eq rec-op :union)
-                       (progn
-                         (dolist (r rrows)
-                           (let ((k (row-value-key r)))
-                             (unless (nth-value 1 (gethash k seen))
-                               (setf (gethash k seen) t)
-                               (push r newrows))))
-                         (setq newrows (nreverse newrows)))
-                       (setq newrows (copy-list rrows)))))
-               (when (> (+ (length result) (length newrows)) *recursive-cte-max-rows*)
+         (let* ((rec-op (car (last ops)))
+                (working (copy-list anchor))
+                (result-head nil)
+                (result-tail nil)
+                (result-len 0)
+                (seen (make-hash-table :test 'equal))
+                (iter 0))
+           (labels ((append-rows (rows)
+                      (dolist (r rows)
+                        (let ((cell (list r)))
+                          (if result-tail
+                              (setf (cdr result-tail) cell
+                                    result-tail cell)
+                              (setf result-head cell
+                                    result-tail cell))
+                          (incf result-len)))))
+             (if (eq rec-op :union)
+                 (let ((dedup nil))
+                   (dolist (r anchor)
+                     (let ((k (row-value-key r)))
+                       (unless (nth-value 1 (gethash k seen))
+                         (setf (gethash k seen) t)
+                         (push r dedup))))
+                   (setq dedup (nreverse dedup)
+                         working (copy-list dedup))
+                   (append-rows dedup))
+                 (append-rows anchor))
+             (do ()
+                 ((or (null working)
+                      (and row-limit (>= result-len row-limit)))
+                  (values cols (if row-limit
+                                   (subseq result-head 0 (min result-len row-limit))
+                                   result-head)))
+               (incf iter)
+               (when (> iter *recursive-cte-max-iterations*)
                  (error 'sql-runtime-error :code "54001"
-                        :message (format nil "recursive query ~A produced more than ~D rows"
-                                         name *recursive-cte-max-rows*)))
-               (setq result (append result newrows)
-                     working newrows)))))))))
+                        :message (format nil "recursive query ~A exceeded the maximum of ~D iterations"
+                                         name *recursive-cte-max-iterations*)))
+               (let ((newrows nil)
+                     (rem (and row-limit (max 0 (- row-limit result-len)))))
+                 ;; the CTE name is bound to the CURRENT working table before the
+                 ;; recursive arm runs: it shadows any base table of the same name
+                 ;; (and disables the index / fused pushdowns gated on CTE-LOOKUP)
+                 (let ((*cte-env* (acons name (cons (vec-copy cols)
+                                                    (mapcar #'vec-copy working))
+                                         env)))
+                   (multiple-value-bind (rcols rrows)
+                       (let ((sub-lim (and rem (stmt-with-p last-arm)
+                                           (%cte-nested-with-limit last-arm rem db params nil))))
+                         (if sub-lim
+                             (exec-with last-arm db params nil sub-lim)
+                             (exec-select last-arm db params nil)))
+                     (unless (= (length rcols) (length cols))
+                       (error 'sql-runtime-error :code "42601"
+                              :message "SELECTs to the left and right of UNION do not have the same number of result columns"))
+                     (if (eq rec-op :union)
+                         (progn
+                           (dolist (r rrows)
+                             (let ((k (row-value-key r)))
+                               (unless (nth-value 1 (gethash k seen))
+                                 (setf (gethash k seen) t)
+                                 (push r newrows))))
+                           (setq newrows (nreverse newrows)))
+                         (setq newrows (copy-list rrows)))))
+                 (when (and (null row-limit)
+                            (> (+ result-len (length newrows)) *recursive-cte-max-rows*))
+                   (error 'sql-runtime-error :code "54001"
+                          :message (format nil "recursive query ~A produced more than ~D rows"
+                                           name *recursive-cte-max-rows*)))
+                 (append-rows newrows)
+                 (setq working newrows))))))))))
 
-(defun exec-with (stmt db params outer-ectx)
+(defun exec-with (stmt db params outer-ectx &optional row-limit-override)
   "Execute a WITH query: materialise each CTE in order (so a later CTE sees the
 earlier ones), then run the main query with all of them in scope.  Nothing is
 written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
-  (let ((env *cte-env*))
-    (dolist (c (stmt-with-ctes stmt))
-      (let ((*cte-env* env))
-        (multiple-value-bind (cols rows) (exec-cte-def c db params env)
-          (let ((names (cte-def-columns c)))
-            (when names
-              (let ((nv (list-to-vec names)))
-                (unless (= (length nv) (length cols))
-                  (error 'sql-runtime-error :code "42601"
-                         :message (format nil "table ~A has ~D values for ~D columns"
-                                          (cte-def-name c) (length cols)
-                                          (length nv))))
-                (setq cols nv))))
-          (setq env (acons (cte-def-name c)
-                           (cons (vec-copy cols) (mapcar #'vec-copy rows))
-                           env)))))
+  (let* ((env *cte-env*)
+         (ctes (stmt-with-ctes stmt))
+         (query (stmt-with-query stmt))
+         (tail-ctes ctes))
+    (loop while tail-ctes do
+      (let* ((c (car tail-ctes))
+             (rest (cdr tail-ctes))
+             (cname (cte-def-name c))
+             (lim (and (cte-def-recursive c)
+                       (not (some (lambda (other) (stmt-references-name-p (cte-def-query other) cname))
+                                  rest))
+                       (or (and (null rest) row-limit-override
+                                (%cte-safe-pass-through-p query cname)
+                                (let ((own (%cte-outer-row-limit query cname db params outer-ectx)))
+                                  (if own (min row-limit-override own) row-limit-override)))
+                           (%cte-outer-row-limit query cname db params outer-ectx)))))
+        (let ((*cte-env* env))
+          (multiple-value-bind (cols rows) (exec-cte-def c db params env lim)
+            (let ((names (cte-def-columns c)))
+              (when names
+                (let ((nv (list-to-vec names)))
+                  (unless (= (length nv) (length cols))
+                    (error 'sql-runtime-error :code "42601"
+                           :message (format nil "table ~A has ~D values for ~D columns"
+                                            cname (length cols)
+                                            (length nv))))
+                  (setq cols nv))))
+            (setq env (acons cname
+                             (cons (vec-copy cols) (mapcar #'vec-copy rows))
+                             env))))
+        (setq tail-ctes rest)))
     (let ((*cte-env* env))
-      (exec-select (stmt-with-query stmt) db params outer-ectx))))
+      (exec-select query db params outer-ectx))))
 
 (defun %collect-expr-group-indices (expr groups)
   "Return the list of integer indices into GROUPS referenced by EXPR, or
@@ -646,6 +749,46 @@ already matches."
                   (push nr out)))
               (make-rsource :groups orig-groups :rows (nreverse out))))))))
 
+(defun %count-unqualified-col-in-leaf-groups (col leaf-groups)
+  "Count how many ambiguous column targets COL matches within LEAF-GROUPS.
+A JOIN ... USING merged column ($using) resolves COL to a single target (1)
+inside that leaf even though the underlying left/right groups also hold COL."
+  (dolist (g leaf-groups)
+    (when (and (using-group-p g)
+               (find col (cdr g) :test #'string=))
+      (return-from %count-unqualified-col-in-leaf-groups 1)))
+  (let ((cnt 0))
+    (dolist (g leaf-groups cnt)
+      (when (find col (cdr g) :test #'string=)
+        (incf cnt)))))
+
+(defun %check-pg-ambiguous-cross-preds (preds raw-leaves)
+  "In PG mode, raise 42702 immediately when any WHERE conjunct references an
+unqualified column present in more than one joined leaf (even on empty tables)."
+  (dolist (p preds)
+    (walk-expr
+     (lambda (e)
+       (when (and (col-expr-p e) (null (col-expr-table e)))
+         (let ((col (col-expr-name e))
+               (total 0))
+           (dolist (rs raw-leaves)
+             (incf total (%count-unqualified-col-in-leaf-groups col (rsource-groups rs))))
+           (when (> total 1)
+             (error 'sql-runtime-error :code "42702"
+                    :message (format nil "column reference \"~A\" is ambiguous" col))))))
+     p)))
+
+(defun %expr-volatile-p (expr)
+  (let ((vol nil))
+    (walk-expr
+     (lambda (e)
+       (when (and (func-expr-p e)
+                  (member (string-downcase (func-expr-name e))
+                          '("random" "randomblob") :test #'string=))
+         (setq vol t)))
+     expr)
+    vol))
+
 (defun %build-cross-with-preds (ref preds db params outers)
   "Flatten :CROSS joins, apply single-table WHERE filters to every leaf first,
 then greedily order joins: start with the smallest filtered leaf and repeatedly
@@ -653,110 +796,137 @@ join the smallest remaining leaf connected by a WHERE predicate (using
 HASH-JOIN-ROWS for equi-join predicates).  Prevents Cartesian blowup on
 multi-way joins like SQLite's 17-table select5.test queries."
   (let* ((leaf-refs (%flatten-cross-leaves ref))
-         (leaves nil)
-         (empty-p nil))
-    ;; 1. Build and locally filter every leaf table independently.
-    (dolist (lr leaf-refs)
-      (let* ((rs (%select-build-from lr db params outers))
-             (groups (rsource-groups rs))
-             (local-preds nil))
-        (dolist (p preds)
-          (let ((gi (%collect-expr-group-indices p groups)))
-            (when (listp gi)
-              (push p local-preds))))
-        (when local-preds
-          (setq rs (%filter-rsource rs (make-and-list (nreverse local-preds))
-                                    db params outers)))
-        (when (null (rsource-rows rs))
-          (setq empty-p t))
-        (push rs leaves)))
-    (setq leaves (nreverse leaves))
-    ;; If any leaf is empty, an inner/cross join produces zero rows immediately.
-    (when empty-p
-      (let ((all-groups nil))
-        (dolist (lf leaves)
-          (setq all-groups (append all-groups (rsource-groups lf))))
-        (return-from %build-cross-with-preds
-          (make-rsource :groups all-groups :rows nil))))
-    ;; 2. Pick the smallest filtered leaf as the initial accumulator.
-    (let ((best (first leaves)))
-      (dolist (lf (rest leaves))
-        (when (< (length (rsource-rows lf)) (length (rsource-rows best)))
-          (setq best lf)))
-      (let ((acc best)
-            (joined-leaves (list best))
-            (rem (remove best leaves :test #'eq :count 1)))
-        ;; 3. Greedily attach the next best remaining leaf.
-        (loop while rem do
-          (let* ((acc-groups (rsource-groups acc))
-                 (nl (length acc-groups))
-                 (chosen nil)
-                 (chosen-preds nil)
-                 (chosen-has-equi nil)
-                 (chosen-size most-positive-fixnum))
-            (dolist (cand rem)
-              (let* ((cand-groups (rsource-groups cand))
-                     (combined (append acc-groups cand-groups))
-                     (cpreds nil))
-                (dolist (p preds)
-                  (let ((gi (%collect-expr-group-indices p combined)))
-                    (when (and (listp gi)
-                               (some (lambda (k) (< k nl)) gi)
-                               (some (lambda (k) (>= k nl)) gi))
-                      (push p cpreds))))
-                (let* ((csize (length (rsource-rows cand)))
-                       (has-pred (not (null cpreds)))
-                       (on-try (when has-pred (make-and-list cpreds)))
-                       (has-equi (and on-try
-                                      (car (analyze-join-on on-try combined
-                                                            (combined-group-offsets combined)
-                                                            (rsource-width acc)))
-                                      t))
-                       ;; Priority: equi-join > any predicate > cross; tie-break by smallest rows
-                       (better (cond
-                                 ((null chosen) t)
-                                 ((and has-equi (not chosen-has-equi)) t)
-                                 ((and (not has-equi) chosen-has-equi) nil)
-                                 ((and has-pred (null chosen-preds)) t)
-                                 ((and (not has-pred) (not (null chosen-preds))) nil)
-                                 ((< csize chosen-size) t)
-                                 (t nil))))
-                  (when better
-                    (setq chosen cand
-                          chosen-preds (nreverse cpreds)
-                          chosen-has-equi has-equi
-                          chosen-size csize)))))
-            (let* ((lgroups (rsource-groups acc))
-                   (rgroups (rsource-groups chosen))
-                   (groups (append lgroups rgroups))
-                   (lrows (rsource-rows acc))
-                   (rrows (rsource-rows chosen))
-                   (lwidth (rsource-width acc))
-                   (rwidth (rsource-width chosen))
-                   (on-expr (when chosen-preds (make-and-list chosen-preds)))
-                   (plan (when on-expr
-                           (analyze-join-on on-expr groups (combined-group-offsets groups) lwidth)))
-                   (keys (car plan))
-                   (residual (cadr plan))
-                   (rows (cond
-                           ((or (null lrows) (null rrows)) nil)
-                           ((and keys
-                                 (not (nocase-join-p on-expr nil db))
-                                 (not (%mixed-affinity-join-p on-expr nil lgroups rgroups db)))
-                            (hash-join-rows lrows rrows keys residual groups outers db params
-                                            :inner lwidth rwidth))
-                           (on-expr
-                            (nested-loop-join lrows rrows on-expr groups outers db params
+         (raw-leaves (mapcar (lambda (lr) (%select-build-from lr db params outers))
+                             leaf-refs))
+         (all-groups nil)
+         (leaf-ranges nil)
+         (gi-off 0))
+    (dolist (rs raw-leaves)
+      (let* ((gs (rsource-groups rs))
+             (ng (length gs)))
+        (setq all-groups (append all-groups gs))
+        (push (cons gi-off (+ gi-off ng)) leaf-ranges)
+        (incf gi-off ng)))
+    (setq leaf-ranges (nreverse leaf-ranges))
+    (when (postgres-dialect-p)
+      (%check-pg-ambiguous-cross-preds preds raw-leaves))
+    (let ((pred-all-gis (mapcar (lambda (p)
+                                  (cons p (%collect-expr-group-indices p all-groups)))
+                                preds))
+          (leaves nil)
+          (empty-p nil))
+      ;; 1. Filter each leaf independently using only conjuncts that resolve
+      ;; unambiguously within that leaf across ALL joined leaves.
+      (do ((lrs raw-leaves (cdr lrs))
+           (rngs leaf-ranges (cdr rngs)))
+          ((null lrs))
+        (let* ((rs (car lrs))
+               (start-gi (caar rngs))
+               (end-gi (cdar rngs))
+               (local-preds nil))
+          (dolist (entry pred-all-gis)
+            (let ((p (car entry))
+                  (gi (cdr entry)))
+              (when (and (listp gi)
+                         (if (null gi)
+                             (not (%expr-volatile-p p))
+                             (every (lambda (k) (and (>= k start-gi) (< k end-gi))) gi)))
+                (push p local-preds))))
+          (when local-preds
+            (setq rs (%filter-rsource rs (make-and-list (nreverse local-preds))
+                                      db params outers)))
+          (when (null (rsource-rows rs))
+            (setq empty-p t))
+          (push rs leaves)))
+      (setq leaves (nreverse leaves))
+      ;; If any leaf is empty, an inner/cross join produces zero rows immediately.
+      (when empty-p
+        (let ((empty-groups nil))
+          (dolist (lf leaves)
+            (setq empty-groups (append empty-groups (rsource-groups lf))))
+          (return-from %build-cross-with-preds
+            (make-rsource :groups empty-groups :rows nil))))
+      ;; 2. Pick the smallest filtered leaf as the initial accumulator.
+      (let ((best (first leaves)))
+        (dolist (lf (rest leaves))
+          (when (< (length (rsource-rows lf)) (length (rsource-rows best)))
+            (setq best lf)))
+        (let ((acc best)
+              (joined-leaves (list best))
+              (rem (remove best leaves :test #'eq :count 1)))
+          ;; 3. Greedily attach the next best remaining leaf.
+          (loop while rem do
+            (let* ((acc-groups (rsource-groups acc))
+                   (nl (length acc-groups))
+                   (chosen nil)
+                   (chosen-preds nil)
+                   (chosen-has-equi nil)
+                   (chosen-size most-positive-fixnum))
+              (dolist (cand rem)
+                (let* ((cand-groups (rsource-groups cand))
+                       (combined (append acc-groups cand-groups))
+                       (cpreds nil))
+                  (dolist (entry pred-all-gis)
+                    (let ((p (car entry)))
+                      (when (listp (cdr entry))
+                        (let ((gi (%collect-expr-group-indices p combined)))
+                          (when (and (listp gi)
+                                     (some (lambda (k) (< k nl)) gi)
+                                     (some (lambda (k) (>= k nl)) gi))
+                            (push p cpreds))))))
+                  (let* ((csize (length (rsource-rows cand)))
+                         (has-pred (not (null cpreds)))
+                         (on-try (when has-pred (make-and-list cpreds)))
+                         (has-equi (and on-try
+                                        (car (analyze-join-on on-try combined
+                                                              (combined-group-offsets combined)
+                                                              (rsource-width acc)))
+                                        t))
+                         ;; Priority: equi-join > any predicate > cross; tie-break by smallest rows
+                         (better (cond
+                                   ((null chosen) t)
+                                   ((and has-equi (not chosen-has-equi)) t)
+                                   ((and (not has-equi) chosen-has-equi) nil)
+                                   ((and has-pred (null chosen-preds)) t)
+                                   ((and (not has-pred) (not (null chosen-preds))) nil)
+                                   ((< csize chosen-size) t)
+                                   (t nil))))
+                    (when better
+                      (setq chosen cand
+                            chosen-preds (nreverse cpreds)
+                            chosen-has-equi has-equi
+                            chosen-size csize)))))
+              (let* ((lgroups (rsource-groups acc))
+                     (rgroups (rsource-groups chosen))
+                     (groups (append lgroups rgroups))
+                     (lrows (rsource-rows acc))
+                     (rrows (rsource-rows chosen))
+                     (lwidth (rsource-width acc))
+                     (rwidth (rsource-width chosen))
+                     (on-expr (when chosen-preds (make-and-list chosen-preds)))
+                     (plan (when on-expr
+                             (analyze-join-on on-expr groups (combined-group-offsets groups) lwidth)))
+                     (keys (car plan))
+                     (residual (cadr plan))
+                     (rows (cond
+                             ((or (null lrows) (null rrows)) nil)
+                             ((and keys
+                                   (not (nocase-join-p on-expr nil db))
+                                   (not (%mixed-affinity-join-p on-expr nil lgroups rgroups db)))
+                              (hash-join-rows lrows rrows keys residual groups outers db params
                                               :inner lwidth rwidth))
-                           (t
-                            (let ((out nil))
-                              (dolist (lr lrows)
-                                (dolist (rr rrows) (push (concat-rows lr rr) out)))
-                              (nreverse out))))))
-              (setq acc (make-rsource :groups groups :rows rows)
-                    joined-leaves (cons chosen joined-leaves)
-                    rem (remove chosen rem :test #'eq :count 1)))))
-        (%restore-cross-leaf-order acc leaves (nreverse joined-leaves))))))
+                             (on-expr
+                              (nested-loop-join lrows rrows on-expr groups outers db params
+                                                :inner lwidth rwidth))
+                             (t
+                              (let ((out nil))
+                                (dolist (lr lrows)
+                                  (dolist (rr rrows) (push (concat-rows lr rr) out)))
+                                (nreverse out))))))
+                (setq acc (make-rsource :groups groups :rows rows)
+                      joined-leaves (cons chosen joined-leaves)
+                      rem (remove chosen rem :test #'eq :count 1)))))
+          (%restore-cross-leaf-order acc leaves (nreverse joined-leaves)))))))
 
 (defun make-reusable-frame (groups)
   "Build a mutable ROWFRAME skeleton matching RSource GROUPS."
@@ -5385,6 +5555,291 @@ replace `public.t` with `main.t` when `t` resolves as a real main relation."
     (t
      (build-from ref db params outers))))
 
+(defun %subquery-stmt-outcols (sq)
+  "Best-effort output column name vector for subquery statement SQ, or NIL."
+  (when (stmt-with-p sq)
+    (setq sq (stmt-with-query sq)))
+  (cond
+    ((stmt-select-p sq)
+     (let ((items (stmt-select-columns sq)))
+       (unless (some (lambda (it) (star-expr-p (select-item-expr it))) items)
+         (coerce (mapcar #'select-item-outname items) 'vector))))
+    ((and (stmt-setop-p sq) (stmt-select-p (stmt-setop-left sq)))
+     (let ((items (stmt-select-columns (stmt-setop-left sq))))
+       (unless (some (lambda (it) (star-expr-p (select-item-expr it))) items)
+         (coerce (mapcar #'select-item-outname items) 'vector))))
+    ((and (stmt-values-p sq) (stmt-values-rows sq))
+     (let ((ncols (length (first (stmt-values-rows sq)))))
+       (coerce (loop for i from 1 to ncols collect (format nil "column~D" i)) 'vector)))
+    (t nil)))
+
+(defun %subquery-from-scope (sub-stmt db cte-scopes)
+  "Return (values SCOPE CHILD-CTE-SCOPES) for SUB-STMT where SCOPE is
+(ENTRIES . OPAQUE-P) and ENTRIES is a list of (ALIAS . COL-VEC-OR-NIL)."
+  (let ((cscopes cte-scopes))
+    (when (stmt-with-p sub-stmt)
+      (dolist (c (stmt-with-ctes sub-stmt))
+        (let* ((nm (string-downcase (cte-def-name c)))
+               (explicit (cte-def-columns c))
+               (cv (if explicit
+                       (coerce (mapcar #'string-downcase explicit) 'vector)
+                       (%subquery-stmt-outcols (cte-def-query c)))))
+          (push (cons nm cv) cscopes)))
+      (setq sub-stmt (stmt-with-query sub-stmt)))
+    (unless (stmt-select-p sub-stmt)
+      (return-from %subquery-from-scope (values (cons nil t) cscopes)))
+    (let ((entries nil)
+          (opaque nil))
+      (labels ((add-from (ref)
+                 (cond
+                   ((null ref) nil)
+                   ((join-ref-p ref)
+                    (add-from (join-ref-left ref))
+                    (add-from (join-ref-right ref)))
+                   ((table-ref-p ref)
+                    (let* ((nm (table-ref-name ref))
+                           (sch (asql.sql::table-ref-schema ref))
+                           (al (or (table-ref-alias ref) nm))
+                           (cte-hit (and (null sch)
+                                         (or (assoc nm cscopes :test #'string=)
+                                             (let ((ce (assoc nm *cte-env* :test #'string=)))
+                                               (when ce (cons nm (cadr ce))))))))
+                      (cond
+                        (cte-hit
+                         (if (cdr cte-hit)
+                             (push (cons al (cdr cte-hit)) entries)
+                             (progn (push (cons al nil) entries) (setq opaque t))))
+                        (t
+                         (let ((tbl (find-table db (db-qual-name sch nm))))
+                           (if tbl
+                               (push (cons al (table-col-name-vec tbl)) entries)
+                               (let ((vw (or (and (null sch)
+                                                  (asql-db-temp-views db)
+                                                  (gethash nm (asql-db-temp-views db)))
+                                             (and (asql-db-views db)
+                                                  (gethash (db-qual-name sch nm)
+                                                           (asql-db-views db))))))
+                                 (if (and vw (asql-view-columns vw))
+                                     (push (cons al (coerce (asql-view-columns vw) 'vector))
+                                           entries)
+                                     (progn
+                                       (push (cons al nil) entries)
+                                       (setq opaque t))))))))))
+                   ((subquery-ref-p ref)
+                    (let ((al (subquery-ref-alias ref))
+                          (cv (%subquery-stmt-outcols (subquery-ref-query ref))))
+                      (if cv
+                          (push (cons al cv) entries)
+                          (progn (push (cons al nil) entries) (setq opaque t)))))
+                   (t (setq opaque t)))))
+        (add-from (stmt-select-from sub-stmt)))
+      (values (cons (nreverse entries) opaque) cscopes))))
+
+(defun %scope-resolve-col (col-expr scope)
+  "Non-NIL when COL-EXPR resolves in SCOPE (either (:groups . GROUPS) or
+(:scope . (ENTRIES . OPAQUE-P))).  Returns :EXACT or :OPAQUE."
+  (let ((tbl (col-expr-table col-expr))
+        (nm (col-expr-name col-expr)))
+    (if (eq (car scope) :groups)
+        (dolist (g (cdr scope) nil)
+          (when (and (or (null tbl) (and (car g) (string= tbl (car g))))
+                     (find nm (cdr g) :test #'string=))
+            (return :exact)))
+        (let ((entries (cadr scope))
+              (opaque (cddr scope)))
+          (dolist (e entries)
+            (when (or (null tbl) (and (car e) (string= tbl (car e))))
+              (cond
+                ((and (cdr e) (find nm (cdr e) :test #'string=))
+                 (return-from %scope-resolve-col :exact))
+                ((null (cdr e))
+                 (return-from %scope-resolve-col :opaque)))))
+          (when (and opaque (null tbl))
+            :opaque)))))
+
+(defun %collect-free-cols-in-expr (expr bound-scopes db cte-scopes)
+  "Return list of COL-EXPR nodes referenced inside EXPR (including nested
+subqueries) that are not resolved by any scope in BOUND-SCOPES."
+  (let ((free nil))
+    (labels ((walk-e (e bscopes cscopes)
+               (when e
+                 (walk-expr
+                  (lambda (x)
+                    (cond
+                      ((col-expr-p x)
+                       (unless (some (lambda (sc) (%scope-resolve-col x sc)) bscopes)
+                         (push x free)))
+                      ((subquery-expr-p x)
+                       (walk-q (subquery-expr-query x) bscopes cscopes))
+                      ((exists-expr-p x)
+                       (walk-q (exists-expr-query x) bscopes cscopes))
+                      ((and (in-expr-p x) (in-expr-query x))
+                       (walk-q (in-expr-query x) bscopes cscopes))
+                      ((quantified-expr-p x)
+                       (walk-q (quantified-expr-query x) bscopes cscopes))))
+                  e)))
+             (walk-q (q bscopes cscopes)
+               (cond
+                 ((null q) nil)
+                 ((stmt-with-p q)
+                  (multiple-value-bind (sc next-cs) (%subquery-from-scope q db cscopes)
+                    (dolist (c (stmt-with-ctes q))
+                      (walk-q (cte-def-query c) bscopes next-cs))
+                    (walk-q-inner (stmt-with-query q)
+                                  (cons (cons :scope sc) bscopes)
+                                  next-cs)))
+                 ((stmt-setop-p q)
+                  (walk-q (stmt-setop-left q) bscopes cscopes)
+                  (walk-q (stmt-setop-right q) bscopes cscopes)
+                  (dolist (oi (stmt-setop-order-by q))
+                    (walk-e (order-item-expr oi) bscopes cscopes)))
+                 ((stmt-select-p q)
+                  (multiple-value-bind (sc next-cs) (%subquery-from-scope q db cscopes)
+                    (walk-q-inner q (cons (cons :scope sc) bscopes) next-cs)))
+                 ((stmt-values-p q)
+                  (dolist (row (stmt-values-rows q))
+                    (dolist (cell row)
+                      (walk-e cell bscopes cscopes))))))
+             (walk-q-inner (sel bscopes cscopes)
+               (when (stmt-select-p sel)
+                 (labels ((walk-join (ref)
+                            (when (join-ref-p ref)
+                              (walk-join (join-ref-left ref))
+                              (walk-join (join-ref-right ref))
+                              (walk-e (join-ref-on ref) bscopes cscopes))))
+                   (walk-join (stmt-select-from sel)))
+                 (dolist (it (stmt-select-columns sel))
+                   (walk-e (select-item-expr it) bscopes cscopes))
+                 (walk-e (stmt-select-where sel) bscopes cscopes)
+                 (dolist (g (stmt-select-group-by sel))
+                   (walk-e g bscopes cscopes))
+                 (walk-e (stmt-select-having sel) bscopes cscopes)
+                 (dolist (oi (stmt-select-order-by sel))
+                   (walk-e (order-item-expr oi) bscopes cscopes)))))
+      (walk-e expr bound-scopes cte-scopes))
+    (nreverse free)))
+
+(defun %agg-belongs-to-outer-stmt-p (agg scopes db cte-scopes)
+  "True when aggregate FUNC-EXPR AGG inside a nested subquery has its lowest
+column reference in the outermost scope of SCOPES (the enclosing query's GROUPS)."
+  (let ((free (%collect-free-cols-in-expr agg nil db cte-scopes)))
+    (when free
+      (let ((outer-idx (1- (length scopes)))
+            (min-idx nil))
+        (dolist (col free)
+          (let ((idx 0)
+                (hit nil))
+            (dolist (sc scopes)
+              (when (%scope-resolve-col col sc)
+                (setq hit idx)
+                (return))
+              (incf idx))
+            (when hit
+              (when (or (null min-idx) (< hit min-idx))
+                (setq min-idx hit)))))
+        (and min-idx (= min-idx outer-idx))))))
+
+(defun %collect-lifted-outer-aggs (stmt groups db outer-agg-map)
+  "Collect aggregate FUNC-EXPR nodes inside scalar/EXISTS/IN/quantified
+subqueries of STMT's SELECT/HAVING/ORDER BY whose column references bind to
+STMT's GROUPS rather than any intermediate subquery."
+  (when (null groups)
+    (return-from %collect-lifted-outer-aggs nil))
+  (let ((outer-scopes (list (cons :groups groups)))
+        (lifted nil)
+        (pg-p (postgres-dialect-p)))
+    (labels ((scan-outer-expr (e in-agg-p)
+               (when e
+                 (cond
+                   ((aggregate-func-node-p e)
+                    (dolist (a (func-expr-args e)) (scan-outer-expr a t))
+                    (scan-outer-expr (func-expr-filter e) t)
+                    (dolist (oi (func-expr-order-by e))
+                      (scan-outer-expr (order-item-expr oi) t)))
+                   ((subquery-expr-p e)
+                    (scan-subquery (subquery-expr-query e) outer-scopes nil in-agg-p))
+                   ((exists-expr-p e)
+                    (scan-subquery (exists-expr-query e) outer-scopes nil in-agg-p))
+                   ((in-expr-p e)
+                    (scan-outer-expr (in-expr-arg e) in-agg-p)
+                    (dolist (it (in-expr-items e)) (scan-outer-expr it in-agg-p))
+                    (when (in-expr-query e)
+                      (scan-subquery (in-expr-query e) outer-scopes nil in-agg-p)))
+                   ((quantified-expr-p e)
+                    (scan-outer-expr (quantified-expr-left e) in-agg-p)
+                    (scan-subquery (quantified-expr-query e) outer-scopes nil in-agg-p))
+                   (t
+                    (dolist (c (expr-subexprs e))
+                      (scan-outer-expr c in-agg-p))))))
+             (scan-sub-expr (e scopes cscopes in-agg-p)
+               (when e
+                 (cond
+                   ((and (aggregate-func-node-p e)
+                         (not (and outer-agg-map
+                                   (nth-value 1 (gethash e outer-agg-map))))
+                         (%agg-belongs-to-outer-stmt-p e scopes db cscopes))
+                    (when (and in-agg-p pg-p)
+                      (error 'sql-runtime-error :code "42803"
+                             :message "aggregate function calls cannot be nested"))
+                    (pushnew e lifted :test #'eq))
+                   ((subquery-expr-p e)
+                    (scan-subquery (subquery-expr-query e) scopes cscopes in-agg-p))
+                   ((exists-expr-p e)
+                    (scan-subquery (exists-expr-query e) scopes cscopes in-agg-p))
+                   ((in-expr-p e)
+                    (scan-sub-expr (in-expr-arg e) scopes cscopes in-agg-p)
+                    (dolist (it (in-expr-items e))
+                      (scan-sub-expr it scopes cscopes in-agg-p))
+                    (when (in-expr-query e)
+                      (scan-subquery (in-expr-query e) scopes cscopes in-agg-p)))
+                   ((quantified-expr-p e)
+                    (scan-sub-expr (quantified-expr-left e) scopes cscopes in-agg-p)
+                    (scan-subquery (quantified-expr-query e) scopes cscopes in-agg-p))
+                   (t
+                    (dolist (c (expr-subexprs e))
+                      (scan-sub-expr c scopes cscopes in-agg-p))))))
+             (scan-subquery (q scopes cscopes in-agg-p)
+               (cond
+                 ((null q) nil)
+                 ((stmt-with-p q)
+                  (multiple-value-bind (sc next-cs) (%subquery-from-scope q db cscopes)
+                    (scan-sub-select (stmt-with-query q)
+                                     (cons (cons :scope sc) scopes)
+                                     next-cs
+                                     in-agg-p)))
+                 ((stmt-setop-p q)
+                  (scan-subquery (stmt-setop-left q) scopes cscopes in-agg-p)
+                  (scan-subquery (stmt-setop-right q) scopes cscopes in-agg-p)
+                  (dolist (oi (stmt-setop-order-by q))
+                    (scan-sub-expr (order-item-expr oi) scopes cscopes in-agg-p)))
+                 ((stmt-select-p q)
+                  (multiple-value-bind (sc next-cs) (%subquery-from-scope q db cscopes)
+                    (scan-sub-select q (cons (cons :scope sc) scopes) next-cs in-agg-p)))
+                 ((stmt-values-p q)
+                  (dolist (row (stmt-values-rows q))
+                    (dolist (cell row)
+                      (scan-sub-expr cell scopes cscopes in-agg-p))))))
+             (scan-sub-select (sel scopes cscopes in-agg-p)
+               (when (stmt-select-p sel)
+                 (labels ((walk-join (ref)
+                            (when (join-ref-p ref)
+                              (walk-join (join-ref-left ref))
+                              (walk-join (join-ref-right ref))
+                              (scan-sub-expr (join-ref-on ref) scopes cscopes in-agg-p))))
+                   (walk-join (stmt-select-from sel)))
+                 (dolist (it (stmt-select-columns sel))
+                   (scan-sub-expr (select-item-expr it) scopes cscopes in-agg-p))
+                 (scan-sub-expr (stmt-select-where sel) scopes cscopes in-agg-p)
+                 (scan-sub-expr (stmt-select-having sel) scopes cscopes in-agg-p)
+                 (dolist (oi (stmt-select-order-by sel))
+                   (scan-sub-expr (order-item-expr oi) scopes cscopes in-agg-p)))))
+      (dolist (it (stmt-select-columns stmt))
+        (scan-outer-expr (select-item-expr it) nil))
+      (scan-outer-expr (stmt-select-having stmt) nil)
+      (dolist (oi (stmt-select-order-by stmt))
+        (scan-outer-expr (order-item-expr oi) nil)))
+    (nreverse lifted)))
+
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
@@ -5457,7 +5912,15 @@ Returns (values COLUMN-NAMES ROWS)."
                  (having (stmt-select-having stmt))
                  (win-nodes (validate-window-usage stmt))
                  (group-by (expand-group-by (stmt-select-group-by stmt) stmt))
-                 (agg-nodes (collect-agg-nodes stmt))
+                 (outer-agg-map (and outer-ectx (ectx-agg outer-ectx)))
+                 (own-agg-nodes (let ((raw (collect-agg-nodes stmt)))
+                                  (if outer-agg-map
+                                      (remove-if (lambda (n)
+                                                   (nth-value 1 (gethash n outer-agg-map)))
+                                                 raw)
+                                      raw)))
+                 (lifted-agg-nodes (%collect-lifted-outer-aggs stmt groups db outer-agg-map))
+                 (agg-nodes (nconc own-agg-nodes lifted-agg-nodes))
                  (is-agg (or group-by agg-nodes))
                  (cwhere (when remaining-where (compile-query-expr remaining-where groups db)))
                  (single-group-p (and groups (null (cdr groups)))))
@@ -5473,7 +5936,7 @@ Returns (values COLUMN-NAMES ROWS)."
                        (frame (make-reusable-frame groups))
                        (cg0 (when single-group-p (car (rowframe-groups frame))))
                        (ec (make-ectx :frame frame :outers outers
-                                      :db db :params params))
+                                      :db db :params params :agg outer-agg-map))
                        (order-by (stmt-select-order-by stmt))
                        (distinct (stmt-select-distinct stmt))
                        (distinct-on (stmt-select-distinct-on stmt))
@@ -5567,7 +6030,7 @@ Returns (values COLUMN-NAMES ROWS)."
                     (let* ((frame (make-reusable-frame groups))
                            (cg0 (when single-group-p (car (rowframe-groups frame))))
                            (ec (make-ectx :frame frame :outers outers
-                                          :db db :params params))
+                                          :db db :params params :agg outer-agg-map))
                            (acc nil))
                       (dolist (r rows)
                         (when groups
@@ -5586,6 +6049,8 @@ Returns (values COLUMN-NAMES ROWS)."
                         (when (and group-by
                                    (null having)
                                    (null win-nodes)
+                                   (null lifted-agg-nodes)
+                                   (null outer-agg-map)
                                    (null (stmt-select-distinct stmt))
                                    (null (stmt-select-distinct-on stmt)))
                           (when (null (stmt-select-order-by stmt))
@@ -5714,6 +6179,11 @@ Returns (values COLUMN-NAMES ROWS)."
                                              agg-specs (gbucket-rows b) groups
                                              db params outers frame cg0 single-group-p rec-ec pg-p)
                                             (gbucket-rep b)))
+                              (when outer-agg-map
+                                (maphash (lambda (k v)
+                                           (unless (nth-value 1 (gethash k amap))
+                                             (setf (gethash k amap) v)))
+                                         outer-agg-map))
                               (let* ((bframe (row->frame groups rep))
                                      (ec (make-ectx :frame bframe :outers outers :db db :params params
                                                     :agg amap)))
@@ -5749,7 +6219,7 @@ Returns (values COLUMN-NAMES ROWS)."
                                          (incf pidx))))))
                         (dolist (r rows)
                           (push (make-ectx :frame (row->frame groups r) :outers outers
-                                           :db db :params params)
+                                           :db db :params params :agg outer-agg-map)
                                 ecs))
                         (setq ecs (nreverse ecs))
                         (setq win-cols (compute-window-columns win-nodes ecs db params groups))

@@ -2457,7 +2457,9 @@ Returns NIL when SQL does not start with a single SELECT statement."
       (push (format nil "column~D" (1+ i)) out))))
 
 (defun pg-cte-col-oids (ctes db &optional base-env)
-  "Build an alist ((cte-name . ((col-name . oid) ...)) ...) for CTES."
+  "Build an alist ((cte-name . ((col-name . oid) ...)) ...) for CTES.
+Always registers every CTE name in the returned alist so shadowed base tables
+never leak column OID hints."
   (let ((env base-env))
     (dolist (cte ctes env)
       (let* ((name (string-downcase (asql.sql:cte-def-name cte)))
@@ -2478,15 +2480,86 @@ Returns NIL when SQL does not start with a single SELECT statement."
                                     (asql.sql:stmt-values-rows query))
                                (pg-values-col-names
                                 (length (first (asql.sql:stmt-values-rows query)))))
-                              (t nil))))
+                              (t nil)))
+             (pairs nil))
         (when (and oids col-names (= (length oids) (length col-names)))
-          (let ((pairs nil))
-            (mapc (lambda (cn oid)
-                    (when cn
-                      (push (cons cn oid) pairs)))
-                  col-names oids)
-            (when pairs
-              (setq env (cons (cons name (nreverse pairs)) env)))))))))
+          (mapc (lambda (cn oid)
+                  (when cn
+                    (push (cons cn oid) pairs)))
+                col-names oids)
+          (setq pairs (nreverse pairs)))
+        (setq env (cons (cons name pairs) env))))))
+
+(defun pg-source-col-named-oids (entry db cte-oid-env)
+  "Return list of (col-name . oid-or-nil) pairs for FROM source ENTRY, or :BAIL."
+  (let ((src (second entry))
+        (schema (third entry)))
+    (cond
+      ((stringp src)
+       (let ((cte-entry (and (or (null schema) (string= schema ""))
+                             (assoc src cte-oid-env :test #'string=))))
+         (if cte-entry
+             (or (cdr cte-entry) :bail)
+             (let ((tbl (pg-find-db-table db src schema)))
+               (if tbl
+                   (let* ((cols (asql.exec::asql-table-columns tbl))
+                          (n (length cols))
+                          (out nil))
+                     (dotimes (i n (nreverse out))
+                       (let ((ci (aref cols i)))
+                         (push (cons (string-downcase (asql.exec::colinfo-name ci))
+                                     (pg-colinfo-oid-hint (asql.exec::colinfo-type ci)))
+                               out))))
+                   :bail)))))
+      ((asql.sql:subquery-ref-p src)
+       (let* ((sq (asql.sql:subquery-ref-query src))
+              (oids (pg-query-col-oids sq db cte-oid-env))
+              (sub-cte-env (if (asql.sql:stmt-with-p sq)
+                               (pg-cte-col-oids (asql.sql:stmt-with-ctes sq) db cte-oid-env)
+                               cte-oid-env))
+              (inner (if (asql.sql:stmt-with-p sq) (asql.sql:stmt-with-query sq) sq))
+              (sel (cond ((asql.sql:stmt-select-p inner) inner)
+                         ((and (asql.sql:stmt-setop-p inner)
+                               (asql.sql:stmt-select-p (asql.sql:stmt-setop-left inner)))
+                          (asql.sql:stmt-setop-left inner))
+                         (t nil))))
+         (cond
+           ((and sel oids)
+            (let ((sub-sources (nreverse (pg-collect-from-sources (asql.sql:stmt-select-from sel) nil)))
+                  (out nil)
+                  (idx 0))
+              (dolist (it (asql.sql:stmt-select-columns sel) (nreverse out))
+                (let ((ie (asql.sql:select-item-expr it)))
+                  (if (asql.sql:star-expr-p ie)
+                      (let ((named (pg-expand-star-named-oids ie sub-sources db sub-cte-env)))
+                        (when (eq named :bail)
+                          (return-from pg-source-col-named-oids :bail))
+                        (dolist (p named)
+                          (push p out)
+                          (incf idx)))
+                      (progn
+                        (push (cons (pg-select-item-output-name it) (nth idx oids)) out)
+                        (incf idx)))))))
+           ((and (asql.sql:stmt-values-p inner) oids)
+            (mapcar #'cons (pg-values-col-names (length oids)) oids))
+           (t :bail))))
+      (t :bail))))
+
+(defun pg-expand-star-named-oids (star-expr from-sources db cte-oid-env)
+  "Expand STAR-EXPR into a list of (col-name . oid-or-nil) pairs, or :BAIL."
+  (let ((tbl-qual (and (asql.sql:star-expr-table star-expr)
+                       (string-downcase (asql.sql:star-expr-table star-expr))))
+        (out nil)
+        (matched nil))
+    (dolist (entry from-sources)
+      (when (or (null tbl-qual)
+                (and (first entry) (string= tbl-qual (first entry))))
+        (setq matched t)
+        (let ((named (pg-source-col-named-oids entry db cte-oid-env)))
+          (when (eq named :bail)
+            (return-from pg-expand-star-named-oids :bail))
+          (dolist (p named) (push p out)))))
+    (if matched (nreverse out) :bail)))
 
 (defun pg-lookup-col-oid (col-expr from-sources db cte-oid-env)
   "Return explicit OID hint (+oid-bool+, +oid-jsonb+, +oid-float4+, etc.) for COL-EXPR, or NIL."
@@ -2501,10 +2574,10 @@ Returns NIL when SQL does not start with a single SELECT statement."
                 (schema (third entry)))
             (cond
               ((stringp src)
-               (let ((cte-cols (and (or (null schema) (string= schema ""))
-                                    (cdr (assoc src cte-oid-env :test #'string=)))))
-                 (if cte-cols
-                     (let ((hit (assoc cname cte-cols :test #'string=)))
+               (let ((cte-entry (and (or (null schema) (string= schema ""))
+                                     (assoc src cte-oid-env :test #'string=))))
+                 (if cte-entry
+                     (let ((hit (assoc cname (cdr cte-entry) :test #'string=)))
                        (when hit (return-from pg-lookup-col-oid (cdr hit))))
                      (let ((tbl (pg-find-db-table db src schema)))
                        (when tbl
@@ -2518,20 +2591,36 @@ Returns NIL when SQL does not start with a single SELECT statement."
               ((asql.sql:subquery-ref-p src)
                (let* ((sq (asql.sql:subquery-ref-query src))
                       (oids (pg-query-col-oids sq db cte-oid-env))
-                      (sel (cond ((asql.sql:stmt-select-p sq) sq)
-                                 ((and (asql.sql:stmt-setop-p sq)
-                                       (asql.sql:stmt-select-p (asql.sql:stmt-setop-left sq)))
-                                  (asql.sql:stmt-setop-left sq))
+                      (sub-cte-env (if (asql.sql:stmt-with-p sq)
+                                       (pg-cte-col-oids (asql.sql:stmt-with-ctes sq) db cte-oid-env)
+                                       cte-oid-env))
+                      (inner (if (asql.sql:stmt-with-p sq) (asql.sql:stmt-with-query sq) sq))
+                      (sel (cond ((asql.sql:stmt-select-p inner) inner)
+                                 ((and (asql.sql:stmt-setop-p inner)
+                                       (asql.sql:stmt-select-p (asql.sql:stmt-setop-left inner)))
+                                  (asql.sql:stmt-setop-left inner))
                                  (t nil))))
                  (cond
                    ((and sel oids)
-                    (let ((idx 0))
+                    (let ((sub-sources (nreverse (pg-collect-from-sources
+                                                  (asql.sql:stmt-select-from sel) nil)))
+                          (idx 0))
                       (dolist (it (asql.sql:stmt-select-columns sel))
-                        (when (and (equal (pg-select-item-output-name it) cname)
-                                   (nth idx oids))
-                          (return-from pg-lookup-col-oid (nth idx oids)))
-                        (incf idx))))
-                   ((and (asql.sql:stmt-values-p sq) oids)
+                        (let ((ie (asql.sql:select-item-expr it)))
+                          (if (asql.sql:star-expr-p ie)
+                              (let ((named (pg-expand-star-named-oids ie sub-sources db sub-cte-env)))
+                                (when (eq named :bail)
+                                  (return))
+                                (dolist (p named)
+                                  (when (and (equal (car p) cname) (cdr p))
+                                    (return-from pg-lookup-col-oid (cdr p)))
+                                  (incf idx)))
+                              (progn
+                                (when (and (equal (pg-select-item-output-name it) cname)
+                                           (nth idx oids))
+                                  (return-from pg-lookup-col-oid (nth idx oids)))
+                                (incf idx)))))))
+                   ((and (asql.sql:stmt-values-p inner) oids)
                     (let ((idx 0))
                       (dolist (cn (pg-values-col-names (length oids)))
                         (when (and (string= cn cname) (nth idx oids))
@@ -2594,10 +2683,12 @@ Returns NIL when SQL does not start with a single SELECT statement."
         (schema (third entry)))
     (cond
       ((stringp src)
-       (let ((cte-cols (and (or (null schema) (string= schema ""))
-                            (cdr (assoc src cte-oid-env :test #'string=)))))
-         (if cte-cols
-             (mapcar #'cdr cte-cols)
+       (let ((cte-entry (and (or (null schema) (string= schema ""))
+                             (assoc src cte-oid-env :test #'string=))))
+         (if cte-entry
+             (if (cdr cte-entry)
+                 (mapcar #'cdr (cdr cte-entry))
+                 :bail)
              (let ((tbl (pg-find-db-table db src schema)))
                (if tbl
                    (let* ((cols (asql.exec::asql-table-columns tbl))
@@ -2809,7 +2900,9 @@ SOURCE is a lowercased table/CTE name string or a SUBQUERY-REF AST node."
           (t nil))))
 
 (defun pg-cte-col-scales (ctes db &optional base-env)
-  "Build an alist ((cte-name . ((col-name . scale) ...)) ...) for CTES."
+  "Build an alist ((cte-name . ((col-name . scale) ...)) ...) for CTES.
+Always registers every CTE name in the returned alist so shadowed base tables
+never leak numeric scales."
   (let ((env base-env))
     (dolist (cte ctes env)
       (let* ((name (string-downcase (asql.sql:cte-def-name cte)))
@@ -2826,15 +2919,15 @@ SOURCE is a lowercased table/CTE name string or a SUBQUERY-REF AST node."
                                (mapcar #'pg-select-item-output-name
                                        (asql.sql:stmt-select-columns
                                         (asql.sql:stmt-setop-left query))))
-                              (t nil))))
+                              (t nil)))
+             (pairs nil))
         (when (and scales col-names (= (length scales) (length col-names)))
-          (let ((pairs nil))
-            (mapc (lambda (cn sc)
-                    (when (and cn sc)
-                      (push (cons cn sc) pairs)))
-                  col-names scales)
-            (when pairs
-              (setq env (cons (cons name (nreverse pairs)) env)))))))))
+          (mapc (lambda (cn sc)
+                  (when (and cn sc)
+                    (push (cons cn sc) pairs)))
+                col-names scales)
+          (setq pairs (nreverse pairs)))
+        (setq env (cons (cons name pairs) env))))))
 
 (defun pg-lookup-col-scale (col-expr from-sources db cte-env)
   "Return declared NUMERIC(p, s) scale for COL-EXPR, or NIL."
@@ -2849,10 +2942,10 @@ SOURCE is a lowercased table/CTE name string or a SUBQUERY-REF AST node."
                 (schema (third entry)))
             (cond
               ((stringp src)
-               (let ((cte-cols (and (or (null schema) (string= schema ""))
-                                    (cdr (assoc src cte-env :test #'string=)))))
-                 (if cte-cols
-                     (let ((hit (assoc cname cte-cols :test #'string=)))
+               (let ((cte-entry (and (or (null schema) (string= schema ""))
+                                     (assoc src cte-env :test #'string=))))
+                 (if cte-entry
+                     (let ((hit (assoc cname (cdr cte-entry) :test #'string=)))
                        (when hit (return-from pg-lookup-col-scale (cdr hit))))
                      (let ((tbl (pg-find-db-table db src schema)))
                        (when tbl
@@ -2899,14 +2992,19 @@ SOURCE is a lowercased table/CTE name string or a SUBQUERY-REF AST node."
                 (schema (third entry)))
             (cond
               ((stringp src)
-               (let ((tbl (pg-find-db-table db src schema)))
-                 (when tbl
-                   (let ((cols (asql.exec::asql-table-columns tbl)))
-                     (dotimes (i (length cols))
-                       (let ((ci (aref cols i)))
-                         (when (string-equal (asql.exec::colinfo-name ci) cname)
-                           (return-from pg-col-int-or-numeric-p
-                             (pg-int-or-numeric-type-name-p (asql.exec::colinfo-type ci))))))))))
+               (let ((cte-entry (and (or (null schema) (string= schema ""))
+                                     (assoc src cte-env :test #'string=))))
+                 (if cte-entry
+                     (when (assoc cname (cdr cte-entry) :test #'string=)
+                       (return-from pg-col-int-or-numeric-p t))
+                     (let ((tbl (pg-find-db-table db src schema)))
+                       (when tbl
+                         (let ((cols (asql.exec::asql-table-columns tbl)))
+                           (dotimes (i (length cols))
+                             (let ((ci (aref cols i)))
+                               (when (string-equal (asql.exec::colinfo-name ci) cname)
+                                 (return-from pg-col-int-or-numeric-p
+                                   (pg-int-or-numeric-type-name-p (asql.exec::colinfo-type ci))))))))))))
               ((asql.sql:subquery-ref-p src)
                (let* ((sq (asql.sql:subquery-ref-query src))
                       (sel (cond ((asql.sql:stmt-select-p sq) sq)

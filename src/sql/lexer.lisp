@@ -109,7 +109,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
     (do ((code 48 (1+ code))) ((> code 57))
       (setf (svref tbl code) 4))
     (setf (svref tbl 36) 5)
-    (dolist (ch '(#\( #\) #\, #\; #\+ #\* #\% #\&))
+    (dolist (ch '(#\( #\) #\, #\; #\+ #\* #\%))
       (setf (svref tbl (char-code ch)) 6))
     tbl))
 
@@ -159,6 +159,9 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
 (defparameter *infix-json-path-info*         (cons :json-path 80))
 (defparameter *infix-json-path-text-info*    (cons :json-path-text 80))
 (defparameter *infix-jsonb-delete-path-info* (cons :jsonb-delete-path 80))
+(defparameter *infix-jsonb-path-match-info*  (cons :jsonb-path-match 55))
+(defparameter *infix-jsonb-path-exists-info* (cons :jsonb-path-exists 55))
+(defparameter *infix-array-overlap-info*     (cons :array-overlap 55))
 
 (defparameter *punct-infix-table*
   (let ((tbl (make-array 128 :initial-element nil)))
@@ -205,6 +208,10 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
 (defparameter *p-hash-gt*         "#>")
 (defparameter *p-hash-gt2*        "#>>")
 (defparameter *p-hash-minus*      "#-")
+(defparameter *p-colon*           ":")
+(defparameter *p-at-at*           "@@")
+(defparameter *p-at-qmark*        "@?")
+(defparameter *p-amp-amp*         "&&")
 
 ;; Canonical keyword entry shared between lexer and parser for O(1) eq dispatch
 ;; and zero-alloc keyword scanning.
@@ -921,6 +928,12 @@ Returns TS with LEN/POS/SQL initialized."
                       (setq two *p-lt-at* two-inf *infix-jsonb-contained-info*))
                      ((and (= code 64)  (char= c1 #\>) (postgres-dialect-p))
                       (setq two *p-at-gt* two-inf *infix-jsonb-contains-info*))
+                     ((and (= code 64)  (char= c1 #\@) (postgres-dialect-p))
+                      (setq two *p-at-at* two-inf *infix-jsonb-path-match-info*))
+                     ((and (= code 64)  (char= c1 #\?) (postgres-dialect-p))
+                      (setq two *p-at-qmark* two-inf *infix-jsonb-path-exists-info*))
+                     ((and (= code 38)  (char= c1 #\&) (postgres-dialect-p))
+                      (setq two *p-amp-amp* two-inf *infix-array-overlap-info*))
                      ((and (= code 35)  (char= c1 #\-) (postgres-dialect-p))
                       (setq two *p-hash-minus* two-inf *infix-jsonb-delete-path-info*))
                      ((and (= code 35)  (char= c1 #\>) (postgres-dialect-p))
@@ -951,6 +964,9 @@ Returns TS with LEN/POS/SQL initialized."
                  (two
                   (incf i 2)
                   (emit :punct two i two-inf))
+                 ((and (= code 58) (postgres-dialect-p))
+                  (incf i)
+                  (emit :punct *p-colon* i nil))
                  ((and (= code 126) (postgres-dialect-p))
                   (incf i)
                   (emit :punct *p-tilde* i *infix-pg-regex-info*))
