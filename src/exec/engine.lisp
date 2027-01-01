@@ -1902,6 +1902,7 @@ names no unique constraint is refused like SQLite."
 (defstruct ins-state
   db tbl name alias cnames params or-clause upsert-action target-cols sets uwhere
   (upsert-clauses nil)
+  (affected-rows nil)
   ret-plan rows tail tally (ret-rows nil))
 
 (defun record-returning-row (st row)
@@ -1932,6 +1933,8 @@ raising RAISE(IGNORE) skips the row."
           (setf (ins-state-rows st) (list row)
                 (ins-state-tail st) (ins-state-rows st))))
     (incf (ins-state-tally st))
+    (when (ins-state-affected-rows st)
+      (setf (gethash row (ins-state-affected-rows st)) t))
     (%record-inserted-rowid db tbl row 1 (length (ins-state-rows st)))
     (record-returning-row st row)
     (fire-trigger-phase db tkey :after :insert nil (ins-state-params st) nil row)
@@ -1994,10 +1997,17 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
          (rows (ins-state-rows st))
          (eff-sets (if sets-p sets (ins-state-sets st)))
          (eff-where (if uwhere-p uwhere (ins-state-uwhere st)))
+         (affected (ins-state-affected-rows st))
          (ec (make-ectx :frame (row->frame (list (cons alias cnames)) existing)
                         :outers nil :db db :params params
                         :excluded (make-colgroup :alias "excluded" :names cnames
                                                  :values cand))))
+    ;; PostgreSQL rejects updating the same target row (or a row inserted by
+    ;; the same command) twice in one INSERT ... ON CONFLICT DO UPDATE, checked
+    ;; before the DO UPDATE WHERE predicate.
+    (when (and affected (gethash existing affected))
+      (error 'sql-runtime-error :code "21000"
+             :message "ON CONFLICT DO UPDATE command cannot affect row a second time"))
     ;; the WHERE and every SET expression read the *existing* row (the SETs are
     ;; all evaluated against the pre-update row); the proposed row is visible as
     ;; excluded.<col>
@@ -2022,6 +2032,8 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
               (let ((after (asql-table-rows tbl)))
                 (setf (ins-state-rows st) after
                       (ins-state-tail st) (last after))))
+            (when affected
+              (setf (gethash nr affected) t))
             (incf (ins-state-tally st))
             (record-returning-row st nr)
             (fire-trigger-phase db tkey :after :update setcols params
@@ -2132,6 +2144,10 @@ restores the pre-statement rows."
                                :sets (third first-cl)
                                :uwhere (fourth first-cl)
                                :upsert-clauses resolved-clauses
+                               :affected-rows (when (and (postgres-dialect-p)
+                                                         (some (lambda (cl) (eq (second cl) :update))
+                                                               resolved-clauses))
+                                                (make-hash-table :test 'eq))
                                :ret-plan (when returning
                                            (returning-plan returning name cnames))
                                :rows rows
@@ -3109,9 +3125,40 @@ zero mutation."
                   (setf (asql-db-last-changes db) 0)))
             res))))))
 
+(defun %check-delete-hidden-table-ref (tname raw-alias where returning)
+  "In PostgreSQL dialect, when DELETE declares an alias that hides the base
+table name, reject references to the hidden table name in WHERE or RETURNING
+(outside subqueries) with SQLSTATE 42P01."
+  (when (and (postgres-dialect-p) raw-alias)
+    (multiple-value-bind (schema base) (db-schema-qualifier tname)
+      (declare (ignore schema))
+      (unless (string-equal raw-alias base)
+        (flet ((check-table-ref (tbl-ref)
+                 (when (and tbl-ref
+                            (or (string-equal tbl-ref base)
+                                (string-equal tbl-ref tname)))
+                   (error 'sql-runtime-error :code "42P01"
+                          :message (format nil "invalid reference to FROM-clause entry for table \"~A\""
+                                           base)))))
+          (flet ((check-expr (expr)
+                   (when expr
+                     (walk-expr (lambda (e)
+                                  (cond
+                                    ((col-expr-p e)
+                                     (check-table-ref (col-expr-table e)))
+                                    ((star-expr-p e)
+                                     (check-table-ref (star-expr-table e)))))
+                                expr))))
+            (check-expr where)
+            (dolist (it returning)
+              (check-expr (select-item-expr it)))))))))
+
 (defun exec-delete (db stmt params)
   (let ((tname (stmt-delete-table stmt)))
     (multiple-value-bind (kind target) (%lookup-dml-target db tname)
+      (%check-delete-hidden-table-ref tname (stmt-delete-alias stmt)
+                                      (stmt-delete-where stmt)
+                                      (stmt-delete-returning stmt))
       (when (eq kind :view)
         (return-from exec-delete (exec-delete-view-instead-of db stmt params target)))
       (let* ((tbl target)
