@@ -414,16 +414,33 @@
     (error 'sql-unsupported-error :code "0A000"
            :message "load_extension() is not supported: dynamic C ABI extension loading is unsupported in standalone arterial-sql")))
 
+(defun %extra-neg-sign-bit-p (d)
+  (= (logand (ash (double-to-u64-bits (float d 1.0d0)) -63) 1) 1))
+
+(defun %extra-neg-zero ()
+  (u64-bits-to-double #x8000000000000000))
+
 (defun %extra-trunc (args)
   (let ((nargs (length args)))
     (unless (or (= nargs 1) (= nargs 2))
       (wrong-arg-count "trunc"))
+    (when (= nargs 1)
+      (let* ((v (first args))
+             (sk (and (postgres-dialect-p) (pg-special-float-kind v))))
+        (when sk
+          (return-from %extra-trunc (pg-special-float-string sk)))))
     (let ((num (math-coerced-number (first args))))
       (when (null num)
         (return-from %extra-trunc +sql-null+))
       (if (= nargs 1)
           (cond ((integerp num) num)
-                ((postgres-dialect-p) (truncate (float num 1.0d0)))
+                ((postgres-dialect-p)
+                 (let* ((d (float num 1.0d0))
+                        (r (float (ftruncate d) 1.0d0)))
+                   (%extra-pg-maybe-int
+                    (if (and (= r 0.0d0) (%extra-neg-sign-bit-p d))
+                        (%extra-neg-zero)
+                        r))))
                 (t (float (truncate (float num 1.0d0)) 1.0d0)))
           (let ((s (math-coerced-number (second args))))
             (when (null s)
@@ -599,6 +616,463 @@
                                (expt mag (/ 1.0d0 3.0d0))))
                          (expt mag (/ 1.0d0 3.0d0)))))
              (if (> d 0.0d0) r (- r)))))))))
+
+(defun %extra-pg-coerce-float8 (v)
+  "Coerce non-NULL SQL value V to a finite DOUBLE-FLOAT or canonical special float string."
+  (let ((sk (pg-special-float-kind v)))
+    (when sk (return-from %extra-pg-coerce-float8 (pg-special-float-string sk))))
+  (cond
+    ((integerp v)
+     (handler-case
+         (let ((d (float v 1.0d0)))
+           (if (finite-double-p d)
+               d
+               (error 'sql-runtime-error :code "22003"
+                      :message (format nil "\"~D\" is out of range for type double precision" v))))
+       (sql-runtime-error (e) (error e))
+       (error ()
+         (error 'sql-runtime-error :code "22003"
+                :message (format nil "\"~D\" is out of range for type double precision" v)))))
+    ((floatp v)
+     (if (finite-double-p v)
+         (float v 1.0d0)
+         (cond ((/= v v) "NaN")
+               ((< v 0.0d0) "-Infinity")
+               (t "Infinity"))))
+    ((stringp v)
+     (pg-parse-float v "double precision"))
+    (t
+     (error 'sql-runtime-error :code "22P02"
+            :message (format nil "invalid input syntax for type double precision: ~S" v)))))
+
+(defun %extra-pg-float-int-p (d)
+  (= d (ftruncate d)))
+
+(defun %extra-pg-float-odd-int-p (d)
+  (and (= d (ftruncate d))
+       (< (abs d) 9007199254740992.0d0)
+       (oddp (truncate d))))
+
+(defun %extra-pg-maybe-int (r)
+  "Like PG-MAYBE-INT, but preserves -0.0d0 so PG negative-zero formatting is kept."
+  (if (and (floatp r) (= r 0.0d0) (%extra-neg-sign-bit-p r))
+      r
+      (pg-maybe-int r)))
+
+(defun %extra-pg-power (args)
+  (require-exact-args "power" args 2)
+  (let ((a (first args))
+        (b (second args)))
+    (when (or (sql-null-p a) (sql-null-p b))
+      (return-from %extra-pg-power +sql-null+))
+    (let* ((x (%extra-pg-coerce-float8 a))
+           (y (%extra-pg-coerce-float8 b))
+           (kx (pg-special-float-kind x))
+           (ky (pg-special-float-kind y)))
+  (let ((res
+          (cond
+            ;; Anything ^ (+-0.0) = 1.0 (even NaN, Inf, -Inf)
+            ((and (null ky) (= y 0.0d0)) 1.0d0)
+            ;; 1.0 ^ anything = 1.0 (even NaN, Inf, -Inf)
+            ((and (null kx) (= x 1.0d0)) 1.0d0)
+            ;; Remaining NaN cases
+            ((or (eq kx :nan) (eq ky :nan)) "NaN")
+            ;; Base is +-0.0
+            ((and (null kx) (= x 0.0d0))
+             (cond
+               ((or (eq ky :neg-inf) (and (null ky) (< y 0.0d0)))
+                (error 'sql-runtime-error :code "2201F"
+                       :message "zero raised to a negative power is undefined"))
+               ((eq ky :pos-inf) 0.0d0)
+               ((and (%extra-neg-sign-bit-p x) (%extra-pg-float-odd-int-p y))
+                (%extra-neg-zero))
+               (t 0.0d0)))
+            ;; Exponent is +-Infinity
+            ((or (eq ky :pos-inf) (eq ky :neg-inf))
+             (cond
+               ((or (eq kx :pos-inf) (eq kx :neg-inf))
+                (if (eq ky :pos-inf) "Infinity" 0.0d0))
+               (t
+                (let ((ax (abs x)))
+                  (cond
+                    ((= ax 1.0d0) 1.0d0)
+                    ((< ax 1.0d0) (if (eq ky :pos-inf) 0.0d0 "Infinity"))
+                    (t (if (eq ky :pos-inf) "Infinity" 0.0d0)))))))
+            ;; Base is +-Infinity (y is finite non-zero)
+            ((eq kx :pos-inf)
+             (if (> y 0.0d0) "Infinity" 0.0d0))
+            ((eq kx :neg-inf)
+             (unless (%extra-pg-float-int-p y)
+               (error 'sql-runtime-error :code "2201F"
+                      :message "a negative number raised to a non-integer power yields a complex result"))
+             (let ((odd (%extra-pg-float-odd-int-p y)))
+               (if (> y 0.0d0)
+                   (if odd "-Infinity" "Infinity")
+                   (if odd (%extra-neg-zero) 0.0d0))))
+            ;; Both finite non-zero (x /= 1.0)
+            (t
+             (when (and (< x 0.0d0) (not (%extra-pg-float-int-p y)))
+               (error 'sql-runtime-error :code "2201F"
+                      :message "a negative number raised to a non-integer power yields a complex result"))
+             (if (= x -1.0d0)
+                 (if (%extra-pg-float-odd-int-p y) -1.0d0 1.0d0)
+                 (let* ((ax (abs x))
+                        (odd-neg (and (< x 0.0d0) (%extra-pg-float-odd-int-p y)))
+                        (mag
+                          (handler-case
+                              (let ((r (float (expt ax y) 1.0d0)))
+                                (cond
+                                  ((not (finite-double-p r))
+                                   (error 'sql-runtime-error :code "22003"
+                                          :message "value out of range: overflow"))
+                                  ((= r 0.0d0)
+                                   (error 'sql-runtime-error :code "22003"
+                                          :message "value out of range: underflow"))
+                                  (t r)))
+                            (sql-runtime-error (e) (error e))
+                            (floating-point-overflow ()
+                              (error 'sql-runtime-error :code "22003"
+                                     :message "value out of range: overflow"))
+                            (floating-point-underflow ()
+                              (error 'sql-runtime-error :code "22003"
+                                     :message "value out of range: underflow"))
+                            (arithmetic-error ()
+                              (error 'sql-runtime-error :code "22003"
+                                     :message (if (or (and (> ax 1.0d0) (> y 0.0d0))
+                                                      (and (< ax 1.0d0) (< y 0.0d0)))
+                                                  "value out of range: overflow"
+                                                  "value out of range: underflow"))))))
+                   (if odd-neg (- mag) mag)))))))
+    (%extra-pg-maybe-int res)))))
+
+(defun %extra-pg-hyperbolic (name args)
+  (require-exact-args name args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-hyperbolic +sql-null+))
+    (let* ((x (%extra-pg-coerce-float8 v))
+           (sk (pg-special-float-kind x)))
+      (when (eq sk :nan) (return-from %extra-pg-hyperbolic "NaN"))
+      (cond
+        ((string= name "sinh")
+         (case sk
+           (:pos-inf "Infinity")
+           (:neg-inf "-Infinity")
+           (otherwise
+            (handler-case
+                (let ((r (float (sinh x) 1.0d0)))
+                  (if (finite-double-p r)
+                      r
+                      (if (< x 0.0d0) "-Infinity" "Infinity")))
+              (error () (if (< x 0.0d0) "-Infinity" "Infinity"))))))
+        ((string= name "cosh")
+         (if sk
+             "Infinity"
+             (handler-case
+                 (let ((r (float (cosh x) 1.0d0)))
+                   (if (finite-double-p r) r "Infinity"))
+               (error () "Infinity"))))
+        ((string= name "tanh")
+         (case sk
+           (:pos-inf 1.0d0)
+           (:neg-inf -1.0d0)
+           (otherwise (float (tanh x) 1.0d0))))
+        ((string= name "asinh")
+         (case sk
+           (:pos-inf "Infinity")
+           (:neg-inf "-Infinity")
+           (otherwise (float (asinh x) 1.0d0))))
+        ((string= name "acosh")
+         (case sk
+           (:pos-inf "Infinity")
+           (:neg-inf (error 'sql-runtime-error :code "22003"
+                            :message "input is out of range"))
+           (otherwise
+            (when (< x 1.0d0)
+              (error 'sql-runtime-error :code "22003"
+                     :message "input is out of range"))
+            (float (acosh x) 1.0d0))))
+        ((string= name "atanh")
+         (if sk
+             (error 'sql-runtime-error :code "22003"
+                    :message "input is out of range")
+             (cond
+               ((or (< x -1.0d0) (> x 1.0d0))
+                (error 'sql-runtime-error :code "22003"
+                       :message "input is out of range"))
+               ((= x 1.0d0) "Infinity")
+               ((= x -1.0d0) "-Infinity")
+               (t (float (atanh x) 1.0d0)))))))))
+
+(defun %extra-pg-sind-q1 (x)
+  (let ((deg-to-rad (/ (float pi 1.0d0) 180.0d0)))
+    (if (<= x 45.0d0)
+        (if (= x 30.0d0) 0.5d0 (float (sin (* x deg-to-rad)) 1.0d0))
+        (float (cos (* (- 90.0d0 x) deg-to-rad)) 1.0d0))))
+
+(defun %extra-pg-cosd-q1 (x)
+  (let ((deg-to-rad (/ (float pi 1.0d0) 180.0d0)))
+    (if (<= x 45.0d0)
+        (float (cos (* x deg-to-rad)) 1.0d0)
+        (if (= x 60.0d0) 0.5d0 (float (sin (* (- 90.0d0 x) deg-to-rad)) 1.0d0)))))
+
+(defun %extra-pg-sind-finite (x)
+  (if (= x 0.0d0)
+      x
+      (let* ((r (rem x 360.0d0))
+             (neg (%extra-neg-sign-bit-p r))
+             (ax (abs r))
+             (val (cond ((<= ax 90.0d0) (%extra-pg-sind-q1 ax))
+                        ((<= ax 180.0d0) (%extra-pg-sind-q1 (- 180.0d0 ax)))
+                        ((<= ax 270.0d0) (- (%extra-pg-sind-q1 (- ax 180.0d0))))
+                        (t (- (%extra-pg-sind-q1 (- 360.0d0 ax)))))))
+        (if neg
+            (if (= val 0.0d0) (%extra-neg-zero) (- val))
+            val))))
+
+(defun %extra-pg-cosd-finite (x)
+  (let* ((ax (abs (rem x 360.0d0)))
+         (val (cond ((<= ax 90.0d0) (%extra-pg-cosd-q1 ax))
+                    ((<= ax 180.0d0) (- (%extra-pg-cosd-q1 (- 180.0d0 ax))))
+                    ((<= ax 270.0d0) (- (%extra-pg-cosd-q1 (- ax 180.0d0))))
+                    (t (%extra-pg-cosd-q1 (- 360.0d0 ax))))))
+    (if (= val 0.0d0) 0.0d0 val)))
+
+(defun %extra-pg-deg-trig (name args)
+  (require-exact-args name args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-deg-trig +sql-null+))
+    (let* ((x (%extra-pg-coerce-float8 v))
+           (sk (pg-special-float-kind x)))
+      (cond
+        ((eq sk :nan) "NaN")
+        ((or (string= name "sind") (string= name "cosd")
+             (string= name "tand") (string= name "cotd"))
+         (when sk
+           (error 'sql-runtime-error :code "22003"
+                  :message "input is out of range"))
+         (cond
+           ((string= name "sind") (%extra-pg-sind-finite x))
+           ((string= name "cosd") (%extra-pg-cosd-finite x))
+           ((string= name "tand")
+            (if (= x 0.0d0)
+                x
+                (let ((s (%extra-pg-sind-finite x))
+                      (c (%extra-pg-cosd-finite x)))
+                  (cond ((= c 0.0d0) (if (> s 0.0d0) "Infinity" "-Infinity"))
+                        ((= s 0.0d0) 0.0d0)
+                        ((= (abs (rem x 90.0d0)) 45.0d0)
+                         (if (eq (< s 0.0d0) (< c 0.0d0)) 1.0d0 -1.0d0))
+                        (t (float (/ s c) 1.0d0))))))
+           (t ; cotd
+            (let ((s (%extra-pg-sind-finite x))
+                  (c (%extra-pg-cosd-finite x)))
+              (cond ((= s 0.0d0)
+                     (if (eq (< c 0.0d0) (%extra-neg-sign-bit-p s))
+                         "Infinity"
+                         "-Infinity"))
+                    ((= c 0.0d0) 0.0d0)
+                    ((= (abs (rem x 90.0d0)) 45.0d0)
+                     (if (eq (< s 0.0d0) (< c 0.0d0)) 1.0d0 -1.0d0))
+                    (t
+                     (handler-case
+                         (let ((r (float (/ c s) 1.0d0)))
+                           (if (finite-double-p r)
+                               r
+                               (if (eq (< c 0.0d0) (< s 0.0d0)) "Infinity" "-Infinity")))
+                       (error ()
+                         (if (eq (< c 0.0d0) (< s 0.0d0)) "Infinity" "-Infinity")))))))))
+        ((string= name "asind")
+         (when (or sk (< x -1.0d0) (> x 1.0d0))
+           (error 'sql-runtime-error :code "22003"
+                  :message "input is out of range"))
+         (cond ((= x 0.0d0) x)
+               ((= x 1.0d0) 90.0d0)
+               ((= x -1.0d0) -90.0d0)
+               ((= x 0.5d0) 30.0d0)
+               ((= x -0.5d0) -30.0d0)
+               (t (float (* (asin x) (/ 180.0d0 (float pi 1.0d0))) 1.0d0))))
+        ((string= name "acosd")
+         (when (or sk (< x -1.0d0) (> x 1.0d0))
+           (error 'sql-runtime-error :code "22003"
+                  :message "input is out of range"))
+         (cond ((= x 1.0d0) 0.0d0)
+               ((= x 0.5d0) 60.0d0)
+               ((= x 0.0d0) 90.0d0)
+               ((= x -0.5d0) 120.0d0)
+               ((= x -1.0d0) 180.0d0)
+               (t (float (* (acos x) (/ 180.0d0 (float pi 1.0d0))) 1.0d0))))
+        ((string= name "atand")
+         (case sk
+           (:pos-inf 90.0d0)
+           (:neg-inf -90.0d0)
+           (otherwise
+            (cond ((= x 0.0d0) x)
+                  ((= x 1.0d0) 45.0d0)
+                  ((= x -1.0d0) -45.0d0)
+                  (t (float (* (atan x) (/ 180.0d0 (float pi 1.0d0))) 1.0d0))))))))))
+
+(defun %extra-pg-atan2d (args)
+  (require-exact-args "atan2d" args 2)
+  (let ((a (first args))
+        (b (second args)))
+    (when (or (sql-null-p a) (sql-null-p b))
+      (return-from %extra-pg-atan2d +sql-null+))
+    (let* ((y (%extra-pg-coerce-float8 a))
+           (x (%extra-pg-coerce-float8 b))
+           (ky (pg-special-float-kind y))
+           (kx (pg-special-float-kind x)))
+      (cond
+        ((or (eq ky :nan) (eq kx :nan)) "NaN")
+        ((and ky kx)
+         (cond ((and (eq ky :pos-inf) (eq kx :pos-inf)) 45.0d0)
+               ((and (eq ky :pos-inf) (eq kx :neg-inf)) 135.0d0)
+               ((and (eq ky :neg-inf) (eq kx :pos-inf)) -45.0d0)
+               (t -135.0d0)))
+        (ky (if (eq ky :pos-inf) 90.0d0 -90.0d0))
+        (kx
+         (let ((yneg (%extra-neg-sign-bit-p y)))
+           (if (eq kx :pos-inf)
+               (if yneg (%extra-neg-zero) 0.0d0)
+               (if yneg -180.0d0 180.0d0))))
+        ((= y 0.0d0)
+         (let ((yneg (%extra-neg-sign-bit-p y))
+               (xneg (%extra-neg-sign-bit-p x)))
+           (if xneg
+               (if yneg -180.0d0 180.0d0)
+               (if yneg (%extra-neg-zero) 0.0d0))))
+        ((= x 0.0d0) (if (> y 0.0d0) 90.0d0 -90.0d0))
+        ((= (abs y) (abs x))
+         (if (> y 0.0d0)
+             (if (> x 0.0d0) 45.0d0 135.0d0)
+             (if (> x 0.0d0) -45.0d0 -135.0d0)))
+        (t (float (* (atan y x) (/ 180.0d0 (float pi 1.0d0))) 1.0d0))))))
+
+(defun %extra-horner (x rev-coeffs)
+  "Evaluate polynomial with coefficients in descending degree order at X."
+  (let ((acc 0.0d0))
+    (dolist (c rev-coeffs acc)
+      (setq acc (+ c (* x acc))))))
+
+(defun %extra-pg-erfc-core (x)
+  "fdlibm erf(x)/erfc(x) helper returning (values erf-x erfc-x) for finite double X >= 0."
+  (let* ((ax (abs x))
+         (two-over-sqrtpi 1.12837916709551255856d0)
+         (erx 8.45062911510467529297d-1))
+    (cond
+      ((< ax 0.84375d0)
+       (if (< ax 3.725290298461914d-9)
+           (if (< ax 1.3877787807814457d-17)
+               (let ((e (+ (* 0.128379167095512586d0 x) x)))
+                 (values e (- 1.0d0 e)))
+               (let ((e (* x two-over-sqrtpi)))
+                 (values e (- 1.0d0 e))))
+           (let* ((z (* x x))
+                  (r (%extra-horner z '(-2.37630166566501626084d-5
+                                        -5.77027029648944159157d-3
+                                        -2.84817495755985104766d-2
+                                        -3.25042107247001499370d-1
+                                        1.28379167095512558561d-1)))
+                  (s (%extra-horner z '(-3.96022827877536812320d-6
+                                        1.32494738004321644526d-4
+                                        5.08130628187576562776d-3
+                                        6.50222499887672944485d-2
+                                        3.97917223959155352819d-1
+                                        1.0d0)))
+                  (y (/ r s))
+                  (e (+ x (* x y))))
+             (values e (- 1.0d0 e)))))
+      ((< ax 1.25d0)
+       (let* ((s (- ax 1.0d0))
+              (p (%extra-horner s '(-2.16637559486879084300d-3
+                                    3.54783043256182359371d-2
+                                    -1.10894694282396677476d-1
+                                    3.18346619901161753674d-1
+                                    -3.72207876035701323847d-1
+                                    4.14856118683748331666d-1
+                                    -2.36211856075265944077d-3)))
+              (q (%extra-horner s '(1.19844998467991074170d-2
+                                    1.36370839120290507362d-2
+                                    1.26171219808761642112d-1
+                                    7.18286544141962662868d-2
+                                    5.40397917702171048937d-1
+                                    1.06420880400844228286d-1
+                                    1.0d0)))
+              (r (+ erx (/ p q))))
+         (values r (- 1.0d0 r))))
+      ((< ax 28.0d0)
+       (let* ((s (/ 1.0d0 (* ax ax)))
+              (r (if (< ax 2.857142857142857d0)
+                     (%extra-horner s '(-9.81432934416914548592d0
+                                          -8.12874355063065934246d1
+                                          -1.84605092906711035994d2
+                                          -1.62396669462573470355d2
+                                          -6.23753324503260060396d1
+                                          -1.05586262253232909814d1
+                                          -6.93858572707181764372d-1
+                                          -9.86494403484714822705d-3))
+                     (%extra-horner s '(-4.83519191608651397019d2
+                                          -1.02509513161107724954d3
+                                          -6.37566443368389627722d2
+                                          -1.60636384855821916062d2
+                                          -1.77579549177547519889d1
+                                          -7.99283237680523006574d-1
+                                          -9.86494292470009928597d-3))))
+              (q (if (< ax 2.857142857142857d0)
+                     (%extra-horner s '(-6.04244152148580987438d-2
+                                          6.57024977031928170135d0
+                                          1.08635005541779435134d2
+                                          4.29008140027567833386d2
+                                          6.45387271733267880336d2
+                                          4.34565877475229228821d2
+                                          1.37657754143519042600d2
+                                          1.96512716674392571292d1
+                                          1.0d0))
+                     (%extra-horner s '(-2.24409524465858183362d1
+                                          4.74528541206955367215d2
+                                          2.55305040643316442583d3
+                                          3.19985821950859553908d3
+                                          1.53672958608443695994d3
+                                          3.25792512996573918826d2
+                                          3.03380607434824582924d1
+                                          1.0d0))))
+              (z (u64-bits-to-double (logand (double-to-u64-bits ax) #xffffffff00000000)))
+              (c (* (exp (- (* (- z) z) 0.5625d0))
+                    (exp (+ (* (- z ax) (+ z ax)) (/ r q)))))
+              (ec (/ c ax)))
+         (values (- 1.0d0 ec) ec)))
+      (t (values 1.0d0 0.0d0)))))
+
+(defun %extra-pg-erf (args is-erfc)
+  (require-exact-args (if is-erfc "erfc" "erf") args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-erf +sql-null+))
+    (let* ((x (%extra-pg-coerce-float8 v))
+           (sk (pg-special-float-kind x)))
+      (cond
+        ((eq sk :nan) "NaN")
+        ((eq sk :pos-inf) (if is-erfc 0.0d0 1.0d0))
+        ((eq sk :neg-inf) (if is-erfc 2.0d0 -1.0d0))
+        ((= x 0.0d0) (if is-erfc 1.0d0 x))
+        (t
+         (multiple-value-bind (e ec) (%extra-pg-erfc-core (abs x))
+           (if is-erfc
+               (if (< x 0.0d0) (- 2.0d0 ec) ec)
+               (if (< x 0.0d0) (- e) e))))))))
+
+(defun %extra-pg-float8send (args)
+  (require-exact-args "float8send" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-float8send +sql-null+))
+    (let* ((x (%extra-pg-coerce-float8 v))
+           (sk (pg-special-float-kind x))
+           (bits (case sk
+                   (:nan #x7ff8000000000000)
+                   (:pos-inf #x7ff0000000000000)
+                   (:neg-inf #xfff0000000000000)
+                   (t (double-to-u64-bits x))))
+           (out (make-octet-vec 8)))
+      (dotimes (i 8 out)
+        (setf (aref out i) (logand (ash bits (* -8 (- 7 i))) #xff))))))
 
 (defun %extra-pg-factorial (args)
   (require-exact-args "factorial" args 1)
@@ -2133,12 +2607,18 @@ handled, (values NIL NIL) otherwise."
     ((string= name "acos")  (values (%extra-math-1 name args #'acos) t))
     ((string= name "atan")  (values (%extra-math-1 name args #'atan) t))
     ((string= name "atan2") (values (%extra-math-2 name args #'atan) t))
-    ((string= name "sinh")  (values (%extra-math-1 name args #'sinh) t))
-    ((string= name "cosh")  (values (%extra-math-1 name args #'cosh) t))
-    ((string= name "tanh")  (values (%extra-math-1 name args #'tanh) t))
-    ((string= name "asinh") (values (%extra-math-1 name args #'asinh) t))
-    ((string= name "acosh") (values (%extra-math-1 name args #'acosh) t))
-    ((string= name "atanh") (values (%extra-math-1 name args #'atanh) t))
+    ((or (string= name "sinh") (string= name "cosh") (string= name "tanh")
+         (string= name "asinh") (string= name "acosh") (string= name "atanh"))
+     (values (if (postgres-dialect-p)
+                 (%extra-pg-hyperbolic name args)
+                 (%extra-math-1 name args
+                                (cond ((string= name "sinh") #'sinh)
+                                      ((string= name "cosh") #'cosh)
+                                      ((string= name "tanh") #'tanh)
+                                      ((string= name "asinh") #'asinh)
+                                      ((string= name "acosh") #'acosh)
+                                      (t #'atanh))))
+             t))
     ;; Exp / log / pow / constants / rounding
     ((string= name "exp")
      (values (if (postgres-dialect-p)
@@ -2167,7 +2647,10 @@ handled, (values NIL NIL) otherwise."
                 t))
        (t (wrong-arg-count name))))
     ((or (string= name "pow") (string= name "power"))
-     (values (pg-maybe-int (%extra-math-2 name args #'expt)) t))
+     (values (if (postgres-dialect-p)
+                 (%extra-pg-power args)
+                 (pg-maybe-int (%extra-math-2 name args #'expt)))
+             t))
     ((string= name "pi")
      (require-exact-args name args 0)
      (values (float pi 1.0d0) t))
@@ -2274,6 +2757,20 @@ handled, (values NIL NIL) otherwise."
     ;; PostgreSQL 17.12 scalar helpers (PG dialect only)
     ((and (postgres-dialect-p) (string= name "cbrt"))
      (values (%extra-pg-cbrt args) t))
+    ((and (postgres-dialect-p)
+          (or (string= name "sind") (string= name "cosd")
+              (string= name "tand") (string= name "cotd")
+              (string= name "asind") (string= name "acosd")
+              (string= name "atand")))
+     (values (%extra-pg-deg-trig name args) t))
+    ((and (postgres-dialect-p) (string= name "atan2d"))
+     (values (%extra-pg-atan2d args) t))
+    ((and (postgres-dialect-p) (string= name "erf"))
+     (values (%extra-pg-erf args nil) t))
+    ((and (postgres-dialect-p) (string= name "erfc"))
+     (values (%extra-pg-erf args t) t))
+    ((and (postgres-dialect-p) (string= name "float8send"))
+     (values (%extra-pg-float8send args) t))
     ((and (postgres-dialect-p) (string= name "factorial"))
      (values (%extra-pg-factorial args) t))
     ((and (postgres-dialect-p) (string= name "gcd"))
