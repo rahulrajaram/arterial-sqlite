@@ -458,7 +458,7 @@ Returns ROWS unchanged when NODE has no ORDER BY or fewer than 2 rows."
 (defun eval-quantified (e ec)
   "Evaluate `lhs <op> ALL|ANY|SOME (subquery)' with faithful SQL 3-valued logic.
 Empty subquery -> 1 for ALL, 0 for ANY (even when lhs is NULL).
-Multi-column subquery -> sql-runtime-error (SQLSTATE 21000)."
+Multi-column subquery -> sql-runtime-error (SQLSTATE 42601)."
   (let* ((db (ectx-db ec))
          (op (quantified-expr-op e))
          (quant (quantified-expr-quantifier e))
@@ -470,7 +470,7 @@ Multi-column subquery -> sql-runtime-error (SQLSTATE 21000)."
     (multiple-value-bind (cols rows)
         (exec-select q db (ectx-params ec) ec)
       (unless (= (length cols) 1)
-        (error 'sql-runtime-error :code "21000"
+        (error 'sql-runtime-error :code "42601"
                :message (format nil "sub-select returns ~D columns - expected 1"
                                 (length cols))))
       (when (null rows)

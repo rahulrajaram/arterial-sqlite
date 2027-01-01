@@ -27,11 +27,7 @@ if str(REPO_ROOT / "tests") not in sys.path:
 
 import pg_oracle  # noqa: E402
 
-KNOWN_DIVERGENCE_STEPS: dict[int, str] = {
-    29: ">= ALL (SELECT ...) rejected with 42601 (expected [['2', 'beta'], ['3', 'beta']])",
-    33: "STRING_AGG(col, sep ORDER BY col) aggregate ORDER BY rejected with 42601",
-    42: "CAST(TRUE/FALSE AS TEXT) returns [['1', '0']] instead of [['true', 'false']]",
-}
+KNOWN_DIVERGENCE_STEPS: dict[int, str] = {}
 
 
 def _diff_step(exp: dict[str, Any], act: dict[str, Any]) -> list[str]:
@@ -174,14 +170,10 @@ class TestPgWave4Diff(unittest.TestCase):
     def test_any_subquery(self) -> None:
         self._assert_step_matches(28)
 
-    @unittest.expectedFailure
     def test_all_subquery(self) -> None:
-        # PG: [['2', 'beta'], ['3', 'beta']]; arterial: 42601 expected an expression (near "all")
         self._assert_step_matches(29)
 
-    @unittest.expectedFailure
     def test_string_agg_order_by(self) -> None:
-        # PG: [['1', 'alpha,beta,delta'], ['2', 'beta,gamma']]; arterial: 42601 expected ")" (near "order")
         self._assert_step_matches(33)
 
     def test_bool_and_aggregate(self) -> None:
@@ -193,9 +185,7 @@ class TestPgWave4Diff(unittest.TestCase):
     def test_cast_numeric_preserves_scale(self) -> None:
         self._assert_step_matches(38)
 
-    @unittest.expectedFailure
     def test_cast_boolean_to_text(self) -> None:
-        # PG: [['true', 'false']]; arterial: [['1', '0']]
         self._assert_step_matches(42)
 
     def test_foreign_key_violation_sqlstate(self) -> None:

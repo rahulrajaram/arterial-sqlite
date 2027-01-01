@@ -1614,9 +1614,11 @@ conflicts) and inline every named window reference in COLUMNS' expressions."
     (make-case-expr :operand operand :whens (nreverse whens) :else else)))
 
 (defun pg-text-type-name-p (ty)
-  "True when TY denotes a PostgreSQL character/text type."
-  (let ((u (string-upcase (string-trim-ws ty))))
-    (and (member u '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER")
+  "True when TY denotes a PostgreSQL character/text type (with or without length modifier)."
+  (let* ((u (string-upcase (string-trim-ws ty)))
+         (paren (position #\( u))
+         (base (if paren (string-trim-ws (subseq u 0 paren)) u)))
+    (and (member base '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER")
                  :test #'string=)
          t)))
 

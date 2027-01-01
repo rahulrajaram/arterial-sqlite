@@ -206,11 +206,15 @@ class TestPgWave4Syntax(unittest.TestCase):
             [],
         )
 
-    def test_deferred_syntax_still_returns_42601(self) -> None:
-        res_all = self._exec("SELECT id FROM items WHERE price >= ALL (SELECT price FROM items WHERE grp = 2)")
-        self.assertEqual(res_all["sqlstate"], "42601")
-        res_agg = self._exec("SELECT grp, STRING_AGG(tag, ',' ORDER BY tag) FROM items GROUP BY grp")
-        self.assertEqual(res_agg["sqlstate"], "42601")
+    def test_all_and_string_agg_order_by_now_supported(self) -> None:
+        self.assertEqual(
+            self._rows("SELECT id FROM items WHERE price >= ALL (SELECT price FROM items WHERE grp = 2) ORDER BY id"),
+            [["3"]],
+        )
+        self.assertEqual(
+            self._rows("SELECT grp, STRING_AGG(tag, ',' ORDER BY tag DESC) FROM items GROUP BY grp ORDER BY grp"),
+            [["1", "beta,alpha"], ["2", "gamma"], ["3", "delta"]],
+        )
 
 
 if __name__ == "__main__":

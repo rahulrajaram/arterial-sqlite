@@ -1515,6 +1515,7 @@ Returns (values handled-p mode) where MODE is :COPY-IN or NIL."
       (asql.sql:between-expr-p e)
       (asql.sql:in-expr-p e)
       (asql.sql:exists-expr-p e)
+      (asql.sql:quantified-expr-p e)
       (and (asql.sql:col-expr-p e)
            (member (string-downcase (asql.sql:col-expr-name e))
                    *pg-bool-catalog-cols* :test #'string=))

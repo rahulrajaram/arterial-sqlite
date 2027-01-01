@@ -262,7 +262,7 @@ class TestPgWave4Final3(unittest.TestCase):
            (show "NE_ANY_100"     (eval-q-sql "SELECT 1 WHERE o.p <> ANY (SELECT v FROM null_t WHERE grp = 3)" 100))
            (show "CORR_GE_ALL"    (eval-q-sql "SELECT 1 WHERE o.p >= ALL (SELECT price FROM w4_item WHERE dept_id = o.dept_id)" 200))
            (show "CORR_GE_ALL_NO" (eval-q-sql "SELECT 1 WHERE o.p >= ALL (SELECT price FROM w4_item WHERE dept_id = o.dept_id)" 150))
-           (show "ERR_21000"
+           (show "ERR_42601"
                  (handler-case
                      (eval-q-sql "SELECT 1 WHERE o.p >= ALL (SELECT id, price FROM w4_item)" 100)
                    (asql.util:sql-runtime-error (e) (asql.util:asql-error-code e))))
@@ -336,7 +336,7 @@ class TestPgWave4Final3(unittest.TestCase):
             "NE_ANY_100=1",
             "CORR_GE_ALL=1",
             "CORR_GE_ALL_NO=0",
-            'ERR_21000="21000"',
+            'ERR_42601="42601"',
             "S33_OB_LEN=1",
             "S33_OB_DIR=:DESC",
             "S33_OB_NULLS=:FIRST",
