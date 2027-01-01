@@ -455,6 +455,44 @@ representation so that X == mantissa / 10^scale, or NIL when non-finite/unparsea
       (values x 0)
       (pg-float-decimal-parts x)))
 
+(defun pg-decimal-add-parts (m1 s1 m2 s2)
+  "Return (VALUES mantissa scale) for the exact sum of m1*10^-s1 + m2*10^-s2."
+  (if (= s1 s2)
+      (values (+ m1 m2) s1)
+      (let ((max-scale (max s1 s2)))
+        (values (+ (* m1 (expt 10 (- max-scale s1)))
+                   (* m2 (expt 10 (- max-scale s2))))
+                max-scale))))
+
+(defun pg-decimal-parts-to-float (mantissa scale)
+  "Convert exact scaled decimal MANTISSA * 10^-SCALE to double-float in a single rounding step."
+  (cond ((zerop mantissa) 0.0d0)
+        ((<= scale 0) (float (* mantissa (expt 10 (- scale))) 1.0d0))
+        (t (float (/ mantissa (expt 10 scale)) 1.0d0))))
+
+(defun pg-decimal-format-parts (mantissa scale &optional (min-scale 0))
+  "Format exact scaled decimal MANTISSA * 10^-SCALE as a plain decimal string,
+preserving at least MIN-SCALE fractional digits (helper for future NUMERIC(p,s) formatting)."
+  (let* ((neg (< mantissa 0))
+         (abs-m (abs mantissa))
+         (target-scale (max scale min-scale))
+         (scaled (if (> target-scale scale)
+                     (* abs-m (expt 10 (- target-scale scale)))
+                     abs-m))
+         (sign (if (and neg (not (zerop scaled))) "-" "")))
+    (if (<= target-scale 0)
+        (format nil "~A~D" sign (* scaled (expt 10 (- target-scale))))
+        (let* ((divisor (expt 10 target-scale))
+               (int-part (truncate scaled divisor))
+               (frac-raw (format nil "~D" (rem scaled divisor)))
+               (pad (max 0 (- target-scale (length frac-raw))))
+               (frac-str (if (> pad 0)
+                             (concatenate 'string
+                                          (make-string pad :initial-element #\0)
+                                          frac-raw)
+                             frac-raw)))
+          (format nil "~A~D.~A" sign int-part frac-str)))))
+
 (defun pg-exact-float-mod (x y)
   "Compute exact decimal remainder of numbers X and Y (PG numeric mod).
 Preserves full precision for integers > 2^53 mixed with double-floats.

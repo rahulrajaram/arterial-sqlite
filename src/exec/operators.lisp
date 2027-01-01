@@ -274,6 +274,9 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
              (total +sql-null+)
              (overflow nil)
              (approx nil)
+             (dec-ok (postgres-dialect-p))
+             (dec-m 0)
+             (dec-s 0)
              (cnt 0)
              (seen (make-hash-table :test 'equal)))
          (dolist (r rows)
@@ -285,6 +288,13 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                  (when (or (not distinct) (not (nth-value 1 (gethash k seen))))
                    (when distinct (setf (gethash k seen) t))
                    (let ((n (sql-to-number v)))
+                     (when dec-ok
+                       (multiple-value-bind (mn sn) (pg-number-decimal-parts n)
+                         (if mn
+                             (multiple-value-bind (nm ns)
+                                 (pg-decimal-add-parts dec-m dec-s mn sn)
+                               (setq dec-m nm dec-s ns))
+                             (setq dec-ok nil))))
                      (cond
                        ((integerp n)
                         (cond
@@ -304,16 +314,24 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                                         (sql-to-float n)
                                         (+ (sql-to-float total) (sql-to-float n)))))))
                    (incf cnt))))))
-         (cond ((string= nm "total") (if (= cnt 0) 0.0d0 (sql-to-float total)))
+         (cond ((string= nm "total")
+                (cond ((= cnt 0) 0.0d0)
+                      ((and dec-ok approx) (pg-decimal-parts-to-float dec-m dec-s))
+                      (t (sql-to-float total))))
                ((string= nm "avg")
                 (if (= cnt 0)
                     +sql-null+
-                    (/ (sql-to-float total) (float cnt 1.0d0))))
+                    (/ (if (and dec-ok approx)
+                           (pg-decimal-parts-to-float dec-m dec-s)
+                           (sql-to-float total))
+                       (float cnt 1.0d0))))
                (t
                 (when (and overflow (not approx))
                   (error 'sql-runtime-error :code "22003"
                          :message "integer overflow"))
-                total))))
+                (if (and approx dec-ok (> cnt 0))
+                    (pg-decimal-parts-to-float dec-m dec-s)
+                    total)))))
       ((or (string= nm "min") (string= nm "max"))
        (let ((arg (first (func-expr-args node)))
              (coll (expr-collation-name (first (func-expr-args node)) db groups))
@@ -3846,7 +3864,7 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
 ;;; ORDER BY, LIMIT, complex select items -- silently falls back to the
 ;;; general path.
 
-(defstruct facc kind arg count total best overflow approx)
+(defstruct facc kind arg count total best overflow approx dec-ok dec-m dec-s)
 (defstruct jagg-plan ltable rtable lalias ralias lwidth rwidth key-left
   key-right accs outnames where)
 
@@ -3937,7 +3955,10 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
                                                :arg (when arg (compile-query-expr arg groups db))
                                                :count 0
                                                :total +sql-null+
-                                               :best +sql-null+)
+                                               :best +sql-null+
+                                               :dec-ok (postgres-dialect-p)
+                                               :dec-m 0
+                                               :dec-s 0)
                                     accs)
                               (push (select-item-outname it) outnames)))))
                     (when (and ok accs)
@@ -3962,8 +3983,17 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
     (:sum
      (let ((v (eval-expr (facc-arg a) ec)))
        (unless (sql-null-p v)
+         (incf (facc-count a))
          (let ((n (sql-to-number v))
                (total (facc-total a)))
+           (when (facc-dec-ok a)
+             (multiple-value-bind (mn sn) (pg-number-decimal-parts n)
+               (if mn
+                   (multiple-value-bind (nm ns)
+                       (pg-decimal-add-parts (facc-dec-m a) (facc-dec-s a) mn sn)
+                     (setf (facc-dec-m a) nm
+                           (facc-dec-s a) ns))
+                   (setf (facc-dec-ok a) nil))))
            (cond
              ((integerp n)
               (cond
@@ -4052,7 +4082,9 @@ Returns (values COLUMN-NAMES ROWS T) when handled, or NIL to fall back."
                      (when (and (facc-overflow a) (not (facc-approx a)))
                        (error 'sql-runtime-error :code "22003"
                               :message "integer overflow"))
-                     (facc-total a))
+                     (if (and (facc-approx a) (facc-dec-ok a) (> (facc-count a) 0))
+                         (pg-decimal-parts-to-float (facc-dec-m a) (facc-dec-s a))
+                         (facc-total a)))
                     (:min (facc-best a))
                     (:max (facc-best a))
                     (t (facc-count a))))
