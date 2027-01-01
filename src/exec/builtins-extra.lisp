@@ -470,7 +470,9 @@
           (let ((d (float num 1.0d0)))
             (when (not (finite-double-p d))
               (error 'sql-runtime-error :code "22003"
-                     :message "value out of range: overflow"))
+                     :message (if (and (realp num) (< num 0))
+                                  "value out of range: underflow"
+                                  "value out of range: overflow")))
             (let ((r (float (exp d) 1.0d0)))
               (cond
                 ((not (finite-double-p r))
@@ -482,7 +484,9 @@
                 (t r))))
         (floating-point-overflow ()
           (error 'sql-runtime-error :code "22003"
-                 :message "value out of range: overflow"))
+                 :message (if (and (realp num) (< num 0))
+                              "value out of range: underflow"
+                              "value out of range: overflow")))
         (floating-point-underflow ()
           (error 'sql-runtime-error :code "22003"
                  :message "value out of range: underflow"))
@@ -490,7 +494,9 @@
           (error e))
         (arithmetic-error ()
           (error 'sql-runtime-error :code "22003"
-                 :message "value out of range: overflow"))
+                 :message (if (and (realp num) (< num 0))
+                              "value out of range: underflow"
+                              "value out of range: overflow")))
         (error ()
           (error 'sql-runtime-error :code "22003"
                  :message (if (and (realp num) (< num 0))
@@ -513,6 +519,14 @@
       (when (null num)
         (error 'sql-runtime-error :code "22P02"
                :message (format nil "invalid input syntax for type double precision: ~S" v)))
+      (when (realp num)
+        (cond
+          ((= num 0)
+           (error 'sql-runtime-error :code "2201E"
+                  :message "cannot take logarithm of zero"))
+          ((< num 0)
+           (error 'sql-runtime-error :code "2201E"
+                  :message "cannot take logarithm of a negative number"))))
       (handler-case
           (let ((d (float num 1.0d0)))
             (cond

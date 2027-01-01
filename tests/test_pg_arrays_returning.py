@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import selectors
 import shutil
 import subprocess
 import sys
@@ -38,16 +39,64 @@ def _start_server(db_path: str, dialect: str) -> tuple[subprocess.Popen[bytes], 
     )
     deadline = time.monotonic() + 30.0
     assert proc.stdout is not None and proc.stderr is not None
-    while time.monotonic() < deadline:
-        line = proc.stdout.readline()
-        if not line:
-            err = proc.stderr.read().decode("utf-8", "replace")
+    os.set_blocking(proc.stdout.fileno(), False)
+    os.set_blocking(proc.stderr.fileno(), False)
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+    sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    try:
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            events = sel.select(timeout=min(remaining, 0.25))
+            if not events:
+                if proc.poll() is not None:
+                    break
+                continue
+            for key, _ in events:
+                fd = key.fileobj.fileno()
+                while True:
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        break
+                    if key.data == "stderr":
+                        stderr_buf.extend(chunk)
+                    else:
+                        stdout_buf.extend(chunk)
+            while b"\n" in stdout_buf:
+                nl = stdout_buf.index(b"\n")
+                line = bytes(stdout_buf[:nl])
+                del stdout_buf[: nl + 1]
+                text = line.decode("utf-8", "replace").strip()
+                if text.startswith("READY "):
+                    return proc, int(text.split()[1])
+            if not sel.get_map():
+                break
+        # Drain any remaining stderr before stopping
+        while True:
+            try:
+                chunk = os.read(proc.stderr.fileno(), 4096)
+            except (BlockingIOError, OSError):
+                break
+            if not chunk:
+                break
+            stderr_buf.extend(chunk)
+        err = stderr_buf.decode("utf-8", "replace")
+        early = proc.poll() is not None
+        _stop_server(proc)
+        if early:
             raise RuntimeError(f"arterial server exited early: {err}")
-        text = line.decode("utf-8", "replace").strip()
-        if text.startswith("READY "):
-            return proc, int(text.split()[1])
-    proc.terminate()
-    raise RuntimeError("timed out waiting for arterial server READY")
+        raise RuntimeError(f"timed out waiting for arterial server READY: {err}")
+    except BaseException:
+        _stop_server(proc)
+        raise
+    finally:
+        sel.close()
 
 
 def _stop_server(proc: subprocess.Popen[bytes]) -> None:
@@ -89,13 +138,19 @@ class TestPgArraysAndReturning(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.pg_proc = None
+        cls.sq_proc = None
         cls.tmpdir = tempfile.mkdtemp(prefix="asql-s59-")
-        cls.pg_proc, cls.pg_port = _start_server(
-            os.path.join(cls.tmpdir, "pg.db"), "pg"
-        )
-        cls.sq_proc, cls.sq_port = _start_server(
-            os.path.join(cls.tmpdir, "sq.db"), "sqlite"
-        )
+        try:
+            cls.pg_proc, cls.pg_port = _start_server(
+                os.path.join(cls.tmpdir, "pg.db"), "pg"
+            )
+            cls.sq_proc, cls.sq_port = _start_server(
+                os.path.join(cls.tmpdir, "sq.db"), "sqlite"
+            )
+        except BaseException:
+            cls.tearDownClass()
+            raise
 
     @classmethod
     def tearDownClass(cls) -> None:

@@ -17,9 +17,21 @@
 (defvar *implicit-rowid-orig-cols* nil
   "EQ hash table mapping augmented column-name vector -> original vector.")
 
-(defun pg-cast-outname (type-name)
-  "Map a canonical PostgreSQL CAST target type name to PostgreSQL's default
-output column name."
+(defun pg-cast-outname (type-name &optional arg)
+  "Map a PostgreSQL CAST target type name (and optional inner expression ARG)
+to PostgreSQL's default output column name."
+  (when arg
+    (let ((cur arg))
+      (loop while (cast-expr-p cur) do
+        (setq cur (cast-expr-arg cur)))
+      (cond
+        ((col-expr-p cur)
+         (return-from pg-cast-outname (col-expr-name cur)))
+        ((and (func-expr-p cur)
+              (let ((fn (func-expr-name cur)))
+                (not (and (>= (length fn) 7)
+                          (string= (subseq fn 0 7) "__asql_")))))
+         (return-from pg-cast-outname (func-expr-name cur))))))
   (let* ((raw (if (stringp type-name)
                   (string-trim '(#\Space #\Tab #\Newline #\Return) type-name)
                   (princ-to-string type-name)))
@@ -54,7 +66,7 @@ output column name."
               ((func-expr-p e) (func-expr-name e))
               ((postgres-dialect-p)
                (if (cast-expr-p e)
-                   (pg-cast-outname (cast-expr-type e))
+                   (pg-cast-outname (cast-expr-type e) (cast-expr-arg e))
                    "?column?"))
               (t "expr")))))
 

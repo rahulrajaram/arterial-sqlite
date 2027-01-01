@@ -251,12 +251,12 @@ class TestPgHereticFixes2(unittest.TestCase):
         self._q("INSERT INTO s56_b VALUES (true), (false), (NULL)")
         self._assert_ok(
             "SELECT b::text FROM s56_b",
-            ["text"],
+            ["b"],
             [["true"], ["false"], [None]],
         )
         self._assert_ok(
             "SELECT t.b::text FROM s56_b t",
-            ["text"],
+            ["b"],
             [["true"], ["false"], [None]],
         )
 
