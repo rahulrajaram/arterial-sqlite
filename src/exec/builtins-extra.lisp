@@ -126,16 +126,42 @@
     (format nil "~4,'0D-~2,'0D-~2,'0DT~2,'0D:~2,'0D:~2,'0DZ"
             year month day hour min sec)))
 
+(defun %extra-pg-btrim-bytes (s chars)
+  (let* ((s-bytes (if (sql-blob-p s) s (pg-parse-bytea (sql-to-text s))))
+         (c-bytes (if (sql-blob-p chars) chars (pg-parse-bytea (sql-to-text chars))))
+         (mask (make-array 256 :element-type 'bit :initial-element 0))
+         (slen (length s-bytes))
+         (start 0)
+         (end slen))
+    (dotimes (i (length c-bytes))
+      (setf (sbit mask (aref c-bytes i)) 1))
+    (loop while (and (< start end) (= (sbit mask (aref s-bytes start)) 1))
+          do (incf start))
+    (loop while (and (> end start) (= (sbit mask (aref s-bytes (1- end))) 1))
+          do (decf end))
+    (let ((out (make-octet-vec (- end start))))
+      (when (> end start)
+        (replace out s-bytes :start2 start :end2 end))
+      out)))
+
 (defun %extra-btrim (args)
   (let ((n (length args)))
     (unless (or (= n 1) (= n 2))
       (wrong-arg-count "btrim"))
     (let ((s (first args))
           (chars (if (= n 2) (second args) nil)))
-      (if (or (sql-null-p s) (and (= n 2) (sql-null-p chars)))
-          +sql-null+
-          (string-trim (if (= n 2) (sql-to-text chars) " ")
-                       (sql-to-text s))))))
+      (cond
+        ((or (sql-null-p s) (and (= n 2) (sql-null-p chars)))
+         +sql-null+)
+        ((and (postgres-dialect-p)
+              (or (sql-blob-p s) (and (= n 2) (sql-blob-p chars))))
+         (when (= n 1)
+           (error 'sql-runtime-error :code "42883"
+                  :message "function btrim(bytea) does not exist"))
+         (%extra-pg-btrim-bytes s chars))
+        (t
+         (string-trim (if (= n 2) (sql-to-text chars) " ")
+                      (sql-to-text s)))))))
 
 (defun %extra-pad (name args left-p)
   (let ((n (length args)))
@@ -470,7 +496,9 @@
           (let ((d (float num 1.0d0)))
             (when (not (finite-double-p d))
               (error 'sql-runtime-error :code "22003"
-                     :message "value out of range: overflow"))
+                     :message (if (and (realp num) (< num 0))
+                                  "value out of range: underflow"
+                                  "value out of range: overflow")))
             (let ((r (float (exp d) 1.0d0)))
               (cond
                 ((not (finite-double-p r))
@@ -482,7 +510,9 @@
                 (t r))))
         (floating-point-overflow ()
           (error 'sql-runtime-error :code "22003"
-                 :message "value out of range: overflow"))
+                 :message (if (and (realp num) (< num 0))
+                              "value out of range: underflow"
+                              "value out of range: overflow")))
         (floating-point-underflow ()
           (error 'sql-runtime-error :code "22003"
                  :message "value out of range: underflow"))
@@ -490,7 +520,9 @@
           (error e))
         (arithmetic-error ()
           (error 'sql-runtime-error :code "22003"
-                 :message "value out of range: overflow"))
+                 :message (if (and (realp num) (< num 0))
+                              "value out of range: underflow"
+                              "value out of range: overflow")))
         (error ()
           (error 'sql-runtime-error :code "22003"
                  :message (if (and (realp num) (< num 0))
@@ -513,6 +545,14 @@
       (when (null num)
         (error 'sql-runtime-error :code "22P02"
                :message (format nil "invalid input syntax for type double precision: ~S" v)))
+      (when (realp num)
+        (cond
+          ((= num 0)
+           (error 'sql-runtime-error :code "2201E"
+                  :message "cannot take logarithm of zero"))
+          ((< num 0)
+           (error 'sql-runtime-error :code "2201E"
+                  :message "cannot take logarithm of a negative number"))))
       (handler-case
           (let ((d (float num 1.0d0)))
             (cond
@@ -606,18 +646,488 @@
             (t (write-char ch out)))))
       (write-char #\' out))))
 
-(defun %extra-pg-to-hex (args)
-  (require-exact-args "to_hex" args 1)
+(defun %extra-pg-to-base (name args radix)
+  (require-exact-args name args 1)
   (let ((v (first args)))
-    (when (sql-null-p v) (return-from %extra-pg-to-hex +sql-null+))
+    (when (sql-null-p v) (return-from %extra-pg-to-base +sql-null+))
     (unless (integerp v)
       (error 'sql-runtime-error :code "42883"
-             :message "function to_hex expects an integer argument"))
+             :message (format nil "function ~A expects an integer argument" name)))
     (let ((u (cond
                ((>= v 0) v)
                ((>= v -2147483648) (logand v #xFFFFFFFF))
                (t (logand v #xFFFFFFFFFFFFFFFF)))))
-      (string-downcase (format nil "~X" u)))))
+      (string-downcase (format nil "~VR" radix u)))))
+
+(defparameter *extra-pg-b64-alphabet*
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+(defparameter *extra-pg-b64-decode-table*
+  (let ((tbl (make-array 128 :initial-element -1)))
+    (dotimes (i 64 tbl)
+      (setf (aref tbl (char-code (char *extra-pg-b64-alphabet* i))) i))))
+
+(defun %extra-pg-ascii-ws-p (ch)
+  (or (char= ch #\Space) (char= ch #\Tab)
+      (char= ch #\Newline) (char= ch #\Return)))
+
+(defun %extra-pg-coerce-bytea (fn-name v)
+  (cond
+    ((sql-blob-p v) v)
+    ((stringp v) (pg-parse-bytea v))
+    (t (error 'sql-runtime-error :code "42883"
+              :message (format nil "function ~A expects a bytea argument" fn-name)))))
+
+(defun %extra-pg-b64-encode (bytes)
+  (let ((n (length bytes))
+        (alpha *extra-pg-b64-alphabet*)
+        (line-pos 0))
+    (with-output-to-string (out)
+      (flet ((emit (ch)
+               (write-char ch out)
+               (incf line-pos)
+               (when (= line-pos 76)
+                 (write-char #\Newline out)
+                 (setq line-pos 0))))
+        (loop for i from 0 below n by 3
+              do (let* ((b0 (aref bytes i))
+                        (has1 (< (+ i 1) n))
+                        (has2 (< (+ i 2) n))
+                        (b1 (if has1 (aref bytes (+ i 1)) 0))
+                        (b2 (if has2 (aref bytes (+ i 2)) 0))
+                        (triple (logior (ash b0 16) (ash b1 8) b2)))
+                   (emit (char alpha (logand (ash triple -18) #x3f)))
+                   (emit (char alpha (logand (ash triple -12) #x3f)))
+                   (emit (if has1 (char alpha (logand (ash triple -6) #x3f)) #\=))
+                   (emit (if has2 (char alpha (logand triple #x3f)) #\=))))))))
+
+(defun %extra-pg-escape-encode (bytes)
+  (let ((n (length bytes)))
+    (with-output-to-string (out)
+      (dotimes (i n)
+        (let ((b (aref bytes i)))
+          (cond
+            ((= b 0) (write-string "\\000" out))
+            ((= b 92) (write-string "\\\\" out))
+            ((>= b 128)
+             (write-char #\\ out)
+             (write-char (code-char (+ 48 (ash b -6))) out)
+             (write-char (code-char (+ 48 (logand (ash b -3) 7))) out)
+             (write-char (code-char (+ 48 (logand b 7))) out))
+            (t (write-char (code-char b) out))))))))
+
+(defun %extra-pg-hex-decode (str)
+  (let* ((len (length str))
+         (out (make-array (floor len 2) :element-type '(unsigned-byte 8) :fill-pointer 0))
+         (hi nil))
+    (dotimes (i len)
+      (let ((ch (char str i)))
+        (unless (%extra-pg-ascii-ws-p ch)
+          (let ((d (%extra-hex-digit ch)))
+            (unless d
+              (error 'sql-runtime-error :code "22023"
+                     :message (format nil "invalid hexadecimal digit: \"~C\"" ch)))
+            (if (null hi)
+                (setq hi d)
+                (progn
+                  (vector-push (logior (ash hi 4) d) out)
+                  (setq hi nil)))))))
+    (when hi
+      (error 'sql-runtime-error :code "22023"
+             :message "invalid hexadecimal data: odd number of digits"))
+    (let ((res (make-octet-vec (length out))))
+      (replace res out)
+      res)))
+
+(defun %extra-pg-b64-decode (str)
+  (let* ((len (length str))
+         (out (make-array (* (ceiling len 4) 3) :element-type '(unsigned-byte 8) :fill-pointer 0))
+         (tbl *extra-pg-b64-decode-table*)
+         (buf 0)
+         (pos 0)
+         (end 0))
+    (dotimes (i len)
+      (let ((ch (char str i)))
+        (unless (%extra-pg-ascii-ws-p ch)
+          (cond
+            ((char= ch #\=)
+             (when (< pos 2)
+               (error 'sql-runtime-error :code "22023"
+                      :message "unexpected \"=\" while decoding base64 sequence"))
+             (if (= pos 2)
+                 (setq end 1 pos 3)
+                 (progn
+                   (if (= end 0)
+                       (progn
+                         (vector-push (logand (ash buf -10) #xff) out)
+                         (vector-push (logand (ash buf -2) #xff) out))
+                       (vector-push (logand (ash buf -4) #xff) out))
+                   (setq buf 0 pos 0 end 0))))
+            (t
+             (let* ((code (char-code ch))
+                    (val (if (< code 128) (aref tbl code) -1)))
+               (when (< val 0)
+                 (error 'sql-runtime-error :code "22023"
+                        :message (format nil "invalid symbol \"~C\" found while decoding base64 sequence" ch)))
+               (when (> end 0)
+                 (error 'sql-runtime-error :code "22023"
+                        :message "invalid base64 end sequence"))
+               (setq buf (logior (ash buf 6) val))
+               (incf pos)
+               (when (= pos 4)
+                 (vector-push (logand (ash buf -16) #xff) out)
+                 (vector-push (logand (ash buf -8) #xff) out)
+                 (vector-push (logand buf #xff) out)
+                 (setq buf 0 pos 0 end 0))))))))
+    (when (/= pos 0)
+      (error 'sql-runtime-error :code "22023"
+             :message "invalid base64 end sequence"))
+    (let ((res (make-octet-vec (length out))))
+      (replace res out)
+      res)))
+
+(defun %extra-pg-escape-decode (str)
+  (let* ((bytes (string-to-utf8 str))
+         (blen (length bytes))
+         (out (make-array blen :element-type '(unsigned-byte 8) :fill-pointer 0))
+         (i 0))
+    (loop while (< i blen)
+          do (let ((b (aref bytes i)))
+               (cond
+                 ((/= b 92)
+                  (vector-push b out)
+                  (incf i))
+                 ((>= (1+ i) blen)
+                  (error 'sql-runtime-error :code "22P02"
+                         :message "invalid input syntax for type bytea"))
+                 ((= (aref bytes (1+ i)) 92)
+                  (vector-push 92 out)
+                  (incf i 2))
+                 ((and (< (+ i 3) blen)
+                       (<= 48 (aref bytes (1+ i)) 51)
+                       (<= 48 (aref bytes (+ i 2)) 55)
+                       (<= 48 (aref bytes (+ i 3)) 55))
+                  (vector-push (+ (* (- (aref bytes (1+ i)) 48) 64)
+                                  (* (- (aref bytes (+ i 2)) 48) 8)
+                                  (- (aref bytes (+ i 3)) 48))
+                               out)
+                  (incf i 4))
+                 (t
+                  (error 'sql-runtime-error :code "22P02"
+                         :message "invalid input syntax for type bytea")))))
+    (let ((res (make-octet-vec (length out))))
+      (replace res out)
+      res)))
+
+(defun %extra-pg-encode (args)
+  (require-exact-args "encode" args 2)
+  (let ((data (first args))
+        (fmt-arg (second args)))
+    (when (or (sql-null-p data) (sql-null-p fmt-arg))
+      (return-from %extra-pg-encode +sql-null+))
+    (let* ((fmt-raw (sql-to-text fmt-arg))
+           (fmt (string-downcase fmt-raw)))
+      (unless (or (string= fmt "hex") (string= fmt "base64") (string= fmt "escape"))
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "unrecognized encoding: \"~A\"" fmt-raw)))
+      (let ((bytes (%extra-pg-coerce-bytea "encode" data)))
+        (cond
+          ((string= fmt "hex") (bytes-to-hex bytes))
+          ((string= fmt "base64") (%extra-pg-b64-encode bytes))
+          (t (%extra-pg-escape-encode bytes)))))))
+
+(defun %extra-pg-decode (args)
+  (require-exact-args "decode" args 2)
+  (let ((str-arg (first args))
+        (fmt-arg (second args)))
+    (when (or (sql-null-p str-arg) (sql-null-p fmt-arg))
+      (return-from %extra-pg-decode +sql-null+))
+    (let* ((fmt-raw (sql-to-text fmt-arg))
+           (fmt (string-downcase fmt-raw)))
+      (unless (or (string= fmt "hex") (string= fmt "base64") (string= fmt "escape"))
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "unrecognized encoding: \"~A\"" fmt-raw)))
+      (let ((s (sql-to-text str-arg)))
+        (cond
+          ((string= fmt "hex") (%extra-pg-hex-decode s))
+          ((string= fmt "base64") (%extra-pg-b64-decode s))
+          (t (%extra-pg-escape-decode s)))))))
+
+(defun %extra-pg-substring (args)
+  (let ((nargs (length args)))
+    (unless (or (= nargs 2) (= nargs 3))
+      (wrong-arg-count "substring"))
+    (let ((v (first args))
+          (start-arg (second args))
+          (len-arg (if (= nargs 3) (third args) nil)))
+      (when (or (sql-null-p v) (sql-null-p start-arg)
+                (and (= nargs 3) (sql-null-p len-arg)))
+        (return-from %extra-pg-substring +sql-null+))
+      (let* ((st (sql-to-integer start-arg))
+             (has-len (= nargs 3))
+             (len (if has-len (sql-to-integer len-arg) 0)))
+        (when (and has-len (< len 0))
+          (error 'sql-runtime-error :code "22011"
+                 :message "negative substring length not allowed"))
+        (let* ((is-blob (sql-blob-p v))
+               (seq-len (if is-blob (length v) (length (sql-to-text v))))
+               (raw-start (1- st))
+               (start0 (max 0 raw-start))
+               (end0 (if has-len
+                         (min seq-len (max start0 (+ raw-start len)))
+                         seq-len)))
+          (cond
+            ((>= start0 end0)
+             (if is-blob (make-octet-vec 0) ""))
+            (is-blob
+             (let ((out (make-octet-vec (- end0 start0))))
+               (replace out v :start2 start0 :end2 end0)
+               out))
+            (t
+             (subseq (sql-to-text v) start0 end0))))))))
+
+(defun %extra-pg-chr (args)
+  (require-exact-args "chr" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-chr +sql-null+))
+    (let ((cp (sql-to-integer v)))
+      (cond
+        ((< cp 0)
+         (error 'sql-runtime-error :code "22023"
+                :message "character number must be positive"))
+        ((= cp 0)
+         (error 'sql-runtime-error :code "54000"
+                :message "null character not permitted"))
+        ((> cp #x10ffff)
+         (error 'sql-runtime-error :code "54000"
+                :message (format nil "requested character too large for encoding: ~D" cp)))
+        ((and (>= cp #xd800) (<= cp #xdfff))
+         (error 'sql-runtime-error :code "54000"
+                :message (format nil "invalid Unicode code point: ~D" cp)))
+        (t (string (code-char cp)))))))
+
+(defun %extra-pg-ascii (args)
+  (require-exact-args "ascii" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-ascii +sql-null+))
+    (let ((s (sql-to-text v)))
+      (if (= (length s) 0) 0 (char-code (char s 0))))))
+
+(defun %extra-pg-strpos (args)
+  (require-exact-args "strpos" args 2)
+  (let ((s-arg (first args))
+        (sub-arg (second args)))
+    (when (or (sql-null-p s-arg) (sql-null-p sub-arg))
+      (return-from %extra-pg-strpos +sql-null+))
+    (let ((s (sql-to-text s-arg))
+          (sub (sql-to-text sub-arg)))
+      (if (= (length sub) 0)
+          1
+          (let ((pos (search sub s)))
+            (if pos (1+ pos) 0))))))
+
+(defun %extra-pg-translate (args)
+  (require-exact-args "translate" args 3)
+  (let ((s-arg (first args))
+        (from-arg (second args))
+        (to-arg (third args)))
+    (when (or (sql-null-p s-arg) (sql-null-p from-arg) (sql-null-p to-arg))
+      (return-from %extra-pg-translate +sql-null+))
+    (let ((s (sql-to-text s-arg))
+          (from (sql-to-text from-arg))
+          (to (sql-to-text to-arg)))
+      (if (= (length from) 0)
+          s
+          (let ((map (make-hash-table :test 'eql))
+                (tlen (length to)))
+            (dotimes (i (length from))
+              (let ((ch (char from i)))
+                (multiple-value-bind (existing present) (gethash ch map)
+                  (declare (ignore existing))
+                  (unless present
+                    (setf (gethash ch map) (if (< i tlen) (char to i) nil))))))
+            (with-output-to-string (out)
+              (dotimes (i (length s))
+                (let ((ch (char s i)))
+                  (multiple-value-bind (repl present) (gethash ch map)
+                    (cond
+                      ((not present) (write-char ch out))
+                      (repl (write-char repl out))))))))))))
+
+(defun %extra-pg-initcap (args)
+  (require-exact-args "initcap" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-initcap +sql-null+))
+    (let ((s (sql-to-text v))
+          (was-alnum nil))
+      (with-output-to-string (out)
+        (dotimes (i (length s))
+          (let ((ch (char s i)))
+            (if (alphanumericp ch)
+                (progn
+                  (write-char (if was-alnum (char-downcase ch) (char-upcase ch)) out)
+                  (setq was-alnum t))
+                (progn
+                  (write-char ch out)
+                  (setq was-alnum nil)))))))))
+
+(defun %extra-pg-get-bit (args)
+  (require-exact-args "get_bit" args 2)
+  (let ((v (first args))
+        (n-arg (second args)))
+    (when (or (sql-null-p v) (sql-null-p n-arg))
+      (return-from %extra-pg-get-bit +sql-null+))
+    (let* ((bytes (%extra-pg-coerce-bytea "get_bit" v))
+           (n (sql-to-integer n-arg))
+           (max-bit (1- (* 8 (length bytes)))))
+      (when (or (< n 0) (> n max-bit))
+        (error 'sql-runtime-error :code "2202E"
+               :message (format nil "index ~D out of valid range, 0..~D" n max-bit)))
+      (multiple-value-bind (bidx bit-pos) (floor n 8)
+        (logand (ash (aref bytes bidx) (- bit-pos)) 1)))))
+
+(defun %extra-pg-set-bit (args)
+  (require-exact-args "set_bit" args 3)
+  (let ((v (first args))
+        (n-arg (second args))
+        (b-arg (third args)))
+    (when (or (sql-null-p v) (sql-null-p n-arg) (sql-null-p b-arg))
+      (return-from %extra-pg-set-bit +sql-null+))
+    (let* ((bytes (%extra-pg-coerce-bytea "set_bit" v))
+           (n (sql-to-integer n-arg))
+           (bit (sql-to-integer b-arg))
+           (max-bit (1- (* 8 (length bytes)))))
+      (when (or (< n 0) (> n max-bit))
+        (error 'sql-runtime-error :code "2202E"
+               :message (format nil "index ~D out of valid range, 0..~D" n max-bit)))
+      (when (and (/= bit 0) (/= bit 1))
+        (error 'sql-runtime-error :code "22023"
+               :message "new bit must be 0 or 1"))
+      (let ((out (make-octet-vec (length bytes))))
+        (replace out bytes)
+        (multiple-value-bind (bidx bit-pos) (floor n 8)
+          (let ((mask (ash 1 bit-pos)))
+            (setf (aref out bidx)
+                  (if (= bit 1)
+                      (logior (aref out bidx) mask)
+                      (logand (aref out bidx) (lognot mask))))))
+        out))))
+
+(defun %extra-pg-get-byte (args)
+  (require-exact-args "get_byte" args 2)
+  (let ((v (first args))
+        (n-arg (second args)))
+    (when (or (sql-null-p v) (sql-null-p n-arg))
+      (return-from %extra-pg-get-byte +sql-null+))
+    (let* ((bytes (%extra-pg-coerce-bytea "get_byte" v))
+           (n (sql-to-integer n-arg))
+           (max-byte (1- (length bytes))))
+      (when (or (< n 0) (> n max-byte))
+        (error 'sql-runtime-error :code "2202E"
+               :message (format nil "index ~D out of valid range, 0..~D" n max-byte)))
+      (aref bytes n))))
+
+(defun %extra-pg-set-byte (args)
+  (require-exact-args "set_byte" args 3)
+  (let ((v (first args))
+        (n-arg (second args))
+        (val-arg (third args)))
+    (when (or (sql-null-p v) (sql-null-p n-arg) (sql-null-p val-arg))
+      (return-from %extra-pg-set-byte +sql-null+))
+    (let* ((bytes (%extra-pg-coerce-bytea "set_byte" v))
+           (n (sql-to-integer n-arg))
+           (val (sql-to-integer val-arg))
+           (max-byte (1- (length bytes))))
+      (when (or (< n 0) (> n max-byte))
+        (error 'sql-runtime-error :code "2202E"
+               :message (format nil "index ~D out of valid range, 0..~D" n max-byte)))
+      (let ((out (make-octet-vec (length bytes))))
+        (replace out bytes)
+        (setf (aref out n) (logand val #xff))
+        out))))
+
+(defun %extra-pg-bit-count (args)
+  (require-exact-args "bit_count" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-bit-count +sql-null+))
+    (let ((bytes (%extra-pg-coerce-bytea "bit_count" v))
+          (total 0))
+      (dotimes (i (length bytes) total)
+        (incf total (logcount (aref bytes i)))))))
+
+(defun %extra-pg-unistr-hex (text start count)
+  (when (> (+ start count) (length text))
+    (error 'sql-runtime-error :code "42601"
+           :message "invalid Unicode escape"))
+  (let ((cp 0))
+    (dotimes (k count cp)
+      (let ((d (%extra-hex-digit (char text (+ start k)))))
+        (unless d
+          (error 'sql-runtime-error :code "42601"
+                 :message "invalid Unicode escape"))
+        (setq cp (logior (ash cp 4) d))))))
+
+(defun %extra-pg-unistr-step (text i len)
+  (when (>= (1+ i) len)
+    (error 'sql-runtime-error :code "42601"
+           :message "invalid Unicode escape"))
+  (let ((esc (char text (1+ i))))
+    (cond
+      ((char= esc #\\) (values :char #\\ (+ i 2)))
+      ((char= esc #\u) (values :cp (%extra-pg-unistr-hex text (+ i 2) 4) (+ i 6)))
+      ((char= esc #\U) (values :cp (%extra-pg-unistr-hex text (+ i 2) 8) (+ i 10)))
+      ((char= esc #\+) (values :cp (%extra-pg-unistr-hex text (+ i 2) 6) (+ i 8)))
+      ((%extra-hex-digit esc) (values :cp (%extra-pg-unistr-hex text (+ i 1) 4) (+ i 5)))
+      (t (error 'sql-runtime-error :code "42601"
+                :message "invalid Unicode escape")))))
+
+(defun %extra-pg-unistr (args)
+  (require-exact-args "unistr" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-unistr +sql-null+))
+    (let* ((text (sql-to-text v))
+           (len (length text))
+           (i 0))
+      (with-output-to-string (out)
+        (loop while (< i len)
+              do (let ((ch (char text i)))
+                   (cond
+                     ((char/= ch #\\)
+                      (write-char ch out)
+                      (incf i))
+                     (t
+                      (multiple-value-bind (kind val next-i)
+                          (%extra-pg-unistr-step text i len)
+                        (cond
+                          ((eq kind :char)
+                           (write-char val out)
+                           (setq i next-i))
+                          ((> val #x10ffff)
+                           (error 'sql-runtime-error :code "22023"
+                                  :message (format nil "invalid Unicode code point: ~X" val)))
+                          ((= val 0)
+                           (error 'sql-runtime-error :code "54000"
+                                  :message "null character not permitted"))
+                          ((and (>= val #xd800) (<= val #xdbff))
+                           (unless (and (< next-i len) (char= (char text next-i) #\\))
+                             (error 'sql-runtime-error :code "42601"
+                                    :message "invalid Unicode surrogate pair"))
+                           (multiple-value-bind (kind2 val2 next-i2)
+                               (%extra-pg-unistr-step text next-i len)
+                             (unless (and (eq kind2 :cp) (>= val2 #xdc00) (<= val2 #xdfff))
+                               (error 'sql-runtime-error :code "42601"
+                                      :message "invalid Unicode surrogate pair"))
+                             (write-char (code-char (+ #x10000
+                                                       (ash (- val #xd800) 10)
+                                                       (- val2 #xdc00)))
+                                         out)
+                             (setq i next-i2)))
+                          ((and (>= val #xdc00) (<= val #xdfff))
+                           (error 'sql-runtime-error :code "42601"
+                                  :message "invalid Unicode surrogate pair"))
+                          (t
+                           (write-char (code-char val) out)
+                           (setq i next-i))))))))))))
 
 (defun extra-scalar-func (name args)
   "Handle extended SQLite 3.53.1 scalar functions. Returns (values VALUE T) when
@@ -678,8 +1188,13 @@ handled, (values NIL NIL) otherwise."
     ((string= name "div")
      (values (%extra-div args) t))
     ;; String / blob helpers
+    ;; Note: SUBSTRING(s FROM a [FOR b]) is rewritten by parser.lisp to "substr"
+    ;; and dispatched in operators.lisp (deferred to Wave 23); comma-form
+    ;; substring(s, a[, b]) reaches here.
     ((string= name "substring")
-     (values (scalar-func "substr" args) t))
+     (if (postgres-dialect-p)
+         (values (%extra-pg-substring args) t)
+         (values (scalar-func "substr" args) t)))
     ((string= name "concat")
      (values (%extra-concat args) t))
     ((string= name "concat_ws")
@@ -758,7 +1273,10 @@ handled, (values NIL NIL) otherwise."
      (require-exact-args name args 1)
      (values 0 t))
     ((string= name "unistr")
-     (values (%extra-unistr args) t))
+     (values (if (postgres-dialect-p)
+                 (%extra-pg-unistr args)
+                 (%extra-unistr args))
+             t))
     ((string= name "unistr_quote")
      (values (%extra-unistr-quote args) t))
     ;; PostgreSQL 17.12 scalar helpers (PG dialect only)
@@ -779,5 +1297,33 @@ handled, (values NIL NIL) otherwise."
      (let ((v (first args)))
        (values (if (sql-null-p v) "NULL" (%extra-pg-quote-literal v)) t)))
     ((and (postgres-dialect-p) (string= name "to_hex"))
-     (values (%extra-pg-to-hex args) t))
+     (values (%extra-pg-to-base name args 16) t))
+    ((and (postgres-dialect-p) (string= name "to_bin"))
+     (values (%extra-pg-to-base name args 2) t))
+    ((and (postgres-dialect-p) (string= name "to_oct"))
+     (values (%extra-pg-to-base name args 8) t))
+    ((and (postgres-dialect-p) (string= name "encode"))
+     (values (%extra-pg-encode args) t))
+    ((and (postgres-dialect-p) (string= name "decode"))
+     (values (%extra-pg-decode args) t))
+    ((and (postgres-dialect-p) (string= name "chr"))
+     (values (%extra-pg-chr args) t))
+    ((and (postgres-dialect-p) (string= name "ascii"))
+     (values (%extra-pg-ascii args) t))
+    ((and (postgres-dialect-p) (string= name "strpos"))
+     (values (%extra-pg-strpos args) t))
+    ((and (postgres-dialect-p) (string= name "translate"))
+     (values (%extra-pg-translate args) t))
+    ((and (postgres-dialect-p) (string= name "initcap"))
+     (values (%extra-pg-initcap args) t))
+    ((and (postgres-dialect-p) (string= name "get_bit"))
+     (values (%extra-pg-get-bit args) t))
+    ((and (postgres-dialect-p) (string= name "set_bit"))
+     (values (%extra-pg-set-bit args) t))
+    ((and (postgres-dialect-p) (string= name "get_byte"))
+     (values (%extra-pg-get-byte args) t))
+    ((and (postgres-dialect-p) (string= name "set_byte"))
+     (values (%extra-pg-set-byte args) t))
+    ((and (postgres-dialect-p) (string= name "bit_count"))
+     (values (%extra-pg-bit-count args) t))
     (t (values nil nil))))

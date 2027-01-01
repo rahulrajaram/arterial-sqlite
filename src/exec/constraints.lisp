@@ -136,16 +136,30 @@ order if ordinals are unset)."
       (setq entries (stable-sort entries #'< :key #'car)))
     (mapcar #'cdr entries)))
 
-(defun fk-parent-col-names (db spec)
+(defun %fk-find-parent-table (db child ptable)
+  "Resolve parent table PTABLE for an FK owned by CHILD (an ASQL-TABLE,
+table name string, or NIL).  TEMP tables are searched before main/attached
+tables when CHILD is a TEMP table or NIL; permanent child tables never bind
+to a TEMP parent table."
+  (when db
+    (let ((ctbl (cond ((asql-table-p child) child)
+                      ((stringp child) (find-table-for-query db child))
+                      (t nil))))
+      (if (or (null ctbl) (table-temp-p db ctbl))
+          (find-table-for-query db ptable)
+          (find-table db ptable)))))
+
+(defun fk-parent-col-names (db spec &optional child-name)
   "List of parent column names of FOREIGN KEY SPEC; resolves to the parent's
 PRIMARY KEY (single or composite, in PK-ORDINAL order) when REFERENCES named
-no columns, matching SQLite."
+no columns, matching SQLite.  Searches TEMP tables when CHILD-NAME is a TEMP
+table or NIL."
   (let ((pcols (third spec)))
     (if pcols
         (if (listp pcols)
             pcols
             (if (and (vectorp pcols) (not (stringp pcols))) (coerce pcols 'list) (list pcols)))
-        (let ((ptbl (find-table db (second spec))))
+        (let ((ptbl (%fk-find-parent-table db child-name (second spec))))
           (when ptbl (%fk-parent-pk-cols ptbl))))))
 
 (defun fk-parent-col-name (db spec)
@@ -206,10 +220,10 @@ non-expression UNIQUE index on PTBL (column order may differ, matching SQLite)."
 key of an existing parent table (single or composite), else the foreign key
 mismatch message."
   (let* ((ptable (second spec))
-         (ptbl (find-table db ptable)))
+         (ptbl (%fk-find-parent-table db child-name ptable)))
     (if ptbl
         (let* ((cidxs (fk-spec-child-col-idxs spec))
-               (pcols (fk-parent-col-names db spec))
+               (pcols (fk-parent-col-names db spec child-name))
                (cnames (table-col-names ptbl))
                (positions (and pcols
                                (= (length pcols) (length cidxs))
@@ -231,10 +245,10 @@ foreign key mismatch error when the parent table or key cannot be resolved."
   (let ((err (fk-parent-target-error db child-name spec)))
     (when err
       (error 'sql-runtime-error :code "XX000" :message err))
-    (let* ((ptbl (find-table db (second spec)))
+    (let* ((ptbl (%fk-find-parent-table db child-name (second spec)))
            (cnames (table-col-names ptbl))
            (cols (asql-table-columns ptbl))
-           (pcols (fk-parent-col-names db spec)))
+           (pcols (fk-parent-col-names db spec child-name)))
       (values (asql-table-name ptbl)
               (mapcar (lambda (cn)
                         (colinfo-name (aref cols (position cn cnames :test #'string=))))
@@ -270,12 +284,12 @@ it evaluates to FALSE: NULL (unknown) passes, as SQL and SQLite require."
                            :message (format nil "CHECK constraint failed: ~A" (car ck))))))))))))
   t)
 
-(defun fk-parent-buckets (db parent-table parent-col)
+(defun fk-parent-buckets (db parent-table parent-col &optional child)
   "Value buckets of PARENT-TABLE's PARENT-COL (a column name string for a
 single-column FK, or a list/vector of column names for a composite FK), or NIL
 when it cannot be resolved.  Parent rows with a NULL in any key column are
-omitted (MATCH SIMPLE)."
-  (let ((ptbl (find-table db parent-table)))
+omitted (MATCH SIMPLE).  Resolves TEMP tables when CHILD is a TEMP table or NIL."
+  (let ((ptbl (%fk-find-parent-table db child parent-table)))
     (when ptbl
       (let ((pcols (cond ((listp parent-col) parent-col)
                          ((and (vectorp parent-col) (not (stringp parent-col))) (coerce parent-col 'list))
@@ -505,9 +519,12 @@ matches SQLite."
             (multiple-value-bind (ptable pcols)
                 (fk-resolve-parent-cols db tname spec)
               (let* ((cidxs (fk-spec-child-col-idxs spec))
-                     (self-p (and self-mode (string= ptable tname)))
+                     (self-p (and self-mode
+                                  (or (eq (%fk-find-parent-table db tbl (second spec)) tbl)
+                                      (and (not (table-temp-p db tbl))
+                                           (string= ptable tname)))))
                      (buckets (unless (and self-p (eq self-mode :replace))
-                                (fk-parent-buckets db ptable pcols)))
+                                (fk-parent-buckets db ptable pcols tbl)))
                      (extra-keys (when self-p
                                    (let* ((tcnames (table-col-names tbl))
                                           (pidxs (mapcar (lambda (pn)
@@ -535,29 +552,39 @@ matches SQLite."
   t)
 
 (defun validate-all-foreign-keys (db)
-  "Re-check every FOREIGN KEY of every table of DB (the COMMIT-time deferred
-check).  Deferred constraints are evaluated too (FORCE-DEFERRED is true).
-Signals SQLSTATE 23503 (or a foreign key mismatch) on the first violation."
+  "Re-check every non-empty table of DB (including TEMP tables) for the
+COMMIT-time deferred check.  Deferred constraints are evaluated too
+(FORCE-DEFERRED is true).  Signals SQLSTATE 23503 (or a foreign key mismatch) on
+the first violation."
   (when (and db (asql-db-foreign-keys db))
-    (maphash (lambda (k v)
-               (declare (ignore k))
-               (validate-foreign-keys v (asql-table-rows v) db t))
-             (asql-db-tables db)))
+    (flet ((check-ht (ht)
+             (when ht
+               (maphash (lambda (k v)
+                          (declare (ignore k))
+                          (let ((rows (asql-table-rows v)))
+                            (when rows
+                              (validate-foreign-keys v rows db t))))
+                        ht))))
+      (check-ht (asql-db-tables db))
+      (check-ht (asql-db-temp-tables db))))
   t)
 
 (defun db-deferred-fk-active-p (db)
-  "True when DB declares a DEFERRABLE INITIALLY DEFERRED foreign key (or
-PRAGMA defer_foreign_keys is ON) and foreign key enforcement is enabled."
+  "True when DB declares a DEFERRABLE INITIALLY DEFERRED foreign key (including
+on TEMP tables) or PRAGMA defer_foreign_keys is ON and foreign key enforcement
+is enabled."
   (and db (asql-db-foreign-keys db)
        (or (asql-db-defer-fk-all db)
-           (let ((found nil))
-             (maphash (lambda (k v)
-                        (declare (ignore k))
-                        (unless found
-                          (dolist (spec (table-fk-list v))
-                            (when (and (fifth spec) (sixth spec)) (setq found t)))))
-                      (asql-db-tables db))
-             found))))
+           (flet ((has-deferred-fk-p (ht)
+                    (when ht
+                      (maphash (lambda (k v)
+                                 (declare (ignore k))
+                                 (dolist (spec (table-fk-list v))
+                                   (when (and (fifth spec) (sixth spec))
+                                     (return-from has-deferred-fk-p t))))
+                               ht))))
+             (or (has-deferred-fk-p (asql-db-tables db))
+                 (has-deferred-fk-p (asql-db-temp-tables db)))))))
 
 (defun fk-deferred-commit (db)
   "Discharge DB's deferred FOREIGN KEY obligations.  Called at COMMIT and at

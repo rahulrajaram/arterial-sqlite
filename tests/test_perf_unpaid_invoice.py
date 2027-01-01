@@ -105,37 +105,54 @@ def _sqlite_rows(setup_stmts: list[str], query: str) -> list[tuple]:
 class TestFusedLeftJoinSemiGroupByPG(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.tmpdir = tempfile.mkdtemp(prefix="asql_s58_pg_")
-        cls.db_path = os.path.join(cls.tmpdir, "test.db")
-        cls.arterial_bin = _resolve_arterial_bin()
-        cls.proc, cls.port = pg_oracle._start_arterial_server(
-            str(REPO_ROOT), cls.arterial_bin, cls.db_path
-        )
-        cls.client = pg_oracle.PgWireClient(
-            pg_oracle.PG_DEFAULT_HOST,
-            cls.port,
-            user=pg_oracle.PG_DEFAULT_USER,
-            database=pg_oracle.PG_DEFAULT_DB,
-            timeout=30.0,
-        )
+        cls.tmpdir = ""
+        cls.proc = None
+        cls.client = None
+        try:
+            cls.tmpdir = tempfile.mkdtemp(prefix="asql_s58_pg_")
+            cls.db_path = os.path.join(cls.tmpdir, "test.db")
+            cls.arterial_bin = _resolve_arterial_bin()
+            cls.proc, cls.port = pg_oracle._start_arterial_server(
+                str(REPO_ROOT), cls.arterial_bin, cls.db_path
+            )
+            cls.client = pg_oracle.PgWireClient(
+                pg_oracle.PG_DEFAULT_HOST,
+                cls.port,
+                user=pg_oracle.PG_DEFAULT_USER,
+                database=pg_oracle.PG_DEFAULT_DB,
+                timeout=30.0,
+            )
+        except BaseException:
+            cls.tearDownClass()
+            raise
 
     @classmethod
     def tearDownClass(cls) -> None:
         try:
-            if getattr(cls, "client", None) is not None:
-                cls.client.close()
+            client = getattr(cls, "client", None)
+            if client is not None:
+                client.close()
+                cls.client = None
         finally:
             try:
                 proc = getattr(cls, "proc", None)
-                if proc is not None and proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=10)
-                    except Exception:
-                        proc.kill()
-                        proc.wait(timeout=5)
+                if proc is not None:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=10)
+                        except Exception:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            pipe.close()
+                    cls.proc = None
             finally:
-                shutil.rmtree(cls.tmpdir, ignore_errors=True)
+                tmpdir = getattr(cls, "tmpdir", "")
+                if tmpdir:
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+                    cls.tmpdir = ""
 
     def _exec(self, sql: str) -> dict:
         res = self.client.simple_query(sql)
