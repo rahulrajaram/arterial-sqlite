@@ -129,6 +129,7 @@ class PerfLtvWindowTest(unittest.TestCase):
             (9, 30, 1, 1, 1, Decimal("0.30")),
         ]
         self.assertEqual(len(rows), len(expected))
+        self.assertEqual(len(rows), len(expected))
         for got, exp in zip(rows, expected):
             self.assertEqual(int(got[0]), exp[0])
             self.assertEqual(int(got[1]), exp[1])
@@ -173,6 +174,7 @@ class PerfLtvWindowTest(unittest.TestCase):
             (7, 2, 1, 2, Decimal("5.00"), 1, 2),
             (8, 2, 2, 1, Decimal("5.00"), 1, 2),
         ]
+        self.assertEqual(len(rows), len(expected))
         self.assertEqual(len(rows), len(expected))
         for got, exp in zip(rows, expected):
             self.assertEqual(int(got[0]), exp[0])
@@ -225,6 +227,7 @@ class PerfLtvWindowTest(unittest.TestCase):
             (8, "59.97", "59.97", "59.97", 3, "19.99", "19.99", "19.99"),
         ]
         self.assertEqual(len(rows), len(expected))
+        self.assertEqual(len(rows), len(expected))
         for got, exp in zip(rows, expected):
             self.assertEqual(int(got[0]), exp[0])
             self.assertEqual(self._dec(got[1]), Decimal(exp[1]))
@@ -252,6 +255,7 @@ class PerfLtvWindowTest(unittest.TestCase):
             (3, Decimal("5.3"), Decimal("8.3"), Decimal("8.3")),
             (4, Decimal("8.3"), Decimal("8.3"), Decimal("8.3")),
         ]
+        self.assertEqual(len(rows), len(expected))
         for got, exp in zip(rows, expected):
             self.assertEqual(int(got[0]), exp[0])
             self.assertEqual(self._dec(got[1]), exp[1])

@@ -4526,25 +4526,56 @@ on duplicate PK so EXEC-STATEMENT-1 resets LAST_CHANGES and signals 23505)."
 
 (defun %pg-top-level-float-agg-mask (stmt ncols)
   "Return a boolean vector marking columns whose SELECT item is a direct
-un-windowed PG float-returning aggregate, or NIL if none apply."
+un-windowed PG float-returning aggregate, or NIL if none apply.
+Unwraps WITH and set-operation (leftmost arm) wrappers, and maps unambiguous
+prefix/suffix items around wildcard SELECT items."
   (when (postgres-dialect-p)
-    (loop while (stmt-with-p stmt) do
-      (setq stmt (stmt-with-query stmt)))
+    (loop while (or (stmt-with-p stmt) (stmt-setop-p stmt)) do
+      (setq stmt (if (stmt-with-p stmt)
+                     (stmt-with-query stmt)
+                     (stmt-setop-left stmt))))
     (when (stmt-select-p stmt)
-      (let ((items (stmt-select-columns stmt)))
-        (when (= (length items) ncols)
-          (let ((mask nil)
-                (idx 0))
-            (dolist (it items mask)
-              (let ((e (select-item-expr it)))
-                (when (and (func-expr-p e)
-                           (null (func-expr-over e))
-                           (member (string-downcase (func-expr-name e))
-                                   *pg-top-level-float-agg-names*
-                                   :test #'string=))
-                  (unless mask (setq mask (make-array ncols :initial-element nil)))
-                  (setf (aref mask idx) t)))
-              (incf idx))))))))
+      (let* ((items (stmt-select-columns stmt))
+             (nitems (length items))
+             (mask nil))
+        (flet ((float-agg-item-p (it)
+                 (let ((e (select-item-expr it)))
+                   (and (func-expr-p e)
+                        (null (func-expr-over e))
+                        (member (string-downcase (func-expr-name e))
+                                *pg-top-level-float-agg-names*
+                                :test #'string=)))))
+          (cond
+            ((= nitems ncols)
+             (let ((idx 0))
+               (dolist (it items mask)
+                 (when (float-agg-item-p it)
+                   (unless mask (setq mask (make-array ncols :initial-element nil)))
+                   (setf (aref mask idx) t))
+                 (incf idx))))
+            (t
+             (let ((first-star nil)
+                   (last-star nil)
+                   (idx 0))
+               (dolist (it items)
+                 (when (star-expr-p (select-item-expr it))
+                   (unless first-star (setq first-star idx))
+                   (setq last-star idx))
+                 (incf idx))
+               (when first-star
+                 (let ((shift (- ncols nitems)))
+                   (setq idx 0)
+                   (dolist (it items mask)
+                     (cond
+                       ((and (< idx first-star) (< idx ncols))
+                        (when (float-agg-item-p it)
+                          (unless mask (setq mask (make-array ncols :initial-element nil)))
+                          (setf (aref mask idx) t)))
+                       ((and (> idx last-star) (>= (+ idx shift) first-star) (< (+ idx shift) ncols))
+                        (when (float-agg-item-p it)
+                          (unless mask (setq mask (make-array ncols :initial-element nil)))
+                          (setf (aref mask (+ idx shift)) t))))
+                     (incf idx))))))))))))
 
 (defun %exec-select-fast (db stmt params)
   "Direct SELECT fast path when no ATTACHed databases are active.

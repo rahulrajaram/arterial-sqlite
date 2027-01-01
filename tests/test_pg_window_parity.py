@@ -254,7 +254,7 @@ class TestPgWindowParity(unittest.TestCase):
 
         # WHERE still rejects window function
         self.assertFalse(results[5]["ok"], results[5])
-        self.assertEqual(results[5]["code"], "42803")
+        self.assertEqual(results[5]["code"], "42P20")
 
     def test_pg_range_offset_and_groups_validation(self) -> None:
         setup = EMPSALARY_SETUP + NUMERICS_SETUP + [
