@@ -2027,54 +2027,43 @@ Returns (values handled-p mode) where MODE is :COPY-IN or NIL."
 ;;;; Simple query ('Q')
 ;;;; ---------------------------------------------------------------------------
 
-(defun pg-read-sql-word-after-comments (sql i n)
-  "Skip whitespace/comments from I, then read a lowercased identifier word and next index."
-  (let ((p (pg-skip-ws-and-comments sql i n)))
-    (if (and (< p n) (alpha-char-p (char sql p)))
-        (let ((j p))
-          (loop while (and (< j n) (pg-ident-char-p (char sql j))) do (incf j))
-          (values (string-downcase (subseq sql p j)) j))
-        (values nil p))))
-
 (defun pg-classify-tx-control-stmt (stmt-sql)
-  "Classify STMT-SQL for failed-transaction handling.
-Returns :ROLLBACK-TO for `ROLLBACK [TRANSACTION|WORK] TO [SAVEPOINT] ...',
-:ROLLBACK for `ROLLBACK'/'ABORT', :COMMIT for `COMMIT'/'END', or NIL."
-  (let ((n (length stmt-sql)))
-    (multiple-value-bind (w1 pos1) (pg-read-sql-word-after-comments stmt-sql 0 n)
-      (cond
-        ((equal w1 "rollback")
-         (multiple-value-bind (w2 pos2) (pg-read-sql-word-after-comments stmt-sql pos1 n)
-           (let ((w3 (if (or (equal w2 "transaction") (equal w2 "work"))
-                         (pg-read-sql-word-after-comments stmt-sql pos2 n)
-                         w2)))
-             (if (equal w3 "to") :rollback-to :rollback))))
-        ((equal w1 "abort") :rollback)
-        ((or (equal w1 "commit") (equal w1 "end")) :commit)
-        (t nil)))))
+  "Classify validated single-statement STMT-SQL for failed-transaction handling.
+Returns :ROLLBACK-TO for a single `ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>',
+:ROLLBACK for a single `ROLLBACK [TRANSACTION]' or `ABORT [WORK|TRANSACTION]',
+:COMMIT for a single `COMMIT [TRANSACTION]', or NIL for anything else
+\(including multi-statement strings, non-TX statements, or unparsed SQL)."
+  (let ((parts (pg-split-sql stmt-sql)))
+    (when (and parts (null (cdr parts)))
+      (handler-case
+          (let ((stmts (asql.sql:parse-sql-all (first parts))))
+            (when (and stmts (null (cdr stmts)))
+              (let ((st (first stmts)))
+                (cond ((asql.sql:stmt-rollback-to-p st) :rollback-to)
+                      ((asql.sql:stmt-rollback-p st) :rollback)
+                      ((asql.sql:stmt-commit-p st) :commit)
+                      (t nil)))))
+        (error () nil)))))
 
 (defun pg-tx-end-stmt-p (stmt-sql)
-  "True when STMT-SQL is allowed inside a failed transaction (ROLLBACK/ROLLBACK TO/ABORT/COMMIT/END)."
+  "True when STMT-SQL is a valid single TX-control statement allowed in a failed transaction."
   (not (null (pg-classify-tx-control-stmt stmt-sql))))
 
 (defun pg-exec-sql-for-session (sess sql &optional params)
   "Execute SQL (with optional PARAMS) for SESS, preserving PG failed-TX semantics.
-Inside an aborted transaction, clean COMMIT/END rolls back the transaction (emitting tag
-ROLLBACK), and a successful ROLLBACK TO [SAVEPOINT] clears PG-SESSION-FAILED-TX."
+Inside an aborted transaction, only validated single TX-control statements may run:
+COMMIT executes ROLLBACK (emitting tag ROLLBACK), and a successful ROLLBACK TO
+clears PG-SESSION-FAILED-TX."
   (let* ((db (pg-session-db sess))
          (in-failed-tx (and (pg-db-tx-active-p sess)
                             (pg-session-failed-tx sess)))
-         (tx-kind (pg-classify-tx-control-stmt sql)))
+         (tx-kind (when in-failed-tx
+                    (pg-classify-tx-control-stmt sql))))
     (when (and in-failed-tx (null tx-kind))
       (pg-raise "25P02"
                 "current transaction is aborted, commands ignored until end of transaction block"))
     (let* ((exec-sql-text
-             (if (and in-failed-tx (eq tx-kind :commit)
-                      (handler-case
-                          (let ((stmts (asql.sql:parse-sql-all sql)))
-                            (and stmts (null (cdr stmts))
-                                 (asql.sql:stmt-commit-p (first stmts))))
-                        (error () nil)))
+             (if (and in-failed-tx (eq tx-kind :commit))
                  "ROLLBACK"
                  sql))
            (res (if params
@@ -3001,6 +2990,23 @@ SOURCE is a lowercased table/CTE name string or a SUBQUERY-REF AST node."
          (mapcar (lambda (a b) (and a b t)) ls rs))))
     (t nil)))
 
+(defun pg-query-output-col-names (stmt)
+  "Best-effort list of lowercased output column names for STMT, or NIL."
+  (let ((cur stmt))
+    (loop
+      (cond ((asql.sql:stmt-with-p cur)
+             (setq cur (asql.sql:stmt-with-query cur)))
+            ((asql.sql:stmt-setop-p cur)
+             (setq cur (asql.sql:stmt-setop-left cur)))
+            ((asql.sql:stmt-select-p cur)
+             (return (mapcar #'pg-select-item-output-name
+                             (asql.sql:stmt-select-columns cur))))
+            ((and (asql.sql:stmt-values-p cur)
+                  (asql.sql:stmt-values-rows cur))
+             (return (pg-values-col-names
+                      (length (first (asql.sql:stmt-values-rows cur))))))
+            (t (return nil))))))
+
 (defun pg-cte-col-scales (ctes db &optional base-env)
   "Build an alist ((cte-name . ((col-name . scale-or-marker) ...)) ...) for CTES.
 Always registers every CTE name in the returned alist so shadowed base tables
@@ -3012,22 +3018,9 @@ never leak numeric scales or integer/numeric types."
              (scales (pg-query-col-scales query db env))
              (int-nums (pg-query-col-int-or-numeric-p query db env))
              (explicit-cols (asql.sql:cte-def-columns cte))
-             (inner (if (asql.sql:stmt-with-p query) (asql.sql:stmt-with-query query) query))
-             (col-names (cond (explicit-cols
-                               (mapcar #'string-downcase explicit-cols))
-                              ((asql.sql:stmt-select-p inner)
-                               (mapcar #'pg-select-item-output-name
-                                       (asql.sql:stmt-select-columns inner)))
-                              ((and (asql.sql:stmt-setop-p inner)
-                                    (asql.sql:stmt-select-p (asql.sql:stmt-setop-left inner)))
-                               (mapcar #'pg-select-item-output-name
-                                       (asql.sql:stmt-select-columns
-                                        (asql.sql:stmt-setop-left inner))))
-                              ((and (asql.sql:stmt-values-p inner)
-                                    (asql.sql:stmt-values-rows inner))
-                               (pg-values-col-names
-                                (length (first (asql.sql:stmt-values-rows inner)))))
-                              (t nil)))
+             (col-names (if explicit-cols
+                            (mapcar #'string-downcase explicit-cols)
+                            (pg-query-output-col-names query)))
              (pairs nil))
         (when col-names
           (let ((ncols (length col-names))
@@ -3123,37 +3116,11 @@ never leak numeric scales or integer/numeric types."
                                    (pg-int-or-numeric-type-name-p (asql.exec::colinfo-type ci))))))))))))
               ((asql.sql:subquery-ref-p src)
                (let* ((sq (asql.sql:subquery-ref-query src))
-                      (sub-cte-env (if (asql.sql:stmt-with-p sq)
-                                       (pg-cte-col-scales (asql.sql:stmt-with-ctes sq) db cte-env)
-                                       cte-env))
-                      (inner (if (asql.sql:stmt-with-p sq) (asql.sql:stmt-with-query sq) sq))
-                      (sel (cond ((asql.sql:stmt-select-p inner) inner)
-                                 ((and (asql.sql:stmt-setop-p inner)
-                                       (asql.sql:stmt-select-p (asql.sql:stmt-setop-left inner)))
-                                  (asql.sql:stmt-setop-left inner))
-                                 (t nil))))
-                 (cond
-                   (sel
-                    (let ((sub-sources (nreverse (pg-collect-from-sources (asql.sql:stmt-select-from sel) nil))))
-                      (dolist (it (asql.sql:stmt-select-columns sel))
-                        (when (equal (pg-select-item-output-name it) cname)
-                          (return-from pg-col-int-or-numeric-p
-                            (pg-expr-int-or-numeric-p (asql.sql:select-item-expr it)
-                                                      sub-sources db sub-cte-env))))))
-                   ((and (asql.sql:stmt-values-p inner) (asql.sql:stmt-values-rows inner))
-                    (let* ((rows (asql.sql:stmt-values-rows inner))
-                           (ncols (length (first rows)))
-                           (idx (position cname (pg-values-col-names ncols) :test #'string=)))
-                      (when idx
-                        (return-from pg-col-int-or-numeric-p
-                          (every (lambda (r)
-                                   (let ((cell (nth idx r)))
-                                     (or (and (asql.sql:lit-expr-p cell)
-                                              (or (eq (asql.sql:lit-expr-value cell) :null)
-                                                  (eq (asql.sql:lit-expr-value cell) :sql-null)
-                                                  (null (asql.sql:lit-expr-value cell))))
-                                         (pg-expr-int-or-numeric-p cell nil db sub-cte-env))))
-                                 rows)))))))))))))))
+                      (col-names (pg-query-output-col-names sq))
+                      (idx (and col-names (position cname col-names :test #'string=)))
+                      (flags (and idx (pg-query-col-int-or-numeric-p sq db cte-env))))
+                 (when (and flags (< idx (length flags)))
+                   (return-from pg-col-int-or-numeric-p (nth idx flags))))))))))))
 
 (defun pg-expr-int-or-numeric-p (e from-sources db cte-env)
   "True when SQL AST expression E has an integer or numeric (non-float4/float8) type."

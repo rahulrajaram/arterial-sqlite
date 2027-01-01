@@ -292,6 +292,22 @@ class TestW27S93Pgwire(unittest.TestCase):
         self._both_simple("COMMIT", check_tag=True)
         self._both_simple("SELECT id, tag FROM s93_tx ORDER BY id")
 
+        # Multi-statement simple queries inside a failed transaction
+        self._both_simple("BEGIN", check_tag=True)
+        self._both_simple("INSERT INTO s93_tx VALUES (100, 'multi_abort')", check_tag=True)
+        self._both_simple("SELECT 1 / 0")
+        self._both_simple("COMMIT; SELECT 1")
+        self._both_simple("SELECT id, tag FROM s93_tx ORDER BY id")
+
+        self._both_simple("BEGIN", check_tag=True)
+        self._both_simple("INSERT INTO s93_tx VALUES (101, 'keep_sp')", check_tag=True)
+        self._both_simple("SAVEPOINT sp_multi", check_tag=True)
+        self._both_simple("INSERT INTO s93_tx VALUES (102, 'drop_sp')", check_tag=True)
+        self._both_simple("SELECT 1 / 0")
+        self._both_simple("ROLLBACK TO sp_multi; SELECT 1")
+        self._both_simple("COMMIT", check_tag=True)
+        self._both_simple("SELECT id, tag FROM s93_tx ORDER BY id")
+
     def test_extended_query_savepoint_and_failed_tx_parity(self) -> None:
         assert self.pg is not None and self.art is not None
         for ddl in (
@@ -351,6 +367,36 @@ class TestW27S93Pgwire(unittest.TestCase):
         # Post-recovery DML and COMMIT succeed
         both_ext("INSERT INTO s93_ext_tx VALUES (3, 'c')")
         both_ext("COMMIT")
+        both_ext("SELECT id, v FROM s93_ext_tx ORDER BY id")
+
+        # Multi-statement strings in Extended query inside failed TX must fail closed
+        both_ext("BEGIN")
+        both_ext("SAVEPOINT sp_ext_multi")
+        both_ext("INSERT INTO s93_ext_tx VALUES (999, 'must_not_commit')")
+        # Pre-parse a multi-statement COMMIT; SELECT 1 before TX fails (on Arterial; PG rejects multi-stmt Parse)
+        self.art._send_msg(b"P", b"pre_multi_commit\x00COMMIT; SELECT 1\x00\x00\x00")
+        self.art._send_msg(b"S", b"")
+        pre_res = _read_until_ready(self.art)
+        self.assertIsNone(pre_res["sqlstate"])
+
+        both_ext("SELECT 1 / 0")
+
+        for multi_sql in ("COMMIT; SELECT 1", "ROLLBACK TO sp_ext_multi; SELECT 1"):
+            for client in (self.pg, self.art):
+                client._send_msg(b"P", b"\x00" + multi_sql.encode("utf-8") + b"\x00\x00\x00")
+                client._send_msg(b"S", b"")
+                res = _read_until_ready(client)
+                self.assertIsNotNone(res["sqlstate"], f"expected error on extended multi-stmt {multi_sql}: {res}")
+                self.assertEqual(res["tx_status"], "E")
+
+        self.art._send_msg(b"B", b"\x00pre_multi_commit\x00\x00\x00\x00\x00\x00\x00")
+        self.art._send_msg(b"E", b"\x00" + struct.pack("!I", 0))
+        self.art._send_msg(b"S", b"")
+        exec_multi = _read_until_ready(self.art)
+        self.assertEqual(exec_multi["sqlstate"], "25P02", exec_multi)
+        self.assertEqual(exec_multi["tx_status"], "E")
+
+        both_ext("ROLLBACK")
         both_ext("SELECT id, v FROM s93_ext_tx ORDER BY id")
 
     def test_pr28_float4_oids_and_2p23_formatting(self) -> None:
@@ -454,6 +500,19 @@ class TestW27S93Pgwire(unittest.TestCase):
         # Shadowing int/numeric base tables with float8 / unscaled CTE must not leak
         self._both_simple("WITH s93_int_tbl AS (SELECT 1.5::float8 AS a) SELECT avg(a) FROM s93_int_tbl")
         self._both_simple("WITH s93_num_tbl AS (SELECT 1 AS a) SELECT a FROM s93_num_tbl")
+
+        # Subquery setops (2-way and chained) must check both operands for int/numeric vs float8
+        self._both_simple("SELECT avg(a) FROM (SELECT 1 AS a UNION ALL SELECT 1.5::float8 AS a) s")
+        self._both_simple(
+            "SELECT avg(a) FROM (SELECT 1 AS a UNION ALL SELECT 2 AS a UNION ALL SELECT 1.5::float8 AS a) s"
+        )
+        pg_setop_int = self.pg.simple_query("SELECT avg(a) FROM (SELECT 1 AS a UNION ALL SELECT 2 AS a) s")
+        art_setop_int = self.art.simple_query("SELECT avg(a) FROM (SELECT 1 AS a UNION ALL SELECT 2 AS a) s")
+        self.assertIsNone(pg_setop_int["sqlstate"])
+        self.assertIsNone(art_setop_int["sqlstate"])
+        self.assertEqual(Decimal(art_setop_int["rows"][0][0]), Decimal(pg_setop_int["rows"][0][0]))
+        self.assertIn(".", art_setop_int["rows"][0][0])
+        self.assertEqual(len(art_setop_int["rows"][0][0].split(".")[1]), 16)
 
 
 if __name__ == "__main__":
