@@ -188,7 +188,7 @@ def _run_pg_batch(statements: list[str]) -> list[dict]:
             results: list[dict] = []
             for sql in statements:
                 proc = subprocess.run(
-                    [psql, "-h", tmp, "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\x1f", "-c", sql],
+                    [psql, "-h", tmp, "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-P", "null=__NULL__", "-A", "-t", "-F", "\x1f", "-c", sql],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -203,7 +203,7 @@ def _run_pg_batch(statements: list[str]) -> list[dict]:
                         out = out[:-1]
                     if out:
                         for line in out.split("\n"):
-                            rows.append([None if c == "" else c for c in line.split("\x1f")])
+                            rows.append([None if c == "__NULL__" else c for c in line.split("\x1f")])
                     results.append({"sqlstate": None, "rows": rows})
             return results
         finally:
@@ -271,11 +271,19 @@ class TestW28S100TvfLateral(unittest.TestCase):
             "SELECT i.id, g.v, g.ord FROM items i, LATERAL generate_series(1, i.id) WITH ORDINALITY AS g(v, ord) ORDER BY i.id, g.ord",
             "SELECT e.id, x.v FROM empty_t e CROSS JOIN LATERAL (SELECT e.id + 1 AS v) x",
             "SELECT e.id, x.v FROM empty_t e LEFT JOIN LATERAL (SELECT e.id + 1 AS v) x ON true",
+            # Astra P1 #2: empty left + erroring lateral RHS must not evaluate RHS
+            "SELECT e.id, g.v FROM empty_t e CROSS JOIN LATERAL generate_series(1, 1 / COALESCE(e.id, 0)) AS g(v)",
+            # Astra P1 #3: USING and NATURAL on LATERAL joins
+            "SELECT id, v FROM items i INNER JOIN LATERAL (SELECT i.id AS id, i.id * 10 AS v) x USING (id) ORDER BY id",
+            "SELECT id, v FROM items i NATURAL JOIN LATERAL (SELECT i.id AS id, i.id * 10 AS v) x ORDER BY id",
+            # Astra P2 #6: RIGHT JOIN uncorrelated TVF is valid in PG 17.12
+            "SELECT e.id, g.v FROM empty_t e RIGHT JOIN generate_series(1, 2) AS g(v) ON TRUE ORDER BY g.v",
             # s10_09 / s10_10 style joins
             "SELECT i.id, jb.key, jb.value FROM items i, jsonb_each(i.doc) jb, json_each(i.doc::json) j WHERE jb.key = j.key ORDER BY i.id, jb.key",
             "SELECT i.id, ae.elem, ae.ord FROM items i, json_array_elements((i.doc->'arr')::json) WITH ORDINALITY AS ae(elem, ord) ORDER BY i.id, ae.ord",
-            # s10_08 row_to_json(subquery_alias)
+            # s10_08 row_to_json(subquery_alias) + Astra P2 #7 strict NULL pretty arg
             "SELECT t.id, row_to_json(t) AS rj FROM (SELECT id, name FROM items ORDER BY id) t",
+            "SELECT row_to_json(t, NULL::boolean) AS rj FROM (SELECT id, name FROM items WHERE id = 1) t",
         ]
         all_stmts = setup + queries
         art_res = _run_arterial_batch(all_stmts, enable_next_ast=True)
@@ -297,14 +305,19 @@ class TestW28S100TvfLateral(unittest.TestCase):
 
     def test_tvf_error_codes(self) -> None:
         stmts = [
+            "CREATE TABLE err_items (id INT, name TEXT)",
             "SELECT * FROM json_to_record('{\"a\":1}')",
             "SELECT * FROM json_populate_record(NULL::no_such_tbl, '{\"a\":1}')",
+            # Astra P2 #5: redundant explicit column definition list on populate_record
+            "SELECT * FROM json_populate_record(NULL::err_items, '{\"id\":1}') AS r(id INT, name TEXT)",
             "SELECT * FROM json_each('[1,2]')",
             "SELECT * FROM json_array_elements('{\"a\":1}')",
             "SELECT * FROM json_object_keys('[1,2]')",
             "SELECT * FROM json_each('{\"a\":1}') AS e(k, v, extra)",
+            # Astra P2 #6: correlated RIGHT JOIN LATERAL must still raise 42P10
+            "SELECT e.id, g.v FROM err_items e RIGHT JOIN LATERAL generate_series(1, e.id) AS g(v) ON TRUE",
         ]
-        expected_codes = ["42601", "42704", "22023", "22023", "22023", "42P10"]
+        expected_codes = [None, "42601", "42704", "42601", "22023", "22023", "22023", "42P10", "42P10"]
         res = _run_arterial_batch(stmts, enable_next_ast=True)
         for sql, exp, got in zip(stmts, expected_codes, res):
             self.assertEqual(got["sqlstate"], exp, f"Expected {exp} for {sql}, got {got}")

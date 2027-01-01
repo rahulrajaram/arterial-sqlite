@@ -5850,7 +5850,7 @@ replace `public.t` with `main.t` when `t` resolves as a real main relation."
                  (t
                   (multiple-value-bind (kind obj) (relation-resolve db schema tname)
                     (when (eq kind :table) obj))))))
-      (unless tbl
+      (when (and (null tbl) (null schema))
         (setq tbl (find-table-for-query db tname)))
       (unless tbl
         (error 'sql-runtime-error :code "42704"
@@ -5863,6 +5863,9 @@ json(b)_to_record* calls."
   (let ((col-aliases (tvf-ref-col-aliases ref))
         (col-types (tvf-ref-col-types ref)))
     (cond
+      ((and has-base-p col-aliases col-types)
+       (error 'sql-runtime-error :code "42601"
+              :message "a column definition list is redundant for a function returning a named composite type"))
       ((and col-aliases col-types (= (length col-aliases) (length col-types)))
        (values (mapcar #'cons col-aliases col-types)
                (copy-list col-aliases)))
@@ -6082,7 +6085,169 @@ json(b)_to_record* calls."
                   :message (format nil "table-valued function ~A() in FROM is not supported" fname))))
       (%tvf-apply-ordinality-and-aliases ref base-cols rows))))
 
-(defun %select-build-lateral-join (jtype l rref on db params outers)
+(defun %from-has-explicit-lateral-p (ref)
+  "True when FROM subtree REF explicitly specifies LATERAL."
+  (cond
+    ((null ref) nil)
+    ((tvf-ref-p ref) (and (tvf-ref-lateral ref) t))
+    ((subquery-ref-p ref) (and (subquery-ref-lateral ref) t))
+    ((join-ref-p ref)
+     (or (%from-has-explicit-lateral-p (join-ref-left ref))
+         (%from-has-explicit-lateral-p (join-ref-right ref))))
+    (t nil)))
+
+(defun %expr-refs-groups-p (expr groups)
+  "True when EXPR references any table alias or column name present in GROUPS."
+  (cond
+    ((null expr) nil)
+    ((col-expr-p expr)
+     (let ((tbl (col-expr-table expr))
+           (nm (col-expr-name expr)))
+       (if tbl
+           (and (find tbl groups :key #'car :test #'string-equal) t)
+           (and (some (lambda (g) (find nm (cdr g) :test #'string-equal)) groups) t))))
+    ((binary-expr-p expr)
+     (or (%expr-refs-groups-p (binary-expr-left expr) groups)
+         (%expr-refs-groups-p (binary-expr-right expr) groups)))
+    ((unary-expr-p expr)
+     (%expr-refs-groups-p (unary-expr-arg expr) groups))
+    ((cast-expr-p expr)
+     (%expr-refs-groups-p (cast-expr-arg expr) groups))
+    ((func-expr-p expr)
+     (some (lambda (a) (%expr-refs-groups-p a groups)) (func-expr-args expr)))
+    ((case-expr-p expr)
+     (or (%expr-refs-groups-p (case-expr-operand expr) groups)
+         (some (lambda (br)
+                 (or (%expr-refs-groups-p (car br) groups)
+                     (%expr-refs-groups-p (cdr br) groups)))
+               (case-expr-whens expr))
+         (%expr-refs-groups-p (case-expr-else expr) groups)))
+    ((is-null-expr-p expr)
+     (%expr-refs-groups-p (is-null-expr-arg expr) groups))
+    ((like-expr-p expr)
+     (or (%expr-refs-groups-p (like-expr-arg expr) groups)
+         (%expr-refs-groups-p (like-expr-pattern expr) groups)
+         (%expr-refs-groups-p (like-expr-escape expr) groups)))
+    ((between-expr-p expr)
+     (or (%expr-refs-groups-p (between-expr-arg expr) groups)
+         (%expr-refs-groups-p (between-expr-low expr) groups)
+         (%expr-refs-groups-p (between-expr-high expr) groups)))
+    ((in-expr-p expr)
+     (or (%expr-refs-groups-p (in-expr-arg expr) groups)
+         (some (lambda (it) (%expr-refs-groups-p it groups)) (in-expr-items expr))))
+    (t nil)))
+
+(defun %from-refs-groups-p (ref groups)
+  "True when any TVF argument expression in REF references GROUPS."
+  (cond
+    ((null ref) nil)
+    ((tvf-ref-p ref)
+     (some (lambda (a) (%expr-refs-groups-p a groups)) (tvf-ref-args ref)))
+    ((join-ref-p ref)
+     (or (%from-refs-groups-p (join-ref-left ref) groups)
+         (%from-refs-groups-p (join-ref-right ref) groups)))
+    (t nil)))
+
+(defun %tvf-static-out-groups (ref db)
+  "Derive output GROUPS for FROM node REF statically without evaluating RHS
+expressions (used for empty-left LATERAL schema discovery)."
+  (cond
+    ((tvf-ref-p ref)
+     (let* ((schema (tvf-ref-schema ref))
+            (fname (string-downcase (tvf-ref-name ref)))
+            (args (tvf-ref-args ref)))
+       (when (and schema (not (or (string-equal schema "pg_catalog")
+                                  (string-equal schema "public"))))
+         (error 'sql-runtime-error :code "42883"
+                :message (format nil "function ~A.~A() does not exist" schema fname)))
+       (let ((base-cols
+               (cond
+                 ((string= fname "generate_series")
+                  (unless (or (= (length args) 2) (= (length args) 3))
+                    (error 'sql-runtime-error :code "42883"
+                           :message (format nil "function generate_series with ~D arguments does not exist" (length args))))
+                  '("generate_series"))
+                 ((string= fname "unnest")
+                  (when (zerop (length args))
+                    (error 'sql-runtime-error :code "42883"
+                           :message "function unnest() does not exist"))
+                  (make-list (length args) :initial-element "unnest"))
+                 ((member fname '("json_populate_record" "json_populate_recordset"
+                                  "jsonb_populate_record" "jsonb_populate_recordset")
+                          :test #'string=)
+                  (%tvf-expect-arity fname args 2)
+                  (nth-value 1 (%tvf-resolve-record-specs ref t (first args) db)))
+                 ((member fname '("json_to_record" "json_to_recordset"
+                                  "jsonb_to_record" "jsonb_to_recordset")
+                          :test #'string=)
+                  (%tvf-expect-arity fname args 1)
+                  (nth-value 1 (%tvf-resolve-record-specs ref nil nil db)))
+                 ((member fname '("json_each" "json_each_text"
+                                  "jsonb_each" "jsonb_each_text")
+                          :test #'string=)
+                  (%tvf-expect-arity fname args 1)
+                  '("key" "value"))
+                 ((member fname '("json_array_elements" "json_array_elements_text"
+                                  "jsonb_array_elements" "jsonb_array_elements_text")
+                          :test #'string=)
+                  (%tvf-expect-arity fname args 1)
+                  '("value"))
+                 ((member fname '("json_object_keys" "jsonb_object_keys")
+                          :test #'string=)
+                  (%tvf-expect-arity fname args 1)
+                  (list fname))
+                 (t
+                  (error 'sql-unsupported-error
+                         :message (format nil "table-valued function ~A() in FROM is not supported" fname))))))
+         (rsource-groups (%tvf-apply-ordinality-and-aliases ref base-cols nil)))))
+    ((subquery-ref-p ref)
+     (multiple-value-bind (subq col-aliases wrapped-p)
+         (%pg-unwrap-col-alias-subquery (subquery-ref-query ref))
+       (let* ((cv (%subquery-stmt-outcols subq))
+              (alias (subquery-ref-alias ref))
+              (out-cols (cond
+                          ((null cv) (vector))
+                          (wrapped-p (%pg-apply-subquery-col-aliases cv col-aliases alias))
+                          (t (vec-copy cv)))))
+         (list (cons alias out-cols)))))
+    ((join-ref-p ref)
+     (append (%tvf-static-out-groups (join-ref-left ref) db)
+             (%tvf-static-out-groups (join-ref-right ref) db)))
+    ((table-ref-p ref)
+     (let* ((name (table-ref-name ref))
+            (schema (asql.sql::table-ref-schema ref))
+            (alias (or (table-ref-alias ref) name))
+            (cte (and (pg-real-schema-name-p schema) (cte-lookup name))))
+       (if cte
+           (list (cons alias (vec-copy (car cte))))
+           (multiple-value-bind (kind obj) (relation-resolve db schema name)
+             (cond
+               ((eq kind :table)
+                (list (cons alias (table-col-name-vec obj))))
+               (t
+                (prepare-from ref db nil nil)))))))
+    (t nil)))
+
+(defun %build-using-eq-expr (lgroups rgroups using)
+  "Build equality conjunction expression for JOIN ... USING / NATURAL JOIN."
+  (let ((eqs nil))
+    (dolist (col using)
+      (let ((lg (find-if (lambda (g) (find col (cdr g) :test #'string=)) lgroups))
+            (rg (find-if (lambda (g) (find col (cdr g) :test #'string=)) rgroups)))
+        (unless (and lg rg)
+          (error 'sql-runtime-error :code "42703"
+                 :message (format nil "column \"~A\" specified in USING clause does not exist in both tables" col)))
+        (push (make-binary-expr
+               :op :eq
+               :left (make-col-expr :table (car lg) :name col)
+               :right (make-col-expr :table (car rg) :name col))
+              eqs)))
+    (when eqs
+      (reduce (lambda (a b)
+                (make-binary-expr :op :and :left a :right b))
+              (nreverse eqs)))))
+
+(defun %select-build-lateral-join (jtype l rref on using natural db params outers)
   "Nested-loop execution for LATERAL (or implicitly lateral TVF) right side RREF."
   (when (member jtype '(:right :full))
     (error 'sql-runtime-error :code "42P10"
@@ -6094,29 +6259,36 @@ json(b)_to_record* calls."
          (row-outers (cons lframe outers))
          (rgroups nil)
          (rwidth 0)
+         (eff-using using)
+         (eff-on on)
          (comb-groups nil)
          (cframe nil)
          (cec nil)
          (c-on nil)
          (acc nil))
-    (flet ((init-right (r-rs)
+    (flet ((init-right (groups-in width-in)
              (unless rgroups
-               (setq rgroups (rsource-groups r-rs)
-                     rwidth (rsource-width r-rs)
+               (setq rgroups groups-in
+                     rwidth width-in
                      comb-groups (append lgroups rgroups))
-               (when (and on (not (eq jtype :cross)))
+               (when natural
+                 (setq eff-using
+                       (natural-join-columns (%strip-rowid-rsource (make-rsource :groups lgroups :rows nil))
+                                             (%strip-rowid-rsource (make-rsource :groups rgroups :rows nil)))))
+               (when (and (null eff-on) eff-using)
+                 (setq eff-on (%build-using-eq-expr lgroups rgroups eff-using)))
+               (when (and eff-on (not (eq jtype :cross)))
                  (setq cframe (make-reusable-frame comb-groups)
                        cec (make-ectx :frame cframe :outers outers :db db :params params)
-                       c-on (compile-query-expr on comb-groups db))))))
+                       c-on (compile-query-expr eff-on comb-groups db))))))
       (if (null lrows)
-          (progn
-            (fill-reusable-frame lframe (make-array lwidth :initial-element +sql-null+))
-            (init-right (%select-build-from rref db params row-outers)))
+          (let ((sg (%tvf-static-out-groups rref db)))
+            (init-right sg (reduce #'+ sg :key (lambda (g) (length (cdr g))) :initial-value 0)))
           (dolist (lr lrows)
             (fill-reusable-frame lframe lr)
             (let* ((r-rs (%select-build-from rref db params row-outers))
                    (matched nil))
-              (init-right r-rs)
+              (init-right (rsource-groups r-rs) (rsource-width r-rs))
               (dolist (rr (rsource-rows r-rs))
                 (let ((combined (concat-rows lr rr)))
                   (when (or (eq jtype :cross)
@@ -6129,8 +6301,16 @@ json(b)_to_record* calls."
               (when (and (eq jtype :left) (not matched))
                 (push (concat-rows lr (make-array rwidth :initial-element +sql-null+))
                       acc))))))
-    (make-rsource :groups (append lgroups rgroups)
-                  :rows (nreverse acc))))
+    (let ((out-rows (nreverse acc))
+          (out-groups (append lgroups rgroups)))
+      (when eff-using
+        (let ((ukeys (using-join-keys (make-rsource :groups lgroups :rows nil)
+                                      (make-rsource :groups rgroups :rows nil)
+                                      eff-using)))
+          (multiple-value-setq (out-rows out-groups)
+            (add-using-group out-rows lwidth lgroups rgroups eff-using ukeys))))
+      (make-rsource :groups out-groups
+                    :rows out-rows))))
 
 (defun %select-build-from (ref db params outers)
   "Call BUILD-FROM without ever resolving a schema-qualified table reference to a CTE.
@@ -6143,10 +6323,14 @@ Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
             (rref (join-ref-right ref))
             (jtype (join-ref-type ref))
             (on (join-ref-on ref))
+            (using (join-ref-using ref))
+            (natural (join-ref-natural ref))
             (l (%select-build-from lref db params outers)))
-       (if (%from-has-tvf-or-lateral-p rref)
-           (%select-build-lateral-join jtype l rref on db params outers)
-           ;; Only left side has TVF/LATERAL; join against materialized right side.
+       (if (and (%from-has-tvf-or-lateral-p rref)
+                (or (%from-has-explicit-lateral-p rref)
+                    (%from-refs-groups-p rref (rsource-groups l))))
+           (%select-build-lateral-join jtype l rref on using natural db params outers)
+           ;; Uncorrelated TVF or only left side has TVF/LATERAL; materialize right side independently.
            (let* ((r (%select-build-from rref db params outers))
                   (lgroups (rsource-groups l))
                   (rgroups (rsource-groups r))
@@ -6155,8 +6339,6 @@ Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
                   (rrows (rsource-rows r))
                   (lwidth (rsource-width l))
                   (rwidth (rsource-width r))
-                  (using (join-ref-using ref))
-                  (natural (join-ref-natural ref))
                   (rows nil))
              (when natural
                (setq using (natural-join-columns (%strip-rowid-rsource l)
@@ -6167,24 +6349,14 @@ Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
                      (dolist (rr rrows) (push (concat-rows lr rr) acc)))
                    (setq rows (nreverse acc)))
                  (let ((eff-on (if (and (null on) using)
-                                   (let ((eqs nil))
-                                     (dolist (col using)
-                                       (let ((la (car (find-if (lambda (g) (find col (cdr g) :test #'string=)) lgroups)))
-                                             (ra (car (find-if (lambda (g) (find col (cdr g) :test #'string=)) rgroups))))
-                                         (push (make-binary-expr
-                                                :op :eq
-                                                :left (make-col-expr :table la :name col)
-                                                :right (make-col-expr :table ra :name col))
-                                               eqs)))
-                                     (reduce (lambda (a b)
-                                               (make-binary-expr :op :and :left a :right b))
-                                             (nreverse eqs)))
+                                   (%build-using-eq-expr lgroups rgroups using)
                                    on)))
                    (setq rows (nested-loop-join lrows rrows eff-on groups outers db params
                                                 jtype lwidth rwidth))))
              (when using
-               (multiple-value-setq (rows groups)
-                 (add-using-group rows lwidth lgroups rgroups using nil)))
+               (let ((ukeys (using-join-keys l r using)))
+                 (multiple-value-setq (rows groups)
+                   (add-using-group rows lwidth lgroups rgroups using ukeys))))
              (make-rsource :groups groups :rows rows)))))
     ((null *cte-env*)
      (build-from ref db params outers))
@@ -7041,25 +7213,28 @@ renders that group's row as a compact JSON object.  Otherwise return NIL."
                        (cce (compile-query-expr ce groups db)))
                   (setf (aref col-specs i) (cons cn cce))))
               (lambda (ec)
-                (let ((pretty-p (and pretty-expr (sql-truthy-p (eval-expr pretty-expr ec))))
-                      (pairs nil))
-                  (dotimes (i ncols)
-                    (let* ((spec (aref col-specs i))
-                           (cn (car spec))
-                           (cce (cdr spec))
-                           (val (eval-expr cce ec))
-                           (jn (cond
-                                 ((sql-null-p val) (make-jnode :kind :null))
-                                 ((and (fboundp '%pg-timestamp-ast-p)
-                                       (%pg-timestamp-ast-p cce ec))
-                                  (make-jnode :kind :string
-                                              :val (%pg-format-timestamp-iso (sql-to-text val))))
-                                 (t (%pg-json-sql->jnode val)))))
-                      (push (cons cn jn) pairs)))
-                  (let ((obj (make-jnode :kind :object :items (nreverse pairs))))
-                    (if pretty-p
-                        (%pg-json-build-render obj)
-                        (%json-render obj))))))))))))
+                (let ((pretty-val (when pretty-expr (eval-expr pretty-expr ec))))
+                  (if (and pretty-expr (sql-null-p pretty-val))
+                      +sql-null+
+                      (let ((pretty-p (and pretty-expr (sql-truthy-p pretty-val)))
+                            (pairs nil))
+                        (dotimes (i ncols)
+                          (let* ((spec (aref col-specs i))
+                                 (cn (car spec))
+                                 (cce (cdr spec))
+                                 (val (eval-expr cce ec))
+                                 (jn (cond
+                                       ((sql-null-p val) (make-jnode :kind :null))
+                                       ((and (fboundp '%pg-timestamp-ast-p)
+                                             (%pg-timestamp-ast-p cce ec))
+                                        (make-jnode :kind :string
+                                                    :val (%pg-format-timestamp-iso (sql-to-text val))))
+                                       (t (%pg-json-sql->jnode val)))))
+                            (push (cons cn jn) pairs)))
+                        (let ((obj (make-jnode :kind :object :items (nreverse pairs))))
+                          (if pretty-p
+                              (%pg-json-build-render obj)
+                              (%json-render obj))))))))))))))
 
 (defun %pg-eval-cproj-item (sp ec)
   (if (functionp sp)
