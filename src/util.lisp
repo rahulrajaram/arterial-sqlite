@@ -348,6 +348,22 @@ range to %UTF8-DECODE-WIDE, which sizes the string exactly in two passes."
   #+sbcl (sb-ext:posix-getenv name)
   #-(or arterial sbcl) nil)
 
+(defparameter *sql-dialect* :sqlite
+  "Active SQL dialect (:sqlite or :postgres). Controlled via ASQL_DIALECT.")
+
+(defun postgres-dialect-p ()
+  "Return T when PostgreSQL SQL dialect semantics are active."
+  (eq *sql-dialect* :postgres))
+
+(defun parse-dialect-name (name)
+  "Parse an ASQL_DIALECT string into :sqlite or :postgres (NIL if unrecognized)."
+  (when name
+    (let ((low (string-downcase (string-trim-ws name))))
+      (cond
+        ((or (string= low "") (string= low "sqlite") (string= low "sqlite3")) :sqlite)
+        ((or (string= low "pg") (string= low "postgres") (string= low "postgresql")) :postgres)
+        (t nil)))))
+
 (defun exit-process (&optional (code 0))
   (ignore-errors (finish-output *standard-output*))
   (ignore-errors (finish-output *error-output*))

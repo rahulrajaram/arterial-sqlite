@@ -436,7 +436,15 @@ A corrupt log signals ASQL.UTIL:WAL-CORRUPT-ERROR, which MAIN maps to exit 2."
 
 (defun main ()
   (handler-case
-      (let ((mode (or (get-env "ASQL_MODE") "eval")))
+      (let* ((dialect-env (get-env "ASQL_DIALECT"))
+             (dialect (if (and dialect-env (> (length dialect-env) 0))
+                          (or (parse-dialect-name dialect-env)
+                              (progn
+                                (format *error-output* "ERROR: unknown ASQL_DIALECT ~S (expected sqlite or pg)~%" dialect-env)
+                                (exit-process 2)))
+                          :sqlite))
+             (*sql-dialect* dialect)
+             (mode (or (get-env "ASQL_MODE") "eval")))
         (cond
           ((string= mode "version")
            (format t "arterial-sql 0.1.0~%")

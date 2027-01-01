@@ -32,7 +32,10 @@
    #:split-string-char
    #:string-trim-ws
    #:string-ci-equal
-   #:string-starts-with-p))
+   #:string-starts-with-p
+   #:*sql-dialect*
+   #:postgres-dialect-p
+   #:parse-dialect-name))
 
 (defpackage #:asql.sql
   (:use #:cl #:asql.util)

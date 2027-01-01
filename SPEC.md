@@ -92,3 +92,53 @@
 - `ASQL_MODE=slt`: persistent interactive protocol reading framed requests on stdin and responding on stdout for fast `sqllogictest` execution (or one-shot mode).
 - `ASQL_MODE=server`: binds `ASQL_HOST:ASQL_PORT`, prints `READY <port>\n` (flushed) to stdout once listeners are bound, serves pgwire v3 until signal.
 - `ASQL_MODE=recover`: opens `ASQL_DB`, runs WAL recovery, prints `RECOVERED ok=<n_tx>\n` (or fails with exit `2` on WAL corruption).
+
+---
+
+## 6. Phase 3 — PostgreSQL v3 Parity Contract & Acceptance Criteria (Ratified)
+
+Phase 3 extends `arterial-sql` from SQLite 3.53.1 SQL parity + minimal `pgwire` v3 to full PostgreSQL v3 wire, catalog, SQL dialect, and WAL-style snapshot MVCC parity.
+
+### 6.1 Dialect Separation & Default Flip
+
+- A runtime dialect selector (`*sql-dialect*` / `ASQL_DIALECT`, values `sqlite` and `pg`) separates PostgreSQL semantics from SQLite 3.53.1 semantics so Phase 1 never regresses.
+- During Wave 1 rollout, `ASQL_DIALECT=sqlite` remains the default while slices land behind `ASQL_DIALECT=pg`. **Once Wave 1 core slices pass their acceptance gates, the default flips to `pg`**, with `ASQL_DIALECT=sqlite` permanently retained for 100% SQLite 3.53.1 parity.
+
+### 6.2 Wave 1 — Wire, Catalog, SQL & Strict Semantics (Required Exit Bar)
+
+1. **Wire Protocol (pgwire v3):**
+   - Reply `'N'` to `GSSENCRequest` (`#x04d21630`) and `SSLRequest` (`#x04d2162f`).
+   - Parse and retain startup parameters (`user`, `database`, `application_name`, `options`) on the connection session.
+   - Emit full standard `ParameterStatus` set (`server_version`, `server_encoding`, `client_encoding`, `DateStyle`, `TimeZone`, `integer_datetimes`, `standard_conforming_strings`, `is_superuser`, `session_authorization`, `intervalstyle`, `default_transaction_read_only`, `application_name`) and send updates after `SET`/`RESET`.
+   - Honor `Execute` `max_rows` and emit `PortalSuspended` (`'s'`) on partial fetches.
+   - Parse parameter type OIDs in `Parse` (`'P'`) and preserve explicit text parameters (for example `"00123"` stays text, never coerced to integer).
+   - Emit accurate `RowDescription` type OIDs (`bool=16`, `bytea=17`, `int8=20`, `int2=21`, `int4=23`, `text=25`, `float8=701`/`float4=700`, `numeric=1700`, `date=1082`, `timestamp=1114`, `timestamptz=1184`) and avoid false `NoData` on `Describe 'S'` for `SELECT *` and compound expressions.
+   - Track transaction error state (`ReadyForQuery` `'I'` -> `'T'` -> `'E'` on error inside `BEGIN ... COMMIT` -> `'I'` on `ROLLBACK`).
+2. **Catalog & Introspection:**
+   - Expand `pg_catalog.pg_type` and `pg_catalog.pg_class` with standard columns and **stable OIDs** per table/index (independent of alphabetical sort order).
+   - Add `pg_attribute`, `pg_database`, `pg_settings`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_proc`, `pg_roles`/`pg_user`, `pg_tables`, `pg_views`, `pg_indexes`, and `pg_description`.
+   - Add `information_schema`: `schemata`, `tables`, `columns`, `views`, `table_constraints`, `key_column_usage`.
+   - Add introspection functions: `current_database()`, `current_user`, `session_user`, `current_schemas(bool)`, `pg_backend_pid()`, `pg_is_in_recovery()`, `pg_table_is_visible(oid)`, `format_type(oid, typmod)`, `pg_get_userbyid(oid)`, `obj_description(...)`, `col_description(...)`.
+3. **PostgreSQL SQL Dialect (`ASQL_DIALECT=pg`):**
+   - Syntax: `::` cast operator, `ILIKE`/`NOT ILIKE`, `E'...'` escape strings, `$$...$$` dollar-quoted strings, multi-word type names (`double precision`, `character varying`, `timestamp [with|without time zone]`), `DISTINCT ON (...)`, `LATERAL`, `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`.
+   - Semantics: case-sensitive `LIKE` (case-insensitive `ILIKE`), divide-by-zero raises SQLSTATE `22012`, invalid cast input raises SQLSTATE `22P02`, quoted identifiers preserve case, and strict column typing bypasses SQLite manifest affinity.
+
+### 6.3 Wave 2 — Extended Protocol & Concurrency
+
+- Binary format encode/decode for core OIDs (`bool`, `int2`, `int4`, `int8`, `float4`, `float8`, `text`, `bytea`).
+- `CancelRequest` (`#x04d2162e`) with cooperative query cancellation keyed by `(pid, secret)`.
+- `COPY ... FROM/TO STDIN/STDOUT` wire state machine (`'G'`, `'H'`, `'d'`, `'c'`, `'f'`).
+- `LISTEN`/`NOTIFY`/`UNLISTEN` server-wide channel hub emitting `NotificationResponse` (`'A'`).
+- Optional SCRAM-SHA-256 authentication (default remains `trust` for local/dev parity).
+- **MVCC (WAL-style snapshot isolation first):** Concurrent snapshot readers + single writer serialized on `.wlock`, keeping flat tuple encoding, `ROW_PATCH` (type 7), 256 KiB WAL pre-allocation, and crash recovery intact. Multi-writer Snapshot Isolation with row-level conflict detection follows in a later phase after Wave 1/2 parity.
+- **Optional single-node Serializable isolation (future Phase 3+/4):** CockroachDB-style serializable semantics (`40001` retryable aborts via read/write-set conflict checks or SSI rw-antidependency tracking) can layer cleanly onto snapshot MVCC once Wave 2 lands. Distributed consensus (Raft, HLC, multi-node range sharding) is explicitly out of scope for Phase 3.
+
+### 6.4 Authoritative Oracle & Acceptance Gates
+
+- **Reference Engine:** PostgreSQL 17.
+- **Two-tier verification:**
+  1. **Hermetic per-slice gates:** Pinned golden transcripts generated from real PostgreSQL 17 execution (with input SHA-256 and PG version metadata) replayed via `tests/pg_oracle.py` and `oracles/gate_pg_oracle.sh`, asserting exact column counts, names, mapped type OIDs, values/NULLs, 5-char SQLSTATE codes, and `ReadyForQuery` transitions.
+  2. **Integration checkpoint:** Live differential runs against PostgreSQL 17 (plus real `psql`/`psycopg3` checks where available — no silent skips counted as pass).
+- **Anti-echo & negative controls:** Golden transcripts must originate from PostgreSQL 17, never frozen `arterial-sql` output. Every oracle change must verify failure on a planted defect (wrong value, wrong SQLSTATE, broken `'E'` tx transition).
+- **Non-regression:** Every slice must keep `oracles/gate_build.sh`, SQLite `sqllogictest` (`ASQL_DIALECT=sqlite`), `tests/test_shell.py`, and crash recovery tests 100% green.
+- **Review cadence:** Small feature-branch PRs (target <= 6 files, <= 120 hunks) reviewed automatically on GitHub before merging to `main`.
