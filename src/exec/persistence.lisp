@@ -94,7 +94,9 @@
      (format nil "(~A ~A~A ~A)"
              (expr->text (like-expr-arg e))
              (if (like-expr-not-p e) "NOT " "")
-             (if (like-expr-glob-p e) "GLOB" "LIKE")
+             (cond ((like-expr-glob-p e) "GLOB")
+                   ((like-expr-ilike-p e) "ILIKE")
+                   (t "LIKE"))
              (expr->text (like-expr-pattern e))))
     ((match-expr-p e)
      (format nil "(~A MATCH ~A)"

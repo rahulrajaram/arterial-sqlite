@@ -1096,14 +1096,14 @@ numerically; everything else stays TEXT."
 
 (defun pg-execute-portal (sess portal)
   "Execute a portal once, caching its result for Describe/Execute."
-  (unless (pg-portal-executed-p portal)
-    (let* ((stmt (pg-portal-stmt portal))
-           (sql (pg-stmt-sql stmt)))
-      (when (and (pg-db-tx-active-p sess)
-                 (pg-session-failed-tx sess)
-                 (not (pg-tx-end-stmt-p sql)))
-        (pg-raise "25P02"
-                  "current transaction is aborted, commands ignored until end of transaction block"))
+  (let* ((stmt (pg-portal-stmt portal))
+         (sql (pg-stmt-sql stmt)))
+    (when (and (pg-db-tx-active-p sess)
+               (pg-session-failed-tx sess)
+               (not (pg-tx-end-stmt-p sql)))
+      (pg-raise "25P02"
+                "current transaction is aborted, commands ignored until end of transaction block"))
+    (unless (pg-portal-executed-p portal)
       (let ((res (if (pg-sql-has-code-p sql)
                      (execute-sql-params (pg-session-db sess) sql (pg-portal-params portal))
                      :empty-query)))

@@ -499,6 +499,7 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
 ESC is NIL or a character."
   (let ((slen (length text))
         (plen (length pattern))
+        (pg (postgres-dialect-p))
         (cs (and (not force-ci) (postgres-dialect-p))))
     (labels ((ch-eq (a b)
                (if cs (char= a b) (sql-char-ci-equal a b)))
@@ -509,7 +510,7 @@ ESC is NIL or a character."
                       (cond
                         ((and esc (char= pc esc))
                          (if (>= (1+ pj) plen)
-                             (if cs
+                             (if pg
                                  (error 'sql-runtime-error :code "22025"
                                         :message "LIKE pattern must not end with escape character")
                                  (and (< si slen)

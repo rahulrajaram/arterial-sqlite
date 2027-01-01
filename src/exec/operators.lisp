@@ -1376,7 +1376,9 @@ CMP-NODE / BETWEEN-NODE.  Never mutates cached AST nodes."
        (if (and (eq na oa) (eq np op) (eq ne oe))
            e
            (make-like-expr :arg na :pattern np :escape ne
-                           :not-p (like-expr-not-p e) :glob-p (like-expr-glob-p e)))))
+                           :not-p (like-expr-not-p e)
+                           :glob-p (like-expr-glob-p e)
+                           :ilike-p (like-expr-ilike-p e)))))
     ((func-expr-p e)
      (if (or (func-expr-over e)
              (func-expr-filter e)
