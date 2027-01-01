@@ -35,6 +35,7 @@
   (serial-seqs nil)                          ; PG SERIAL/BIGSERIAL/SMALLSERIAL counters: ((col-name . last-val) ...)
   (serial-seqs-retired nil)                  ; tx-scoped retired counters: (((col-name . gen) . last-val) ...)
   (serial-col-gens nil)                      ; tx-scoped column generations: ((col-name . gen) ...)
+  (serial-col-aliases nil)                   ; tx-scoped rename lineage: ((cur-col (anc-col . anc-gen) ...) ...)
   (serial-gen-next 1))                       ; monotonic generation counter for DROP+ADD disambiguation
 (defstruct asql-index name table columns unique entries ; entries: (key-values . rowid) mirror
   (predicate nil) (predicate-text nil)
@@ -322,47 +323,87 @@ Always sets DIRTY-STRUCTURAL-P without clearing tracked deletes so
   (let ((cell (and tbl (assoc cname (asql-table-serial-col-gens tbl) :test #'string=))))
     (if cell (cdr cell) 0)))
 
+(defun %copy-serial-col-aliases (aliases)
+  "Copy a table's TX-scoped rename lineage alist ((cur-col (anc . gen) ...) ...)."
+  (mapcar (lambda (entry)
+            (cons (car entry)
+                  (mapcar (lambda (k) (cons (car k) (cdr k))) (cdr entry))))
+          aliases))
+
+(defun %retire-key-val (tbl key val)
+  "Record (KEY . VAL) in TBL's SERIAL-SEQS-RETIRED, keeping the highest VAL."
+  (let ((rcell (assoc key (asql-table-serial-seqs-retired tbl) :test #'equal)))
+    (if rcell
+        (when (> val (cdr rcell)) (setf (cdr rcell) val))
+        (push (cons (cons (car key) (cdr key)) val)
+              (asql-table-serial-seqs-retired tbl)))))
+
+(defun %serial-live-val-for-key (key live-seqs live-aliases)
+  "Highest live counter value in LIVE-SEQS whose column's rename lineage in
+LIVE-ALIASES contains KEY = (ANC-COL . ANC-GEN)."
+  (when (and live-seqs live-aliases)
+    (let ((best nil))
+      (dolist (entry live-aliases best)
+        (when (member key (cdr entry) :test #'equal)
+          (let ((cell (assoc (car entry) live-seqs :test #'string=)))
+            (when (and cell (or (null best) (> (cdr cell) best)))
+              (setq best (cdr cell)))))))))
+
 (defun %merge-serial-seqs (cols snap-seqs live-seqs
-                           &optional live-retired snap-retired snap-tbl live-tbl)
+                           &optional live-retired snap-retired snap-tbl live-tbl
+                                     live-aliases)
   "Merge SNAP-SEQS with LIVE-SEQS keeping the highest value per column name for
 columns present in COLS (PostgreSQL sequences do not roll back).  Uses per-column
-generation keys (CNAME . GEN) so repeated DROP+ADD of the same column name
-across nested savepoints never conflates counters."
+generation keys (CNAME . GEN) plus rename lineage LIVE-ALIASES so repeated
+DROP+ADD / RENAME COLUMN across nested savepoints never rolls back or conflates
+counters."
   (declare (ignore snap-retired))
-  (let ((out (%copy-serial-seqs snap-seqs)))
+  (let ((out (%copy-serial-seqs snap-seqs))
+        (aliases (or live-aliases
+                     (and live-tbl (asql-table-serial-col-aliases live-tbl)))))
     (dolist (c (coerce cols 'list) out)
       (let* ((cname (colinfo-name c))
              (sgen (if snap-tbl (%serial-col-gen snap-tbl cname) 0))
              (lgen (if live-tbl (%serial-col-gen live-tbl cname) sgen))
-             (use-pair (cond
-                         ((= sgen lgen)
-                          (and live-seqs (assoc cname live-seqs :test #'string=)))
-                         (live-retired
-                          (assoc (cons cname sgen) live-retired :test #'equal))
-                         (t nil))))
-        (when use-pair
-          (let ((lval (cdr use-pair))
-                (cell (assoc cname out :test #'string=)))
+             (lval
+               (if (= sgen lgen)
+                   (let ((pair (and live-seqs (assoc cname live-seqs :test #'string=))))
+                     (and pair (cdr pair)))
+                   (let* ((skey (cons cname sgen))
+                          (rpair (and live-retired (assoc skey live-retired :test #'equal)))
+                          (aval (%serial-live-val-for-key skey live-seqs aliases)))
+                     (cond
+                       ((and rpair aval) (max (cdr rpair) aval))
+                       (rpair (cdr rpair))
+                       (aval aval)
+                       (t nil))))))
+        (when lval
+          (let ((cell (assoc cname out :test #'string=)))
             (if cell
                 (when (> lval (cdr cell)) (setf (cdr cell) lval))
                 (push (cons cname lval) out))))))))
 
 (defun %retire-serial-seq (tbl cname)
   "Move CNAME's counter from TBL's active SERIAL-SEQS into SERIAL-SEQS-RETIRED
-keyed by (CNAME . GEN), preserving the highest consumed value across any number
-of nested DROP+ADD / SAVEPOINT / ROLLBACK TO operations."
+keyed by (CNAME . GEN) and every ancestor key in SERIAL-COL-ALIASES, preserving
+the highest consumed value across any number of nested RENAME / DROP+ADD /
+SAVEPOINT / ROLLBACK TO operations."
   (let ((seqs (asql-table-serial-seqs tbl)))
     (when seqs
       (let ((cell (assoc cname seqs :test #'string=)))
         (when cell
           (let* ((val (cdr cell))
                  (key (cons cname (%serial-col-gen tbl cname)))
-                 (rcell (assoc key (asql-table-serial-seqs-retired tbl) :test #'equal)))
-            (if rcell
-                (when (> val (cdr rcell)) (setf (cdr rcell) val))
-                (push (cons key val) (asql-table-serial-seqs-retired tbl))))
+                 (ancs (cdr (assoc cname (asql-table-serial-col-aliases tbl)
+                                   :test #'string=))))
+            (%retire-key-val tbl key val)
+            (dolist (akey ancs)
+              (%retire-key-val tbl akey val)))
           (setf (asql-table-serial-seqs tbl)
-                (remove cname seqs :key #'car :test #'string=)))))))
+                (remove cname seqs :key #'car :test #'string=))))))
+  (when (asql-table-serial-col-aliases tbl)
+    (setf (asql-table-serial-col-aliases tbl)
+          (remove cname (asql-table-serial-col-aliases tbl) :key #'car :test #'string=))))
 
 (defun %bump-serial-col-gen (tbl cname)
   "Assign a fresh sequence generation integer to column CNAME on TBL."
@@ -386,6 +427,8 @@ of nested DROP+ADD / SAVEPOINT / ROLLBACK TO operations."
                  (setf (asql-table-serial-seqs-retired tbl) nil))
                (when (asql-table-serial-col-gens tbl)
                  (setf (asql-table-serial-col-gens tbl) nil))
+               (when (asql-table-serial-col-aliases tbl)
+                 (setf (asql-table-serial-col-aliases tbl) nil))
                (unless (= (asql-table-serial-gen-next tbl) 1)
                  (setf (asql-table-serial-gen-next tbl) 1)))
              ht)))
@@ -442,18 +485,30 @@ snapshot isolation across detached views and concurrent commits."
 (defun %uc-node-compact (node extra-size)
   "Return a fresh unshared UC-NODE merging a suffix of NODE's chain without
 mutating any existing node.  Stops before absorbing a much larger ancestor so
-serial small commits never copy the base table's hash table."
+serial small commits never copy the base table's hash table (even when the
+large ancestor sits directly below NODE)."
   (let ((to-merge nil)
         (acc-size (max 0 extra-size))
         (cur node)
         (merged 0))
     (loop while (and cur
-                     (or (< merged 2)
+                     (or (< merged 1)
                          (<= (uc-node-size cur) (max 64 (* 4 acc-size)))))
           do (push cur to-merge)
              (incf acc-size (uc-node-size cur))
              (incf merged)
              (setq cur (uc-node-parent cur)))
+    (when (< merged 2)
+      ;; Immediate parent exceeds the merge size guard: allocate a fresh child
+      ;; instead of copying the huge ancestor or repeatedly recopying NODE.
+      ;; Resetting depth to 1 gives geometric run compaction (O(log N) depth).
+      (return-from %uc-node-compact
+        (make-uc-node :ht (make-hash-table :test 'equal
+                                           :size (max 8 (* 2 extra-size)))
+                      :parent node
+                      :size 0
+                      :depth 1
+                      :shared-p nil)))
     (let ((new-ht (make-hash-table :test 'equal :size (max 8 (* 2 acc-size)))))
       (dolist (n to-merge)
         (let ((src (uc-node-ht n)))
@@ -462,7 +517,10 @@ serial small commits never copy the base table's hash table."
       (make-uc-node :ht new-ht
                     :parent cur
                     :size (hash-table-count new-ht)
-                    :depth (if cur (1+ (uc-node-depth cur)) 0)
+                    :depth (cond
+                             ((null cur) 0)
+                             ((> (uc-node-size cur) (max 64 (* 4 acc-size))) 1)
+                             (t (1+ (uc-node-depth cur))))
                     :shared-p nil))))
 
 (defun uc-node-ensure-mutable (node &optional (extra-size 1))
@@ -520,6 +578,8 @@ neither the clone nor the source ever mutates a shared hash table)."
                          :serial-seqs-retired (%copy-retired-serial-seqs
                                                (asql-table-serial-seqs-retired tbl))
                          :serial-col-gens (%copy-serial-seqs (asql-table-serial-col-gens tbl))
+                         :serial-col-aliases (%copy-serial-col-aliases
+                                              (asql-table-serial-col-aliases tbl))
                          :serial-gen-next (asql-table-serial-gen-next tbl))))))
 
 (defun copy-hash-shallow (ht)
@@ -603,6 +663,8 @@ so views pointing at the shared database keep seeing it."
                   (%copy-retired-serial-seqs (asql-table-serial-seqs-retired src))
                   (asql-table-serial-col-gens tbl)
                   (%copy-serial-seqs (asql-table-serial-col-gens src))
+                  (asql-table-serial-col-aliases tbl)
+                  (%copy-serial-col-aliases (asql-table-serial-col-aliases src))
                   (asql-table-serial-gen-next tbl)
                   (asql-table-serial-gen-next src))
             (setf (gethash (car p) tables)
@@ -620,6 +682,8 @@ so views pointing at the shared database keep seeing it."
                                                          (asql-table-serial-seqs-retired src))
                                    :serial-col-gens (%copy-serial-seqs
                                                      (asql-table-serial-col-gens src))
+                                   :serial-col-aliases (%copy-serial-col-aliases
+                                                        (asql-table-serial-col-aliases src))
                                    :serial-gen-next (asql-table-serial-gen-next src))))))
     (maphash (lambda (k v) (declare (ignore v))
                (unless (member k want :test #'equal) (push k dead)))
@@ -1371,6 +1435,8 @@ applying declared view column aliases when ASQL-VIEW-COLUMNS is non-nil."
                               :serial-seqs-retired (%copy-retired-serial-seqs
                                                     (asql-table-serial-seqs-retired v))
                               :serial-col-gens (%copy-serial-seqs (asql-table-serial-col-gens v))
+                              :serial-col-aliases (%copy-serial-col-aliases
+                                                   (asql-table-serial-col-aliases v))
                               :serial-gen-next (asql-table-serial-gen-next v)))
                      out))
              (asql-db-tables db))
@@ -1396,6 +1462,8 @@ applying declared view column aliases when ASQL-VIEW-COLUMNS is non-nil."
                                                               (asql-table-serial-seqs-retired v))
                                         :serial-col-gens (%copy-serial-seqs
                                                           (asql-table-serial-col-gens v))
+                                        :serial-col-aliases (%copy-serial-col-aliases
+                                                             (asql-table-serial-col-aliases v))
                                         :serial-gen-next (asql-table-serial-gen-next v))))
                src))
     out))
@@ -1486,6 +1554,8 @@ private main copy on ROLLBACK."
                                                        (asql-table-serial-seqs-retired src))
                                  :serial-col-gens (%copy-serial-seqs
                                                    (asql-table-serial-col-gens src))
+                                 :serial-col-aliases (%copy-serial-col-aliases
+                                                      (asql-table-serial-col-aliases src))
                                  :serial-gen-next (if live
                                                       (max (asql-table-serial-gen-next src)
                                                            (asql-table-serial-gen-next live))
@@ -1524,6 +1594,8 @@ private main copy on ROLLBACK."
                                                                 (asql-table-serial-seqs-retired src))
                                           :serial-col-gens (%copy-serial-seqs
                                                             (asql-table-serial-col-gens src))
+                                          :serial-col-aliases (%copy-serial-col-aliases
+                                                               (asql-table-serial-col-aliases src))
                                           :serial-gen-next (if live
                                                                (max (asql-table-serial-gen-next src)
                                                                     (asql-table-serial-gen-next live))
@@ -4165,11 +4237,13 @@ Uses case-sensitive STRING= so quoted aliases like AS \"T\" stay distinct from u
 (or specifically PARENT-TBL when supplied), as (CHILD-TABLE CHILD-COLIDX FK-SPEC),
 where FK-SPEC is the TABLE-FK-LIST entry (CHILD-COLIDX-OR-LIST PARENT-TABLE
 PARENT-COLS ON-DELETE DEFERRABLE INITIALLY-DEFERRED [ON-UPDATE [MATCH-TYPE]]).
+When PARENT-TBL is omitted, permanent tables are preferred over shadowing TEMP
+tables (falling back to a TEMP table only when no permanent table exists).
 Permanent child tables never bind to TEMP parent tables; TEMP child tables
 resolve TEMP parents before permanent parents."
   (let* ((target (or parent-tbl
-                     (find-table-for-query db parent-table)
-                     (find-table db parent-table)))
+                     (find-table db parent-table)
+                     (gethash parent-table (db-temp-tables db))))
          (target-temp-p (and target (table-temp-p db target)))
          (out nil))
     (when (and (not target-temp-p) (asql-db-tables db))
@@ -4973,13 +5047,16 @@ NIL on COMMIT (where TX-REPLAY-INTO-SHARED already replayed DDL verbatim)."
       (maphash (lambda (k tbl)
                  (let ((seqs (asql-table-serial-seqs tbl))
                        (retired (when include-retired
-                                  (asql-table-serial-seqs-retired tbl))))
-                   (when (or seqs retired)
+                                  (asql-table-serial-seqs-retired tbl)))
+                       (aliases (when include-retired
+                                  (asql-table-serial-col-aliases tbl))))
+                   (when (or seqs retired aliases)
                      (let ((stbl (gethash k stables)))
                        (when stbl
                          (let* ((old (asql-table-serial-seqs stbl))
                                 (merged (%merge-serial-seqs (asql-table-columns stbl)
-                                                            old seqs retired nil stbl tbl)))
+                                                            old seqs retired nil stbl tbl
+                                                            aliases)))
                            (unless (equal old merged)
                              (setf (asql-table-serial-seqs stbl) merged
                                    advanced t))))))))

@@ -444,6 +444,7 @@ only be appended at the end.  Signals SQLSTATE 42P16 on violation."
             (setf (asql-table-serial-seqs tbl) nil
                   (asql-table-serial-seqs-retired tbl) nil
                   (asql-table-serial-col-gens tbl) nil
+                  (asql-table-serial-col-aliases tbl) nil
                   (asql-table-serial-gen-next tbl) 1)
             (remhash tname (if is-temp (db-temp-autoinc db) (db-main-autoinc db))))
           (clear-table-row-caches tbl)
