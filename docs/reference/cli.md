@@ -1,6 +1,18 @@
 # CLI & environment reference
 
-arterial-sql is configured through environment variables read by `src/main.lisp`.
+arterial-sql can be invoked via the standalone launcher `bin/arterial-sql` or directly through environment variables read by `src/main.lisp`.
+
+## Standalone launcher (`bin/arterial-sql`)
+
+| Command | Description |
+| --- | --- |
+| `./bin/arterial-sql [DB_PATH]` | Start the interactive SQL shell (defaults to `:memory:`). |
+| `./bin/arterial-sql --memory` | Start the interactive SQL shell on `:memory:`. |
+| `./bin/arterial-sql [DB_PATH] -c SQL` | Execute `SQL` in `eval` mode and exit with its status code. |
+| `./bin/arterial-sql --version` | Print the engine version and exit. |
+| `./bin/arterial-sql --help` | Print usage and exit. |
+
+Shell dot commands: `.help`, `.tables`, `.schema [TABLE]`, `.mode [list|tabs|csv]`, `.quit`, `.exit`.
 
 ## Environment variables
 

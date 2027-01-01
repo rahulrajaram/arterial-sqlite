@@ -62,12 +62,14 @@
 
 ## 3. WAL, Transactions, and Crash Recovery
 
-- Separate `<db>.wal` file with framed records: magic, version, LSN (u64), tx_id (u64), record_type (u8: `BEGIN`, `PAGE_BEFORE`, `PAGE_AFTER`, `COMMIT`, `ABORT`, `CHECKPOINT`), page_id (u32), payload_len (u32), payload, **CRC32 (u32)** over header + payload.
+- Separate `<db>.wal` file with framed records: magic (`"AWAL"`), version (`u8` = 1), LSN (`u64`), tx_id (`u64`), record_type (`u8`: `BEGIN`=1, `PAGE_BEFORE`=2, `PAGE_AFTER`=3, `COMMIT`=4, `ABORT`=5, `CHECKPOINT`=6, `ROW_PATCH`=7), page_id (`u32`), payload_len (`u32`), payload, **CRC32 (u32)** over header + payload.
+- Compact `ROW_PATCH` records (type 7) carry `[u16le off, u16le len, bytes]` (up to 512 bytes) for single-page updates instead of full 4096-byte page images.
+- WAL pre-allocation (Arterial): extends `<db>.wal` in **256 KiB** zero-written chunks so appends overwrite already-allocated blocks instead of extending EOF on every commit. Trailing zeros are ignored as a retired tail during crash recovery and trimmed on clean close.
 - Write-ahead rule: WAL record(s) flushed and `fsync`ed before modified data pages are evicted or checkpointed.
 - Commit durability: `COMMIT` record appended and `fsync`ed before commit acknowledgment is returned to caller.
 - Recovery on open: scan WAL sequentially verifying CRC32 on every record.
-  - Truncated trailing partial frame from crash mid-write is ignored safely only at EOF tail; **bit-flip/checksum mismatch** inside a complete record signals `wal-corrupt-error` loudly (exit 2).
-  - Redo all `PAGE_AFTER` records from committed transactions (since last completed checkpoint); undo `PAGE_BEFORE` records from uncommitted transactions in reverse LSN order.
+  - Truncated trailing partial frame or trailing zero-written pre-allocation tail at EOF is ignored safely; **bit-flip/checksum mismatch** inside a complete record signals `wal-corrupt-error` loudly (exit 2).
+  - Redo all `PAGE_AFTER` and `ROW_PATCH` records from committed transactions (since last completed checkpoint) in LSN order; undo `PAGE_BEFORE` records from uncommitted transactions in reverse LSN order.
 - Savepoints track undo marks within an active transaction and restore modified pages/catalog cleanly on `ROLLBACK TO`.
 - Multi-process locking parity (`busy_timeout`, reader/writer coordination across OS processes on the same DB file) for Phase 1.
 - Top-level CL conditions and restarts (`abort-transaction`, `rollback-to-savepoint`, `continue`).
@@ -85,7 +87,7 @@
 
 ## 5. Exit Codes & CLI Output Contract
 
-- `ASQL_MODE=shell`: interactive SQL REPL (`arterial-sql> ` prompt, `          ...> ` continuation prompt for multi-line statements terminated by `;`), pipe-delimited row output, dot commands (`.help`, `.tables`, `.schema`, `.quit`, `.exit`), and non-fatal SQL error reporting on stderr keeping the session open until EOF or `.quit`/`.exit`.
+- `ASQL_MODE=shell`: interactive SQL REPL (`arterial-sql> ` prompt, `          ...> ` continuation prompt for multi-line statements terminated by `;` outside single-quoted string literals), dot commands (`.help`, `.tables`, `.schema [TABLE]`, `.mode [list|tabs|csv]`, `.quit`, `.exit`), unknown-command and SQL error reporting on stderr keeping the session open until EOF or `.quit`/`.exit`. Standalone launcher `bin/arterial-sql [OPTIONS] [DB_PATH]` wraps `shell`, `-c/--command` (`eval`), `--memory`, `--version`, and `--help`.
 - `ASQL_MODE=eval`: executes `ASQL_SQL` (or stdin) and prints rows tab-separated (`\N` for `NULL`, `0x...` hex for `BLOB`), or `ERROR: ...` on stderr with exit `1`/`2`/`3`.
 - `ASQL_MODE=slt`: persistent interactive protocol reading framed requests on stdin and responding on stdout for fast `sqllogictest` execution (or one-shot mode).
 - `ASQL_MODE=server`: binds `ASQL_HOST:ASQL_PORT`, prints `READY <port>\n` (flushed) to stdout once listeners are bound, serves pgwire v3 until signal.

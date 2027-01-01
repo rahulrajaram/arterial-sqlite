@@ -8,9 +8,22 @@ This guide walks through setting up arterial-sql locally, running SQL statements
 - [Arterial](https://rahulrajaram.github.io/arterial/) (recommended) or SBCL 2.7.0
 - Python 3.12 or later (for the test suite and docs builder)
 
-## Run an SQL query
+## Start the interactive shell
 
-Use environment variables to run a single query against an in-memory or file-backed database:
+```sh
+export ARTERIAL_BIN=arterial
+./bin/arterial-sql app.db        # file-backed database (or omit for :memory:)
+```
+
+Or execute a single query from the command line:
+
+```sh
+./bin/arterial-sql --memory -c "SELECT 1 + 2 AS answer;"
+```
+
+## Run via environment variables
+
+You can also drive `src/main.lisp` directly with environment variables:
 
 ```sh
 export ARTERIAL_BIN=arterial

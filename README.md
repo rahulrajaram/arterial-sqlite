@@ -59,8 +59,11 @@ Median milliseconds (lower is faster). Aggregate checksums match across every en
 ## Quick start
 
 ```sh
-# Start an interactive SQL shell (use :memory: or a database file path)
-ASQL_MODE=shell ASQL_DB=app.db arterial load.lisp
+# Start an interactive SQL shell (defaults to :memory: if omitted)
+./bin/arterial-sql app.db
+
+# Or run a single query and exit
+./bin/arterial-sql --memory -c "SELECT 1 + 2 AS answer;"
 ```
 
 Inside the shell:
@@ -68,8 +71,10 @@ Inside the shell:
 ```sql
 CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);
 INSERT INTO items VALUES (1, 'widget');
+.mode csv
 SELECT id, name FROM items;
 .tables
+.schema items
 .quit
 ```
 
@@ -77,7 +82,7 @@ For full build instructions, pgwire server setup, durability tradeoffs, and CLI 
 
 ## Environment protocol (`src/main.lisp`)
 
-- `ASQL_MODE`: `eval`, `batch`, `slt`, `server`, or `recover`.
+- `ASQL_MODE`: `shell`, `eval`, `batch`, `slt`, `server`, or `recover`.
 - `ASQL_DB`: `:memory:` or path to a database file (WAL stored at `<ASQL_DB>.wal`).
 - `ASQL_HOST` / `ASQL_PORT` / `ASQL_WORKERS`: TCP listen address, port (`0` prints `READY <port>`), and worker count.
 - `ASQL_CRASH_POINT`: optional deterministic fault-injection hook for SIGKILL crash tests (`mid-tx`, `mid-flush`, `mid-checkpoint`).

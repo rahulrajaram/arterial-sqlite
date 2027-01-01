@@ -270,21 +270,48 @@ A corrupt log signals ASQL.UTIL:WAL-CORRUPT-ERROR, which MAIN maps to exit 2."
 ;;;; ASQL_MODE=shell  (interactive SQL REPL)
 ;;;; ---------------------------------------------------------------------------
 
-(defun shell-print-result (res)
-  (when (result-columns res)
-    (dolist (r (result-rows res))
-      (let ((first t))
-        (dolist (v r)
-          (unless first (write-char #\| *standard-output*))
-          (setq first nil)
-          (write-string (format-sql-value v "") *standard-output*))
-        (terpri *standard-output*)))))
+(defun shell-csv-escape (s)
+  "Escape S for RFC-4180 CSV output when it contains delimiter, quote, or newline."
+  (let ((needs-quote nil)
+        (n (length s)))
+    (dotimes (i n)
+      (let ((c (char s i)))
+        (when (or (char= c #\,) (char= c #\") (char= c #\Newline) (char= c #\Return))
+          (setq needs-quote t)
+          (return))))
+    (if (not needs-quote)
+        s
+        (let ((out (make-array (+ n 4) :element-type 'character :fill-pointer 0 :adjustable t)))
+          (vector-push-extend #\" out)
+          (dotimes (i n)
+            (let ((c (char s i)))
+              (when (char= c #\")
+                (vector-push-extend #\" out))
+              (vector-push-extend c out)))
+          (vector-push-extend #\" out)
+          (coerce out 'string)))))
 
-(defun shell-run-sql (db sql)
+(defun shell-print-result (res &optional (mode :list))
+  (when (result-columns res)
+    (let ((sep (case mode
+                 (:tabs #\Tab)
+                 (:csv #\,)
+                 (t #\|))))
+      (dolist (r (result-rows res))
+        (let ((first t))
+          (dolist (v r)
+            (unless first (write-char sep *standard-output*))
+            (setq first nil)
+            (let ((s (format-sql-value v "")))
+              (write-string (if (eq mode :csv) (shell-csv-escape s) s)
+                            *standard-output*)))
+          (terpri *standard-output*))))))
+
+(defun shell-run-sql (db sql &optional (mode :list))
   (handler-case
       (let ((results (execute-sql-multi db sql)))
         (dolist (res results)
-          (shell-print-result res))
+          (shell-print-result res mode))
         (finish-output *standard-output*))
     (asql-error (e)
       (format *error-output* "Error (~A): ~A~%" (asql-error-code e) (asql-error-message e))
@@ -293,10 +320,61 @@ A corrupt log signals ASQL.UTIL:WAL-CORRUPT-ERROR, which MAIN maps to exit 2."
       (format *error-output* "Error: ~A~%" e)
       (finish-output *error-output*))))
 
+(defun shell-sql-escape-literal (s)
+  (let ((out (make-array (+ (length s) 2) :element-type 'character :fill-pointer 0 :adjustable t)))
+    (dotimes (i (length s))
+      (let ((c (char s i)))
+        (when (char= c #\')
+          (vector-push-extend #\' out))
+        (vector-push-extend c out)))
+    (coerce out 'string)))
+
+(defun shell-sql-complete-p (buf)
+  "Return T when BUF ends with a semicolon outside single-quoted strings."
+  (let ((in-quote nil)
+        (last-non-ws nil)
+        (n (length buf))
+        (i 0))
+    (loop while (< i n) do
+      (let ((c (char buf i)))
+        (cond
+          (in-quote
+           (if (char= c #\')
+               (if (and (< (1+ i) n) (char= (char buf (1+ i)) #\'))
+                   (incf i)
+                   (setq in-quote nil))
+               nil))
+          ((char= c #\')
+           (setq in-quote t)
+           (setq last-non-ws c))
+          ((or (char= c #\Space) (char= c #\Tab) (char= c #\Return) (char= c #\Newline))
+           nil)
+          (t
+           (setq last-non-ws c)))
+        (incf i)))
+    (and (not in-quote) (eql last-non-ws #\;))))
+
+(defun shell-split-dot (trimmed)
+  "Split a dot command line into (values CMD ARG-OR-EMPTY)."
+  (let ((pos (position-if (lambda (c) (or (char= c #\Space) (char= c #\Tab))) trimmed)))
+    (if pos
+        (values (subseq trimmed 0 pos)
+                (string-trim-ws (subseq trimmed (1+ pos))))
+        (values trimmed ""))))
+
+(defun shell-mode-keyword (name)
+  (let ((low (string-downcase name)))
+    (cond
+      ((string= low "list") :list)
+      ((string= low "tabs") :tabs)
+      ((string= low "csv") :csv)
+      (t nil))))
+
 (defun shell-main ()
   (let* ((db-path (or (get-env "ASQL_DB") ":memory:"))
          (db (open-db db-path))
-         (buf ""))
+         (buf "")
+         (mode :list))
     (unwind-protect
          (progn
            (format *standard-output* "arterial-sql 0.1.0 (~A)~%Type .help for commands, .quit to exit.~%" db-path)
@@ -311,24 +389,45 @@ A corrupt log signals ASQL.UTIL:WAL-CORRUPT-ERROR, which MAIN maps to exit 2."
                (let ((trimmed (string-trim-ws (string-right-trim '(#\Return) line))))
                  (cond
                    ((and (string= buf "") (string= trimmed "")) nil)
-                   ((and (string= buf "") (or (string= trimmed ".quit") (string= trimmed ".exit")))
-                    (return))
-                   ((and (string= buf "") (string= trimmed ".help"))
-                    (format *standard-output*
-                            ".tables   List tables~%.schema   Show table definitions~%.help     Show this help~%.quit     Exit the shell~%")
-                    (finish-output *standard-output*))
-                   ((and (string= buf "") (string= trimmed ".tables"))
-                    (shell-run-sql db "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"))
-                   ((and (string= buf "") (string= trimmed ".schema"))
-                    (shell-run-sql db "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name;"))
+                   ((and (string= buf "") (> (length trimmed) 0) (char= (char trimmed 0) #\.))
+                    (multiple-value-bind (cmd arg) (shell-split-dot trimmed)
+                      (cond
+                        ((or (string= cmd ".quit") (string= cmd ".exit"))
+                         (return))
+                        ((string= cmd ".help")
+                         (format *standard-output*
+                                 ".help             Show this help~%.tables           List tables~%.schema [TABLE]   Show table definitions~%.mode [FORMAT]    Get or set output mode (list, tabs, csv)~%.quit             Exit the shell~%.exit             Exit the shell~%")
+                         (finish-output *standard-output*))
+                        ((string= cmd ".tables")
+                         (shell-run-sql db "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;" mode))
+                        ((string= cmd ".schema")
+                         (if (string= arg "")
+                             (shell-run-sql db "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name;" mode)
+                             (shell-run-sql db
+                                            (format nil "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name='~A' ORDER BY name;"
+                                                    (shell-sql-escape-literal arg))
+                                            mode)))
+                        ((string= cmd ".mode")
+                         (if (string= arg "")
+                             (progn
+                               (format *standard-output* "~A~%" (string-downcase (symbol-name mode)))
+                               (finish-output *standard-output*))
+                             (let ((kw (shell-mode-keyword arg)))
+                               (if kw
+                                   (setq mode kw)
+                                   (progn
+                                     (format *error-output* "Error: unknown mode '~A' (expected list, tabs, or csv)~%" arg)
+                                     (finish-output *error-output*))))))
+                        (t
+                         (format *error-output* "Error: unknown command '~A' (type .help for help)~%" cmd)
+                         (finish-output *error-output*)))))
                    (t
                     (setq buf (if (string= buf "")
                                   trimmed
                                   (concatenate 'string buf " " trimmed)))
-                    (let ((n (length buf)))
-                      (when (and (> n 0) (char= (char buf (1- n)) #\;))
-                        (shell-run-sql db buf)
-                        (setq buf "")))))))))
+                    (when (shell-sql-complete-p buf)
+                      (shell-run-sql db buf mode)
+                      (setq buf ""))))))))
       (ignore-errors (close-db db)))))
 
 ;;;; ---------------------------------------------------------------------------

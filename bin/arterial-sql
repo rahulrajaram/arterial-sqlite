@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+ARTERIAL_BIN="${ARTERIAL_BIN:-arterial}"
+
+usage() {
+  cat <<'EOF'
+Usage: arterial-sql [OPTIONS] [DB_PATH]
+
+Options:
+  -c, --command SQL   Execute SQL and exit (eval mode)
+      --memory        Use an in-memory database (:memory:)
+  -v, --version       Print version and exit
+  -h, --help          Show this help and exit
+
+Environment:
+  ARTERIAL_BIN        Path to the arterial compiler binary (default: arterial)
+  ASQL_BUFFER_PAGES   Buffer pool capacity in 4 KiB pages
+EOF
+}
+
+db_path=""
+memory_flag=0
+sql=""
+has_sql=0
+mode="shell"
+
+while (($# > 0)); do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -v|--version)
+      exec env ASQL_MODE=version "$ARTERIAL_BIN" "$REPO_ROOT/load.lisp"
+      ;;
+    --memory)
+      if [[ -n "$db_path" && "$db_path" != ":memory:" ]]; then
+        echo "Error: cannot specify both --memory and a database path" >&2
+        exit 2
+      fi
+      memory_flag=1
+      db_path=":memory:"
+      shift
+      ;;
+    -c|--command)
+      if (($# < 2)); then
+        echo "Error: $1 requires a SQL argument" >&2
+        exit 2
+      fi
+      sql="$2"
+      has_sql=1
+      mode="eval"
+      shift 2
+      ;;
+    --)
+      shift
+      if (($# > 0)); then
+        if ((memory_flag)) && [[ "$1" != ":memory:" ]]; then
+          echo "Error: cannot specify both --memory and a database path" >&2
+          exit 2
+        fi
+        if [[ -n "$db_path" ]]; then
+          echo "Error: unexpected extra argument: $1" >&2
+          exit 2
+        fi
+        db_path="$1"
+        shift
+      fi
+      if (($# > 0)); then
+        echo "Error: unexpected extra argument: $1" >&2
+        exit 2
+      fi
+      ;;
+    -*)
+      echo "Error: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if ((memory_flag)) && [[ "$1" != ":memory:" ]]; then
+        echo "Error: cannot specify both --memory and a database path" >&2
+        exit 2
+      fi
+      if [[ -n "$db_path" ]]; then
+        echo "Error: unexpected extra argument: $1" >&2
+        exit 2
+      fi
+      db_path="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$db_path" ]]; then
+  db_path=":memory:"
+fi
+
+if ! command -v "$ARTERIAL_BIN" >/dev/null 2>&1; then
+  echo "Error: arterial binary not found: $ARTERIAL_BIN (set ARTERIAL_BIN)" >&2
+  exit 2
+fi
+
+if ((has_sql)); then
+  exec env ASQL_MODE="$mode" ASQL_DB="$db_path" ASQL_SQL="$sql" "$ARTERIAL_BIN" "$REPO_ROOT/load.lisp"
+else
+  exec env ASQL_MODE="$mode" ASQL_DB="$db_path" "$ARTERIAL_BIN" "$REPO_ROOT/load.lisp"
+fi
