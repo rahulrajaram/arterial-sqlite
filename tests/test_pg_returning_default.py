@@ -409,6 +409,155 @@ class TestPgReturningDefault(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(rows, [[None, "42"], ["1", "42"]])
 
+    def test_insert_explicit_col_skips_ordinary_default_eval(self) -> None:
+        with self._pg() as c:
+            _, _, err = _q(
+                c,
+                "CREATE TEMP TABLE s61_def_skip ("
+                "id int, "
+                "bad int DEFAULT (1/0), "
+                "note text DEFAULT 'fallback'"
+                ");",
+            )
+            self.assertIsNone(err)
+
+            # Supplying explicit values must NOT evaluate DEFAULT (1/0).
+            cols, rows, err = _q(
+                c,
+                "INSERT INTO s61_def_skip (id, bad, note) VALUES "
+                "(1, 99, 'ok'), (2, 100, DEFAULT) RETURNING id, bad, note;",
+            )
+            self.assertIsNone(err)
+            self.assertEqual(cols, ["id", "bad", "note"])
+            self.assertEqual(rows, [["1", "99", "ok"], ["2", "100", "fallback"]])
+
+            # INSERT ... SELECT explicitly covering `bad` must also skip DEFAULT (1/0).
+            _, _, err = _q(c, "CREATE TEMP TABLE s61_def_src (id int, bad int);")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO s61_def_src VALUES (3, 101);")
+            self.assertIsNone(err)
+            _, rows, err = _q(
+                c,
+                "INSERT INTO s61_def_skip (id, bad) SELECT id, bad FROM s61_def_src "
+                "RETURNING id, bad, note;",
+            )
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["3", "101", "fallback"]])
+
+            # Explicitly requesting DEFAULT still evaluates DEFAULT (1/0) and fails 22012.
+            _, _, err = _q(
+                c,
+                "INSERT INTO s61_def_skip (id, bad) VALUES (4, DEFAULT);",
+            )
+            self.assertEqual(err, "22012")
+
+    def test_pg_serial_max_bounds_raise_2200h(self) -> None:
+        # Exercise SMALLSERIAL, SERIAL, and BIGSERIAL sequence exhaustion directly
+        # in PG mode without running billions of INSERT statements.
+        lisp = f"""
+(load "{REPO_ROOT / "load.lisp"}")
+(let ((asql.util::*sql-dialect* :postgres))
+  (dolist (spec '(("t_s2" "smallserial" 32767)
+                  ("t_s4" "serial" 2147483647)
+                  ("t_s8" "bigserial" 9223372036854775807)))
+    (destructuring-bind (tname ty maxv) spec
+      (let ((db (asql.exec:open-db ":memory:")))
+        (asql.exec:execute-sql db (format nil "CREATE TABLE ~A (id ~A, v text);" tname ty))
+        (let ((tbl (asql.exec::find-table db tname)))
+          (setf (asql.exec::asql-table-serial-seqs tbl) (list (cons 0 (1- maxv))))
+          (let ((res (asql.exec:execute-sql db (format nil "INSERT INTO ~A (v) VALUES ('last') RETURNING id;" tname))))
+            (let ((got (caar (asql.exec:result-rows res))))
+              (unless (= got maxv)
+                (error "expected ~D for ~A, got ~S" maxv ty got))))
+          (let ((code nil))
+            (handler-case
+                (asql.exec:execute-sql db (format nil "INSERT INTO ~A (v) VALUES ('over');" tname))
+              (asql.util:sql-runtime-error (e)
+                (setq code (asql.util:asql-error-code e))))
+            (unless (equal code "2200H")
+              (error "expected 2200H for ~A, got ~S" ty code)))
+          ;; Sequence must stay at maxv (not advance past maxv or wrap).
+          (unless (= (cdr (assoc 0 (asql.exec::asql-table-serial-seqs tbl))) maxv)
+            (error "sequence drifted past maxv for ~A" ty))
+          (format t "OK ~A ~D~%" ty maxv))))))
+"""
+        env = os.environ.copy()
+        env["ASQL_DIALECT"] = "pg"
+        with tempfile.NamedTemporaryFile("w", suffix=".lisp", delete=False) as tf:
+            tf.write(lisp)
+            lpath = tf.name
+        try:
+            res = subprocess.run(
+                [DEFAULT_ARTERIAL, "run", lpath],
+                cwd=str(REPO_ROOT),
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+        finally:
+            os.unlink(lpath)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(
+            res.stdout.strip().splitlines()[-3:],
+            [
+                "OK smallserial 32767",
+                "OK serial 2147483647",
+                "OK bigserial 9223372036854775807",
+            ],
+        )
+
+    def test_triggered_update_from_returning_subquery_validation(self) -> None:
+        # Execute via Lisp directly because pgwire simple_query splits on the
+        # semicolon inside CREATE TRIGGER ... BEGIN ...; END;
+        lisp = f"""
+(load "{REPO_ROOT / "load.lisp"}")
+(let ((asql.util::*sql-dialect* :postgres)
+      (db (asql.exec:open-db ":memory:")))
+  (asql.exec:execute-sql db "CREATE TEMP TABLE s61_tu (id int, v int);")
+  (asql.exec:execute-sql db "CREATE TEMP TABLE s61_ts (id int, dv int);")
+  (asql.exec:execute-sql db "CREATE TEMP TABLE s61_tlog (msg text);")
+  (asql.exec:execute-sql db "INSERT INTO s61_tu VALUES (1, 10);")
+  (asql.exec:execute-sql db "INSERT INTO s61_ts VALUES (1, 5);")
+  (asql.exec:execute-sql db "CREATE TRIGGER s61_tu_trg AFTER UPDATE ON s61_tu BEGIN INSERT INTO s61_tlog VALUES ('fired'); END;")
+  (flet ((expect-42p01 (label sql)
+           (let ((code nil))
+             (handler-case (asql.exec:execute-sql db sql)
+               (asql.util:sql-runtime-error (e)
+                 (setq code (asql.util:asql-error-code e))))
+             (unless (equal code "42P01")
+               (error "~A: expected 42P01, got ~S" label code)))))
+    (expect-42p01 "zero-row"
+      "UPDATE s61_tu SET v = s61_ts.dv FROM s61_ts WHERE s61_tu.id = s61_ts.id AND s61_tu.id > 999 RETURNING EXISTS(SELECT * FROM no_such_trg_tbl);")
+    (expect-42p01 "matching-row"
+      "UPDATE s61_tu SET v = s61_ts.dv FROM s61_ts WHERE s61_tu.id = s61_ts.id RETURNING EXISTS(SELECT * FROM no_such_trg_tbl);"))
+  (let ((r1 (asql.exec:execute-sql db "SELECT v FROM s61_tu;"))
+        (r2 (asql.exec:execute-sql db "SELECT COUNT(*) FROM s61_tlog;")))
+    (unless (= (caar (asql.exec:result-rows r1)) 10)
+      (error "table mutated despite invalid RETURNING subquery"))
+    (unless (= (caar (asql.exec:result-rows r2)) 0)
+      (error "trigger fired despite invalid RETURNING subquery")))
+  (format t "TRG_RET_OK~%"))
+"""
+        env = os.environ.copy()
+        env["ASQL_DIALECT"] = "pg"
+        with tempfile.NamedTemporaryFile("w", suffix=".lisp", delete=False) as tf:
+            tf.write(lisp)
+            lpath = tf.name
+        try:
+            res = subprocess.run(
+                [DEFAULT_ARTERIAL, "run", lpath],
+                cwd=str(REPO_ROOT),
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+        finally:
+            os.unlink(lpath)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("TRG_RET_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
