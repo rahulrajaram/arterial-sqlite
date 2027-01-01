@@ -145,6 +145,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
 (defparameter *infix-arrow-info*  (cons :json-arrow 80))
 (defparameter *infix-arrow2-info* (cons :json-arrow2 80))
 (defparameter *infix-shift-info*  (cons :shift 55))
+(defparameter *infix-cast-info*   (cons :cast-op 98))
 
 (defparameter *punct-infix-table*
   (let ((tbl (make-array 128 :initial-element nil)))
@@ -178,6 +179,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
 (defparameter *p-rshift*  ">>")
 (defparameter *p-arrow*   "->")
 (defparameter *p-arrow2*  "->>")
+(defparameter *p-double-colon* "::")
 
 ;; Canonical keyword entry shared between lexer and parser for O(1) eq dispatch
 ;; and zero-alloc keyword scanning.
@@ -200,6 +202,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
 (defparameter *infix-is-info*      (cons :is 40))
 (defparameter *infix-in-info*      (cons :in 40))
 (defparameter *infix-like-info*    (cons :like 40))
+(defparameter *infix-ilike-info*   (cons :ilike 40))
 (defparameter *infix-glob-info*    (cons :glob 40))
 (defparameter *infix-match-info*   (cons :match 40))
 (defparameter *infix-between-info* (cons :between 40))
@@ -209,6 +212,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
 
 (defparameter *not-infix-in-info*      (cons :not-in 40))
 (defparameter *not-infix-like-info*    (cons :not-like 40))
+(defparameter *not-infix-ilike-info*   (cons :not-ilike 40))
 (defparameter *not-infix-glob-info*    (cons :not-glob 40))
 (defparameter *not-infix-between-info* (cons :not-between 40))
 (defparameter *not-infix-null-info*    (cons :not-null 40))
@@ -227,7 +231,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
     "truncate" "grant" "revoke" "merge" "call" "prepare" "execute" "deallocate"
     "copy" "listen" "notify" "bigint" "smallint" "tinyint" "int2" "int4" "int8"
     "bool" "decimal" "character" "clob" "string" "bytea" "unindexed" "using"
-    "binary" "nocase" "rtrim"))
+    "binary" "nocase" "rtrim" "ilike"))
 
 (defparameter *kw-canon-map*
   (let ((map (make-hash-table :test 'equal))
@@ -240,6 +244,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
                      ("is" . ,*infix-is-info*)
                      ("in" . ,*infix-in-info*)
                      ("like" . ,*infix-like-info*)
+                     ("ilike" . ,*infix-ilike-info*)
                      ("glob" . ,*infix-glob-info*)
                      ("match" . ,*infix-match-info*)
                      ("between" . ,*infix-between-info*)
@@ -249,6 +254,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
                      ("not" . :not)))
         (not-infix-map `(("in" . ,*not-infix-in-info*)
                          ("like" . ,*not-infix-like-info*)
+                         ("ilike" . ,*not-infix-ilike-info*)
                          ("glob" . ,*not-infix-glob-info*)
                          ("between" . ,*not-infix-between-info*)
                          ("null" . ,*not-infix-null-info*)))
@@ -403,6 +409,56 @@ Returns (values STRING NEXT-INDEX)."
               (return-from %scan-sql-string (values out (1+ i))))))
       (incf i))))
 
+(defun %scan-pg-escape-string (sql start n)
+  "Scan a PostgreSQL E'...' escape string starting at the opening quote at START.
+Returns (values STRING NEXT-INDEX)."
+  (let ((i (1+ start))
+        (buf (make-array 16 :element-type 'character :fill-pointer 0 :adjustable t)))
+    (loop
+      (when (>= i n)
+        (error 'sql-syntax-error
+               :message (format nil "unterminated string literal (at offset ~D)" i)))
+      (let ((ch (char sql i)))
+        (cond
+          ((char= ch #\\)
+           (incf i)
+           (when (>= i n)
+             (error 'sql-syntax-error
+                    :message (format nil "unterminated string literal (at offset ~D)" i)))
+           (let ((ec (char sql i)))
+             (vector-push-extend
+              (case ec
+                (#\n #\Newline)
+                (#\t #\Tab)
+                (#\r #\Return)
+                (#\\ #\\)
+                (#\' #\')
+                (#\b (code-char 8))
+                (#\f (code-char 12))
+                (t ec))
+              buf)
+             (incf i)))
+          ((char= ch #\')
+           (if (and (< (1+ i) n) (char= (char sql (1+ i)) #\'))
+               (progn (vector-push-extend #\' buf) (incf i 2))
+               (return-from %scan-pg-escape-string (values (vec-to-string buf) (1+ i)))))
+          (t
+           (vector-push-extend ch buf)
+           (incf i)))))))
+
+(defun %scan-dollar-string (sql start n)
+  "Scan a PostgreSQL $$...$$ dollar-quoted string starting at the first '$' at START.
+Returns (values STRING NEXT-INDEX)."
+  (let ((cstart (+ start 2))
+        (i (+ start 2)))
+    (loop while (< (1+ i) n) do
+      (when (and (char= (char sql i) #\$)
+                 (char= (char sql (1+ i)) #\$))
+        (return-from %scan-dollar-string (values (subseq sql cstart i) (+ i 2))))
+      (incf i))
+    (error 'sql-syntax-error
+           :message (format nil "unterminated dollar-quoted string literal (at offset ~D)" start))))
+
 (defun %scan-delimited-ident (sql start n close doubling)
   "Scan a quoted identifier starting at START. Returns (values LOWER-STRING NEXT-INDEX)."
   (let ((i (1+ start))
@@ -537,24 +593,35 @@ Returns TS with LEN/POS/SQL initialized."
                          (when (= kcls 3) (setq has-upper t))
                          (incf i))
                        (return))))
-               (if (and (= (- i start) 1)
-                        (or (= code 120) (= code 88))
-                        (< i n)
-                        (char= (char sql i) #\'))
-                   ;; blob literal X'deadbeef'
-                   (multiple-value-bind (s next) (%scan-sql-string sql i n)
-                     (setq i next)
-                     (emit :blob (hex-to-bytes s) i nil))
-                   (let ((wlen (- i start)))
-                     (if (= wlen 1)
-                         (let ((s1 (and (< code 128) (svref schar1 code))))
-                           (emit :ident
-                                 (or s1 (%downcase-slice sql start i has-upper))
-                                 i nil))
-                         (let ((ke (%lookup-kw-slice sql start i code)))
-                           (if ke
-                               (emit :ident (kw-entry-str ke) i ke)
-                               (emit :ident (%downcase-slice sql start i has-upper) i nil))))))))
+               (cond
+                 ((and (= (- i start) 1)
+                       (or (= code 120) (= code 88))
+                       (< i n)
+                       (char= (char sql i) #\'))
+                  ;; blob literal X'deadbeef'
+                  (multiple-value-bind (s next) (%scan-sql-string sql i n)
+                    (setq i next)
+                    (emit :blob (hex-to-bytes s) i nil)))
+                 ((and (postgres-dialect-p)
+                       (= (- i start) 1)
+                       (or (= code 101) (= code 69))
+                       (< i n)
+                       (char= (char sql i) #\'))
+                  ;; PG escape string literal E'...'
+                  (multiple-value-bind (s next) (%scan-pg-escape-string sql i n)
+                    (setq i next)
+                    (emit :str s i nil)))
+                 (t
+                  (let ((wlen (- i start)))
+                    (if (= wlen 1)
+                        (let ((s1 (and (< code 128) (svref schar1 code))))
+                          (emit :ident
+                                (or s1 (%downcase-slice sql start i has-upper))
+                                i nil))
+                        (let ((ke (%lookup-kw-slice sql start i code)))
+                          (if ke
+                              (emit :ident (kw-entry-str ke) i ke)
+                              (emit :ident (%downcase-slice sql start i has-upper) i nil)))))))))
             ;; Numbers (cls=4 digit, or '.' followed by digit)
             ((or (= cls 4)
                  (and (= code 46) (< (1+ i) n)
@@ -659,6 +726,14 @@ Returns TS with LEN/POS/SQL initialized."
              (multiple-value-bind (s next) (%scan-delimited-ident sql i n #\] nil)
                (setq i next)
                (emit :qident s i nil)))
+            ;; PG dollar-quoted string $$...$$
+            ((and (= cls 5)
+                  (postgres-dialect-p)
+                  (< (1+ i) n)
+                  (char= (char sql (1+ i)) #\$))
+             (multiple-value-bind (s next) (%scan-dollar-string sql i n)
+               (setq i next)
+               (emit :str s i nil)))
             ;; Parameters
             ((= code 63)
              (incf i)
@@ -708,6 +783,8 @@ Returns TS with LEN/POS/SQL initialized."
                      ((and (= code 61)  (char= c1 #\=)) (setq two *p-eq* two-inf *infix-cmp-info*))
                      ((and (= code 60)  (char= c1 #\<)) (setq two *p-lshift* two-inf *infix-shift-info*))
                      ((and (= code 62)  (char= c1 #\>)) (setq two *p-rshift* two-inf *infix-shift-info*))
+                     ((and (= code 58)  (char= c1 #\:) (postgres-dialect-p))
+                      (setq two *p-double-colon* two-inf *infix-cast-info*))
                      ((and (= code 45)  (char= c1 #\>))
                       (if (and (< (+ i 2) n) (char= (char sql (+ i 2)) #\>))
                           (progn
