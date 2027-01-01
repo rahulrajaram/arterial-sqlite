@@ -830,10 +830,36 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
         (prec (1+ (cdr info))))
     (cond
       ((eq class :cmp)
-       (let ((text (svref *tvals* *tpos*)))
+       (let* ((text (svref *tvals* *tpos*))
+              (op (lookup-compare-op text)))
          (advance-tok)
-         (make-binary-expr :op (lookup-compare-op text)
-                           :left left :right (parse-expr prec))))
+         (cond
+           ((and (postgres-dialect-p)
+                 (eq op :eq)
+                 (or (kw-at-p 0 "any") (kw-at-p 0 "some"))
+                 (punct-at-p 1 *p-lparen*)
+                 (or (kw-at-p 2 *kw-select*)
+                     (kw-at-p 2 *kw-with*)
+                     (kw-at-p 2 *kw-values*)))
+            (advance-tok) ; any / some
+            (advance-tok) ; (
+            (let ((q (parse-select)))
+              (expect-punct *p-rparen*)
+              (make-in-expr :arg left :items nil :query q :not-p nil)))
+           ((and (postgres-dialect-p)
+                 (eq op :ne)
+                 (ckw-at-p 0 *kw-all*)
+                 (punct-at-p 1 *p-lparen*)
+                 (or (kw-at-p 2 *kw-select*)
+                     (kw-at-p 2 *kw-with*)
+                     (kw-at-p 2 *kw-values*)))
+            (advance-tok) ; all
+            (advance-tok) ; (
+            (let ((q (parse-select)))
+              (expect-punct *p-rparen*)
+              (make-in-expr :arg left :items nil :query q :not-p t)))
+           (t
+            (make-binary-expr :op op :left left :right (parse-expr prec))))))
       ((eq class :or) (advance-tok)
        (make-binary-expr :op :or :left left :right (parse-expr prec)))
       ((eq class :and) (advance-tok)
@@ -1498,6 +1524,66 @@ conflicts) and inline every named window reference in COLUMNS' expressions."
 
 (defun parse-func-call (name)
   (expect-punct "(")
+  (when (postgres-dialect-p)
+    (let ((saved-pos *tpos*))
+      (cond
+        ;; PostgreSQL POSITION(sub IN str) -> instr(str, sub)
+        ((and (string= name "position")
+              (not (punct-p (peek) "*"))
+              (not (punct-p (peek) ")")))
+         (let ((sub (parse-expr (1+ *cmp-prec*))))
+           (if (accept-kw "in")
+               (let ((str (parse-expr)))
+                 (expect-punct *p-rparen*)
+                 (return-from parse-func-call
+                   (make-func-expr :name "instr" :args (list str sub))))
+               (setq *tpos* saved-pos))))
+        ;; PostgreSQL SUBSTRING(s FROM a [FOR b]) -> substr(s, a[, b])
+        ((and (string= name "substring")
+              (not (punct-p (peek) "*"))
+              (not (punct-p (peek) ")")))
+         (let ((s (parse-expr)))
+           (if (accept-kw "from")
+               (let* ((start (parse-expr))
+                      (len (when (accept-kw "for") (parse-expr))))
+                 (expect-punct *p-rparen*)
+                 (return-from parse-func-call
+                   (make-func-expr :name "substr"
+                                   :args (if len (list s start len) (list s start)))))
+               (setq *tpos* saved-pos))))
+        ;; PostgreSQL TRIM([LEADING | TRAILING | BOTH] [chars] FROM str)
+        ;;   -> ltrim(str[, chars]) / rtrim(str[, chars]) / trim(str[, chars])
+        ((string= name "trim")
+         (let ((target "trim")
+               (has-dir nil))
+           (cond
+             ((accept-kw "leading")  (setq target "ltrim" has-dir t))
+             ((accept-kw "trailing") (setq target "rtrim" has-dir t))
+             ((accept-kw "both")     (setq target "trim"  has-dir t)))
+           (cond
+             ((accept-kw "from")
+              (let ((str (parse-expr)))
+                (expect-punct *p-rparen*)
+                (return-from parse-func-call
+                  (make-func-expr :name target :args (list str)))))
+             (has-dir
+              (let ((chars (parse-expr)))
+                (expect-kw "from")
+                (let ((str (parse-expr)))
+                  (expect-punct *p-rparen*)
+                  (return-from parse-func-call
+                    (make-func-expr :name target :args (list str chars))))))
+             ((and (not (punct-p (peek) ")"))
+                   (not (punct-p (peek) "*")))
+              (let ((first-expr (parse-expr)))
+                (if (accept-kw "from")
+                    (let ((str (parse-expr)))
+                      (expect-punct *p-rparen*)
+                      (return-from parse-func-call
+                        (make-func-expr :name "trim" :args (list str first-expr))))
+                    (setq *tpos* saved-pos))))
+             (t
+              (setq *tpos* saved-pos))))))))
   (let ((distinct nil) (star nil) (args nil))
     (cond
       ((punct-p (peek) "*") (next-tok) (setq star t))
