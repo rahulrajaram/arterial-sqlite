@@ -1469,9 +1469,12 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
     (when (zerop dt-count)
       (return-from %persist-try-incr-append-fast nil)))
   (let ((dirty-rows (asql-db-dirty-rows db)))
-    ;; Fail closed on :overflow: a prior DELETE may have been folded into :overflow,
-    ;; and shifting rows sharing secondary-index keys would corrupt heap slots and indexes.
-    (when (eq dirty-rows :overflow)
+    ;; Fail closed on any structural row mutation (delete, reorder, replace,
+    ;; FK cascade, schema change, rollback-to).  Pure INSERT+UPDATE overflow
+    ;; (dirty-rows = :overflow with dirty-structural-p = NIL) is sound because
+    ;; the preflight loop below verifies pointer-EQ or in-slot unindexed patch
+    ;; for every existing row 0..(cnt-1) before appending new rows.
+    (when (asql-db-dirty-structural-p db)
       (return-from %persist-try-incr-append-fast nil))
     (let* ((cat-root (asql.storage::pg-catalog-root pager))
            (n-pages (asql.storage::pg-n-pages pager))
@@ -1739,7 +1742,12 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
                                (push (cons iname cur-root) changed-roots)))))))))
                ;; 3. Defer spine metadata updates until after commit-tx (Astra #1/#2/#4).
                ;; 4. Persist catalog/meta ONLY when needed; otherwise stage dirty frames directly.
-               (let* ((catalog-changed (or changed-layouts changed-roots))
+               (let* ((catalog-changed (or changed-layouts
+                                           changed-roots
+                                           (some (lambda (plan)
+                                                   (let ((tbl (gethash (first plan) tables)))
+                                                     (and tbl (asql-table-serial-seqs tbl))))
+                                                 plans)))
                       (meta-changed (or (not (eql (asql.storage::pg-n-pages pager) n-pages))
                                         (not (eql (asql.storage::pg-free-head pager) free-head))))
                       (new-heaps (when catalog-changed
