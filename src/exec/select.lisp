@@ -989,7 +989,8 @@ Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to fall b
             (stmt-select-order-by stmt)
             (stmt-select-limit stmt)
             (stmt-select-offset stmt)
-            (stmt-select-distinct stmt))
+            (stmt-select-distinct stmt)
+            (stmt-select-distinct-on stmt))
     (return-from %exec-simple-point-lookup (values nil nil nil)))
   (let ((from (stmt-select-from stmt))
         (where (stmt-select-where stmt))
@@ -1344,6 +1345,31 @@ when WHERE is absent."
                         (%facc-spec-update resv i (aref specv i) lr rr)))))))
             (values (jagg-plan-outnames plan) (list resv) t)))))))
 
+(defun %dedup-distinct-on (records distinct-on outnames db params outers groups)
+  "Deduplicate OROW RECORDS by DISTINCT-ON key expressions, keeping the first
+row seen per key tuple (call after ORDER BY when ORDER BY is present)."
+  (let ((seen (make-hash-table :test 'equal))
+        (colls (mapcar (lambda (e) (expr-collation-name e db groups)) distinct-on))
+        (acc nil))
+    (dolist (rec records (nreverse acc))
+      (let* ((baseframe (orow-base-frame rec))
+             (outgroup (make-colgroup :alias nil :names outnames :values (orow-values rec)))
+             (ec (make-ectx :frame (or baseframe (make-rowframe :groups (list outgroup)))
+                            :outers (if baseframe
+                                        (cons (make-rowframe :groups (list outgroup)) outers)
+                                        outers)
+                            :db db :params params
+                            :agg (orow-agg rec)))
+             (key nil))
+        (do ((es distinct-on (cdr es))
+             (cs colls (cdr cs)))
+            ((null es))
+          (push (sql-collate-key (eval-expr (car es) ec) (car cs)) key))
+        (setq key (nreverse key))
+        (unless (nth-value 1 (gethash key seen))
+          (setf (gethash key seen) t)
+          (push rec acc))))))
+
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
@@ -1418,12 +1444,13 @@ Returns (values COLUMN-NAMES ROWS)."
                                       :db db :params params))
                        (order-by (stmt-select-order-by stmt))
                        (distinct (stmt-select-distinct stmt))
+                       (distinct-on (stmt-select-distinct-on stmt))
                        (acc nil))
                   (let ((pidx 0))
                     (dolist (p proj)
                       (setf (aref cproj pidx) (compile-query-expr (car p) groups db))
                       (incf pidx)))
-                  (if order-by
+                  (if (or order-by distinct-on)
                       (progn
                         (dolist (r rows)
                           (when groups
@@ -1439,22 +1466,29 @@ Returns (values COLUMN-NAMES ROWS)."
                                                :agg nil)
                                     acc))))
                         (let ((records (nreverse acc)))
-                          (when distinct
-                            (let ((seen (make-hash-table :test 'equal))
-                                  (colls (mapcar (lambda (p) (expr-collation-name (car p) db groups)) proj))
-                                  (dacc nil))
-                              (dolist (rec records)
-                                (let* ((vals (orow-values rec))
-                                       (n (length vals))
-                                       (key nil))
-                                  (dotimes (i n)
-                                    (push (sql-collate-key (aref vals i) (nth i colls)) key))
-                                  (setq key (nreverse key))
-                                  (unless (nth-value 1 (gethash key seen))
-                                    (setf (gethash key seen) t)
-                                    (push rec dacc))))
-                              (setq records (nreverse dacc))))
-                          (setq records (sort-records records outnames order-by db params outers groups))
+                          (cond
+                            (distinct-on
+                             (when order-by
+                               (setq records (sort-records records outnames order-by db params outers groups)))
+                             (setq records (%dedup-distinct-on records distinct-on outnames db params outers groups)))
+                            (t
+                             (when distinct
+                               (let ((seen (make-hash-table :test 'equal))
+                                     (colls (mapcar (lambda (p) (expr-collation-name (car p) db groups)) proj))
+                                     (dacc nil))
+                                 (dolist (rec records)
+                                   (let* ((vals (orow-values rec))
+                                          (n (length vals))
+                                          (key nil))
+                                     (dotimes (i n)
+                                       (push (sql-collate-key (aref vals i) (nth i colls)) key))
+                                     (setq key (nreverse key))
+                                     (unless (nth-value 1 (gethash key seen))
+                                       (setf (gethash key seen) t)
+                                       (push rec dacc))))
+                                 (setq records (nreverse dacc))))
+                             (when order-by
+                               (setq records (sort-records records outnames order-by db params outers groups)))))
                           (setq records (apply-limit-offset records
                                                             (stmt-select-limit stmt)
                                                             (stmt-select-offset stmt)
@@ -1592,26 +1626,35 @@ Returns (values COLUMN-NAMES ROWS)."
                                ecs
                                (compute-window-columns win-nodes ecs db params)
                                proj ncols))))
-                  ;; ---- DISTINCT ----------------------------------------------------------
-                  (when (stmt-select-distinct stmt)
-                    (let ((seen (make-hash-table :test 'equal))
-                          (colls (mapcar (lambda (p) (expr-collation-name (car p) db groups)) proj))
-                          (acc nil))
-                      (dolist (rec records)
-                        (let* ((vals (orow-values rec))
-                               (n (length vals))
-                               (key nil))
-                          (dotimes (i n)
-                            (push (sql-collate-key (aref vals i) (nth i colls)) key))
-                          (setq key (nreverse key))
-                          (unless (nth-value 1 (gethash key seen))
-                            (setf (gethash key seen) t)
-                            (push rec acc))))
-                      (setq records (nreverse acc))))
-                  ;; ---- ORDER BY ----------------------------------------------------------
-                  (when (stmt-select-order-by stmt)
-                    (setq records (sort-records records outnames
-                                                (stmt-select-order-by stmt) db params outers groups)))
+                  ;; ---- DISTINCT / DISTINCT ON / ORDER BY -----------------
+                  (let ((distinct-on (stmt-select-distinct-on stmt))
+                        (order-by (stmt-select-order-by stmt)))
+                    (cond
+                      (distinct-on
+                       (when order-by
+                         (setq records (sort-records records outnames
+                                                     order-by db params outers groups)))
+                       (setq records (%dedup-distinct-on records distinct-on outnames
+                                                         db params outers groups)))
+                      (t
+                       (when (stmt-select-distinct stmt)
+                         (let ((seen (make-hash-table :test 'equal))
+                               (colls (mapcar (lambda (p) (expr-collation-name (car p) db groups)) proj))
+                               (acc nil))
+                           (dolist (rec records)
+                             (let* ((vals (orow-values rec))
+                                    (n (length vals))
+                                    (key nil))
+                               (dotimes (i n)
+                                 (push (sql-collate-key (aref vals i) (nth i colls)) key))
+                               (setq key (nreverse key))
+                               (unless (nth-value 1 (gethash key seen))
+                                 (setf (gethash key seen) t)
+                                 (push rec acc))))
+                           (setq records (nreverse acc))))
+                       (when order-by
+                         (setq records (sort-records records outnames
+                                                     order-by db params outers groups))))))
                   ;; ---- LIMIT / OFFSET ----------------------------------------------------
                   (setq records (apply-limit-offset records
                                                     (stmt-select-limit stmt)
