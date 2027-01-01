@@ -838,19 +838,22 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
   (let ((quant (if (ckw-at-p 0 *kw-all*) "all" "any")))
     (advance-tok) ; any / some / all
     (advance-tok) ; (
-    (let ((rhs (if (or (kw-at-p 0 *kw-select*)
+    (let* ((subq-p (or (kw-at-p 0 *kw-select*)
                        (kw-at-p 0 *kw-with*)
-                       (kw-at-p 0 *kw-values*))
-                   (make-subquery-expr :query (parse-select))
-                   (parse-expr))))
+                       (kw-at-p 0 *kw-values*)))
+           (rhs (if subq-p
+                    (make-subquery-expr :query (parse-select))
+                    (parse-expr)))
+           (extra (if subq-p (list (make-lit-expr :value 1)) nil)))
       (expect-punct *p-rparen*)
       (let ((call (make-func-expr :name (if boolean-op-p
                                             "__asql_pg_any_all"
                                             "__asql_pg_any_all_nonbool")
-                                  :args (list (make-lit-expr :value (string-downcase (symbol-name op)))
-                                              (make-lit-expr :value quant)
-                                              left
-                                              rhs))))
+                                  :args (list* (make-lit-expr :value (string-downcase (symbol-name op)))
+                                               (make-lit-expr :value quant)
+                                               left
+                                               rhs
+                                               extra))))
         ;; Wrap in `call = 1' so pgwire infers PG bool OID (16) and emits `t'/`f'
         ;; while keeping the unaliased output column name `?column?'.
         (make-binary-expr :op :eq :left call :right (make-lit-expr :value 1))))))
@@ -1244,7 +1247,10 @@ program, exactly like SQLite."
       (if (eq nkind :punct)
           (let ((nv (svref *tvals* npos)))
             (cond
-              ((and (postgres-dialect-p) (string-equal name "array") (equal nv "["))
+              ((and (postgres-dialect-p)
+                    (not (eq kind :qident))
+                    (string-equal name "array")
+                    (equal nv "["))
                (advance-tok)
                (let ((elems (if (punct-p (peek) "]")
                                 nil
@@ -1259,6 +1265,7 @@ program, exactly like SQLite."
                                  :args (list (make-col-expr :name name) idx))))
               ((eq nv *p-lparen*)
                (if (and (postgres-dialect-p)
+                        (not (eq kind :qident))
                         (string-equal name "array")
                         (or (kw-at-p 1 *kw-select*)
                             (kw-at-p 1 *kw-with*)

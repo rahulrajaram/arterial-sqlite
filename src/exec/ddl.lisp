@@ -14,14 +14,44 @@
   "Additional builtin PostgreSQL element types allowed in `elem[]' column DDL.")
 
 (defun %pg-strip-all-array-suffixes (raw)
-  "Strip trailing `[]' pairs from RAW. Returns (VALUES base-type array-p)."
+  "Strip trailing `[]' pairs (allowing inner whitespace) from RAW.
+Returns (VALUES base-type array-p)."
   (let ((s (pg-trim-ws raw))
         (arr-p nil))
-    (loop while (and (>= (length s) 2)
-                     (string= (subseq s (- (length s) 2)) "[]")) do
-      (setq arr-p t
-            s (pg-trim-ws (subseq s 0 (- (length s) 2)))))
+    (loop
+      (let ((n (length s)))
+        (unless (and (>= n 2) (char= (char s (1- n)) #\]))
+          (return))
+        (let ((lb (position #\[ s :from-end t)))
+          (unless (and lb
+                       (loop for i from (1+ lb) below (1- n)
+                             always (sql-ws-p (char s i))))
+            (return))
+          (setq arr-p t
+                s (pg-trim-ws (subseq s 0 lb))))))
     (values s arr-p)))
+
+(defun %pg-valid-array-elem-type-p (db elem)
+  "True when ELEM names a known builtin type or existing relation (including TEMP)."
+  (let* ((dot (position #\. elem))
+         (schema (and dot (string-downcase (pg-trim-ws (subseq elem 0 dot)))))
+         (unqual (if dot (pg-trim-ws (subseq elem (1+ dot))) elem))
+         (unqual-lc (string-downcase unqual)))
+    (cond
+      ((null dot)
+       (or (pg-allowed-type-p elem)
+           (member (%pg-base-type-name elem) *pg-extra-array-elem-types* :test #'string=)
+           (not (null (gethash unqual-lc (db-temp-tables db))))
+           (not (null (find-table db unqual-lc)))))
+      ((string= schema "pg_catalog")
+       (or (pg-allowed-type-p unqual)
+           (member (%pg-base-type-name unqual) *pg-extra-array-elem-types* :test #'string=)))
+      ((or (string= schema "pg_temp") (string= schema "temp"))
+       (not (null (gethash unqual-lc (db-temp-tables db)))))
+      ((or (string= schema "public") (string= schema "main"))
+       (not (null (find-table db unqual-lc))))
+      (t
+       (not (null (find-table db (string-downcase elem))))))))
 
 (defun %pg-validate-column-array-type (db raw)
   "In PostgreSQL dialect mode, reject column declarations like `int8_tbl[]' when
@@ -29,13 +59,10 @@ the element type is neither a known builtin type nor an existing relation."
   (when (and (postgres-dialect-p) (stringp raw))
     (multiple-value-bind (elem arr-p) (%pg-strip-all-array-suffixes raw)
       (when arr-p
-        (let ((base (%pg-base-type-name elem)))
-          (unless (or (pg-allowed-type-p elem)
-                      (member base *pg-extra-array-elem-types* :test #'string=)
-                      (find-table db (string-downcase elem)))
-            (error 'sql-runtime-error :code "42704"
-                   :message (format nil "type \"~A\" does not exist"
-                                    (string-downcase (pg-trim-ws raw))))))))))
+        (unless (%pg-valid-array-elem-type-p db elem)
+          (error 'sql-runtime-error :code "42704"
+                 :message (format nil "type \"~A\" does not exist"
+                                  (string-downcase (pg-trim-ws raw)))))))))
 
 (defun exec-create-table (db stmt)
   (let* ((name (stmt-create-table-name stmt))
