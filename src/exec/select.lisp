@@ -17,6 +17,47 @@
 (defvar *implicit-rowid-orig-cols* nil
   "EQ hash table mapping augmented column-name vector -> original vector.")
 
+(defun pg-cast-outname (type-name)
+  "Map a canonical PostgreSQL CAST target type name to PostgreSQL's default
+output column name."
+  (let* ((raw (if (stringp type-name)
+                  (string-trim '(#\Space #\Tab #\Newline #\Return) type-name)
+                  (princ-to-string type-name)))
+         (paren (position #\( raw))
+         (base (string-upcase
+                (string-trim '(#\Space #\Tab #\Newline #\Return)
+                             (if paren (subseq raw 0 paren) raw)))))
+    (cond
+      ((member base '("INTEGER" "INT" "INT4") :test #'string=) "int4")
+      ((member base '("BIGINT" "INT8") :test #'string=) "int8")
+      ((member base '("SMALLINT" "INT2") :test #'string=) "int2")
+      ((member base '("BOOLEAN" "BOOL") :test #'string=) "bool")
+      ((member base '("REAL" "FLOAT4") :test #'string=) "float4")
+      ((member base '("DOUBLE PRECISION" "FLOAT8" "FLOAT") :test #'string=) "float8")
+      ((member base '("NUMERIC" "DECIMAL") :test #'string=) "numeric")
+      ((string= base "TEXT") "text")
+      ((member base '("VARCHAR" "CHARACTER VARYING") :test #'string=) "varchar")
+      ((member base '("BYTEA" "BLOB") :test #'string=) "bytea")
+      ((string= base "DATE") "date")
+      ((string= base "TIME") "time")
+      ((string= base "TIMESTAMP") "timestamp")
+      ((string= base "TIMESTAMPTZ") "timestamptz")
+      (t (string-downcase base)))))
+
+;; Overrides SELECT-ITEM-OUTNAME from src/exec/operators.lisp (loaded earlier
+;; in load.lisp) to emit PostgreSQL-compatible names for unaliased expressions
+;; when (postgres-dialect-p) is true while leaving SQLite untouched.
+(defun select-item-outname (item)
+  (or (select-item-alias item)
+      (let ((e (select-item-expr item)))
+        (cond ((col-expr-p e) (col-expr-name e))
+              ((func-expr-p e) (func-expr-name e))
+              ((postgres-dialect-p)
+               (if (cast-expr-p e)
+                   (pg-cast-outname (cast-expr-type e))
+                   "?column?"))
+              (t "expr")))))
+
 (defun values-column-names (ncols)
   "The SQLite column names of a VALUES result: column1, column2, ..."
   (let ((out nil))
