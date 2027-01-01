@@ -4068,6 +4068,11 @@ resolve TEMP parents before permanent parents."
 (defvar *fk-cascade-depth* 0
   "Current recursion depth of ON DELETE CASCADE / SET NULL.")
 
+(defvar *fk-cascade-state* nil
+  "When non-NIL inside FK-ENFORCE-PARENT-CHANGE, a mutable cons
+(DEFERRED-VALIDATIONS . DEFERRED-NO-ACTION) shared across all recursive frames
+and drained once by the outermost frame.")
+
 (defun snapshot-all-table-rows (db)
   "Shallow copy of every table's row list (including TEMP tables), to roll a failed cascade back."
   (let ((out nil))
@@ -4163,25 +4168,28 @@ NEW-ROWS.  Supports single and composite foreign keys, ON DELETE/UPDATE CASCADE,
 SET NULL, SET DEFAULT, RESTRICT, and NO ACTION (deferred for DEFERRABLE
 INITIALLY DEFERRED keys).
 
-Ordering guarantees for multi-FK child tables and mixed referential actions:
+Ordering guarantees across multi-FK child tables and recursive cascade trees:
 - Phase 0: RESTRICT fires immediately against pre-action child rows.
 - Phase 1: Snapshot each child table's original rows and plan ALL CASCADE,
   SET NULL, and SET DEFAULT matches against those unmodified rows (NO ACTION
-  is queued for Phase 4).
-- Phase 2: Apply mutations per child table (DELETE CASCADE strictly beats
-  SET NULL / SET DEFAULT on the same row), then recurse.
-- Phase 3: Validate post-action constraints on modified child tables.
-- Phase 4: Evaluate queued NO ACTION checks against post-action child rows."
+  is pushed onto *FK-DEFERRED-NO-ACTION*).
+- Phase 2a: Apply mutations to ALL sibling child tables before recursing.
+- Phase 2b: Recurse on queued delete/update transitions.
+- Phase 3 (outermost frame): Validate post-action constraints on modified tables.
+- Phase 4 (outermost frame): Evaluate all queued NO ACTION checks against
+  post-cascade child rows."
   (when (and db (asql-db-foreign-keys db) old-rows)
     (when (> *fk-cascade-depth* 64)
       (error 'sql-runtime-error :code "54001"
              :message "FOREIGN KEY cascade depth exceeded"))
-    (let ((specs (fk-child-specs-referencing db ptable parent-tbl)))
+    (let* ((outer-p (null *fk-cascade-state*))
+           (*fk-cascade-state* (or *fk-cascade-state* (cons nil nil)))
+           (specs (fk-child-specs-referencing db ptable parent-tbl)))
       (when specs
         (let ((ctbl-plans (make-hash-table :test 'eq))
               (plan-order nil)
-              (deferred-no-action nil)
-              (resolved-specs nil))
+              (resolved-specs nil)
+              (pending-recursions nil))
           ;; Phase 0: resolve every spec, snapshot each child table's original
           ;; rows once, and enforce RESTRICT immediately.
           (dolist (spec specs)
@@ -4266,87 +4274,86 @@ Ordering guarantees for multi-FK child tables and mixed referential actions:
                        (push (cons cidxs dvals) (gethash idx patch-ht)))
                      (incf idx))))
                 (t
-                 ;; Defer NO ACTION until all applicable actions finish.
-                 (push (list ctbl fkspec cidxs pcols pcolls affected-ht)
-                       deferred-no-action)))))
-          ;; Phase 2: apply planned mutations per child table (DELETE CASCADE
-          ;; strictly beats SET NULL / SET DEFAULT on the same row), then recurse.
-          (let ((modified-ctbls nil))
-            (dolist (ctbl plan-order)
-              (let* ((plan (gethash ctbl ctbl-plans))
-                     (orig-rows (first plan))
-                     (deleted-ht (second plan))
-                     (patch-ht (third plan))
-                     (has-del (> (hash-table-count deleted-ht) 0))
-                     (has-patch (> (hash-table-count patch-ht) 0)))
-                (when (or has-del has-patch)
-                  (let ((ctname (asql-table-name ctbl))
-                        (after-del nil)
-                        (newrows nil)
-                        (changed nil)
-                        (cpairs nil)
-                        (idx 0))
-                    (dolist (r orig-rows)
-                      (cond
-                        ((gethash idx deleted-ht)
-                         nil)
-                        ((gethash idx patch-ht)
-                         (let ((nr (vec-copy r)))
-                           (dolist (patch (nreverse (gethash idx patch-ht)))
-                             (do ((cs (car patch) (cdr cs))
-                                  (vs (cdr patch) (cdr vs)))
-                                 ((null cs))
-                               (setf (aref nr (car cs)) (car vs))))
-                           (compute-generated-columns ctbl nr db params)
-                           (push r after-del)
-                           (push nr changed)
-                           (push nr newrows)
-                           (push (cons r nr) cpairs)))
-                        (t
+                 ;; Defer NO ACTION until the entire cascade finishes.
+                 (push (list ctbl fkspec cidxs ptable pcols pcolls affected-ht)
+                       (cdr *fk-cascade-state*))))))
+          ;; Phase 2a: apply mutations to ALL sibling child tables before recursing.
+          (dolist (ctbl plan-order)
+            (let* ((plan (gethash ctbl ctbl-plans))
+                   (orig-rows (first plan))
+                   (deleted-ht (second plan))
+                   (patch-ht (third plan))
+                   (has-del (> (hash-table-count deleted-ht) 0))
+                   (has-patch (> (hash-table-count patch-ht) 0)))
+              (when (or has-del has-patch)
+                (let ((ctname (asql-table-name ctbl))
+                      (after-del nil)
+                      (newrows nil)
+                      (cpairs nil)
+                      (idx 0))
+                  (dolist (r orig-rows)
+                    (cond
+                      ((gethash idx deleted-ht)
+                       nil)
+                      ((gethash idx patch-ht)
+                       (let ((nr (vec-copy r)))
+                         (dolist (patch (nreverse (gethash idx patch-ht)))
+                           (do ((cs (car patch) (cdr cs))
+                                (vs (cdr patch) (cdr vs)))
+                               ((null cs))
+                             (setf (aref nr (car cs)) (car vs))))
+                         (compute-generated-columns ctbl nr db params)
                          (push r after-del)
-                         (push r newrows)))
-                      (incf idx))
-                    (setq after-del (nreverse after-del)
-                          newrows (nreverse newrows)
-                          changed (nreverse changed)
-                          cpairs (nreverse cpairs))
-                    (setf (asql-table-rows ctbl)
-                          (sort-without-rowid-row-list ctbl newrows))
-                    (clear-table-row-caches ctbl)
-                    (when (or has-del cpairs)
-                      (db-mark-dirty-structural db t))
-                    (db-mark-table-dirty db ctname)
-                    (push (list ctbl changed) modified-ctbls)
-                    (when has-del
-                      (let ((*fk-cascade-depth* (1+ *fk-cascade-depth*)))
-                        (fk-enforce-parent-change db ctname orig-rows after-del
-                                                  params :delete nil ctbl)))
-                    (when cpairs
-                      (let ((*fk-cascade-depth* (1+ *fk-cascade-depth*)))
-                        (fk-enforce-parent-change db ctname after-del newrows
-                                                  params :update cpairs ctbl)))))))
-            ;; Phase 3: validate surviving modified rows once all actions finish.
-            (dolist (mc (nreverse modified-ctbls))
-              (let* ((ctbl (first mc))
-                     (changed (second mc)))
-                (when changed
-                  (validate-row-set ctbl (asql-table-rows ctbl) changed db params)))))
-          ;; Phase 4: check deferred NO ACTION specs against post-action rows.
-          (dolist (na (nreverse deferred-no-action))
-            (let* ((ctbl (first na))
-                   (fkspec (second na))
-                   (cidxs (third na))
-                   (pcols (fourth na))
-                   (pcolls (fifth na))
-                   (affected-ht (sixth na)))
-              (when (some (lambda (r)
-                            (fk-row-removed-tuple-p r cidxs affected-ht pcolls))
-                          (asql-table-rows ctbl))
-                (if (or (asql-db-defer-fk-all db)
-                        (and (fifth fkspec) (sixth fkspec)))
-                    (setf (asql-db-deferred-fk-pending db) t)
-                    (error 'sql-runtime-error :code "23503"
-                           :message (%fk-format-violation ctbl cidxs ptable pcols))))))))))
+                         (push nr newrows)
+                         (push (cons r nr) cpairs)))
+                      (t
+                       (push r after-del)
+                       (push r newrows)))
+                    (incf idx))
+                  (setq after-del (nreverse after-del)
+                        newrows (nreverse newrows)
+                        cpairs (nreverse cpairs))
+                  (setf (asql-table-rows ctbl)
+                        (sort-without-rowid-row-list ctbl newrows))
+                  (clear-table-row-caches ctbl)
+                  (when (or has-del cpairs)
+                    (db-mark-dirty-structural db t))
+                  (db-mark-table-dirty db ctname)
+                  (pushnew ctbl (car *fk-cascade-state*) :test #'eq)
+                  (when has-del
+                    (push (list :delete ctname orig-rows after-del nil ctbl)
+                          pending-recursions))
+                  (when cpairs
+                    (push (list :update ctname after-del newrows cpairs ctbl)
+                          pending-recursions))))))
+          ;; Phase 2b: recurse on all queued delete/update transitions.
+          (dolist (rec (nreverse pending-recursions))
+            (let ((*fk-cascade-depth* (1+ *fk-cascade-depth*)))
+              (fk-enforce-parent-change db (second rec) (third rec) (fourth rec)
+                                        params (first rec) (fifth rec) (sixth rec))))))
+      (when outer-p
+        ;; Phase 3: validate surviving rows of every modified child table.
+        (dolist (ctbl (nreverse (car *fk-cascade-state*)))
+          (let ((rows (asql-table-rows ctbl)))
+            (when rows
+              (validate-row-set ctbl rows rows db params))))
+        ;; Phase 4: check all deferred NO ACTION specs against final post-cascade rows.
+        (dolist (na (nreverse (cdr *fk-cascade-state*)))
+          (let* ((ctbl (first na))
+                 (fkspec (second na))
+                 (cidxs (third na))
+                 (ptbl-name (fourth na))
+                 (pcols (fifth na))
+                 (pcolls (sixth na))
+                 (affected-ht (seventh na)))
+            (when (some (lambda (r)
+                          (fk-row-removed-tuple-p r cidxs affected-ht pcolls))
+                        (asql-table-rows ctbl))
+              (if (or (asql-db-defer-fk-all db)
+                      (and (fifth fkspec) (sixth fkspec)))
+                  (setf (asql-db-deferred-fk-pending db) t)
+                  (error 'sql-runtime-error :code "23503"
+                         :message (%fk-format-violation ctbl cidxs ptbl-name pcols)))))))))
   t)
 
 (defun exec-alter-add-column (db stmt)

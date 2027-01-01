@@ -464,6 +464,93 @@ class TestS72PgWire(unittest.TestCase):
         finally:
             c.close()
 
+    def test_astra_r2_diamond_cascade_and_cross_frame_no_action(self) -> None:
+        c = self._client()
+        try:
+            # Diamond #1: P -> A -> B (DELETE CASCADE) plus P -> B (SET NULL).
+            # Deleting P(1) must NOT let B's pre-recursion snapshot resurrect B.
+            _, _, err = _q(c, "CREATE TEMP TABLE dp (id INT PRIMARY KEY)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "CREATE TEMP TABLE da (id INT PRIMARY KEY, pid INT REFERENCES dp(id) ON DELETE CASCADE)")
+            self.assertIsNone(err)
+            _, _, err = _q(
+                c,
+                "CREATE TEMP TABLE db ("
+                "id INT PRIMARY KEY, "
+                "aid INT REFERENCES da(id) ON DELETE CASCADE, "
+                "pid INT REFERENCES dp(id) ON DELETE SET NULL)",
+            )
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO dp VALUES (1)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO da VALUES (1, 1)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO db VALUES (1, 1, 1)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "DELETE FROM dp WHERE id = 1")
+            self.assertIsNone(err)
+            for tbl in ("dp", "da", "db"):
+                _, rows, err = _q(c, f"SELECT id FROM {tbl}")
+                self.assertIsNone(err)
+                self.assertEqual(rows, [], f"{tbl} should be empty after diamond cascade")
+
+            # Diamond #2: P -> A and P -> B CASCADE, with C -> A NO ACTION and C -> B CASCADE.
+            # Deleting P(1) must succeed because B's cascade removes C.
+            _, _, err = _q(c, "CREATE TEMP TABLE xp (id INT PRIMARY KEY)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "CREATE TEMP TABLE xa (id INT PRIMARY KEY, pid INT REFERENCES xp(id) ON DELETE CASCADE)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "CREATE TEMP TABLE xb (id INT PRIMARY KEY, pid INT REFERENCES xp(id) ON DELETE CASCADE)")
+            self.assertIsNone(err)
+            _, _, err = _q(
+                c,
+                "CREATE TEMP TABLE xc ("
+                "id INT PRIMARY KEY, "
+                "aid INT REFERENCES xa(id) ON DELETE NO ACTION, "
+                "bid INT REFERENCES xb(id) ON DELETE CASCADE)",
+            )
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO xp VALUES (1)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO xa VALUES (1, 1)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO xb VALUES (1, 1)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO xc VALUES (1, 1, 1)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "DELETE FROM xp WHERE id = 1")
+            self.assertIsNone(err)
+            for tbl in ("xp", "xa", "xb", "xc"):
+                _, rows, err = _q(c, f"SELECT id FROM {tbl}")
+                self.assertIsNone(err)
+                self.assertEqual(rows, [], f"{tbl} should be empty after cross-frame NO ACTION + CASCADE")
+
+            # Negative control: C -> A NO ACTION and C -> B SET NULL must still fail 23503 and roll back.
+            _, _, err = _q(
+                c,
+                "CREATE TEMP TABLE xc_fail ("
+                "id INT PRIMARY KEY, "
+                "aid INT REFERENCES xa(id) ON DELETE NO ACTION, "
+                "bid INT REFERENCES xb(id) ON DELETE SET NULL)",
+            )
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO xp VALUES (2)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO xa VALUES (2, 2)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO xb VALUES (2, 2)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO xc_fail VALUES (2, 2, 2)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "DELETE FROM xp WHERE id = 2")
+            self.assertEqual(err, "23503")
+            for tbl in ("xp", "xa", "xb", "xc_fail"):
+                _, rows, err = _q(c, f"SELECT id FROM {tbl}")
+                self.assertIsNone(err)
+                self.assertEqual(rows, [["2"]], f"{tbl} should be rolled back on 23503")
+        finally:
+            c.close()
+
 
 if __name__ == "__main__":
     unittest.main()
