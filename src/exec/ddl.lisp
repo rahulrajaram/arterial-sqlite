@@ -40,9 +40,12 @@
                    :message (format nil "duplicate column name: ~A" cn)))
           (setf (gethash cn seen) t)
           ;; STRICT: every column must declare one of the six legal datatypes
+          ;; (in PG dialect mode, also accept PG declared type names).
           (when strict
             (let ((raw (if (asql.sql::col-def-type-given cd) (col-def-type cd) "")))
-              (unless (member (string-upcase raw) *strict-types* :test #'string=)
+              (unless (if (postgres-dialect-p)
+                          (pg-allowed-type-p raw)
+                          (member (string-upcase raw) *strict-types* :test #'string=))
                 (error 'sql-runtime-error :code "42000"
                        :message (format nil "unknown datatype for ~A.~A: ~S"
                                         name cn raw)))))
