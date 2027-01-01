@@ -1459,10 +1459,33 @@ frame-bound offset expressions before SPEC is stored or inlined."
       (when sb (check-expr (window-bound-expr sb)))
       (when eb (check-expr (window-bound-expr eb))))))
 
+(defun %resolve-window-refs-in-expr (e resolved)
+  "Inline named window references in expression E against RESOLVED."
+  (when e
+    (walk-expr
+     (lambda (x)
+       (when (and (func-expr-p x) (func-expr-over x))
+         (let* ((spec (func-expr-over x))
+                (base-name (window-spec-base-name spec)))
+           (when base-name
+             (let ((pair (assoc base-name resolved :test #'string-equal)))
+               (unless pair
+                 (error 'sql-runtime-error :code "42704"
+                        :message (format nil "no such window: ~A" base-name)))
+               (setf (func-expr-over x)
+                     (merge-window-spec spec (cdr pair) base-name)))))))
+     e)))
+
+(defun resolve-window-refs-in-order-by (order-by resolved)
+  "Inline named window references in ORDER-BY items against RESOLVED."
+  (dolist (oi order-by)
+    (%resolve-window-refs-in-expr (order-item-expr oi) resolved)))
+
 (defun resolve-named-windows (columns windows)
   "Resolve every named window definition in WINDOWS (validating duplicates,
 nested window calls, circular/forward/unknown references, and override
-conflicts) and inline every named window reference in COLUMNS' expressions."
+conflicts), inline every named window reference in COLUMNS' expressions, and
+return the resolved (name . window-spec) alist."
   (let ((all-names (mapcar #'car windows))
         (resolved nil))
     (dolist (entry windows)
@@ -1501,21 +1524,8 @@ conflicts) and inline every named window reference in COLUMNS' expressions."
                                 :paren-p nil))
                     resolved)))))
     (dolist (it columns)
-      (let ((e (select-item-expr it)))
-        (when e
-          (walk-expr
-           (lambda (x)
-             (when (and (func-expr-p x) (func-expr-over x))
-               (let* ((spec (func-expr-over x))
-                      (base-name (window-spec-base-name spec)))
-                 (when base-name
-                   (let ((pair (assoc base-name resolved :test #'string-equal)))
-                     (unless pair
-                       (error 'sql-runtime-error :code "42704"
-                              :message (format nil "no such window: ~A" base-name)))
-                     (setf (func-expr-over x)
-                           (merge-window-spec spec (cdr pair) base-name)))))))
-           e))))))
+      (%resolve-window-refs-in-expr (select-item-expr it) resolved))
+    resolved))
 
 (defun parse-func-call (name)
   (expect-punct "(")
@@ -1662,7 +1672,9 @@ conflicts) and inline every named window reference in COLUMNS' expressions."
          (alias (parse-opt-alias)))
     ;; SQLite names an unnamed filtered aggregate (and an unnamed window call)
     ;; after the full text of the expression, FILTER/OVER clause included.
-    (when (and (null alias) (func-expr-p expr)
+    ;; PostgreSQL uses the lowercase function name instead.
+    (when (and (not (postgres-dialect-p))
+               (null alias) (func-expr-p expr)
                (or (func-expr-filter expr) (func-expr-over expr)))
       (setq alias (token-span-text start)))
     (make-select-item :expr expr :alias alias)))
@@ -1730,7 +1742,7 @@ conflicts) and inline every named window reference in COLUMNS' expressions."
                (window-clause-start-p))
       (setq windows (parse-window-clause)))
     (when (or windows *saw-named-window-ref*)
-      (resolve-named-windows columns windows))
+      (setq windows (resolve-named-windows columns windows)))
     (make-stmt-select :distinct distinct :distinct-on distinct-on
                       :columns columns :from from :where where
                       :group-by group-by :having having :windows windows)))
@@ -1745,7 +1757,8 @@ the whole query."
              (eq (svref *tvals* *tpos*) *kw-with*))
     (return-from parse-select (parse-with)))
   (let ((left (parse-select-core))
-        (order-by nil) (limit nil) (offset nil))
+        (order-by nil) (limit nil) (offset nil)
+        (saw-ob-win-ref nil))
     (do ()
         ((not (setop-word-now-p)))
       (let* ((word (svref *tvals* *tpos*))
@@ -1770,7 +1783,9 @@ the whole query."
                             (t "OFFSET")))))
       (when (accept-kw *kw-order*)
         (expect-kw *kw-by*)
-        (setq order-by (parse-order-list)))
+        (let ((*saw-named-window-ref* nil))
+          (setq order-by (parse-order-list)
+                saw-ob-win-ref *saw-named-window-ref*)))
       (do ()
           ((not (and (eq (svref *tkinds* *tpos*) :ident)
                      (let ((v (svref *tvals* *tpos*)))
@@ -1795,6 +1810,8 @@ the whole query."
        (setf (stmt-select-order-by left) order-by
              (stmt-select-limit left) limit
              (stmt-select-offset left) offset)
+       (when (and order-by (or (stmt-select-windows left) saw-ob-win-ref))
+         (resolve-window-refs-in-order-by order-by (stmt-select-windows left)))
        left))))
 
 ;;;; ---------------------------------------------------------------------------

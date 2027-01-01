@@ -47,7 +47,8 @@
           (t nil))))
 
 (defun collect-window-nodes (stmt)
-  "The distinct window call nodes of STMT's select list, in order of appearance."
+  "The distinct window call nodes of STMT's select list (and ORDER BY in
+PostgreSQL mode), in order of appearance."
   (let ((acc nil))
     (dolist (it (stmt-select-columns stmt))
       (let ((e (select-item-expr it)))
@@ -56,6 +57,14 @@
                        (when (window-func-node-p x)
                          (pushnew x acc :test #'eq)))
                      e))))
+    (when (postgres-dialect-p)
+      (dolist (oi (stmt-select-order-by stmt))
+        (let ((e (order-item-expr oi)))
+          (when e
+            (walk-expr (lambda (x)
+                         (when (window-func-node-p x)
+                           (pushnew x acc :test #'eq)))
+                       e)))))
     (nreverse acc)))
 
 (defun window-agg-arity-ok-p (node)
@@ -93,8 +102,108 @@ with the argument count it was written with."
                 :message (format nil "~A() may not be used as a window function"
                                  nm))))))
 
-(defun window-validate-frame (node)
-  "Static frame checks SQLite reports before any row is scanned."
+(defun pg-range-type-oid-and-name (type-name)
+  "Map a declared or cast SQL type string to (values OID PG-DISPLAY-NAME) for
+PostgreSQL RANGE offset validation, or (values NIL NIL) when unknown."
+  (when (and (stringp type-name) (> (length type-name) 0))
+    (let* ((lc (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) type-name)))
+           (paren (position #\( lc))
+           (base (if paren
+                     (string-trim '(#\Space #\Tab #\Newline #\Return) (subseq lc 0 paren))
+                     lc)))
+      (cond
+        ((member base '("bool" "boolean") :test #'string=) (values 16 "boolean"))
+        ((member base '("blob" "bytea") :test #'string=) (values 17 "bytea"))
+        ((member base '("bigint" "int8") :test #'string=) (values 20 "bigint"))
+        ((member base '("smallint" "int2") :test #'string=) (values 21 "smallint"))
+        ((member base '("int" "integer" "int4" "serial") :test #'string=) (values 23 "integer"))
+        ((member base '("text" "clob") :test #'string=) (values 25 "text"))
+        ((member base '("real" "float4") :test #'string=) (values 700 "real"))
+        ((member base '("double" "double precision" "float8" "float") :test #'string=)
+         (values 701 "double precision"))
+        ((member base '("char" "character" "bpchar") :test #'string=) (values 1042 "character"))
+        ((member base '("varchar" "character varying") :test #'string=)
+         (values 1043 "character varying"))
+        ((string= base "date") (values 1082 "date"))
+        ((member base '("time" "time without time zone") :test #'string=)
+         (values 1083 "time without time zone"))
+        ((member base '("timestamp" "datetime" "timestamp without time zone") :test #'string=)
+         (values 1114 "timestamp without time zone"))
+        ((member base '("timestamptz" "timestamp with time zone") :test #'string=)
+         (values 1184 "timestamp with time zone"))
+        ((string= base "interval") (values 1186 "interval"))
+        ((member base '("timetz" "time with time zone") :test #'string=)
+         (values 1266 "time with time zone"))
+        ((member base '("numeric" "decimal") :test #'string=) (values 1700 "numeric"))
+        (t (values nil nil))))))
+
+(defun pg-expr-range-static-type (e db groups)
+  "Infer (values OID PG-DISPLAY-NAME) for expression E when unambiguous in
+PostgreSQL.  Untyped string literals and NULL return (values NIL NIL)."
+  (cond
+    ((null e) (values nil nil))
+    ((cast-expr-p e) (pg-range-type-oid-and-name (cast-expr-type e)))
+    ((and (unary-expr-p e) (eq (unary-expr-op e) :neg))
+     (pg-expr-range-static-type (unary-expr-arg e) db groups))
+    ((col-expr-p e)
+     (when (and db groups)
+       (multiple-value-bind (ci ok)
+           (%resolve-colinfo-scoped db (col-expr-table e) (col-expr-name e) groups nil)
+         (when (and ok ci (colinfo-type ci))
+           (pg-range-type-oid-and-name (colinfo-type ci))))))
+    ((lit-expr-p e)
+     (let ((v (lit-expr-value e)))
+       (cond
+         ((lit-expr-bool-p e) (values 16 "boolean"))
+         ((integerp v)
+          (if (and (>= v -2147483648) (<= v 2147483647))
+              (values 23 "integer")
+              (values 20 "bigint")))
+         ((floatp v) (values 1700 "numeric"))
+         (t (values nil nil)))))
+    (t (values nil nil))))
+
+(defun pg-range-offset-supported-p (col-oid off-oid)
+  "Return T when PostgreSQL supports RANGE offset PRECEDING/FOLLOWING for
+COL-OID and OFF-OID, :no-offsets when COL-OID never supports RANGE offsets, or
+NIL when the pair is unsupported."
+  (cond
+    ((member col-oid '(16 17 25 1042 1043)) :no-offsets)
+    ((null off-oid) t)
+    ((member col-oid '(20 21 23))
+     (not (null (member off-oid '(20 21 23)))))
+    ((eql col-oid 1700)
+     (not (null (member off-oid '(20 21 23 1700)))))
+    ((member col-oid '(700 701))
+     (not (null (member off-oid '(20 21 23 700 701 1700)))))
+    ((member col-oid '(1082 1083 1114 1184 1186 1266))
+     (eql off-oid 1186))
+    (t t)))
+
+(defun window-validate-range-offset-types (spec db groups)
+  "Validate PostgreSQL RANGE PRECEDING/FOLLOWING column/offset type compatibility."
+  (when (and (postgres-dialect-p)
+             (= (length (window-spec-order-by spec)) 1))
+    (let ((ord-expr (order-item-expr (first (window-spec-order-by spec)))))
+      (multiple-value-bind (col-oid col-name)
+          (pg-expr-range-static-type ord-expr db groups)
+        (when col-oid
+          (when (eq (pg-range-offset-supported-p col-oid nil) :no-offsets)
+            (error 'sql-runtime-error :code "0A000"
+                   :message (format nil "RANGE with offset PRECEDING/FOLLOWING is not supported for column type ~A"
+                                    col-name)))
+          (dolist (b (list (window-spec-start spec) (window-spec-end spec)))
+            (when (and b (member (window-bound-kind b) '(:preceding :following)))
+              (multiple-value-bind (off-oid off-name)
+                  (pg-expr-range-static-type (window-bound-expr b) db groups)
+                (when (and off-oid (not (pg-range-offset-supported-p col-oid off-oid)))
+                  (error 'sql-runtime-error :code "0A000"
+                         :message (format nil "RANGE with offset PRECEDING/FOLLOWING is not supported for column type ~A and offset type ~A"
+                                          col-name off-name)))))))))))
+
+(defun window-validate-frame (node &optional db groups)
+  "Static frame checks SQLite (and PostgreSQL dialect rules) report before any
+row is scanned."
   (let* ((spec (func-expr-over node))
          (kind (window-spec-frame-kind spec))
          (skind (let ((b (window-spec-start spec)))
@@ -118,8 +227,12 @@ with the argument count it was written with."
                 (and (eq skind :current-row) (eq ekind :preceding))
                 (and (eq skind :following) (eq ekind :preceding)))
         (error 'sql-runtime-error :code "42803"
-               :message "unsupported frame specification")))
+               :message "unsupported frame specification"))
+      (window-validate-range-offset-types spec db groups))
     (when (eq kind :groups)
+      (when (and (postgres-dialect-p) (null (window-spec-order-by spec)))
+        (error 'sql-runtime-error :code "42P20"
+               :message "GROUPS mode requires an ORDER BY clause"))
       (when (or (and (eq skind :following) (eq ekind :current-row))
                 (and (eq skind :current-row) (eq ekind :preceding))
                 (and (eq skind :following) (eq ekind :preceding)))
@@ -127,7 +240,7 @@ with the argument count it was written with."
                :message "unsupported frame specification")))
     nil))
 
-(defun window-validate-node (node)
+(defun window-validate-node (node &optional db groups)
   "Static validation of window call NODE.  Returns its evaluation kind."
   (let ((nm (string-downcase (func-expr-name node)))
         (kind (window-node-kind node)))
@@ -154,18 +267,20 @@ with the argument count it was written with."
        (let ((n (length (func-expr-args node))))
          (unless (and (>= n 1) (<= n 3)) (wrong-arg-count nm))))
       (t nil))
-    (window-validate-frame node)
+    (window-validate-frame node db groups)
     kind))
 
 (defun validate-window-usage (stmt)
   "Validate every window call of STMT and refuse window calls in the clauses
-that SQLite forbids them in.  Returns the select list's window call nodes."
+that forbid them.  Returns the select list's (and in PostgreSQL mode, ORDER
+BY's) window call nodes."
   (let ((wins (collect-window-nodes stmt)))
     (window-check-misuse (stmt-select-where stmt))
     (dolist (e (stmt-select-group-by stmt)) (window-check-misuse e))
     (window-check-misuse (stmt-select-having stmt))
-    (dolist (oi (stmt-select-order-by stmt))
-      (window-check-misuse (order-item-expr oi)))
+    (unless (postgres-dialect-p)
+      (dolist (oi (stmt-select-order-by stmt))
+        (window-check-misuse (order-item-expr oi))))
     (window-check-misuse (stmt-select-limit stmt))
     (window-check-misuse (stmt-select-offset stmt))
     (window-check-from (stmt-select-from stmt))
@@ -1080,7 +1195,7 @@ rows in that peer group; otherwise (ROWS frame) emits after each row."
 
 (defun compute-one-window (node ecv db params &optional groups)
   "The per-row values of window call NODE, as a vector indexed by row index."
-  (let* ((kind (window-validate-node node))
+  (let* ((kind (window-validate-node node db groups))
          (spec (func-expr-over node))
          (partition (window-spec-partition spec))
          (cpartition (when (and groups partition)
@@ -1235,18 +1350,20 @@ contributes NULL instead of raising a spurious misuse error."
                          :agg (ectx-agg ec))
               recs)))))
 
-(defun project-records-with-windows (ecs win-cols proj ncols &optional cproj)
+(defun project-records-with-windows (ecs win-cols proj ncols &optional cproj track-row-idx)
   "Project ECS using precomputed WIN-COLS ((NODE . VALS-VEC) ...) while
 reusing a single EQ hash table across all rows instead of allocating one per row.
 When CPROJ (a vector of compiled projection expressions) is supplied, evaluates
-from CPROJ instead of raw PROJ AST nodes."
+from CPROJ instead of raw PROJ AST nodes.  When TRACK-ROW-IDX is true, returns
+a second value mapping each emitted OROW (by EQ) to its row index in WIN-COLS."
   (if (null win-cols)
-      (project-records ecs proj ncols)
+      (values (project-records ecs proj ncols) nil)
       (let ((win-ht (make-hash-table :test 'eq))
+            (row-idx-ht (when track-row-idx (make-hash-table :test 'eq)))
             (recs nil)
             (ri 0))
         (if cproj
-            (dolist (ec ecs (nreverse recs))
+            (dolist (ec ecs (values (nreverse recs) row-idx-ht))
               (dolist (pair win-cols)
                 (setf (gethash (car pair) win-ht) (aref (cdr pair) ri)))
               (setf (ectx-win ec) win-ht)
@@ -1254,12 +1371,13 @@ from CPROJ instead of raw PROJ AST nodes."
                 (do ((i 0 (1+ i)))
                     ((>= i ncols))
                   (setf (aref vals i) (eval-expr (aref cproj i) ec)))
-                (push (make-orow :values vals :base-frame (ectx-frame ec)
-                                 :agg (ectx-agg ec))
-                      recs))
+                (let ((rec (make-orow :values vals :base-frame (ectx-frame ec)
+                                      :agg (ectx-agg ec))))
+                  (when row-idx-ht (setf (gethash rec row-idx-ht) ri))
+                  (push rec recs)))
               (setf (ectx-win ec) nil)
               (incf ri))
-            (dolist (ec ecs (nreverse recs))
+            (dolist (ec ecs (values (nreverse recs) row-idx-ht))
               (dolist (pair win-cols)
                 (setf (gethash (car pair) win-ht) (aref (cdr pair) ri)))
               (setf (ectx-win ec) win-ht)
@@ -1268,11 +1386,47 @@ from CPROJ instead of raw PROJ AST nodes."
                 (dolist (p proj)
                   (setf (aref vals i) (eval-expr (car p) ec))
                   (incf i))
-                (push (make-orow :values vals :base-frame (ectx-frame ec)
-                                 :agg (ectx-agg ec))
-                      recs))
+                (let ((rec (make-orow :values vals :base-frame (ectx-frame ec)
+                                      :agg (ectx-agg ec))))
+                  (when row-idx-ht (setf (gethash rec row-idx-ht) ri))
+                  (push rec recs)))
               (setf (ectx-win ec) nil)
               (incf ri))))))
+
+(defun order-by-has-window-p (order-by)
+  "True when any ORDER BY item expression contains a window function call."
+  (some (lambda (oi) (expr-has-window-p (order-item-expr oi))) order-by))
+
+(defun sort-records-with-windows (records win-cols row-idx-ht outnames order-items
+                                  db params outers &optional groups)
+  "Sort RECORDS by ORDER-ITEMS while attaching each row's precomputed window
+values from WIN-COLS (indexed via ROW-IDX-HT) to the evaluation context."
+  (let ((pairs nil)
+        (win-ht (make-hash-table :test 'eq))
+        (colls (mapcar (lambda (oi) (expr-collation-name (order-item-expr oi) db groups))
+                       order-items)))
+    (dolist (r records)
+      (let ((ri (gethash r row-idx-ht)))
+        (when ri
+          (dolist (pair win-cols)
+            (setf (gethash (car pair) win-ht) (aref (cdr pair) ri))))
+        (let* ((outgroup (make-colgroup :alias nil :names outnames :values (orow-values r)))
+               (frame (make-rowframe :groups (list outgroup)))
+               (baseframe (orow-base-frame r))
+               (ec (make-ectx :frame frame
+                              :outers (if baseframe (cons baseframe outers) outers)
+                              :db db :params params
+                              :agg (orow-agg r)
+                              :win (when ri win-ht)))
+               (keys (mapcar (lambda (oi)
+                               (let* ((e (order-item-expr oi))
+                                      (pos (order-positional-index e outnames)))
+                                 (if pos (aref (orow-values r) pos) (eval-expr e ec))))
+                             order-items)))
+          (push (cons r keys) pairs))))
+    (let ((out nil))
+      (dolist (p (sort-pairs-by-keys (nreverse pairs) order-items colls) (nreverse out))
+        (push (car p) out)))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Bounded Top-K per-partition ROW_NUMBER() pushdown
