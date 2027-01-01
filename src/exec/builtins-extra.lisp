@@ -449,6 +449,95 @@
                (sql-int64-or-real
                 (truncate (float y 1.0d0) (float x 1.0d0))))))))))
 
+;;; --- PostgreSQL 17.12 scalar helpers (gated on postgres-dialect-p) ---------
+
+(defun %extra-pg-cbrt (args)
+  (require-exact-args "cbrt" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-cbrt +sql-null+))
+    (let ((sk (pg-special-float-kind v)))
+      (when sk (return-from %extra-pg-cbrt (pg-special-float-string sk))))
+    (let ((num (math-coerced-number v)))
+      (when (null num)
+        (error 'sql-runtime-error :code "22P02"
+               :message (format nil "invalid input syntax for type double precision: ~S" v)))
+      (let ((d (float num 1.0d0)))
+        (cond
+          ((= d 0.0d0)
+           ;; Preserve IEEE-754 negative zero (-0.0d0) instead of collapsing via pg-maybe-int.
+           (if (= (logand (ash (double-to-u64-bits d) -63) 1) 1)
+               d
+               (pg-maybe-int 0.0d0)))
+          (t
+           (let* ((mag (abs d))
+                  (r (if (and (integerp num) (<= (abs num) 9007199254740992))
+                         (let* ((approx (round (expt mag (/ 1.0d0 3.0d0))))
+                                (cube (* approx approx approx)))
+                           (if (= cube (abs num))
+                               (float approx 1.0d0)
+                               (expt mag (/ 1.0d0 3.0d0))))
+                         (expt mag (/ 1.0d0 3.0d0)))))
+             (pg-maybe-int (if (> d 0.0d0) r (- r))))))))))
+
+(defun %extra-pg-factorial (args)
+  (require-exact-args "factorial" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-factorial +sql-null+))
+    (unless (integerp v)
+      (error 'sql-runtime-error :code "42883"
+             :message "function factorial expects an integer argument"))
+    (when (< v 0)
+      (error 'sql-runtime-error :code "22003"
+             :message "factorial of a negative number is undefined"))
+    (when (> v 32177)
+      (error 'sql-runtime-error :code "22003"
+             :message "value out of range: overflow"))
+    (let ((acc 1))
+      (loop for i from 2 to v do (setq acc (* acc i)))
+      acc)))
+
+(defun %extra-pg-gcd-lcm (name args is-lcm)
+  (require-exact-args name args 2)
+  (let ((a (first args))
+        (b (second args)))
+    (when (or (sql-null-p a) (sql-null-p b))
+      (return-from %extra-pg-gcd-lcm +sql-null+))
+    (unless (and (integerp a) (integerp b))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function ~A expects integer arguments" name)))
+    (let ((res (abs (if is-lcm (lcm a b) (gcd a b)))))
+      (when (> res 9223372036854775807)
+        (error 'sql-runtime-error :code "22003"
+               :message "bigint out of range"))
+      res)))
+
+(defun %extra-pg-quote-literal (v)
+  (let* ((s (sql-to-text v))
+         (has-bs (find #\\ s :test #'char=)))
+    (with-output-to-string (out)
+      (when has-bs (write-char #\E out))
+      (write-char #\' out)
+      (dotimes (i (length s))
+        (let ((ch (char s i)))
+          (cond
+            ((char= ch #\') (write-string "''" out))
+            ((and has-bs (char= ch #\\)) (write-string "\\\\" out))
+            (t (write-char ch out)))))
+      (write-char #\' out))))
+
+(defun %extra-pg-to-hex (args)
+  (require-exact-args "to_hex" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-to-hex +sql-null+))
+    (unless (integerp v)
+      (error 'sql-runtime-error :code "42883"
+             :message "function to_hex expects an integer argument"))
+    (let ((u (cond
+               ((>= v 0) v)
+               ((>= v -2147483648) (logand v #xFFFFFFFF))
+               (t (logand v #xFFFFFFFFFFFFFFFF)))))
+      (string-downcase (format nil "~X" u)))))
+
 (defun extra-scalar-func (name args)
   "Handle extended SQLite 3.53.1 scalar functions. Returns (values VALUE T) when
 handled, (values NIL NIL) otherwise."
@@ -584,4 +673,23 @@ handled, (values NIL NIL) otherwise."
      (values (%extra-unistr args) t))
     ((string= name "unistr_quote")
      (values (%extra-unistr-quote args) t))
+    ;; PostgreSQL 17.12 scalar helpers (PG dialect only)
+    ((and (postgres-dialect-p) (string= name "cbrt"))
+     (values (%extra-pg-cbrt args) t))
+    ((and (postgres-dialect-p) (string= name "factorial"))
+     (values (%extra-pg-factorial args) t))
+    ((and (postgres-dialect-p) (string= name "gcd"))
+     (values (%extra-pg-gcd-lcm name args nil) t))
+    ((and (postgres-dialect-p) (string= name "lcm"))
+     (values (%extra-pg-gcd-lcm name args t) t))
+    ((and (postgres-dialect-p) (string= name "quote_literal"))
+     (require-exact-args name args 1)
+     (let ((v (first args)))
+       (values (if (sql-null-p v) +sql-null+ (%extra-pg-quote-literal v)) t)))
+    ((and (postgres-dialect-p) (string= name "quote_nullable"))
+     (require-exact-args name args 1)
+     (let ((v (first args)))
+       (values (if (sql-null-p v) "NULL" (%extra-pg-quote-literal v)) t)))
+    ((and (postgres-dialect-p) (string= name "to_hex"))
+     (values (%extra-pg-to-hex args) t))
     (t (values nil nil))))

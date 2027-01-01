@@ -49,6 +49,10 @@
     "string_agg" "json_group_array" "json_group_object"
     "jsonb_group_array" "jsonb_group_object"
     "bool_and" "every" "bool_or"
+    "var_pop" "var_samp" "variance"
+    "stddev_pop" "stddev_samp" "stddev"
+    "any_value"
+    "bit_and" "bit_or" "bit_xor"
     "median" "percentile" "percentile_cont" "percentile_disc"))
 
 (defun aggregate-name-p (name)

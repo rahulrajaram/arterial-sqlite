@@ -1013,6 +1013,35 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
     ((and (postgres-dialect-p) (string= name "random"))
      (require-exact-args name args 0)
      (/ (float (random (ash 1 53)) 1.0d0) (float (ash 1 53) 1.0d0)))
+    ((and (postgres-dialect-p) (string= name "__asql_gs_step"))
+     (let ((sv (first args))
+           (ev (second args))
+           (stv (third args)))
+       (cond ((or (sql-null-p sv) (sql-null-p ev) (sql-null-p stv))
+              +sql-null+)
+             ((not (integerp stv))
+              (error 'sql-runtime-error :code "22P02"
+                     :message (format nil "invalid input syntax for type bigint: ~S" stv)))
+             ((zerop stv)
+              (error 'sql-runtime-error :code "22023"
+                     :message "step size cannot equal zero"))
+             (t stv))))
+    ((and (postgres-dialect-p) (string= name "__asql_gs_in_range"))
+     (let ((sv (first args))
+           (ev (second args))
+           (stv (third args)))
+       (if (and (integerp sv) (integerp ev) (integerp stv) (not (zerop stv))
+                (if (> stv 0) (<= sv ev) (>= sv ev)))
+           1
+           0)))
+    ((and (postgres-dialect-p) (string= name "__asql_gs_can_step"))
+     (let ((v (first args))
+           (ev (second args))
+           (stv (third args)))
+       (if (and (integerp v) (integerp ev) (integerp stv) (not (zerop stv))
+                (if (> stv 0) (<= (+ v stv) ev) (>= (+ v stv) ev)))
+           1
+           0)))
     ((string= name "abs")
      (let ((v (first args)))
        (if (sql-null-p v)
@@ -4034,9 +4063,92 @@ typcategory typlen typbyval typelem typarray).")
   '("schemata" "tables" "columns" "views")
   "Virtual tables this build serves under the information_schema schema.")
 
+(defparameter *pg-gs-prefix* "__asql_gs__")
+(defparameter *pg-gs-max-rows* 10000000
+  "Safety ceiling for eagerly materialized generate_series() row sets.")
+
+(defun %pg-gs-ascii-digits-p (s start)
+  (and (< start (length s))
+       (loop for i from start below (length s)
+             for ch = (char s i)
+             always (char<= #\0 ch #\9))))
+
+(defun %pg-gs-decode-token (tok)
+  "Strictly decode a generate_series encoded token.
+Returns (values decoded-value ok-p)."
+  (cond
+    ((string-equal tok "null")
+     (values :null t))
+    ((= (length tok) 0)
+     (values nil nil))
+    (t
+     (let* ((first (char tok 0))
+            (neg (or (char= first #\n) (char= first #\N)))
+            (start (if neg 1 0)))
+       (if (%pg-gs-ascii-digits-p tok start)
+           (let ((n (parse-integer tok :start start :junk-allowed nil)))
+             (values (if neg (- n) n) t))
+           (values nil nil))))))
+
+(defun %pg-gs-parse-encoded (name)
+  "Parse __asql_gs__<start>_<stop>_<step>.
+Returns (values start stop step ok-p)."
+  (if (and (postgres-dialect-p)
+           (stringp name)
+           (> (length name) (length *pg-gs-prefix*))
+           (string-equal name *pg-gs-prefix* :end1 (length *pg-gs-prefix*)))
+      (let* ((body (subseq name (length *pg-gs-prefix*)))
+             (p1 (position #\_ body))
+             (p2 (and p1 (position #\_ body :start (1+ p1))))
+             (p3 (and p2 (position #\_ body :start (1+ p2)))))
+        (if (and p1 p2 (not p3))
+            (multiple-value-bind (start ok1) (%pg-gs-decode-token (subseq body 0 p1))
+              (multiple-value-bind (stop ok2) (%pg-gs-decode-token (subseq body (1+ p1) p2))
+                (multiple-value-bind (step ok3) (%pg-gs-decode-token (subseq body (1+ p2)))
+                  (if (and ok1 ok2 ok3)
+                      (values start stop step t)
+                      (values nil nil nil nil)))))
+            (values nil nil nil nil)))
+      (values nil nil nil nil)))
+
+(defun %pg-gs-encoded-name-p (name)
+  (multiple-value-bind (start stop step ok) (%pg-gs-parse-encoded name)
+    (declare (ignore start stop step))
+    ok))
+
+(defun %pg-gs-rows-from-encoded (name)
+  "Decode __asql_gs__<start>_<stop>_<step> and return (values '(\"generate_series\") ROWS)."
+  (multiple-value-bind (start stop step ok) (%pg-gs-parse-encoded name)
+    (unless ok
+      (error 'sql-runtime-error :code "42P01"
+             :message (format nil "no such table: pg_catalog.~A" name)))
+    (cond
+      ((or (eq start :null) (eq stop :null) (eq step :null))
+       (values '("generate_series") nil))
+      ((zerop step)
+       (error 'sql-runtime-error :code "22023"
+              :message "step size cannot equal zero"))
+      (t
+       (let ((count (if (or (and (> step 0) (> start stop))
+                            (and (< step 0) (< start stop)))
+                        0
+                        (1+ (truncate (- stop start) step)))))
+         (when (> count *pg-gs-max-rows*)
+           (error 'sql-unsupported-error :code "0A000"
+                  :message (format nil "generate_series range exceeds materialization limit (~D rows)"
+                                   *pg-gs-max-rows*)))
+         (let ((rows nil)
+               (cur start))
+           (dotimes (_ count)
+             (declare (ignore _))
+             (push (vector cur) rows)
+             (incf cur step))
+           (values '("generate_series") (nreverse rows))))))))
+
 (defun pg-catalog-name-p (name)
   (and (stringp name)
-       (member (string-downcase name) *pg-catalog-table-names* :test #'string=)
+       (or (%pg-gs-encoded-name-p name)
+           (member (string-downcase name) *pg-catalog-table-names* :test #'string=))
        t))
 
 (defun pg-catalog-ref-p (schema name)
@@ -4276,6 +4388,8 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
        (values '("pnpubid" "pnnspid") nil))
       ((string= lc "pg_publication_rel")
        (values '("prpubid" "prrelid" "prqual" "prattrs") nil))
+      ((%pg-gs-encoded-name-p lc)
+       (%pg-gs-rows-from-encoded lc))
       ((string= lc "generate_series")
        (values '("generate_series") nil))
       ((string= lc "pg_database")

@@ -77,20 +77,32 @@
   '("string_agg" "json_group_object" "jsonb_group_object"
     "percentile" "percentile_cont" "percentile_disc"))
 
+(defparameter *extra-pg-agg-1-names*
+  '("var_pop" "var_samp" "variance"
+    "stddev_pop" "stddev_samp" "stddev"
+    "any_value"
+    "bit_and" "bit_or" "bit_xor"))
+
 (defun extra-agg-name-p (name)
-  "True when NAME (case-insensitive string) is one of the 9 extra aggregates."
+  "True when NAME (case-insensitive string) is one of the extra aggregates."
   (when (stringp name)
     (let ((nm (string-downcase name)))
       (or (and (member nm *extra-agg-1-names* :test #'string=) t)
-          (and (member nm *extra-agg-2-names* :test #'string=) t)))))
+          (and (member nm *extra-agg-2-names* :test #'string=) t)
+          (and (postgres-dialect-p)
+               (member nm *extra-pg-agg-1-names* :test #'string=)
+               t)))))
 
 (defun extra-agg-arity-p (name nargs)
-  "True when NAME (case-insensitive) accepts exactly NARGS arguments in SQLite 3.53.1."
+  "True when NAME (case-insensitive) accepts exactly NARGS arguments."
   (when (stringp name)
     (let ((nm (string-downcase name)))
       (cond
         ((member nm *extra-agg-1-names* :test #'string=) (= nargs 1))
         ((member nm *extra-agg-2-names* :test #'string=) (= nargs 2))
+        ((and (postgres-dialect-p)
+              (member nm *extra-pg-agg-1-names* :test #'string=))
+         (= nargs 1))
         (t nil)))))
 
 ;;; --- Shared JSON/JSONB value conversion & rendering ------------------------
@@ -337,6 +349,157 @@ a sorted vector of double-floats (or NIL when all rows were NULL)."
                  (error 'sql-unsupported-error :code "0A000"
                         :message (format nil "non-finite result in ~A()" fn-name)))))))))))
 
+;;; --- PostgreSQL 17.12 statistics, any_value, and bitwise aggregates --------
+
+(defun %agg-pg-stats (fn-name vals sample-p stddev-p)
+  "Compute PG 17.12 var_pop/var_samp/stddev_pop/stddev_samp using shifted two-pass.
+Returns NULL for 0 non-NULL rows; NULL for sample stats on 1 row; 0 for pop stats on
+1 finite row; 'NaN' for pop stats on 1 non-finite row or any stats on >=2 rows with
+any NaN/Infinity/-Infinity. Uses exact integer/rational arithmetic when all inputs
+are integers, and raises SQLSTATE 22003 on finite-input arithmetic overflow."
+  (let ((n 0)
+        (raw nil)
+        (all-int-p t)
+        (saw-special nil))
+    (dolist (v vals)
+      (unless (sql-null-p v)
+        (incf n)
+        (let ((sk (pg-special-float-kind v)))
+          (cond
+            (sk (setq saw-special t))
+            (saw-special nil)
+            ((integerp v)
+             (push v raw))
+            (t
+             (setq all-int-p nil)
+             (let ((x (cond
+                        ((floatp v)
+                         (let ((d (float v 1.0d0)))
+                           (if (finite-double-p d)
+                               d
+                               (progn (setq saw-special t) nil))))
+                        ((stringp v)
+                         (or (%agg-strict-parse-number-string v)
+                             (error 'sql-runtime-error :code "22P02"
+                                    :message (format nil "invalid input syntax for type double precision: ~S" v))))
+                        (t
+                         (error 'sql-runtime-error :code "42883"
+                                :message (format nil "function ~A(unknown) does not exist" fn-name))))))
+               (cond
+                 ((null x) nil)
+                 ((not (finite-double-p x)) (setq saw-special t))
+                 (t (push x raw)))))))))
+    (cond
+      ((= n 0) +sql-null+)
+      ((and sample-p (= n 1)) +sql-null+)
+      (saw-special "NaN")
+      ((= n 1) (pg-maybe-int 0.0d0))
+      (all-int-p
+       (let* ((denom (if sample-p (1- n) n))
+              (x0 (first raw))
+              (sum-dx 0))
+         (dolist (x raw)
+           (incf sum-dx (- x x0)))
+         (let ((mean-dx (/ sum-dx n))
+               (m2 0))
+           (dolist (x raw)
+             (let ((d (- (- x x0) mean-dx)))
+               (incf m2 (* d d))))
+           (let ((var-rat (/ m2 denom)))
+             (when (< var-rat 0) (setq var-rat 0))
+             (handler-case
+                 (let ((var-d (float var-rat 1.0d0)))
+                   (unless (finite-double-p var-d)
+                     (error 'sql-runtime-error :code "22003"
+                            :message "value out of range: overflow"))
+                   (if stddev-p
+                       (let ((sd (sqrt var-d)))
+                         (if (finite-double-p sd)
+                             (pg-maybe-int sd)
+                             (error 'sql-runtime-error :code "22003"
+                                    :message "value out of range: overflow")))
+                       (pg-maybe-int var-d)))
+               (sql-runtime-error (e) (error e))
+               (arithmetic-error ()
+                 (error 'sql-runtime-error :code "22003"
+                        :message "value out of range: overflow")))))))
+      (t
+       (let ((nf (float n 1.0d0))
+             (denom (float (if sample-p (1- n) n) 1.0d0))
+             (xs (mapcar (lambda (v)
+                           (if (integerp v)
+                               (handler-case
+                                   (let ((d (float v 1.0d0)))
+                                     (unless (finite-double-p d)
+                                       (error 'sql-runtime-error :code "22003"
+                                              :message "value out of range: overflow"))
+                                     d)
+                                 (sql-runtime-error (e) (error e))
+                                 (arithmetic-error ()
+                                   (error 'sql-runtime-error :code "22003"
+                                          :message "value out of range: overflow")))
+                               v))
+                         raw))
+             (x0 nil))
+         (setq x0 (first xs))
+         (handler-case
+             ;; Shift by x0 to avoid catastrophic cancellation on large offsets,
+             ;; then apply exact two-pass variance.
+             (let ((sum-dx 0.0d0))
+               (dolist (x xs)
+                 (incf sum-dx (- x x0)))
+               (unless (finite-double-p sum-dx)
+                 (error 'sql-runtime-error :code "22003"
+                        :message "value out of range: overflow"))
+               (let ((mean-dx (/ sum-dx nf))
+                     (m2 0.0d0))
+                 (dolist (x xs)
+                   (let ((d (- (- x x0) mean-dx)))
+                     (incf m2 (* d d))))
+                 (let ((var (/ m2 denom)))
+                   (cond
+                     ((not (finite-double-p var))
+                      (error 'sql-runtime-error :code "22003"
+                             :message "value out of range: overflow"))
+                     ((< var 0.0d0) (pg-maybe-int 0.0d0))
+                     (stddev-p
+                      (let ((sd (sqrt var)))
+                        (if (finite-double-p sd)
+                            (pg-maybe-int sd)
+                            (error 'sql-runtime-error :code "22003"
+                                   :message "value out of range: overflow"))))
+                     (t (pg-maybe-int var))))))
+           (sql-runtime-error (e) (error e))
+           (arithmetic-error ()
+             (error 'sql-runtime-error :code "22003"
+                    :message "value out of range: overflow"))))))))
+
+(defun %agg-any-value (vals)
+  "PG 17.12 any_value(x): return the first non-NULL value, or NULL if empty/all-NULL."
+  (dolist (v vals +sql-null+)
+    (unless (sql-null-p v)
+      (return-from %agg-any-value v))))
+
+(defun %agg-bit-op (fn-name vals op)
+  "PG 17.12 bit_and/bit_or/bit_xor over integer values.
+Skips NULLs; empty/all-NULL returns NULL."
+  (let ((acc nil))
+    (dolist (v vals (or acc +sql-null+))
+      (unless (sql-null-p v)
+        (let ((iv (cond
+                    ((integerp v) v)
+                    ((floatp v)
+                     (error 'sql-runtime-error :code "42883"
+                            :message (format nil "function ~A(double precision) does not exist" fn-name)))
+                    ((stringp v)
+                     (or (ignore-errors (parse-integer v :junk-allowed nil))
+                         (error 'sql-runtime-error :code "22P02"
+                                :message (format nil "invalid input syntax for type integer: ~S" v))))
+                    (t
+                     (error 'sql-runtime-error :code "42883"
+                            :message (format nil "function ~A(unknown) does not exist" fn-name))))))
+          (setq acc (if (null acc) iv (funcall op acc iv))))))))
+
 ;;; --- Public dispatchers ----------------------------------------------------
 
 (defun compute-extra-aggregate (name vals &optional (arg2 nil arg2-supplied-p))
@@ -383,6 +546,22 @@ ARG2 is either a single constant SQL value or a list of per-row SQL values."
       ((or (string= nm "json_group_object") (string= nm "jsonb_group_object"))
        (error 'sql-runtime-error
               :message (format nil "use compute-extra-aggregate-2 for ~A()" nm)))
+      ((and (postgres-dialect-p)
+            (member nm *extra-pg-agg-1-names* :test #'string=))
+       (when arg2-supplied-p
+         (error 'sql-runtime-error
+                :message (format nil "wrong number of arguments to function ~A()" nm)))
+       (cond
+         ((string= nm "var_pop") (%agg-pg-stats nm vals nil nil))
+         ((or (string= nm "var_samp") (string= nm "variance"))
+          (%agg-pg-stats nm vals t nil))
+         ((string= nm "stddev_pop") (%agg-pg-stats nm vals nil t))
+         ((or (string= nm "stddev_samp") (string= nm "stddev"))
+          (%agg-pg-stats nm vals t t))
+         ((string= nm "any_value") (%agg-any-value vals))
+         ((string= nm "bit_and") (%agg-bit-op nm vals #'logand))
+         ((string= nm "bit_or") (%agg-bit-op nm vals #'logior))
+         ((string= nm "bit_xor") (%agg-bit-op nm vals #'logxor))))
       (t
        (error 'sql-runtime-error
               :message (format nil "no such aggregate function: ~A" name))))))
@@ -403,7 +582,9 @@ ARG2 is either a single constant SQL value or a list of per-row SQL values."
        (%agg-compute-percentile "percentile_cont" (mapcar #'car pairs) (mapcar #'cdr pairs) 1.0d0 nil))
       ((string= nm "percentile_disc")
        (%agg-compute-percentile "percentile_disc" (mapcar #'car pairs) (mapcar #'cdr pairs) 1.0d0 t))
-      ((member nm *extra-agg-1-names* :test #'string=)
+      ((or (member nm *extra-agg-1-names* :test #'string=)
+           (and (postgres-dialect-p)
+                (member nm *extra-pg-agg-1-names* :test #'string=)))
        (error 'sql-runtime-error
               :message (format nil "wrong number of arguments to function ~A()" nm)))
       (t
