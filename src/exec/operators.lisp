@@ -557,6 +557,9 @@ NULL, BLOB and non-finite floats yield NIL."
              (if (= oid 10)
                  "postgres"
                  (format nil "unknown (OID=~D)" oid))))))
+    ((string= name "pg_get_expr")
+     (let ((v (first args)))
+       (if (or (null v) (sql-null-p v)) +sql-null+ (sql-to-text v))))
     ((string= name "typeof")
      (let ((v (first args)))
        (cond ((sql-null-p v) "null")
@@ -1800,14 +1803,23 @@ honouring per-element affinity and collation."
             (g (if (= gi 0) (car gs) (nth gi gs))))
        (aref (colgroup-values g) (colref-node-ci e))))
     ((cmp-node-p e)
-     (let ((l (eval-expr (cmp-node-left e) ec))
-           (r (eval-expr (cmp-node-right e) ec))
-           (al (cmp-node-laff e))
-           (ar (cmp-node-raff e)))
-       (sql-compare-op (cmp-node-op e)
-                       (if al (sql-apply-affinity l al) l)
-                       (if ar (sql-apply-affinity r ar) r)
-                       (cmp-node-coll e))))
+     (let* ((le (cmp-node-left e))
+            (re (cmp-node-right e))
+            (l (eval-expr le ec))
+            (r (eval-expr re ec))
+            (al (cmp-node-laff e))
+            (ar (cmp-node-raff e))
+            (lv (if al (sql-apply-affinity l al) l))
+            (rv (if ar (sql-apply-affinity r ar) r)))
+       (when (postgres-dialect-p)
+         (cond
+           ((and (integerp lv) (lit-expr-p re) (stringp rv)
+                 (> (length rv) 0) (every #'digit-char-p rv))
+            (setq rv (parse-integer rv)))
+           ((and (integerp rv) (lit-expr-p le) (stringp lv)
+                 (> (length lv) 0) (every #'digit-char-p lv))
+            (setq lv (parse-integer lv)))))
+       (sql-compare-op (cmp-node-op e) lv rv (cmp-node-coll e))))
     ((between-node-p e)
      (let* ((v (eval-expr (between-node-arg e) ec))
             (lo (eval-expr (between-node-low e) ec))
@@ -1922,10 +1934,18 @@ honouring per-element affinity and collation."
                           (la (expr-affinity le db nil ec))
                           (ra (expr-affinity re db nil ec)))
                      (multiple-value-bind (al ar) (sql-comparison-affinities la ra)
-                       (sql-compare-op op
-                                       (if al (sql-apply-affinity l al) l)
-                                       (if ar (sql-apply-affinity r ar) r)
-                                       (compare-collation db le re nil ec)))))
+                       (let ((lv (if al (sql-apply-affinity l al) l))
+                             (rv (if ar (sql-apply-affinity r ar) r)))
+                         (when (postgres-dialect-p)
+                           (cond
+                             ((and (integerp lv) (lit-expr-p re) (stringp rv)
+                                   (> (length rv) 0) (every #'digit-char-p rv))
+                              (setq rv (parse-integer rv)))
+                             ((and (integerp rv) (lit-expr-p le) (stringp lv)
+                                   (> (length lv) 0) (every #'digit-char-p lv))
+                              (setq lv (parse-integer lv)))))
+                         (sql-compare-op op lv rv
+                                         (compare-collation db le re nil ec))))))
                   (t (error 'sql-runtime-error
                             :message (format nil "unknown operator ~S" op)))))))))
     ((func-expr-p e)
@@ -2754,7 +2774,7 @@ typcategory typlen typbyval typelem typarray).")
 
 (defparameter *pg-catalog-table-names*
   '("pg_class" "pg_namespace" "pg_type" "pg_am"
-    "pg_attribute" "pg_database" "pg_settings"
+    "pg_attribute" "pg_attrdef" "pg_collation" "pg_database" "pg_settings"
     "pg_roles" "pg_user"
     "pg_tables" "pg_views" "pg_indexes")
   "Virtual tables this build serves under the pg_catalog schema.")
@@ -2889,15 +2909,18 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
         (push (vector (pg-class-oid "r" n) n 2200 10 "r" nrows pages "p"
                       (if (pg-table-has-index-p db n) 1 0)
                       (pg-table-check-count tbl)
-                      2)
+                      2
+                      0 0 0 0 0 0 0 "d" 0)
               rows)))
     (dolist (n (pg-sorted-index-names db))
       (let* ((idx (gethash n (asql-db-indexes db)))
              (nrows (length (asql-index-entries idx))))
-        (push (vector (pg-class-oid "i" n) n 2200 10 "i" nrows 1 "p" 0 0 403)
+        (push (vector (pg-class-oid "i" n) n 2200 10 "i" nrows 1 "p" 0 0 403
+                      0 0 0 0 0 0 0 "d" 0)
               rows)))
     (dolist (n (pg-sorted-view-names db))
-      (push (vector (pg-class-oid "v" n) n 2200 10 "v" 0 0 "p" 0 0 0)
+      (push (vector (pg-class-oid "v" n) n 2200 10 "v" 0 0 "p" 0 0 0
+                    0 0 0 0 0 0 0 "d" 0)
             rows))
     (nreverse rows)))
 
@@ -2915,7 +2938,8 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
                           (pg-type-oid-for-declared-type (colinfo-type c))
                           (1+ i)
                           (if (or (colinfo-not-null c) (colinfo-primary-key c)) 1 0)
-                          0)
+                          0
+                          -1 0 0 "" "")
                   rows)))))
     (nreverse rows)))
 
@@ -2953,8 +2977,8 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
     (cond
       ((string= lc "pg_type")
        (values '("oid" "typname" "typnamespace" "typtype" "typbasetype"
-                 "typcategory" "typlen" "typbyval" "typelem" "typarray")
-               (mapcar #'list-to-vec *pg-type-catalog*)))
+                 "typcategory" "typlen" "typbyval" "typelem" "typarray" "typcollation")
+               (mapcar (lambda (row) (list-to-vec (append row '(0)))) *pg-type-catalog*)))
       ((string= lc "pg_am")
        (values '("oid" "amname")
                (mapcar (lambda (p) (vector (first p) (second p)))
@@ -2965,11 +2989,18 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
                        *pg-namespace-catalog*)))
       ((string= lc "pg_class")
        (values '("oid" "relname" "relnamespace" "relowner" "relkind"
-                 "reltuples" "relpages" "relpersistence" "relhasindex" "relchecks" "relam")
+                 "reltuples" "relpages" "relpersistence" "relhasindex" "relchecks" "relam"
+                 "relhasrules" "relhastriggers" "relrowsecurity" "relforcerowsecurity"
+                 "relispartition" "reltablespace" "reloftype" "relreplident" "reltoastrelid")
                (pg-class-rows db)))
       ((string= lc "pg_attribute")
-       (values '("attrelid" "attname" "atttypid" "attnum" "attnotnull" "attisdropped")
+       (values '("attrelid" "attname" "atttypid" "attnum" "attnotnull" "attisdropped"
+                 "atttypmod" "atthasdef" "attcollation" "attidentity" "attgenerated")
                (pg-attribute-rows db)))
+      ((string= lc "pg_attrdef")
+       (values '("adrelid" "adnum" "adbin") nil))
+      ((string= lc "pg_collation")
+       (values '("oid" "collname") (list (vector 100 "default"))))
       ((string= lc "pg_database")
        (values '("oid" "datname" "datdba" "encoding")
                (list (vector 13442 "arterial" 10 6))))
