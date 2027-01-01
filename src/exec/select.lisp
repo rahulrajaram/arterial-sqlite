@@ -1943,7 +1943,7 @@ Falls back to SORT-RECORDS otherwise."
 (defstruct fused-gb-group rep accs)
 (defstruct fused-agg-slot (cnt 0) (total +sql-null+) (overflow nil) (approx nil)
                           (dec-ok nil) (dec-init nil) (dec-m 0) (dec-s 0)
-                          (best +sql-null+))
+                          (special nil) (best +sql-null+))
 
 (defun %fused-gb-key-part (v)
   (cond ((integerp v) v)
@@ -1970,59 +1970,66 @@ Falls back to SORT-RECORDS otherwise."
     (t ; :sum / :avg / :total
      (let ((v (aref r flat-ci)))
        (unless (sql-null-p v)
-         (let ((nv (if (or (integerp v) (floatp v)) v (sql-to-number v)))
-               (total (fused-agg-slot-total st)))
-           (cond
-             ((integerp nv)
-              (when (and pg-p (fused-agg-slot-dec-ok st) (fused-agg-slot-dec-init st))
-                (multiple-value-bind (nm ns)
-                    (%pg-dec-add-fast (fused-agg-slot-dec-m st)
-                                      (fused-agg-slot-dec-s st) nv 0)
-                  (setf (fused-agg-slot-dec-m st) nm
-                        (fused-agg-slot-dec-s st) ns)))
-              (cond
-                ((sql-null-p total)
-                 (setf (fused-agg-slot-total st) nv))
-                ((and (not (fused-agg-slot-overflow st))
-                      (not (fused-agg-slot-approx st))
-                      (integerp total))
-                 (let ((s (+ total nv)))
-                   (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
-                       (setf (fused-agg-slot-total st) s)
-                       (setf (fused-agg-slot-overflow st) t
-                             (fused-agg-slot-total st) (float s 1.0d0)))))
-                (t
-                 (setf (fused-agg-slot-total st) (+ (sql-to-float total) (float nv 1.0d0))))))
-             (t
-              (when (and pg-p (fused-agg-slot-dec-ok st))
-                (unless (fused-agg-slot-dec-init st)
-                  (setf (fused-agg-slot-dec-init st) t)
-                  (cond
-                    ((sql-null-p total)
-                     (setf (fused-agg-slot-dec-m st) 0
-                           (fused-agg-slot-dec-s st) 0))
-                    ((and (integerp total) (not (fused-agg-slot-approx st)))
-                     (setf (fused-agg-slot-dec-m st) total
-                           (fused-agg-slot-dec-s st) 0))
-                    (t
-                     (setf (fused-agg-slot-dec-ok st) nil))))
-                (when (fused-agg-slot-dec-ok st)
-                  (if (and (floatp nv) (zerop nv))
-                      nil
-                      (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast nv)
-                        (if mn
-                            (multiple-value-bind (nm ns)
-                                (%pg-dec-add-fast (fused-agg-slot-dec-m st)
-                                                  (fused-agg-slot-dec-s st) mn sn)
-                              (setf (fused-agg-slot-dec-m st) nm
-                                    (fused-agg-slot-dec-s st) ns))
-                            (setf (fused-agg-slot-dec-ok st) nil))))))
-              (setf (fused-agg-slot-approx st) t)
-              (setf (fused-agg-slot-total st)
-                    (if (sql-null-p total)
-                        (sql-to-float nv)
-                        (+ (sql-to-float total) (sql-to-float nv)))))))
-         (setf (fused-agg-slot-cnt st) (1+ (fused-agg-slot-cnt st))))))))
+         (let ((sf (and pg-p (pg-special-float-kind v))))
+           (if sf
+               (progn
+                 (setf (fused-agg-slot-special st)
+                       (pg-special-float-add-kind (fused-agg-slot-special st) sf))
+                 (setf (fused-agg-slot-dec-ok st) nil)
+                 (setf (fused-agg-slot-cnt st) (1+ (fused-agg-slot-cnt st))))
+               (let ((nv (if (or (integerp v) (floatp v)) v (sql-to-number v)))
+                     (total (fused-agg-slot-total st)))
+                 (cond
+                   ((integerp nv)
+                    (when (and pg-p (fused-agg-slot-dec-ok st) (fused-agg-slot-dec-init st))
+                      (multiple-value-bind (nm ns)
+                          (%pg-dec-add-fast (fused-agg-slot-dec-m st)
+                                            (fused-agg-slot-dec-s st) nv 0)
+                        (setf (fused-agg-slot-dec-m st) nm
+                              (fused-agg-slot-dec-s st) ns)))
+                    (cond
+                      ((sql-null-p total)
+                       (setf (fused-agg-slot-total st) nv))
+                      ((and (not (fused-agg-slot-overflow st))
+                            (not (fused-agg-slot-approx st))
+                            (integerp total))
+                       (let ((s (+ total nv)))
+                         (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
+                             (setf (fused-agg-slot-total st) s)
+                             (setf (fused-agg-slot-overflow st) t
+                                   (fused-agg-slot-total st) (float s 1.0d0)))))
+                      (t
+                       (setf (fused-agg-slot-total st) (+ (sql-to-float total) (float nv 1.0d0))))))
+                   (t
+                    (when (and pg-p (fused-agg-slot-dec-ok st))
+                      (unless (fused-agg-slot-dec-init st)
+                        (setf (fused-agg-slot-dec-init st) t)
+                        (cond
+                          ((sql-null-p total)
+                           (setf (fused-agg-slot-dec-m st) 0
+                                 (fused-agg-slot-dec-s st) 0))
+                          ((and (integerp total) (not (fused-agg-slot-approx st)))
+                           (setf (fused-agg-slot-dec-m st) total
+                                 (fused-agg-slot-dec-s st) 0))
+                          (t
+                           (setf (fused-agg-slot-dec-ok st) nil))))
+                      (when (fused-agg-slot-dec-ok st)
+                        (if (and (floatp nv) (zerop nv))
+                            nil
+                            (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast nv)
+                              (if mn
+                                  (multiple-value-bind (nm ns)
+                                      (%pg-dec-add-fast (fused-agg-slot-dec-m st)
+                                                        (fused-agg-slot-dec-s st) mn sn)
+                                    (setf (fused-agg-slot-dec-m st) nm
+                                          (fused-agg-slot-dec-s st) ns))
+                                  (setf (fused-agg-slot-dec-ok st) nil))))))
+                    (setf (fused-agg-slot-approx st) t)
+                    (setf (fused-agg-slot-total st)
+                          (if (sql-null-p total)
+                              (sql-to-float nv)
+                              (+ (sql-to-float total) (sql-to-float nv))))))
+                 (setf (fused-agg-slot-cnt st) (1+ (fused-agg-slot-cnt st)))))))))))
 
 (defun %fused-gb-finalize-slot (st kind)
   (let ((cnt (fused-agg-slot-cnt st)))
@@ -2031,6 +2038,8 @@ Falls back to SORT-RECORDS otherwise."
       ((or (eq kind :min) (eq kind :max)) (fused-agg-slot-best st))
       ((eq kind :total)
        (cond ((= cnt 0) 0.0d0)
+             ((fused-agg-slot-special st)
+              (pg-special-float-string (fused-agg-slot-special st)))
              ((and (fused-agg-slot-dec-ok st)
                    (fused-agg-slot-approx st)
                    (fused-agg-slot-dec-init st))
@@ -2038,25 +2047,29 @@ Falls back to SORT-RECORDS otherwise."
                                      (fused-agg-slot-dec-s st)))
              (t (sql-to-float (fused-agg-slot-total st)))))
       ((eq kind :avg)
-       (if (= cnt 0)
-           +sql-null+
-           (/ (if (and (fused-agg-slot-dec-ok st)
-                       (fused-agg-slot-approx st)
-                       (fused-agg-slot-dec-init st))
+       (cond ((= cnt 0) +sql-null+)
+             ((fused-agg-slot-special st)
+              (pg-special-float-string (fused-agg-slot-special st)))
+             (t (/ (if (and (fused-agg-slot-dec-ok st)
+                            (fused-agg-slot-approx st)
+                            (fused-agg-slot-dec-init st))
+                       (%pg-dec-to-float-fast (fused-agg-slot-dec-m st)
+                                              (fused-agg-slot-dec-s st))
+                       (sql-to-float (fused-agg-slot-total st)))
+                   (float cnt 1.0d0)))))
+      (t
+       (cond ((fused-agg-slot-special st)
+              (pg-special-float-string (fused-agg-slot-special st)))
+             (t
+              (when (and (fused-agg-slot-overflow st) (not (fused-agg-slot-approx st)))
+                (error 'sql-runtime-error :code "22003" :message "integer overflow"))
+              (if (and (fused-agg-slot-approx st)
+                       (fused-agg-slot-dec-ok st)
+                       (fused-agg-slot-dec-init st)
+                       (> cnt 0))
                   (%pg-dec-to-float-fast (fused-agg-slot-dec-m st)
                                          (fused-agg-slot-dec-s st))
-                  (sql-to-float (fused-agg-slot-total st)))
-              (float cnt 1.0d0))))
-      (t
-       (when (and (fused-agg-slot-overflow st) (not (fused-agg-slot-approx st)))
-         (error 'sql-runtime-error :code "22003" :message "integer overflow"))
-       (if (and (fused-agg-slot-approx st)
-                (fused-agg-slot-dec-ok st)
-                (fused-agg-slot-dec-init st)
-                (> cnt 0))
-           (%pg-dec-to-float-fast (fused-agg-slot-dec-m st)
-                                  (fused-agg-slot-dec-s st))
-           (fused-agg-slot-total st))))))
+                  (fused-agg-slot-total st))))))))
 
 (defun %fused-gb-new-group (rep nagg kinds pg-p)
   (let ((accs (make-array nagg)))

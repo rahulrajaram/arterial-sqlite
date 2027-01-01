@@ -1806,10 +1806,24 @@ form otherwise."
                      ((or (stmt-select-p stmt) (stmt-setop-p stmt) (stmt-with-p stmt)
                           (stmt-values-p stmt))
                       (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
-                        (make-exec-result :columns (vec-to-list cols)
-                                          :rows (mapcar #'vec-to-list rows)
-                                          :command-p nil
-                                          :tag (%select-tag (length rows)))))
+                        (let* ((ncols (length cols))
+                               (norm-mask (%pg-top-level-float-agg-mask stmt ncols))
+                               (rlist nil)
+                               (nrows 0))
+                          (when norm-mask
+                            (dolist (r rows)
+                              (dotimes (i ncols)
+                                (when (aref norm-mask i)
+                                  (let ((v (aref r i)))
+                                    (when (floatp v)
+                                      (setf (aref r i) (pg-maybe-int v))))))))
+                          (dolist (r rows)
+                            (incf nrows)
+                            (push (vec-to-list r) rlist))
+                          (make-exec-result :columns (vec-to-list cols)
+                                            :rows (nreverse rlist)
+                                            :command-p nil
+                                            :tag (%select-tag nrows)))))
                      ((stmt-insert-p stmt)
                       (%exec-dml-with-counters
                        db stmt
@@ -2305,6 +2319,30 @@ aliases (for NATURAL JOIN column matching)."
                     :rows (rsource-rows rs))
       rs))
 
+(defun %pg-unwrap-col-alias-subquery (q)
+  "If Q is the parser sentinel wrapping a derived-table column alias list,
+return (values INNER-QUERY COL-ALIASES T); otherwise (values Q NIL NIL)."
+  (if (and (stmt-with-p q)
+           (= (length (stmt-with-ctes q)) 1)
+           (string= (cte-def-name (first (stmt-with-ctes q)))
+                    "__asql_pg_col_aliases__"))
+      (values (stmt-with-query q)
+              (cte-def-columns (first (stmt-with-ctes q)))
+              t)
+      (values q nil nil)))
+
+(defun %pg-apply-subquery-col-aliases (cols col-aliases alias)
+  "Validate COL-ALIASES against COLS length (42P10) and return renamed copy."
+  (let ((ncols (length cols))
+        (ncal (length col-aliases)))
+    (when (> ncal ncols)
+      (error 'sql-runtime-error :code "42P10"
+             :message (format nil "table ~S has ~D columns available but ~D columns specified"
+                              alias ncols ncal)))
+    (let ((out (vec-copy cols)))
+      (dotimes (i ncal out)
+        (setf (aref out i) (nth i col-aliases))))))
+
 (defun build-from (ref db params outers)
   (cond
     ((table-ref-p ref)
@@ -2349,12 +2387,17 @@ aliases (for NATURAL JOIN column matching)."
                                                      name
                                                      (concatenate 'string schema "." name)))))))))))))
     ((subquery-ref-p ref)
-     (let ((inner (make-ectx :frame (make-rowframe :groups nil) :outers outers
-                             :db db :params params)))
-       (multiple-value-bind (cols rws)
-           (exec-select (subquery-ref-query ref) db params inner)
-         (make-rsource :groups (list (cons (subquery-ref-alias ref) (vec-copy cols)))
-                       :rows rws))))
+     (multiple-value-bind (subq col-aliases wrapped-p)
+         (%pg-unwrap-col-alias-subquery (subquery-ref-query ref))
+       (let ((inner (make-ectx :frame (make-rowframe :groups nil) :outers outers
+                               :db db :params params)))
+         (multiple-value-bind (cols rws)
+             (exec-select subq db params inner)
+           (let ((out-cols (if wrapped-p
+                               (%pg-apply-subquery-col-aliases cols col-aliases (subquery-ref-alias ref))
+                               (vec-copy cols))))
+             (make-rsource :groups (list (cons (subquery-ref-alias ref) out-cols))
+                           :rows rws))))))
     ((join-ref-p ref)
      (let* ((l (build-from (join-ref-left ref) db params outers))
             (r (build-from (join-ref-right ref) db params outers))
@@ -2454,8 +2497,14 @@ aliases (for NATURAL JOIN column matching)."
                                                       name
                                                       (concatenate 'string schema "." name))))))))))))))
     ((asql.sql::subquery-ref-p ref)
-     (let ((cols (prepare-query (asql.sql::subquery-ref-query ref) db env frames)))
-       (list (cons (asql.sql::subquery-ref-alias ref) (list-to-vec cols)))))
+     (multiple-value-bind (subq col-aliases wrapped-p)
+         (%pg-unwrap-col-alias-subquery (asql.sql::subquery-ref-query ref))
+       (let* ((cols (prepare-query subq db env frames))
+              (cv (list-to-vec cols))
+              (out-cols (if wrapped-p
+                            (%pg-apply-subquery-col-aliases cv col-aliases (asql.sql::subquery-ref-alias ref))
+                            cv)))
+         (list (cons (asql.sql::subquery-ref-alias ref) out-cols)))))
     ((asql.sql::join-ref-p ref)
      (let* ((l (prepare-from (asql.sql::join-ref-left ref) db env frames))
             (r (prepare-from (asql.sql::join-ref-right ref) db env frames))

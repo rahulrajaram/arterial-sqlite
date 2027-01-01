@@ -2076,6 +2076,18 @@ Never signals; returns (values NIL NIL) for anything dynamic or out-of-range."
           ((func-expr-p e) (string-downcase (func-expr-name e)))
           (t nil))))
 
+(defun %pg-col-alias-sentinel-ref (inner alias col-aliases)
+  "Wrap INNER in a sentinel WITH subquery so BUILD-FROM / PREPARE-FROM apply
+COL-ALIASES after executing INNER with its original column scope intact."
+  (make-subquery-ref
+   :alias alias
+   :query (make-stmt-with
+           :ctes (list (make-cte-def :name "__asql_pg_col_aliases__"
+                                     :columns col-aliases
+                                     :recursive nil
+                                     :query (make-stmt-values :rows nil)))
+           :query inner)))
+
 (defun %pg-wrap-subquery-col-aliases (inner alias col-aliases)
   "Wrap derived-table subquery INNER with PostgreSQL column alias list COL-ALIASES."
   (unless col-aliases
@@ -2110,7 +2122,7 @@ Never signals; returns (values NIL NIL) for anything dynamic or out-of-range."
      (let* ((cols (stmt-select-columns inner))
             (has-star (some (lambda (it) (star-expr-p (select-item-expr it))) cols)))
        (if has-star
-           (make-subquery-ref :query inner :alias alias)
+           (%pg-col-alias-sentinel-ref inner alias col-aliases)
            (let ((ncols (length cols))
                  (ncal (length col-aliases)))
              (when (> ncal ncols)
@@ -2153,18 +2165,7 @@ Never signals; returns (values NIL NIL) for anything dynamic or out-of-range."
                              :columns (nreverse items)
                              :from (make-subquery-ref :query inner :alias nil)))))
                  (t
-                  (let ((new-cols nil))
-                    (dotimes (i ncols)
-                      (let ((it (nth i cols)))
-                        (push (make-select-item
-                               :expr (select-item-expr it)
-                               :alias (if (< i ncal)
-                                          (nth i col-aliases)
-                                          (select-item-alias it)))
-                              new-cols)))
-                    (let ((cloned (copy-stmt-select inner)))
-                      (setf (stmt-select-columns cloned) (nreverse new-cols))
-                      (make-subquery-ref :query cloned :alias alias))))))))))
+                  (%pg-col-alias-sentinel-ref inner alias col-aliases))))))))
     ((or (stmt-setop-p inner) (stmt-with-p inner))
      (let* ((leftmost (loop for s = inner
                             then (cond ((stmt-setop-p s) (stmt-setop-left s))
@@ -2204,7 +2205,11 @@ Never signals; returns (values NIL NIL) for anything dynamic or out-of-range."
               (error 'sql-runtime-error :code "42P10"
                      :message (format nil "table ~S has ~D columns available but ~D columns specified"
                                       alias ncols ncal)))
-            (if (every #'stringp orig-names)
+            (if (and (every #'stringp orig-names)
+                     (= (length (remove-duplicates
+                                 (mapcar #'string-downcase orig-names)
+                                 :test #'string=))
+                        ncols))
                 (let ((items nil))
                   (dotimes (i ncols)
                     (let ((orig (nth i orig-names)))
@@ -2217,8 +2222,8 @@ Never signals; returns (values NIL NIL) for anything dynamic or out-of-range."
                    :query (make-stmt-select
                            :columns (nreverse items)
                            :from (make-subquery-ref :query inner :alias nil))))
-                (make-subquery-ref :query inner :alias alias))))
-         (t (make-subquery-ref :query inner :alias alias)))))
+                (%pg-col-alias-sentinel-ref inner alias col-aliases))))
+         (t (%pg-col-alias-sentinel-ref inner alias col-aliases)))))
     (t (make-subquery-ref :query inner :alias alias))))
 
 (defun parse-table-factor ()
