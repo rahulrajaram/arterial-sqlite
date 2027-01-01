@@ -1162,7 +1162,17 @@ program, exactly like SQLite."
       (if (eq nkind :punct)
           (let ((nv (svref *tvals* npos)))
             (cond
-              ((eq nv *p-lparen*) (parse-func-call name))
+              ((eq nv *p-lparen*)
+               (if (and (postgres-dialect-p)
+                        (string-equal name "array")
+                        (or (kw-at-p 1 *kw-select*) (kw-at-p 1 *kw-with*)))
+                   (progn
+                     (advance-tok)
+                     (let ((q (parse-select)))
+                       (expect-punct *p-rparen*)
+                       (make-func-expr :name "array"
+                                       :args (list (make-subquery-expr :query q)))))
+                   (parse-func-call name)))
               ((eq nv *p-dot*)
                (advance-tok)
                (let* ((p2 *tpos*)

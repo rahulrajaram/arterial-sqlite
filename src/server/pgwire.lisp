@@ -1485,6 +1485,12 @@ Returns (values handled-p mode) where MODE is :COPY-IN or NIL."
        (let ((s (string-downcase ty)))
          (or (string= s "boolean") (string= s "bool")))))
 
+(defparameter *pg-bool-catalog-cols*
+  '("rolsuper" "rolinherit" "rolcreaterole" "rolcreatedb" "rolcanlogin"
+    "rolreplication" "rolbypassrls" "indisunique" "indisprimary"
+    "attnotnull" "attisdropped" "atthasdef" "relhasindex" "relhasrules"
+    "relhastriggers" "relrowsecurity" "relforcerowsecurity" "relispartition"))
+
 (defun pg-bool-expr-p (e)
   "True when SQL AST expression E is provably boolean-valued."
   (or (asql.sql:like-expr-p e)
@@ -1493,6 +1499,9 @@ Returns (values handled-p mode) where MODE is :COPY-IN or NIL."
       (asql.sql:between-expr-p e)
       (asql.sql:in-expr-p e)
       (asql.sql:exists-expr-p e)
+      (and (asql.sql:col-expr-p e)
+           (member (string-downcase (asql.sql:col-expr-name e))
+                   *pg-bool-catalog-cols* :test #'string=))
       (and (asql.sql:binary-expr-p e)
            (member (asql.sql:binary-expr-op e)
                    '(:eq :ne :lt :le :gt :ge :and :or)))

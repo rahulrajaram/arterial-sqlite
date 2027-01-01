@@ -571,6 +571,10 @@ NULL, BLOB and non-finite floats yield NIL."
     ((string= name "array_to_string")
      (let ((v (first args)))
        (if (or (null v) (sql-null-p v)) +sql-null+ (sql-to-text v))))
+    ((string= name "array")
+     (if (null args) +sql-null+ (first args)))
+    ((string= name "any")
+     (if (null args) +sql-null+ (first args)))
     ((string= name "typeof")
      (let ((v (first args)))
        (cond ((sql-null-p v) "null")
@@ -2785,7 +2789,8 @@ typcategory typlen typbyval typelem typarray).")
 
 (defparameter *pg-catalog-table-names*
   '("pg_class" "pg_namespace" "pg_type" "pg_am"
-    "pg_attribute" "pg_attrdef" "pg_collation" "pg_database" "pg_index" "pg_settings"
+    "pg_attribute" "pg_attrdef" "pg_collation" "pg_database" "pg_index" "pg_policy"
+    "pg_statistic_ext" "pg_constraint" "pg_trigger" "pg_inherits" "pg_publication_tables" "pg_settings"
     "pg_roles" "pg_user"
     "pg_tables" "pg_views" "pg_indexes")
   "Virtual tables this build serves under the pg_catalog schema.")
@@ -3012,6 +3017,24 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
        (values '("adrelid" "adnum" "adbin") nil))
       ((string= lc "pg_collation")
        (values '("oid" "collname") (list (vector 100 "default"))))
+      ((string= lc "pg_policy")
+       (values '("polname" "polpermissive" "polroles" "polqual" "polwithcheck" "polcmd" "polrelid")
+               nil))
+      ((string= lc "pg_statistic_ext")
+       (values '("oid" "stxrelid" "stxnamespace" "stxname" "stxkind" "stxkeys" "stxexprs" "stxstattarget")
+               nil))
+      ((string= lc "pg_constraint")
+       (values '("oid" "conname" "connamespace" "contype" "condeferrable" "condeferred"
+                 "convalidated" "conrelid" "contypid" "conindid" "conparentid" "confrelid"
+                 "conkey" "confkey" "consrc")
+               nil))
+      ((string= lc "pg_trigger")
+       (values '("oid" "tgrelid" "tgname" "tgfoid" "tgtype" "tgenabled" "tgisinternal" "tgconstrrelid")
+               nil))
+      ((string= lc "pg_inherits")
+       (values '("inhrelid" "inhparent" "inhseqno") nil))
+      ((string= lc "pg_publication_tables")
+       (values '("pubname" "schemaname" "tablename") nil))
       ((string= lc "pg_database")
        (values '("oid" "datname" "datdba" "encoding" "datlocprovider"
                  "datcollate" "datctype" "daticulocale" "datacl" "dattablespace")
