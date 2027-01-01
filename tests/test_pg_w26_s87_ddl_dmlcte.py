@@ -265,6 +265,39 @@ class TestSerialRenameRollback(unittest.TestCase):
                     _q(c, "SELECT c, b FROM t7 ORDER BY b"),
                     [["1", "1"], ["2", "2"], ["3", "3"]],
                 )
+
+                # Case H (Astra P1 #1): RENAME + INSERT + TRUNCATE RESTART IDENTITY (+ INSERT) + ROLLBACK
+                _q(c, "CREATE TABLE t8 (a SERIAL, b INT)")
+                _q(c, "INSERT INTO t8 (b) VALUES (1)")
+                _q(c, "BEGIN")
+                _q(c, "ALTER TABLE t8 RENAME COLUMN a TO c")
+                _q(c, "INSERT INTO t8 (b) VALUES (2)")
+                _q(c, "TRUNCATE TABLE t8 RESTART IDENTITY")
+                _q(c, "INSERT INTO t8 (b) VALUES (3)")
+                self.assertEqual(_q(c, "SELECT c, b FROM t8 ORDER BY b"), [["1", "3"]])
+                _q(c, "ROLLBACK")
+                _q(c, "INSERT INTO t8 (b) VALUES (4)")
+                self.assertEqual(_q(c, "SELECT a, b FROM t8 ORDER BY b"), [["1", "1"], ["3", "4"]])
+
+                # Case I (Astra P1 #1): simple TRUNCATE RESTART IDENTITY + ROLLBACK
+                _q(c, "CREATE TABLE t9 (a SERIAL, b INT)")
+                _q(c, "INSERT INTO t9 (b) VALUES (1)")
+                _q(c, "BEGIN")
+                _q(c, "TRUNCATE TABLE t9 RESTART IDENTITY")
+                _q(c, "ROLLBACK")
+                _q(c, "INSERT INTO t9 (b) VALUES (2)")
+                self.assertEqual(_q(c, "SELECT a, b FROM t9 ORDER BY b"), [["1", "1"], ["2", "2"]])
+
+                # Case J (Astra P1 #1): RENAME + INSERT + TRUNCATE RESTART IDENTITY + ROLLBACK (no post-trunc insert)
+                _q(c, "CREATE TABLE t10 (a SERIAL, b INT)")
+                _q(c, "INSERT INTO t10 (b) VALUES (1)")
+                _q(c, "BEGIN")
+                _q(c, "ALTER TABLE t10 RENAME COLUMN a TO c")
+                _q(c, "INSERT INTO t10 (b) VALUES (2)")
+                _q(c, "TRUNCATE TABLE t10 RESTART IDENTITY")
+                _q(c, "ROLLBACK")
+                _q(c, "INSERT INTO t10 (b) VALUES (3)")
+                self.assertEqual(_q(c, "SELECT a, b FROM t10 ORDER BY b"), [["1", "1"], ["3", "3"]])
             finally:
                 _stop_pgwire(proc, c)
 
@@ -341,6 +374,125 @@ class TestPr28EngineInvariants(unittest.TestCase):
               "expected compacted depth 1 above big-node, got ~D" (uc-node-depth n))
       (assert (= (uc-node-size n) 9) ()
               "expected 9 keys in compacted run (9999, 10000..10007), got ~D" (uc-node-size n))))
+  (format t "OK~%"))
+'''
+        with tempfile.NamedTemporaryFile("w", suffix=".lisp", delete=False) as f:
+            f.write(lisp)
+            path = f.name
+        try:
+            cp = subprocess.run(
+                [ARTERIAL_BIN, path],
+                cwd=REPO_ROOT,
+                env=_base_env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(cp.returncode, 0, msg=f"stdout={cp.stdout}\nstderr={cp.stderr}")
+            self.assertIn("OK", cp.stdout)
+        finally:
+            os.unlink(path)
+
+    def test_astra_p1_commit_alias_suppression_and_concurrent_epoch_isolation(self) -> None:
+        lisp = r'''
+(load "load.lisp")
+(in-package #:asql.exec)
+(let ((asql.sql::*sql-dialect* :postgres))
+  ;; Astra P1 #2: when USE-ALIASES-P is NIL (COMMIT path), %merge-serial-seqs
+  ;; must NOT fall back to LIVE-TBL's serial-col-aliases slot.
+  (let* ((cols (vector (make-colinfo :name "a" :type "INTEGER")))
+         (stbl (make-asql-table :name "t" :columns cols
+                                :serial-seqs '(("a" . 1))
+                                :serial-col-gens nil
+                                :serial-col-epochs nil))
+         (ltbl (make-asql-table :name "t" :columns cols
+                                :serial-seqs '(("b" . 99))
+                                :serial-col-gens '(("a" . 1))
+                                :serial-col-aliases '(("b" ("a" 0 0)))
+                                :serial-col-epochs '(("a" . 5)))))
+    (let ((no-alias (%merge-serial-seqs cols (asql-table-serial-seqs stbl)
+                                        (asql-table-serial-seqs ltbl)
+                                        nil nil stbl ltbl nil nil))
+          (with-alias (%merge-serial-seqs cols (asql-table-serial-seqs stbl)
+                                          (asql-table-serial-seqs ltbl)
+                                          nil nil stbl ltbl t nil)))
+      (assert (equal no-alias '(("a" . 1))) ()
+              "expected COMMIT path (use-aliases-p NIL) to ignore live-tbl aliases, got ~S" no-alias)
+      (assert (equal with-alias '(("a" . 99))) ()
+              "expected ROLLBACK path (use-aliases-p T) to use live-tbl aliases, got ~S" with-alias)))
+
+  ;; Astra P1 #2 end-to-end: %merge-session-serial-seqs-to-shared with include-retired=NIL
+  ;; must NOT pull live-tbl aliases even after a column-name swap.
+  (let* ((shared (open-db ":memory:"))
+         (sess (%make-asql-db
+                :tables (asql-db-tables shared)
+                :indexes (asql-db-indexes shared)
+                :dirty-tables (make-hash-table :test 'equal)
+                :dirty-indexes (make-hash-table :test 'equal)
+                :layout (make-hash-table :test 'equal)
+                :btree-roots (make-hash-table :test 'equal)
+                :temp-tables (make-hash-table :test 'equal)
+                :temp-indexes (make-hash-table :test 'equal)
+                :temp-views (make-hash-table :test 'equal)
+                :shared shared)))
+    (execute-sql-multi shared "CREATE TABLE sw (a SERIAL, b SERIAL, x INT)")
+    (execute-sql-multi shared "INSERT INTO sw (x) VALUES (1)")
+    (detach-db-view sess)
+    (let ((stbl (find-table shared "sw"))
+          (ltbl (find-table sess "sw")))
+      (setf (asql-table-serial-seqs ltbl) '(("b" . 77))
+            (asql-table-serial-col-gens ltbl) '(("a" . 1))
+            (asql-table-serial-col-aliases ltbl) '(("b" ("a" 0 0))))
+      (%merge-session-serial-seqs-to-shared sess shared nil)
+      (assert (equal (cdr (assoc "a" (asql-table-serial-seqs stbl) :test #'string=)) 1) ()
+              "expected COMMIT merge (include-retired NIL) to NOT advance a via alias, got ~S"
+              (asql-table-serial-seqs stbl))))
+
+  ;; Astra P1 #3: concurrent Session B DROP+ADD (resetting shared's per-TX gen to 0)
+  ;; must NOT let Session A's ROLLBACK advance the unrelated replacement column.
+  (let* ((shared (open-db ":memory:"))
+         (sess-a (%make-asql-db
+                  :tables (asql-db-tables shared)
+                  :indexes (asql-db-indexes shared)
+                  :dirty-tables (make-hash-table :test 'equal)
+                  :dirty-indexes (make-hash-table :test 'equal)
+                  :layout (make-hash-table :test 'equal)
+                  :btree-roots (make-hash-table :test 'equal)
+                  :temp-tables (make-hash-table :test 'equal)
+                  :temp-indexes (make-hash-table :test 'equal)
+                  :temp-views (make-hash-table :test 'equal)
+                  :shared shared)))
+    (execute-sql-multi shared "CREATE TABLE cc (a SERIAL, b INT)")
+    (execute-sql-multi shared "INSERT INTO cc (b) VALUES (1)")
+    ;; Session A opens TX and consumes a up to 10 in its snapshot.
+    (execute-sql-multi sess-a "BEGIN")
+    (dotimes (i 9) (execute-sql-multi sess-a "INSERT INTO cc (b) VALUES (2)"))
+    ;; Session B commits DROP a + ADD a on shared; commit clears serial-col-gens/gen-next
+    ;; back to nil/1, leaving shared's new column a at gen=0 but with a fresh epoch.
+    (execute-sql-multi shared "BEGIN")
+    (execute-sql-multi shared "ALTER TABLE cc DROP COLUMN a")
+    (execute-sql-multi shared "ALTER TABLE cc ADD COLUMN a INTEGER DEFAULT 0")
+    (execute-sql-multi shared "COMMIT")
+    (let ((stbl (find-table shared "cc")))
+      (assert (= (%serial-col-gen stbl "a") 0))
+      (assert (> (%serial-col-epoch stbl "a") 0))
+      ;; Seed replacement column counter at 1.
+      (setf (asql-table-serial-seqs stbl) '(("a" . 1)))
+      ;; Session A rolls back: MUST NOT advance shared's unrelated new column a to 10.
+      (execute-sql-multi sess-a "ROLLBACK")
+      (assert (equal (cdr (assoc "a" (asql-table-serial-seqs stbl) :test #'string=)) 1) ()
+              "expected Session A rollback to leave replacement column a at 1, got ~S"
+              (asql-table-serial-seqs stbl))))
+
+  ;; Astra P2: TEMP-only fallback in fk-child-specs-referencing when no perm table exists.
+  (let ((db (open-db ":memory:")))
+    (execute-sql-multi db "CREATE TEMP TABLE tp_only (id INT PRIMARY KEY)")
+    (execute-sql-multi db "CREATE TEMP TABLE tc_only (id INT PRIMARY KEY, pid INT REFERENCES tp_only(id))")
+    (let* ((specs (fk-child-specs-referencing db "tp_only"))
+           (names (mapcar (lambda (s) (asql-table-name (first s))) specs)))
+      (assert (equal names '("tc_only")) ()
+              "expected TEMP-only fallback to find tc_only, got ~S" names)))
+
   (format t "OK~%"))
 '''
         with tempfile.NamedTemporaryFile("w", suffix=".lisp", delete=False) as f:
