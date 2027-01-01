@@ -62,6 +62,10 @@
 (defparameter +oid-text+ 25)
 (defparameter +oid-float4+ 700)
 (defparameter +oid-float8+ 701)
+(defparameter +oid-time+ 1083)
+(defparameter +oid-timestamp+ 1114)
+(defparameter +oid-timestamptz+ 1184)
+(defparameter +oid-timetz+ 1266)
 (defparameter +oid-jsonb+ 3802)
 
 ;;;; ---------------------------------------------------------------------------
@@ -81,6 +85,7 @@
   (result-formats nil)
   (col-oids nil)
   (col-scales nil)
+  (col-fmts nil)
   (result nil)
   (row-offset 0)
   (executed-p nil)
@@ -104,6 +109,11 @@
   (database "arterial")
   (application-name "")
   (options "")
+  ;; session/transaction TimeZone tracking
+  (session-tz "UTC")
+  (local-tz nil)
+  (tx-entry-tz "UTC")
+  (tz-savepoints nil)
   ;; extended-protocol error recovery: ignore everything until Sync
   (ignore-until-sync nil)
   ;; active COPY ... FROM STDIN state plist (or NIL)
@@ -1581,17 +1591,26 @@ numerically; everything else stays TEXT."
                         (setf (pg-session-options sess) val)))))))
   (values))
 
+(defun pg-out-parameter-status (sess key val)
+  "Emit a ParameterStatus ('S') message for KEY = VAL."
+  (let ((b (pg-new-buf)))
+    (pg-buf-cstr b key)
+    (pg-buf-cstr b val)
+    (pg-out-frame sess +r-parameter-status+ (pg-buf->octets b))))
+
+(defun pg-session-effective-tz (sess)
+  "Return the active TimeZone string for SESS (local override if inside TX, else session)."
+  (or (and sess (or (pg-session-local-tz sess) (pg-session-session-tz sess)))
+      "UTC"))
+
 (defun pg-out-startup-params (sess)
   (flet ((status (k v)
-           (let ((b (pg-new-buf)))
-             (pg-buf-cstr b k)
-             (pg-buf-cstr b v)
-             (pg-out-frame sess +r-parameter-status+ (pg-buf->octets b)))))
+           (pg-out-parameter-status sess k v)))
     (status "server_version" "15.0")
     (status "server_encoding" "UTF8")
     (status "client_encoding" "UTF8")
     (status "DateStyle" "ISO, MDY")
-    (status "TimeZone" "UTC")
+    (status "TimeZone" (pg-session-effective-tz sess))
     (status "integer_datetimes" "on")
     (status "standard_conforming_strings" "on")
     (status "is_superuser" "on")
@@ -2049,11 +2068,362 @@ Returns :ROLLBACK-TO for a single `ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>'
   "True when STMT-SQL is a valid single TX-control statement allowed in a failed transaction."
   (not (null (pg-classify-tx-control-stmt stmt-sql))))
 
+(defun pg-leading-words (sql count)
+  "Extract up to COUNT lowercased SQL keywords/words from the start of SQL,
+skipping whitespace and comments."
+  (let* ((n (length sql))
+         (i (pg-skip-ws-and-comments sql 0 n))
+         (out nil))
+    (dotimes (_ count (nreverse out))
+      (multiple-value-bind (w next) (pg-read-word sql i)
+        (unless w (return (nreverse out)))
+        (push w out)
+        (setq i (pg-skip-ws-and-comments sql next n))))))
+
+(defparameter *pg-tz-cache* (make-hash-table :test 'equal)
+  "Cache mapping trimmed TimeZone specification strings to resolved
+(cons canonical-name rule-or-fixed-offset).")
+
+(defstruct pg-tz-rule
+  (transitions #())
+  (offsets #())
+  (default-offset 0)
+  (posix-rule nil))
+
+(defstruct pg-posix-tz
+  (std-off 0)
+  (dst-off 0)
+  (has-dst nil)
+  (start-rule nil)
+  (end-rule nil))
+
+(defun pg-parse-tz-offset-hms (s &optional negate-posix)
+  "Parse [+-]hh[:mm[:ss]] offset string into signed seconds east of UTC.
+When NEGATE-POSIX is T, invert sign (POSIX convention: +5 means 5h west of UTC)."
+  (let ((n (length s)))
+    (when (= n 0) (return-from pg-parse-tz-offset-hms nil))
+    (let* ((i 0)
+           (sign 1))
+      (cond ((char= (char s 0) #\+) (incf i))
+            ((char= (char s 0) #\-) (setq sign -1) (incf i)))
+      (when (>= i n) (return-from pg-parse-tz-offset-hms nil))
+      (let* ((rest (subseq s i))
+             (c1 (position #\: rest))
+             (c2 (and c1 (position #\: rest :start (1+ c1))))
+             (hs (if c1 (subseq rest 0 c1) rest))
+             (ms (when c1 (subseq rest (1+ c1) (or c2 (length rest)))))
+             (ss (when c2 (subseq rest (1+ c2)))))
+        (when (and (> (length hs) 0) (every #'digit-char-p hs)
+                   (or (null ms) (and (> (length ms) 0) (every #'digit-char-p ms)))
+                   (or (null ss) (and (> (length ss) 0) (every #'digit-char-p ss))))
+          (let ((hh (parse-integer hs))
+                (mm (if ms (parse-integer ms) 0))
+                (sec (if ss (parse-integer ss) 0)))
+            (when (and (<= hh 167) (< mm 60) (< sec 60))
+              (let ((tot (* sign (+ (* hh 3600) (* mm 60) sec))))
+                (if negate-posix (- tot) tot)))))))))
+
+(defun pg-skip-posix-tz-abbr (s i n)
+  "Advance past a POSIX TZ abbreviation (alpha or <...>) starting at I; return next index or NIL."
+  (cond
+    ((>= i n) nil)
+    ((char= (char s i) #\<)
+     (let ((close (position #\> s :start (1+ i))))
+       (when (and close (> close (1+ i))) (1+ close))))
+    (t
+     (let ((j i))
+       (loop while (and (< j n) (alpha-char-p (char s j))) do (incf j))
+       (when (>= (- j i) 3) j)))))
+
+(defun pg-parse-posix-dst-rule (s)
+  "Parse POSIX M-rule 'Mm.w.d[/[+-]hh[:mm[:ss]]]' into (list m w d time-sec), or NIL."
+  (let ((n (length s)))
+    (when (and (> n 0) (char-equal (char s 0) #\M))
+      (let* ((slash (position #\/ s))
+             (date-part (subseq s 1 (or slash n)))
+             (time-part (when slash (subseq s (1+ slash))))
+             (d1 (position #\. date-part))
+             (d2 (and d1 (position #\. date-part :start (1+ d1)))))
+        (when (and d1 d2)
+          (let ((ms (subseq date-part 0 d1))
+                (ws (subseq date-part (1+ d1) d2))
+                (ds (subseq date-part (1+ d2))))
+            (when (and (> (length ms) 0) (every #'digit-char-p ms)
+                       (> (length ws) 0) (every #'digit-char-p ws)
+                       (> (length ds) 0) (every #'digit-char-p ds))
+              (let ((m (parse-integer ms))
+                    (w (parse-integer ws))
+                    (d (parse-integer ds))
+                    (tsec (if time-part (pg-parse-tz-offset-hms time-part nil) 7200)))
+                (when (and (<= 1 m 12) (<= 1 w 5) (<= 0 d 6) tsec)
+                  (list m w d tsec))))))))))
+
+(defun pg-parse-posix-tz (str)
+  "Parse POSIX TZ string (e.g. 'EST5EDT,M3.2.0,M11.1.0' or '<-08>+08') into PG-POSIX-TZ, or NIL."
+  (let* ((s (string-trim-ws str))
+         (n (length s)))
+    (when (= n 0) (return-from pg-parse-posix-tz nil))
+    (let ((p1 (pg-skip-posix-tz-abbr s 0 n)))
+      (unless (and p1 (< p1 n)) (return-from pg-parse-posix-tz nil))
+      (let* ((comma (position #\, s :start p1))
+             (head (subseq s p1 (or comma n)))
+             (hlen (length head))
+             ;; Split STD offset from optional DST name+offset
+             (dst-start (position-if (lambda (c) (or (alpha-char-p c) (char= c #\<))) head)))
+        (let* ((std-off-str (subseq head 0 (or dst-start hlen)))
+               (std-off (pg-parse-tz-offset-hms std-off-str t)))
+          (unless std-off (return-from pg-parse-posix-tz nil))
+          (if (null dst-start)
+              (when (null comma)
+                (make-pg-posix-tz :std-off std-off :dst-off std-off :has-dst nil))
+              (let ((p2 (pg-skip-posix-tz-abbr head dst-start hlen)))
+                (when p2
+                  (let* ((dst-off-str (subseq head p2))
+                         (dst-off (if (= (length dst-off-str) 0)
+                                      (+ std-off 3600)
+                                      (pg-parse-tz-offset-hms dst-off-str t))))
+                    (when (and dst-off comma)
+                      (let ((c2 (position #\, s :start (1+ comma))))
+                        (when c2
+                          (let ((r1 (pg-parse-posix-dst-rule (subseq s (1+ comma) c2)))
+                                (r2 (pg-parse-posix-dst-rule (subseq s (1+ c2)))))
+                            (when (and r1 r2)
+                              (make-pg-posix-tz :std-off std-off :dst-off dst-off
+                                                :has-dst t :start-rule r1 :end-rule r2)))))))))))))))
+
+(defun pg-posix-rule-utc-sec (year rule local-offset-sec)
+  "Convert POSIX M-rule (m w d time-sec) in YEAR at LOCAL-OFFSET-SEC to UTC unix seconds."
+  (let* ((m (first rule))
+         (w (second rule))
+         (d (third rule))
+         (tsec (fourth rule))
+         (day1 (asql.exec::dt-days-from-civil year m 1))
+         (dow1 (mod (+ day1 4) 7))
+         (delta (mod (- d dow1) 7))
+         (nth-day (+ day1 delta (* (1- w) 7))))
+    (when (= w 5)
+      (let* ((nm (if (= m 12) 1 (1+ m)))
+             (ny (if (= m 12) (1+ year) year))
+             (next-m1 (asql.exec::dt-days-from-civil ny nm 1)))
+        (loop while (>= nth-day next-m1) do (decf nth-day 7))))
+    (- (+ (* nth-day 86400) tsec) local-offset-sec)))
+
+(defun pg-posix-tz-offset-at (posix utc-sec)
+  "Evaluate PG-POSIX-TZ offset in seconds east of UTC at UTC-SEC."
+  (if (not (pg-posix-tz-has-dst posix))
+      (pg-posix-tz-std-off posix)
+      (let* ((approx-day (floor (+ utc-sec (pg-posix-tz-std-off posix)) 86400))
+             (year (nth-value 0 (asql.exec::dt-civil-from-days approx-day)))
+             (t-start (pg-posix-rule-utc-sec year (pg-posix-tz-start-rule posix)
+                                             (pg-posix-tz-std-off posix)))
+             (t-end (pg-posix-rule-utc-sec year (pg-posix-tz-end-rule posix)
+                                           (pg-posix-tz-dst-off posix)))
+             (dst-p (if (< t-start t-end)
+                        (and (>= utc-sec t-start) (< utc-sec t-end))
+                        (or (>= utc-sec t-start) (< utc-sec t-end)))))
+        (if dst-p (pg-posix-tz-dst-off posix) (pg-posix-tz-std-off posix)))))
+
+(defun pg-parse-tzif-bytes (buf)
+  "Parse Linux TZif v1/v2/v3 binary bytes BUF into a PG-TZ-RULE, or NIL."
+  (let ((n (length buf)))
+    (when (< n 44) (return-from pg-parse-tzif-bytes nil))
+    (unless (and (= (aref buf 0) 84) (= (aref buf 1) 90)
+                 (= (aref buf 2) 105) (= (aref buf 3) 102))
+      (return-from pg-parse-tzif-bytes nil))
+    (let* ((ver (aref buf 4))
+           (isut1 (u32be-ref buf 20))
+           (isstd1 (u32be-ref buf 24))
+           (leap1 (u32be-ref buf 28))
+           (time1 (u32be-ref buf 32))
+           (type1 (u32be-ref buf 36))
+           (char1 (u32be-ref buf 40))
+           (use-v2 (and (member ver '(50 51 52)) t))
+           (off2 (+ 44 (* time1 4) time1 (* type1 6) char1 (* leap1 8) isstd1 isut1)))
+      (when (and use-v2 (<= (+ off2 44) n)
+                 (= (aref buf off2) 84) (= (aref buf (+ off2 1)) 90)
+                 (= (aref buf (+ off2 2)) 105) (= (aref buf (+ off2 3)) 102))
+        (let* ((isut2 (u32be-ref buf (+ off2 20)))
+               (isstd2 (u32be-ref buf (+ off2 24)))
+               (leap2 (u32be-ref buf (+ off2 28)))
+               (time2 (u32be-ref buf (+ off2 32)))
+               (type2 (u32be-ref buf (+ off2 36)))
+               (char2 (u32be-ref buf (+ off2 40)))
+               (t-off (+ off2 44))
+               (idx-off (+ t-off (* time2 8)))
+               (tt-off (+ idx-off time2))
+               (footer-start (+ tt-off (* type2 6) char2 (* leap2 12) isstd2 isut2)))
+          (when (and (<= footer-start n) (> type2 0))
+            (let ((transitions (make-array time2))
+                  (offsets (make-array time2))
+                  (tt-offs (make-array type2))
+                  (default-off nil))
+              (dotimes (k type2)
+                (let ((gmtoff (pg-i32be-ref buf (+ tt-off (* k 6))))
+                      (isdst (aref buf (+ tt-off (* k 6) 4))))
+                  (setf (aref tt-offs k) gmtoff)
+                  (when (and (null default-off) (= isdst 0))
+                    (setq default-off gmtoff))))
+              (unless default-off (setq default-off (aref tt-offs 0)))
+              (dotimes (k time2)
+                (setf (aref transitions k) (pg-i64be-ref buf (+ t-off (* k 8)))
+                      (aref offsets k) (aref tt-offs (aref buf (+ idx-off k)))))
+              (let* ((footer-raw (when (< footer-start n)
+                                   (string-trim '(#\Newline #\Return #\Space #\Tab)
+                                                (utf8-to-string buf footer-start n))))
+                     (posix (when (and footer-raw (> (length footer-raw) 0))
+                              (pg-parse-posix-tz footer-raw))))
+                (return-from pg-parse-tzif-bytes
+                  (make-pg-tz-rule :transitions transitions
+                                   :offsets offsets
+                                   :default-offset default-off
+                                   :posix-rule posix)))))))
+      ;; Fallback to TZif v1 (32-bit)
+      (when (and (<= (+ 44 (* time1 5) (* type1 6)) n) (> type1 0))
+        (let ((t-off 44)
+              (idx-off (+ 44 (* time1 4)))
+              (tt-off (+ 44 (* time1 5)))
+              (transitions (make-array time1))
+              (offsets (make-array time1))
+              (tt-offs (make-array type1))
+              (default-off nil))
+          (dotimes (k type1)
+            (let ((gmtoff (pg-i32be-ref buf (+ tt-off (* k 6))))
+                  (isdst (aref buf (+ tt-off (* k 6) 4))))
+              (setf (aref tt-offs k) gmtoff)
+              (when (and (null default-off) (= isdst 0))
+                (setq default-off gmtoff))))
+          (unless default-off (setq default-off (aref tt-offs 0)))
+          (dotimes (k time1)
+            (setf (aref transitions k) (pg-i32be-ref buf (+ t-off (* k 4)))
+                  (aref offsets k) (aref tt-offs (aref buf (+ idx-off k)))))
+          (make-pg-tz-rule :transitions transitions
+                           :offsets offsets
+                           :default-offset default-off
+                           :posix-rule nil))))))
+
+(defun pg-safe-zoneinfo-name-p (name)
+  (and (stringp name)
+       (> (length name) 0)
+       (not (char= (char name 0) #\/))
+       (not (search ".." name))
+       (not (find (code-char 0) name))))
+
+(defun pg-load-tzif (tz-name)
+  "Load and parse /usr/share/zoneinfo/TZ-NAME, or NIL."
+  (when (pg-safe-zoneinfo-name-p tz-name)
+    (let ((path (concatenate 'string "/usr/share/zoneinfo/" tz-name)))
+      (handler-case
+          (with-open-file (s path :element-type '(unsigned-byte 8) :if-does-not-exist nil)
+            (when s
+              (let ((len (file-length s)))
+                (when (and (integerp len) (>= len 44) (<= len 1048576))
+                  (let ((buf (make-octet-vec len)))
+                    (when (= (read-sequence buf s) len)
+                      (pg-parse-tzif-bytes buf)))))))
+        (error () nil)))))
+
+(defun pg-parse-numeric-tz-hours (s)
+  "Parse SQL numeric timezone offset like '-8' or '10.5'.
+Returns (values offset-sec canonical-name) or (values NIL NIL)."
+  (let* ((trimmed (string-trim-ws s))
+         (n (length trimmed)))
+    (when (= n 0) (return-from pg-parse-numeric-tz-hours (values nil nil)))
+    (let ((i 0) (sign 1) (saw-digit nil) (saw-dot nil))
+      (cond ((char= (char trimmed 0) #\-) (setq sign -1 i 1))
+            ((char= (char trimmed 0) #\+) (incf i)))
+      (loop while (< i n) do
+        (let ((ch (char trimmed i)))
+          (cond ((digit-char-p ch) (setq saw-digit t) (incf i))
+                ((and (char= ch #\.) (not saw-dot)) (setq saw-dot t) (incf i))
+                (t (return-from pg-parse-numeric-tz-hours (values nil nil))))))
+      (unless saw-digit (return-from pg-parse-numeric-tz-hours (values nil nil)))
+      (let* ((*read-default-float-format* 'double-float)
+             (hours (handler-case (float (read-from-string trimmed) 1.0d0)
+                      (error () nil))))
+        (when (and hours (<= (abs hours) 16.0d0))
+          (let ((sec (round (* hours 3600.0d0))))
+            (when (< (abs sec) 57600)
+              (let* ((as (abs sec))
+                     (hh (truncate as 3600))
+                     (mm (truncate (rem as 3600) 60))
+                     (ss (rem as 60))
+                     (sgn (if (< sec 0) "-" "+"))
+                     (inv (if (< sec 0) "+" "-"))
+                     (off-fmt (cond ((and (= mm 0) (= ss 0)) (format nil "~2,'0D" hh))
+                                    ((= ss 0) (format nil "~2,'0D:~2,'0D" hh mm))
+                                    (t (format nil "~2,'0D:~2,'0D:~2,'0D" hh mm ss)))))
+                (declare (ignore sign))
+                (values sec (format nil "<~A~A>~A~A" sgn off-fmt inv off-fmt))))))))))
+
+(defun pg-resolve-timezone-spec (tz-str)
+  "Resolve TimeZone parameter string TZ-STR into (values canonical-name rule-or-offset),
+or (values NIL NIL) when invalid."
+  (when (stringp tz-str)
+    (let* ((trimmed (string-trim-ws tz-str))
+           (cached (gethash trimmed *pg-tz-cache*)))
+      (when cached
+        (return-from pg-resolve-timezone-spec (values (car cached) (cdr cached))))
+      (flet ((cache-and-return (cname rule)
+               (setf (gethash trimmed *pg-tz-cache*) (cons cname rule))
+               (return-from pg-resolve-timezone-spec (values cname rule))))
+        (when (member (string-upcase trimmed) '("UTC" "GMT" "ETC/UTC" "ETC/GMT" "Z")
+                      :test #'string=)
+          (cache-and-return trimmed 0))
+        (multiple-value-bind (sec cn) (pg-parse-numeric-tz-hours trimmed)
+          (when sec (cache-and-return cn sec)))
+        (when (and (> (length trimmed) 0)
+                   (or (char= (char trimmed 0) #\+) (char= (char trimmed 0) #\-)))
+          (let ((sec (asql.exec::%window-parse-tz-offset-sec trimmed)))
+            (when sec (cache-and-return trimmed sec))))
+        (let ((tzif (pg-load-tzif trimmed)))
+          (when tzif (cache-and-return trimmed tzif)))
+        (let ((abbr (asql.exec::%window-parse-tz-offset-sec trimmed)))
+          (when abbr (cache-and-return trimmed abbr)))
+        (let ((posix (pg-parse-posix-tz trimmed)))
+          (when posix (cache-and-return trimmed posix)))
+        (values nil nil)))))
+
+(defun pg-tz-offset-at (tz-spec utc-sec)
+  "Return signed seconds east of UTC for TZ-SPEC at integer UTC-SEC."
+  (multiple-value-bind (_ rule) (pg-resolve-timezone-spec tz-spec)
+    (declare (ignore _))
+    (cond
+      ((integerp rule) rule)
+      ((pg-posix-tz-p rule) (pg-posix-tz-offset-at rule utc-sec))
+      ((pg-tz-rule-p rule)
+       (let* ((trans (pg-tz-rule-transitions rule))
+              (offs (pg-tz-rule-offsets rule))
+              (n (length trans)))
+         (cond
+           ((= n 0)
+            (if (pg-tz-rule-posix-rule rule)
+                (pg-posix-tz-offset-at (pg-tz-rule-posix-rule rule) utc-sec)
+                (pg-tz-rule-default-offset rule)))
+           ((< utc-sec (aref trans 0))
+            (pg-tz-rule-default-offset rule))
+           ((>= utc-sec (aref trans (1- n)))
+            (if (pg-tz-rule-posix-rule rule)
+                (pg-posix-tz-offset-at (pg-tz-rule-posix-rule rule) utc-sec)
+                (aref offs (1- n))))
+           (t
+            (let ((lo 0) (hi (1- n)))
+              (loop while (< lo hi) do
+                (let ((mid (ash (+ lo hi 1) -1)))
+                  (if (<= (aref trans mid) utc-sec)
+                      (setq lo mid)
+                      (setq hi (1- mid)))))
+              (aref offs lo))))))
+      (t 0))))
+
+(defun pg-sync-session-tz-to-db (sess)
+  "Synchronize SESS's active TimeZone into its embedded DB settings."
+  (let ((db (pg-session-db sess)))
+    (when db
+      (asql.exec::setting-set db "timezone" (pg-session-effective-tz sess)))))
+
 (defun pg-exec-sql-for-session (sess sql &optional params)
-  "Execute SQL (with optional PARAMS) for SESS, preserving PG failed-TX semantics.
-Inside an aborted transaction, only validated single TX-control statements may run:
-COMMIT executes ROLLBACK (emitting tag ROLLBACK), and a successful ROLLBACK TO
-clears PG-SESSION-FAILED-TX."
+  "Execute SQL (with optional PARAMS) for SESS, preserving PG failed-TX semantics
+and tracking session/local TimeZone across SET, SAVEPOINT, COMMIT, and ROLLBACK."
   (let* ((db (pg-session-db sess))
          (in-failed-tx (and (pg-db-tx-active-p sess)
                             (pg-session-failed-tx sess)))
@@ -2066,12 +2436,92 @@ clears PG-SESSION-FAILED-TX."
              (if (and in-failed-tx (eq tx-kind :commit))
                  "ROLLBACK"
                  sql))
-           (res (if params
-                    (execute-sql-params db exec-sql-text params)
-                    (execute-sql db exec-sql-text nil))))
-      (when (eq tx-kind :rollback-to)
-        (setf (pg-session-failed-tx sess) nil))
-      res)))
+           (was-tx (pg-db-tx-active-p sess))
+           (old-effective-tz (pg-session-effective-tz sess))
+           (parsed-stmt (let ((parts (pg-split-sql exec-sql-text)))
+                          (when (and parts (null (cdr parts)))
+                            (handler-case
+                                (let ((stmts (asql.sql:parse-sql-all (first parts))))
+                                  (when (and stmts (null (cdr stmts)))
+                                    (first stmts)))
+                              (error () nil)))))
+           (set-tz-p (and parsed-stmt
+                          (asql.sql::stmt-set-p parsed-stmt)
+                          (string-equal (asql.sql::stmt-set-name parsed-stmt) "timezone")))
+           (set-local-p (and set-tz-p
+                             (equal (second (pg-leading-words exec-sql-text 2)) "local")))
+           (norm-tz nil))
+      (when set-tz-p
+        (let* ((raw-val (or (asql.sql::stmt-set-value parsed-stmt) "UTC")))
+          (multiple-value-bind (cn rule) (pg-resolve-timezone-spec raw-val)
+            (declare (ignore rule))
+            (unless cn
+              (pg-raise "22023"
+                        (format nil "invalid value for parameter \"TimeZone\": \"~A\"" raw-val)))
+            (setq norm-tz cn))))
+      (let ((res (if params
+                     (execute-sql-params db exec-sql-text params)
+                     (execute-sql db exec-sql-text nil))))
+        (when (eq tx-kind :rollback-to)
+          (setf (pg-session-failed-tx sess) nil))
+        (let ((now-tx (pg-db-tx-active-p sess)))
+          (cond
+            ((and (not was-tx) now-tx)
+             (setf (pg-session-tx-entry-tz sess) (pg-session-session-tz sess)
+                   (pg-session-local-tz sess) nil
+                   (pg-session-tz-savepoints sess) nil))
+            ((and was-tx (not now-tx))
+             (when (or (eq tx-kind :rollback)
+                       (eq tx-kind :commit)
+                       (and parsed-stmt (asql.sql:stmt-rollback-p parsed-stmt)))
+               (setf (pg-session-session-tz sess) (pg-session-tx-entry-tz sess)))
+             (setf (pg-session-local-tz sess) nil
+                   (pg-session-tz-savepoints sess) nil)
+             (pg-sync-session-tz-to-db sess))
+            (set-tz-p
+             (if set-local-p
+                 (when now-tx
+                   (setf (pg-session-local-tz sess) norm-tz))
+                 (setf (pg-session-session-tz sess) norm-tz
+                       (pg-session-local-tz sess) nil))
+             (pg-sync-session-tz-to-db sess))
+            ((and parsed-stmt (asql.sql::stmt-reset-p parsed-stmt))
+             (let ((rname (asql.sql::stmt-reset-name parsed-stmt)))
+               (cond
+                 ((string-equal rname "all")
+                  (setf (pg-session-session-tz sess) "UTC"
+                        (pg-session-local-tz sess) nil
+                        (pg-session-tx-entry-tz sess) "UTC"
+                        (pg-session-tz-savepoints sess) nil)
+                  (pg-sync-session-tz-to-db sess))
+                 ((string-equal rname "timezone")
+                  (setf (pg-session-session-tz sess) "UTC"
+                        (pg-session-local-tz sess) nil)
+                  (pg-sync-session-tz-to-db sess)))))
+            ((and parsed-stmt (asql.sql:stmt-savepoint-p parsed-stmt))
+             (push (list (string-downcase (asql.sql:stmt-savepoint-name parsed-stmt))
+                         (pg-session-session-tz sess)
+                         (pg-session-local-tz sess))
+                   (pg-session-tz-savepoints sess)))
+            ((and parsed-stmt (asql.sql:stmt-rollback-to-p parsed-stmt))
+             (let* ((sp-name (string-downcase (asql.sql:stmt-rollback-to-name parsed-stmt)))
+                    (tail (member sp-name (pg-session-tz-savepoints sess)
+                                  :key #'first :test #'string=)))
+               (when tail
+                 (setf (pg-session-session-tz sess) (second (car tail))
+                       (pg-session-local-tz sess) (third (car tail))
+                       (pg-session-tz-savepoints sess) tail)
+                 (pg-sync-session-tz-to-db sess))))
+            ((and parsed-stmt (asql.sql:stmt-release-p parsed-stmt))
+             (let* ((sp-name (string-downcase (asql.sql:stmt-release-name parsed-stmt)))
+                    (tail (member sp-name (pg-session-tz-savepoints sess)
+                                  :key #'first :test #'string=)))
+               (when tail
+                 (setf (pg-session-tz-savepoints sess) (cdr tail)))))))
+        (let ((new-effective-tz (pg-session-effective-tz sess)))
+          (unless (string= old-effective-tz new-effective-tz)
+            (pg-out-parameter-status sess "TimeZone" new-effective-tz)))
+        res))))
 
 (defun pg-handle-query (sess payload)
   (setf (pg-session-ignore-until-sync sess) nil)
@@ -2104,8 +2554,9 @@ clears PG-SESSION-FAILED-TX."
                            (let ((res (pg-exec-sql-for-session sess stmt-sql nil)))
                              (when res
                                (if (result-columns res)
-                                   (multiple-value-bind (hint-oids col-scales)
-                                       (pg-sql-column-oids-and-scales stmt-sql nil db)
+                                   (multiple-value-bind (hint-oids col-scales col-fmts)
+                                       (pg-sql-column-metadata stmt-sql nil db)
+                                     (setq res (pg-apply-result-col-fmts sess res col-fmts))
                                      (pg-emit-result sess res hint-oids col-scales))
                                    (pg-emit-result sess res nil nil))))))
                    (asql-error (e)
@@ -2270,6 +2721,61 @@ clears PG-SESSION-FAILED-TX."
        (let ((s (string-downcase (string-trim-ws ty))))
          (or (string= s "real") (string= s "float4")))))
 
+(defun pg-collapse-ascii-ws (s)
+  (asql.exec::%pg-collapse-ascii-ws s))
+
+(defun pg-parse-temporal-type-precision (ty base-names tz-suffix &optional require-tz-suffix)
+  "Parse a temporal type string TY matching BASE-NAMES with optional (p) and TZ-SUFFIX.
+When REQUIRE-TZ-SUFFIX is T, TZ-SUFFIX must be present.
+Returns (values T prec-or-nil) or NIL."
+  (when (stringp ty)
+    (let* ((u (pg-collapse-ascii-ws (string-upcase ty)))
+           (paren (position #\( u)))
+      (if (null paren)
+          (when (or (and (not require-tz-suffix)
+                         (member u base-names :test #'string=))
+                    (and tz-suffix
+                         (string= u (concatenate 'string (first base-names) " " tz-suffix))))
+            (values t nil))
+          (let ((close (position #\) u :start (1+ paren))))
+            (when close
+              (let* ((before (pg-collapse-ascii-ws (subseq u 0 paren)))
+                     (inner (string-trim-ws (subseq u (1+ paren) close)))
+                     (after (pg-collapse-ascii-ws (subseq u (1+ close)))))
+                (when (and (or (and (not require-tz-suffix)
+                                    (member before base-names :test #'string=)
+                                    (= (length after) 0))
+                               (and tz-suffix
+                                    (string= before (first base-names))
+                                    (string= after tz-suffix)))
+                           (> (length inner) 0)
+                           (every #'digit-char-p inner))
+                  (values t (max 0 (min 6 (parse-integer inner))))))))))))
+
+(defun pg-time-type-precision (ty)
+  "If TY denotes TIME[(p)] [WITHOUT TIME ZONE], return (values T prec-or-nil)."
+  (pg-parse-temporal-type-precision ty '("TIME") "WITHOUT TIME ZONE" nil))
+
+(defun pg-timetz-type-precision (ty)
+  "If TY denotes TIMETZ[(p)] / TIME[(p)] WITH TIME ZONE, return (values T prec-or-nil)."
+  (asql.exec::%pg-timetz-type-precision ty))
+
+(defun pg-timestamptz-type-precision (ty)
+  "If TY denotes TIMESTAMPTZ[(p)] / TIMESTAMP[(p)] WITH TIME ZONE, return (values T prec-or-nil)."
+  (or (pg-parse-temporal-type-precision ty '("TIMESTAMPTZ") nil nil)
+      (pg-parse-temporal-type-precision ty '("TIMESTAMP") "WITH TIME ZONE" t)))
+
+(defun pg-text-cast-type-p (ty)
+  "True when TY denotes TEXT / VARCHAR / CHAR / BPCHAR (with optional length)."
+  (when (stringp ty)
+    (let* ((s (string-trim-ws ty))
+           (paren (position #\( s))
+           (base (pg-collapse-ascii-ws (string-upcase (if paren (subseq s 0 paren) s)))))
+      (and (member base '("TEXT" "VARCHAR" "CHAR" "CHARACTER"
+                          "CHARACTER VARYING" "BPCHAR")
+                   :test #'string=)
+           t))))
+
 (defun pg-int-or-numeric-type-name-p (ty)
   "True when type name TY denotes PG integer or numeric/decimal (not float4/float8)."
   (when (stringp ty)
@@ -2300,6 +2806,9 @@ clears PG-SESSION-FAILED-TX."
   (cond ((pg-bool-type-name-p type-str) +oid-bool+)
         ((pg-jsonb-type-name-p type-str) +oid-jsonb+)
         ((pg-float4-type-name-p type-str) +oid-float4+)
+        ((pg-time-type-precision type-str) +oid-time+)
+        ((pg-timetz-type-precision type-str) +oid-timetz+)
+        ((pg-timestamptz-type-precision type-str) +oid-timestamptz+)
         (t nil)))
 
 (defparameter *pg-bool-catalog-cols*
@@ -2695,6 +3204,9 @@ never leak column OID hints."
        (cond ((pg-bool-type-name-p ty) +oid-bool+)
              ((pg-jsonb-type-name-p ty) +oid-jsonb+)
              ((pg-float4-type-name-p ty) +oid-float4+)
+             ((pg-time-type-precision ty) +oid-time+)
+             ((pg-timetz-type-precision ty) +oid-timetz+)
+             ((pg-timestamptz-type-precision ty) +oid-timestamptz+)
              (t nil))))
     ((and (asql.sql:unary-expr-p e)
           (member (asql.sql:unary-expr-op e) '(:neg :pos :plus)))
@@ -2707,6 +3219,10 @@ never leak column OID hints."
                            "jsonb_delete" "jsonb_delete_path" "jsonb_strip_nulls" "jsonb_concat")
                       :test #'string=)
               +oid-jsonb+)
+             ((member fn '("now" "current_timestamp" "transaction_timestamp"
+                           "statement_timestamp" "clock_timestamp")
+                      :test #'string=)
+              +oid-timestamptz+)
              ((member fn '("first_value" "last_value" "nth_value" "lag" "lead"
                            "nullif" "min" "max")
                       :test #'string=)
@@ -2850,18 +3366,9 @@ never leak column OID hints."
 
 (defun pg-sql-column-oids-and-scales (sql &optional param-oids db)
   "Single-parse helper returning (values hint-oids col-scales) for SQL."
-  (handler-case
-      (let ((stmts (asql.sql:parse-sql-all sql)))
-        (when (and stmts (null (cdr stmts)))
-          (let* ((stmt (first stmts))
-                 (pg (postgres-dialect-p))
-                 (raw-items (and pg (pg-extract-select-items-sql sql)))
-                 (oids (pg-sql-column-oids-from-stmt stmt raw-items pg param-oids db))
-                 (scales (and pg
-                              (let ((sc (pg-query-col-scales stmt db nil raw-items)))
-                                (when (some #'identity sc) sc)))))
-            (values oids scales))))
-    (error () (values nil nil))))
+  (multiple-value-bind (oids scales _fmts) (pg-sql-column-metadata sql param-oids db)
+    (declare (ignore _fmts))
+    (values oids scales)))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; PostgreSQL NUMERIC(p, s) scale inference (PG mode only)
@@ -2875,18 +3382,30 @@ never leak column OID hints."
            (base (string-upcase (string-trim-ws (if paren (subseq s 0 paren) s)))))
       (or (string= base "NUMERIC") (string= base "DECIMAL")))))
 
-(defun pg-parse-numeric-scale (type-str)
-  "Extract non-negative scale S from a declared type like NUMERIC(12, 2) or DECIMAL(10,4).
-Returns NIL when no explicit scale is declared."
+(defun pg-parse-numeric-precision-scale (type-str)
+  "Extract (values T precision scale) from NUMERIC(p, s) or NUMERIC(p) (scale 0).
+Returns (values NIL NIL NIL) when no explicit typmod is present."
   (when (and (stringp type-str) (pg-numeric-base-type-p type-str))
     (let* ((lp (position #\( type-str))
-           (rp (and lp (position #\) type-str :start lp)))
-           (comma (and lp rp (position #\, type-str :start lp :end rp))))
-      (when comma
-        (let* ((raw (string-trim-ws (subseq type-str (1+ comma) rp)))
-               (n (length raw)))
-          (when (and (> n 0) (every #'digit-char-p raw))
-            (parse-integer raw)))))))
+           (rp (and lp (position #\) type-str :start lp))))
+      (when rp
+        (let ((comma (position #\, type-str :start lp :end rp)))
+          (if comma
+              (let ((ps (string-trim-ws (subseq type-str (1+ lp) comma)))
+                    (ss (string-trim-ws (subseq type-str (1+ comma) rp))))
+                (when (and (> (length ps) 0) (every #'digit-char-p ps)
+                           (> (length ss) 0) (every #'digit-char-p ss))
+                  (values t (parse-integer ps) (parse-integer ss))))
+              (let ((ps (string-trim-ws (subseq type-str (1+ lp) rp))))
+                (when (and (> (length ps) 0) (every #'digit-char-p ps))
+                  (values t (parse-integer ps) 0)))))))))
+
+(defun pg-parse-numeric-scale (type-str)
+  "Extract non-negative scale S from a declared type like NUMERIC(12, 2), DECIMAL(10,4), or NUMERIC(5).
+Returns NIL when no explicit scale is declared."
+  (multiple-value-bind (ok _p s) (pg-parse-numeric-precision-scale type-str)
+    (declare (ignore _p))
+    (when ok s)))
 
 (defun pg-string-decimal-scale (s)
   "Return explicit fractional digit count of plain decimal string S, or NIL."
@@ -3069,10 +3588,11 @@ never leak numeric scales or integer/numeric types."
               ((asql.sql:subquery-ref-p src)
                (let* ((sq (asql.sql:subquery-ref-query src))
                       (scales (pg-query-col-scales sq db cte-env))
-                      (sel (cond ((asql.sql:stmt-select-p sq) sq)
-                                 ((and (asql.sql:stmt-setop-p sq)
-                                       (asql.sql:stmt-select-p (asql.sql:stmt-setop-left sq)))
-                                  (asql.sql:stmt-setop-left sq))
+                      (inner (if (asql.sql:stmt-with-p sq) (asql.sql:stmt-with-query sq) sq))
+                      (sel (cond ((asql.sql:stmt-select-p inner) inner)
+                                 ((and (asql.sql:stmt-setop-p inner)
+                                       (asql.sql:stmt-select-p (asql.sql:stmt-setop-left inner)))
+                                  (asql.sql:stmt-setop-left inner))
                                  (t nil))))
                  (when (and sel scales)
                    (let ((idx 0))
@@ -3243,32 +3763,165 @@ never leak numeric scales or integer/numeric types."
                 (pg-expr-numeric-scale (asql.sql:select-item-expr it) sources db cte-env))
               returning))))
 
-(defun pg-raw-cast-numeric-scale (raw)
-  "Extract explicit scale S from a top-level CAST(... AS NUMERIC(p, s)) or ::NUMERIC(p, s)
-in raw SELECT item text RAW (since the AST parser strips typmod from CAST-EXPR-TYPE)."
+(defun pg-raw-skip-ident-or-kw (s i n)
+  (let ((j i))
+    (loop while (and (< j n) (pg-ident-char-p (char s j))) do (incf j))
+    j))
+
+(defun pg-raw-read-type-spec (s i n)
+  "Read a SQL type specification (e.g. 'NUMERIC(5,2)' or 'TIME(3) WITH TIME ZONE')
+from S starting at I.  Returns (values trimmed-type-str next-idx) or (values NIL I)."
+  (let ((start (pg-skip-ws-and-comments s i n)))
+    (when (or (>= start n) (not (alpha-char-p (char s start))))
+      (return-from pg-raw-read-type-spec (values nil i)))
+    (let ((p (pg-raw-skip-ident-or-kw s start n)))
+      (let ((w1 (string-downcase (subseq s start p)))
+            (q (pg-skip-ws-and-comments s p n)))
+        ;; Schema-qualified type (e.g. pg_catalog.numeric)
+        (when (and (< q n) (char= (char s q) #\.))
+          (let ((s2 (pg-skip-ws-and-comments s (1+ q) n)))
+            (when (and (< s2 n) (alpha-char-p (char s s2)))
+              (setq p (pg-raw-skip-ident-or-kw s s2 n)
+                    w1 (string-downcase (subseq s s2 p))
+                    q (pg-skip-ws-and-comments s p n)))))
+        ;; Multi-word base names: double precision, character varying
+        (when (and (< q n) (alpha-char-p (char s q)))
+          (let* ((p2 (pg-raw-skip-ident-or-kw s q n))
+                 (w2 (string-downcase (subseq s q p2))))
+            (when (or (and (string= w1 "double") (string= w2 "precision"))
+                      (and (string= w1 "character") (string= w2 "varying")))
+              (setq p p2
+                    q (pg-skip-ws-and-comments s p n)))))
+        ;; Optional (p[, s]) typmod
+        (when (and (< q n) (char= (char s q) #\())
+          (let ((depth 1) (k (1+ q)))
+            (loop while (and (< k n) (> depth 0)) do
+              (let ((ch (char s k)))
+                (cond ((char= ch #\() (incf depth))
+                      ((char= ch #\)) (decf depth))))
+              (incf k))
+            (when (= depth 0)
+              (setq p k
+                    q (pg-skip-ws-and-comments s p n)))))
+        ;; Optional WITH/WITHOUT TIME ZONE
+        (when (and (< q n) (alpha-char-p (char s q))
+                   (or (string= w1 "time") (string= w1 "timestamp")))
+          (let* ((p2 (pg-raw-skip-ident-or-kw s q n))
+                 (w2 (string-downcase (subseq s q p2))))
+            (when (or (string= w2 "with") (string= w2 "without"))
+              (let ((q2 (pg-skip-ws-and-comments s p2 n)))
+                (when (and (< q2 n) (alpha-char-p (char s q2)))
+                  (let* ((p3 (pg-raw-skip-ident-or-kw s q2 n))
+                         (w3 (string-downcase (subseq s q2 p3))))
+                    (when (string= w3 "time")
+                      (let ((q3 (pg-skip-ws-and-comments s p3 n)))
+                        (when (and (< q3 n) (alpha-char-p (char s q3)))
+                          (let* ((p4 (pg-raw-skip-ident-or-kw s q3 n))
+                                 (w4 (string-downcase (subseq s q3 p4))))
+                            (when (string= w4 "zone")
+                              (setq p p4
+                                    q (pg-skip-ws-and-comments s p n)))))))))))))
+        ;; Optional [] array suffixes
+        (loop while (and (< (+ q 1) n)
+                         (char= (char s q) #\[)) do
+          (let ((rb (position #\] s :start q)))
+            (unless rb (return))
+            (setq p (1+ rb)
+                  q (pg-skip-ws-and-comments s p n))))
+        (values (string-trim-ws (subseq s start p)) p)))))
+
+(defun pg-raw-outer-cast-type (raw)
+  "Extract the outermost CAST target type string (including any (p,s) / (p) typmod)
+from raw SELECT item text RAW, or NIL."
   (when (stringp raw)
-    (let* ((low (string-downcase raw))
-           (n (length low))
-           (i 0)
-           (last-scale nil))
-      (loop while (< i n) do
-        (let ((ch (char low i)))
-          (cond
-            ((char= ch #\') (setq i (pg-skip-quoted low i n #\')))
-            ((char= ch #\") (setq i (pg-skip-quoted low i n #\")))
-            ((and (or (and (<= (+ i 7) n) (string= low "numeric" :start1 i :end1 (+ i 7)))
-                      (and (<= (+ i 7) n) (string= low "decimal" :start1 i :end1 (+ i 7))))
-                  (or (= i 0) (not (pg-ident-char-p (char low (1- i))))))
-             (let ((j (pg-skip-ws-and-comments low (+ i 7) n)))
-               (if (and (< j n) (char= (char low j) #\())
-                   (let ((rp (position #\) low :start j)))
-                     (when rp
-                       (let ((sc (pg-parse-numeric-scale (subseq low i (1+ rp)))))
-                         (when sc (setq last-scale sc)))
-                       (setq i (1+ rp))))
-                   (setq i j))))
-            (t (incf i)))))
-      last-scale)))
+    (let* ((s (string-trim-ws raw))
+           (n (length s))
+           (i (pg-skip-ws-and-comments s 0 n)))
+      ;; Unwrap outer balanced (...) if it wraps the whole expression (before optional alias).
+      (loop while (and (< i n) (char= (char s i) #\()) do
+        (let ((depth 1) (j (1+ i)) (close nil))
+          (loop while (and (< j n) (> depth 0)) do
+            (let ((ch (char s j)))
+              (cond ((char= ch #\') (setq j (pg-skip-quoted s j n #\')))
+                    ((char= ch #\") (setq j (pg-skip-quoted s j n #\")))
+                    ((char= ch #\() (incf depth) (incf j))
+                    ((char= ch #\)) (decf depth) (when (= depth 0) (setq close j)) (incf j))
+                    (t (incf j)))))
+          (unless close (return))
+          (let ((tail (pg-skip-ws-and-comments s (1+ close) n)))
+            ;; Only unwrap if tail is empty or looks like an alias (starts with alpha/quote, not :: or op)
+            (if (or (>= tail n)
+                    (alpha-char-p (char s tail))
+                    (char= (char s tail) #\")
+                    (char= (char s tail) #\_))
+                (setq s (string-trim-ws (subseq s (1+ i) close))
+                      n (length s)
+                      i (pg-skip-ws-and-comments s 0 n))
+                (return)))))
+      ;; 1. Find the LAST top-level `::' at depth 0
+      (let ((depth 0) (k i) (last-cast-pos nil))
+        (loop while (< k n) do
+          (let ((ch (char s k)))
+            (cond ((char= ch #\') (setq k (pg-skip-quoted s k n #\')))
+                  ((char= ch #\") (setq k (pg-skip-quoted s k n #\")))
+                  ((and (char= ch #\-) (< (1+ k) n) (char= (char s (1+ k)) #\-))
+                   (setq k (pg-skip-line-comment s k n)))
+                  ((and (char= ch #\/) (< (1+ k) n) (char= (char s (1+ k)) #\*))
+                   (setq k (pg-skip-block-comment s k n)))
+                  ((char= ch #\() (incf depth) (incf k))
+                  ((char= ch #\)) (when (> depth 0) (decf depth)) (incf k))
+                  ((and (= depth 0) (char= ch #\:) (< (1+ k) n) (char= (char s (1+ k)) #\:))
+                   (setq last-cast-pos (+ k 2)
+                         k (+ k 2)))
+                  (t (incf k)))))
+        (when last-cast-pos
+          (multiple-value-bind (ty _next) (pg-raw-read-type-spec s last-cast-pos n)
+            (declare (ignore _next))
+            (when ty (return-from pg-raw-outer-cast-type ty)))))
+      ;; 2. Check for outer CAST(<expr> AS <type>)
+      (when (< i n)
+        (multiple-value-bind (kw j) (pg-read-word s i)
+          (when (equal kw "cast")
+            (let ((lp (pg-skip-ws-and-comments s j n)))
+              (when (and (< lp n) (char= (char s lp) #\())
+                (let ((depth 1) (k (1+ lp)) (as-pos nil) (close nil))
+                  (loop while (and (< k n) (> depth 0)) do
+                    (let ((ch (char s k)))
+                      (cond ((char= ch #\') (setq k (pg-skip-quoted s k n #\')))
+                            ((char= ch #\") (setq k (pg-skip-quoted s k n #\")))
+                            ((and (char= ch #\-) (< (1+ k) n) (char= (char s (1+ k)) #\-))
+                             (setq k (pg-skip-line-comment s k n)))
+                            ((and (char= ch #\/) (< (1+ k) n) (char= (char s (1+ k)) #\*))
+                             (setq k (pg-skip-block-comment s k n)))
+                            ((char= ch #\() (incf depth) (incf k))
+                            ((char= ch #\))
+                             (decf depth)
+                             (when (= depth 0) (setq close k))
+                             (incf k))
+                            ((and (= depth 1) (alpha-char-p ch)
+                                  (or (= k (1+ lp))
+                                      (not (pg-ident-char-p (char s (1- k))))))
+                             (let ((m (pg-raw-skip-ident-or-kw s k n)))
+                               (when (string-equal (subseq s k m) "as")
+                                 (setq as-pos m))
+                               (setq k m)))
+                            (t (incf k)))))
+                  (when (and as-pos close)
+                    (return-from pg-raw-outer-cast-type
+                      (string-trim-ws (subseq s as-pos close))))))))))
+      ;; 3. Check for typed literal: TYPE(mods) [WITH/WITHOUT TIME ZONE] '...'
+      (multiple-value-bind (ty next) (pg-raw-read-type-spec s i n)
+        (when ty
+          (let ((q (pg-skip-ws-and-comments s next n)))
+            (when (and (< q n) (char= (char s q) #\'))
+              ty)))))))
+
+(defun pg-raw-cast-numeric-scale (raw)
+  "Extract explicit scale S from an outer CAST(... AS NUMERIC(p, s)) or ::NUMERIC(p, s)
+in raw SELECT item text RAW (since the AST parser strips typmod from CAST-EXPR-TYPE)."
+  (let ((outer (pg-raw-outer-cast-type raw)))
+    (when outer
+      (pg-parse-numeric-scale outer))))
 
 (defun pg-query-col-scales (stmt db &optional cte-env raw-items)
   "Return list of per-column NUMERIC scales (or NILs) for STMT, or NIL if none."
@@ -3286,12 +3939,15 @@ in raw SELECT item text RAW (since the AST parser strips typmod from CAST-EXPR-T
              (idx 0))
          (dolist (it items (nreverse out))
            (let* ((e (asql.sql:select-item-expr it))
-                  (sc (pg-expr-numeric-scale e sources db cte-env)))
-             (when (and (null sc)
-                        raw-items
-                        (asql.sql:cast-expr-p e)
-                        (pg-numeric-base-type-p (asql.sql:cast-expr-type e)))
-               (setq sc (pg-raw-cast-numeric-scale (nth idx raw-items))))
+                  (raw (and raw-items (nth idx raw-items)))
+                  (raw-ty (when (and raw
+                                     (asql.sql:cast-expr-p e)
+                                     (pg-numeric-base-type-p (asql.sql:cast-expr-type e))
+                                     (null (pg-parse-numeric-scale (asql.sql:cast-expr-type e))))
+                            (pg-raw-outer-cast-type raw)))
+                  (raw-sc (and raw-ty (pg-parse-numeric-scale raw-ty)))
+                  (sc (or raw-sc
+                          (pg-expr-numeric-scale e sources db cte-env))))
              (push sc out))
            (incf idx)))))
     ((asql.sql:stmt-setop-p stmt)
@@ -3316,6 +3972,521 @@ in raw SELECT item text RAW (since the AST parser strips typmod from CAST-EXPR-T
                               (asql.sql:stmt-delete-returning stmt)
                               (asql.sql:stmt-delete-ctes stmt) db))
     (t nil)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL temporal & typmod column display formatting (PG mode only)
+;;;; ---------------------------------------------------------------------------
+
+(defun pg-type-to-col-fmt (type-str)
+  "Map a declared column or cast type string TYPE-STR to a wire formatting spec, or NIL."
+  (when (stringp type-str)
+    (multiple-value-bind (num-ok p s) (pg-parse-numeric-precision-scale type-str)
+      (when num-ok
+        (return-from pg-type-to-col-fmt (list :numeric-cast p s))))
+    (multiple-value-bind (tz-ok prec) (pg-timetz-type-precision type-str)
+      (when tz-ok
+        (return-from pg-type-to-col-fmt (list :timetz prec))))
+    (multiple-value-bind (t-ok prec) (pg-time-type-precision type-str)
+      (when t-ok
+        (return-from pg-type-to-col-fmt (list :time prec))))
+    (multiple-value-bind (tstz-ok prec) (pg-timestamptz-type-precision type-str)
+      (when tstz-ok
+        (return-from pg-type-to-col-fmt (list :timestamptz prec))))
+    nil))
+
+(defun pg-temporal-fmt-p (fmt)
+  (and (consp fmt) (member (first fmt) '(:time :timetz :timestamptz))))
+
+(defun pg-cte-col-fmts (ctes db &optional base-oid-env base-fmt-env)
+  "Build (values oid-env fmt-env) for CTES."
+  (let ((oid-env base-oid-env)
+        (fmt-env base-fmt-env))
+    (dolist (cte ctes (values oid-env fmt-env))
+      (let* ((name (string-downcase (asql.sql:cte-def-name cte)))
+             (query (asql.sql:cte-def-query cte))
+             (oids (pg-query-col-oids query db oid-env))
+             (fmts (pg-query-col-fmts query db oid-env fmt-env))
+             (explicit-cols (asql.sql:cte-def-columns cte))
+             (col-names (if explicit-cols
+                            (mapcar #'string-downcase explicit-cols)
+                            (pg-query-output-col-names query)))
+             (opairs nil)
+             (fpairs nil))
+        (when col-names
+          (let ((ncols (length col-names)))
+            (when (and oids (= (length oids) ncols))
+              (dotimes (idx ncols)
+                (let ((cn (nth idx col-names)))
+                  (when cn (push (cons cn (nth idx oids)) opairs))))
+              (setq opairs (nreverse opairs)))
+            (when (and fmts (= (length fmts) ncols))
+              (dotimes (idx ncols)
+                (let ((cn (nth idx col-names))
+                      (fm (nth idx fmts)))
+                  (when (and cn (pg-temporal-fmt-p fm))
+                    (push (cons cn fm) fpairs))))
+              (setq fpairs (nreverse fpairs)))))
+        (setq oid-env (cons (cons name opairs) oid-env)
+              fmt-env (cons (cons name fpairs) fmt-env))))))
+
+(defun pg-lookup-col-fmt (col-expr from-sources db cte-oid-env cte-fmt-env)
+  "Return wire formatting spec for table/CTE/subquery column COL-EXPR, or NIL."
+  (when (and from-sources (asql.sql:col-expr-p col-expr))
+    (let* ((cname (string-downcase (asql.sql:col-expr-name col-expr)))
+           (qualifier (and (asql.sql:col-expr-table col-expr)
+                           (string-downcase (asql.sql:col-expr-table col-expr)))))
+      (dolist (entry from-sources nil)
+        (when (or (null qualifier)
+                  (and (first entry) (string= qualifier (first entry))))
+          (let ((src (second entry))
+                (schema (third entry)))
+            (cond
+              ((stringp src)
+               (let ((cte-entry (and (or (null schema) (string= schema ""))
+                                     (assoc src cte-fmt-env :test #'string=))))
+                 (if cte-entry
+                     (let ((hit (assoc cname (cdr cte-entry) :test #'string=)))
+                       (when hit (return-from pg-lookup-col-fmt (cdr hit))))
+                     (let ((tbl (pg-find-db-table db src schema)))
+                       (when tbl
+                         (let ((cols (asql.exec::asql-table-columns tbl)))
+                           (dotimes (i (length cols))
+                             (let ((ci (aref cols i)))
+                               (when (string-equal (asql.exec::colinfo-name ci) cname)
+                                 (let ((fm (pg-type-to-col-fmt (asql.exec::colinfo-type ci))))
+                                   ;; Only propagate temporal display formatting (not table numeric precision)
+                                   (when (pg-temporal-fmt-p fm)
+                                     (return-from pg-lookup-col-fmt fm))
+                                   (return)))))))))))
+              ((asql.sql:subquery-ref-p src)
+               (let* ((sq (asql.sql:subquery-ref-query src))
+                      (fmts (pg-query-col-fmts sq db cte-oid-env cte-fmt-env))
+                      (inner (if (asql.sql:stmt-with-p sq) (asql.sql:stmt-with-query sq) sq))
+                      (sel (cond ((asql.sql:stmt-select-p inner) inner)
+                                 ((and (asql.sql:stmt-setop-p inner)
+                                       (asql.sql:stmt-select-p (asql.sql:stmt-setop-left inner)))
+                                  (asql.sql:stmt-setop-left inner))
+                                 (t nil))))
+                 (when (and sel fmts)
+                   (let ((idx 0))
+                     (dolist (it (asql.sql:stmt-select-columns sel))
+                       (when (and (equal (pg-select-item-output-name it) cname)
+                                  (pg-temporal-fmt-p (nth idx fmts)))
+                         (return-from pg-lookup-col-fmt (nth idx fmts)))
+                       (incf idx)))))))))))))
+
+(defun pg-source-col-fmts (entry db cte-oid-env cte-fmt-env)
+  "Return list of temporal wire fmt specs (or NILs) for FROM source ENTRY, or :BAIL."
+  (let ((src (second entry))
+        (schema (third entry)))
+    (cond
+      ((stringp src)
+       (let ((cte-entry (and (or (null schema) (string= schema ""))
+                             (assoc src cte-fmt-env :test #'string=))))
+         (if cte-entry
+             (let ((oid-entry (assoc src cte-oid-env :test #'string=)))
+               (if oid-entry
+                   (mapcar (lambda (p)
+                             (let ((hit (assoc (car p) (cdr cte-entry) :test #'string=)))
+                               (and hit (cdr hit))))
+                           (cdr oid-entry))
+                   :bail))
+             (let ((tbl (pg-find-db-table db src schema)))
+               (if tbl
+                   (let* ((cols (asql.exec::asql-table-columns tbl))
+                          (n (length cols))
+                          (out nil))
+                     (dotimes (i n (nreverse out))
+                       (let ((fm (pg-type-to-col-fmt (asql.exec::colinfo-type (aref cols i)))))
+                         (push (and (pg-temporal-fmt-p fm) fm) out))))
+                   :bail)))))
+      ((asql.sql:subquery-ref-p src)
+       (or (mapcar (lambda (fm) (and (pg-temporal-fmt-p fm) fm))
+                   (pg-query-col-fmts (asql.sql:subquery-ref-query src) db cte-oid-env cte-fmt-env))
+           :bail))
+      (t :bail))))
+
+(defun pg-expand-star-fmts (star-expr from-sources db cte-oid-env cte-fmt-env)
+  "Expand STAR-EXPR into a list of column format specs, or :BAIL."
+  (let ((tbl-qual (and (asql.sql:star-expr-table star-expr)
+                       (string-downcase (asql.sql:star-expr-table star-expr))))
+        (out nil)
+        (matched nil))
+    (dolist (entry from-sources)
+      (when (or (null tbl-qual)
+                (and (first entry) (string= tbl-qual (first entry))))
+        (setq matched t)
+        (let ((sfmts (pg-source-col-fmts entry db cte-oid-env cte-fmt-env)))
+          (when (eq sfmts :bail)
+            (return-from pg-expand-star-fmts :bail))
+          (dolist (f sfmts) (push f out)))))
+    (if matched (nreverse out) :bail)))
+
+(defun pg-expr-col-fmt (e from-sources db cte-oid-env cte-fmt-env &optional raw param-oids)
+  "Infer wire display formatting spec for AST expression E, or NIL."
+  (cond
+    ((asql.sql:col-expr-p e)
+     (pg-lookup-col-fmt e from-sources db cte-oid-env cte-fmt-env))
+    ((asql.sql:cast-expr-p e)
+     (let* ((ty (asql.sql:cast-expr-type e))
+            (fm (pg-type-to-col-fmt ty)))
+       (cond
+         ;; Explicit typmod present directly on cast-expr-type (e.g. NUMERIC(5,2), TIME(3) WITH TIME ZONE)
+         ((and fm (or (not (eq (first fm) :timetz)) (second fm)))
+          fm)
+         ;; If parser stripped typmod, check outer cast in raw SELECT item text
+         (raw
+          (let* ((outer (pg-raw-outer-cast-type raw))
+                 (rfm (and outer (pg-type-to-col-fmt outer))))
+            (or rfm
+                fm
+                (when (pg-text-cast-type-p ty)
+                  (let ((inner-fm (pg-expr-col-fmt (asql.sql:cast-expr-arg e)
+                                                   from-sources db cte-oid-env cte-fmt-env nil param-oids)))
+                    (when (pg-temporal-fmt-p inner-fm) inner-fm))))))
+         (fm fm)
+         ((pg-text-cast-type-p ty)
+          (let ((inner-fm (pg-expr-col-fmt (asql.sql:cast-expr-arg e)
+                                           from-sources db cte-oid-env cte-fmt-env nil param-oids)))
+            (when (pg-temporal-fmt-p inner-fm) inner-fm)))
+         (t nil))))
+    ((asql.sql:func-expr-p e)
+     (let ((fn (string-downcase (asql.sql:func-expr-name e)))
+           (args (asql.sql:func-expr-args e)))
+       (cond
+         ((and (null (asql.sql:func-expr-over e))
+               (member fn '("to_json" "to_jsonb") :test #'string=)
+               (= (length args) 1))
+          (let* ((arg (first args))
+                 (arg-oid (pg-expr-oid-hint arg from-sources db cte-oid-env nil param-oids))
+                 (arg-fm (pg-expr-col-fmt arg from-sources db cte-oid-env cte-fmt-env nil param-oids)))
+            (when (or (eql arg-oid +oid-timestamptz+)
+                      (and (consp arg-fm) (eq (first arg-fm) :timestamptz)))
+              (list :json-timestamptz))))
+         ((member fn '("now" "current_timestamp" "transaction_timestamp"
+                       "statement_timestamp" "clock_timestamp")
+                  :test #'string=)
+          (list :timestamptz nil))
+         ((member fn '("first_value" "last_value" "nth_value" "lag" "lead"
+                       "nullif" "min" "max")
+                  :test #'string=)
+          (when args
+            (let ((fm (pg-expr-col-fmt (first args) from-sources db cte-oid-env cte-fmt-env nil param-oids)))
+              (when (pg-temporal-fmt-p fm) fm))))
+         ((member fn '("coalesce" "ifnull") :test #'string=)
+          (dolist (a args nil)
+            (let ((fm (pg-expr-col-fmt a from-sources db cte-oid-env cte-fmt-env nil param-oids)))
+              (when (pg-temporal-fmt-p fm) (return fm)))))
+         (t nil))))
+    ((asql.sql:case-expr-p e)
+     (dolist (w (asql.sql:case-expr-whens e)
+                (when (asql.sql:case-expr-else e)
+                  (let ((fm (pg-expr-col-fmt (asql.sql:case-expr-else e)
+                                            from-sources db cte-oid-env cte-fmt-env nil param-oids)))
+                    (when (pg-temporal-fmt-p fm) fm))))
+       (let ((fm (pg-expr-col-fmt (cdr w) from-sources db cte-oid-env cte-fmt-env nil param-oids)))
+         (when (pg-temporal-fmt-p fm) (return fm)))))
+    ((asql.sql:subquery-expr-p e)
+     (let ((fmts (pg-query-col-fmts (asql.sql:subquery-expr-query e) db cte-oid-env cte-fmt-env nil param-oids)))
+       (when (and fmts (null (cdr fmts)) (pg-temporal-fmt-p (first fmts)))
+         (first fmts))))
+    (t nil)))
+
+(defun pg-query-col-fmts (stmt db &optional cte-oid-env cte-fmt-env raw-items param-oids)
+  "Return list of per-column wire display formatting specs (or NILs) for STMT."
+  (cond
+    ((asql.sql:stmt-with-p stmt)
+     (multiple-value-bind (oenv fenv)
+         (pg-cte-col-fmts (asql.sql:stmt-with-ctes stmt) db cte-oid-env cte-fmt-env)
+       (pg-query-col-fmts (asql.sql:stmt-with-query stmt) db oenv fenv raw-items param-oids)))
+    ((asql.sql:stmt-select-p stmt)
+     (let ((from-sources (nreverse (pg-collect-from-sources (asql.sql:stmt-select-from stmt) nil)))
+           (fmts nil)
+           (idx 0))
+       (dolist (it (asql.sql:stmt-select-columns stmt) (nreverse fmts))
+         (let ((e (asql.sql:select-item-expr it))
+               (raw (and raw-items (nth idx raw-items))))
+           (if (asql.sql:star-expr-p e)
+               (let ((expanded (pg-expand-star-fmts e from-sources db cte-oid-env cte-fmt-env)))
+                 (when (eq expanded :bail)
+                   (return-from pg-query-col-fmts nil))
+                 (dolist (f expanded) (push f fmts)))
+               (push (pg-expr-col-fmt e from-sources db cte-oid-env cte-fmt-env raw param-oids) fmts)))
+         (incf idx))))
+    ((asql.sql:stmt-setop-p stmt)
+     (pg-query-col-fmts (asql.sql:stmt-setop-left stmt) db cte-oid-env cte-fmt-env nil param-oids))
+    (t nil)))
+
+(defun pg-sql-column-metadata (sql &optional param-oids db)
+  "Single-parse helper returning (values hint-oids col-scales col-fmts) for SQL."
+  (handler-case
+      (let ((stmts (asql.sql:parse-sql-all sql)))
+        (when (and stmts (null (cdr stmts)))
+          (let* ((stmt (first stmts))
+                 (pg (postgres-dialect-p))
+                 (raw-items (and pg (pg-extract-select-items-sql sql)))
+                 (oids (pg-sql-column-oids-from-stmt stmt raw-items pg param-oids db))
+                 (scales (and pg
+                              (let ((sc (pg-query-col-scales stmt db nil raw-items)))
+                                (when (some #'identity sc) sc))))
+                 (fmts (and pg
+                            (let ((fm (pg-query-col-fmts stmt db nil nil raw-items param-oids)))
+                              (when (some #'identity fm) fm)))))
+            (values oids scales fmts))))
+    (error () (values nil nil nil))))
+
+(defun pg-parse-hms-frac (time-part)
+  "Parse HH:MM[:SS[.frac]], HHMM[SS[.frac]], or 'allballs'.
+Returns (values hh mm ss frac-us) or (values NIL NIL NIL NIL)."
+  (let* ((trimmed (string-trim-ws time-part))
+         (tlen (length trimmed)))
+    (when (= tlen 0) (return-from pg-parse-hms-frac (values nil nil nil nil)))
+    (when (string-equal trimmed "allballs")
+      (return-from pg-parse-hms-frac (values 0 0 0 0)))
+    (let ((c1 (position #\: trimmed))
+          (hh 0) (mm 0) (ss 0) (frac-str nil))
+      (if c1
+          (let* ((c2 (position #\: trimmed :start (1+ c1)))
+                 (hs (subseq trimmed 0 c1))
+                 (ms (subseq trimmed (1+ c1) (or c2 tlen)))
+                 (sraw (when c2 (subseq trimmed (1+ c2))))
+                 (dot (when sraw (position #\. sraw)))
+                 (ss-part (if dot (subseq sraw 0 dot) sraw))
+                 (frac (when dot (subseq sraw (1+ dot)))))
+            (unless (and (<= 1 (length hs) 2) (every #'digit-char-p hs)
+                         (= (length ms) 2) (every #'digit-char-p ms)
+                         (or (null ss-part) (and (= (length ss-part) 2) (every #'digit-char-p ss-part)))
+                         (or (null frac) (and (> (length frac) 0) (every #'digit-char-p frac))))
+              (return-from pg-parse-hms-frac (values nil nil nil nil)))
+            (setq hh (parse-integer hs)
+                  mm (parse-integer ms)
+                  ss (if ss-part (parse-integer ss-part) 0)
+                  frac-str frac))
+          (let* ((dot (position #\. trimmed))
+                 (core (if dot (subseq trimmed 0 dot) trimmed))
+                 (frac (when dot (subseq trimmed (1+ dot))))
+                 (clen (length core)))
+            (unless (and (every #'digit-char-p core)
+                         (or (= clen 4) (= clen 6))
+                         (or (null frac) (and (> (length frac) 0) (every #'digit-char-p frac))))
+              (return-from pg-parse-hms-frac (values nil nil nil nil)))
+            (setq hh (parse-integer core :end 2)
+                  mm (parse-integer core :start 2 :end 4)
+                  ss (if (= clen 6) (parse-integer core :start 4 :end 6) 0)
+                  frac-str frac)))
+      (let ((has-frac-nz (and frac-str (position-if (lambda (c) (char/= c #\0)) frac-str))))
+        (when (or (> hh 24) (> mm 59) (> ss 59)
+                  (and (= hh 24) (or (/= mm 0) (/= ss 0) has-frac-nz)))
+          (return-from pg-parse-hms-frac (values nil nil nil nil))))
+      (let ((frac-us 0))
+        (when frac-str
+          (let ((flen (length frac-str)))
+            (cond
+              ((<= flen 6)
+               (setq frac-us (* (parse-integer frac-str) (expt 10 (- 6 flen)))))
+              (t
+               (setq frac-us (parse-integer frac-str :end 6))
+               (when (char>= (char frac-str 6) #\5)
+                 (incf frac-us))))))
+        (let ((total-us (+ (* (+ (* hh 3600) (* mm 60) ss) 1000000) frac-us)))
+          (when (> total-us 86400000000)
+            (setq total-us 86400000000))
+          (let* ((tot-s (truncate total-us 1000000))
+                 (fus (rem total-us 1000000)))
+            (values (truncate tot-s 3600)
+                    (truncate (rem tot-s 3600) 60)
+                    (rem tot-s 60)
+                    fus)))))))
+
+(defun pg-split-time-and-tz-display (s)
+  "Split trimmed time/timetz string S into (values time-part tz-offset-sec tz-found-p)."
+  (let ((n (length s)))
+    (when (= n 0)
+      (return-from pg-split-time-and-tz-display (values "" 0 nil)))
+    (when (char-equal (char s (1- n)) #\Z)
+      (return-from pg-split-time-and-tz-display
+        (values (string-trim-ws (subseq s 0 (1- n))) 0 t)))
+    (let ((sp (position #\Space s :from-end t)))
+      (when (and sp (> sp 0) (< (1+ sp) n)
+                 (loop for k from (1+ sp) below n always (alpha-char-p (char s k))))
+        (let ((sec (asql.exec::%window-parse-tz-offset-sec (subseq s (1+ sp)))))
+          (when sec
+            (return-from pg-split-time-and-tz-display
+              (values (string-trim-ws (subseq s 0 sp)) sec t))))))
+    (let ((tp (position-if (lambda (c) (or (char= c #\+) (char= c #\-))) s :start 1)))
+      (when tp
+        (let ((sec (asql.exec::%window-parse-tz-offset-sec (subseq s tp))))
+          (when sec
+            (return-from pg-split-time-and-tz-display
+              (values (string-trim-ws (subseq s 0 tp)) sec t))))))
+    (values s 0 nil)))
+
+(defun pg-format-time-value (v &optional prec)
+  "Format TIME[(prec)] value V as PostgreSQL ISO 'HH:MM:SS[.fff]'."
+  (if (not (stringp v))
+      v
+      (multiple-value-bind (hh mm ss fus) (pg-parse-hms-frac v)
+        (if (null hh)
+            v
+            (multiple-value-bind (rh rm rs rfus)
+                (asql.exec::%pg-round-timetz-us hh mm ss fus prec)
+              (let ((base (format nil "~2,'0D:~2,'0D:~2,'0D" rh rm rs)))
+                (if (= rfus 0)
+                    base
+                    (concatenate 'string base "."
+                                 (string-right-trim '(#\0) (format nil "~6,'0D" rfus))))))))))
+
+(defun pg-format-timetz-value (v &optional prec)
+  "Format TIMETZ / TIME[(prec)] WITH TIME ZONE value V as PostgreSQL ISO 'HH:MM:SS[.fff]+HH[:MM[:SS]]'."
+  (if (not (stringp v))
+      v
+      (let ((trimmed (string-trim-ws v)))
+        (multiple-value-bind (tpart tz-sec found-p) (pg-split-time-and-tz-display trimmed)
+          (declare (ignore found-p))
+          (multiple-value-bind (hh mm ss fus) (pg-parse-hms-frac tpart)
+            (if (null hh)
+                v
+                (multiple-value-bind (rh rm rs rfus)
+                    (asql.exec::%pg-round-timetz-us hh mm ss fus prec)
+                  (let* ((tz-sign (if (< tz-sec 0) -1 1))
+                         (az (abs tz-sec))
+                         (th (truncate az 3600))
+                         (tm (truncate (rem az 3600) 60))
+                         (ts (rem az 60)))
+                    (asql.exec::%pg-format-timetz-canon rh rm rs rfus tz-sign th tm ts)))))))))
+
+(defun pg-parse-ymd-prefix (s)
+  "Parse YYYY-MM-DD into civil day relative to 1970-01-01, or NIL."
+  (let* ((p1 (position #\- s))
+         (p2 (and p1 (position #\- s :start (1+ p1)))))
+    (when (and p1 p2 (> p1 0) (> p2 (1+ p1)) (< (1+ p2) (length s)))
+      (let ((ys (subseq s 0 p1))
+            (ms (subseq s (1+ p1) p2))
+            (ds (subseq s (1+ p2))))
+        (when (and (every #'digit-char-p ys)
+                   (every #'digit-char-p ms)
+                   (every #'digit-char-p ds))
+          (let ((y (parse-integer ys))
+                (m (parse-integer ms))
+                (d (parse-integer ds)))
+            (when (and (<= 1 m 12) (<= 1 d (asql.exec::dt-days-in-month y m)))
+              (asql.exec::dt-days-from-civil y m d))))))))
+
+(defun pg-format-timestamptz-value (v tz-spec &optional prec iso-p)
+  "Format TIMESTAMPTZ value V in session TimeZone TZ-SPEC (with optional precision PREC and ISO-P 'T')."
+  (if (not (stringp v))
+      v
+      (let* ((trimmed (string-trim-ws v))
+             (low (string-downcase trimmed)))
+        (cond
+          ((or (string= low "infinity") (string= low "+infinity")) "infinity")
+          ((string= low "-infinity") "-infinity")
+          (t
+           (let* ((sep (position-if (lambda (c) (or (char= c #\Space) (char= c #\T) (char= c #\t)))
+                                    trimmed))
+                  (dpart (if sep (subseq trimmed 0 sep) trimmed))
+                  (day (pg-parse-ymd-prefix dpart)))
+             (unless day (return-from pg-format-timestamptz-value v))
+             (let ((hh 0) (mm 0) (ss 0) (fus 0) (in-off 0))
+               (when sep
+                 (let ((rest (string-trim-ws (subseq trimmed (1+ sep)))))
+                   (multiple-value-bind (tpart tz-sec found-p) (pg-split-time-and-tz-display rest)
+                     (multiple-value-bind (ph pm ps pf) (pg-parse-hms-frac tpart)
+                       (unless ph (return-from pg-format-timestamptz-value v))
+                       (setq hh ph mm pm ss ps fus pf)
+                       (setq in-off (if found-p tz-sec 0))))))
+               (let ((utc-sec (- (+ (* day 86400) (* hh 3600) (* mm 60) ss) in-off)))
+                 (when (and (integerp prec) (< prec 6))
+                   (let* ((step (expt 10 (- 6 (max 0 prec))))
+                          (q (truncate fus step))
+                          (r (rem fus step))
+                          (nfus (* (if (>= r (truncate step 2)) (1+ q) q) step)))
+                     (if (>= nfus 1000000)
+                         (progn (incf utc-sec) (setq fus 0))
+                         (setq fus nfus))))
+                 (let* ((out-off (pg-tz-offset-at tz-spec utc-sec))
+                        (out-local (+ utc-sec out-off)))
+                   (multiple-value-bind (oday rem-s) (floor out-local 86400)
+                     (multiple-value-bind (oy om od) (asql.exec::dt-civil-from-days oday)
+                       (let* ((oh (truncate rem-s 3600))
+                              (omin (truncate (rem rem-s 3600) 60))
+                              (osec (rem rem-s 60))
+                              (frac-str (if (= fus 0)
+                                            ""
+                                            (concatenate 'string "."
+                                                         (string-right-trim '(#\0)
+                                                                            (format nil "~6,'0D" fus)))))
+                              (tz-sgn (if (< out-off 0) "-" "+"))
+                              (az (abs out-off))
+                              (th (truncate az 3600))
+                              (tm (truncate (rem az 3600) 60))
+                              (ts (rem az 60))
+                              (tz-str (cond
+                                        (iso-p
+                                         (if (= ts 0)
+                                             (format nil "~A~2,'0D:~2,'0D" tz-sgn th tm)
+                                             (format nil "~A~2,'0D:~2,'0D:~2,'0D" tz-sgn th tm ts)))
+                                        ((and (= tm 0) (= ts 0))
+                                         (format nil "~A~2,'0D" tz-sgn th))
+                                        ((= ts 0)
+                                         (format nil "~A~2,'0D:~2,'0D" tz-sgn th tm))
+                                        (t
+                                         (format nil "~A~2,'0D:~2,'0D:~2,'0D" tz-sgn th tm ts)))))
+                         (format nil "~4,'0D-~2,'0D-~2,'0D~C~2,'0D:~2,'0D:~2,'0D~A~A"
+                                 oy om od (if iso-p #\T #\Space) oh omin osec frac-str tz-str)))))))))))))
+
+(defun pg-format-json-timestamptz-value (v tz-spec)
+  "Reformat JSON-quoted timestamptz string V in active TZ-SPEC using PG ISO-8601 format."
+  (if (not (stringp v))
+      v
+      (handler-case
+          (let* ((node (asql.exec::%pg-jsonb-parse v "to_json"))
+                 (inner (and (eq (asql.exec::jnode-kind node) :string)
+                             (asql.exec::jnode-val node))))
+            (if (stringp inner)
+                (with-output-to-string (out)
+                  (asql.exec::%json-write-string
+                   (pg-format-timestamptz-value inner tz-spec nil t)
+                   out))
+                v))
+        (error () v))))
+
+(defun pg-apply-result-col-fmts (sess res col-fmts)
+  "Apply per-column PG wire formatting/typmod specs COL-FMTS to RES rows before RowDescription."
+  (if (or (null res)
+          (null col-fmts)
+          (not (postgres-dialect-p))
+          (not (some #'identity col-fmts)))
+      res
+      (let* ((tz-spec (pg-session-effective-tz sess))
+             (new-rows
+               (mapcar
+                (lambda (row)
+                  (let ((fmts col-fmts)
+                        (out nil))
+                    (dolist (cell row (nreverse out))
+                      (let ((fm (pop fmts)))
+                        (push (if (or (sql-null-p cell) (null fm))
+                                  cell
+                                  (case (first fm)
+                                    (:numeric-cast
+                                     (asql.exec::%pg-cast-numeric cell t (second fm) (third fm)))
+                                    (:time
+                                     (pg-format-time-value cell (second fm)))
+                                    (:timetz
+                                     (pg-format-timetz-value cell (second fm)))
+                                    (:timestamptz
+                                     (pg-format-timestamptz-value cell tz-spec (second fm) nil))
+                                    (:json-timestamptz
+                                     (pg-format-json-timestamptz-value cell tz-spec))
+                                    (t cell)))
+                              out)))))
+                (result-rows res))))
+        (asql.exec::make-exec-result
+         :columns (result-columns res)
+         :rows new-rows
+         :tag (result-tag res)
+         :command-p (result-command-p res)))))
 
 (defun pg-sql-column-scales (sql db)
   "Best-effort per-column NUMERIC(p, s) scales for SQL in PG mode (NIL otherwise)."
@@ -3361,6 +4532,16 @@ in raw SELECT item text RAW (since the AST parser strips typmod from CAST-EXPR-T
       (let ((res (if (pg-sql-has-code-p sql)
                      (pg-exec-sql-for-session sess sql (pg-portal-params portal))
                      :empty-query)))
+        (when (and res (not (eq res :empty-query)) (result-columns res))
+          (multiple-value-bind (hint-oids col-scales col-fmts)
+              (pg-sql-column-metadata sql (pg-stmt-param-oids stmt) (pg-session-db sess))
+            (when hint-oids
+              (setf (pg-portal-col-oids portal)
+                    (pg-infer-column-oids (result-columns res) (result-rows res) hint-oids)))
+            (when col-scales
+              (setf (pg-portal-col-scales portal) col-scales))
+            (when col-fmts
+              (setq res (pg-apply-result-col-fmts sess res col-fmts)))))
         (setf (pg-portal-result portal) res
               (pg-portal-executed-p portal) t))))
   portal)
