@@ -1468,8 +1468,11 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
   (let ((dt-count (hash-table-count dirty-tables)))
     (when (zerop dt-count)
       (return-from %persist-try-incr-append-fast nil)))
-  (let* ((dirty-rows (asql-db-dirty-rows db))
-         (overflow-p (eq dirty-rows :overflow)))
+  (let ((dirty-rows (asql-db-dirty-rows db)))
+    ;; Fail closed on :overflow: a prior DELETE may have been folded into :overflow,
+    ;; and shifting rows sharing secondary-index keys would corrupt heap slots and indexes.
+    (when (eq dirty-rows :overflow)
+      (return-from %persist-try-incr-append-fast nil))
     (let* ((cat-root (asql.storage::pg-catalog-root pager))
            (n-pages (asql.storage::pg-n-pages pager))
            (free-head (asql.storage::pg-free-head pager))
@@ -1779,7 +1782,7 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
                          (appends (sixth plan))
                          (rows (seventh plan))
                          (same-spine (eighth plan)))
-                     (when (or appends (not same-spine) overflow-p)
+                     (when (or appends (not same-spine))
                        (setf (hs-cell-idx snap) nil))
                      (unless same-spine
                        (setf (hs-rows-head snap) rows))))

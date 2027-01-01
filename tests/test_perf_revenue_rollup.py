@@ -380,7 +380,7 @@ class TestRevenueRollupParity(unittest.TestCase):
             self.assertEqual(_norm_rows(art_res[0]["rows"]), _norm_rows(pg_res[0]["rows"]))
 
     def test_pg_error_fallbacks(self) -> None:
-        """Ambiguous unqualified column (42702), HAVING alias (42703), non-bool HAVING (42804)."""
+        """Ambiguous unqualified column (42702), non-bool HAVING (42804), HAVING alias fallback."""
         with tempfile.TemporaryDirectory(prefix="s63-err-") as tmpdir:
             art_proc = None
             art_client = None

@@ -417,6 +417,18 @@ class TestS62Fixes(unittest.TestCase):
             self.assertEqual(r_idx.returncode, 0, r_idx.stderr)
             self.assertEqual(r_idx.stdout.strip(), "70")
 
+            # Verify secondary-index lookup yields the exact expected rowids (no shifted slots).
+            r_ids = _run_cli_file(
+                db_path,
+                "SELECT id FROM t WHERE k = 1 ORDER BY id;",
+                dialect="sqlite",
+            )
+            self.assertEqual(r_ids.returncode, 0, r_ids.stderr)
+            self.assertEqual(
+                r_ids.stdout.strip().splitlines(),
+                [str(rid) for rid in range(1, 73) if rid not in (68, 69)],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
