@@ -503,6 +503,20 @@ preserving at least MIN-SCALE fractional digits (helper for future NUMERIC(p,s) 
                              frac-raw)))
           (format nil "~A~D.~A" sign int-part frac-str)))))
 
+(defun pg-decimal-format-rounded (mantissa scale target-scale)
+  "Format MANTISSA * 10^-SCALE rounded half-away-from-zero to TARGET-SCALE fractional digits."
+  (if (<= scale target-scale)
+      (pg-decimal-format-parts mantissa scale target-scale)
+      (let* ((neg (< mantissa 0))
+             (abs-m (abs mantissa))
+             (divisor (expt 10 (- scale target-scale)))
+             (q (truncate abs-m divisor))
+             (r (rem abs-m divisor))
+             (half (truncate divisor 2)))
+        (when (>= r half)
+          (incf q))
+        (pg-decimal-format-parts (if neg (- q) q) target-scale target-scale))))
+
 (defun pg-exact-float-mod (x y)
   "Compute exact decimal remainder of numbers X and Y (PG numeric mod).
 Preserves full precision for integers > 2^53 mixed with double-floats.
