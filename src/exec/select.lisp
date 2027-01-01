@@ -437,7 +437,9 @@ unqualified column names still raise 42702)."
                           (residual (cadr plan))
                           (rows (cond
                                   ((or (null lrows) (null rrows)) nil)
-                                  ((and keys (not (nocase-join-p on nil db)))
+                                  ((and keys
+                                        (not (nocase-join-p on nil db))
+                                        (not (%mixed-affinity-join-p on nil lgroups rgroups db)))
                                    (hash-join-rows lrows rrows keys residual groups outers db params
                                                    :inner lwidth rwidth))
                                   (t
@@ -446,6 +448,127 @@ unqualified column names still raise 42702)."
                      (make-rsource :groups groups :rows rows)))))
       (load-leaves ref)
       (values (build-node ref) remaining))))
+
+(defun %mixed-affinity-join-p (on using lgroups rgroups db)
+  "True in SQLite mode when an equi-join ON / USING clause compares columns
+whose declared affinities require SQLite comparison coercion (e.g. INTEGER vs
+BLOB/TEXT or TEXT vs NONE), which a raw hash-join key cannot honor."
+  (when (postgres-dialect-p)
+    (return-from %mixed-affinity-join-p nil))
+  (let ((groups (append lgroups rgroups)))
+    (flet ((pair-needs-coercion-p (laff raff)
+             (multiple-value-bind (al ar) (sql-comparison-affinities laff raff)
+               (or al ar))))
+      (or (and on
+               (let ((found nil))
+                 (dolist (c (conjuncts on))
+                   (when (and (binary-expr-p c) (eq (binary-expr-op c) :eq))
+                     (let ((le (binary-expr-left c))
+                           (re (binary-expr-right c)))
+                       (when (and (col-expr-p le) (col-expr-p re))
+                         (let ((laff (db-column-affinity db (col-expr-name le) (col-expr-table le) groups))
+                               (raff (db-column-affinity db (col-expr-name re) (col-expr-table re) groups)))
+                           (when (pair-needs-coercion-p laff raff)
+                             (setq found t)))))))
+                 found))
+          (and using
+               (some (lambda (nm)
+                       (let ((la nil) (ra nil) (lfound nil) (rfound nil))
+                         (dolist (g lgroups)
+                           (when (find nm (cdr g) :test #'string=)
+                             (setq la (db-column-affinity db nm (car g) lgroups)
+                                   lfound t)
+                             (return)))
+                         (dolist (g rgroups)
+                           (when (find nm (cdr g) :test #'string=)
+                             (setq ra (db-column-affinity db nm (car g) rgroups)
+                                   rfound t)
+                             (return)))
+                         (and lfound rfound (pair-needs-coercion-p la ra))))
+                     using))))))
+
+(defun %sqlite-expr-has-bare-col-p (expr group-by)
+  "True when EXPR references a column outside aggregate calls that is not
+equivalent to any GROUP BY expression."
+  (let ((found nil))
+    (labels ((walk (e)
+               (cond
+                 ((or (null e) found) nil)
+                 ((aggregate-func-node-p e) nil)
+                 ((col-expr-p e)
+                  (unless (some (lambda (g) (%expr-equiv-p e g)) group-by)
+                    (setq found t)))
+                 (t
+                  (dolist (child (expr-subexprs e))
+                    (walk child))))))
+      (walk expr))
+    found))
+
+(defun %sqlite-minmax-bare-col-spec (agg-specs proj having group-by pg-p)
+  "In SQLite mode, when there is a single distinct-free MIN/MAX aggregate and
+the SELECT list or HAVING clause references a bare ungrouped column, return
+that AGG-SPEC so bucket representative rows come from the winning MIN/MAX row."
+  (when (not pg-p)
+    (let ((cand nil)
+          (cnt 0))
+      (dolist (sp agg-specs)
+        (when (and (null (agg-spec-canon-node sp))
+                   (or (eq (agg-spec-kind sp) :min)
+                       (eq (agg-spec-kind sp) :max)))
+          (incf cnt)
+          (setq cand sp)))
+      (when (and (= cnt 1)
+                 (not (agg-spec-distinct cand))
+                 (null (func-expr-order-by (agg-spec-node cand)))
+                 (or (some (lambda (p) (%sqlite-expr-has-bare-col-p (car p) group-by)) proj)
+                     (and having (%sqlite-expr-has-bare-col-p having group-by))))
+        cand))))
+
+(defun %compute-bucket-aggs-with-mm-row (specs mm-spec default-rep rows groups db params outers frame cg0 single-group-p ec pg-p)
+  "Compute AGG-SPECS for one bucket's ROWS in a single pass while capturing
+the winning row for MM-SPEC (for SQLite bare ungrouped columns).
+Returns (values AMAP WINNING-ROW)."
+  (let ((amap (make-hash-table :test 'eq))
+        (fast-states nil)
+        (mm-state nil)
+        (best-row nil)
+        (slow-specs nil)
+        (dup-specs nil))
+    (dolist (sp specs)
+      (cond
+        ((agg-spec-canon-node sp)
+         (push sp dup-specs))
+        ((eq (agg-spec-kind sp) :other)
+         (push sp slow-specs))
+        (t
+         (let ((st (%init-agg-state sp pg-p)))
+           (when (eq sp mm-spec)
+             (setq mm-state st))
+           (push st fast-states)))))
+    (setq fast-states (nreverse fast-states))
+    (when fast-states
+      (dolist (r rows)
+        (when groups
+          (if single-group-p
+              (setf (colgroup-values cg0) r)
+              (fill-reusable-frame frame r)))
+        (dolist (st fast-states)
+          (if (eq st mm-state)
+              (let ((prev (agg-state-best st)))
+                (%update-agg-state st ec pg-p)
+                (when (not (eq (agg-state-best st) prev))
+                  (setq best-row r)))
+              (%update-agg-state st ec pg-p))))
+      (dolist (st fast-states)
+        (setf (gethash (agg-spec-node (agg-state-spec st)) amap)
+              (%finalize-agg-state st pg-p))))
+    (dolist (sp slow-specs)
+      (setf (gethash (agg-spec-node sp) amap)
+            (compute-aggregate (agg-spec-node sp) rows groups db params outers)))
+    (dolist (sp dup-specs)
+      (setf (gethash (agg-spec-node sp) amap)
+            (gethash (agg-spec-canon-node sp) amap)))
+    (values amap (or best-row default-rep))))
 
 (defun %has-cross-join-p (ref)
   (and (join-ref-p ref)
@@ -601,7 +724,9 @@ multi-way joins like SQLite's 17-table select5.test queries."
                    (residual (cadr plan))
                    (rows (cond
                            ((or (null lrows) (null rrows)) nil)
-                           ((and keys (not (nocase-join-p on-expr nil db)))
+                           ((and keys
+                                 (not (nocase-join-p on-expr nil db))
+                                 (not (%mixed-affinity-join-p on-expr nil lgroups rgroups db)))
                             (hash-join-rows lrows rrows keys residual groups outers db params
                                             :inner lwidth rwidth))
                            (on-expr
@@ -3335,6 +3460,752 @@ Returns (values OUTNAMES ROWS T) on match, or (values NIL NIL NIL) to fall back.
                                                          db params outers))
                       (values outnames out-rows t))))))))))))
 
+;;;; ---------------------------------------------------------------------------
+;;;; Fused 2-table INNER/LEFT equi-join + left WHERE/EXISTS semi-join +
+;;;; GROUP BY + aggregate CSE + HAVING + ORDER BY executor (S58)
+;;;; ---------------------------------------------------------------------------
+
+(defun %fljg-spec-equal-p (a b)
+  "Case-sensitive structural equality for compiled FLJG/FGBC specs and plans."
+  (cond
+    ((eq a b) t)
+    ((and (fgbc-agg-plan-p a) (fgbc-agg-plan-p b))
+     (and (eq (fgbc-agg-plan-kind a) (fgbc-agg-plan-kind b))
+          (equal (fgbc-agg-plan-coll a) (fgbc-agg-plan-coll b))
+          (%fljg-spec-equal-p (fgbc-agg-plan-filter-spec a) (fgbc-agg-plan-filter-spec b))
+          (%fljg-spec-equal-p (fgbc-agg-plan-val-spec a) (fgbc-agg-plan-val-spec b))))
+    ((and (stringp a) (stringp b)) (string= a b))
+    ((and (numberp a) (numberp b)) (eql a b))
+    ((and (consp a) (consp b))
+     (and (%fljg-spec-equal-p (car a) (car b))
+          (%fljg-spec-equal-p (cdr a) (cdr b))))
+    (t (eql a b))))
+
+(defun %fljg-pred-left-only-p (spec)
+  "True when compiled FGBC predicate SPEC references only :LEFT columns."
+  (let ((kind (first spec)))
+    (case kind
+      ((:and :or)
+       (and (%fljg-pred-left-only-p (second spec))
+            (%fljg-pred-left-only-p (third spec))))
+      (t
+       (eq (second spec) :left)))))
+
+(defun %fljg-spec-grouped-p (sp gsides gcis ngby)
+  "True when every :COL reference in compiled FLJG spec SP is a GROUP BY key."
+  (let ((kind (first sp)))
+    (case kind
+      (:col
+       (let ((side (second sp))
+             (ci (third sp)))
+         (dotimes (i ngby nil)
+           (when (and (eq (aref gsides i) side)
+                      (= (aref gcis i) ci))
+             (return t)))))
+      (:coalesce
+       (every (lambda (sub) (%fljg-spec-grouped-p sub gsides gcis ngby))
+              (second sp)))
+      ((:arith :cmp)
+       (and (%fljg-spec-grouped-p (third sp) gsides gcis ngby)
+            (%fljg-spec-grouped-p (fourth sp) gsides gcis ngby)))
+      ((:and :or)
+       (and (%fljg-spec-grouped-p (second sp) gsides gcis ngby)
+            (%fljg-spec-grouped-p (third sp) gsides gcis ngby)))
+      (t t))))
+
+(defun %fljg-numeric-spec-p (sp db groups)
+  "Conservative check that compiled FLJG spec SP always produces numeric or NULL."
+  (let ((kind (first sp)))
+    (case kind
+      (:lit
+       (let ((v (second sp)))
+         (or (eq v :sql-null) (integerp v) (floatp v))))
+      (:arith t)
+      (:agg (third sp)) ; precomputed numeric-result flag on (:agg id numeric-p)
+      (:coalesce
+       (every (lambda (sub) (%fljg-numeric-spec-p sub db groups)) (second sp)))
+      (:col
+       (let* ((gi (fourth sp))
+              (ci (fifth sp))
+              (g (nth gi groups))
+              (col-name (aref (cdr g) ci))
+              (aff (db-column-affinity db col-name (car g) groups)))
+         (or (eq aff :integer) (eq aff :real) (eq aff :numeric))))
+      (t nil))))
+
+(defun %fljg-compile-expr (expr groups db add-agg-fn)
+  "Compile a projection/HAVING expression into a compact FLJG spec, or :BAIL.
+Supports literals, columns, deduplicated aggregates, COALESCE, +/-/*, comparisons,
+and boolean AND/OR."
+  (cond
+    ((lit-expr-p expr)
+     (let ((v (lit-expr-value expr)))
+       (list :lit (if (eq v :null) +sql-null+ v))))
+    ((col-expr-p expr)
+     (multiple-value-bind (side ci gi oci) (%fgbc-resolve-col expr groups nil t)
+       (if side
+           (list :col side ci gi oci)
+           :bail)))
+    ((aggregate-func-node-p expr)
+     (let ((ap (%fgbc-compile-agg expr groups nil t db)))
+       (if (eq ap :bail)
+           :bail
+           (let ((k (fgbc-agg-plan-kind ap)))
+             (list :agg
+                   (funcall add-agg-fn ap)
+                   (or (eq k :count-star) (eq k :count)
+                       (eq k :sum) (eq k :avg) (eq k :total)))))))
+    ((and (func-expr-p expr)
+          (string-equal (func-expr-name expr) "coalesce")
+          (not (func-expr-star expr))
+          (not (func-expr-over expr))
+          (not (func-expr-distinct expr))
+          (null (func-expr-order-by expr))
+          (func-expr-args expr))
+     (let ((subspecs nil)
+           (ok t))
+       (dolist (a (func-expr-args expr))
+         (let ((sp (%fljg-compile-expr a groups db add-agg-fn)))
+           (if (eq sp :bail)
+               (progn (setq ok nil) (return))
+               (push sp subspecs))))
+       (if ok
+           (list :coalesce (nreverse subspecs))
+           :bail)))
+    ((binary-expr-p expr)
+     (let ((op (binary-expr-op expr))
+           (le (binary-expr-left expr))
+           (re (binary-expr-right expr)))
+       (cond
+         ((or (eq op :add) (eq op :sub) (eq op :mul))
+          (let ((sl (%fljg-compile-expr le groups db add-agg-fn))
+                (sr (%fljg-compile-expr re groups db add-agg-fn)))
+            (if (or (eq sl :bail) (eq sr :bail))
+                :bail
+                (list :arith op sl sr))))
+         ((or (eq op :eq) (eq op :ne) (eq op :lt) (eq op :le) (eq op :gt) (eq op :ge))
+          (if (or (row-expr-p le) (row-expr-p re)
+                  (subquery-expr-p le) (subquery-expr-p re))
+              :bail
+              (let ((sl (%fljg-compile-expr le groups db add-agg-fn))
+                    (sr (%fljg-compile-expr re groups db add-agg-fn)))
+                (if (or (eq sl :bail) (eq sr :bail)
+                        (not (%fljg-numeric-spec-p sl db groups))
+                        (not (%fljg-numeric-spec-p sr db groups)))
+                    :bail
+                    (let ((coll (compare-collation db le re groups)))
+                      (if (and coll (not (string-equal coll "BINARY")))
+                          :bail
+                          (list :cmp op sl sr (or coll "BINARY"))))))))
+         ((or (eq op :and) (eq op :or))
+          (let ((sl (%fljg-compile-expr le groups db add-agg-fn))
+                (sr (%fljg-compile-expr re groups db add-agg-fn)))
+            (if (or (eq sl :bail) (eq sr :bail))
+                :bail
+                (list op sl sr))))
+         (t :bail))))
+    (t :bail)))
+
+(defun %fljg-bool-spec-p (sp raw-expr)
+  "True when compiled FLJG spec SP (compiled from RAW-EXPR) is provably boolean-valued."
+  (case (first sp)
+    ((:cmp :and :or :is-null :is-not-null) t)
+    (:lit (and (lit-expr-p raw-expr) (lit-expr-bool-p raw-expr)))
+    (t nil)))
+
+(defun %fljg-eval-spec (sp rep-l rep-r final-aggs)
+  (let ((kind (first sp)))
+    (case kind
+      (:lit (second sp))
+      (:col (%fgbc-read-col (second sp) (third sp) rep-l rep-r))
+      (:agg (aref final-aggs (second sp)))
+      (:coalesce
+       (dolist (sub (second sp) +sql-null+)
+         (let ((v (%fljg-eval-spec sub rep-l rep-r final-aggs)))
+           (unless (eq v :sql-null)
+             (return v)))))
+      (:arith
+       (let ((op (second sp))
+             (v1 (%fljg-eval-spec (third sp) rep-l rep-r final-aggs))
+             (v2 (%fljg-eval-spec (fourth sp) rep-l rep-r final-aggs)))
+         (if (and (floatp v1) (floatp v2)
+                  (finite-double-p v1) (finite-double-p v2)
+                  (or (eq op :sub) (eq op :add)))
+             (handler-case
+                 (let ((r (if (eq op :sub) (- v1 v2) (+ v1 v2))))
+                   (if (finite-double-p r) r (sql-arith op v1 v2)))
+               (arithmetic-error () (sql-arith op v1 v2)))
+             (sql-arith op v1 v2))))
+      (:cmp
+       (let ((op (second sp))
+             (v1 (%fljg-eval-spec (third sp) rep-l rep-r final-aggs))
+             (v2 (%fljg-eval-spec (fourth sp) rep-l rep-r final-aggs)))
+         (if (and (or (and (floatp v1) (= v1 v1)) (integerp v1))
+                  (or (and (floatp v2) (= v2 v2)) (integerp v2)))
+             (if (case op
+                   (:gt (> v1 v2))
+                   (:ge (>= v1 v2))
+                   (:lt (< v1 v2))
+                   (:le (<= v1 v2))
+                   (:eq (= v1 v2))
+                   (:ne (/= v1 v2)))
+                 1 0)
+             (sql-compare-op op v1 v2 (fifth sp)))))
+      (:and
+       (sql-and (%fljg-eval-spec (second sp) rep-l rep-r final-aggs)
+                (%fljg-eval-spec (third sp) rep-l rep-r final-aggs)))
+      (:or
+       (sql-or (%fljg-eval-spec (second sp) rep-l rep-r final-aggs)
+               (%fljg-eval-spec (third sp) rep-l rep-r final-aggs))))))
+
+(defun %fljg-single-pk-ci (tbl)
+  "Return the column index when TBL has a single-column PRIMARY KEY, else NIL."
+  (let* ((cols (asql-table-columns tbl))
+         (n (length cols))
+         (pk nil)
+         (cnt 0))
+    (do ((i 0 (1+ i)))
+        ((>= i n) (when (= cnt 1) pk))
+      (when (colinfo-primary-key (aref cols i))
+        (setq pk i)
+        (incf cnt)))))
+
+(defun %fljg-sort-rows (out kcis kdirs knulls kcolls)
+  "Fast specialized sort for BINARY float/int/string keys, falling back to
+%FGBC-SORT-ROWS / ORDER-COMPARE-VALUES for NULLs, mixed types, or non-BINARY collations."
+  (when (or (eq kcis :none) (null out) (null (cdr out)))
+    (return-from %fljg-sort-rows out))
+  (let ((nk (length kcis)))
+    (if (and (= nk 2)
+             (string-equal (aref kcolls 0) "BINARY")
+             (string-equal (aref kcolls 1) "BINARY"))
+        (let ((c0 (aref kcis 0)) (d0 (aref kdirs 0)) (n0 (aref knulls 0)) (co0 (aref kcolls 0))
+              (c1 (aref kcis 1)) (d1 (aref kdirs 1)) (n1 (aref knulls 1)) (co1 (aref kcolls 1)))
+          (let ((desc0 (eq d0 :desc))
+                (desc1 (eq d1 :desc)))
+            (stable-sort out
+                         (lambda (xa xb)
+                           (let* ((a0 (aref xa c0))
+                                  (b0 (aref xb c0))
+                                  (cmp0 (cond
+                                          ((and (floatp a0) (floatp b0) (= a0 a0) (= b0 b0))
+                                           (cond ((< a0 b0) (if desc0 1 -1))
+                                                 ((> a0 b0) (if desc0 -1 1))
+                                                 (t 0)))
+                                          ((and (integerp a0) (integerp b0))
+                                           (cond ((< a0 b0) (if desc0 1 -1))
+                                                 ((> a0 b0) (if desc0 -1 1))
+                                                 (t 0)))
+                                          ((and (stringp a0) (stringp b0))
+                                           (cond ((string< a0 b0) (if desc0 1 -1))
+                                                 ((string> a0 b0) (if desc0 -1 1))
+                                                 (t 0)))
+                                          (t (order-compare-values a0 b0 d0 n0 co0)))))
+                             (if (/= cmp0 0)
+                                 (< cmp0 0)
+                                 (let ((a1 (aref xa c1))
+                                       (b1 (aref xb c1)))
+                                   (cond
+                                     ((and (stringp a1) (stringp b1))
+                                      (if desc1 (string> a1 b1) (string< a1 b1)))
+                                     ((and (floatp a1) (floatp b1) (= a1 a1) (= b1 b1))
+                                      (if desc1 (> a1 b1) (< a1 b1)))
+                                     ((and (integerp a1) (integerp b1))
+                                      (if desc1 (> a1 b1) (< a1 b1)))
+                                     (t (< (order-compare-values a1 b1 d1 n1 co1) 0))))))))))
+        (%fgbc-sort-rows out kcis kdirs knulls kcolls))))
+
+(defun %fljg-select-list-simple-p (cols s-alias s-cvec)
+  "True when every SELECT item in an EXISTS subquery is a literal, star
+(unqualified or matching S-ALIAS), or a column validated against S-CVEC."
+  (dolist (it cols t)
+    (let ((e (select-item-expr it)))
+      (unless (or (lit-expr-p e)
+                  (and (star-expr-p e)
+                       (or (null (star-expr-table e))
+                           (string= (star-expr-table e) s-alias)))
+                  (and (col-expr-p e)
+                       (let ((tbl (col-expr-table e))
+                             (col (col-expr-name e)))
+                         (and (or (null tbl) (string= tbl s-alias))
+                              (find col s-cvec :test #'string=)))))
+        (return nil)))))
+
+(defun %fljg-resolve-exists-col (e s-alias s-name s-cvec l-alias l-name l-cvec r-alias r-name r-cvec)
+  "Resolve E in an EXISTS subquery against inner table S and the full outer
+namespace (both left table L and right table R).
+Returns (values :inner ci) or (values :outer-left ci), or NIL if invalid,
+ambiguous, or referencing the outer right table."
+  (declare (ignore s-name l-name r-name))
+  (when (col-expr-p e)
+    (let ((tbl (col-expr-table e))
+          (col (col-expr-name e)))
+      (cond
+        ((null tbl)
+         (let ((n (length s-cvec)))
+           (do ((ci 0 (1+ ci)))
+               ((>= ci n))
+             (when (string= (aref s-cvec ci) col)
+               (return-from %fljg-resolve-exists-col (values :inner ci)))))
+         (let ((l-ci nil)
+               (r-hit nil))
+           (let ((n (length l-cvec)))
+             (do ((ci 0 (1+ ci)))
+                 ((>= ci n))
+               (when (string= (aref l-cvec ci) col)
+                 (setq l-ci ci)
+                 (return))))
+           (let ((n (length r-cvec)))
+             (do ((ci 0 (1+ ci)))
+                 ((>= ci n))
+               (when (string= (aref r-cvec ci) col)
+                 (setq r-hit t)
+                 (return))))
+           (cond
+             ((and l-ci r-hit) nil)
+             (r-hit nil)
+             (l-ci (values :outer-left l-ci))
+             (t nil))))
+        ((string= tbl s-alias)
+         (let ((n (length s-cvec)))
+           (do ((ci 0 (1+ ci)))
+               ((>= ci n) nil)
+             (when (string= (aref s-cvec ci) col)
+               (return-from %fljg-resolve-exists-col (values :inner ci))))))
+        ((string= tbl r-alias) nil)
+        ((string= tbl l-alias)
+         (let ((n (length l-cvec)))
+           (do ((ci 0 (1+ ci)))
+               ((>= ci n) nil)
+             (when (string= (aref l-cvec ci) col)
+               (return-from %fljg-resolve-exists-col (values :outer-left ci))))))
+        (t nil)))))
+
+(defun %fljg-aff-compat-p (a1 a2)
+  "True when two column affinities can be safely hash-joined on %FUSED-GB-KEY-PART
+without cross-type TEXT/numeric coercion."
+  (or (and (eq a1 :text) (eq a2 :text))
+      (and (or (eq a1 :integer) (eq a1 :real) (eq a1 :numeric))
+           (or (eq a2 :integer) (eq a2 :real) (eq a2 :numeric)))))
+
+(defun %fljg-col-aff (tbl ci)
+  (sql-type-affinity (colinfo-type (aref (asql-table-columns tbl) ci))))
+
+(defun %fljg-compile-exists-semi (ex-expr not-p lgroups ltbl l-alias l-name l-cvec r-alias r-name r-cvec db)
+  "Compile a single-table correlated EXISTS/NOT EXISTS semi-join subquery into
+(list STBL SKEY-CI LKEY-CI LOCAL-PRED-FN NOT-P), or NIL to bail."
+  (let ((q (exists-expr-query ex-expr)))
+    (unless (and (stmt-select-p q)
+                 (null (stmt-select-distinct q))
+                 (null (stmt-select-distinct-on q))
+                 (null (stmt-select-group-by q))
+                 (null (stmt-select-having q))
+                 (null (stmt-select-windows q))
+                 (null (stmt-select-order-by q))
+                 (null (stmt-select-limit q))
+                 (null (stmt-select-offset q))
+                 (stmt-select-where q)
+                 (table-ref-p (stmt-select-from q)))
+      (return-from %fljg-compile-exists-semi nil))
+    (let ((sref (stmt-select-from q)))
+      (when (or (%temp-shadowed-table-ref-p db sref)
+                (string-equal (table-ref-name sref) "dbstat"))
+        (return-from %fljg-compile-exists-semi nil))
+      (let ((stbl (find-table db (db-qual-name (asql.sql::table-ref-schema sref)
+                                               (table-ref-name sref)))))
+        (unless stbl
+          (return-from %fljg-compile-exists-semi nil))
+        (let* ((s-name (table-ref-name sref))
+               (s-alias (or (table-ref-alias sref) s-name))
+               (s-cvec (table-col-name-vec stbl))
+               (s-groups (list (cons s-alias s-cvec)))
+               (s-offs (vector 0))
+               (eq-s-ci nil)
+               (eq-l-ci nil)
+               (local-preds nil)
+               (pg-p (postgres-dialect-p)))
+          (dolist (it (stmt-select-columns q))
+            (let ((e (select-item-expr it)))
+              (when (col-expr-p e)
+                (let ((tbl (col-expr-table e))
+                      (col (col-expr-name e)))
+                  (when (and tbl (string= tbl s-alias)
+                             (not (find col s-cvec :test #'string=)))
+                    (error 'sql-runtime-error :code "42703"
+                           :message (format nil "no such column: ~A.~A" tbl col)))))))
+          (unless (%fljg-select-list-simple-p (stmt-select-columns q) s-alias s-cvec)
+            (return-from %fljg-compile-exists-semi nil))
+          (dolist (conj (conjuncts (stmt-select-where q)))
+            (let ((handled-eq nil))
+              (when (and (binary-expr-p conj)
+                         (eq (binary-expr-op conj) :eq)
+                         (col-expr-p (binary-expr-left conj))
+                         (col-expr-p (binary-expr-right conj)))
+                (let ((e1 (binary-expr-left conj))
+                      (e2 (binary-expr-right conj)))
+                  (multiple-value-bind (w1 c1)
+                      (%fljg-resolve-exists-col e1 s-alias s-name s-cvec l-alias l-name l-cvec r-alias r-name r-cvec)
+                    (multiple-value-bind (w2 c2)
+                        (%fljg-resolve-exists-col e2 s-alias s-name s-cvec l-alias l-name l-cvec r-alias r-name r-cvec)
+                      (when (and w1 w2 (not (eq w1 w2)))
+                        (when eq-s-ci
+                          (return-from %fljg-compile-exists-semi nil))
+                        (let* ((scol (if (eq w1 :inner) e1 e2))
+                               (lcol (if (eq w1 :inner) e2 e1))
+                               (scoll (expr-collation-name scol db s-groups))
+                               (lcoll (expr-collation-name lcol db lgroups))
+                               (s-ci (if (eq w1 :inner) c1 c2))
+                               (l-ci (if (eq w1 :inner) c2 c1))
+                               (saff (%fljg-col-aff stbl s-ci))
+                               (laff (%fljg-col-aff ltbl l-ci)))
+                          (declare (ignore pg-p))
+                          (unless (and (string-equal scoll "BINARY")
+                                       (string-equal lcoll "BINARY")
+                                       (%fljg-aff-compat-p saff laff))
+                            (return-from %fljg-compile-exists-semi nil))
+                          (setq eq-s-ci s-ci
+                                eq-l-ci l-ci
+                                handled-eq t)))))))
+              (unless handled-eq
+                (let ((ps (%fgbc-compile-pred conj s-groups s-offs nil db)))
+                  (when (eq ps :bail)
+                    (return-from %fljg-compile-exists-semi nil))
+                  (push (%fgbc-compile-pred-fn ps) local-preds)))))
+          (unless eq-s-ci
+            (return-from %fljg-compile-exists-semi nil))
+          (list stbl eq-s-ci eq-l-ci (nreverse local-preds) not-p))))))
+
+(defun %fljg-compile-where (where lgroups ltbl l-alias l-name l-cvec r-alias r-name r-cvec groups db)
+  "Partition WHERE conjuncts into (values LEFT-PRED-FNS SEMI-JOINS OK-P)."
+  (when (null where)
+    (return-from %fljg-compile-where (values nil nil t)))
+  (let ((left-fns nil)
+        (semis nil))
+    (dolist (conj (conjuncts where))
+      (cond
+        ((exists-expr-p conj)
+         (let ((sm (%fljg-compile-exists-semi
+                    conj (exists-expr-not-p conj) lgroups ltbl l-alias l-name l-cvec r-alias r-name r-cvec db)))
+           (unless sm
+             (return-from %fljg-compile-where (values nil nil nil)))
+           (push sm semis)))
+        ((and (unary-expr-p conj)
+              (eq (unary-expr-op conj) :not)
+              (exists-expr-p (unary-expr-arg conj)))
+         (let* ((ex (unary-expr-arg conj))
+                (sm (%fljg-compile-exists-semi
+                     ex (not (exists-expr-not-p ex)) lgroups ltbl l-alias l-name l-cvec r-alias r-name r-cvec db)))
+           (unless sm
+             (return-from %fljg-compile-where (values nil nil nil)))
+           (push sm semis)))
+        (t
+         (let ((ps (%fgbc-compile-pred conj groups nil t db)))
+           (when (or (eq ps :bail) (not (%fljg-pred-left-only-p ps)))
+             (return-from %fljg-compile-where (values nil nil nil)))
+           (push (%fgbc-compile-pred-fn ps) left-fns)))))
+    (values (nreverse left-fns) (nreverse semis) t)))
+
+(defun %fljg-having-uses-alias-p (having select-cols)
+  "True when HAVING references an unqualified column name matching a SELECT alias."
+  (when (null having)
+    (return-from %fljg-having-uses-alias-p nil))
+  (let ((aliases nil))
+    (dolist (si select-cols)
+      (let ((a (select-item-alias si)))
+        (when a (push a aliases))))
+    (when aliases
+      (let ((found nil))
+        (walk-expr
+         (lambda (e)
+           (when (and (col-expr-p e)
+                      (null (col-expr-table e))
+                      (member (col-expr-name e) aliases :test #'string=))
+             (setq found t)))
+         having)
+        found))))
+
+(defun %exec-fused-join-group-by-semi (stmt db params outers)
+  "Fused 2-table INNER/LEFT equi-join + left-only WHERE + correlated EXISTS/NOT EXISTS
+semi-join hash sets + GROUP BY + aggregate CSE + HAVING + ORDER BY executor.
+Eliminates CONCAT-ROWS, GBUCKET lists, ROWFRAME/ECTX mutation, AMAP hash tables, and
+duplicate aggregate evaluation. Returns (values OUTNAMES ROWS T) or (values NIL NIL NIL)."
+  (when *cte-env*
+    (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+  (let ((from (stmt-select-from stmt)))
+    (unless (and (null (stmt-select-distinct stmt))
+                 (null (stmt-select-distinct-on stmt))
+                 (null (stmt-select-windows stmt))
+                 (stmt-select-group-by stmt)
+                 (stmt-select-columns stmt)
+                 (join-ref-p from)
+                 (let ((jt (join-ref-type from)))
+                   (or (eq jt :inner) (eq jt :left)))
+                 (null (join-ref-using from))
+                 (not (join-ref-natural from))
+                 (table-ref-p (join-ref-left from))
+                 (table-ref-p (join-ref-right from))
+                 (join-ref-on from))
+      (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+    (let ((fts (asql-db-fts-tables db)))
+      (when (and fts (> (hash-table-count fts) 0))
+        (return-from %exec-fused-join-group-by-semi (values nil nil nil))))
+    (let ((having (stmt-select-having stmt)))
+      (when (%fljg-having-uses-alias-p having (stmt-select-columns stmt))
+        (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+      (let ((lref (join-ref-left from))
+            (rref (join-ref-right from)))
+        (when (or (%temp-shadowed-table-ref-p db lref)
+                  (%temp-shadowed-table-ref-p db rref)
+                  (string-equal (table-ref-name lref) "dbstat")
+                  (string-equal (table-ref-name rref) "dbstat"))
+          (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+        (let ((ltbl (find-table db (db-qual-name (asql.sql::table-ref-schema lref)
+                                                 (table-ref-name lref))))
+              (rtbl (find-table db (db-qual-name (asql.sql::table-ref-schema rref)
+                                                 (table-ref-name rref)))))
+          (unless (and ltbl rtbl)
+            (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+          (let* ((jtype (join-ref-type from))
+                 (l-name (table-ref-name lref))
+                 (l-alias (or (table-ref-alias lref) l-name))
+                 (r-name (table-ref-name rref))
+                 (r-alias (or (table-ref-alias rref) r-name))
+                 (l-cvec (table-col-name-vec ltbl))
+                 (r-cvec (table-col-name-vec rtbl))
+                 (lgroups (list (cons l-alias l-cvec)))
+                 (rgroups (list (cons r-alias r-cvec)))
+                 (groups (append lgroups rgroups)))
+            (multiple-value-bind (lkey rkey)
+                (%fgbc-extract-join-keys (join-ref-on from) lgroups rgroups db)
+              (unless (and lkey
+                           (%fljg-aff-compat-p (%fljg-col-aff ltbl lkey)
+                                               (%fljg-col-aff rtbl rkey)))
+                (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+              (multiple-value-bind (left-fns semis where-ok)
+                  (%fljg-compile-where (stmt-select-where stmt)
+                                       lgroups ltbl l-alias l-name l-cvec r-alias r-name r-cvec groups db)
+                (unless where-ok
+                  (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+                (let ((group-by (expand-group-by (stmt-select-group-by stmt) stmt)))
+                  (unless group-by
+                    (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+                  (let* ((ngby (length group-by))
+                         (gsides (make-array ngby))
+                         (gcis (make-array ngby))
+                         (all-left-gby t)
+                         (gi 0))
+                    (dolist (e group-by)
+                      (unless (and (col-expr-p e)
+                                   (string-equal (expr-collation-name e db groups) "BINARY"))
+                        (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+                      (multiple-value-bind (side ci) (%fgbc-resolve-col e groups nil t)
+                        (unless side
+                          (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+                        (when (eq side :right)
+                          (setq all-left-gby nil))
+                        (setf (aref gsides gi) side
+                              (aref gcis gi) ci)
+                        (incf gi)))
+                    (let* ((proj-items (mapcar (lambda (it)
+                                                 (cons (select-item-expr it)
+                                                       (select-item-outname it)))
+                                               (stmt-select-columns stmt)))
+                           (ncols (length proj-items))
+                           (outnames (make-array ncols))
+                           (proj-exprs (make-array ncols))
+                           (proj-specs (make-array ncols))
+                           (agg-plans nil)
+                           (nagg 0)
+                           (pidx 0))
+                      (labels ((add-agg (ap)
+                                 ;; Exact case-sensitive CSE over compiled aggregate plans.
+                                 (let ((idx (1- nagg)))
+                                   (dolist (existing agg-plans)
+                                     (when (%fljg-spec-equal-p existing ap)
+                                       (return-from add-agg idx))
+                                     (decf idx)))
+                                 (let ((id nagg))
+                                   (push ap agg-plans)
+                                   (incf nagg)
+                                   id)))
+                        (dolist (it proj-items)
+                          (let ((pe (car it))
+                                (nm (cdr it)))
+                            (when (star-expr-p pe)
+                              (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+                            (let ((sp (%fljg-compile-expr pe groups db #'add-agg)))
+                              (when (or (eq sp :bail)
+                                        (not (%fljg-spec-grouped-p sp gsides gcis ngby)))
+                                (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+                              (setf (aref outnames pidx) nm
+                                    (aref proj-exprs pidx) pe
+                                    (aref proj-specs pidx) sp)
+                              (incf pidx))))
+                        (let ((hspec (when having
+                                       (let ((sp (%fljg-compile-expr having groups db #'add-agg)))
+                                         (when (or (eq sp :bail)
+                                                   (not (%fljg-spec-grouped-p sp gsides gcis ngby))
+                                                   (and (postgres-dialect-p)
+                                                        (not (%fljg-bool-spec-p sp having))))
+                                           (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+                                         sp))))
+                          (multiple-value-bind (kcis kdirs knulls kcolls)
+                              (%fgbc-compile-order-by (stmt-select-order-by stmt) outnames
+                                                      proj-exprs proj-specs groups nil t db)
+                            (unless kcis
+                              (return-from %exec-fused-join-group-by-semi (values nil nil nil)))
+                            (let* ((lrows (asql-table-rows ltbl))
+                                   (rrows (asql-table-rows rtbl))
+                                   (left-p (eq jtype :left)))
+                              (when (or (null lrows) (and (not left-p) (null rrows)))
+                                (apply-limit-offset nil
+                                                    (stmt-select-limit stmt)
+                                                    (stmt-select-offset stmt)
+                                                    db params outers)
+                                (return-from %exec-fused-join-group-by-semi (values outnames nil t)))
+                              ;; Build semi-join hash sets for correlated EXISTS / NOT EXISTS.
+                              (let ((semi-checks nil))
+                                (dolist (sm semis)
+                                  (let* ((stbl (first sm))
+                                         (skey (second sm))
+                                         (slkey (third sm))
+                                         (spreds (fourth sm))
+                                         (snotp (fifth sm))
+                                         (srows (asql-table-rows stbl))
+                                         (sht (make-hash-table :test 'equal :size (max 16 (length srows)))))
+                                    (if (null spreds)
+                                        (dolist (sr srows)
+                                          (let ((kv (aref sr skey)))
+                                            (unless (eq kv :sql-null)
+                                              (setf (gethash (%fused-gb-key-part kv) sht) t))))
+                                        (let ((sp0 (and (null (cdr spreds)) (first spreds))))
+                                          (dolist (sr srows)
+                                            (when (if sp0
+                                                      (funcall sp0 sr nil)
+                                                      (every (lambda (fn) (funcall fn sr nil)) spreds))
+                                              (let ((kv (aref sr skey)))
+                                                (unless (eq kv :sql-null)
+                                                  (setf (gethash (%fused-gb-key-part kv) sht) t)))))))
+                                    ;; Short-circuit if any positive EXISTS has zero matching inner rows.
+                                    (when (and (not snotp) (= (hash-table-count sht) 0))
+                                      (apply-limit-offset nil
+                                                          (stmt-select-limit stmt)
+                                                          (stmt-select-offset stmt)
+                                                          db params outers)
+                                      (return-from %exec-fused-join-group-by-semi (values outnames nil t)))
+                                    (push (list sht slkey snotp) semi-checks)))
+                                (setq semi-checks (nreverse semi-checks))
+                                ;; Build right-side hash table in forward row order per bucket.
+                                (let* ((pg-p (postgres-dialect-p))
+                                       (agg-vec (list-to-vec (nreverse agg-plans)))
+                                       (fn-vec (%fgbc-compile-update-fns agg-vec nagg pg-p))
+                                       (jht (make-hash-table :test 'equal :size (max 16 (length rrows))))
+                                       (null-right (when left-p (make-null-vector (length r-cvec))))
+                                       (ght (make-hash-table :test 'equal :size (max 16 (truncate (length lrows) 4))))
+                                       (pk-gby-ci (when all-left-gby
+                                                    (let ((pk (%fljg-single-pk-ci ltbl)))
+                                                      (when pk
+                                                        (dotimes (i ngby nil)
+                                                          (when (= (aref gcis i) pk)
+                                                            (return pk)))))))
+                                       (all nil)
+                                       (lf0 (and left-fns (null (cdr left-fns)) (first left-fns)))
+                                       (sc0 (and semi-checks (null (cdr semi-checks)) (first semi-checks))))
+                                  (dolist (rr (reverse rrows))
+                                    (let ((v (aref rr rkey)))
+                                      (unless (eq v :sql-null)
+                                        (push rr (gethash (%fused-gb-key-part v) jht)))))
+                                  ;; Scan left rows, apply WHERE & semi-joins BEFORE join probe,
+                                  ;; group & aggregate in place without CONCAT-ROWS.
+                                  (dolist (lr lrows)
+                                    (when (and (cond ((null left-fns) t)
+                                                     (lf0 (funcall lf0 lr nil))
+                                                     (t (every (lambda (fn) (funcall fn lr nil)) left-fns)))
+                                               (cond ((null semi-checks) t)
+                                                     (sc0
+                                                      (let* ((sht (first sc0))
+                                                             (slkey (second sc0))
+                                                             (snotp (third sc0))
+                                                             (okv (aref lr slkey))
+                                                             (hit (and (not (eq okv :sql-null))
+                                                                       (nth-value 1 (gethash (%fused-gb-key-part okv) sht)))))
+                                                        (if snotp (not hit) hit)))
+                                                     (t
+                                                      (every (lambda (sc)
+                                                               (let* ((sht (first sc))
+                                                                      (slkey (second sc))
+                                                                      (snotp (third sc))
+                                                                      (okv (aref lr slkey))
+                                                                      (hit (and (not (eq okv :sql-null))
+                                                                                (nth-value 1 (gethash (%fused-gb-key-part okv) sht)))))
+                                                                 (if snotp (not hit) hit)))
+                                                             semi-checks))))
+                                      (let* ((kv (aref lr lkey))
+                                             (bucket (unless (eq kv :sql-null)
+                                                       (gethash (%fused-gb-key-part kv) jht))))
+                                        (cond
+                                          (all-left-gby
+                                           (when (or bucket left-p)
+                                             (let* ((gkey (if pk-gby-ci
+                                                              (let ((pv (aref lr pk-gby-ci)))
+                                                                (if (eq pv :sql-null)
+                                                                    (%fgbc-row-key gsides gcis ngby lr nil)
+                                                                    (%fused-gb-key-part pv)))
+                                                              (%fgbc-row-key gsides gcis ngby lr nil)))
+                                                    (grp (gethash gkey ght)))
+                                               (unless grp
+                                                 (setq grp (%fgbc-new-group lr (or (first bucket) null-right)
+                                                                            agg-vec nagg pg-p))
+                                                 (setf (gethash gkey ght) grp)
+                                                 (push grp all))
+                                               (if bucket
+                                                   (dolist (rr bucket)
+                                                     (%fgbc-update-group grp fn-vec nagg lr rr))
+                                                   (%fgbc-update-group grp fn-vec nagg lr null-right)))))
+                                          (bucket
+                                           (dolist (rr bucket)
+                                             (let* ((gkey (%fgbc-row-key gsides gcis ngby lr rr))
+                                                    (grp (gethash gkey ght)))
+                                               (unless grp
+                                                 (setq grp (%fgbc-new-group lr rr agg-vec nagg pg-p))
+                                                 (setf (gethash gkey ght) grp)
+                                                 (push grp all))
+                                               (%fgbc-update-group grp fn-vec nagg lr rr))))
+                                          (left-p
+                                           (let* ((gkey (%fgbc-row-key gsides gcis ngby lr null-right))
+                                                  (grp (gethash gkey ght)))
+                                             (unless grp
+                                               (setq grp (%fgbc-new-group lr null-right agg-vec nagg pg-p))
+                                               (setf (gethash gkey ght) grp)
+                                               (push grp all))
+                                             (%fgbc-update-group grp fn-vec nagg lr null-right)))))))
+                                  ;; Finalize aggregates, filter HAVING, project, sort, and limit.
+                                  (let ((out nil))
+                                    (dolist (grp all)
+                                      (let ((rep-l (fgbc-group-rep-l grp))
+                                            (rep-r (fgbc-group-rep-r grp))
+                                            (slots (fgbc-group-slots grp))
+                                            (final-aggs (make-array nagg)))
+                                        (do ((i 0 (1+ i)))
+                                            ((>= i nagg))
+                                          (setf (aref final-aggs i)
+                                                (%fgbc-finalize-slot (aref slots i)
+                                                                     (fgbc-agg-plan-kind (aref agg-vec i)))))
+                                        (when (or (null hspec)
+                                                  (sql-truthy-p (%fljg-eval-spec hspec rep-l rep-r final-aggs)))
+                                          (let ((vals (make-array ncols)))
+                                            (do ((j 0 (1+ j)))
+                                                ((>= j ncols))
+                                              (setf (aref vals j)
+                                                    (%fljg-eval-spec (aref proj-specs j) rep-l rep-r final-aggs)))
+                                            (push vals out)))))
+                                    (setq out (%fljg-sort-rows out kcis kdirs knulls kcolls))
+                                    (setq out (apply-limit-offset out
+                                                                  (stmt-select-limit stmt)
+                                                                  (stmt-select-offset stmt)
+                                                                  db params outers))
+                                    (values outnames out t)))))))))))))))))))
+
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
@@ -3364,6 +4235,9 @@ Returns (values COLUMN-NAMES ROWS)."
       (when (and (not fused) (not use-rowid) (null outer-ectx))
         (multiple-value-setq (fcols frows fused)
           (%exec-fused-join-group-by-cond stmt db params outers)))
+      (when (and (not fused) (not use-rowid) (null outer-ectx))
+        (multiple-value-setq (fcols frows fused)
+          (%exec-fused-join-group-by-semi stmt db params outers)))
       (if fused
           (values fcols frows)
           (let* ((from (stmt-select-from stmt))
@@ -3633,27 +4507,45 @@ Returns (values COLUMN-NAMES ROWS)."
                                                            (setq found t)))
                                                        having)
                                                       (when found t))))))
+                              (mm-spec (%sqlite-minmax-bare-col-spec agg-specs proj having group-by pg-p))
                               (passing nil))
+                          (when (and pg-p having
+                                     (or (and (lit-expr-p having)
+                                              (not (lit-expr-bool-p having))
+                                              (not (sql-null-p (lit-expr-value having)))
+                                              (not (eq (lit-expr-value having) :null)))
+                                         (and (aggregate-func-node-p having)
+                                              (not (%pg-bool-ast-p having)))
+                                         (and (binary-expr-p having)
+                                              (member (binary-expr-op having) '(:add :sub :mul :div :mod)))))
+                            (error 'sql-runtime-error :code "42804"
+                                   :message "argument of HAVING must be type boolean"))
                           (dolist (b buckets)
-                            (let* ((amap (%compute-bucket-aggs agg-specs (gbucket-rows b) groups
-                                                               db params outers
-                                                               frame cg0 single-group-p rec-ec pg-p))
-                                   (bframe (row->frame groups (gbucket-rep b)))
-                                   (ec (make-ectx :frame bframe :outers outers :db db :params params
-                                                  :agg amap)))
-                              (when (if having-aliases
-                                        (let* ((vals (provisional-project-values proj ec ncols))
-                                               (alias-frame (make-rowframe
-                                                             :groups (list (make-colgroup
-                                                                            :alias nil
-                                                                            :names outnames
-                                                                            :values vals))))
-                                               (hec (make-ectx :frame bframe
-                                                               :outers (cons alias-frame outers)
-                                                               :db db :params params :agg amap)))
-                                          (sql-truthy-p (eval-expr having hec)))
-                                        (or (null having) (sql-truthy-p (eval-expr having ec))))
-                                (push ec passing))))
+                            (multiple-value-bind (amap rep)
+                                (if mm-spec
+                                    (%compute-bucket-aggs-with-mm-row
+                                     agg-specs mm-spec (gbucket-rep b) (gbucket-rows b)
+                                     groups db params outers frame cg0 single-group-p rec-ec pg-p)
+                                    (values (%compute-bucket-aggs
+                                             agg-specs (gbucket-rows b) groups
+                                             db params outers frame cg0 single-group-p rec-ec pg-p)
+                                            (gbucket-rep b)))
+                              (let* ((bframe (row->frame groups rep))
+                                     (ec (make-ectx :frame bframe :outers outers :db db :params params
+                                                    :agg amap)))
+                                (when (if having-aliases
+                                          (let* ((vals (provisional-project-values proj ec ncols))
+                                                 (alias-frame (make-rowframe
+                                                               :groups (list (make-colgroup
+                                                                              :alias nil
+                                                                              :names outnames
+                                                                              :values vals))))
+                                                 (hec (make-ectx :frame bframe
+                                                                 :outers (cons alias-frame outers)
+                                                                 :db db :params params :agg amap)))
+                                            (sql-truthy-p (eval-expr having hec)))
+                                          (or (null having) (sql-truthy-p (eval-expr having ec))))
+                                  (push ec passing)))))
                           (setq passing (nreverse passing))
                           (let ((cproj (when win-nodes
                                          (let ((v (make-array ncols))

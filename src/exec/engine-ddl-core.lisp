@@ -1733,7 +1733,7 @@ form otherwise."
     (when (and (not has-att) (stmt-select-p stmt))
       (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
         (let* ((ncols (length cols))
-               (norm-mask (%pg-top-level-float-agg-mask stmt ncols))
+               (norm-mask (%pg-top-level-float-agg-mask stmt ncols db))
                (rlist nil)
                (nrows 0))
           (when norm-mask
@@ -1774,7 +1774,7 @@ form otherwise."
                    (stmt-values-p stmt)))
       (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
         (let* ((ncols (length cols))
-               (norm-mask (%pg-top-level-float-agg-mask stmt ncols))
+               (norm-mask (%pg-top-level-float-agg-mask stmt ncols db))
                (rlist nil)
                (nrows 0))
           (when norm-mask
@@ -1807,7 +1807,7 @@ form otherwise."
                           (stmt-values-p stmt))
                       (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
                         (let* ((ncols (length cols))
-                               (norm-mask (%pg-top-level-float-agg-mask stmt ncols))
+                               (norm-mask (%pg-top-level-float-agg-mask stmt ncols db))
                                (rlist nil)
                                (nrows 0))
                           (when norm-mask
@@ -2430,7 +2430,9 @@ return (values INNER-QUERY COL-ALIASES T); otherwise (values Q NIL NIL)."
           (unless keys
             (setq plan (when on (analyze-join-on on groups (combined-group-offsets groups) lwidth))
                   keys (car plan) residual (cadr plan)))
-          (setq rows (if (and keys (not (nocase-join-p on using db)))
+          (setq rows (if (and keys
+                              (not (nocase-join-p on using db))
+                              (not (%mixed-affinity-join-p on using lgroups rgroups db)))
                          (hash-join-rows lrows rrows keys residual groups outers db params
                                          jtype lwidth rwidth)
                          (let ((eff-on (if (and (null on) using)

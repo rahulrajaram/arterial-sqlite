@@ -282,7 +282,7 @@ class TestPgHereticFixes2(unittest.TestCase):
         self.assertNotEqual(rn.returncode, 0)
         self.assertIn("42P20", rn.stderr)
 
-        # Astra P1 #1: S57 declines bare ungrouped columns (matches generic path).
+        # Astra P1 #1 / S60: SQLite bare ungrouped column takes winning MIN/MAX row.
         r1 = _run_cli(
             "CREATE TABLE bm(g INTEGER, label TEXT, v INTEGER); "
             "INSERT INTO bm VALUES (1, 'first', 10), (1, 'winner', 20); "
@@ -290,12 +290,9 @@ class TestPgHereticFixes2(unittest.TestCase):
             dialect="sqlite",
         )
         self.assertEqual(r1.returncode, 0, r1.stderr)
-        # Pre-existing generic GROUP BY path picks the first row rather than MAX row;
-        # verify S57 declines the query and stays consistent with generic execution.
-        self.assertEqual(r1.stdout.strip(), "1\tfirst\t20")
+        self.assertEqual(r1.stdout.strip(), "1\twinner\t20")
 
-        # Astra P1 #3: S57 declines SQLite INTEGER vs BLOB mixed-affinity join.
-        # (Pre-existing generic hash join path does not apply SQLite affinity coercion.)
+        # Astra P1 #3 / S60: SQLite INTEGER vs BLOB mixed-affinity join coerces operand.
         r3 = _run_cli(
             "CREATE TABLE jl(k INTEGER, g INTEGER); "
             "CREATE TABLE jr(k BLOB); "
@@ -306,7 +303,7 @@ class TestPgHereticFixes2(unittest.TestCase):
             dialect="sqlite",
         )
         self.assertEqual(r3.returncode, 0, r3.stderr)
-        self.assertEqual(r3.stdout.strip(), "")
+        self.assertEqual(r3.stdout.strip(), "7\t1")
 
         # Astra P1 #2: exact decimal preserved after int64 overflow + cancellation + fraction.
         r2 = _run_cli(

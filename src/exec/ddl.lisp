@@ -4,6 +4,39 @@
 ;;;; DDL
 ;;;; ---------------------------------------------------------------------------
 
+(defparameter *pg-extra-array-elem-types*
+  '("NAME" "OID" "INT2VECTOR" "OIDVECTOR" "REGCLASS" "REGPROC" "REGPROCEDURE"
+    "REGOPER" "REGOPERATOR" "REGTYPE" "REGROLE" "REGNAMESPACE" "INTERVAL"
+    "CID" "TID" "XID" "XID8" "BIT" "VARBIT" "INET" "CIDR" "MACADDR" "MACADDR8"
+    "POINT" "LINE" "LSEG" "BOX" "PATH" "POLYGON" "CIRCLE" "MONEY"
+    "TSVECTOR" "TSQUERY" "XML"
+    "INT4RANGE" "INT8RANGE" "NUMRANGE" "TSRANGE" "TSTZRANGE" "DATERANGE")
+  "Additional builtin PostgreSQL element types allowed in `elem[]' column DDL.")
+
+(defun %pg-strip-all-array-suffixes (raw)
+  "Strip trailing `[]' pairs from RAW. Returns (VALUES base-type array-p)."
+  (let ((s (pg-trim-ws raw))
+        (arr-p nil))
+    (loop while (and (>= (length s) 2)
+                     (string= (subseq s (- (length s) 2)) "[]")) do
+      (setq arr-p t
+            s (pg-trim-ws (subseq s 0 (- (length s) 2)))))
+    (values s arr-p)))
+
+(defun %pg-validate-column-array-type (db raw)
+  "In PostgreSQL dialect mode, reject column declarations like `int8_tbl[]' when
+the element type is neither a known builtin type nor an existing relation."
+  (when (and (postgres-dialect-p) (stringp raw))
+    (multiple-value-bind (elem arr-p) (%pg-strip-all-array-suffixes raw)
+      (when arr-p
+        (let ((base (%pg-base-type-name elem)))
+          (unless (or (pg-allowed-type-p elem)
+                      (member base *pg-extra-array-elem-types* :test #'string=)
+                      (find-table db (string-downcase elem)))
+            (error 'sql-runtime-error :code "42704"
+                   :message (format nil "type \"~A\" does not exist"
+                                    (string-downcase (pg-trim-ws raw))))))))))
+
 (defun exec-create-table (db stmt)
   (let* ((name (stmt-create-table-name stmt))
          (temp (stmt-create-table-temp stmt))
@@ -39,6 +72,8 @@
             (error 'sql-runtime-error :code "42701"
                    :message (format nil "duplicate column name: ~A" cn)))
           (setf (gethash cn seen) t)
+          (when (asql.sql::col-def-type-given cd)
+            (%pg-validate-column-array-type db (col-def-type cd)))
           ;; STRICT: every column must declare one of the six legal datatypes
           ;; (in PG dialect mode, also accept PG declared type names).
           (when strict
