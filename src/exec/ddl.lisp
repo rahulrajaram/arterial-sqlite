@@ -806,6 +806,17 @@ names it, and in every index whose column list names it."
                  :generated-stored-p (colinfo-generated-stored-p c)))))
       (setf (asql-table-columns tbl) newcols
             (asql-table-col-names-cache tbl) nil)
+      (when (asql-db-tx-active db)
+        (let ((old-cell (assoc old (asql-table-serial-seqs tbl) :test #'string=)))
+          (when old-cell
+            (let* ((val (cdr old-cell))
+                   (key (cons old (%serial-col-gen tbl old)))
+                   (rcell (assoc key (asql-table-serial-seqs-retired tbl) :test #'equal)))
+              (if rcell
+                  (when (> val (cdr rcell)) (setf (cdr rcell) val))
+                  (push (cons key val) (asql-table-serial-seqs-retired tbl))))))
+        (%bump-serial-col-gen tbl old)
+        (%bump-serial-col-gen tbl new))
       (when (asql-table-serial-seqs tbl)
         (setf (asql-table-serial-seqs tbl)
               (mapcar (lambda (p)
