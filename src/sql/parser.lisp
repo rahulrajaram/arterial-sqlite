@@ -1005,6 +1005,16 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
                  ;; NATURAL is a join keyword but stays usable as a column / function name
                  ;; inside expressions (it can never start an expression otherwise).
                  ((eq tag :natural) (parse-ident-expr))
+                 ;; LEFT(...) and RIGHT(...) are function calls when immediately followed by "(";
+                 ;; LEFT JOIN / RIGHT JOIN / LEFT OUTER JOIN / RIGHT OUTER JOIN are handled in
+                 ;; parse-join-type and remain unaffected.
+                 ((and (eq tag :reserved)
+                       (let ((name (kw-entry-str ke)))
+                         (and (or (eq name *kw-left*) (eq name *kw-right*))
+                              (punct-at-p 1 *p-lparen*))))
+                  (let ((name (kw-entry-str ke)))
+                    (advance-tok)
+                    (parse-func-call name)))
                  ;; Inside a CREATE INDEX key list a reserved word may still name a column
                  ;; (`CREATE INDEX i ON t(key)`): allow it when the following token can only
                  ;; continue the key list.
