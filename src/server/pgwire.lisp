@@ -90,8 +90,8 @@
   ;; input accumulation buffer: simple octet vector + used length
   (inbuf (make-octet-vec 0))
   (inlen 0)
-  ;; output accumulation: chunks (reverse order) + total byte count
-  (outchunks nil)
+  ;; output accumulation: reusable simple octet vector + used byte count
+  (outbuf (make-octet-vec 4096))
   (outtotal 0)
   ;; :startup until StartupMessage arrives, then :ready
   (state :startup)
@@ -234,35 +234,92 @@
     out))
 
 ;;;; ---------------------------------------------------------------------------
-;;;; Output emission
+;;;; Output emission (single reusable simple octet buffer per session)
 ;;;; ---------------------------------------------------------------------------
 
+(defun pg-copy-bytes (dst ds src ss cnt)
+  "Copy CNT bytes from SRC[SS..] into DST[DS..]; faster than REPLACE in Arterial."
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type fixnum ds ss cnt))
+  (dotimes (i cnt)
+    (declare (type fixnum i))
+    (setf (aref dst (the fixnum (+ ds i)))
+          (aref src (the fixnum (+ ss i))))))
+
+(defun pg-out-grow-buf (sess buf pos extra)
+  "Grow SESS output buffer so POS + EXTRA bytes fit; return the new buffer."
+  (declare (type fixnum pos extra))
+  (let* ((need (+ pos extra))
+         (cap (length buf))
+         (new-cap (max need (max 4096 (* 2 cap))))
+         (nb (make-octet-vec new-cap)))
+    (when (> pos 0)
+      (pg-copy-bytes nb 0 buf 0 pos))
+    (setf (pg-session-outbuf sess) nb)
+    nb))
+
+(defun pg-out-ensure (sess buf pos extra)
+  "Ensure BUF has space for EXTRA bytes at POS; returns (possibly new) BUF."
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type fixnum pos extra))
+  (if (<= (the fixnum (+ pos extra)) (length buf))
+      buf
+      (pg-out-grow-buf sess buf pos extra)))
+
 (defun pg-out-bytes (sess vec)
-  (when (> (length vec) 0)
-    (push vec (pg-session-outchunks sess))
-    (incf (pg-session-outtotal sess) (length vec)))
+  (let ((n (length vec)))
+    (when (> n 0)
+      (let* ((pos (pg-session-outtotal sess))
+             (buf (pg-out-ensure sess (pg-session-outbuf sess) pos n)))
+        (replace buf vec :start1 pos)
+        (setf (pg-session-outtotal sess) (+ pos n)))))
   (values))
 
 (defun pg-out-frame (sess tag payload)
   (let* ((plen (length payload))
-         (buf (make-octet-vec (+ 5 plen))))
-    (setf (aref buf 0) tag)
-    (u32be-set buf 1 (+ 4 plen))
-    (when (> plen 0) (replace buf payload :start1 5))
-    (pg-out-bytes sess buf)))
+         (pos (pg-session-outtotal sess))
+         (buf (pg-out-ensure sess (pg-session-outbuf sess) pos (+ 5 plen))))
+    (setf (aref buf pos) tag)
+    (u32be-set buf (+ pos 1) (+ 4 plen))
+    (when (> plen 0) (replace buf payload :start1 (+ pos 5)))
+    (setf (pg-session-outtotal sess) (+ pos 5 plen)))
+  (values))
+
+(defun pg-out-empty-frame (sess tag)
+  (let* ((pos (pg-session-outtotal sess))
+         (buf (pg-out-ensure sess (pg-session-outbuf sess) pos 5)))
+    (setf (aref buf pos) tag
+          (aref buf (+ pos 1)) 0
+          (aref buf (+ pos 2)) 0
+          (aref buf (+ pos 3)) 0
+          (aref buf (+ pos 4)) 4)
+    (setf (pg-session-outtotal sess) (+ pos 5)))
+  (values))
+
+(defun pg-out-u8-frame (sess tag byte)
+  (let* ((pos (pg-session-outtotal sess))
+         (buf (pg-out-ensure sess (pg-session-outbuf sess) pos 6)))
+    (setf (aref buf pos) tag
+          (aref buf (+ pos 1)) 0
+          (aref buf (+ pos 2)) 0
+          (aref buf (+ pos 3)) 0
+          (aref buf (+ pos 4)) 5
+          (aref buf (+ pos 5)) byte)
+    (setf (pg-session-outtotal sess) (+ pos 6)))
+  (values))
 
 (defun pg-take-output (sess)
   "Return (and clear) all pending outbound wire bytes, or NIL when idle."
-  (let ((chunks (pg-session-outchunks sess))
-        (total (pg-session-outtotal sess)))
-    (setf (pg-session-outchunks sess) nil
-          (pg-session-outtotal sess) 0)
-    (when (and chunks (> total 0))
-      (let ((out (make-octet-vec total))
-            (pos 0))
-        (dolist (c (nreverse chunks) out)
-          (replace out c :start1 pos)
-          (incf pos (length c)))))))
+  (let ((total (pg-session-outtotal sess)))
+    (when (> total 0)
+      (let* ((buf (pg-session-outbuf sess))
+             (out (make-octet-vec total)))
+        (pg-copy-bytes out 0 buf 0 total)
+        (setf (pg-session-outtotal sess) 0)
+        ;; Release oversized scratch buffers after huge queries.
+        (when (> (length buf) 2097152)
+          (setf (pg-session-outbuf sess) (make-octet-vec 65536)))
+        out))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Session / transaction status
@@ -281,8 +338,7 @@
         (t #\T)))
 
 (defun pg-out-ready (sess)
-  (pg-out-frame sess +r-ready-for-query+
-                (make-octet-vec 1 (char-code (pg-tx-status-char sess)))))
+  (pg-out-u8-frame sess +r-ready-for-query+ (char-code (pg-tx-status-char sess))))
 
 (defun pg-note-error (sess)
   "Remember that the open transaction saw an error (ReadyForQuery 'E')."
@@ -513,64 +569,495 @@
        b))
     (t (pg-value-octets v))))
 
-(defun pg-out-row-description (sess cols &optional col-oids result-formats)
-  (let ((b (pg-new-buf))
-        (i 0))
-    (pg-buf-u16 b (length cols))
-    (dolist (c cols)
-      (let* ((oid (or (and col-oids (nth i col-oids)) +oid-text+))
-             (typlen (pg-oid-typlen oid))
-             (fmt (pg-format-for result-formats i)))
-        (pg-buf-cstr b (if (stringp c) c (format nil "~A" c)))
-        (pg-buf-u32 b 0)            ; table oid
-        (pg-buf-u16 b 0)            ; column attnum
-        (pg-buf-u32 b oid)          ; type oid
-        (pg-buf-u16 b typlen)       ; type size
-        (pg-buf-u32 b -1)           ; type modifier
-        (pg-buf-u16 b fmt))         ; format code: 0=text, 1=binary
-      (incf i))
-    (pg-out-frame sess +r-row-description+ (pg-buf->octets b))))
+;;;; Direct-to-buffer fast encoding tables & writers ---------------------------
 
-(defun pg-out-data-row (sess row &optional col-oids result-formats col-scales)
-  (let ((b (pg-new-buf))
-        (i 0))
-    (pg-buf-u16 b (length row))
+(defparameter +pg-digits-hi+
+  (let ((v (make-octet-vec 100)))
+    (dotimes (i 100 v)
+      (setf (aref v i) (+ 48 (truncate i 10))))))
+
+(defparameter +pg-digits-lo+
+  (let ((v (make-octet-vec 100)))
+    (dotimes (i 100 v)
+      (setf (aref v i) (+ 48 (rem i 10))))))
+
+(defparameter +pg-hex-digits+
+  (string-to-utf8 "0123456789abcdef"))
+
+(defparameter +pg-pow10-int+
+  (vector 1 10 100 1000 10000 100000 1000000 10000000 100000000 1000000000))
+
+(defparameter +pg-pow10-double+
+  (vector 1.0d0 10.0d0 100.0d0 1000.0d0 10000.0d0 100000.0d0
+          1000000.0d0 10000000.0d0 100000000.0d0 1000000000.0d0))
+
+(defparameter +pg-pow10-max-safe+
+  (vector 2251799813685247.0d0 225179981368524.0d0 22517998136852.0d0
+          2251799813685.0d0 225179981368.0d0 22517998136.0d0
+          2251799813.0d0 225179981.0d0 22517998.0d0 2251799.0d0))
+
+(defparameter +pg-ieee-round-magic+ 6755399441055744.0d0) ; 1.5 * 2^52
+(defparameter +pg-ieee-round-mask+  #x7ffffffffffff)       ; 2^51 - 1
+
+(defun pg-list->simple-vec (lst)
+  (when lst
+    (if (vectorp lst)
+        lst
+        (coerce lst 'simple-vector))))
+
+(defun pg-write-ascii-str-to-buf (sess buf pos str)
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type fixnum pos))
+  (let* ((n (length str))
+         (b (pg-out-ensure sess buf pos n)))
+    (declare (type fixnum n))
+    (do ((i 0 (1+ i)))
+        ((>= i n) (values b (the fixnum (+ pos n))))
+      (declare (type fixnum i))
+      (setf (aref b (the fixnum (+ pos i))) (char-code (char str i))))))
+
+(defun pg-write-utf8-to-buf (sess buf pos str)
+  "Encode STR as UTF-8 directly into BUF at POS; returns (values buf new-pos)."
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type fixnum pos))
+  (let* ((len (length str))
+         (b (pg-out-ensure sess buf pos len))
+         (p pos))
+    (declare (type fixnum len p))
+    (do ((i 0 (1+ i)))
+        ((>= i len) (values b p))
+      (declare (type fixnum i))
+      (let ((code (char-code (char str i))))
+        (declare (type fixnum code))
+        (cond
+          ((< code #x80)
+           (setf (aref b p) code)
+           (incf p))
+          (t
+           ;; Non-ASCII hit: worst-case 4 bytes per remaining char.
+           (let ((rem (the fixnum (- len i))))
+             (setq b (pg-out-ensure sess b p (the fixnum (* rem 4)))))
+           (do ((j i (1+ j)))
+               ((>= j len) (return-from pg-write-utf8-to-buf (values b p)))
+             (declare (type fixnum j))
+             (let ((c (char-code (char str j))))
+               (declare (type fixnum c))
+               (cond
+                 ((< c #x80)
+                  (setf (aref b p) c)
+                  (incf p))
+                 ((< c #x800)
+                  (setf (aref b p) (logior #xc0 (ash c -6))
+                        (aref b (the fixnum (1+ p))) (logior #x80 (logand c #x3f)))
+                  (incf p 2))
+                 ((< c #x10000)
+                  (setf (aref b p) (logior #xe0 (ash c -12))
+                        (aref b (the fixnum (+ p 1))) (logior #x80 (logand (ash c -6) #x3f))
+                        (aref b (the fixnum (+ p 2))) (logior #x80 (logand c #x3f)))
+                  (incf p 3))
+                 (t
+                  (setf (aref b p) (logior #xf0 (ash c -18))
+                        (aref b (the fixnum (+ p 1))) (logior #x80 (logand (ash c -12) #x3f))
+                        (aref b (the fixnum (+ p 2))) (logior #x80 (logand (ash c -6) #x3f))
+                        (aref b (the fixnum (+ p 3))) (logior #x80 (logand c #x3f)))
+                  (incf p 4)))))))))))
+
+(defun pg-write-cstr-to-buf (sess buf pos str)
+  (multiple-value-bind (b p) (pg-write-utf8-to-buf sess buf pos str)
+    (let ((b2 (pg-out-ensure sess b p 1)))
+      (setf (aref b2 p) 0)
+      (values b2 (1+ p)))))
+
+(defun pg-write-int-to-buf (sess buf pos v)
+  "Write decimal integer V directly into BUF at POS; returns (values buf new-pos)."
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type fixnum pos))
+  (cond
+    ((and (>= v 0) (< v 10))
+     (let ((b (pg-out-ensure sess buf pos 1)))
+       (setf (aref b pos) (the fixnum (+ 48 (the fixnum v))))
+       (values b (the fixnum (1+ pos)))))
+    ((and (>= v 0) (< v 100))
+     (let ((b (pg-out-ensure sess buf pos 2))
+           (iv (the fixnum v)))
+       (declare (type fixnum iv))
+       (setf (aref b pos) (aref +pg-digits-hi+ iv)
+             (aref b (the fixnum (1+ pos))) (aref +pg-digits-lo+ iv))
+       (values b (the fixnum (+ pos 2)))))
+    ((and (> v -4611686018427387904) (<= v 4611686018427387903))
+     (let* ((b (pg-out-ensure sess buf pos 24))
+            (dh +pg-digits-hi+)
+            (dl +pg-digits-lo+)
+            (u (the fixnum (if (< v 0) (- (the fixnum v)) (the fixnum v))))
+            (p pos))
+       (declare (type fixnum u p))
+       (when (< v 0)
+         (setf (aref b p) 45)
+         (incf p))
+       (let ((start p))
+         (declare (type fixnum start))
+         (loop while (>= u 100)
+               do (let* ((q (the fixnum (truncate u 100)))
+                         (r (the fixnum (- u (the fixnum (* q 100))))))
+                    (declare (type fixnum q r))
+                    (setf (aref b p) (aref dl r)
+                          (aref b (the fixnum (1+ p))) (aref dh r)
+                          u q
+                          p (the fixnum (+ p 2)))))
+         (if (>= u 10)
+             (setf (aref b p) (aref dl u)
+                   (aref b (the fixnum (1+ p))) (aref dh u)
+                   p (the fixnum (+ p 2)))
+             (setf (aref b p) (the fixnum (+ 48 u))
+                   p (the fixnum (1+ p))))
+         (let ((lo start) (hi (the fixnum (1- p))))
+           (declare (type fixnum lo hi))
+           (loop while (< lo hi)
+                 do (let ((tmp (aref b lo)))
+                      (setf (aref b lo) (aref b hi)
+                            (aref b hi) tmp))
+                    (incf lo)
+                    (decf hi)))
+         (values b p))))
+    (t
+     (pg-write-ascii-str-to-buf sess buf pos (format nil "~D" v)))))
+
+(defun pg-write-scaled-frac (buf pos frac scale)
+  "Write FRAC zero-padded to SCALE ASCII digits at BUF[POS..POS+SCALE)."
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type fixnum pos frac scale))
+  (let ((dh +pg-digits-hi+)
+        (dl +pg-digits-lo+))
+    (if (= scale 2)
+        (progn
+          (setf (aref buf pos) (aref dh frac)
+                (aref buf (the fixnum (1+ pos))) (aref dl frac))
+          (the fixnum (+ pos 2)))
+        (let ((u frac)
+              (hi (the fixnum (1- (the fixnum (+ pos scale))))))
+          (declare (type fixnum u hi))
+          (loop while (> hi pos)
+                do (let* ((q (the fixnum (truncate u 100)))
+                          (r (the fixnum (- u (the fixnum (* q 100))))))
+                     (declare (type fixnum q r))
+                     (setf (aref buf hi) (aref dl r)
+                           (aref buf (the fixnum (1- hi))) (aref dh r)
+                           u q
+                           hi (the fixnum (- hi 2)))))
+          (when (= hi pos)
+            (setf (aref buf pos) (the fixnum (+ 48 (the fixnum (rem u 10))))))
+          (the fixnum (+ pos scale))))))
+
+(defun pg-write-numeric-scaled-to-buf (sess buf pos v scale)
+  "Write V in PG NUMERIC text format with minimum fractional width SCALE (> 0)."
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type fixnum pos scale))
+  (cond
+    ((integerp v)
+     (multiple-value-bind (b p) (pg-write-int-to-buf sess buf pos v)
+       (let ((b2 (pg-out-ensure sess b p (the fixnum (1+ scale)))))
+         (setf (aref b2 p) 46)
+         (let ((start (the fixnum (1+ p))))
+           (declare (type fixnum start))
+           (dotimes (i scale (values b2 (the fixnum (+ start scale))))
+             (declare (type fixnum i))
+             (setf (aref b2 (the fixnum (+ start i))) 48))))))
+    ((and (floatp v) (= v v) (= (- v v) 0.0d0) (<= scale 9))
+     (let* ((neg (< v 0.0d0))
+            (av (if neg (- v) v)))
+       (if (< av (the double-float (aref +pg-pow10-max-safe+ scale)))
+           (let* ((p10 (the fixnum (aref +pg-pow10-int+ scale)))
+                  (p10d (the double-float (aref +pg-pow10-double+ scale)))
+                  (magic +pg-ieee-round-magic+)
+                  (rd (+ (* av p10d) magic))
+                  (rounded (- rd magic)))
+             (if (= av (/ rounded p10d))
+                 (let* ((u (the fixnum (logand (double-to-u64-bits rd) +pg-ieee-round-mask+)))
+                        (int-part (the fixnum (truncate u p10)))
+                        (frac-part (the fixnum (- u (the fixnum (* int-part p10)))))
+                        (b buf)
+                        (p pos))
+                   (declare (type fixnum u int-part frac-part p))
+                   (when (and neg (not (zerop u)))
+                     (setq b (pg-out-ensure sess b p 1))
+                     (setf (aref b p) 45)
+                     (incf p))
+                   (multiple-value-bind (b2 p2) (pg-write-int-to-buf sess b p int-part)
+                     (let ((b3 (pg-out-ensure sess b2 p2 (the fixnum (1+ scale)))))
+                       (setf (aref b3 p2) 46)
+                       (values b3 (pg-write-scaled-frac b3 (the fixnum (1+ p2)) frac-part scale)))))
+                 (multiple-value-bind (m s) (asql.exec::pg-number-decimal-parts v)
+                   (pg-write-ascii-str-to-buf
+                    sess buf pos
+                    (if m
+                        (asql.exec::pg-decimal-format-parts m s scale)
+                        (format-sql-float v))))))
+           (multiple-value-bind (m s) (asql.exec::pg-number-decimal-parts v)
+             (pg-write-ascii-str-to-buf
+              sess buf pos
+              (if m
+                  (asql.exec::pg-decimal-format-parts m s scale)
+                  (format-sql-float v)))))))
+    (t
+     (multiple-value-bind (m s) (asql.exec::pg-number-decimal-parts v)
+       (pg-write-ascii-str-to-buf
+        sess buf pos
+        (if m
+            (asql.exec::pg-decimal-format-parts m s scale)
+            (if (integerp v)
+                (format nil "~D" v)
+                (format-sql-float v))))))))
+
+(defun pg-write-float-to-buf (sess buf pos v)
+  "Write unscaled float V directly into BUF at POS matching FORMAT-SQL-FLOAT."
+  (if (and (= v v) (= (- v v) 0.0d0))
+      (let ((bits (double-to-u64-bits v)))
+        (cond
+          ((= bits 0)
+           (let ((b (pg-out-ensure sess buf pos 3)))
+             (setf (aref b pos) 48 (aref b (+ pos 1)) 46 (aref b (+ pos 2)) 48)
+             (values b (+ pos 3))))
+          ((= bits #x8000000000000000)
+           (let ((b (pg-out-ensure sess buf pos 4)))
+             (setf (aref b pos) 45 (aref b (+ pos 1)) 48
+                   (aref b (+ pos 2)) 46 (aref b (+ pos 3)) 48)
+             (values b (+ pos 4))))
+          ((and (< (abs v) 4611686018427387903.0d0)
+                (= v (float (truncate v) 1.0d0)))
+           (multiple-value-bind (b p) (pg-write-int-to-buf sess buf pos (truncate v))
+             (let ((b2 (pg-out-ensure sess b p 2)))
+               (setf (aref b2 p) 46 (aref b2 (+ p 1)) 48)
+               (values b2 (+ p 2)))))
+          (t
+           (pg-write-ascii-str-to-buf sess buf pos (format-sql-float v)))))
+      (pg-write-ascii-str-to-buf sess buf pos (format-sql-float v))))
+
+(defun pg-write-blob-hex-to-buf (sess buf pos vec)
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type fixnum pos))
+  (let* ((n (length vec))
+         (need (the fixnum (+ 2 (the fixnum (* n 2)))))
+         (b (pg-out-ensure sess buf pos need))
+         (hex +pg-hex-digits+))
+    (declare (type fixnum n need))
+    (setf (aref b pos) 92
+          (aref b (the fixnum (1+ pos))) 120)
+    (let ((p (the fixnum (+ pos 2))))
+      (declare (type fixnum p))
+      (dotimes (i n (values b p))
+        (declare (type fixnum i))
+        (let ((byte (aref vec i)))
+          (declare (type fixnum byte))
+          (setf (aref b p) (aref hex (ash byte -4))
+                (aref b (the fixnum (1+ p))) (aref hex (logand byte #x0f)))
+          (incf p 2))))))
+
+(defun pg-write-text-value-to-buf (sess buf pos v oid scale pg-p)
+  "Encode non-NULL SQL value V in PG text format directly into BUF at POS."
+  (cond
+    ((and (eql oid +oid-bool+) (or (integerp v) (floatp v)))
+     (let ((b (pg-out-ensure sess buf pos 1)))
+       (setf (aref b pos) (if (zerop v) 102 116))
+       (values b (1+ pos))))
+    ((and pg-p (integerp scale) (> scale 0) (or (integerp v) (floatp v)))
+     (pg-write-numeric-scaled-to-buf sess buf pos v scale))
+    ((stringp v) (pg-write-utf8-to-buf sess buf pos v))
+    ((integerp v) (pg-write-int-to-buf sess buf pos v))
+    ((floatp v) (pg-write-float-to-buf sess buf pos v))
+    ((sql-blob-p v) (pg-write-blob-hex-to-buf sess buf pos v))
+    (t (pg-write-utf8-to-buf sess buf pos (format nil "~A" v)))))
+
+(defun pg-write-binary-value-to-buf (sess buf pos v oid)
+  "Encode non-NULL SQL value V in PG binary format directly into BUF at POS."
+  (cond
+    ((eql oid +oid-bool+)
+     (let ((b (pg-out-ensure sess buf pos 1)))
+       (setf (aref b pos)
+             (cond ((sql-blob-p v)
+                    (if (and (> (length v) 0) (not (zerop (aref v 0)))) 1 0))
+                   ((integerp v) (if (zerop v) 0 1))
+                   ((floatp v) (if (zerop v) 0 1))
+                   ((stringp v) (if (and (> (length v) 0)
+                                         (or (string= v "t")
+                                             (string= v "true")
+                                             (string= v "1")))
+                                    1 0))
+                   (v 1)
+                   (t 0)))
+       (values b (1+ pos))))
+    ((eql oid +oid-int2+)
+     (let ((b (pg-out-ensure sess buf pos 2)))
+       (u16be-set b pos (if (integerp v) v (truncate v)))
+       (values b (+ pos 2))))
+    ((eql oid +oid-int4+)
+     (let ((b (pg-out-ensure sess buf pos 4)))
+       (u32be-set b pos (if (integerp v) v (truncate v)))
+       (values b (+ pos 4))))
+    ((eql oid +oid-int8+)
+     (let ((b (pg-out-ensure sess buf pos 8))
+           (iv (if (integerp v) v (truncate v))))
+       (u32be-set b pos (logand (ash iv -32) #xffffffff))
+       (u32be-set b (+ pos 4) (logand iv #xffffffff))
+       (values b (+ pos 8))))
+    ((eql oid +oid-float4+)
+     (let ((b (pg-out-ensure sess buf pos 4)))
+       (u32be-set b pos (pg-double-to-u32-bits (float v 1.0d0)))
+       (values b (+ pos 4))))
+    ((eql oid +oid-float8+)
+     (let ((b (pg-out-ensure sess buf pos 8))
+           (bits (double-to-u64-bits (float v 1.0d0))))
+       (u32be-set b pos (logand (ash bits -32) #xffffffff))
+       (u32be-set b (+ pos 4) (logand bits #xffffffff))
+       (values b (+ pos 8))))
+    ((eql oid +oid-bytea+)
+     (cond ((sql-blob-p v)
+            (let* ((n (length v))
+                   (b (pg-out-ensure sess buf pos n)))
+              (when (> n 0) (replace b v :start1 pos))
+              (values b (+ pos n))))
+           ((stringp v) (pg-write-utf8-to-buf sess buf pos v))
+           (t (pg-write-text-value-to-buf sess buf pos v nil nil nil))))
+    ((eql oid +oid-text+)
+     (if (stringp v)
+         (pg-write-utf8-to-buf sess buf pos v)
+         (pg-write-text-value-to-buf sess buf pos v nil nil nil)))
+    ((sql-blob-p v)
+     (let* ((n (length v))
+            (b (pg-out-ensure sess buf pos n)))
+       (when (> n 0) (replace b v :start1 pos))
+       (values b (+ pos n))))
+    ((stringp v) (pg-write-utf8-to-buf sess buf pos v))
+    ((integerp v)
+     (let ((b (pg-out-ensure sess buf pos 8)))
+       (u32be-set b pos (logand (ash v -32) #xffffffff))
+       (u32be-set b (+ pos 4) (logand v #xffffffff))
+       (values b (+ pos 8))))
+    ((floatp v)
+     (let ((b (pg-out-ensure sess buf pos 8))
+           (bits (double-to-u64-bits (float v 1.0d0))))
+       (u32be-set b pos (logand (ash bits -32) #xffffffff))
+       (u32be-set b (+ pos 4) (logand bits #xffffffff))
+       (values b (+ pos 8))))
+    (t (pg-write-text-value-to-buf sess buf pos v nil nil nil))))
+
+(defun pg-out-row-description (sess cols &optional col-oids result-formats)
+  (let* ((frame-start (pg-session-outtotal sess))
+         (buf (pg-out-ensure sess (pg-session-outbuf sess) frame-start 64))
+         (pos (+ frame-start 5))
+         (oids-vec (pg-list->simple-vec col-oids))
+         (oids-len (if oids-vec (length oids-vec) 0))
+         (fmts-vec (pg-list->simple-vec result-formats))
+         (fmts-len (if fmts-vec (length fmts-vec) 0))
+         (single-fmt (if (= fmts-len 1) (aref fmts-vec 0) nil))
+         (i 0))
+    (setf (aref buf frame-start) +r-row-description+)
+    (u16be-set buf pos (length cols))
+    (incf pos 2)
+    (dolist (c cols)
+      (let* ((oid (or (and (< i oids-len) (aref oids-vec i)) +oid-text+))
+             (typlen (pg-oid-typlen oid))
+             (fmt (cond (single-fmt single-fmt)
+                        ((< i fmts-len) (aref fmts-vec i))
+                        (t 0))))
+        (multiple-value-bind (b2 p2)
+            (pg-write-cstr-to-buf sess buf pos (if (stringp c) c (format nil "~A" c)))
+          (let ((b3 (pg-out-ensure sess b2 p2 18)))
+            (u32be-set b3 p2 0)                  ; table oid
+            (u16be-set b3 (+ p2 4) 0)            ; column attnum
+            (u32be-set b3 (+ p2 6) oid)          ; type oid
+            (u16be-set b3 (+ p2 10) typlen)      ; type size
+            (u32be-set b3 (+ p2 12) -1)          ; type modifier
+            (u16be-set b3 (+ p2 16) fmt)         ; format code: 0=text, 1=binary
+            (setq buf b3
+                  pos (+ p2 18)))))
+      (incf i))
+    (u32be-set buf (+ frame-start 1) (- pos (+ frame-start 1)))
+    (setf (pg-session-outtotal sess) pos))
+  (values))
+
+(defun pg-out-data-row-fast (sess row ncols oids-vec oids-len scales-vec scales-len
+                             fmts-vec fmts-len single-fmt pg-p)
+  "Encode one DataRow directly into SESS output buffer with zero per-cell allocations."
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type fixnum ncols oids-len scales-len fmts-len))
+  (let* ((frame-start (pg-session-outtotal sess))
+         (buf (pg-out-ensure sess (pg-session-outbuf sess) frame-start
+                             (the fixnum (+ 16 (the fixnum (* ncols 12))))))
+         (pos (the fixnum (+ frame-start 7)))
+         (i 0))
+    (declare (type fixnum frame-start pos i))
+    (setf (aref buf frame-start) +r-data-row+)
+    (u16be-set buf (the fixnum (+ frame-start 5)) ncols)
     (dolist (v row)
       (if (sql-null-p v)
-          (pg-buf-u32 b #xffffffff)              ; -1 length == NULL
-          (let* ((fmt (pg-format-for result-formats i))
-                 (oid (and col-oids (nth i col-oids)))
-                 (scale (and col-scales (nth i col-scales)))
-                 (bytes (if (= fmt 1)
-                            (pg-value-binary-octets v oid)
-                            (pg-value-octets v oid scale))))
-            (pg-buf-u32 b (length bytes))
-            (pg-buf-bytes b bytes)))
+          (let ((b (pg-out-ensure sess buf pos 4)))
+            (setf (aref b pos) 255
+                  (aref b (the fixnum (+ pos 1))) 255
+                  (aref b (the fixnum (+ pos 2))) 255
+                  (aref b (the fixnum (+ pos 3))) 255)
+            (setq buf b
+                  pos (the fixnum (+ pos 4))))
+          (let* ((b (pg-out-ensure sess buf pos 4))
+                 (len-pos pos)
+                 (cell-start (the fixnum (+ pos 4)))
+                 (fmt (cond (single-fmt single-fmt)
+                            ((< i fmts-len) (aref fmts-vec i))
+                            (t 0)))
+                 (oid (if (< i oids-len) (aref oids-vec i) nil))
+                 (scale (if (< i scales-len) (aref scales-vec i) nil)))
+            (declare (type fixnum len-pos cell-start fmt))
+            (multiple-value-bind (b2 p2)
+                (if (= fmt 1)
+                    (pg-write-binary-value-to-buf sess b cell-start v oid)
+                    (pg-write-text-value-to-buf sess b cell-start v oid scale pg-p))
+              (u32be-set b2 len-pos (the fixnum (- (the fixnum p2) cell-start)))
+              (setq buf b2
+                    pos p2))))
       (incf i))
-    (pg-out-frame sess +r-data-row+ (pg-buf->octets b))))
+    (u32be-set buf (the fixnum (1+ frame-start))
+               (the fixnum (- pos (the fixnum (1+ frame-start)))))
+    (setf (pg-session-outtotal sess) pos))
+  (values))
+
+(defun pg-out-data-row (sess row &optional col-oids result-formats col-scales)
+  (let* ((oids-vec (pg-list->simple-vec col-oids))
+         (scales-vec (pg-list->simple-vec col-scales))
+         (fmts-vec (pg-list->simple-vec result-formats))
+         (fmts-len (if fmts-vec (length fmts-vec) 0)))
+    (pg-out-data-row-fast sess row (length row)
+                          oids-vec (if oids-vec (length oids-vec) 0)
+                          scales-vec (if scales-vec (length scales-vec) 0)
+                          fmts-vec fmts-len
+                          (if (= fmts-len 1) (aref fmts-vec 0) nil)
+                          (postgres-dialect-p))))
 
 (defun pg-out-command-complete (sess tag)
-  (let ((b (pg-new-buf)))
-    (pg-buf-cstr b (if (and (stringp tag) (> (length tag) 0)) tag "OK"))
-    (pg-out-frame sess +r-command-complete+ (pg-buf->octets b))))
+  (let* ((frame-start (pg-session-outtotal sess))
+         (str (if (and (stringp tag) (> (length tag) 0)) tag "OK"))
+         (buf (pg-out-ensure sess (pg-session-outbuf sess) frame-start (+ 6 (length str)))))
+    (setf (aref buf frame-start) +r-command-complete+)
+    (multiple-value-bind (b2 p2) (pg-write-cstr-to-buf sess buf (+ frame-start 5) str)
+      (u32be-set b2 (+ frame-start 1) (- p2 (+ frame-start 1)))
+      (setf (pg-session-outtotal sess) p2)))
+  (values))
 
 (defun pg-out-empty-query (sess)
-  (pg-out-frame sess +r-empty-query+ (make-octet-vec 0)))
+  (pg-out-empty-frame sess +r-empty-query+))
 
 (defun pg-out-no-data (sess)
-  (pg-out-frame sess +r-no-data+ (make-octet-vec 0)))
+  (pg-out-empty-frame sess +r-no-data+))
 
 (defun pg-out-portal-suspended (sess)
-  (pg-out-frame sess +r-portal-suspended+ (make-octet-vec 0)))
+  (pg-out-empty-frame sess +r-portal-suspended+))
 
 (defun pg-out-parse-complete (sess)
-  (pg-out-frame sess +r-parse-complete+ (make-octet-vec 0)))
+  (pg-out-empty-frame sess +r-parse-complete+))
 
 (defun pg-out-bind-complete (sess)
-  (pg-out-frame sess +r-bind-complete+ (make-octet-vec 0)))
+  (pg-out-empty-frame sess +r-bind-complete+))
 
 (defun pg-out-close-complete (sess)
-  (pg-out-frame sess +r-close-complete+ (make-octet-vec 0)))
+  (pg-out-empty-frame sess +r-close-complete+))
 
 (defun pg-out-parameter-description (sess nparams &optional oids)
   (let ((b (pg-new-buf)))
@@ -598,7 +1085,7 @@
   (pg-out-frame sess +r-copy-data+ (string-to-utf8 str)))
 
 (defun pg-out-copy-done (sess)
-  (pg-out-frame sess +r-copy-done+ (make-octet-vec 0)))
+  (pg-out-empty-frame sess +r-copy-done+))
 
 (defun pg-result-tag-for (res)
   (let ((tag (and res (result-tag res))))
@@ -612,9 +1099,17 @@
     (let ((cols (result-columns res))
           (rows (result-rows res)))
       (when cols
-        (let ((col-oids (pg-infer-column-oids cols rows hint-oids)))
+        (let* ((col-oids (pg-infer-column-oids cols rows hint-oids))
+               (ncols (length cols))
+               (oids-vec (pg-list->simple-vec col-oids))
+               (oids-len (if oids-vec (length oids-vec) 0))
+               (scales-vec (pg-list->simple-vec col-scales))
+               (scales-len (if scales-vec (length scales-vec) 0))
+               (pg-p (postgres-dialect-p)))
           (pg-out-row-description sess cols col-oids)
-          (dolist (r rows) (pg-out-data-row sess r col-oids nil col-scales))))
+          (dolist (r rows)
+            (pg-out-data-row-fast sess r ncols oids-vec oids-len
+                                  scales-vec scales-len nil 0 nil pg-p))))
       (pg-out-command-complete sess (pg-result-tag-for res))))
   (values))
 
@@ -1350,12 +1845,11 @@ Returns (values handled-p mode) where MODE is :COPY-IN or NIL."
                              (setq copy-in t))
                            (let ((res (execute-sql db stmt-sql nil)))
                              (when res
-                               (pg-emit-result sess res
-                                               (and (result-columns res)
-                                                    (pg-sql-column-oids stmt-sql nil db))
-                                               (and (postgres-dialect-p)
-                                                    (result-columns res)
-                                                    (pg-sql-column-scales stmt-sql db)))))))
+                               (if (result-columns res)
+                                   (multiple-value-bind (hint-oids col-scales)
+                                       (pg-sql-column-oids-and-scales stmt-sql nil db)
+                                     (pg-emit-result sess res hint-oids col-scales))
+                                   (pg-emit-result sess res nil nil))))))
                    (asql-error (e)
                      (pg-out-error sess (asql-error-code e) (asql-error-message e))
                      (setq aborted t))
@@ -1707,39 +2201,57 @@ Returns NIL when SQL does not start with a single SELECT statement."
                                  (pg-bool-type-name-p (asql.exec::colinfo-type ci)))
                         (return-from pg-bool-table-col-p t)))))))))))))
 
+(defun pg-sql-column-oids-from-stmt (stmt raw-items pg &optional param-oids db)
+  (when (asql.sql:stmt-select-p stmt)
+    (let* ((from-tables (and pg db (pg-collect-from-tables (asql.sql:stmt-select-from stmt) nil)))
+           (oids nil)
+           (idx 0))
+      (dolist (it (asql.sql:stmt-select-columns stmt))
+        (let ((e (asql.sql:select-item-expr it))
+              (raw (and raw-items (nth idx raw-items))))
+          (when (asql.sql:star-expr-p e)
+            (return-from pg-sql-column-oids-from-stmt nil))
+          (cond ((asql.sql:param-expr-p e)
+                 (let* ((pidx (asql.sql:param-expr-index e))
+                        (oid (and (integerp pidx) (> pidx 0) param-oids
+                                  (nth (1- pidx) param-oids))))
+                   (push (if (and (integerp oid) (> oid 0)) oid nil) oids)))
+                ((and pg (or (pg-bool-expr-p e)
+                             (and (asql.sql:lit-expr-p e)
+                                  raw
+                                  (pg-bool-literal-item-p raw))
+                             (pg-bool-table-col-p e from-tables db)))
+                 (push +oid-bool+ oids))
+                ((asql.sql:lit-expr-p e)
+                 (push (pg-infer-value-oid (asql.sql:lit-expr-value e)) oids))
+                (t (push nil oids))))
+        (incf idx))
+      (nreverse oids))))
+
 (defun pg-sql-column-oids (sql &optional param-oids db)
   "Best-effort column type OID hints for SQL text (single SELECT only)."
   (handler-case
       (let ((stmts (asql.sql:parse-sql-all sql)))
-        (when (and stmts (null (cdr stmts)) (asql.sql:stmt-select-p (first stmts)))
-          (let* ((sel (first stmts))
+        (when (and stmts (null (cdr stmts)))
+          (let* ((pg (postgres-dialect-p))
+                 (raw-items (and pg (pg-extract-select-items-sql sql))))
+            (pg-sql-column-oids-from-stmt (first stmts) raw-items pg param-oids db))))
+    (error () nil)))
+
+(defun pg-sql-column-oids-and-scales (sql &optional param-oids db)
+  "Single-parse helper returning (values hint-oids col-scales) for SQL."
+  (handler-case
+      (let ((stmts (asql.sql:parse-sql-all sql)))
+        (when (and stmts (null (cdr stmts)))
+          (let* ((stmt (first stmts))
                  (pg (postgres-dialect-p))
                  (raw-items (and pg (pg-extract-select-items-sql sql)))
-                 (from-tables (and pg db (pg-collect-from-tables (asql.sql:stmt-select-from sel) nil)))
-                 (oids nil)
-                 (idx 0))
-            (dolist (it (asql.sql:stmt-select-columns sel))
-              (let ((e (asql.sql:select-item-expr it))
-                    (raw (and raw-items (nth idx raw-items))))
-                (when (asql.sql:star-expr-p e)
-                  (return-from pg-sql-column-oids nil))
-                (cond ((asql.sql:param-expr-p e)
-                       (let* ((pidx (asql.sql:param-expr-index e))
-                              (oid (and (integerp pidx) (> pidx 0) param-oids
-                                        (nth (1- pidx) param-oids))))
-                         (push (if (and (integerp oid) (> oid 0)) oid nil) oids)))
-                      ((and pg (or (pg-bool-expr-p e)
-                                   (and (asql.sql:lit-expr-p e)
-                                        raw
-                                        (pg-bool-literal-item-p raw))
-                                   (pg-bool-table-col-p e from-tables db)))
-                       (push +oid-bool+ oids))
-                      ((asql.sql:lit-expr-p e)
-                       (push (pg-infer-value-oid (asql.sql:lit-expr-value e)) oids))
-                      (t (push nil oids))))
-              (incf idx))
-            (nreverse oids))))
-    (error () nil)))
+                 (oids (pg-sql-column-oids-from-stmt stmt raw-items pg param-oids db))
+                 (scales (and pg
+                              (let ((sc (pg-query-col-scales stmt db nil raw-items)))
+                                (when (some #'integerp sc) sc)))))
+            (values oids scales))))
+    (error () (values nil nil))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; PostgreSQL NUMERIC(p, s) scale inference (PG mode only)
@@ -2155,7 +2667,16 @@ in raw SELECT item text RAW (since the AST parser strips typmod from CAST-EXPR-T
              (when (and cols (not (pg-portal-described-p portal)))
                (pg-out-row-description sess cols col-oids rfmts)
                (setf (pg-portal-described-p portal) t))
-             (let* ((remaining (if (and rows (> offset 0))
+             (let* ((ncols (if cols (length cols) 0))
+                    (oids-vec (pg-list->simple-vec col-oids))
+                    (oids-len (if oids-vec (length oids-vec) 0))
+                    (scales-vec (pg-list->simple-vec col-scales))
+                    (scales-len (if scales-vec (length scales-vec) 0))
+                    (fmts-vec (pg-list->simple-vec rfmts))
+                    (fmts-len (if fmts-vec (length fmts-vec) 0))
+                    (single-fmt (if (= fmts-len 1) (aref fmts-vec 0) nil))
+                    (pg-p (postgres-dialect-p))
+                    (remaining (if (and rows (> offset 0))
                                    (nthcdr offset rows)
                                    rows))
                     (emitted 0)
@@ -2165,10 +2686,14 @@ in raw SELECT item text RAW (since the AST parser strips typmod from CAST-EXPR-T
                          do (when (>= emitted max-rows)
                               (setq suspended t)
                               (return))
-                            (pg-out-data-row sess r col-oids rfmts col-scales)
+                            (pg-out-data-row-fast sess r ncols oids-vec oids-len
+                                                  scales-vec scales-len fmts-vec fmts-len
+                                                  single-fmt pg-p)
                             (incf emitted))
                    (dolist (r remaining)
-                     (pg-out-data-row sess r col-oids rfmts col-scales)
+                     (pg-out-data-row-fast sess r ncols oids-vec oids-len
+                                           scales-vec scales-len fmts-vec fmts-len
+                                           single-fmt pg-p)
                      (incf emitted)))
                (setf (pg-portal-row-offset portal) (+ offset emitted))
                (if suspended
