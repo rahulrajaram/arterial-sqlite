@@ -487,7 +487,57 @@
                         (return))))))
               (push (or found +oid-text+) out)))))))
 
-(defun pg-value-octets (v &optional oid scale)
+(defun pg-session-bytea-escape-p (sess)
+  "Return T when SESS has PostgreSQL bytea_output set to 'escape'."
+  (let ((db (and sess (pg-session-db sess))))
+    (and db
+         (string-equal (or (asql.exec::setting-get db "bytea_output") "hex")
+                       "escape"))))
+
+(defun %pg-bytea-escape-length (vec)
+  (declare (optimize (speed 3) (safety 0) (debug 0)))
+  (let ((n (length vec))
+        (total 0))
+    (declare (type fixnum n total))
+    (dotimes (i n total)
+      (let ((byte (aref vec i)))
+        (declare (type fixnum byte))
+        (incf total (cond ((= byte 92) 2)
+                          ((and (>= byte 32) (<= byte 126)) 1)
+                          (t 4)))))))
+
+(defun %pg-write-bytea-escape-into (vec buf pos)
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type fixnum pos))
+  (let ((n (length vec))
+        (p pos))
+    (declare (type fixnum n p))
+    (dotimes (i n p)
+      (let ((byte (aref vec i)))
+        (declare (type fixnum byte))
+        (cond
+          ((= byte 92)
+           (setf (aref buf p) 92
+                 (aref buf (the fixnum (1+ p))) 92)
+           (incf p 2))
+          ((and (>= byte 32) (<= byte 126))
+           (setf (aref buf p) byte)
+           (incf p))
+          (t
+           (setf (aref buf p) 92
+                 (aref buf (the fixnum (1+ p))) (+ 48 (ash byte -6))
+                 (aref buf (the fixnum (+ p 2))) (+ 48 (logand (ash byte -3) 7))
+                 (aref buf (the fixnum (+ p 3))) (+ 48 (logand byte 7)))
+           (incf p 4)))))))
+
+(defun pg-bytes-to-escape-octets (vec)
+  "Encode octet vector VEC in PostgreSQL bytea_output='escape' format."
+  (let* ((need (%pg-bytea-escape-length vec))
+         (out (make-octet-vec need)))
+    (%pg-write-bytea-escape-into vec out 0)
+    out))
+
+(defun pg-value-octets (v &optional oid scale sess)
   "Text-format encoding of one SQL value, guided by optional OID and NUMERIC SCALE."
   (cond ((and (eql oid +oid-bool+) (or (integerp v) (floatp v)))
          (string-to-utf8 (if (zerop v) "f" "t")))
@@ -504,7 +554,10 @@
         ((stringp v) (string-to-utf8 v))
         ((integerp v) (string-to-utf8 (format nil "~D" v)))
         ((floatp v) (string-to-utf8 (format-sql-float v)))
-        ((sql-blob-p v) (string-to-utf8 (concatenate 'string "\\x" (bytes-to-hex v))))
+        ((sql-blob-p v)
+         (if (and (postgres-dialect-p) (pg-session-bytea-escape-p sess))
+             (pg-bytes-to-escape-octets v)
+             (string-to-utf8 (concatenate 'string "\\x" (bytes-to-hex v)))))
         (t (string-to-utf8 (format nil "~A" v)))))
 
 (defun pg-value-binary-octets (v &optional oid)
@@ -852,6 +905,13 @@
                 (aref b (the fixnum (1+ p))) (aref hex (logand byte #x0f)))
           (incf p 2))))))
 
+(defun pg-write-blob-escape-to-buf (sess buf pos vec)
+  "Encode octet vector VEC in PostgreSQL bytea_output='escape' format into BUF."
+  (let* ((need (%pg-bytea-escape-length vec))
+         (b (pg-out-ensure sess buf pos need))
+         (end (%pg-write-bytea-escape-into vec b pos)))
+    (values b end)))
+
 (defun pg-write-text-value-to-buf (sess buf pos v oid scale pg-p)
   "Encode non-NULL SQL value V in PG text format directly into BUF at POS."
   (cond
@@ -864,7 +924,10 @@
     ((stringp v) (pg-write-utf8-to-buf sess buf pos v))
     ((integerp v) (pg-write-int-to-buf sess buf pos v))
     ((floatp v) (pg-write-float-to-buf sess buf pos v))
-    ((sql-blob-p v) (pg-write-blob-hex-to-buf sess buf pos v))
+    ((sql-blob-p v)
+     (if (and pg-p (pg-session-bytea-escape-p sess))
+         (pg-write-blob-escape-to-buf sess buf pos v)
+         (pg-write-blob-hex-to-buf sess buf pos v)))
     (t (pg-write-utf8-to-buf sess buf pos (format nil "~A" v)))))
 
 (defun pg-write-binary-value-to-buf (sess buf pos v oid)
@@ -1601,12 +1664,16 @@ Returns (values lowercased-name next-index) or (values NIL I)."
                    ((char= ch #\Return) (write-string "\\r" out))
                    (t (write-char ch out))))))
 
-(defun pg-copy-format-field (v)
+(defun pg-copy-format-field (v &optional sess)
   (cond ((sql-null-p v) "\\N")
         ((stringp v) (pg-copy-escape-text v))
         ((integerp v) (format nil "~D" v))
         ((floatp v) (format-sql-float v))
-        ((sql-blob-p v) (pg-copy-escape-text (concatenate 'string "\\x" (bytes-to-hex v))))
+        ((sql-blob-p v)
+         (pg-copy-escape-text
+          (if (and (postgres-dialect-p) (pg-session-bytea-escape-p sess))
+              (utf8-to-string (pg-bytes-to-escape-octets v))
+              (concatenate 'string "\\x" (bytes-to-hex v)))))
         (t (pg-copy-escape-text (format nil "~A" v)))))
 
 (defun pg-copy-unescape-field (str)
@@ -1697,7 +1764,7 @@ Returns :COPY-IN when entering copy-in mode, NIL otherwise."
                     (let ((first t))
                       (dolist (v row)
                         (if first (setq first nil) (write-char #\Tab out))
-                        (write-string (pg-copy-format-field v) out)))
+                        (write-string (pg-copy-format-field v sess) out)))
                     (write-char #\Newline out))))
         (pg-out-copy-data sess line)))
     (pg-out-copy-done sess)
