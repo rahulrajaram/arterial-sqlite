@@ -369,7 +369,9 @@ PostgreSQL simultaneous sibling scoping for nested WITH RECURSIVE."
                          (%from-has-direct-self-ref-p (stmt-select-from s) name))
                 (when (or (some (lambda (it) (%cte-check-direct-agg-p (select-item-expr it)))
                                 (stmt-select-columns s))
-                          (%cte-check-direct-agg-p (stmt-select-having s)))
+                          (%cte-check-direct-agg-p (stmt-select-having s))
+                          (some (lambda (oi) (%cte-check-direct-agg-p (order-item-expr oi)))
+                                (stmt-select-order-by s)))
                   (error 'sql-runtime-error :code "42P19"
                          :message "aggregate functions are not allowed in a recursive query's recursive term")))
               (walk-from (stmt-select-from s) in-nullable in-except in-intersect-all in-subq)
@@ -6305,60 +6307,65 @@ outside aggregates and only the unqualified merged USING column is in GROUP BY
         (dolist (oi (stmt-select-order-by stmt))
           (check-e (order-item-expr oi)))))))
 
-(defun %validate-unresolved-cols-empty (expr ec &optional aliases)
+(defun %validate-unresolved-cols-empty (expr ec)
   "Walk a compiled or raw expression outside nested subqueries and call
 RESOLVE-COLUMN on any remaining unresolved COL-EXPR so empty result sets still
-report 42703.  When ALIASES is supplied (e.g. SELECT output names for ORDER BY
-or HAVING), unqualified COL-EXPRs matching an alias are allowed."
+report 42703.  Does not exempt SELECT output aliases inside subexpressions."
   (cond
     ((null expr) nil)
     ((or (lit-expr-p expr) (colref-node-p expr) (in-const-node-p expr)) nil)
     ((col-expr-p expr)
-     (unless (and aliases
-                  (null (col-expr-table expr))
-                  (find (col-expr-name expr) aliases :test #'string-equal))
-       (resolve-column ec (col-expr-table expr) (col-expr-name expr))))
+     (resolve-column ec (col-expr-table expr) (col-expr-name expr)))
     ((or (subquery-expr-p expr) (exists-expr-p expr)) nil)
     ((and (in-expr-p expr) (in-expr-query expr))
-     (%validate-unresolved-cols-empty (in-expr-arg expr) ec aliases)
+     (%validate-unresolved-cols-empty (in-expr-arg expr) ec)
      (dolist (it (in-expr-items expr))
-       (%validate-unresolved-cols-empty it ec aliases)))
+       (%validate-unresolved-cols-empty it ec)))
     ((quantified-expr-p expr)
-     (%validate-unresolved-cols-empty (quantified-expr-left expr) ec aliases))
+     (%validate-unresolved-cols-empty (quantified-expr-left expr) ec))
     ((cmp-node-p expr)
-     (%validate-unresolved-cols-empty (cmp-node-left expr) ec aliases)
-     (%validate-unresolved-cols-empty (cmp-node-right expr) ec aliases))
+     (%validate-unresolved-cols-empty (cmp-node-left expr) ec)
+     (%validate-unresolved-cols-empty (cmp-node-right expr) ec))
     ((between-node-p expr)
-     (%validate-unresolved-cols-empty (between-node-arg expr) ec aliases)
-     (%validate-unresolved-cols-empty (between-node-low expr) ec aliases)
-     (%validate-unresolved-cols-empty (between-node-high expr) ec aliases))
+     (%validate-unresolved-cols-empty (between-node-arg expr) ec)
+     (%validate-unresolved-cols-empty (between-node-low expr) ec)
+     (%validate-unresolved-cols-empty (between-node-high expr) ec))
     ((case-node-p expr)
-     (%validate-unresolved-cols-empty (case-node-operand expr) ec aliases)
+     (%validate-unresolved-cols-empty (case-node-operand expr) ec)
      (dolist (w (case-node-whens expr))
-       (%validate-unresolved-cols-empty (car w) ec aliases)
-       (%validate-unresolved-cols-empty (cdr w) ec aliases))
-     (%validate-unresolved-cols-empty (case-node-else expr) ec aliases))
+       (%validate-unresolved-cols-empty (car w) ec)
+       (%validate-unresolved-cols-empty (cdr w) ec))
+     (%validate-unresolved-cols-empty (case-node-else expr) ec))
     ((func-expr-p expr)
      (dolist (ch (expr-subexprs expr))
-       (%validate-unresolved-cols-empty ch ec aliases))
+       (%validate-unresolved-cols-empty ch ec))
      (let ((w (func-expr-over expr)))
        (when w
          (let ((sb (window-spec-start w))
                (eb (window-spec-end w)))
            (when (and sb (window-bound-expr sb))
-             (%validate-unresolved-cols-empty (window-bound-expr sb) ec aliases))
+             (%validate-unresolved-cols-empty (window-bound-expr sb) ec))
            (when (and eb (window-bound-expr eb))
-             (%validate-unresolved-cols-empty (window-bound-expr eb) ec aliases))))))
+             (%validate-unresolved-cols-empty (window-bound-expr eb) ec))))))
     (t (dolist (ch (expr-subexprs expr))
-         (%validate-unresolved-cols-empty ch ec aliases)))))
+         (%validate-unresolved-cols-empty ch ec)))))
+
+(defun %validate-bare-alias-or-cols-empty (expr aliases ec)
+  "Validate EXPR on empty result sets, allowing a SELECT output alias only as
+a bare top-level unqualified COL-EXPR (never nested inside subexpressions)."
+  (unless (and aliases
+               (col-expr-p expr)
+               (null (col-expr-table expr))
+               (find (col-expr-name expr) aliases :test #'string-equal))
+    (%validate-unresolved-cols-empty expr ec)))
 
 (defun %validate-order-by-empty (order-by outnames ec)
   "Validate ORDER BY expressions on empty result sets, allowing unqualified
-output column aliases from OUTNAMES."
+output column aliases only as bare top-level COL-EXPRs."
   (dolist (oi order-by)
     (let ((e (order-item-expr oi)))
       (unless (and (lit-expr-p e) (integerp (lit-expr-value e)))
-        (%validate-unresolved-cols-empty e ec outnames)))))
+        (%validate-bare-alias-or-cols-empty e outnames ec)))))
 
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
@@ -6468,12 +6475,7 @@ Returns (values COLUMN-NAMES ROWS)."
                       (setf (aref cproj pidx) (compile-query-expr (car p) groups db))
                       (incf pidx)))
                   (when (and (postgres-dialect-p) (null outer-ectx) (null rows))
-                    (%validate-unresolved-cols-empty cwhere ec)
-                    (dotimes (i ncols)
-                      (%validate-unresolved-cols-empty (aref cproj i) ec))
-                    (dolist (d distinct-on)
-                      (%validate-unresolved-cols-empty d ec))
-                    (%validate-order-by-empty order-by outnames ec))
+                    (%validate-unresolved-cols-empty cwhere ec))
                   (if (or order-by distinct-on)
                       (progn
                         (dolist (r rows)
@@ -6489,6 +6491,12 @@ Returns (values COLUMN-NAMES ROWS)."
                                                :base-frame (row->frame groups r)
                                                :agg nil)
                                     acc))))
+                        (when (and (postgres-dialect-p) (null outer-ectx) (null acc))
+                          (dotimes (i ncols)
+                            (%validate-unresolved-cols-empty (aref cproj i) ec))
+                          (dolist (d distinct-on)
+                            (%validate-bare-alias-or-cols-empty d outnames ec))
+                          (%validate-order-by-empty order-by outnames ec))
                         (let ((records (nreverse acc)))
                           (cond
                             (distinct-on
@@ -6530,6 +6538,9 @@ Returns (values COLUMN-NAMES ROWS)."
                               (dotimes (i ncols)
                                 (setf (aref vals i) (eval-expr (aref cproj i) ec)))
                               (push vals acc))))
+                        (when (and (postgres-dialect-p) (null outer-ectx) (null acc))
+                          (dotimes (i ncols)
+                            (%validate-unresolved-cols-empty (aref cproj i) ec)))
                         (let ((out-rows (nreverse acc)))
                           (when distinct
                             (let ((seen (make-hash-table :test 'equal))
@@ -6579,10 +6590,10 @@ Returns (values COLUMN-NAMES ROWS)."
                       (dolist (p proj)
                         (%validate-unresolved-cols-empty (car p) vec))
                       (dolist (g group-by)
-                        (%validate-unresolved-cols-empty g vec alias-names))
-                      (%validate-unresolved-cols-empty having vec alias-names)
+                        (%validate-bare-alias-or-cols-empty g alias-names vec))
+                      (%validate-unresolved-cols-empty having vec)
                       (dolist (d (stmt-select-distinct-on stmt))
-                        (%validate-unresolved-cols-empty d vec))
+                        (%validate-bare-alias-or-cols-empty d outnames vec))
                       (%validate-order-by-empty (stmt-select-order-by stmt) outnames vec)))
                   ;; Windows run over the post-WHERE / post-GROUP-BY / post-HAVING row set:
                   ;; the evaluation context of every surviving row is collected first, the

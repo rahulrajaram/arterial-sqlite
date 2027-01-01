@@ -382,6 +382,28 @@ class TestW26S90Select(unittest.TestCase):
         self._assert_matches_pg("SELECT count(*) FROM j1 HAVING bad_col > 0")
         self._assert_matches_pg("SELECT count(*) FROM j1 GROUP BY bad_col")
         self._assert_matches_pg("SELECT count(bad_col) FROM j1 GROUP BY a")
+        # Astra round-2 P1 #1 & P2 #4: aliases only as bare top-level exprs in GROUP BY/ORDER BY/DISTINCT ON, never in HAVING or nested.
+        self._assert_matches_pg("SELECT a AS z FROM j1 ORDER BY z")
+        self._assert_matches_pg("SELECT a AS z FROM j1 ORDER BY z + 1")
+        self._assert_matches_pg("SELECT a AS z, count(*) FROM j1 GROUP BY z")
+        self._assert_matches_pg("SELECT a AS z, count(*) FROM j1 GROUP BY z + 1")
+        self._assert_matches_pg("SELECT a AS z, count(*) FROM j1 GROUP BY a HAVING z > 0")
+        self._assert_matches_pg("SELECT DISTINCT ON (z) a AS z FROM j1 ORDER BY z")
+        self._assert_matches_pg("SELECT DISTINCT ON (z + 1) a AS z FROM j1 ORDER BY z + 1")
+        # Astra round-2 P1 #2: populated table filtered to 0 rows by WHERE false still reports 42703.
+        self._assert_matches_pg("SELECT missing FROM y WHERE false")
+        self._assert_matches_pg("SELECT a FROM y WHERE false ORDER BY missing")
+        # Astra round-2 P1 #3: aggregate solely in a recursive arm's ORDER BY -> 42P19.
+        self._assert_matches_pg(
+            "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL "
+            "SELECT * FROM (SELECT n FROM x WHERE n < 2 GROUP BY n ORDER BY count(*)) s) "
+            "SELECT * FROM x"
+        )
+        self._assert_matches_pg(
+            "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL "
+            "SELECT * FROM (SELECT 1 FROM x WHERE n < 2 ORDER BY count(*)) s) "
+            "SELECT * FROM x"
+        )
 
     def test_astra_p1_recursive_cte_and_using_refinements(self) -> None:
         # Astra P1 #1: aggregate check is direct query-level self-ref only.
