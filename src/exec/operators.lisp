@@ -2944,6 +2944,14 @@ Returns (VALUES rounded-kind rounded-sign rounded-mag-int target-scale msb-exp).
          ((member fn '("coalesce" "ifnull") :test #'string=)
           (some (lambda (a) (%pg-expr-val-kind a ec)) args))
          (t nil))))
+    ((case-expr-p e)
+     (or (some (lambda (w) (%pg-expr-val-kind (cdr w) ec)) (case-expr-whens e))
+         (and (case-expr-else e) (%pg-expr-val-kind (case-expr-else e) ec))))
+    ((case-node-p e)
+     (let ((has-op (not (null (case-node-operand e)))))
+       (or (some (lambda (w) (%pg-expr-val-kind (if has-op (second w) (cdr w)) ec))
+                 (case-node-whens e))
+           (and (case-node-else e) (%pg-expr-val-kind (case-node-else e) ec)))))
     ((subquery-expr-p e)
      (let ((fe (%pg-subquery-first-expr (subquery-expr-query e))))
        (and fe (%pg-expr-val-kind fe ec))))
@@ -5049,7 +5057,7 @@ CMP-NODE / BETWEEN-NODE.  Never mutates cached AST nodes."
             (orig-r (binary-expr-right e)))
        (cond
          ((and (member op '(:eq :ne :lt :le :gt :ge))
-               (or (row-expr-p orig-l) (row-expr-p orig-r)
+               (or (%row-like-p orig-l) (%row-like-p orig-r)
                    (subquery-expr-p orig-l) (subquery-expr-p orig-r)))
           ;; Keep row-value / subquery comparisons intact so expr-affinity and
           ;; compare-collation see the original col-expr nodes.
@@ -5082,7 +5090,7 @@ CMP-NODE / BETWEEN-NODE.  Never mutates cached AST nodes."
      (let* ((oa (between-expr-arg e))
             (ol (between-expr-low e))
             (oh (between-expr-high e)))
-       (if (or (row-expr-p oa) (row-expr-p ol) (row-expr-p oh)
+       (if (or (%row-like-p oa) (%row-like-p ol) (%row-like-p oh)
                (subquery-expr-p oa) (subquery-expr-p ol) (subquery-expr-p oh))
            e
            (let* ((coll (%normalize-coll (compare-collation db oa ol groups)))
@@ -5154,7 +5162,7 @@ CMP-NODE / BETWEEN-NODE.  Never mutates cached AST nodes."
             (arg-e (in-expr-arg e))
             (items (in-expr-items e)))
        (if (or q
-               (row-expr-p arg-e)
+               (%row-like-p arg-e)
                (subquery-expr-p arg-e)
                (not (or (lit-expr-p arg-e)
                         (colref-node-p arg-e)
@@ -5164,7 +5172,7 @@ CMP-NODE / BETWEEN-NODE.  Never mutates cached AST nodes."
            (let ((all-lit t))
              (dolist (it items)
                (unless (and (lit-expr-p it)
-                            (not (row-expr-p it)))
+                            (not (%row-like-p it)))
                  (setq all-lit nil)
                  (return)))
              (if (not all-lit)
@@ -5488,13 +5496,52 @@ When CI-P is true, character matching is case-insensitive."
 (defun %row-value-misused ()
   (error 'sql-runtime-error :code "21000" :message "row value misused"))
 
+(defun %pg-row-constructor-p (e)
+  "True when E is a PostgreSQL `ROW(...)' constructor call."
+  (and (postgres-dialect-p)
+       (func-expr-p e)
+       (not (func-expr-over e))
+       (not (func-expr-filter e))
+       (string-equal (func-expr-name e) "row")))
+
+(defun %row-like-p (e)
+  "True when E is a ROW-EXPR or a PostgreSQL `ROW(...)' constructor."
+  (or (row-expr-p e) (%pg-row-constructor-p e)))
+
+(defun %row-like-items (e)
+  "Element AST expressions for a ROW-EXPR or PostgreSQL `ROW(...)' constructor."
+  (if (row-expr-p e)
+      (row-expr-items e)
+      (func-expr-args e)))
+
+(defun %pg-eval-row-elem (a ec)
+  "Evaluate one field AST A of a PG record constructor for composite formatting."
+  (let ((v (eval-expr a ec)))
+    (cond
+      ((sql-null-p v) +sql-null+)
+      ((%pg-bool-ast-p a ec)
+       (if (sql-truthy-p (%pg-coerce-bool-val v a ec)) "t" "f"))
+      ((eq (%pg-expr-val-kind a ec) :interval)
+       (%pg-parse-and-format-interval (sql-to-text v)))
+      ((sql-blob-p v)
+       (concatenate 'string "\\x" (bytes-to-hex v)))
+      (t v))))
+
+(defun %pg-eval-row-constructor (items ec)
+  "Evaluate PostgreSQL `ROW(...)' or parenthesized record constructor ITEMS to composite text."
+  (let ((vec (make-array (length items)))
+        (i 0))
+    (dolist (it items (%pg-json-format-composite-row vec))
+      (setf (aref vec i) (%pg-eval-row-elem it ec))
+      (incf i))))
+
 (defun eval-row-or-scalar (e ec)
   "Evaluate E as either (values VECTOR :row) for row values / multi-column
 subqueries, or (values VALUE :scalar) for ordinary expressions and 1-column
 subqueries."
   (cond
-    ((row-expr-p e)
-     (let* ((items (row-expr-items e))
+    ((%row-like-p e)
+     (let* ((items (%row-like-items e))
             (vec (make-array (length items)))
             (i 0))
        (dolist (it items (values vec :row))
@@ -5545,10 +5592,10 @@ EXPR-AFFINITY cannot unwrap COLLATE and leak outer-table column affinity."
                 cols)))))
 
 (defun %row-operand-elems (e &optional (row-idx 0))
-  "Element AST expressions for row-value operand E (ROW-EXPR or SUBQUERY-EXPR)
+  "Element AST expressions for row-value operand E (ROW-EXPR, ROW(), or SUBQUERY-EXPR)
 used for per-element collation/affinity resolution, or NIL when unavailable."
   (cond
-    ((row-expr-p e) (row-expr-items e))
+    ((%row-like-p e) (%row-like-items e))
     ((subquery-expr-p e)
      (let ((q (subquery-expr-query e)))
        (cond
@@ -5564,6 +5611,14 @@ used for per-element collation/affinity resolution, or NIL when unavailable."
     (multiple-value-bind (al ar) (sql-comparison-affinities la ra)
       (values al ar coll))))
 
+(defun %row-elem-compare (lv rv le re coll ec)
+  "Compare two non-NULL row elements LV/RV, honoring PG interval comparison."
+  (if (and (postgres-dialect-p)
+           (or (eq (%pg-expr-val-kind le ec) :interval)
+               (eq (%pg-expr-val-kind re ec) :interval)))
+      (%pg-compare-interval-strings (sql-to-text lv) (sql-to-text rv))
+      (sql-value-compare lv rv coll)))
+
 (defun sql-compare-rows (op lvec rvec &optional lelems relems db ec)
   "SQLite row-value comparison (=, !=, <, <=, >, >=) returning 1, 0 or +SQL-NULL+."
   (let ((n (length lvec)))
@@ -5577,35 +5632,33 @@ used for per-element collation/affinity resolution, or NIL when unavailable."
                  (rv (aref rvec i)))
              (if (or (sql-null-p lv) (sql-null-p rv))
                  (setq saw-null t)
-                 (multiple-value-bind (al ar coll)
-                     (%row-pair-affinity-and-coll db
-                                                  (and lelems (nth i lelems))
-                                                  (and relems (nth i relems))
-                                                  ec)
-                   (when al (setq lv (sql-apply-affinity lv al)))
-                   (when ar (setq rv (sql-apply-affinity rv ar)))
-                   (when (/= (sql-value-compare lv rv coll) 0)
-                     (return-from sql-compare-rows (if (eq op :eq) 0 1)))))))))
+                 (let ((lelem (and lelems (nth i lelems)))
+                       (relem (and relems (nth i relems))))
+                   (multiple-value-bind (al ar coll)
+                       (%row-pair-affinity-and-coll db lelem relem ec)
+                     (when al (setq lv (sql-apply-affinity lv al)))
+                     (when ar (setq rv (sql-apply-affinity rv ar)))
+                     (when (/= (%row-elem-compare lv rv lelem relem coll ec) 0)
+                       (return-from sql-compare-rows (if (eq op :eq) 0 1))))))))))
       (t
        (dotimes (i n (if (or (eq op :le) (eq op :ge)) 1 0))
          (let ((lv (aref lvec i))
                (rv (aref rvec i)))
            (when (or (sql-null-p lv) (sql-null-p rv))
              (return-from sql-compare-rows +sql-null+))
-           (multiple-value-bind (al ar coll)
-               (%row-pair-affinity-and-coll db
-                                            (and lelems (nth i lelems))
-                                            (and relems (nth i relems))
-                                            ec)
-             (when al (setq lv (sql-apply-affinity lv al)))
-             (when ar (setq rv (sql-apply-affinity rv ar)))
-             (let ((c (sql-value-compare lv rv coll)))
-               (cond ((< c 0)
-                      (return-from sql-compare-rows
-                        (if (or (eq op :lt) (eq op :le)) 1 0)))
-                     ((> c 0)
-                      (return-from sql-compare-rows
-                        (if (or (eq op :gt) (eq op :ge)) 1 0))))))))))))
+           (let ((lelem (and lelems (nth i lelems)))
+                 (relem (and relems (nth i relems))))
+             (multiple-value-bind (al ar coll)
+                 (%row-pair-affinity-and-coll db lelem relem ec)
+               (when al (setq lv (sql-apply-affinity lv al)))
+               (when ar (setq rv (sql-apply-affinity rv ar)))
+               (let ((c (%row-elem-compare lv rv lelem relem coll ec)))
+                 (cond ((< c 0)
+                        (return-from sql-compare-rows
+                          (if (or (eq op :lt) (eq op :le)) 1 0)))
+                       ((> c 0)
+                        (return-from sql-compare-rows
+                          (if (or (eq op :gt) (eq op :ge)) 1 0)))))))))))))
 
 (defun sql-rows-null-equal-p (lvec rvec &optional lelems relems db ec)
   "SQLite row-value IS / IS NOT / IS [NOT] DISTINCT FROM equality,
@@ -5620,15 +5673,14 @@ honouring per-element affinity and collation."
           ((and (sql-null-p lv) (sql-null-p rv)) nil)
           ((or (sql-null-p lv) (sql-null-p rv)) (return nil))
           (t
-           (multiple-value-bind (al ar coll)
-               (%row-pair-affinity-and-coll db
-                                            (and lelems (nth i lelems))
-                                            (and relems (nth i relems))
-                                            ec)
-             (when al (setq lv (sql-apply-affinity lv al)))
-             (when ar (setq rv (sql-apply-affinity rv ar)))
-             (unless (= 0 (sql-value-compare lv rv coll))
-               (return nil)))))))))
+           (let ((lelem (and lelems (nth i lelems)))
+                 (relem (and relems (nth i relems))))
+             (multiple-value-bind (al ar coll)
+                 (%row-pair-affinity-and-coll db lelem relem ec)
+               (when al (setq lv (sql-apply-affinity lv al)))
+               (when ar (setq rv (sql-apply-affinity rv ar)))
+               (unless (= 0 (%row-elem-compare lv rv lelem relem coll ec))
+                 (return nil))))))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; PostgreSQL JSON / JSONB CAST and operators (PG dialect mode)
@@ -6205,6 +6257,7 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
          ((member op '(:add :sub :mul :div :mod :lshift :rshift))
           '(:disallowed "numeric"))
          (t :unknown))))
+    ((%row-like-p e) '(:disallowed "record"))
     ((func-expr-p e)
      (let ((fn (string-downcase (func-expr-name e))))
        (cond
@@ -7431,8 +7484,8 @@ Raises SQLSTATE 22023 on invalid syntax."
                 (let ((re (binary-expr-right e)))
                   (sql-or lv (%pg-coerce-bool-val (eval-expr re ec) re ec))))))
          ((and (member op '(:eq :ne :lt :le :gt :ge))
-               (or (row-expr-p (binary-expr-left e))
-                   (row-expr-p (binary-expr-right e))
+               (or (%row-like-p (binary-expr-left e))
+                   (%row-like-p (binary-expr-right e))
                    (subquery-expr-p (binary-expr-left e))
                    (subquery-expr-p (binary-expr-right e))))
           (let ((db (ectx-db ec))
@@ -7614,6 +7667,15 @@ Raises SQLSTATE 22023 on invalid syntax."
                        (t (if (sql-truthy-p v) "true" "false"))))
                 ((sql-truthy-p v) "true")
                 (t "false")))
+         ((and (postgres-dialect-p)
+               (not (sql-null-p v))
+               (%pg-text-cast-type-p ty)
+               (eq (%pg-expr-val-kind inner ec) :interval))
+          (sql-cast (%pg-parse-and-format-interval (sql-to-text v)) ty))
+         ((and (postgres-dialect-p)
+               (string-equal (pg-trim-ws ty) "record")
+               (%row-like-p inner))
+          v)
          ((and (postgres-dialect-p) (%pg-json-or-jsonb-type-name-p ty))
           (%pg-cast-to-json-or-jsonb inner v ty ec))
          ((and (postgres-dialect-p)
@@ -7654,7 +7716,7 @@ Raises SQLSTATE 22023 on invalid syntax."
             (ae (between-expr-arg e))
             (le (between-expr-low e))
             (he (between-expr-high e)))
-       (if (or (row-expr-p ae) (row-expr-p le) (row-expr-p he)
+       (if (or (%row-like-p ae) (%row-like-p le) (%row-like-p he)
                (subquery-expr-p ae) (subquery-expr-p le) (subquery-expr-p he))
            (multiple-value-bind (av ak) (eval-row-or-scalar ae ec)
              (multiple-value-bind (lv lk) (eval-row-or-scalar le ec)
@@ -7727,12 +7789,19 @@ Raises SQLSTATE 22023 on invalid syntax."
              ((like-expr-not-p e) (- 1 r))
              (t r))))
     ((is-null-expr-p e)
-     (let ((v (eval-expr (is-null-expr-arg e) ec)))
-       (if (eq (sql-null-p v) (not (is-null-expr-not-p e))) 1 0)))
+     (let ((arg (is-null-expr-arg e))
+           (notp (is-null-expr-not-p e)))
+       (if (and (postgres-dialect-p) (%row-like-p arg))
+           (let ((items (%row-like-items arg)))
+             (if notp
+                 (if (every (lambda (it) (not (sql-null-p (eval-expr it ec)))) items) 1 0)
+                 (if (every (lambda (it) (sql-null-p (eval-expr it ec))) items) 1 0)))
+           (let ((v (eval-expr arg ec)))
+             (if (eq (sql-null-p v) (not notp)) 1 0)))))
     ((is-distinct-expr-p e)
      (let ((le (is-distinct-expr-left e))
            (re (is-distinct-expr-right e)))
-       (if (or (row-expr-p le) (row-expr-p re)
+       (if (or (%row-like-p le) (%row-like-p re)
                (subquery-expr-p le) (subquery-expr-p re))
            (multiple-value-bind (a ak) (eval-row-or-scalar le ec)
              (multiple-value-bind (b bk) (eval-row-or-scalar re ec)
@@ -7751,7 +7820,9 @@ Raises SQLSTATE 22023 on invalid syntax."
                   (same (sql-null-equal-p a b)))
              (if (is-distinct-expr-not-p e) (if same 1 0) (if same 0 1))))))
     ((row-expr-p e)
-     (%row-value-misused))
+     (if (postgres-dialect-p)
+         (%pg-eval-row-constructor (row-expr-items e) ec)
+         (%row-value-misused)))
     ((exists-expr-p e)
      (let* ((q (exists-expr-query e))
             (r (multiple-value-bind (ev ehit) (%try-eval-corr-exists q (ectx-db ec) ec)
@@ -7833,8 +7904,39 @@ Raises SQLSTATE 22023 on invalid syntax."
                                                 node)))))
         (conv-node tree (length dims))))))
 
+(defun %pg-row-to-jnode (row-e ec)
+  "Convert a ROW-EXPR or PostgreSQL `ROW(...)' constructor to a :object jnode."
+  (let ((rev-pairs nil)
+        (idx 1))
+    (dolist (it (%row-like-items row-e))
+      (push (cons (format nil "f~D" idx) (%pg-jsonb-expr->jnode it ec)) rev-pairs)
+      (incf idx))
+    (make-jnode :kind :object :items (%pg-jsonb-dedup-sort-items rev-pairs))))
+
+(defun %pg-row-to-json-text (row-e pretty-p ec)
+  "Render a ROW-EXPR or PostgreSQL `ROW(...)' constructor as JSON object text."
+  (let ((items (%row-like-items row-e)))
+    (if (null items)
+        "{}"
+        (with-output-to-string (out)
+          (write-char #\{ out)
+          (let ((idx 1))
+            (dolist (it items)
+              (when (> idx 1)
+                (write-char #\, out)
+                (when pretty-p
+                  (write-char #\Newline out)
+                  (write-char #\Space out)))
+              (%json-write-string (format nil "f~D" idx) out)
+              (write-char #\: out)
+              (write-string (%pg-json-build-elem->text it ec) out)
+              (incf idx)))
+          (write-char #\} out)))))
+
 (defun %pg-jsonb-expr->jnode (expr ec)
   "Evaluate EXPR in EC and convert to a JSONB jnode using PG AST type information."
+  (when (%row-like-p expr)
+    (return-from %pg-jsonb-expr->jnode (%pg-row-to-jnode expr ec)))
   (let ((v (eval-expr expr ec)))
     (cond
       ((sql-null-p v) (make-jnode :kind :null))
@@ -7962,6 +8064,8 @@ Raises SQLSTATE 22023 on invalid syntax."
 
 (defun %pg-json-build-elem->text (expr ec)
   "Evaluate EXPR in EC and render as a JSON fragment string for json_build_*."
+  (when (%row-like-p expr)
+    (return-from %pg-json-build-elem->text (%pg-row-to-json-text expr nil ec)))
   (let ((v (eval-expr expr ec)))
     (cond
       ((sql-null-p v) "null")
@@ -8020,7 +8124,7 @@ Raises SQLSTATE 22023 on invalid syntax."
             (ve (second cur)))
         (when (or (%pg-array-ast-p ke ec)
                   (member (%pg-json-ast-kind ke ec) '(:json :jsonb))
-                  (row-expr-p ke))
+                  (%row-like-p ke))
           (error 'sql-runtime-error :code "22023"
                  :message "key value must be scalar, not array, composite, or json"))
         (let ((kv (eval-expr ke ec))
@@ -8060,7 +8164,7 @@ Raises SQLSTATE 22023 on invalid syntax."
             (ve (second cur)))
         (when (or (%pg-array-ast-p ke ec)
                   (member (%pg-json-ast-kind ke ec) '(:json :jsonb))
-                  (row-expr-p ke))
+                  (%row-like-p ke))
           (error 'sql-runtime-error :code "22023"
                  :message "key value must be scalar, not array, composite, or json"))
         (let ((kv (eval-expr ke ec))
@@ -8627,6 +8731,31 @@ and `__asql_pg_slice_index(idx)' (treated as `[:idx]' when slicing, matching PG)
       ((and (postgres-dialect-p) (string= raw-name "json_build_object")
             (not (func-expr-over e)))
        (return-from eval-func (%pg-eval-json-build-object (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "row")
+            (not (func-expr-over e))
+            (not (func-expr-filter e)))
+       (return-from eval-func (%pg-eval-row-constructor (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (member raw-name '("to_json" "to_jsonb") :test #'string=)
+            (not (func-expr-over e))
+            (= (length (func-expr-args e)) 1)
+            (%row-like-p (first (func-expr-args e))))
+       (return-from eval-func
+         (if (string= raw-name "to_json")
+             (%pg-row-to-json-text (first (func-expr-args e)) nil ec)
+             (%pg-op-jsonb-render (%pg-row-to-jnode (first (func-expr-args e)) ec)))))
+      ((and (postgres-dialect-p) (string= raw-name "row_to_json")
+            (not (func-expr-over e))
+            (member (length (func-expr-args e)) '(1 2))
+            (%row-like-p (first (func-expr-args e))))
+       (let* ((args (func-expr-args e))
+              (pretty-v (when (= (length args) 2) (eval-expr (second args) ec)))
+              (pretty-p (when (and (= (length args) 2) (not (sql-null-p pretty-v)))
+                          (cond ((integerp pretty-v) (not (zerop pretty-v)))
+                                ((floatp pretty-v) (not (= pretty-v 0.0d0)))
+                                ((stringp pretty-v) (not (zerop (pg-parse-boolean pretty-v))))
+                                (t (error 'sql-runtime-error :code "42883"
+                                          :message "row_to_json() expects boolean second argument"))))))
+         (return-from eval-func (%pg-row-to-json-text (first args) pretty-p ec))))
       ((and (postgres-dialect-p) (member raw-name '("to_json" "to_jsonb") :test #'string=)
             (not (func-expr-over e))
             (= (length (func-expr-args e)) 1)
@@ -9368,7 +9497,7 @@ subquery using a per-statement hash index. Returns (values COUNT T) or (values N
          (arg-e (in-expr-arg e))
          (pre-v nil)
          (have-v nil))
-    (when (or (row-expr-p arg-e) (subquery-expr-p arg-e))
+    (when (or (%row-like-p arg-e) (subquery-expr-p arg-e))
       (multiple-value-bind (lv lkind) (eval-row-or-scalar arg-e ec)
         (when (eq lkind :row)
           (return-from eval-in
