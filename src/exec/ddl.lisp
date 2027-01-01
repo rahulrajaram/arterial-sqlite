@@ -97,17 +97,21 @@ Returns (VALUES base-type array-p)."
       (when (or m tp)
         (cons m tp)))))
 
+(defun %type-catalog-restore-locked (db snap)
+  "Restore DB's composite type catalogs from SNAP (caller holds *DB-TYPE-CATALOG-LOCK*)."
+  (let ((m (and snap (car snap)))
+        (tp (and snap (cdr snap))))
+    (if m
+        (setf (gethash db *db-composite-types*) (%copy-type-ht m))
+        (remhash db *db-composite-types*))
+    (if tp
+        (setf (gethash db *db-temp-composite-types*) (%copy-type-ht tp))
+        (remhash db *db-temp-composite-types*))))
+
 (defun %type-catalog-restore (db snap)
   "Restore DB's composite type catalogs from SNAP (NIL clears both catalogs)."
   (with-type-catalog-lock
-    (let ((m (and snap (car snap)))
-          (tp (and snap (cdr snap))))
-      (if m
-          (setf (gethash db *db-composite-types*) (%copy-type-ht m))
-          (remhash db *db-composite-types*))
-      (if tp
-          (setf (gethash db *db-temp-composite-types*) (%copy-type-ht tp))
-          (remhash db *db-temp-composite-types*)))))
+    (%type-catalog-restore-locked db snap)))
 
 (defun db-ensure-type-tx-state (db)
   "Return DB's (tx-snapshot . savepoint-alist), initializing under lock if absent."
@@ -334,16 +338,19 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
                      :message (format nil "column name \"~A\" specified more than once" cn)))
             (setf (gethash cn seen) t)
             (multiple-value-bind (elem arr-p) (%pg-strip-all-array-suffixes ct)
-              (when (and (not arr-p)
-                         (%pg-type-ref-matches-p elem local-lc temp-p temp-p))
-                (error 'sql-runtime-error :code "42P16"
-                       :message (format nil "composite type ~A cannot be made a member of itself"
-                                        local-lc)))
-              (unless (%pg-valid-array-elem-type-p db elem)
-                (error 'sql-runtime-error :code "42704"
-                       :message (format nil "type \"~A\" does not exist"
-                                        (string-downcase ct))))
               (let ((dep-spec (%pg-resolve-composite-dep-spec db elem)))
+                (when (and (not arr-p)
+                           (if dep-spec
+                               (and (string= (car dep-spec) local-lc)
+                                    (eq (cdr dep-spec) temp-p))
+                               (%pg-type-ref-matches-p elem local-lc temp-p temp-p)))
+                  (error 'sql-runtime-error :code "42P16"
+                         :message (format nil "composite type ~A cannot be made a member of itself"
+                                          local-lc)))
+                (unless (%pg-valid-array-elem-type-p db elem)
+                  (error 'sql-runtime-error :code "42704"
+                         :message (format nil "type \"~A\" does not exist"
+                                          (string-downcase ct))))
                 (when dep-spec
                   (unless (gethash dep-spec dep-seen)
                     (setf (gethash dep-spec dep-seen) t)
@@ -444,6 +451,8 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
                      (%pg-strip-table-cols tbl drop-cols)
                      (unless owner-temp-p
                        (setq main-dirty t))))
+                 (when main-dirty
+                   (db-mark-schema-dirty db))
                  (setq committed t))
             (unless committed
               (%type-catalog-restore db type-snap)
@@ -453,9 +462,7 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
                         (asql-table-col-names-cache tbl) cache
                         (asql-table-col-hash tbl) chash
                         (asql-table-unique-cache tbl) ucache
-                        (asql-table-rows tbl) rows)))))
-          (when main-dirty
-            (db-mark-schema-dirty db)))))
+                        (asql-table-rows tbl) rows))))))))
     (make-exec-result :command-p t :tag "DROP TYPE")))
 
 (defun exec-drop-type (db name &key if-exists cascade)

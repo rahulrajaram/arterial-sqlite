@@ -2476,13 +2476,11 @@ containing only resolved permanent target names when mixed."
     (remhash db *db-type-tx-state*)))
 
 (defun %type-tx-rollback (db)
-  (multiple-value-bind (state present-p)
-      (with-type-catalog-lock
-        (multiple-value-bind (s p) (gethash db *db-type-tx-state*)
-          (when p (remhash db *db-type-tx-state*))
-          (values s p)))
-    (when present-p
-      (%type-catalog-restore db (car state)))))
+  (with-type-catalog-lock
+    (multiple-value-bind (state present-p) (gethash db *db-type-tx-state*)
+      (when present-p
+        (%type-catalog-restore-locked db (car state))
+        (remhash db *db-type-tx-state*)))))
 
 (defun %type-tx-savepoint (db name)
   (let* ((key (string-downcase name))

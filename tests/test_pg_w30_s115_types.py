@@ -209,6 +209,16 @@ class TestW30S115CompositeTypes(unittest.TestCase):
     (assert-true (null (find-composite-type db "bad_field_ty"))
                  "bad_field_ty not stored")
 
+    ;; 11b. Audit R2 P1 #1: search path resolved before self-ref check
+    (exec-create-type-composite db "pg_temp.shadow_self" '(("k" . "int")))
+    (exec-create-type-composite db "public.shadow_self" '(("x" . "shadow_self")))
+    (assert-true (equal (asql-type-deps (find-composite-type db "public.shadow_self"))
+                        '(("shadow_self" . t)))
+                 "public.shadow_self resolved unqualified field to pg_temp.shadow_self")
+    (exec-drop-type db "pg_temp.shadow_self" :cascade t)
+    (assert-true (null (find-composite-type db "public.shadow_self"))
+                 "cascade drop pg_temp.shadow_self drops public.shadow_self")
+
     ;; 12. Transaction ROLLBACK & SAVEPOINT
     (exec-sql db "BEGIN")
     (exec-create-type-composite db "tx_t" '(("k" . "int")))
