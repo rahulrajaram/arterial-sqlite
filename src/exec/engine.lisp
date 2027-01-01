@@ -225,6 +225,29 @@ Overflows cleanly to :OVERFLOW when > *DIRTY-ROWS-MAX* entries are tracked."
                           (setf (asql-db-dirty-rows-count shared) (1+ scnt))))))))))))
   cell)
 
+(defun db-record-dirty-delete (db tname cell)
+  "Record a fast-path single-row DELETE (TNAME :DELETE . CELL) for file-backed DBs.
+Overflows cleanly to :OVERFLOW when > *DIRTY-ROWS-MAX* entries are tracked."
+  (let* ((shared (asql-db-shared db))
+         (shared-ok (and shared (not (db-isolated-p db)))))
+    (when (or (asql-db-pager db) (and shared-ok (asql-db-pager shared)))
+      (when (not (eq (asql-db-dirty-rows db) :overflow))
+        (let ((cnt (asql-db-dirty-rows-count db)))
+          (if (>= cnt *dirty-rows-max*)
+              (db-invalidate-dirty-rows db)
+              (progn
+                (push (cons tname (cons :delete cell)) (asql-db-dirty-rows db))
+                (setf (asql-db-dirty-rows-count db) (1+ cnt))
+                (when (and shared-ok (not (eq (asql-db-dirty-rows shared) :overflow)))
+                  (let ((scnt (asql-db-dirty-rows-count shared)))
+                    (if (>= scnt *dirty-rows-max*)
+                        (setf (asql-db-dirty-rows shared) :overflow
+                              (asql-db-dirty-rows-count shared) 0)
+                        (progn
+                          (push (cons tname (cons :delete cell)) (asql-db-dirty-rows shared))
+                          (setf (asql-db-dirty-rows-count shared) (1+ scnt))))))))))))
+  cell)
+
 (defun db-mark-schema-dirty (db)
   "Note a schema change: the next persist rebuilds the whole image."
   (setf (asql-db-schema-dirty db) t)
@@ -2884,15 +2907,220 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
                               :command-p t :tag (format nil "UPDATE ~D" count))
             (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count))))))))
 
+(defparameter *delete-0-0-result*
+  (make-exec-result :command-p t :tag "DELETE 0"))
+
+(defparameter *delete-0-1-result*
+  (make-exec-result :command-p t :tag "DELETE 1"))
+
+(defvar *delete-pk-row-cache* (make-hash-table :test 'eq)
+  "Cache mapping asql-table -> #(rows-head pk-col pk->cell prev-ht last-cell) for
+O(1) single-row INTEGER PRIMARY KEY DELETE lookup and unlink.")
+
+(defun %table-has-incoming-fk-p (db parent-table)
+  "T when any table in DB declares a FOREIGN KEY referencing PARENT-TABLE."
+  (maphash (lambda (k v)
+             (declare (ignore k))
+             (dolist (spec (%fk-table-all-specs v))
+               (when (string= (second spec) parent-table)
+                 (return-from %table-has-incoming-fk-p t))))
+           (asql-db-tables db))
+  nil)
+
+(defun %exec-delete-pk-fast (db stmt params tname tbl alias)
+  "O(1) indexed single-row INTEGER PRIMARY KEY DELETE fast path.
+Returns *DELETE-0-1-RESULT* or *DELETE-0-0-RESULT* on success, or NIL to fall
+through to general EXEC-DELETE with zero mutation."
+  (let ((returning (stmt-delete-returning stmt))
+        (ctes (stmt-delete-ctes stmt))
+        (where (stmt-delete-where stmt)))
+    (when (or returning ctes (null where))
+      (return-from %exec-delete-pk-fast nil)))
+  (when (or (%sql-name-has-dot-p tname)
+            (asql-db-deferred-fk-pending db)
+            (asql-table-without-rowid tbl))
+    (return-from %exec-delete-pk-fast nil))
+  (let ((att (asql-db-attached db))
+        (tt (asql-db-temp-tables db))
+        (fts (asql-db-fts-tables db))
+        (trg (asql-db-triggers db))
+        (ttrg (asql-db-temp-triggers db)))
+    (when (or (and att (> (hash-table-count att) 0))
+              (and tt (> (hash-table-count tt) 0))
+              (and fts (> (hash-table-count fts) 0))
+              (and trg (> (hash-table-count trg) 0))
+              (and ttrg (> (hash-table-count ttrg) 0)))
+      (return-from %exec-delete-pk-fast nil)))
+  (when (and (asql-db-foreign-keys db)
+             (%table-has-incoming-fk-p db tname))
+    (return-from %exec-delete-pk-fast nil))
+  ;; Verify table has a single-column ascending INTEGER PRIMARY KEY.
+  (let* ((cols (asql-table-columns tbl))
+         (ncols (length cols))
+         (pk-col nil))
+    (dotimes (i ncols)
+      (let ((ci (aref cols i)))
+        (when (colinfo-primary-key ci)
+          (when (or pk-col
+                    (colinfo-pk-desc ci)
+                    (not (string-equal (or (colinfo-type ci) "") "INTEGER")))
+            (return-from %exec-delete-pk-fast nil))
+          (setq pk-col i))))
+    (unless pk-col
+      (return-from %exec-delete-pk-fast nil))
+    ;; Confirm WHERE is strictly `<pk-col> = <lit-or-$N>` yielding an integer.
+    (let ((key-expr (%update-pk-extract-eq (stmt-delete-where stmt) alias cols pk-col)))
+      (unless key-expr
+        (return-from %exec-delete-pk-fast nil))
+      (let ((pk-val nil)
+            (pk-ok nil))
+        (cond
+          ((asql.sql::lit-expr-p key-expr)
+           (setq pk-val (asql.sql::lit-expr-value key-expr) pk-ok t))
+          ((asql.sql::param-expr-p key-expr)
+           (let ((idx (asql.sql::param-expr-index key-expr)))
+             (when (and idx (vectorp params) (<= idx (length params)))
+               (setq pk-val (aref params (1- idx)) pk-ok t)))))
+        (unless (and pk-ok (integerp pk-val))
+          (return-from %exec-delete-pk-fast nil))
+        ;; Verify any indexes on this table are plain (no expressions/predicates).
+        (let ((ih (asql-db-indexes db)))
+          (when (and ih (> (hash-table-count ih) 0))
+            (maphash (lambda (iname ix)
+                       (declare (ignore iname))
+                       (when (string= (asql-index-table ix) tname)
+                         (when (or (asql-index-key-exprs ix)
+                                   (asql-index-predicate ix))
+                           (return-from %exec-delete-pk-fast nil))
+                         (let ((positions (index-positions ix tbl)))
+                           (when (or (null positions) (member nil positions))
+                             (return-from %exec-delete-pk-fast nil)))))
+                     ih)))
+        ;; Look up the matching row cons cell (and its predecessor) in O(1).
+        (let* ((rows (asql-table-rows tbl))
+               (ent (gethash tbl *delete-pk-row-cache*))
+               (ht nil)
+               (prev-ht nil)
+               (last-cell nil))
+          (unless rows
+            (setq *exec-update-pk-fast-hit* t)
+            (return-from %exec-delete-pk-fast *delete-0-0-result*))
+          (if (and ent
+                   (eq (svref ent 0) rows)
+                   (eql (svref ent 1) pk-col)
+                   (let ((lc (svref ent 4)))
+                     (and lc (null (cdr lc)))))
+              (setq ht (svref ent 2)
+                    prev-ht (svref ent 3)
+                    last-cell (svref ent 4))
+              (progn
+                (setq ht (make-hash-table :test 'eql)
+                      prev-ht (make-hash-table :test 'eq))
+                (let ((prev nil))
+                  (do ((cell rows (cdr cell)))
+                      ((null cell))
+                    (setf (gethash cell prev-ht) prev)
+                    (setq last-cell cell)
+                    (let ((k (aref (car cell) pk-col)))
+                      (when (integerp k)
+                        (setf (gethash k ht) cell)))
+                    (setq prev cell)))
+                (when (>= (hash-table-count *delete-pk-row-cache*) 128)
+                  (clrhash *delete-pk-row-cache*))
+                (let ((new-ent (make-array 5)))
+                  (setf (aref new-ent 0) rows
+                        (aref new-ent 1) pk-col
+                        (aref new-ent 2) ht
+                        (aref new-ent 3) prev-ht
+                        (aref new-ent 4) last-cell
+                        ent new-ent)
+                  (setf (gethash tbl *delete-pk-row-cache*) new-ent))))
+          (let ((cell (gethash pk-val ht)))
+            (unless cell
+              (setq *exec-update-pk-fast-hit* t)
+              (return-from %exec-delete-pk-fast *delete-0-0-result*))
+            ;; Commit point: unlink CELL from the live row list spine.
+            (let ((prev-cell (gethash cell prev-ht))
+                  (next-cell (cdr cell)))
+              (if prev-cell
+                  (setf (cdr prev-cell) next-cell)
+                  (setf (asql-table-rows tbl) next-cell))
+              (when next-cell
+                (setf (gethash next-cell prev-ht) prev-cell))
+              (remhash cell prev-ht)
+              (remhash pk-val ht)
+              (cond
+                ((null (asql-table-rows tbl))
+                 (setf (asql-table-max-rowid tbl) 0)
+                 (remhash tbl *delete-pk-row-cache*))
+                (t
+                 (setf (svref ent 0) (asql-table-rows tbl))
+                 (when (eq cell last-cell)
+                   (setf (svref ent 4) prev-cell))))
+              ;; Keep *update-pk-row-cache* consistent with the removed cell.
+              (let ((uent (gethash tbl *update-pk-row-cache*)))
+                (when (and uent (eq (svref uent 0) rows))
+                  (if (null (asql-table-rows tbl))
+                      (remhash tbl *update-pk-row-cache*)
+                      (progn
+                        (remhash pk-val (svref uent 2))
+                        (setf (svref uent 0) (asql-table-rows tbl))
+                        (when (eq cell (svref uent 3))
+                          (setf (svref uent 3) prev-cell))))))
+              (clear-table-row-caches tbl)
+              (let ((tname-dirty (if (%sql-name-has-dot-p tname)
+                                     (db-catalog-key db tname)
+                                     tname)))
+                (if (asql-db-shared db)
+                    (db-mark-table-dirty db tname-dirty)
+                    (when (asql-db-pager db)
+                      (let ((dht (asql-db-dirty-tables db)))
+                        (when (and dht (not (gethash tname-dirty dht)))
+                          (setf (gethash tname-dirty dht) t)))))
+                (if (null (asql-table-rows tbl))
+                    (db-invalidate-dirty-rows db)
+                    (db-record-dirty-delete db tname-dirty cell)))
+              (setq *exec-update-pk-fast-hit* t)
+              *delete-0-1-result*)))))))
+
+(defun %try-exec-delete-pk-fast-direct (db stmt params)
+  "Invoke %EXEC-DELETE-PK-FAST directly from EXEC-STATEMENT when safe.
+Returns the exec-result and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with
+zero mutation."
+  (when (and (null (stmt-delete-ctes stmt))
+             (null (stmt-delete-returning stmt))
+             (null (asql-db-deferred-fk-pending db))
+             (let ((att (asql-db-attached db)))
+               (or (null att) (= (hash-table-count att) 0))))
+    (let* ((pv (cond ((null params) nil)
+                     ((vectorp params) params)
+                     (t (coerce params 'vector))))
+           (tname (stmt-delete-table stmt))
+           (tbl (and tname (gethash tname (asql-db-tables db)))))
+      (when tbl
+        (let ((res (%exec-delete-pk-fast db stmt pv tname tbl
+                                         (or (stmt-delete-alias stmt) tname))))
+          (when res
+            (when (= *trigger-depth* 0)
+              (if (eq res *delete-0-1-result*)
+                  (setf (asql-db-last-changes db) 1
+                        (asql-db-total-changes db)
+                        (+ (or (asql-db-total-changes db) 0) 1))
+                  (setf (asql-db-last-changes db) 0)))
+            res))))))
+
 (defun exec-delete (db stmt params)
   (let ((tname (stmt-delete-table stmt)))
     (multiple-value-bind (kind target) (%lookup-dml-target db tname)
       (when (eq kind :view)
         (return-from exec-delete (exec-delete-view-instead-of db stmt params target)))
       (let* ((tbl target)
-             (cnamev (table-col-name-vec tbl))
-             (alias (or (stmt-delete-alias stmt) tname))
-             (groups (list (cons alias cnamev)))
+             (alias (or (stmt-delete-alias stmt) tname)))
+        (let ((fast-res (%exec-delete-pk-fast db stmt params tname tbl alias)))
+          (when fast-res
+            (return-from exec-delete fast-res)))
+        (let* ((cnamev (table-col-name-vec tbl))
+               (groups (list (cons alias cnamev)))
              (where (stmt-delete-where stmt))
              (returning (stmt-delete-returning stmt))
              (rplan (when returning (returning-plan returning alias cnamev)))
@@ -2933,7 +3161,7 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
                                                               db params))
                                             gone)
                               :command-p t :tag (format nil "DELETE ~D" count))
-            (make-exec-result :command-p t :tag (format nil "DELETE ~D" count)))))))
+            (make-exec-result :command-p t :tag (format nil "DELETE ~D" count))))))))
 
 (defun fk-value-keys (rows colidx)
   "Hash of the value keys held by ROWS' column COLIDX (NULLs skipped)."
@@ -4664,6 +4892,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                                                      (asql.sql::stmt-begin-mode stmt)))
                           (res (or (and (stmt-update-p stmt)
                                         (%try-exec-update-pk-fast-direct db stmt params))
+                                   (and (stmt-delete-p stmt)
+                                        (%try-exec-delete-pk-fast-direct db stmt params))
                                    (exec-statement-1 db stmt params))))
                      (when (and (asql-db-ssi-tx db) (not is-tx-ctrl))
                        (ssi-record-stmt db stmt))
