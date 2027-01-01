@@ -319,6 +319,8 @@ COMMIT replays the recorded changes onto SHARED's latest committed catalog
           (ignore-errors (arterial:epoll-ctl epfd +epoll-del+ fd 0 fd)))
         (when conns
           (ignore-errors (remhash fd conns))))
+      (when (conn-sess c)
+        (ignore-errors (asql.pgwire::pg-unregister-session (conn-sess c))))
       (finish-session-db c)
       (sock-close-safe (conn-sock c) fd)
       (setf (conn-sock c) nil
@@ -502,7 +504,9 @@ Defaults come from ASQL_HOST / ASQL_PORT / ASQL_WORKERS / ASQL_DB."
                      (ignore-errors
                        (arterial:epoll-ctl epfd +epoll-del+ (conn-fd c)
                                            0 (conn-fd c))))
-                   (finish-session-db c)
+                   (when (conn-sess c)
+        (ignore-errors (asql.pgwire::pg-unregister-session (conn-sess c))))
+      (finish-session-db c)
                    (sock-close-safe (conn-sock c) (conn-fd c)))
                  conns)
         (clrhash conns)

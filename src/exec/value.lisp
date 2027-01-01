@@ -174,7 +174,10 @@ Stops at '.', 'e'/'E', or any non-digit; clamps to signed 64-bit range."
           0
           (let ((val (handler-case (parse-integer (subseq s start i))
                        (error () 0))))
-            (sql-clamp-int64 val))))))
+            (when (or (< val -9223372036854775808) (> val 9223372036854775807))
+        (error 'sql-runtime-error :code "22003"
+               :message (format nil "value \"~A\" is out of range for type bigint" s)))
+      val)))))
 
 (defun parse-numeric-prefix (s)
   "Parse the leading numeric prefix of S (SQLite semantics).
@@ -455,13 +458,17 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
                        (error 'sql-runtime-error :code "22012" :message "division by zero")
                        +sql-null+)
                    (sql-int64-or-real (rem x y)))
-               (let ((ix (sql-to-integer x))
-                     (iy (sql-to-integer y)))
-                 (if (zerop iy)
-                     (if (postgres-dialect-p)
+               (if (postgres-dialect-p)
+                   (let ((fx (sql-to-float x))
+                         (fy (sql-to-float y)))
+                     (if (= fy 0.0d0)
                          (error 'sql-runtime-error :code "22012" :message "division by zero")
-                         +sql-null+)
-                     (float (rem ix iy) 1.0d0)))))
+                         (rem fx fy)))
+                   (let ((ix (sql-to-integer x))
+                         (iy (sql-to-integer y)))
+                     (if (zerop iy)
+                         +sql-null+
+                         (float (rem ix iy) 1.0d0))))))
           (t (error 'sql-runtime-error
                     :message (format nil "unknown arithmetic operator ~S" op)))))))
 
@@ -502,9 +509,12 @@ ESC is NIL or a character."
                       (cond
                         ((and esc (char= pc esc))
                          (if (>= (1+ pj) plen)
-                             (and (< si slen)
-                                  (ch-eq (char text si) pc)
-                                  (rec (1+ si) (1+ pj)))
+                             (if cs
+                                 (error 'sql-runtime-error :code "22025"
+                                        :message "LIKE pattern must not end with escape character")
+                                 (and (< si slen)
+                                      (ch-eq (char text si) pc)
+                                      (rec (1+ si) (1+ pj))))
                              (and (< si slen)
                                   (ch-eq (char text si) (char pattern (1+ pj)))
                                   (rec (1+ si) (+ pj 2)))))
@@ -622,7 +632,10 @@ ESC is NIL or a character."
                  (error ()
                    (error 'sql-runtime-error :code "22P02"
                           :message (format nil "invalid input syntax for type integer: \"~A\"" s))))))
-      (sql-clamp-int64 val))))
+      (when (or (< val -9223372036854775808) (> val 9223372036854775807))
+        (error 'sql-runtime-error :code "22003"
+               :message (format nil "value \"~A\" is out of range for type bigint" s)))
+      val)))
 
 (defun pg-parse-float (s)
   "Strict PostgreSQL float/numeric parser. Raises sql-runtime-error 22P02 on invalid syntax."
@@ -685,7 +698,7 @@ ESC is NIL or a character."
                         "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
                    :test #'string=)
            (cond ((integerp v) (sql-clamp-int64 v))
-                 ((floatp v) (sql-to-integer v))
+                 ((floatp v) (round v))
                  ((stringp v) (pg-parse-integer v))
                  ((sql-blob-p v) (pg-parse-integer (utf8-to-string v)))
                  (t (error 'sql-runtime-error :code "22P02"

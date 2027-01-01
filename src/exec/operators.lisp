@@ -538,10 +538,10 @@ NULL, BLOB and non-finite floats yield NIL."
     ((string= name "format_type")
      (let ((v (first args))
            (tm (second args)))
-       (if (or (sql-null-p v) (sql-null-p tm))
+       (if (sql-null-p v)
            +sql-null+
            (let* ((oid (sql-to-integer v))
-                  (typmod (sql-to-integer tm))
+                  (typmod (if (or (null tm) (sql-null-p tm)) -1 (sql-to-integer tm)))
                   (entry (assoc oid *pg-type-catalog*)))
              (if entry
                  (let ((base (pg-format-type-name (second entry))))

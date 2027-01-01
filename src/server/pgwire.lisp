@@ -888,6 +888,15 @@ numerically; everything else stays TEXT."
 ;;;; Simple query ('Q')
 ;;;; ---------------------------------------------------------------------------
 
+(defun pg-tx-end-stmt-p (stmt-sql)
+  "True when STMT-SQL is allowed inside a failed transaction (ROLLBACK/ABORT/END)."
+  (let* ((s (string-downcase (string-trim-ws stmt-sql)))
+         (n (length s)))
+    (or (string-starts-with-p s "rollback")
+        (string-starts-with-p s "abort")
+        (and (string-starts-with-p s "commit") (or (= n 6) (not (alphanumericp (char s 6)))))
+        (and (string-starts-with-p s "end") (or (= n 3) (not (alphanumericp (char s 3))))))))
+
 (defun pg-handle-query (sess payload)
   (setf (pg-session-ignore-until-sync sess) nil)
   (let* ((stop (or (position 0 payload) (length payload)))
@@ -901,17 +910,25 @@ numerically; everything else stays TEXT."
               (aborted nil))
           (dolist (stmt-sql stmts)
             (unless aborted
-              (let ((res (handler-case (execute-sql db stmt-sql nil)
-                           (asql-error (e)
-                             (pg-out-error sess (asql-error-code e) (asql-error-message e))
-                             (setq aborted t)
-                             nil)
-                           (error (e)
-                             (pg-out-error sess "XX000"
-                                           (format nil "internal error: ~A" e))
-                             (setq aborted t)
-                             nil))))
-                (when res (pg-emit-result sess res)))))
+              (cond
+                ((and (pg-db-tx-active-p sess)
+                      (pg-session-failed-tx sess)
+                      (not (pg-tx-end-stmt-p stmt-sql)))
+                 (pg-out-error sess "25P02"
+                               "current transaction is aborted, commands ignored until end of transaction block")
+                 (setq aborted t))
+                (t
+                 (let ((res (handler-case (execute-sql db stmt-sql nil)
+                              (asql-error (e)
+                                (pg-out-error sess (asql-error-code e) (asql-error-message e))
+                                (setq aborted t)
+                                nil)
+                              (error (e)
+                                (pg-out-error sess "XX000"
+                                              (format nil "internal error: ~A" e))
+                                (setq aborted t)
+                                nil))))
+                   (when res (pg-emit-result sess res)))))))
           (pg-out-ready sess))))
   (values))
 

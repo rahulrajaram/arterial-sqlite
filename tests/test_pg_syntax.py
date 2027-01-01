@@ -117,8 +117,8 @@ class TestPgSyntax(unittest.TestCase):
     (assert (asql.sql:cast-expr-p (asql.sql:binary-expr-right e))))
 
   ;; 6. Multi-word PG type names
-  (dolist (pair '(("x::double precision" . "REAL")
-                  ("x::character varying(20)" . "TEXT")
+  (dolist (pair '(("x::double precision" . "DOUBLE PRECISION")
+                  ("x::character varying(20)" . "CHARACTER VARYING")
                   ("x::timestamp with time zone" . "TIMESTAMPTZ")
                   ("x::timestamp without time zone" . "TIMESTAMP")
                   ("x::timestamp(6) with time zone" . "TIMESTAMPTZ")
