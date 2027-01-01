@@ -426,18 +426,48 @@ Returns (values STRING NEXT-INDEX)."
              (error 'sql-syntax-error
                     :message (format nil "unterminated string literal (at offset ~D)" i)))
            (let ((ec (char sql i)))
-             (vector-push-extend
-              (case ec
-                (#\n #\Newline)
-                (#\t #\Tab)
-                (#\r #\Return)
-                (#\\ #\\)
-                (#\' #\')
-                (#\b (code-char 8))
-                (#\f (code-char 12))
-                (t ec))
-              buf)
-             (incf i)))
+             (cond
+               ((or (char= ec #\x) (char= ec #\X))
+                ;; Hex escape: \xH or \xHH (1-2 hex digits)
+                (incf i)
+                (let ((val 0) (ndig 0))
+                  (loop while (and (< i n) (< ndig 2)) do
+                    (let ((d (digit-char-p (char sql i) 16)))
+                      (if d
+                          (progn
+                            (setq val (+ (* val 16) d))
+                            (incf ndig)
+                            (incf i))
+                          (return))))
+                  (when (= ndig 0)
+                    (error 'sql-syntax-error
+                           :message (format nil "invalid hexadecimal escape sequence (at offset ~D)" i)))
+                  (vector-push-extend (code-char val) buf)))
+               ((and (char>= ec #\0) (char<= ec #\7))
+                ;; Octal escape: \OOO (1-3 octal digits)
+                (let ((val 0) (ndig 0))
+                  (loop while (and (< i n) (< ndig 3)) do
+                    (let ((d (digit-char-p (char sql i) 8)))
+                      (if d
+                          (progn
+                            (setq val (+ (* val 8) d))
+                            (incf ndig)
+                            (incf i))
+                          (return))))
+                  (vector-push-extend (code-char (logand val #xff)) buf)))
+               (t
+                (vector-push-extend
+                 (case ec
+                   (#\n #\Newline)
+                   (#\t #\Tab)
+                   (#\r #\Return)
+                   (#\\ #\\)
+                   (#\' #\')
+                   (#\b (code-char 8))
+                   (#\f (code-char 12))
+                   (t ec))
+                 buf)
+                (incf i)))))
           ((char= ch #\')
            (if (and (< (1+ i) n) (char= (char sql (1+ i)) #\'))
                (progn (vector-push-extend #\' buf) (incf i 2))
