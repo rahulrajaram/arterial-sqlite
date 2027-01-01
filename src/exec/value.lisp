@@ -23,6 +23,16 @@
       n
       (float n 1.0d0)))
 
+(defun sql-int64-result (n)
+  "Return integer N when it fits in signed 64-bit range.
+In PG mode raise SQLSTATE 22003 (bigint out of range); in SQLite mode promote to double-float."
+  (if (and (>= n +sql-int64-min+) (<= n +sql-int64-max+))
+      n
+      (if (postgres-dialect-p)
+          (error 'sql-runtime-error :code "22003"
+                 :message "bigint out of range")
+          (float n 1.0d0))))
+
 (defun sql-clamp-int64 (n)
   "Clamp integer N to the signed 64-bit range."
   (cond ((> n +sql-int64-max+) +sql-int64-max+)
@@ -509,61 +519,131 @@ Falls back to CL REM if either operand is non-finite or unparseable."
                 (float (/ r (expt 10 max-scale)) 1.0d0)))
           (rem (sql-to-float x) (sql-to-float y))))))
 
+(defun pg-special-float-kind (v)
+  "Return :nan, :pos-inf, or :neg-inf for canonical PG non-finite float strings, else NIL."
+  (when (stringp v)
+    (cond ((string= v "NaN") :nan)
+          ((string= v "Infinity") :pos-inf)
+          ((string= v "-Infinity") :neg-inf)
+          (t nil))))
+
+(defun pg-special-float-string (kind)
+  "Canonical PostgreSQL text form for special float KIND."
+  (case kind
+    (:nan "NaN")
+    (:pos-inf "Infinity")
+    (:neg-inf "-Infinity")))
+
+(defun pg-special-float-add-kind (k1 k2)
+  "Combine two special-float kinds (each NIL, :nan, :pos-inf, or :neg-inf) under addition."
+  (cond ((or (eq k1 :nan) (eq k2 :nan)) :nan)
+        ((null k1) k2)
+        ((null k2) k1)
+        ((eq k1 k2) k1)
+        (t :nan)))
+
+(defun pg-special-float-arith (op a b)
+  "Evaluate OP on A and B when at least one is a PG special float string."
+  (let ((ka (pg-special-float-kind a))
+        (kb (pg-special-float-kind b)))
+    (cond
+      ((or (eq ka :nan) (eq kb :nan)) "NaN")
+      ((eq op :add)
+       (pg-special-float-string (pg-special-float-add-kind ka kb)))
+      ((eq op :sub)
+       (let ((neg-kb (case kb (:pos-inf :neg-inf) (:neg-inf :pos-inf) (t nil))))
+         (pg-special-float-string (pg-special-float-add-kind ka neg-kb))))
+      ((eq op :mul)
+       (let ((va (or ka (let ((n (sql-to-number a)))
+                          (cond ((zerop n) :zero) ((< n 0) :neg) (t :pos)))))
+             (vb (or kb (let ((n (sql-to-number b)))
+                          (cond ((zerop n) :zero) ((< n 0) :neg) (t :pos))))))
+         (cond ((or (eq va :zero) (eq vb :zero)) "NaN")
+               ((or (and (or (eq va :pos-inf) (eq va :pos))
+                         (or (eq vb :pos-inf) (eq vb :pos)))
+                    (and (or (eq va :neg-inf) (eq va :neg))
+                         (or (eq vb :neg-inf) (eq vb :neg))))
+                "Infinity")
+               (t "-Infinity"))))
+      ((eq op :div)
+       (cond ((and ka kb) "NaN")
+             (kb
+              (let ((na (sql-to-number a)))
+                (declare (ignore na))
+                0.0d0))
+             (t
+              (let ((nb (sql-to-number b)))
+                (if (zerop nb)
+                    (error 'sql-runtime-error :code "22012" :message "division by zero")
+                    (if (eq (eq ka :pos-inf) (> nb 0))
+                        "Infinity"
+                        "-Infinity"))))))
+      (t "NaN"))))
+
 (defun sql-arith (op a b)
   (if (or (sql-null-p a) (sql-null-p b))
       +sql-null+
-      (let ((x (sql-to-number a))
-            (y (sql-to-number b)))
-        (cond
-          ((eq op :add)
-           (if (and (integerp x) (integerp y))
-               (sql-int64-or-real (+ x y))
-               (+ (sql-to-float x) (sql-to-float y))))
-          ((eq op :sub)
-           (if (and (integerp x) (integerp y))
-               (sql-int64-or-real (- x y))
-               (- (sql-to-float x) (sql-to-float y))))
-          ((eq op :mul)
-           (if (and (integerp x) (integerp y))
-               (sql-int64-or-real (* x y))
-               (* (sql-to-float x) (sql-to-float y))))
-          ((eq op :div)
-           (if (and (integerp x) (integerp y))
-               (if (zerop y)
+      (if (and (postgres-dialect-p)
+               (or (pg-special-float-kind a) (pg-special-float-kind b)))
+          (pg-special-float-arith op a b)
+          (let ((x (sql-to-number a))
+                (y (sql-to-number b)))
+            (cond
+              ((eq op :add)
+               (if (and (integerp x) (integerp y))
+                   (sql-int64-result (+ x y))
+                   (+ (sql-to-float x) (sql-to-float y))))
+              ((eq op :sub)
+               (if (and (integerp x) (integerp y))
+                   (sql-int64-result (- x y))
+                   (- (sql-to-float x) (sql-to-float y))))
+              ((eq op :mul)
+               (if (and (integerp x) (integerp y))
+                   (sql-int64-result (* x y))
+                   (* (sql-to-float x) (sql-to-float y))))
+              ((eq op :div)
+               (if (and (integerp x) (integerp y))
+                   (if (zerop y)
+                       (if (postgres-dialect-p)
+                           (error 'sql-runtime-error :code "22012" :message "division by zero")
+                           +sql-null+)
+                       (sql-int64-result (truncate x y)))
+                   (let ((fy (sql-to-float y)))
+                     (if (= fy 0.0d0)
+                         (if (postgres-dialect-p)
+                             (error 'sql-runtime-error :code "22012" :message "division by zero")
+                             +sql-null+)
+                         (/ (sql-to-float x) fy)))))
+              ((eq op :mod)
+               (if (and (integerp x) (integerp y))
+                   (if (zerop y)
+                       (if (postgres-dialect-p)
+                           (error 'sql-runtime-error :code "22012" :message "division by zero")
+                           +sql-null+)
+                       (sql-int64-result (rem x y)))
                    (if (postgres-dialect-p)
-                       (error 'sql-runtime-error :code "22012" :message "division by zero")
-                       +sql-null+)
-                   (sql-int64-or-real (truncate x y)))
-               (let ((fy (sql-to-float y)))
-                 (if (= fy 0.0d0)
-                     (if (postgres-dialect-p)
-                         (error 'sql-runtime-error :code "22012" :message "division by zero")
-                         +sql-null+)
-                     (/ (sql-to-float x) fy)))))
-          ((eq op :mod)
-           (if (and (integerp x) (integerp y))
-               (if (zerop y)
-                   (if (postgres-dialect-p)
-                       (error 'sql-runtime-error :code "22012" :message "division by zero")
-                       +sql-null+)
-                   (sql-int64-or-real (rem x y)))
-               (if (postgres-dialect-p)
-                   (if (if (floatp y) (= y 0.0d0) (zerop y))
-                       (error 'sql-runtime-error :code "22012" :message "division by zero")
-                       (pg-exact-float-mod x y))
-                   (let ((ix (sql-to-integer x))
-                         (iy (sql-to-integer y)))
-                     (if (zerop iy)
-                         +sql-null+
-                         (float (rem ix iy) 1.0d0))))))
-          (t (error 'sql-runtime-error
-                    :message (format nil "unknown arithmetic operator ~S" op)))))))
+                       (if (if (floatp y) (= y 0.0d0) (zerop y))
+                           (error 'sql-runtime-error :code "22012" :message "division by zero")
+                           (pg-exact-float-mod x y))
+                       (let ((ix (sql-to-integer x))
+                             (iy (sql-to-integer y)))
+                         (if (zerop iy)
+                             +sql-null+
+                             (float (rem ix iy) 1.0d0))))))
+              (t (error 'sql-runtime-error
+                        :message (format nil "unknown arithmetic operator ~S" op))))))))
 
 (defun sql-negate (a)
   (if (sql-null-p a)
       +sql-null+
-      (let ((n (sql-to-number a)))
-        (if (integerp n) (sql-int64-or-real (- n)) (- (sql-to-float n))))))
+      (let ((sf (and (postgres-dialect-p) (pg-special-float-kind a))))
+        (if sf
+            (case sf
+              (:nan "NaN")
+              (:pos-inf "-Infinity")
+              (:neg-inf "Infinity"))
+            (let ((n (sql-to-number a)))
+              (if (integerp n) (sql-int64-result (- n)) (- (sql-to-float n))))))))
 
 (defun sql-concat (a b)
   (if (or (sql-null-p a) (sql-null-p b))
@@ -740,7 +820,7 @@ ESC is NIL or a character."
       val)))
 
 (defun pg-parse-float (s)
-  "Strict PostgreSQL float/numeric parser. Raises sql-runtime-error 22P02 on invalid syntax."
+  "Strict PostgreSQL float/numeric parser. Accepts NaN, [+-]Inf, [+-]Infinity; raises sql-runtime-error 22P02 on invalid syntax."
   (let* ((trimmed (pg-trim-ws s))
          (n (length trimmed))
          (i 0)
@@ -748,6 +828,14 @@ ESC is NIL or a character."
     (when (= n 0)
       (error 'sql-runtime-error :code "22P02"
              :message (format nil "invalid input syntax for type double precision: \"~A\"" s)))
+    (let ((low (string-downcase trimmed)))
+      (cond ((or (string= low "nan") (string= low "+nan") (string= low "-nan"))
+             (return-from pg-parse-float "NaN"))
+            ((or (string= low "infinity") (string= low "+infinity")
+                 (string= low "inf") (string= low "+inf"))
+             (return-from pg-parse-float "Infinity"))
+            ((or (string= low "-infinity") (string= low "-inf"))
+             (return-from pg-parse-float "-Infinity"))))
     (when (or (char= (char trimmed i) #\-) (char= (char trimmed i) #\+))
       (incf i))
     (do () ((or (>= i n) (not (digit-char-p (char trimmed i)))))
@@ -793,17 +881,89 @@ ESC is NIL or a character."
           (t (error 'sql-runtime-error :code "22P02"
                     :message (format nil "invalid input syntax for type boolean: \"~A\"" s))))))
 
+(defun pg-parse-bytea (s)
+  "Parse PostgreSQL bytea input in hex ('\\x...') or escape format into an octet vector."
+  (let ((n (length s)))
+    (if (and (>= n 2) (char= (char s 0) #\\) (char= (char s 1) #\x))
+        ;; Hex format: ignore ASCII whitespace, require even number of hex digits.
+        (let ((i 2)
+              (nibbles nil))
+          (loop while (< i n) do
+            (let ((ch (char s i)))
+              (cond
+                ((sql-ws-p ch) (incf i))
+                (t
+                 (let ((d (digit-char-p ch 16)))
+                   (unless d
+                     (error 'sql-runtime-error :code "22023"
+                            :message (format nil "invalid hexadecimal digit: \"~A\"" ch)))
+                   (push d nibbles)
+                   (incf i))))))
+          (let ((digits (nreverse nibbles)))
+            (when (oddp (length digits))
+              (error 'sql-runtime-error :code "22023"
+                     :message "invalid hexadecimal data: odd number of digits"))
+            (let* ((out (make-octet-vec (/ (length digits) 2)))
+                   (k 0))
+              (loop while digits do
+                (let ((hi (pop digits))
+                      (lo (pop digits)))
+                  (setf (aref out k) (logior (ash hi 4) lo))
+                  (incf k)))
+              out)))
+        ;; Escape format: '\\\\' -> '\\', '\\OOO' (000..377) -> byte, raw UTF-8 otherwise.
+        (let ((bytes (string-to-utf8 s))
+              (out (make-array 0 :element-type '(unsigned-byte 8)
+                               :fill-pointer 0 :adjustable t))
+              (i 0))
+          (let ((blen (length bytes)))
+            (loop while (< i blen) do
+              (let ((b (aref bytes i)))
+                (cond
+                  ((/= b 92) ;; not backslash
+                   (vector-push-extend b out)
+                   (incf i))
+                  ((>= (1+ i) blen)
+                   (error 'sql-runtime-error :code "22P02"
+                          :message "invalid input syntax for type bytea"))
+                  ((= (aref bytes (1+ i)) 92)
+                   (vector-push-extend 92 out)
+                   (incf i 2))
+                  ((and (< (+ i 3) blen)
+                        (<= 48 (aref bytes (1+ i)) 51)     ;; '0'..'3'
+                        (<= 48 (aref bytes (+ i 2)) 55)    ;; '0'..'7'
+                        (<= 48 (aref bytes (+ i 3)) 55))   ;; '0'..'7'
+                   (let ((val (+ (* (- (aref bytes (1+ i)) 48) 64)
+                                 (* (- (aref bytes (+ i 2)) 48) 8)
+                                 (- (aref bytes (+ i 3)) 48))))
+                     (vector-push-extend val out)
+                     (incf i 4)))
+                  (t
+                   (error 'sql-runtime-error :code "22P02"
+                          :message "invalid input syntax for type bytea"))))))
+          (let ((res (make-octet-vec (length out))))
+            (replace res out)
+            res)))))
+
 (defun sql-cast-pg (v type)
   "PostgreSQL strict CAST semantics (assumes V is non-NULL)."
   (let ((ty (string-upcase (pg-trim-ws type))))
     (cond ((member ty '("INTEGER" "INT" "INT2" "INT4" "INT8"
                         "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
                    :test #'string=)
-           (cond ((integerp v) (sql-clamp-int64 v))
+           (cond ((integerp v) (sql-int64-result v))
                  ((floatp v)
-                  (if (>= v 0.0d0)
-                      (truncate (+ v 0.5d0))
-                      (- (truncate (+ (- v) 0.5d0)))))
+                  (when (or (>= v 9223372036854775808.0d0)
+                            (< v -9223372036854775808.0d0))
+                    (error 'sql-runtime-error :code "22003"
+                           :message "bigint out of range"))
+                  (sql-int64-result
+                   (if (>= v 0.0d0)
+                       (truncate (+ v 0.5d0))
+                       (- (truncate (+ (- v) 0.5d0))))))
+                 ((pg-special-float-kind v)
+                  (error 'sql-runtime-error :code "22003"
+                         :message "bigint out of range"))
                  ((stringp v) (pg-parse-integer v))
                  ((sql-blob-p v) (pg-parse-integer (utf8-to-string v)))
                  (t (error 'sql-runtime-error :code "22P02"
@@ -850,7 +1010,9 @@ ESC is NIL or a character."
                    :test #'string=)
            (sql-to-text v))
           ((member ty '("BLOB" "BYTEA") :test #'string=)
-           (if (sql-blob-p v) v (string-to-utf8 (sql-to-text v))))
+           (cond ((sql-blob-p v) v)
+                 ((stringp v) (pg-parse-bytea v))
+                 (t (pg-parse-bytea (sql-to-text v)))))
           (t (error 'sql-unsupported-error
                     :message (format nil "CAST to ~A is not supported" type))))))
 
