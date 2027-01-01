@@ -160,6 +160,37 @@ class TestPgS60Fixes(unittest.TestCase):
         )
         self._assert_ok(sql_cte, ["0.0"])
 
+    def test_sqlite_minmax_winning_row_volatile_and_filter(self) -> None:
+        # P1-13: winning row captured in single pass without re-evaluating random() or filters.
+        sql = (
+            "CREATE TABLE tr (id INT);"
+            "INSERT INTO tr VALUES (1), (2), (3), (4), (5);"
+            "SELECT id, MAX(random()) FROM tr;"
+        )
+        res = run_sql(sql, dialect="sqlite")
+        self.assertEqual(res.returncode, 0, f"stderr={res.stderr}")
+        lines = res.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        rid, rval = lines[0].split("\t")
+        self.assertIn(rid, {"1", "2", "3", "4", "5"})
+        self.assertNotEqual(rval, "\\N")
+        int(rval)
+
+        sql_filt = (
+            "CREATE TABLE tf (g INT, label TEXT, v INT, keep INT);"
+            "INSERT INTO tf VALUES (1, 'skip', 100, 0), (1, 'win', 20, 1), (1, 'tie', 20, 1), (1, 'low', 5, 1);"
+            "SELECT g, label, MAX(v) FILTER (WHERE keep = 1) FROM tf GROUP BY g;"
+        )
+        self._assert_ok(sql_filt, ["1\twin\t20"], dialect="sqlite")
+
+    def test_pg_exp_ln_extreme_numeric_no_raw_cl_error(self) -> None:
+        # P1-14: extreme numeric inputs to exp/ln must map to SQLSTATE 22003 (or 2201E),
+        # never leaking a raw CL condition.
+        self._assert_err("SELECT exp(710.0::float8);", "22003", "value out of range: overflow")
+        self._assert_err("SELECT exp(1e308 * 10);", "22003", "value out of range: overflow")
+        self._assert_err("SELECT ln(1e308 * 10);", "22003", "value out of range: overflow")
+        self._assert_err("SELECT exp(999999999999999999999::numeric);", "22003", "value out of range: overflow")
+
 
 if __name__ == "__main__":
     unittest.main()

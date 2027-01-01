@@ -394,6 +394,65 @@ class TestFusedLeftJoinSemiGroupByPG(unittest.TestCase):
         )
         self._assert_matches_fallback(qf, qr)
 
+    def test_w20_p1_regressions(self) -> None:
+        setup = [
+            "DROP TABLE IF EXISTS w20_s",
+            "DROP TABLE IF EXISTS w20_b",
+            "DROP TABLE IF EXISTS w20_a",
+            "CREATE TABLE w20_a (id INT PRIMARY KEY, shared INT, x FLOAT8)",
+            "CREATE TABLE w20_b (id INT PRIMARY KEY, a_id INT, shared INT, rcol INT)",
+            "CREATE TABLE w20_s (id INT PRIMARY KEY)",
+            "INSERT INTO w20_a VALUES (1, 10, 1e308), (2, 20, 1.0)",
+            "INSERT INTO w20_b VALUES (10, 1, 99, 77), (20, 2, 20, 88)",
+            "INSERT INTO w20_s VALUES (77)",
+        ]
+        for s in setup:
+            self._exec(s)
+
+        # P1-01: unqualified column absent from inner EXISTS table must check
+        # both outer left and outer right tables (bail on right-only or ambiguous).
+        q_rcol = (
+            "SELECT a.id FROM w20_a a LEFT JOIN w20_b b ON b.a_id = a.id "
+            "WHERE EXISTS (SELECT 1 FROM w20_s s WHERE s.id = rcol) "
+            "GROUP BY a.id ORDER BY a.id"
+        )
+        res_rcol = self._exec(q_rcol)
+        self.assertEqual([r[0] for r in res_rcol["rows"]], ["1"])
+
+        q_ambig = (
+            "SELECT a.id FROM w20_a a LEFT JOIN w20_b b ON b.a_id = a.id "
+            "WHERE EXISTS (SELECT 1 FROM w20_s s WHERE s.id = shared) "
+            "GROUP BY a.id"
+        )
+        res_ambig = self.client.simple_query(q_ambig)
+        self.assertEqual(res_ambig["sqlstate"], "42702")
+
+        # P1-02: invalid column in EXISTS select list must raise 42703.
+        q_bad_sel = (
+            "SELECT a.id FROM w20_a a LEFT JOIN w20_b b ON b.a_id = a.id "
+            "WHERE EXISTS (SELECT s.nonexistent FROM w20_s s WHERE s.id = a.id) "
+            "GROUP BY a.id"
+        )
+        res_bad_sel = self.client.simple_query(q_bad_sel)
+        self.assertEqual(res_bad_sel["sqlstate"], "42703")
+
+        # P1-03: SUM(x) + SUM(x) overflow near float8 max must raise 22003.
+        q_ovf = (
+            "SELECT a.id, SUM(a.x) + SUM(a.x) FROM w20_a a "
+            "LEFT JOIN w20_b b ON b.a_id = a.id "
+            "GROUP BY a.id"
+        )
+        res_ovf = self.client.simple_query(q_ovf)
+        self.assertEqual(res_ovf["sqlstate"], "22003")
+
+        # P1-04: non-boolean HAVING in PG mode must raise 42804.
+        q_having_cnt = (
+            "SELECT a.id FROM w20_a a LEFT JOIN w20_b b ON b.a_id = a.id "
+            "GROUP BY a.id HAVING COUNT(*)"
+        )
+        res_having = self.client.simple_query(q_having_cnt)
+        self.assertEqual(res_having["sqlstate"], "42804")
+
 
 class TestFusedLeftJoinSemiGroupBySQLite(unittest.TestCase):
     def test_sqlite_parity_and_null_pk_and_affinity(self) -> None:

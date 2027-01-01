@@ -466,8 +466,11 @@
       (when (null num)
         (error 'sql-runtime-error :code "22P02"
                :message (format nil "invalid input syntax for type double precision: ~S" v)))
-      (let ((d (float num 1.0d0)))
-        (handler-case
+      (handler-case
+          (let ((d (float num 1.0d0)))
+            (when (not (finite-double-p d))
+              (error 'sql-runtime-error :code "22003"
+                     :message "value out of range: overflow"))
             (let ((r (float (exp d) 1.0d0)))
               (cond
                 ((not (finite-double-p r))
@@ -476,20 +479,23 @@
                 ((and (/= d 0.0d0) (= r 0.0d0))
                  (error 'sql-runtime-error :code "22003"
                         :message "value out of range: underflow"))
-                (t r)))
-          (floating-point-overflow ()
-            (error 'sql-runtime-error :code "22003"
-                   :message "value out of range: overflow"))
-          (floating-point-underflow ()
-            (error 'sql-runtime-error :code "22003"
-                   :message "value out of range: underflow"))
-          (sql-runtime-error (e)
-            (error e))
-          (error ()
-            (error 'sql-runtime-error :code "22003"
-                   :message (if (< d 0.0d0)
-                                "value out of range: underflow"
-                                "value out of range: overflow"))))))))
+                (t r))))
+        (floating-point-overflow ()
+          (error 'sql-runtime-error :code "22003"
+                 :message "value out of range: overflow"))
+        (floating-point-underflow ()
+          (error 'sql-runtime-error :code "22003"
+                 :message "value out of range: underflow"))
+        (sql-runtime-error (e)
+          (error e))
+        (arithmetic-error ()
+          (error 'sql-runtime-error :code "22003"
+                 :message "value out of range: overflow"))
+        (error ()
+          (error 'sql-runtime-error :code "22003"
+                 :message (if (and (realp num) (< num 0))
+                              "value out of range: underflow"
+                              "value out of range: overflow")))))))
 
 (defun %extra-pg-ln (args)
   (require-exact-args "ln" args 1)
@@ -507,15 +513,28 @@
       (when (null num)
         (error 'sql-runtime-error :code "22P02"
                :message (format nil "invalid input syntax for type double precision: ~S" v)))
-      (let ((d (float num 1.0d0)))
-        (cond
-          ((= d 0.0d0)
-           (error 'sql-runtime-error :code "2201E"
-                  :message "cannot take logarithm of zero"))
-          ((< d 0.0d0)
-           (error 'sql-runtime-error :code "2201E"
-                  :message "cannot take logarithm of a negative number"))
-          (t (float (log d) 1.0d0)))))))
+      (handler-case
+          (let ((d (float num 1.0d0)))
+            (cond
+              ((= d 0.0d0)
+               (error 'sql-runtime-error :code "2201E"
+                      :message "cannot take logarithm of zero"))
+              ((< d 0.0d0)
+               (error 'sql-runtime-error :code "2201E"
+                      :message "cannot take logarithm of a negative number"))
+              ((not (finite-double-p d))
+               (error 'sql-runtime-error :code "22003"
+                      :message "value out of range: overflow"))
+              (t (let ((r (float (log d) 1.0d0)))
+                   (if (finite-double-p r)
+                       r
+                       (error 'sql-runtime-error :code "22003"
+                              :message "value out of range: overflow"))))))
+        (sql-runtime-error (e)
+          (error e))
+        (arithmetic-error ()
+          (error 'sql-runtime-error :code "22003"
+                 :message "value out of range: overflow"))))))
 
 (defun %extra-pg-cbrt (args)
   (require-exact-args "cbrt" args 1)
