@@ -356,7 +356,7 @@ PRAGMA foreign_keys is ON.  Self-references are ignored (matching SQLite).
 Restores all table rows if any constraint fails."
   (when (and db (asql-db-foreign-keys db) ptbl (asql-table-rows ptbl))
     (let* ((specs (remove-if (lambda (spec) (eq (first spec) ptbl))
-                             (fk-child-specs-referencing db pkey)))
+                             (fk-child-specs-referencing db pkey ptbl)))
            (orig-rows (asql-table-rows ptbl)))
       (when specs
         (let ((snap (snapshot-all-table-rows db)))
@@ -366,7 +366,7 @@ Restores all table rows if any constraint fails."
                      ;; Hide PTBL's own rows while enforcing so self-referencing
                      ;; FKs are ignored and cascading back into PTBL is a no-op.
                      (setf (asql-table-rows ptbl) nil)
-                     (fk-enforce-parent-change db pkey orig-rows nil nil))
+                     (fk-enforce-parent-change db pkey orig-rows nil nil :delete nil ptbl))
                  (error (e)
                    (restore-table-rows-snapshot snap)
                    (error e)))
@@ -670,9 +670,10 @@ general EXEC-INSERT path without mutating TBL."
                            (consp (cdr uc)) (null (cddr uc)))
                   (let* ((ent (cadr uc))
                          (cs (first ent))
-                         (ht (third ent)))
-                    (when (and (consp cs) (null (cdr cs)) (= (car cs) pk-col))
-                      (when (nth-value 1 (gethash pk-val ht))
+                         (node (third ent)))
+                    (when (and (consp cs) (null (cdr cs)) (= (car cs) pk-col)
+                               (uc-node-p node))
+                      (when (uc-node-has-key-p node pk-val)
                         (error 'sql-runtime-error :code "23505"
                                :message (unique-violation-message tbl cs)))
                       (let ((row (make-array ncols)))
@@ -686,7 +687,9 @@ general EXEC-INSERT path without mutating TBL."
                           ((= ncols 4)
                            (setf (aref row 0) v0 (aref row 1) v1
                                  (aref row 2) v2 (aref row 3) v3)))
-                        (setf (gethash pk-val ht) t)
+                        (let ((m (uc-node-ensure-mutable node 1)))
+                          (uc-node-add-key m pk-val)
+                          (setf (third ent) m))
                         (let ((cell (cons row nil))
                               (rt (asql-table-rows-tail tbl)))
                           (if (and rt (eq (car rt) old))
@@ -767,6 +770,9 @@ invalidate automatically.")
         (values auto-idx resolved-pk)))))
 
 (defun exec-insert (db stmt params)
+  (when (stmt-insert-returning stmt)
+    (dolist (it (stmt-insert-returning stmt))
+      (window-check-misuse (select-item-expr it) "RETURNING")))
   (let* ((name (stmt-insert-table stmt))
          (tt (asql-db-temp-tables db))
          (has-tt (and tt (> (hash-table-count tt) 0)))
@@ -1011,21 +1017,22 @@ invalidate automatically.")
 (defun %fk-def->catalog-entry (fk)
   "Encode an FK-DEF struct (or legacy cons) for catalog serialization.
 Emits the compact 2-element (PARENT COLS) form when all options are default,
-and the 6-element (PARENT COLS ON-DELETE ON-UPDATE DEFERRABLE INITIALLY-DEFERRED)
+and the 7-element (PARENT COLS ON-DELETE ON-UPDATE DEFERRABLE INITIALLY-DEFERRED MATCH-TYPE)
 form otherwise."
   (if (fk-def-p fk)
       (let ((od (or (fk-def-on-delete fk) :no-action))
             (ou (or (fk-def-on-update fk) :no-action))
             (def (and (fk-def-deferrable fk) t))
-            (id (and (fk-def-initially-deferred fk) t)))
-        (if (and (eq od :no-action) (eq ou :no-action) (null def) (null id))
+            (id (and (fk-def-initially-deferred fk) t))
+            (mt (or (fk-def-match-type fk) :simple)))
+        (if (and (eq od :no-action) (eq ou :no-action) (null def) (null id) (eq mt :simple))
             (list (fk-def-parent fk) (copy-list (fk-def-cols fk)))
-            (list (fk-def-parent fk) (copy-list (fk-def-cols fk)) od ou def id)))
+            (list (fk-def-parent fk) (copy-list (fk-def-cols fk)) od ou def id mt)))
       (list (car fk) (mapcar #'identity (cdr fk)))))
 
 (defun %catalog-entry->fk-def (fk)
-  "Restore an FK-DEF struct from a catalog entry (2-element legacy list or
-6-element extended list)."
+  "Restore an FK-DEF struct from a catalog entry (2-element legacy list,
+6-element extended list, or 7-element extended list with MATCH-TYPE)."
   (if (fk-def-p fk)
       fk
       (asql.sql::make-fk-def
@@ -1034,7 +1041,8 @@ form otherwise."
        :on-delete (or (third fk) :no-action)
        :on-update (or (fourth fk) :no-action)
        :deferrable (and (fifth fk) t)
-       :initially-deferred (and (sixth fk) t))))
+       :initially-deferred (and (sixth fk) t)
+       :match-type (or (seventh fk) :simple))))
 
 (defun %fk-action->str (act)
   (string-downcase (symbol-name (or act :no-action))))
@@ -1046,8 +1054,25 @@ form otherwise."
         ((string= s "set-default") :set-default)
         (t :no-action)))
 
-(defun %fk-flags->u8 (def id)
-  (logior (if def 1 0) (if id 2 0)))
+(defun %fk-flags->u8 (def id &optional (match-type :simple))
+  (logior (if def 1 0)
+          (if id 2 0)
+          (case match-type
+            (:full 4)
+            (:partial 8)
+            (otherwise 0))))
+
+(defun %u8->fk-match-type (fl)
+  "Decode MATCH-TYPE from FK flags byte FL (bits 2-3), rejecting invalid bit combos."
+  (unless (zerop (logand fl #xF0))
+    (error 'io-error
+           :message (format nil "corrupt catalog: invalid FK flags #x~X" fl)))
+  (let ((mt (logand fl 12)))
+    (cond ((= mt 0) :simple)
+          ((= mt 4) :full)
+          ((= mt 8) :partial)
+          (t (error 'io-error
+                    :message (format nil "corrupt catalog: invalid FK match flags #x~X" fl))))))
 
 (defun db->catalog (db heap-pages btree-roots)
   (let ((tables nil) (indexes nil) (inames nil))
@@ -1213,7 +1238,8 @@ form otherwise."
                               (or (third fk) :no-action)
                               (or (fourth fk) :no-action)
                               (and (fifth fk) t)
-                              (and (sixth fk) t))
+                              (and (sixth fk) t)
+                              (or (seventh fk) :simple))
                         fk-meta-entries))
                 (incf fi)))
             (incf ci))
@@ -1251,7 +1277,7 @@ form otherwise."
             (asql.storage::%cat-u32 out (third m))
             (asql.storage::%cat-str out (%fk-action->str (fourth m)))
             (asql.storage::%cat-str out (%fk-action->str (fifth m)))
-            (asql.storage::%cat-u8 out (%fk-flags->u8 (sixth m) (seventh m)))))
+            (asql.storage::%cat-u8 out (%fk-flags->u8 (sixth m) (seventh m) (eighth m)))))
         (when (or tfk-entries serial-seq-entries)
           (asql.storage::%cat-u32 out (length tfk-entries))
           (dolist (te tfk-entries)
@@ -1269,7 +1295,7 @@ form otherwise."
                     (dolist (pn pcols) (asql.storage::%cat-str out pn)))
                   (asql.storage::%cat-str out (%fk-action->str (third fk)))
                   (asql.storage::%cat-str out (%fk-action->str (fourth fk)))
-                  (asql.storage::%cat-u8 out (%fk-flags->u8 (fifth fk) (sixth fk)))))))
+                  (asql.storage::%cat-u8 out (%fk-flags->u8 (fifth fk) (sixth fk) (seventh fk)))))))
           (when serial-seq-entries
             (asql.storage::%cat-u32 out (length serial-seq-entries))
             (dolist (se serial-seq-entries)
@@ -1441,8 +1467,9 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
                    (ou (%str->fk-action (asql.storage::%rd-str r)))
                    (fl (asql.storage::%rd-u8 r))
                    (def (not (zerop (logand fl 1))))
-                   (id (not (zerop (logand fl 2)))))
-              (push (list ci fi od ou def id) (gethash tn fm-map))))
+                   (id (not (zerop (logand fl 2))))
+                   (mt (%u8->fk-match-type fl)))
+              (push (list ci fi od ou def id mt) (gethash tn fm-map))))
           (when (> nfm 0)
             (setq tables
                   (mapcar (lambda (tbl)
@@ -1462,7 +1489,8 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
                                                   (push (if m
                                                             (list (first fk) (second fk)
                                                                   (third m) (fourth m)
-                                                                  (fifth m) (sixth m))
+                                                                  (fifth m) (sixth m)
+                                                                  (seventh m))
                                                             fk)
                                                         newfks))
                                                 (incf fi))
@@ -1493,12 +1521,13 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
                            (ou (%str->fk-action (asql.storage::%rd-str r)))
                            (fl (asql.storage::%rd-u8 r))
                            (def (not (zerop (logand fl 1))))
-                           (id (not (zerop (logand fl 2)))))
+                           (id (not (zerop (logand fl 2))))
+                           (mt (%u8->fk-match-type fl)))
                       (push (list (nreverse ccols)
                                   (if (and (eq od :no-action) (eq ou :no-action)
-                                           (null def) (null id))
+                                           (null def) (null id) (eq mt :simple))
                                       (list pt (nreverse pcols))
-                                      (list pt (nreverse pcols) od ou def id)))
+                                      (list pt (nreverse pcols) od ou def id mt)))
                             entries)))))
               (setf (gethash tn tfk-map) (nreverse entries))))
           (when (> ntfk 0)
@@ -2908,8 +2937,8 @@ referenced by a constraint, generated column, index, trigger, or view."
         (error 'sql-unsupported-error
                :message (format nil "cannot drop column ~S: a CHECK constraint refers to it"
                                 cname))))
-    (dolist (spec (fk-child-specs-referencing db tname))
-      (let* ((pcols (fk-parent-col-names db (third spec)))
+    (dolist (spec (fk-child-specs-referencing db tname tbl))
+      (let* ((pcols (fk-parent-col-names db (third spec) (first spec)))
              (ctbl (first spec))
              (cidx (second spec))
              (cname-desc (if (listp cidx)

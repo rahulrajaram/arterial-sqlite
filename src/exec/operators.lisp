@@ -35,28 +35,120 @@
 ;;;; Pure IEEE-754 float -> decimal parts cache (PG dialect SUM/AVG/TOTAL)
 ;;;; ---------------------------------------------------------------------------
 
-(defvar *pg-decimal-parts-cache* (make-hash-table :test 'eql :size 1024)
+(defvar *pg-decimal-parts-cache* (make-hash-table :test 'eql :size 2048)
   "Bounded pure-function cache mapping finite double-floats to (mantissa . scale)
-pairs matching PG-FLOAT-DECIMAL-PARTS.  Capped at 4096 entries.")
+pairs matching PG-FLOAT-DECIMAL-PARTS.  Capped at 16384 entries.")
+
+(defparameter *pg-fast-pow10-table*
+  (let ((arr (make-array 31)))
+    (setf (aref arr 0) 1)
+    (loop for i from 1 to 30 do (setf (aref arr i) (* (aref arr (1- i)) 10)))
+    arr)
+  "Exact powers of 10 from 10^0 through 10^30 for fast decimal scaling.")
+
+(defun %pg-pow10 (k)
+  (if (<= k 30) (svref *pg-fast-pow10-table* k) (expt 10 k)))
+
+(defun %pg-float-decimal-parts-fast (x)
+  "Fast pure-integer shortest-decimal conversion for finite non-zero float X,
+returning (VALUES mantissa scale) matching PG-FLOAT-DECIMAL-PARTS without string
+formatting or parsing."
+  (unless (typep x 'double-float)
+    (return-from %pg-float-decimal-parts-fast (pg-float-decimal-parts x)))
+  (multiple-value-bind (sig exp sgn) (integer-decode-float x)
+    (when (zerop sig)
+      (return-from %pg-float-decimal-parts-fast (values 0 0)))
+    ;; Fast path for exact integers in (-2^53, 2^53): zero fractional bits.
+    (when (and (<= -52 exp 0)
+               (zerop (logand sig (1- (ash 1 (- exp))))))
+      (let ((iv (ash sig exp)))
+        (return-from %pg-float-decimal-parts-fast
+          (values (if (< sgn 0) (- iv) iv) 0))))
+    (let* ((unequal-margins (and (= sig #.(ash 1 52)) (> exp -1074)))
+           (r (if (>= exp 0)
+                  (ash sig (if unequal-margins (+ exp 2) (1+ exp)))
+                  (ash sig (if unequal-margins 2 1))))
+           (s (if (>= exp 0)
+                  (if unequal-margins 4 2)
+                  (ash 1 (- (if unequal-margins 2 1) exp))))
+           (m+ (if (>= exp 0)
+                   (ash 1 (if unequal-margins (1+ exp) exp))
+                   (if unequal-margins 2 1)))
+           (m- (if (>= exp 0) (ash 1 exp) 1))
+           (even-p (evenp sig))
+           (k 0))
+      (let ((est (floor (* (- (+ (integer-length r) 1) (integer-length s)) 30103) 100000)))
+        (cond
+          ((> est 0)
+           (setq s (* s (%pg-pow10 est))
+                 k est))
+          ((< est 0)
+           (let ((p10 (%pg-pow10 (- est))))
+             (setq r (* r p10)
+                   m+ (* m+ p10)
+                   m- (* m- p10)
+                   k est)))))
+      (loop while (if even-p (< (+ r m+) s) (<= (+ r m+) s)) do
+        (setq r (* r 10)
+              m+ (* m+ 10)
+              m- (* m- 10)
+              k (1- k)))
+      (loop while (if even-p (>= (+ r m+) (* s 10)) (> (+ r m+) (* s 10))) do
+        (setq s (* s 10)
+              k (1+ k)))
+      (let ((mant 0)
+            (digits 0))
+        (loop
+          (multiple-value-bind (d rem) (truncate r s)
+            (setq r rem)
+            (let ((tc1 (if even-p (<= r m-) (< r m-)))
+                  (tc2 (if even-p (>= (+ r m+) s) (> (+ r m+) s))))
+              (cond
+                ((and (not tc1) (not tc2))
+                 (setq mant (+ (* mant 10) d))
+                 (incf digits)
+                 (setq r (* r 10)
+                       m+ (* m+ 10)
+                       m- (* m- 10)))
+                ((and tc1 (not tc2))
+                 (setq mant (+ (* mant 10) d))
+                 (incf digits)
+                 (return))
+                ((and tc2 (not tc1))
+                 (setq mant (+ (* mant 10) (1+ d)))
+                 (incf digits)
+                 (return))
+                (t
+                 (setq mant (+ (* mant 10) (if (< (* r 2) s) d (1+ d))))
+                 (incf digits)
+                 (return))))))
+        (let ((pow10 (+ k (- digits) 1)))
+          (when (< sgn 0) (setq mant (- mant)))
+          (if (>= pow10 0)
+              (values (* mant (%pg-pow10 pow10)) 0)
+              (values mant (- pow10))))))))
 
 (defun %pg-number-decimal-parts-fast (x)
   "Fast exact replacement for PG-NUMBER-DECIMAL-PARTS.
-Handles integers and +/-0.0 without allocation; caches finite floats."
+Handles integers and +/-0.0 without allocation; caches finite floats without
+allocating (- x x) on cache hits."
   (cond
     ((integerp x) (values x 0))
-    ((and (floatp x) (= x x) (= (- x x) 0.0d0))
-     (if (zerop x)
+    ((floatp x)
+     (if (= x 0.0d0)
          (values 0 0)
          (multiple-value-bind (cached found) (gethash x *pg-decimal-parts-cache*)
            (if found
                (if (eq cached :nil)
                    (values nil nil)
                    (values (car cached) (cdr cached)))
-               (multiple-value-bind (m s) (pg-float-decimal-parts x)
-                 (when (< (hash-table-count *pg-decimal-parts-cache*) 4096)
-                   (setf (gethash x *pg-decimal-parts-cache*)
-                         (if m (cons m s) :nil)))
-                 (values m s))))))
+               (if (and (= x x) (= (- x x) 0.0d0))
+                   (multiple-value-bind (m s) (%pg-float-decimal-parts-fast x)
+                     (when (< (hash-table-count *pg-decimal-parts-cache*) 16384)
+                       (setf (gethash x *pg-decimal-parts-cache*)
+                             (if m (cons m s) :nil)))
+                     (values m s))
+                   (values nil nil))))))
     (t (values nil nil))))
 
 ;;; ---------------------------------------------------------------------------
@@ -248,7 +340,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
       (dolist (r rows)
         (let ((ec (make-ectx :frame (row->frame groups r) :outers outers
                              :db db :params params)))
-          (when (sql-truthy-p (eval-expr fil ec)) (push r kept))))
+          (when (%pg-eval-truthy-p (eval-expr fil ec) fil ec) (push r kept))))
       (nreverse kept))))
 
 (defstruct agg-spec
@@ -378,7 +470,7 @@ validating FILTER clauses and deduplicating equivalent nodes."
   "Update one accumulator state ST from the current row context EC."
   (let* ((sp (agg-state-spec st))
          (cfil (agg-spec-cfilter sp)))
-    (when (and cfil (not (sql-truthy-p (eval-expr cfil ec))))
+    (when (and cfil (not (%pg-eval-truthy-p (eval-expr cfil ec) cfil ec)))
       (return-from %update-agg-state nil))
     (let ((kind (agg-spec-kind sp)))
       (case kind
@@ -477,7 +569,7 @@ validating FILTER clauses and deduplicating equivalent nodes."
                  (when (nth-value 1 (gethash k seen))
                    (return-from %update-agg-state nil))
                  (setf (gethash k seen) t)))
-             (let ((tv (sql-truthy-p v)))
+             (let ((tv (%pg-eval-truthy-p v (agg-spec-carg sp) ec)))
                (cond
                  ((not (agg-state-saw-non-null st))
                   (setf (agg-state-saw-non-null st) t
@@ -758,7 +850,7 @@ returning the hash table mapping AST node -> value."
                (let ((k (if distinct (sql-collate-key v coll) nil)))
                  (when (or (not distinct) (not (nth-value 1 (gethash k seen))))
                    (when distinct (setf (gethash k seen) t))
-                   (let ((tv (sql-truthy-p v)))
+                   (let ((tv (%pg-eval-truthy-p v arg ec)))
                      (cond
                        ((not saw-non-null)
                         (setq saw-non-null t
@@ -1004,10 +1096,12 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
               (string= (subseq s (- (length s) 2)) "[]")))))
 
 (defun %pg-array-elem-type (ty)
-  "Strip one trailing `[]' from PG array type name TY, or NIL."
+  "Strip trailing `[]' suffixes from PG array type name TY, or NIL."
   (when (%pg-array-type-name-p ty)
     (let ((s (pg-trim-ws ty)))
-      (pg-trim-ws (subseq s 0 (- (length s) 2))))))
+      (loop while (%pg-array-type-name-p s) do
+        (setq s (pg-trim-ws (subseq s 0 (- (length s) 2)))))
+      s)))
 
 (defun %pg-int-array-type-p (ty)
   (and (stringp ty)
@@ -1267,24 +1361,81 @@ raise SQLSTATE 42809 matching PostgreSQL."
           (parse-integer s))))))
 
 (defun %pg-extract-array-bounds (s)
-  "Parse optional leading 1D `[lb:ub]=' prefix from PG array literal S.
+  "Parse optional leading 1D `[lb:ub]=' or `[ub]=' prefix from PG array literal S.
 Returns (VALUES body has-bounds lb ub)."
   (let ((n (length s)))
     (if (and (> n 0) (char= (char s 0) #\[))
         (let* ((rbrack (position #\] s :start 1))
                (colon (and rbrack (position #\: s :start 1 :end rbrack)))
                (eqpos (and rbrack (position #\= s :start (1+ rbrack)))))
-          (if (and colon rbrack eqpos
-                   (< 1 colon rbrack)
+          (if (and rbrack eqpos
                    (loop for i from (1+ rbrack) below eqpos
                          always (sql-ws-p (char s i))))
-              (let ((lb (%pg-parse-strict-int (subseq s 1 colon)))
-                    (ub (%pg-parse-strict-int (subseq s (1+ colon) rbrack))))
-                (if (and lb ub)
-                    (values (pg-trim-ws (subseq s (1+ eqpos))) t lb ub)
-                    (values s nil nil nil)))
+              (if colon
+                  (if (< 1 colon rbrack)
+                      (let ((lb (%pg-parse-strict-int (subseq s 1 colon)))
+                            (ub (%pg-parse-strict-int (subseq s (1+ colon) rbrack))))
+                        (if (and lb ub)
+                            (values (pg-trim-ws (subseq s (1+ eqpos))) t lb ub)
+                            (values s nil nil nil)))
+                      (values s nil nil nil))
+                  (let ((ub (%pg-parse-strict-int (subseq s 1 rbrack))))
+                    (if ub
+                        (values (pg-trim-ws (subseq s (1+ eqpos))) t 1 ub)
+                        (values s nil nil nil))))
               (values s nil nil nil)))
         (values s nil nil nil))))
+
+(defun %pg-extract-array-bounds-nd (s)
+  "Parse optional leading multi-D `[lb:ub]...' or `[ub]...' prefix from PG array literal S.
+Returns (VALUES body has-bounds bounds), where BOUNDS is a list of (lb . ub) pairs.
+Raises 22P02/2202E/54000 on malformed or out-of-range bracket prefixes."
+  (let ((n (length s)))
+    (when (or (= n 0) (char/= (char s 0) #\[))
+      (return-from %pg-extract-array-bounds-nd (values s nil nil)))
+    (labels ((fail-malformed ()
+               (error 'sql-runtime-error :code "22P02"
+                      :message (format nil "malformed array literal: \"~A\"" s))))
+      (let ((i 0)
+            (bounds nil))
+        (loop
+          (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+          (when (>= i n) (fail-malformed))
+          (cond
+            ((char= (char s i) #\[)
+             (let ((rbrack (position #\] s :start (1+ i))))
+               (unless rbrack (fail-malformed))
+               (let ((colon (position #\: s :start (1+ i) :end rbrack))
+                     (lb nil)
+                     (ub nil))
+                 (if colon
+                     (progn
+                       (unless (< (1+ i) colon rbrack) (fail-malformed))
+                       (setq lb (%pg-parse-strict-int (subseq s (1+ i) colon))
+                             ub (%pg-parse-strict-int (subseq s (1+ colon) rbrack))))
+                     (setq lb 1
+                           ub (%pg-parse-strict-int (subseq s (1+ i) rbrack))))
+                 (unless (and lb ub) (fail-malformed))
+                 (when (or (< lb -2147483648) (> lb 2147483647)
+                           (< ub -2147483648) (> ub 2147483647))
+                   (error 'sql-runtime-error :code "54000"
+                          :message "array bound is out of integer range"))
+                 (when (< ub lb)
+                   (error 'sql-runtime-error :code "2202E"
+                          :message "upper bound cannot be less than lower bound"))
+                 (when (= ub 2147483647)
+                   (error 'sql-runtime-error :code "54000"
+                          :message (format nil "array upper bound is too large: ~D" ub)))
+                 (push (cons lb ub) bounds)
+                 (when (> (length bounds) 6)
+                   (error 'sql-runtime-error :code "54000"
+                          :message (format nil "number of array dimensions (~D) exceeds the maximum allowed (6)"
+                                           (length bounds))))
+                 (setq i (1+ rbrack)))))
+            ((char= (char s i) #\=)
+             (unless bounds (fail-malformed))
+             (return (values (pg-trim-ws (subseq s (1+ i))) t (nreverse bounds))))
+            (t (fail-malformed))))))))
 
 (defun %pg-strip-array-bounds (s)
   "If S starts with a valid `[lb:ub]=' prefix, return the substring after `='."
@@ -1576,13 +1727,129 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
        (%pg-format-array-elem el))
       (t nil))))
 
-(defun %pg-cast-array-1d (v ty)
-  "Handle 1D PG array literal CAST(v AS elem[]) for supported builtin element types.
+(defun %pg-parse-array-tree (body orig)
+  "Strictly parse PG array body BODY (0D..6D `{...}') from ORIG.
+Returns (VALUES tree dims), where:
+- DIMS is NIL when the array is 0-D empty (e.g. `{}' or `{{},{}}'), in which
+  case TREE is NIL;
+- otherwise DIMS is a list of positive dimension sizes (d1 d2 ... dn) with
+  1 <= n <= 6, and TREE is a nested list of scalars (strings / +sql-null+)
+  matching DIMS."
+  (let ((n (length body))
+        (i 0))
+    (labels ((fail ()
+               (error 'sql-runtime-error :code "22P02"
+                      :message (format nil "malformed array literal: \"~A\"" orig)))
+             (skip-ws ()
+               (loop while (and (< i n) (sql-ws-p (char body i))) do (incf i)))
+             (parse-quoted ()
+               (incf i)
+               (let ((acc nil)
+                     (closed nil))
+                 (loop while (< i n) do
+                   (let ((ch (char body i)))
+                     (cond
+                       ((and (char= ch #\\) (< (1+ i) n))
+                        (push (char body (1+ i)) acc)
+                        (incf i 2))
+                       ((char= ch #\\) (fail))
+                       ((char= ch #\")
+                        (incf i)
+                        (setq closed t)
+                        (return))
+                       (t (push ch acc) (incf i)))))
+                 (unless closed (fail))
+                 (chars-to-string (nreverse acc))))
+             (parse-unquoted ()
+               (let ((acc nil)
+                     (saw-escape nil))
+                 (loop while (and (< i n)
+                                  (char/= (char body i) #\,)
+                                  (char/= (char body i) #\}))
+                       do (let ((ch (char body i)))
+                            (cond
+                              ((and (char= ch #\\) (< (1+ i) n))
+                               (setq saw-escape t)
+                               (push (char body (1+ i)) acc)
+                               (incf i 2))
+                              ((char= ch #\\) (fail))
+                              ((or (char= ch #\") (char= ch #\{))
+                               (fail))
+                              (t (push ch acc) (incf i)))))
+                 (let ((raw (pg-trim-ws (chars-to-string (nreverse acc)))))
+                   (when (= (length raw) 0) (fail))
+                   (if (and (not saw-escape) (string-equal raw "NULL"))
+                       +sql-null+
+                       raw))))
+             (parse-group (depth)
+               (when (> depth 6)
+                 (error 'sql-runtime-error :code "54000"
+                        :message (format nil "number of array dimensions (~D) exceeds the maximum allowed (6)"
+                                         depth)))
+               (when (or (>= i n) (char/= (char body i) #\{))
+                 (fail))
+               (incf i)
+               (skip-ws)
+               (when (and (< i n) (char= (char body i) #\}))
+                 (incf i)
+                 (return-from parse-group '(:empty)))
+               (let ((items nil))
+                 (loop
+                   (skip-ws)
+                   (when (>= i n) (fail))
+                   (let ((ch (char body i)))
+                     (cond
+                       ((char= ch #\{)
+                        (push (parse-group (1+ depth)) items))
+                       ((char= ch #\")
+                        (push (parse-quoted) items))
+                       (t
+                        (push (parse-unquoted) items))))
+                   (skip-ws)
+                   (when (>= i n) (fail))
+                   (cond
+                     ((char= (char body i) #\,) (incf i))
+                     ((char= (char body i) #\}) (incf i) (return))
+                     (t (fail))))
+                 (cons :group (nreverse items))))
+             (validate-rect (node)
+               "Return (VALUES dims empty-leaf-p tree)."
+               (cond
+                 ((and (consp node) (eq (car node) :empty))
+                  (values nil t nil))
+                 ((and (consp node) (eq (car node) :group))
+                  (let* ((children (cdr node))
+                         (len (length children))
+                         (first-res (multiple-value-list (validate-rect (first children))))
+                         (c-dims (first first-res))
+                         (c-empty (second first-res))
+                         (c-trees (list (third first-res))))
+                    (dolist (ch (rest children))
+                      (multiple-value-bind (d e tr) (validate-rect ch)
+                        (unless (and (eq e c-empty) (equal d c-dims))
+                          (fail))
+                        (push tr c-trees)))
+                    (if c-empty
+                        (values (cons len c-dims) t nil)
+                        (values (cons len c-dims) nil (nreverse c-trees)))))
+                 (t (values nil nil node)))))
+      (unless (and (>= n 2) (char= (char body 0) #\{))
+        (fail))
+      (let ((raw-tree (parse-group 1)))
+        (skip-ws)
+        (unless (= i n) (fail))
+        (multiple-value-bind (dims empty-p tree) (validate-rect raw-tree)
+          (if empty-p
+              (values nil nil)
+              (values tree dims)))))))
+
+(defun %pg-cast-array (v ty)
+  "Handle 0D..6D PG array literal CAST(v AS elem[]) for supported builtin element types.
 Returns (VALUES result T) if handled, or (VALUES NIL NIL) to fall back to sql-cast."
   (when (sql-null-p v)
-    (return-from %pg-cast-array-1d (values +sql-null+ t)))
+    (return-from %pg-cast-array (values +sql-null+ t)))
   (unless (stringp v)
-    (return-from %pg-cast-array-1d (values nil nil)))
+    (return-from %pg-cast-array (values nil nil)))
   (let* ((elem-type (%pg-array-elem-type ty))
          (u (and elem-type (string-upcase (pg-trim-ws elem-type)))))
     (unless (and u
@@ -1590,53 +1857,44 @@ Returns (VALUES result T) if handled, or (VALUES NIL NIL) to fall back to sql-ca
                      (%pg-float-array-type-p u)
                      (member u '("BOOL" "BOOLEAN") :test #'string=)
                      (%pg-text-cast-type-p u)))
-      (return-from %pg-cast-array-1d (values nil nil)))
-    (let* ((trimmed (pg-trim-ws v))
-           (has-bracket (and (> (length trimmed) 0) (char= (char trimmed 0) #\[))))
-      (multiple-value-bind (body has-bounds lb ub)
-          (%pg-extract-array-bounds trimmed)
-        (when (and has-bracket (not has-bounds))
-          (let* ((eqpos (position #\= trimmed))
-                 (after (and eqpos (pg-trim-ws (subseq trimmed (1+ eqpos))))))
-            (if (and after
-                     (>= (length after) 2)
-                     (char= (char after 0) #\{)
-                     (char= (char after (1- (length after))) #\})
-                     (not (%pg-flat-1d-array-literal-p after)))
-                (return-from %pg-cast-array-1d (values nil nil))
+      (return-from %pg-cast-array (values nil nil)))
+    (let ((trimmed (pg-trim-ws v)))
+      (multiple-value-bind (body has-bounds bounds)
+          (%pg-extract-array-bounds-nd trimmed)
+        (multiple-value-bind (tree dims)
+            (%pg-parse-array-tree body v)
+          (when has-bounds
+            (when (null dims)
+              (error 'sql-runtime-error :code "22P02"
+                     :message (format nil "malformed array literal: \"~A\"" v)))
+            (unless (= (length bounds) (length dims))
+              (error 'sql-runtime-error :code "22P02"
+                     :message (format nil "malformed array literal: \"~A\"" v)))
+            (loop for (lb . ub) in bounds
+                  for d in dims do
+              (when (/= (1+ (- ub lb)) d)
                 (error 'sql-runtime-error :code "22P02"
                        :message (format nil "malformed array literal: \"~A\"" v)))))
-        (let ((n (length body)))
-          ;; Leave multi-dimensional arrays (unquoted nested `{') to fallback sql-cast.
-          (when (and (>= n 2)
-                     (char= (char body 0) #\{)
-                     (char= (char body (1- n)) #\})
-                     (not (%pg-flat-1d-array-literal-p body)))
-            (return-from %pg-cast-array-1d (values nil nil)))
-          (let ((elems (%pg-parse-array-literal body))
-                (out nil))
-            (when has-bounds
-              (when (or (< lb -2147483648) (> lb 2147483647)
-                        (< ub -2147483648) (> ub 2147483647))
-                (error 'sql-runtime-error :code "54000"
-                       :message "array bound is out of integer range"))
-              (when (< ub lb)
-                (error 'sql-runtime-error :code "2202E"
-                       :message "upper bound cannot be less than lower bound"))
-              (when (= ub 2147483647)
-                (error 'sql-runtime-error :code "54000"
-                       :message (format nil "array upper bound is too large: ~D" ub)))
-              (when (/= (length elems) (1+ (- ub lb)))
-                (error 'sql-runtime-error :code "22P02"
-                       :message (format nil "malformed array literal: \"~A\"" v))))
-            (dolist (el elems)
-              (let ((fmt (%pg-coerce-array-elem-for-cast el u)))
-                (unless fmt
-                  (return-from %pg-cast-array-1d (values nil nil)))
-                (push fmt out)))
-            (let ((formatted (%pg-format-array-values (nreverse out))))
-              (values (if (and has-bounds elems (/= lb 1))
-                          (format nil "[~D:~D]=~A" lb ub formatted)
+          (when (null dims)
+            (return-from %pg-cast-array (values "{}" t)))
+          (labels ((render-node (node depth-rem)
+                     (if (= depth-rem 0)
+                         (let ((fmt (%pg-coerce-array-elem-for-cast node u)))
+                           (unless fmt
+                             (return-from %pg-cast-array (values nil nil)))
+                           fmt)
+                         (%pg-format-array-values
+                          (mapcar (lambda (ch) (render-node ch (1- depth-rem)))
+                                  node)))))
+            (let ((formatted (render-node tree (length dims)))
+                  (emit-bounds (and has-bounds
+                                    (some (lambda (b) (/= (car b) 1)) bounds))))
+              (values (if emit-bounds
+                          (with-output-to-string (out)
+                            (dolist (b bounds)
+                              (format out "[~D:~D]" (car b) (cdr b)))
+                            (write-char #\= out)
+                            (write-string formatted out))
                           formatted)
                       t))))))))
 
@@ -1953,8 +2211,22 @@ rules and explicit array lower bounds:
       (and (func-expr-p e)
            (member (string-downcase (func-expr-name e))
                    '("bool_and" "every" "bool_or"
+                     "jsonb_contains" "jsonb_contained"
+                     "jsonb_exists" "jsonb_exists_any" "jsonb_exists_all"
                      "__asql_pg_any_all" "__asql_pg_any_all_nonbool")
                    :test #'string=))))
+
+(defun %pg-coerce-bool-val (v expr ec)
+  "Normalize PG boolean string values (\"t\"/\"f\"/\"true\"/\"false\") to 1/0
+when EXPR is provably boolean-valued."
+  (if (and (postgres-dialect-p) (stringp v) (%pg-bool-ast-p expr ec))
+      (cond ((or (string= v "t") (string= v "true")) 1)
+            ((or (string= v "f") (string= v "false")) 0)
+            (t v))
+      v))
+
+(defun %pg-eval-truthy-p (v expr ec)
+  (sql-truthy-p (%pg-coerce-bool-val v expr ec)))
 
 (defun scalar-func (name args)
   (setq name (string-downcase name))
@@ -2169,29 +2441,80 @@ rules and explicit array lower bounds:
     ((or (string= name "trim") (string= name "ltrim") (string= name "rtrim"))
      (let ((v (first args))
            (cs (second args)))
-       (if (sql-null-p v)
-           +sql-null+
-           (let* ((s (sql-to-text v))
-                  (chars (if (or (null cs) (sql-null-p cs))
-                             '(#\Space #\Tab #\Newline #\Return)
-                             (str-to-charlist (sql-to-text cs)))))
-             (cond ((string= name "trim") (string-trim chars s))
-                   ((string= name "ltrim") (string-left-trim chars s))
-                   (t (string-right-trim chars s)))))))
+       (cond
+         ((or (sql-null-p v)
+              (and (postgres-dialect-p) (= (length args) 2) (sql-null-p cs)))
+          +sql-null+)
+         ((and (postgres-dialect-p)
+               (or (sql-blob-p v) (and cs (sql-blob-p cs))))
+          (when (= (length args) 1)
+            (error 'sql-runtime-error :code "42883"
+                   :message (format nil "function ~A(bytea) does not exist" name)))
+          (let* ((s-bytes (if (sql-blob-p v) v (pg-parse-bytea (sql-to-text v))))
+                 (c-bytes (if (sql-blob-p cs) cs (pg-parse-bytea (sql-to-text cs))))
+                 (mask (make-array 256 :element-type 'bit :initial-element 0))
+                 (slen (length s-bytes))
+                 (start 0)
+                 (end slen)
+                 (trim-left (or (string= name "trim") (string= name "ltrim")))
+                 (trim-right (or (string= name "trim") (string= name "rtrim"))))
+            (dotimes (i (length c-bytes))
+              (setf (sbit mask (aref c-bytes i)) 1))
+            (when trim-left
+              (loop while (and (< start end) (= (sbit mask (aref s-bytes start)) 1))
+                    do (incf start)))
+            (when trim-right
+              (loop while (and (> end start) (= (sbit mask (aref s-bytes (1- end))) 1))
+                    do (decf end)))
+            (let ((out (make-octet-vec (- end start))))
+              (when (> end start)
+                (replace out s-bytes :start2 start :end2 end))
+              out)))
+         (t
+          (let* ((s (sql-to-text v))
+                 (chars (if (or (null cs) (sql-null-p cs))
+                            '(#\Space #\Tab #\Newline #\Return)
+                            (str-to-charlist (sql-to-text cs)))))
+            (cond ((string= name "trim") (string-trim chars s))
+                  ((string= name "ltrim") (string-left-trim chars s))
+                  (t (string-right-trim chars s))))))))
     ((string= name "substr")
      (let ((v (first args))
            (start (second args))
            (len (third args)))
        (if (or (sql-null-p v) (sql-null-p start) (and len (sql-null-p len)))
            +sql-null+
-           (let* ((s (sql-to-text v))
-                  (n (length s))
-                  (st (sql-to-integer start))
-                  (idx (if (>= st 1) (1- st) (max 0 (+ n st)))))
-             (if (and len (not (sql-null-p len)))
-                 (let ((l (max 0 (sql-to-integer len))))
-                   (if (>= idx n) "" (subseq s idx (min n (+ idx l)))))
-                 (if (>= idx n) "" (subseq s idx)))))))
+           (if (postgres-dialect-p)
+               (let* ((st (sql-to-integer start))
+                      (has-len (>= (length args) 3))
+                      (l (if has-len (sql-to-integer len) 0)))
+                 (when (and has-len (< l 0))
+                   (error 'sql-runtime-error :code "22011"
+                          :message "negative substring length not allowed"))
+                 (let* ((is-blob (sql-blob-p v))
+                        (seq-len (if is-blob (length v) (length (sql-to-text v))))
+                        (raw-start (1- st))
+                        (start0 (max 0 raw-start))
+                        (end0 (if has-len
+                                  (min seq-len (max start0 (+ raw-start l)))
+                                  seq-len)))
+                   (cond
+                     ((>= start0 end0)
+                      (if is-blob (make-octet-vec 0) ""))
+                     (is-blob
+                      (let ((out (make-octet-vec (- end0 start0))))
+                        (replace out v :start2 start0 :end2 end0)
+                        out))
+                     (t
+                      (subseq (sql-to-text v) start0 end0)))))
+               (let* ((s (sql-to-text v))
+                      (n (length s))
+                      (st (sql-to-integer start))
+                      (idx (if (>= st 1) (1- st) (max 0 (+ n st)))))
+                 (if (and len (not (sql-null-p len)))
+                     (let ((l (max 0 (sql-to-integer len))))
+                       (if (>= idx n) "" (subseq s idx (min n (+ idx l)))))
+                     (if (>= idx n) "" (subseq s idx))))))))
     ((string= name "instr")
      (let ((a (first args)) (b (second args)))
        (if (or (sql-null-p a) (sql-null-p b))
@@ -2399,7 +2722,7 @@ evaluated, so IIF(1,'a',no_such_col) does not resolve the untaken column."
     (unless (= (length args) 3)
       (wrong-arg-count "iif"))
     (let ((c (eval-expr (first args) ec)))
-      (if (sql-truthy-p c)
+      (if (%pg-eval-truthy-p c (first args) ec)
           (eval-expr (second args) ec)
           (eval-expr (third args) ec)))))
 
@@ -4057,13 +4380,14 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
          ((string= fn "__asql_pg_array_lit") '(:disallowed "array"))
          ((member fn '("json" "json_object" "json_build_object" "json_build_array"
                        "to_json" "array_to_json" "row_to_json" "json_strip_nulls"
-                       "json_extract_path")
+                       "json_extract_path" "json_agg" "json_object_agg")
                   :test #'string=)
           :json)
          ((member fn '("jsonb" "jsonb_object" "jsonb_build_object" "jsonb_build_array"
                        "to_jsonb" "jsonb_set" "jsonb_set_lax" "jsonb_insert"
                        "jsonb_strip_nulls" "jsonb_pretty" "jsonb_concat"
-                       "jsonb_delete" "jsonb_delete_path" "jsonb_extract_path")
+                       "jsonb_delete" "jsonb_delete_path" "jsonb_extract_path"
+                       "jsonb_agg" "jsonb_object_agg")
                   :test #'string=)
           :jsonb)
          ((member fn '("json_extract_path_text" "jsonb_extract_path_text"
@@ -4592,8 +4916,8 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
     ((cmp-node-p e)
      (let* ((le (cmp-node-left e))
             (re (cmp-node-right e))
-            (l (eval-expr le ec))
-            (r (eval-expr re ec))
+            (l (%pg-coerce-bool-val (eval-expr le ec) le ec))
+            (r (%pg-coerce-bool-val (eval-expr re ec) re ec))
             (al (cmp-node-laff e))
             (ar (cmp-node-raff e))
             (lv (if al (sql-apply-affinity l al) l))
@@ -4669,7 +4993,7 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
            (dolist (w (case-node-whens e)
                       (let ((el (case-node-else e)))
                         (if el (eval-expr el ec) +sql-null+)))
-             (when (sql-truthy-p (eval-expr (car w) ec))
+             (when (%pg-eval-truthy-p (eval-expr (car w) ec) (car w) ec)
                (return (eval-expr (cdr w) ec)))))))
     ((collate-expr-p e) (eval-expr (collate-expr-arg e) ec))
     ((raise-expr-p e) (eval-raise-expr e ec))
@@ -4687,20 +5011,27 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
            (resolve-column ec (col-expr-table e) name)
          (aref vals idx))))
     ((unary-expr-p e)
-     (let ((v (eval-expr (unary-expr-arg e) ec)))
+     (let* ((arg (unary-expr-arg e))
+            (v (eval-expr arg ec)))
        (case (unary-expr-op e)
          (:neg (sql-negate v))
          (:plus (if (sql-null-p v) +sql-null+ (sql-to-number v)))
-         (:not (sql-not v))
+         (:not (sql-not (%pg-coerce-bool-val v arg ec)))
          (t (error 'sql-runtime-error
                    :message (format nil "unknown unary operator ~S" (unary-expr-op e)))))))
     ((binary-expr-p e)
      (let ((op (binary-expr-op e)))
        (cond
          ((eq op :and)
-          (sql-and (eval-expr (binary-expr-left e) ec) (eval-expr (binary-expr-right e) ec)))
+          (let ((le (binary-expr-left e))
+                (re (binary-expr-right e)))
+            (sql-and (%pg-coerce-bool-val (eval-expr le ec) le ec)
+                     (%pg-coerce-bool-val (eval-expr re ec) re ec))))
          ((eq op :or)
-          (sql-or (eval-expr (binary-expr-left e) ec) (eval-expr (binary-expr-right e) ec)))
+          (let ((le (binary-expr-left e))
+                (re (binary-expr-right e)))
+            (sql-or (%pg-coerce-bool-val (eval-expr le ec) le ec)
+                    (%pg-coerce-bool-val (eval-expr re ec) re ec))))
          ((and (member op '(:eq :ne :lt :le :gt :ge))
                (or (row-expr-p (binary-expr-left e))
                    (row-expr-p (binary-expr-right e))
@@ -4805,6 +5136,8 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
                    (let* ((db (ectx-db ec))
                           (le (binary-expr-left e))
                           (re (binary-expr-right e))
+                          (l (%pg-coerce-bool-val l le ec))
+                          (r (%pg-coerce-bool-val r re ec))
                           (la (expr-affinity le db nil ec))
                           (ra (expr-affinity re db nil ec)))
                      (multiple-value-bind (al ar) (sql-comparison-affinities la ra)
@@ -4869,7 +5202,7 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
                (not (%pg-text-cast-type-p ty)))
           (%pg-cast-from-jsonb v ty))
          ((and (postgres-dialect-p) (%pg-array-type-name-p ty))
-          (multiple-value-bind (res handled) (%pg-cast-array-1d v ty)
+          (multiple-value-bind (res handled) (%pg-cast-array v ty)
             (if handled res (sql-cast v ty))))
          (t (sql-cast v ty)))))
     ((between-expr-p e)
@@ -5015,6 +5348,172 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
                                   (if (asql-index-unique idx) "UNIQUE " "")
                                   iname tname cols)))))))))
 
+(defun %pg-array-to-jnode (arr-str arr-ty)
+  "Convert a PG array literal string ARR-STR of type ARR-TY into a nested :array jnode."
+  (let* ((elem-type (%pg-array-elem-type arr-ty))
+         (u (and elem-type (string-upcase (pg-trim-ws elem-type))))
+         (body (nth-value 0 (%pg-extract-array-bounds-nd (pg-trim-ws arr-str)))))
+    (multiple-value-bind (tree dims)
+        (%pg-parse-array-tree body arr-str)
+      (when (null dims)
+        (return-from %pg-array-to-jnode (make-jnode :kind :array :items nil)))
+      (labels ((conv-leaf (el)
+                 (cond
+                   ((sql-null-p el) (make-jnode :kind :null))
+                   ((%pg-bool-type-name-p u)
+                    (make-jnode :kind (if (zerop (pg-parse-boolean el)) :false :true)))
+                   ((%pg-int-array-type-p u)
+                    (make-jnode :kind :int :val (pg-parse-integer el u)))
+                   ((%pg-numeric-array-type-p u)
+                    (make-jnode :kind :raw-num :val (%pg-format-array-numeric el u)))
+                   ((%pg-float-only-array-type-p u)
+                    (let ((fv (pg-parse-float el u)))
+                      (if (stringp fv)
+                          (make-jnode :kind :string :val fv)
+                          (make-jnode :kind :raw-num
+                                      :val (if (= fv 0.0d0) "0.0" (%pg-format-array-float fv))))))
+                   ((member u '("JSON" "JSONB") :test #'string=)
+                    (%pg-json-parse-doc el t))
+                   (t (make-jnode :kind :string :val el))))
+               (conv-node (node depth-rem)
+                 (if (= depth-rem 0)
+                     (conv-leaf node)
+                     (make-jnode :kind :array
+                                 :items (mapcar (lambda (ch) (conv-node ch (1- depth-rem)))
+                                                node)))))
+        (conv-node tree (length dims))))))
+
+(defun %pg-jsonb-expr->jnode (expr ec)
+  "Evaluate EXPR in EC and convert to a JSONB jnode using PG AST type information."
+  (let ((v (eval-expr expr ec)))
+    (cond
+      ((sql-null-p v) (make-jnode :kind :null))
+      ((%pg-bool-ast-p expr ec)
+       (let ((bv (%pg-coerce-bool-val v expr ec)))
+         (make-jnode :kind (if (sql-truthy-p bv) :true :false))))
+      ((member (%pg-json-ast-kind expr ec) '(:json :jsonb))
+       (%pg-json-parse-doc (sql-to-text v) t))
+      ((%pg-array-ast-p expr ec)
+       (%pg-array-to-jnode (sql-to-text v) (%pg-array-declared-type expr ec)))
+      ((integerp v) (make-jnode :kind :int :val v))
+      ((floatp v)
+       (if (finite-double-p v)
+           (make-jnode :kind :raw-num
+                       :val (if (= v 0.0d0) "0.0" (format-sql-float v)))
+           (error 'sql-runtime-error :code "22P02"
+                  :message "cannot convert non-finite float to jsonb")))
+      ((sql-blob-p v)
+       (make-jnode :kind :string
+                   :val (concatenate 'string "\\x" (bytes-to-hex v))))
+      ((stringp v) (make-jnode :kind :string :val v))
+      (t (make-jnode :kind :string :val (sql-to-text v))))))
+
+(defun %pg-eval-jsonb-build-array (arg-exprs ec)
+  (%pg-op-jsonb-render
+   (make-jnode :kind :array
+               :items (mapcar (lambda (a) (%pg-jsonb-expr->jnode a ec)) arg-exprs))))
+
+(defun %pg-eval-jsonb-build-object (arg-exprs ec)
+  (when (oddp (length arg-exprs))
+    (error 'sql-runtime-error :code "22023"
+           :message "argument list must have even number of elements"))
+  (let ((rev-pairs nil)
+        (cur arg-exprs)
+        (arg-idx 1))
+    (loop while cur do
+      (let ((ke (first cur))
+            (ve (second cur)))
+        (when (or (%pg-array-ast-p ke ec)
+                  (member (%pg-json-ast-kind ke ec) '(:json :jsonb))
+                  (row-expr-p ke))
+          (error 'sql-runtime-error :code "22023"
+                 :message "key value must be scalar, not array, composite, or json"))
+        (let ((kv (eval-expr ke ec))
+              (vv (%pg-jsonb-expr->jnode ve ec)))
+          (when (sql-null-p kv)
+            (error 'sql-runtime-error :code "22023"
+                   :message (format nil "argument ~D: key must not be null" arg-idx)))
+          (let ((key-str (if (%pg-bool-ast-p ke ec)
+                             (if (sql-truthy-p (%pg-coerce-bool-val kv ke ec)) "true" "false")
+                             (sql-to-text kv))))
+            (push (cons key-str vv) rev-pairs))))
+      (incf arg-idx 2)
+      (setq cur (cddr cur)))
+    (%pg-op-jsonb-render
+     (make-jnode :kind :object
+                 :items (%pg-jsonb-dedup-sort-items rev-pairs)))))
+
+(defun %pg-int8-type-name-p (ty)
+  (and (stringp ty)
+       (member (string-upcase (pg-trim-ws ty))
+               '("BIGINT" "INT8" "BIGSERIAL")
+               :test #'string=)))
+
+(defun %pg-int8-expr-p (e ec &optional val)
+  "True when PG expression E should use 64-bit integer width for to_hex/to_bin/to_oct."
+  (cond
+    ((and (integerp val) (or (< val -2147483648) (> val 2147483647))) t)
+    ((null e) nil)
+    ((lit-expr-p e)
+     (let ((lv (lit-expr-value e)))
+       (and (integerp lv) (or (< lv -2147483648) (> lv 2147483647)))))
+    ((cast-expr-p e)
+     (%pg-int8-type-name-p (cast-expr-type e)))
+    ((unary-expr-p e)
+     (and (member (unary-expr-op e) '(:neg :pos :plus :bitnot))
+          (%pg-int8-expr-p (unary-expr-arg e) ec)))
+    ((binary-expr-p e)
+     (and (member (binary-expr-op e) '(:add :sub :mul :div :mod :lshift :rshift))
+          (or (%pg-int8-expr-p (binary-expr-left e) ec)
+              (%pg-int8-expr-p (binary-expr-right e) ec))))
+    ((and ec (col-expr-p e) (ectx-db ec))
+     (multiple-value-bind (ci ok)
+         (%resolve-colinfo-scoped (ectx-db ec) (col-expr-table e) (col-expr-name e) nil ec)
+       (and ok ci (%pg-int8-type-name-p (colinfo-type ci)))))
+    ((and ec (colref-node-p e) (ectx-db ec) (ectx-frame ec))
+     (let* ((gs (rowframe-groups (ectx-frame ec)))
+            (gi (colref-node-gi e))
+            (g (if (= gi 0) (car gs) (nth gi gs))))
+       (when g
+         (let ((tbl (%cvec-owner-table (ectx-db ec) (colgroup-alias g) (colgroup-names g)))
+               (ci (colref-node-ci e)))
+           (when tbl
+             (let ((tcols (asql-table-columns tbl)))
+               (and (< ci (length tcols))
+                    (%pg-int8-type-name-p (colinfo-type (aref tcols ci))))))))))
+    ((case-expr-p e)
+     (or (some (lambda (w) (%pg-int8-expr-p (cdr w) ec)) (case-expr-whens e))
+         (and (case-expr-else e) (%pg-int8-expr-p (case-expr-else e) ec))))
+    ((subquery-expr-p e)
+     (let ((fe (%pg-subquery-first-expr (subquery-expr-query e))))
+       (and fe (%pg-int8-expr-p fe ec))))
+    ((func-expr-p e)
+     (let ((fn (string-downcase (func-expr-name e))))
+       (cond
+         ((member fn '("coalesce" "ifnull" "nullif" "greatest" "least") :test #'string=)
+          (some (lambda (a) (%pg-int8-expr-p a ec)) (func-expr-args e)))
+         ((string= fn "iif")
+          (or (%pg-int8-expr-p (second (func-expr-args e)) ec)
+              (%pg-int8-expr-p (third (func-expr-args e)) ec)))
+         (t nil))))
+    (t nil)))
+
+(defun %pg-eval-to-base (name radix arg-exprs ec)
+  (unless (= (length arg-exprs) 1)
+    (wrong-arg-count name))
+  (let* ((ae (first arg-exprs))
+         (v (eval-expr ae ec)))
+    (when (sql-null-p v)
+      (return-from %pg-eval-to-base +sql-null+))
+    (unless (integerp v)
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function ~A expects an integer argument" name)))
+    (let ((u (cond
+               ((>= v 0) v)
+               ((%pg-int8-expr-p ae ec v) (logand v #xFFFFFFFFFFFFFFFF))
+               (t (logand v #xFFFFFFFF)))))
+      (string-downcase (format nil "~VR" radix u)))))
+
 (defun eval-func (e ec)
   (let ((raw-name (string-downcase (func-expr-name e))))
     (cond
@@ -5028,7 +5527,22 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
             (string= raw-name "array")
             (= (length (func-expr-args e)) 1)
             (subquery-expr-p (first (func-expr-args e))))
-       (return-from eval-func (%pg-eval-array-subquery (first (func-expr-args e)) ec)))))
+       (return-from eval-func (%pg-eval-array-subquery (first (func-expr-args e)) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "jsonb_build_array")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-jsonb-build-array (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "jsonb_build_object")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-jsonb-build-object (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "to_hex")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-to-base "to_hex" 16 (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "to_bin")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-to-base "to_bin" 2 (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "to_oct")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-to-base "to_oct" 8 (func-expr-args e) ec)))))
   (if (func-expr-over e)
       ;; A window call is only ever evaluated from the precomputed per-row table
       ;; the window engine attaches to the projection context.  Anywhere else
@@ -5036,7 +5550,8 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
       ;; argument, ...) it is a misuse, exactly as in SQLite.
       (let ((win (ectx-win ec)))
         (unless win
-          (error 'sql-runtime-error :code "42803"
+          (error 'sql-runtime-error
+                 :code (if (postgres-dialect-p) "42P20" "42803")
                  :message (format nil "misuse of window function ~A()"
                                   (string-downcase (func-expr-name e)))))
         (multiple-value-bind (v found) (gethash e win)
@@ -5088,7 +5603,7 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
         (progn
           (dolist (w (case-expr-whens e))
             (let ((tv (eval-expr (car w) ec)))
-              (when (sql-truthy-p tv)
+              (when (%pg-eval-truthy-p tv (car w) ec)
                 (return-from eval-case (eval-expr (cdr w) ec)))))
           (if (case-expr-else e) (eval-expr (case-expr-else e) ec) +sql-null+)))))
 
@@ -7377,7 +7892,7 @@ Returns (values COLUMN-NAMES ROWS T) when handled, or NIL to fall back."
                   (setf (colgroup-values lg) lr
                         (colgroup-values rg) rr)
                   (when (or (null where)
-                            (sql-truthy-p (eval-expr where ec)))
+                            (%pg-eval-truthy-p (eval-expr where ec) where ec))
                     (dolist (a accs) (facc-update a ec))))))))
         (let* ((n (length accs))
                (vals (make-array n))
