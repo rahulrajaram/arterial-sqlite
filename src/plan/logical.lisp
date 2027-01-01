@@ -53,27 +53,39 @@
     "stddev_pop" "stddev_samp" "stddev"
     "any_value"
     "bit_and" "bit_or" "bit_xor"
-    "mode"
+    "median" "percentile" "percentile_cont" "percentile_disc"))
+
+(defparameter *pg-only-aggregate-names*
+  '("mode"
     "regr_count" "regr_sxx" "regr_syy" "regr_sxy"
     "regr_avgx" "regr_avgy"
     "regr_r2" "regr_slope" "regr_intercept"
-    "covar_pop" "covar_samp" "corr"
-    "median" "percentile" "percentile_cont" "percentile_disc"))
+    "covar_pop" "covar_samp" "corr"))
 
 (defun aggregate-name-p (name)
   (and (stringp name)
-       (member (string-downcase name) *aggregate-names* :test #'string=)
+       (let ((nm (string-downcase name)))
+         (or (member nm *aggregate-names* :test #'string=)
+             (and (asql.exec::postgres-dialect-p)
+                  (member nm *pg-only-aggregate-names* :test #'string=))))
        t))
 
 (defun collect-aggregates (exprs)
   "All aggregate calls found in EXPRS (in order, de-duplicated)."
-  (let ((found nil))
+  (let ((found nil)
+        (pg-p (asql.exec::postgres-dialect-p)))
     (dolist (e exprs)
       (when e
         (walk-expr (lambda (x)
                      (when (and (func-expr-p x)
                                 (null (func-expr-over x))
                                 (aggregate-name-p (func-expr-name x)))
+                       (when pg-p
+                         (let ((nm (string-downcase (func-expr-name x))))
+                           (when (member nm '("mode" "percentile_cont" "percentile_disc")
+                                         :test #'string=)
+                             (error 'sql-runtime-error :code "42809"
+                                    :message (format nil "WITHIN GROUP is required for ordered-set aggregate ~A" nm)))))
                        (push x found)))
                    e)))
     (remove-duplicates (nreverse found) :test #'equalp)))

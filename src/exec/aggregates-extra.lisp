@@ -528,15 +528,12 @@ Returns (values NUM SPECIAL-KIND) where SPECIAL-KIND is :nan/:pos-inf/:neg-inf o
                                ((< d 0.0d0) :neg-inf)
                                (t :pos-inf))))))
       ((stringp v)
-       (let ((parsed (%agg-strict-parse-number-string v)))
-         (if parsed
-             (if (finite-double-p parsed)
-                 (values parsed nil)
-                 (values nil (cond ((/= parsed parsed) :nan)
-                                   ((< parsed 0.0d0) :neg-inf)
-                                   (t :pos-inf))))
-             (error 'sql-runtime-error :code "22P02"
-                    :message (format nil "invalid input syntax for type double precision: ~S" v)))))
+       (let ((parsed (pg-parse-float v "double precision")))
+         (if (finite-double-p parsed)
+             (values parsed nil)
+             (values nil (cond ((/= parsed parsed) :nan)
+                               ((< parsed 0.0d0) :neg-inf)
+                               (t :pos-inf))))))
       (t
        (error 'sql-runtime-error :code "42883"
               :message (format nil "function ~A(unknown, unknown) does not exist" fn-name))))))
@@ -555,12 +552,25 @@ Returns (values NUM SPECIAL-KIND) where SPECIAL-KIND is :nan/:pos-inf/:neg-inf o
              :message "value out of range: overflow"))))
 
 (defun %agg-pg-finish-double (v)
-  "Convert finite numeric V to double-float (22003 on overflow) and apply pg-maybe-int."
-  (pg-maybe-int (%agg-pg-to-finite-double v)))
+  "Convert finite numeric V to double-float (22003 on overflow).
+Preserves floating-point runtime type so surrounding arithmetic (e.g. avg(x)/2)
+never collapses to integer division."
+  (%agg-pg-to-finite-double v))
 
 (defun %agg-pg-binary-stats (fn-name pairs)
   "Compute PG 17.12 SQL2003 binary aggregates over (Y . X) cons pairs.
 Per SQL2003 and PostgreSQL, Y is the 1st argument and X is the 2nd argument."
+  ;; Fast counting-only path for regr_count (avoids materializing X/Y lists).
+  (when (string= fn-name "regr_count")
+    (let ((cnt 0))
+      (dolist (p pairs cnt)
+        (let ((y (car p))
+              (x (cdr p)))
+          (unless (or (sql-null-p y) (sql-null-p x))
+            ;; Still validate numeric syntax on non-NULL inputs to match PG.
+            (%agg-pg-parse-num-arg fn-name y)
+            (%agg-pg-parse-num-arg fn-name x)
+            (incf cnt))))))
   (let ((n 0)
         (xs nil)
         (ys nil)
@@ -627,7 +637,9 @@ Per SQL2003 and PostgreSQL, Y is the 1st argument and X is the 2nd argument."
                       x-zero-var (= rsxx 0)
                       y-zero-var (= rsyy 0)))))
           ;; Floating-point shifted two-pass path (handles partial special floats).
-          (let ((nf (float n 1.0d0)))
+          (let ((nf (float n 1.0d0))
+                (saved-mean-dx 0.0d0)
+                (saved-mean-dy 0.0d0))
             (handler-case
                 (progn
                   (when (null x-special)
@@ -641,7 +653,8 @@ Per SQL2003 and PostgreSQL, Y is the 1st argument and X is the 2nd argument."
                                :message "value out of range: overflow"))
                       (let ((mean-dx (/ sum-dx nf))
                             (acc-xx 0.0d0))
-                        (setq avgx (+ x0 mean-dx))
+                        (setq saved-mean-dx mean-dx
+                              avgx (+ x0 mean-dx))
                         (unless (finite-double-p avgx)
                           (error 'sql-runtime-error :code "22003"
                                  :message "value out of range: overflow"))
@@ -667,7 +680,8 @@ Per SQL2003 and PostgreSQL, Y is the 1st argument and X is the 2nd argument."
                                :message "value out of range: overflow"))
                       (let ((mean-dy (/ sum-dy nf))
                             (acc-yy 0.0d0))
-                        (setq avgy (+ y0 mean-dy))
+                        (setq saved-mean-dy mean-dy
+                              avgy (+ y0 mean-dy))
                         (unless (finite-double-p avgy)
                           (error 'sql-runtime-error :code "22003"
                                  :message "value out of range: overflow"))
@@ -687,8 +701,10 @@ Per SQL2003 and PostgreSQL, Y is the 1st argument and X is the 2nd argument."
                         (setq sxy 0.0d0)
                         (let* ((x0 (first xs))
                                (y0 (first ys))
-                               (mean-dx (- avgx x0))
-                               (mean-dy (- avgy y0))
+                               ;; Reuse the exact shifted means from the X/Y passes so
+                               ;; covariance and variances share the exact same center.
+                               (mean-dx saved-mean-dx)
+                               (mean-dy saved-mean-dy)
                                (acc-xy 0.0d0))
                           (do ((px xs (cdr px))
                                (py ys (cdr py)))
@@ -704,63 +720,58 @@ Per SQL2003 and PostgreSQL, Y is the 1st argument and X is the 2nd argument."
               (arithmetic-error ()
                 (error 'sql-runtime-error :code "22003"
                        :message "value out of range: overflow")))))
-      (cond
-        ((string= fn-name "regr_avgx")
-         (if x-special
-             (pg-special-float-string x-special)
-             (%agg-pg-finish-double avgx)))
-        ((string= fn-name "regr_avgy")
-         (if y-special
-             (pg-special-float-string y-special)
-             (%agg-pg-finish-double avgy)))
-        ((string= fn-name "regr_sxx")
-         (if x-special "NaN" (%agg-pg-finish-double sxx)))
-        ((string= fn-name "regr_syy")
-         (if y-special "NaN" (%agg-pg-finish-double syy)))
-        ((string= fn-name "regr_sxy")
-         (if (or x-special y-special) "NaN" (%agg-pg-finish-double sxy)))
-        ((string= fn-name "covar_pop")
-         (if (or x-special y-special)
-             "NaN"
-             (%agg-pg-finish-double (/ sxy n))))
-        ((string= fn-name "covar_samp")
-         (if (or x-special y-special)
-             "NaN"
-             (%agg-pg-finish-double (/ sxy (1- n)))))
-        ((string= fn-name "regr_slope")
-         (cond
-           ((and (null x-special) x-zero-var) +sql-null+)
-           ((or x-special y-special) "NaN")
-           (t (%agg-pg-finish-double (/ sxy sxx)))))
-        ((string= fn-name "regr_intercept")
-         (cond
-           ((and (null x-special) x-zero-var) +sql-null+)
-           ((or x-special y-special) "NaN")
-           (t (%agg-pg-finish-double (- avgy (* (/ sxy sxx) avgx))))))
-        ((string= fn-name "regr_r2")
-         (cond
-           ;; Match PG 17.12 check order: Sxx == 0 -> NULL, then Syy == 0 -> 1.0,
-           ;; then NaN/Inf propagation.
-           ((and (null x-special) x-zero-var) +sql-null+)
-           ((and (null y-special) y-zero-var) (pg-maybe-int 1.0d0))
-           ((or x-special y-special) "NaN")
-           (t
-            (if (and (rationalp sxx) (rationalp syy) (rationalp sxy))
-                (%agg-pg-finish-double (/ (* sxy sxy) (* sxx syy)))
-                (%agg-pg-finish-double
-                 (handler-case
-                     (* (/ sxy sxx) (/ sxy syy))
-                   (arithmetic-error ()
-                     (error 'sql-runtime-error :code "22003"
-                            :message "value out of range: overflow"))))))))
-        ((string= fn-name "corr")
-         (cond
-           ((or (and (null x-special) x-zero-var)
-                (and (null y-special) y-zero-var))
-            +sql-null+)
-           ((or x-special y-special) "NaN")
-           (t
-            (handler-case
+      (handler-case
+          (cond
+            ((string= fn-name "regr_avgx")
+             (if x-special
+                 (pg-special-float-string x-special)
+                 (%agg-pg-finish-double avgx)))
+            ((string= fn-name "regr_avgy")
+             (if y-special
+                 (pg-special-float-string y-special)
+                 (%agg-pg-finish-double avgy)))
+            ((string= fn-name "regr_sxx")
+             (if x-special "NaN" (%agg-pg-finish-double sxx)))
+            ((string= fn-name "regr_syy")
+             (if y-special "NaN" (%agg-pg-finish-double syy)))
+            ((string= fn-name "regr_sxy")
+             (if (or x-special y-special) "NaN" (%agg-pg-finish-double sxy)))
+            ((string= fn-name "covar_pop")
+             (if (or x-special y-special)
+                 "NaN"
+                 (%agg-pg-finish-double (/ sxy n))))
+            ((string= fn-name "covar_samp")
+             (if (or x-special y-special)
+                 "NaN"
+                 (%agg-pg-finish-double (/ sxy (1- n)))))
+            ((string= fn-name "regr_slope")
+             (cond
+               ((and (null x-special) x-zero-var) +sql-null+)
+               ((or x-special y-special) "NaN")
+               (t (%agg-pg-finish-double (/ sxy sxx)))))
+            ((string= fn-name "regr_intercept")
+             (cond
+               ((and (null x-special) x-zero-var) +sql-null+)
+               ((or x-special y-special) "NaN")
+               (t (%agg-pg-finish-double (- avgy (* (/ sxy sxx) avgx))))))
+            ((string= fn-name "regr_r2")
+             (cond
+               ;; Match PG 17.12 check order: Sxx == 0 -> NULL, then Syy == 0 -> 1.0,
+               ;; then NaN/Inf propagation.
+               ((and (null x-special) x-zero-var) +sql-null+)
+               ((and (null y-special) y-zero-var) 1.0d0)
+               ((or x-special y-special) "NaN")
+               (t
+                (if (and (rationalp sxx) (rationalp syy) (rationalp sxy))
+                    (%agg-pg-finish-double (/ (* sxy sxy) (* sxx syy)))
+                    (%agg-pg-finish-double (* (/ sxy sxx) (/ sxy syy)))))))
+            ((string= fn-name "corr")
+             (cond
+               ((or (and (null x-special) x-zero-var)
+                    (and (null y-special) y-zero-var))
+                +sql-null+)
+               ((or x-special y-special) "NaN")
+               (t
                 (let* ((dxx (%agg-pg-to-finite-double sxx))
                        (dyy (%agg-pg-to-finite-double syy))
                        (dxy (%agg-pg-to-finite-double sxy))
@@ -768,14 +779,14 @@ Per SQL2003 and PostgreSQL, Y is the 1st argument and X is the 2nd argument."
                        (denom (if (and prod (finite-double-p prod) (> prod 0.0d0))
                                   (sqrt prod)
                                   (* (sqrt dxx) (sqrt dyy)))))
-                  (%agg-pg-finish-double (/ dxy denom)))
-              (sql-runtime-error (e) (error e))
-              (arithmetic-error ()
-                (error 'sql-runtime-error :code "22003"
-                       :message "value out of range: overflow"))))))
-        (t
-         (error 'sql-runtime-error
-                :message (format nil "no such aggregate function: ~A" fn-name)))))))
+                  (%agg-pg-finish-double (/ dxy denom))))))
+            (t
+             (error 'sql-runtime-error
+                    :message (format nil "no such aggregate function: ~A" fn-name))))
+        (sql-runtime-error (e) (error e))
+        (arithmetic-error ()
+          (error 'sql-runtime-error :code "22003"
+                 :message "value out of range: overflow"))))))
 
 ;;; --- Public dispatchers ----------------------------------------------------
 

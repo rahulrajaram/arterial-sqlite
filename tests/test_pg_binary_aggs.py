@@ -346,6 +346,44 @@ class TestPgBinaryAggs(unittest.TestCase):
             "1\t3\n2\t1.5",
         )
 
+        # Astra P1 #1: shifted means must be reused in sxy so corr/r2/slope stay 1 (not 2/4/2).
+        self._assert_pg(
+            "WITH t(x) AS (VALUES (9007199254740992::float8), (9007199254740994::float8)) "
+            "SELECT corr(x, x), regr_r2(x, x), regr_slope(x, x) FROM t;",
+            "1\t1\t1",
+        )
+        # Astra P1 #2: avg() and regr_avgx() stay float inside surrounding arithmetic & subqueries.
+        self._assert_pg(
+            "SELECT avg(x) / 2 FROM (VALUES (1::float8)) AS t(x);",
+            "0.5",
+        )
+        self._assert_pg(
+            "SELECT regr_avgx(y, x) / 2 FROM (VALUES (4, 1)) AS t(y, x);",
+            "0.5",
+        )
+        self._assert_pg(
+            "SELECT a / 2 FROM (SELECT avg(x) AS a FROM (VALUES (1::float8)) AS t(x)) s;",
+            "0.5",
+        )
+        # Astra P1 #4: WITHIN GROUP validation fires at analysis time even on 0 groups.
+        self._assert_pg_err(
+            "CREATE TABLE empty_os (k INT, v INT); "
+            "SELECT k, mode(v) FROM empty_os WHERE false GROUP BY k;",
+            "42809",
+            "WITHIN GROUP is required for ordered-set aggregate mode",
+        )
+        self._assert_pg_err(
+            "CREATE TABLE empty_os2 (k INT, v FLOAT); "
+            "SELECT k, percentile_cont(0.5, v) FROM empty_os2 WHERE false GROUP BY k;",
+            "42809",
+            "WITHIN GROUP is required for ordered-set aggregate percentile_cont",
+        )
+        # Astra P1 #6: final regression slope/intercept overflow raises 22003 (not CL error).
+        self._assert_pg_err(
+            "SELECT regr_slope(y, x) FROM (VALUES (0.0::float8, 1.0::float8), (1e308::float8, 1.0::float8 + 1e-15::float8)) t(y, x);",
+            "22003",
+        )
+
     def test_sqlite_dialect_preserved(self) -> None:
         for fn in BINARY_AGGS:
             self._assert_sqlite_err(f"CREATE TABLE sq (y REAL, x REAL); INSERT INTO sq VALUES (1, 2); SELECT {fn}(y, x) FROM sq;")

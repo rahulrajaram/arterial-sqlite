@@ -582,7 +582,7 @@ Falls back to CL REM if either operand is non-finite or unparseable."
 
 (defun sql-float-arith (op x y)
   "Perform floating-point OP (:add :sub :mul :div) on double-floats X and Y.
-In PG mode, map floating-point overflow / non-finite results to SQLSTATE 22003."
+In PG mode, map floating-point overflow, underflow, and non-finite results to SQLSTATE 22003."
   (if (postgres-dialect-p)
       (handler-case
           (let ((res (case op
@@ -590,11 +590,25 @@ In PG mode, map floating-point overflow / non-finite results to SQLSTATE 22003."
                        (:sub (- x y))
                        (:mul (* x y))
                        (:div (/ x y)))))
-            (when (or (/= res res) (/= (- res res) 0.0d0))
+            (when (not (finite-double-p res))
               (error 'sql-runtime-error :code "22003"
                      :message "value out of range: overflow"))
+            (when (and (= res 0.0d0)
+                       (or (eq op :mul) (eq op :div))
+                       (/= x 0.0d0)
+                       (/= y 0.0d0)
+                       (finite-double-p x)
+                       (finite-double-p y))
+              (error 'sql-runtime-error :code "22003"
+                     :message "value out of range: underflow"))
             res)
         (floating-point-overflow ()
+          (error 'sql-runtime-error :code "22003"
+                 :message "value out of range: overflow"))
+        (floating-point-underflow ()
+          (error 'sql-runtime-error :code "22003"
+                 :message "value out of range: underflow"))
+        (floating-point-invalid-operation ()
           (error 'sql-runtime-error :code "22003"
                  :message "value out of range: overflow")))
       (case op
@@ -941,12 +955,15 @@ Raises sql-runtime-error 22P02 on invalid syntax and 22003 on overflow/underflow
     (let ((*read-default-float-format* 'double-float))
       (handler-case
           (let ((val (float (read-from-string trimmed) 1.0d0)))
-            (when (or (/= val val)
-                      (/= (- val val) 0.0d0)
+            (when (or (not (finite-double-p val))
                       (and (= val 0.0d0) (pg-float-text-nonzero-p trimmed)))
               (error 'sql-runtime-error :code "22003"
                      :message (format nil "\"~A\" is out of range for type ~A" s type-name)))
-            val)
+            (if (and (= val 0.0d0)
+                     (> (length trimmed) 0)
+                     (char= (char trimmed 0) #\-))
+                -0.0d0
+                val))
         (error ()
           (error 'sql-runtime-error :code "22003"
                  :message (format nil "\"~A\" is out of range for type ~A" s type-name)))))))

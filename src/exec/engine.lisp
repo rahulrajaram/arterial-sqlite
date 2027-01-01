@@ -4518,6 +4518,34 @@ on duplicate PK so EXEC-STATEMENT-1 resets LAST_CHANGES and signals 23505)."
       (svref *select-small-tags* n)
       (format nil "SELECT ~D" n)))
 
+(defparameter *pg-top-level-float-agg-names*
+  '("avg"
+    "regr_avgx" "regr_avgy" "regr_sxx" "regr_syy" "regr_sxy"
+    "regr_r2" "regr_slope" "regr_intercept"
+    "covar_pop" "covar_samp" "corr"))
+
+(defun %pg-top-level-float-agg-mask (stmt ncols)
+  "Return a boolean vector marking columns whose SELECT item is a direct
+un-windowed PG float-returning aggregate, or NIL if none apply."
+  (when (postgres-dialect-p)
+    (loop while (stmt-with-p stmt) do
+      (setq stmt (stmt-with-query stmt)))
+    (when (stmt-select-p stmt)
+      (let ((items (stmt-select-columns stmt)))
+        (when (= (length items) ncols)
+          (let ((mask nil)
+                (idx 0))
+            (dolist (it items mask)
+              (let ((e (select-item-expr it)))
+                (when (and (func-expr-p e)
+                           (null (func-expr-over e))
+                           (member (string-downcase (func-expr-name e))
+                                   *pg-top-level-float-agg-names*
+                                   :test #'string=))
+                  (unless mask (setq mask (make-array ncols :initial-element nil)))
+                  (setf (aref mask idx) t)))
+              (incf idx))))))))
+
 (defun %exec-select-fast (db stmt params)
   "Direct SELECT fast path when no ATTACHed databases are active.
 Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
@@ -4530,9 +4558,17 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                   ((vectorp params) params)
                   (t (coerce params 'vector)))))
     (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
-      (let ((ncols (length cols))
-            (rlist nil)
-            (nrows 0))
+      (let* ((ncols (length cols))
+             (norm-mask (%pg-top-level-float-agg-mask stmt ncols))
+             (rlist nil)
+             (nrows 0))
+        (when norm-mask
+          (dolist (r rows)
+            (dotimes (i ncols)
+              (when (aref norm-mask i)
+                (let ((v (aref r i)))
+                  (when (floatp v)
+                    (setf (aref r i) (pg-maybe-int v))))))))
         (cond
           ((= ncols 2)
            (dolist (r rows)

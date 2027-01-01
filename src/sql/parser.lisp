@@ -1810,7 +1810,9 @@ the whole query."
        (setf (stmt-select-order-by left) order-by
              (stmt-select-limit left) limit
              (stmt-select-offset left) offset)
-       (when (and order-by (or (stmt-select-windows left) saw-ob-win-ref))
+       (when (and (postgres-dialect-p)
+                  order-by
+                  (or (stmt-select-windows left) saw-ob-win-ref))
          (resolve-window-refs-in-order-by order-by (stmt-select-windows left)))
        left))))
 

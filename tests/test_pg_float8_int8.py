@@ -195,6 +195,8 @@ class TestPgFloat8Int8(unittest.TestCase):
     (format t "F4=~D~%" (round f4)))
   (let ((z (pg-text-param->value "0e-400" +oid-float8+)))
     (format t "Z=~S~%" (= z 0.0d0)))
+  (let ((nz (pg-text-param->value "-0" +oid-float8+)))
+    (format t "NZ_SIGN=~D~%" (logand (ash (asql.util:double-to-u64-bits nz) -63) 1)))
   (format t "NAN=~A~%" (pg-text-param->value "  nan  " +oid-float8+)))
 """
         res = run_lisp(code)
@@ -209,7 +211,12 @@ class TestPgFloat8Int8(unittest.TestCase):
         self.assertIn("OK_ERR \"1e-50\" 700 22003", lines)
         self.assertIn("F4=36854775808", lines)
         self.assertIn("Z=T", lines)
+        self.assertIn("NZ_SIGN=1", lines)
         self.assertIn("NAN=NaN", lines)
+
+    def test_float8_arithmetic_underflow_22003(self) -> None:
+        self._assert_pg_err("SELECT '1e-300'::float8 * '1e-300'::float8;", "22003", "underflow")
+        self._assert_pg_err("SELECT '1e-300'::float8 / '1e300'::float8;", "22003", "underflow")
 
     # 8. SQLite dialect preservation
     def test_sqlite_dialect_preserved(self) -> None:
