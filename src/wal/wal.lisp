@@ -697,7 +697,7 @@ read-mark is active so pinned snapshot frames are never destroyed."
       (incf (wal-pos w) total)
       (setf (wal-size w) (max (wal-size w) (wal-pos w)))
       (incf (wal-unsynced w) total)
-      (%wal-record-txid w tx-id)
+      (%wal-record-txid w tx-id rtype)
       (setf (wal-lsn w) (1+ lsn))
       lsn)))
 
@@ -866,7 +866,7 @@ calling WAL-APPEND for each record."
                        crcb 0 +wal-crc-size+))
                     (incf off (+ +wal-header-size+ plen +wal-crc-size+))))
               (incf lsn)
-              (%wal-record-txid w tx-id)))
+              (%wal-record-txid w tx-id rtype)))
           (when (> need-end (wal-size w))
             (%wal-ensure-prealloc w need-end))
           (%wal-pwrite-foreign-all (asql.storage::os-file-fd f) ptr pos total-bytes)
@@ -894,7 +894,7 @@ calling WAL-APPEND for each record."
               (u32le-set buf crc-off (logand (logxor c #xffffffff) #xffffffff)))
             (incf off (+ +wal-header-size+ plen +wal-crc-size+))
             (incf lsn)
-            (%wal-record-txid w tx-id)))
+            (%wal-record-txid w tx-id rtype)))
         (wal-write-file f buf (wal-pos w) total-bytes)
         (incf (wal-pos w) total-bytes)
         (setf (wal-size w) (max (wal-size w) (wal-pos w)))
@@ -961,7 +961,7 @@ uncommitted transactions in reverse LSN order.  Returns the number of
 committed transactions replayed."
   (when w
     (dolist (r (wal-records w))
-      (%wal-record-txid w (walrec-txid r))))
+      (%wal-record-txid w (walrec-txid r) (walrec-rtype r))))
   (let* ((recs (wal-records-after-checkpoint (and w (wal-records w))))
          (committed (make-hash-table :test 'eql))
          (images (make-hash-table :test 'eql))

@@ -743,7 +743,7 @@ ESC is NIL or a character."
                            (digit-char-p (char s 0))
                            (or (position #\- s) (position #\: s)))))
              (unless ok
-               (error 'sql-runtime-error :code "22P02"
+               (error 'sql-runtime-error :code "22007"
                       :message (format nil "invalid input syntax for type ~A: \"~A\"" ty s)))
              s))
           ((member ty '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER")
