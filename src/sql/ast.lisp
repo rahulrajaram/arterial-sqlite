@@ -74,7 +74,13 @@
 ;; SCHEMA is NIL for an unqualified table reference, or the lower-case schema
 ;; name of a "schema.table" reference (e.g. "pg_catalog").
 (defstruct table-ref name alias schema)
-(defstruct subquery-ref query alias)
+(defstruct subquery-ref query alias (lateral nil))
+;; Table-valued function reference in FROM:
+;;   [LATERAL] [schema.]name(args...) [WITH ORDINALITY] [AS] [alias [(col1 [type1], ...)]]
+(defstruct tvf-ref name args schema alias col-aliases
+  (col-types nil)
+  (ordinality nil)
+  (lateral nil))
 ;; TYPE is :inner, :left, :right, :full or :cross.  A join carries either an ON
 ;; expression (ON) or, for `JOIN ... USING (c1, c2)', the list of USING column
 ;; names (USING); the two are mutually exclusive.  NATURAL marks a
@@ -133,6 +139,15 @@
 
 ;; ALTER TABLE tbl ADD [COLUMN] <col-def>
 (defstruct stmt-alter-add table col)
+
+;; ALTER TABLE [ONLY] tbl ADD [CONSTRAINT cname] (PRIMARY KEY | UNIQUE | CHECK | FOREIGN KEY) ...
+;; KIND is :primary-key, :unique, :check, or :foreign-key.
+(defstruct stmt-alter-add-constraint
+  table cname kind columns fk-def check-expr
+  (not-valid nil)
+  (deferrable nil)
+  (initially-deferred nil)
+  (nulls-not-distinct nil))
 
 ;; INSERT INTO tbl [(cols)] VALUES (...) | SELECT ...
 ;;
@@ -241,7 +256,7 @@
 ;; WITH name1 AS (...), name2 AS (...) <query>
 (defstruct stmt-with ctes query)
 
-(defstruct stmt-drop-table name if-exists)
+(defstruct stmt-drop-table name if-exists (extra-names nil) (cascade nil))
 
 (defstruct stmt-create-index name table columns unique if-not-exists
   ;; partial index predicate: AST and verbatim source text (persisted)
@@ -286,7 +301,21 @@
             quantified-expr-op quantified-expr-quantifier
             quantified-expr-left quantified-expr-query
             stmt-analyze make-stmt-analyze stmt-analyze-p
-            stmt-analyze-schema stmt-analyze-name)
+            stmt-analyze-schema stmt-analyze-name
+            subquery-ref-lateral
+            tvf-ref make-tvf-ref tvf-ref-p
+            tvf-ref-name tvf-ref-args tvf-ref-schema tvf-ref-alias
+            tvf-ref-col-aliases tvf-ref-col-types
+            tvf-ref-ordinality tvf-ref-lateral
+            stmt-alter-add-constraint make-stmt-alter-add-constraint
+            stmt-alter-add-constraint-p
+            stmt-alter-add-constraint-table stmt-alter-add-constraint-cname
+            stmt-alter-add-constraint-kind stmt-alter-add-constraint-columns
+            stmt-alter-add-constraint-fk-def stmt-alter-add-constraint-check-expr
+            stmt-alter-add-constraint-not-valid stmt-alter-add-constraint-deferrable
+            stmt-alter-add-constraint-initially-deferred
+            stmt-alter-add-constraint-nulls-not-distinct
+            stmt-drop-table-extra-names stmt-drop-table-cascade)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -339,6 +368,7 @@
 (defun stmt-node-p (x)
   "True when X is any statement AST node."
   (or (stmt-select-p x) (stmt-setop-p x) (stmt-with-p x) (stmt-alter-add-p x)
+      (stmt-alter-add-constraint-p x)
       (stmt-alter-drop-column-p x) (stmt-pragma-p x) (stmt-values-p x)
       (stmt-insert-p x) (stmt-update-p x) (stmt-delete-p x)
       (stmt-create-table-p x) (stmt-create-table-as-p x)
