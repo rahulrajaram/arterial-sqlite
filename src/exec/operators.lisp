@@ -526,6 +526,32 @@ NULL, BLOB and non-finite floats yield NIL."
                   "compiled by Arterial Common Lisp"))
     ((string= name "current_schema")
      "public")
+    ((string= name "current_database")
+     "arterial")
+    ((string= name "pg_backend_pid")
+     1)
+    ((string= name "pg_is_in_recovery")
+     0)
+    ((string= name "pg_table_is_visible")
+     (let ((v (first args)))
+       (if (sql-null-p v) +sql-null+ 1)))
+    ((string= name "format_type")
+     (let ((v (first args)))
+       (if (sql-null-p v)
+           +sql-null+
+           (let* ((oid (sql-to-integer v))
+                  (entry (assoc oid *pg-type-catalog*)))
+             (if entry
+                 (pg-format-type-name (second entry))
+                 "???")))))
+    ((string= name "pg_get_userbyid")
+     (let ((v (first args)))
+       (if (sql-null-p v)
+           +sql-null+
+           (let ((oid (sql-to-integer v)))
+             (if (= oid 10)
+                 "postgres"
+                 (format nil "unknown (OID=~D)" oid))))))
     ((string= name "typeof")
      (let ((v (first args)))
        (cond ((sql-null-p v) "null")
@@ -2481,70 +2507,332 @@ column order; an empty list means the join degenerates to a cross join."
                    (rsource-column-name-list l))))
 
 ;;;; ---------------------------------------------------------------------------
-;;;; pg_catalog: minimal PostgreSQL introspection tables
+;;;; pg_catalog & information_schema: PostgreSQL introspection virtual tables
 ;;;; ---------------------------------------------------------------------------
 ;;;
 ;;; These are virtual tables: they exist only for reads, are derived from the
-;;; live catalog on every query (so newly created tables and indexes show up
-;;; immediately) and are addressed either as `pg_catalog.NAME' or unqualified.
+;;; live catalog on every query (so newly created tables, views and indexes show
+;;; up immediately). `pg_catalog' tables are addressed either as
+;;; `pg_catalog.NAME' or unqualified; `information_schema' tables require the
+;;; `information_schema.' schema qualifier.
 
 (defparameter *pg-type-catalog*
-  '((16 "bool") (17 "bytea") (20 "int8") (21 "int2") (23 "int4")
-    (25 "text") (700 "float8") (701 "float4") (705 "unknown")
-    (1043 "varchar") (1082 "date") (1083 "time") (1114 "timestamp")
-    (1184 "timestamptz") (1700 "numeric"))
-  "pg_catalog.pg_type contents as (oid typname) pairs.")
+  ;; (oid typname typnamespace typtype typbasetype typcategory typlen typbyval typelem typarray)
+  '((16   "bool"        11 "b" 0 "B"  1 1 0 1000)
+    (17   "bytea"       11 "b" 0 "U" -1 0 0 1001)
+    (20   "int8"        11 "b" 0 "N"  8 1 0 1016)
+    (21   "int2"        11 "b" 0 "N"  2 1 0 1005)
+    (23   "int4"        11 "b" 0 "N"  4 1 0 1007)
+    (25   "text"        11 "b" 0 "S" -1 0 0 1009)
+    (700  "float8"      11 "b" 0 "N"  8 1 0 1022)
+    (701  "float4"      11 "b" 0 "N"  4 1 0 1021)
+    (705  "unknown"     11 "p" 0 "X" -2 0 0    0)
+    (1043 "varchar"     11 "b" 0 "S" -1 0 0 1015)
+    (1082 "date"        11 "b" 0 "D"  4 1 0 1182)
+    (1083 "time"        11 "b" 0 "D"  8 1 0 1183)
+    (1114 "timestamp"   11 "b" 0 "D"  8 1 0 1115)
+    (1184 "timestamptz" 11 "b" 0 "D"  8 1 0 1185)
+    (1700 "numeric"     11 "b" 0 "N" -1 0 0 1231))
+  "pg_catalog.pg_type rows as (oid typname typnamespace typtype typbasetype
+typcategory typlen typbyval typelem typarray).")
 
 (defparameter *pg-namespace-catalog*
-  '((11 "pg_catalog") (2200 "public"))
+  '((11 "pg_catalog") (2200 "public") (13441 "information_schema"))
   "pg_catalog.pg_namespace contents as (oid nspname) pairs.")
 
+(defparameter *pg-default-settings*
+  '(("DateStyle" "ISO, MDY")
+    ("TimeZone" "UTC")
+    ("client_encoding" "UTF8")
+    ("is_superuser" "on")
+    ("max_connections" "100")
+    ("search_path" "public")
+    ("server_encoding" "UTF8")
+    ("server_version" "15.0")
+    ("server_version_num" "150000")
+    ("standard_conforming_strings" "on"))
+  "Baseline pg_catalog.pg_settings (name setting) pairs.")
+
 (defparameter *pg-catalog-table-names*
-  '("pg_class" "pg_namespace" "pg_type")
+  '("pg_class" "pg_namespace" "pg_type"
+    "pg_attribute" "pg_database" "pg_settings"
+    "pg_roles" "pg_user"
+    "pg_tables" "pg_views" "pg_indexes")
   "Virtual tables this build serves under the pg_catalog schema.")
+
+(defparameter *information-schema-table-names*
+  '("schemata" "tables" "columns" "views")
+  "Virtual tables this build serves under the information_schema schema.")
 
 (defun pg-catalog-name-p (name)
   (and (stringp name)
-       (member name *pg-catalog-table-names* :test #'string=)
+       (member (string-downcase name) *pg-catalog-table-names* :test #'string=)
        t))
 
 (defun pg-catalog-ref-p (schema name)
   "True when (SCHEMA . NAME) addresses a virtual pg_catalog table."
   (and (pg-catalog-name-p name)
-       (or (null schema) (string= schema "pg_catalog"))
+       (or (null schema) (string-equal schema "pg_catalog"))
+       t))
+
+(defun information-schema-name-p (name)
+  (and (stringp name)
+       (member (string-downcase name) *information-schema-table-names* :test #'string=)
+       t))
+
+(defun information-schema-ref-p (schema name)
+  "True when (SCHEMA . NAME) addresses a virtual information_schema table."
+  (and (stringp schema)
+       (string-equal schema "information_schema")
+       (information-schema-name-p name)
        t))
 
 (defun pg-real-schema-name-p (schema)
   "True when SCHEMA may name a user table (unqualified or the public schema)."
   (or (null schema) (string= schema "public")))
 
+(defun pg-class-oid (relkind name)
+  "Stable deterministic OID in [16384, 2147483647] derived from RELKIND and NAME.
+Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
+  (let ((key (concatenate 'string relkind ":" name))
+        (h 2166136261))
+    (dotimes (i (length key))
+      (setf h (logand #xffffffff (logxor h (char-code (char key i)))))
+      (setf h (logand #xffffffff (* h 16777619))))
+    (+ 16384 (mod h (- 2147483647 16384)))))
+
+(defun pg-format-type-name (typname)
+  "Format a pg_type.typname the way PostgreSQL's format_type(oid, -1) does."
+  (cond ((string= typname "bool") "boolean")
+        ((string= typname "int2") "smallint")
+        ((string= typname "int4") "integer")
+        ((string= typname "int8") "bigint")
+        ((string= typname "float4") "real")
+        ((string= typname "float8") "double precision")
+        ((string= typname "varchar") "character varying")
+        ((string= typname "timestamptz") "timestamp with time zone")
+        ((string= typname "timestamp") "timestamp without time zone")
+        (t typname)))
+
+(defun pg-type-oid-for-declared-type (type-name)
+  "Map a column's declared SQL type string to a pg_type OID."
+  (if (or (null type-name) (= (length type-name) 0))
+      25
+      (let* ((lc (string-downcase (string-trim '(#\Space #\Tab) type-name)))
+             (paren (position #\( lc))
+             (base (if paren (string-trim '(#\Space #\Tab) (subseq lc 0 paren)) lc)))
+        (cond ((or (string= base "bool") (string= base "boolean")) 16)
+              ((or (string= base "blob") (string= base "bytea")) 17)
+              ((or (string= base "bigint") (string= base "int8")) 20)
+              ((or (string= base "smallint") (string= base "int2")) 21)
+              ((or (string= base "int") (string= base "integer")
+                   (string= base "int4") (string= base "serial")) 23)
+              ((or (string= base "text") (string= base "clob")) 25)
+              ((or (string= base "double") (string= base "double precision")
+                   (string= base "float8") (string= base "real")
+                   (string= base "float")) 700)
+              ((string= base "float4") 701)
+              ((or (string= base "varchar") (string= base "character varying")
+                   (string= base "char") (string= base "character")) 1043)
+              ((string= base "date") 1082)
+              ((string= base "time") 1083)
+              ((or (string= base "timestamp") (string= base "datetime")) 1114)
+              ((or (string= base "timestamptz")
+                   (string= base "timestamp with time zone")) 1184)
+              ((or (string= base "numeric") (string= base "decimal")) 1700)
+              (t 25)))))
+
+(defun pg-info-schema-type-name (type-name)
+  "Format a column's declared SQL type for information_schema.columns.data_type."
+  (let* ((oid (pg-type-oid-for-declared-type type-name))
+         (entry (assoc oid *pg-type-catalog*)))
+    (if entry (pg-format-type-name (second entry)) "text")))
+
+(defun pg-sorted-table-names (db)
+  (let ((names nil))
+    (maphash (lambda (k v) (declare (ignore v)) (push k names)) (asql-db-tables db))
+    (sort names #'string<)))
+
+(defun pg-sorted-index-names (db)
+  (let ((names nil))
+    (maphash (lambda (k v) (declare (ignore v)) (push k names)) (asql-db-indexes db))
+    (sort names #'string<)))
+
+(defun pg-sorted-view-names (db)
+  (let ((names nil))
+    (maphash (lambda (k v) (declare (ignore v)) (push k names)) (db-main-views db))
+    (sort names #'string<)))
+
+(defun pg-table-has-index-p (db tname)
+  (let ((found nil))
+    (maphash (lambda (k idx)
+               (declare (ignore k))
+               (when (string= (asql-index-table idx) tname)
+                 (setq found t)))
+             (asql-db-indexes db))
+    found))
+
+(defun pg-table-check-count (tbl)
+  (let ((cnt (length (asql-table-checks tbl)))
+        (cols (asql-table-columns tbl)))
+    (dotimes (i (length cols) cnt)
+      (incf cnt (length (colinfo-checks (aref cols i)))))))
+
 (defun pg-class-rows (db)
-  "Dynamic pg_catalog.pg_class rows: (oid relname relkind) for tables/indexes."
-  (let ((tn nil) (in nil))
-    (maphash (lambda (k v) (declare (ignore v)) (push k tn)) (asql-db-tables db))
-    (maphash (lambda (k v) (declare (ignore v)) (push k in)) (asql-db-indexes db))
-    (setq tn (sort tn #'string<)
-          in (sort in #'string<))
-    (let ((rows nil)
-          (oid 16384))
-      (dolist (n tn) (push (vector oid n "r") rows) (incf oid))
-      (dolist (n in) (push (vector oid n "i") rows) (incf oid))
-      (nreverse rows))))
+  "Dynamic pg_catalog.pg_class rows with stable deterministic OIDs."
+  (let ((rows nil))
+    (dolist (n (pg-sorted-table-names db))
+      (let* ((tbl (gethash n (asql-db-tables db)))
+             (nrows (length (asql-table-rows tbl)))
+             (pages (max 1 (ceiling nrows 100))))
+        (push (vector (pg-class-oid "r" n) n 2200 10 "r" nrows pages "p"
+                      (if (pg-table-has-index-p db n) 1 0)
+                      (pg-table-check-count tbl))
+              rows)))
+    (dolist (n (pg-sorted-index-names db))
+      (let* ((idx (gethash n (asql-db-indexes db)))
+             (nrows (length (asql-index-entries idx))))
+        (push (vector (pg-class-oid "i" n) n 2200 10 "i" nrows 1 "p" 0 0)
+              rows)))
+    (dolist (n (pg-sorted-view-names db))
+      (push (vector (pg-class-oid "v" n) n 2200 10 "v" 0 0 "p" 0 0)
+            rows))
+    (nreverse rows)))
+
+(defun pg-attribute-rows (db)
+  "Dynamic pg_catalog.pg_attribute rows for live table columns."
+  (let ((rows nil))
+    (dolist (tname (pg-sorted-table-names db))
+      (let* ((tbl (gethash tname (asql-db-tables db)))
+             (oid (pg-class-oid "r" tname))
+             (cols (asql-table-columns tbl)))
+        (dotimes (i (length cols))
+          (let ((c (aref cols i)))
+            (push (vector oid
+                          (colinfo-name c)
+                          (pg-type-oid-for-declared-type (colinfo-type c))
+                          (1+ i)
+                          (if (or (colinfo-not-null c) (colinfo-primary-key c)) 1 0)
+                          0)
+                  rows)))))
+    (nreverse rows)))
+
+(defun pg-settings-rows (db)
+  "Dynamic pg_catalog.pg_settings rows merging defaults with live session settings."
+  (let ((ht (make-hash-table :test 'equal))
+        (names nil))
+    (dolist (pair *pg-default-settings*)
+      (setf (gethash (first pair) ht) (second pair)))
+    (when (asql-db-settings db)
+      (maphash (lambda (k v)
+                 (setf (gethash k ht) (if (stringp v) v (sql-to-text v))))
+               (asql-db-settings db)))
+    (maphash (lambda (k v) (declare (ignore v)) (push k names)) ht)
+    (mapcar (lambda (k) (vector k (gethash k ht)))
+            (sort names #'string<))))
+
+(defun pg-indexes-rows (db)
+  "Dynamic pg_catalog.pg_indexes rows."
+  (let ((rows nil))
+    (dolist (iname (pg-sorted-index-names db))
+      (let* ((idx (gethash iname (asql-db-indexes db)))
+             (tname (asql-index-table idx))
+             (cols-raw (asql-index-columns idx))
+             (cols (if (vectorp cols-raw) (vec-to-list cols-raw) cols-raw))
+             (def (format nil "CREATE ~AINDEX ~A ON ~A (~{~A~^, ~})"
+                          (if (asql-index-unique idx) "UNIQUE " "")
+                          iname tname cols)))
+        (push (vector "public" tname iname def) rows)))
+    (nreverse rows)))
 
 (defun pg-catalog-table (db name)
-  "Return (values COLUMN-NAMES ROWS) for the virtual table NAME (or NIL)."
-  (cond
-    ((string= name "pg_type")
-     (values '("oid" "typname")
-             (mapcar (lambda (p) (vector (first p) (second p)))
-                     *pg-type-catalog*)))
-    ((string= name "pg_namespace")
-     (values '("oid" "nspname")
-             (mapcar (lambda (p) (vector (first p) (second p)))
-                     *pg-namespace-catalog*)))
-    ((string= name "pg_class")
-     (values '("oid" "relname" "relkind") (pg-class-rows db)))
-    (t (values nil nil))))
+  "Return (values COLUMN-NAMES ROWS) for the virtual pg_catalog table NAME (or NIL)."
+  (let ((lc (string-downcase name)))
+    (cond
+      ((string= lc "pg_type")
+       (values '("oid" "typname" "typnamespace" "typtype" "typbasetype"
+                 "typcategory" "typlen" "typbyval" "typelem" "typarray")
+               (mapcar #'list-to-vec *pg-type-catalog*)))
+      ((string= lc "pg_namespace")
+       (values '("oid" "nspname")
+               (mapcar (lambda (p) (vector (first p) (second p)))
+                       *pg-namespace-catalog*)))
+      ((string= lc "pg_class")
+       (values '("oid" "relname" "relnamespace" "relowner" "relkind"
+                 "reltuples" "relpages" "relpersistence" "relhasindex" "relchecks")
+               (pg-class-rows db)))
+      ((string= lc "pg_attribute")
+       (values '("attrelid" "attname" "atttypid" "attnum" "attnotnull" "attisdropped")
+               (pg-attribute-rows db)))
+      ((string= lc "pg_database")
+       (values '("oid" "datname" "datdba" "encoding")
+               (list (vector 13442 "arterial" 10 6))))
+      ((string= lc "pg_settings")
+       (values '("name" "setting")
+               (pg-settings-rows db)))
+      ((or (string= lc "pg_roles") (string= lc "pg_user"))
+       (values '("oid" "rolname" "rolsuper" "rolcanlogin")
+               (list (vector 10 "postgres" 1 1))))
+      ((string= lc "pg_tables")
+       (values '("schemaname" "tablename" "tableowner")
+               (mapcar (lambda (n) (vector "public" n "postgres"))
+                       (pg-sorted-table-names db))))
+      ((string= lc "pg_views")
+       (values '("schemaname" "viewname" "viewowner" "definition")
+               (mapcar (lambda (n)
+                         (let ((v (gethash n (db-main-views db))))
+                           (vector "public" n "postgres"
+                                   (or (asql-view-query-text v) ""))))
+                       (pg-sorted-view-names db))))
+      ((string= lc "pg_indexes")
+       (values '("schemaname" "tablename" "indexname" "indexdef")
+               (pg-indexes-rows db)))
+      (t (values nil nil)))))
+
+(defun information-schema-table (db name)
+  "Return (values COLUMN-NAMES ROWS) for the virtual information_schema table NAME (or NIL)."
+  (let ((lc (string-downcase name)))
+    (cond
+      ((string= lc "schemata")
+       (values '("catalog_name" "schema_name" "schema_owner")
+               (list (vector "arterial" "public" "postgres")
+                     (vector "arterial" "pg_catalog" "postgres")
+                     (vector "arterial" "information_schema" "postgres"))))
+      ((string= lc "tables")
+       (let ((rows nil))
+         (dolist (n (pg-sorted-table-names db))
+           (push (vector "arterial" "public" n "BASE TABLE") rows))
+         (dolist (n (pg-sorted-view-names db))
+           (push (vector "arterial" "public" n "VIEW") rows))
+         (values '("table_catalog" "table_schema" "table_name" "table_type")
+                 (sort rows #'string< :key (lambda (r) (aref r 2))))))
+      ((string= lc "columns")
+       (let ((rows nil))
+         (dolist (tname (pg-sorted-table-names db))
+           (let* ((tbl (gethash tname (asql-db-tables db)))
+                  (cols (asql-table-columns tbl)))
+             (dotimes (i (length cols))
+               (let ((c (aref cols i)))
+                 (push (vector "arterial"
+                               "public"
+                               tname
+                               (colinfo-name c)
+                               (1+ i)
+                               (if (or (colinfo-not-null c) (colinfo-primary-key c))
+                                   "NO" "YES")
+                               (pg-info-schema-type-name (colinfo-type c)))
+                       rows)))))
+         (values '("table_catalog" "table_schema" "table_name" "column_name"
+                   "ordinal_position" "is_nullable" "data_type")
+                 (nreverse rows))))
+      ((string= lc "views")
+       (values '("table_catalog" "table_schema" "table_name" "view_definition")
+               (mapcar (lambda (n)
+                         (let ((v (gethash n (db-main-views db))))
+                           (vector "arterial" "public" n
+                                   (or (asql-view-query-text v) ""))))
+                       (pg-sorted-view-names db))))
+      (t (values nil nil)))))
 
 
 ;;;; ---------------------------------------------------------------------------

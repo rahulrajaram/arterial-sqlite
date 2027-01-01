@@ -2318,6 +2318,13 @@ aliases (for NATURAL JOIN column matching)."
                                            :rows (copy-list rows))
                              (error 'sql-runtime-error :code "42P01"
                                     :message (format nil "no such table: pg_catalog.~A" name)))))
+                      ((information-schema-ref-p schema name)
+                       (multiple-value-bind (cols rows) (information-schema-table db name)
+                         (if cols
+                             (make-rsource :groups (list (cons alias (list-to-vec cols)))
+                                           :rows (copy-list rows))
+                             (error 'sql-runtime-error :code "42P01"
+                                    :message (format nil "no such table: information_schema.~A" name)))))
                       (t (error 'sql-runtime-error :code "42P01"
                                 :message (format nil "no such table: ~A"
                                                  (if (or (null schema) (string= schema "public"))
@@ -2416,6 +2423,13 @@ aliases (for NATURAL JOIN column matching)."
                               (list (cons alias (list-to-vec cols)))
                               (error 'sql-runtime-error :code "42P01"
                                      :message (format nil "no such table: pg_catalog.~A" name)))))
+                       ((information-schema-ref-p schema name)
+                        (multiple-value-bind (cols rows) (information-schema-table db name)
+                          (declare (ignore rows))
+                          (if cols
+                              (list (cons alias (list-to-vec cols)))
+                              (error 'sql-runtime-error :code "42P01"
+                                     :message (format nil "no such table: information_schema.~A" name)))))
                        (t (error 'sql-runtime-error :code "42P01"
                                  :message (format nil "no such table: ~A"
                                                   (if (or (null schema) (string= schema "public"))
