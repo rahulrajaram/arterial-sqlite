@@ -1571,12 +1571,16 @@
                        (m (parse-num s1))
                        (n (if (= (length s2) 0) :unbounded (parse-num s2))))
                   (when (and m n)
-                    (when (and (integerp n) (> m n))
+                    (when (or (> m 255)
+                              (and (integerp n) (or (> n 255) (> m n))))
                       (error 'sql-runtime-error :code "2201B"
                              :message "invalid regular expression: invalid repetition count(s)"))
                     (values m (if (eq n :unbounded) nil n) (1+ close))))
                 (let ((m (parse-num body)))
                   (when m
+                    (when (> m 255)
+                      (error 'sql-runtime-error :code "2201B"
+                             :message "invalid regular expression: invalid repetition count(s)"))
                     (values m m (1+ close)))))))))))
 
 (defun %rx-compile (pattern flags)
