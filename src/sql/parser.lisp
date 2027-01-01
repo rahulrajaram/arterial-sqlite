@@ -2929,7 +2929,6 @@ Returns an FK-DEF describing the reference."
         (on-update :no-action)
         (deferrable nil)
         (initially-deferred nil))
-    (declare (ignore match-type))
     (when (accept-punct "(")
       (setq pcols (parse-name-list))
       (expect-punct ")"))
@@ -2951,12 +2950,11 @@ Returns an FK-DEF describing the reference."
                (setq deferrable def initially-deferred init-def)
                (setq more nil))))
         (t (setq more nil))))
-    ;; Integration note: once ast.lisp adds :match-type to FK-DEF, pass
-    ;; `:match-type match-type` here (and drop the `(declare (ignore match-type))`).
     (make-fk-def :parent parent :cols pcols :on-delete on-delete
                  :on-update on-update
                  :deferrable deferrable
-                 :initially-deferred (and deferrable initially-deferred))))
+                 :initially-deferred (and deferrable initially-deferred)
+                 :match-type match-type)))
 
 (defun parse-fk-action (what)
   "Parse the referential action of an ON DELETE / ON UPDATE clause."

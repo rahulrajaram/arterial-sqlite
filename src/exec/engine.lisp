@@ -4319,7 +4319,14 @@ Ordering guarantees across multi-FK child tables and recursive cascade trees:
                   (when (or has-del cpairs)
                     (db-mark-dirty-structural db t))
                   (db-mark-table-dirty db ctname)
-                  (pushnew ctbl (car *fk-cascade-state*) :test #'eq)
+                  (when cpairs
+                    (let* ((vent (or (assoc ctbl (car *fk-cascade-state*) :test #'eq)
+                                     (let ((e (cons ctbl (make-hash-table :test 'eq))))
+                                       (push e (car *fk-cascade-state*))
+                                       e)))
+                           (vht (cdr vent)))
+                      (dolist (cp cpairs)
+                        (setf (gethash (cdr cp) vht) t))))
                   (when has-del
                     (push (list :delete ctname orig-rows after-del nil ctbl)
                           pending-recursions))
@@ -4332,11 +4339,15 @@ Ordering guarantees across multi-FK child tables and recursive cascade trees:
               (fk-enforce-parent-change db (second rec) (third rec) (fourth rec)
                                         params (first rec) (fifth rec) (sixth rec))))))
       (when outer-p
-        ;; Phase 3: validate surviving rows of every modified child table.
-        (dolist (ctbl (nreverse (car *fk-cascade-state*)))
-          (let ((rows (asql-table-rows ctbl)))
-            (when rows
-              (validate-row-set ctbl rows rows db params))))
+        ;; Phase 3: validate only surviving rows actually modified during cascade.
+        (dolist (vent (nreverse (car *fk-cascade-state*)))
+          (let* ((ctbl (car vent))
+                 (vht (cdr vent))
+                 (rows (asql-table-rows ctbl))
+                 (changed (when (and rows (> (hash-table-count vht) 0))
+                            (remove-if-not (lambda (r) (gethash r vht)) rows))))
+            (when changed
+              (validate-row-set ctbl rows changed db params))))
         ;; Phase 4: check all deferred NO ACTION specs against final post-cascade rows.
         (dolist (na (nreverse (cdr *fk-cascade-state*)))
           (let* ((ctbl (first na))
