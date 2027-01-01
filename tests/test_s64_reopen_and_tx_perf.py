@@ -529,6 +529,143 @@ class TestS64ReopenAndTxPerf(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("OK", r.stdout)
 
+    # ------------------------------------------------------------------
+    # Astra Wave 22 P1 regression tests (#1-#4)
+    # ------------------------------------------------------------------
+    def test_astra_p1_empty_db_rollback_and_savepoint_drop_ddl(self) -> None:
+        code = """
+(let ((db (asql.exec:open-db ":memory:")))
+  (asql.exec:execute-sql db "BEGIN;")
+  (asql.exec:execute-sql db "CREATE TABLE t (x INTEGER);")
+  (asql.exec:execute-sql db "ROLLBACK;")
+  (when (asql.exec::find-table db "t")
+    (error "empty DB ROLLBACK leaked table t"))
+  (asql.exec:execute-sql db "BEGIN;")
+  (asql.exec:execute-sql db "SAVEPOINT sp0;")
+  (asql.exec:execute-sql db "CREATE TABLE u (x INTEGER);")
+  (asql.exec:execute-sql db "ROLLBACK TO sp0;")
+  (asql.exec:execute-sql db "COMMIT;")
+  (when (asql.exec::find-table db "u")
+    (error "empty savepoint ROLLBACK TO leaked table u"))
+  (format t "OK~%"))
+"""
+        r = _run_lisp(code, dialect="pg")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("OK", r.stdout)
+
+    def test_astra_p1_serial_replay_preserves_id_after_savepoint_rollback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="s64_a2_", dir="/fast/tmp") as td:
+            db_path = os.path.join(td, "a2.db")
+            proc, port = self._start_server(db_path)
+            try:
+                c = be._connect_pg_with_retry(pg_oracle.PG_DEFAULT_HOST, port)
+                try:
+                    _, _, err = _q(c, "CREATE TABLE sr (id SERIAL PRIMARY KEY, v TEXT);")
+                    self.assertIsNone(err)
+                    for stmt in (
+                        "BEGIN;",
+                        "SAVEPOINT s;",
+                        "INSERT INTO sr (v) VALUES ('rolled');",
+                        "ROLLBACK TO s;",
+                        "INSERT INTO sr (v) VALUES ('kept');",
+                        "UPDATE sr SET v = 'updated' WHERE id = 2;",
+                        "COMMIT;",
+                    ):
+                        _, _, err = _q(c, stmt)
+                        self.assertIsNone(err, stmt)
+                    _, rows, err = _q(c, "SELECT id, v FROM sr ORDER BY id;")
+                    self.assertIsNone(err)
+                    self.assertEqual(rows, [["2", "updated"]])
+
+                    # Also test SAVEPOINT before rolled-back INSERT followed by dependent UPDATE.
+                    for stmt in (
+                        "BEGIN;",
+                        "SAVEPOINT s1;",
+                        "INSERT INTO sr (v) VALUES ('rolled2');",
+                        "ROLLBACK TO s1;",
+                        "INSERT INTO sr (v) VALUES ('kept2');",
+                        "UPDATE sr SET v = 'updated2' WHERE id = 4;",
+                        "COMMIT;",
+                    ):
+                        _, _, err = _q(c, stmt)
+                        self.assertIsNone(err, stmt)
+                    _, rows, err = _q(c, "SELECT id, v FROM sr ORDER BY id;")
+                    self.assertIsNone(err)
+                    self.assertEqual(rows, [["2", "updated"], ["4", "updated2"]])
+                finally:
+                    c.close()
+            finally:
+                self._stop_server(proc)
+
+    def test_astra_p1_drop_add_same_serial_col_preserves_rollback_seq(self) -> None:
+        code = """
+(let ((db (asql.exec:open-db ":memory:")))
+  (asql.exec:execute-sql db "CREATE TABLE da (pk INT PRIMARY KEY, id SERIAL, v TEXT);")
+  (asql.exec:execute-sql db "INSERT INTO da (pk, v) VALUES (1, 'first');")
+  ;; Savepoint at counter 1; consume 2, DROP id, ADD id (nullable), ROLLBACK TO.
+  (asql.exec:execute-sql db "BEGIN;")
+  (asql.exec:execute-sql db "SAVEPOINT sp;")
+  (asql.exec:execute-sql db "INSERT INTO da (pk, v) VALUES (2, 'second');")
+  (asql.exec:execute-sql db "ALTER TABLE da DROP COLUMN id;")
+  (asql.exec:execute-sql db "ALTER TABLE da ADD COLUMN id INTEGER;")
+  (asql.exec:execute-sql db "ROLLBACK TO sp;")
+  (asql.exec:execute-sql db "INSERT INTO da (pk, v) VALUES (3, 'after-rb');")
+  (asql.exec:execute-sql db "COMMIT;")
+  (let* ((r (asql.exec:execute-sql db "SELECT pk, id, v FROM da ORDER BY pk;"))
+         (rows (asql.exec:result-rows r)))
+    (unless (equal rows '((1 1 "first") (3 3 "after-rb")))
+      (error "DROP+ADD+ROLLBACK TO reissued consumed serial id: ~S" rows)))
+  ;; Committed DROP + ADD clears retired/old serial counter (no stale entry survives).
+  (asql.exec:execute-sql db "DELETE FROM da;")
+  (asql.exec:execute-sql db "BEGIN;")
+  (asql.exec:execute-sql db "ALTER TABLE da DROP COLUMN id;")
+  (asql.exec:execute-sql db "ALTER TABLE da ADD COLUMN id INTEGER;")
+  (asql.exec:execute-sql db "COMMIT;")
+  (let ((tbl (asql.exec::find-table db "da")))
+    (when (or (asql.exec::asql-table-serial-seqs tbl)
+              (asql.exec::asql-table-serial-seqs-retired tbl))
+      (error "stale serial state survived committed DROP+ADD: seqs=~S retired=~S"
+             (asql.exec::asql-table-serial-seqs tbl)
+             (asql.exec::asql-table-serial-seqs-retired tbl))))
+  (format t "OK~%"))
+"""
+        r = _run_lisp(code, dialect="pg")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("OK", r.stdout)
+
+    def test_astra_p1_truncated_and_malformed_catalog_fail_loudly(self) -> None:
+        code = """
+(let ((db (asql.exec:open-db ":memory:")))
+  (asql.exec:execute-sql db "CREATE TABLE cs (id SERIAL PRIMARY KEY, v TEXT);")
+  (asql.exec:execute-sql db "INSERT INTO cs (v) VALUES ('one');")
+  (let* ((ht (make-hash-table :test 'equal))
+         (cat (asql.exec::db->catalog db ht ht))
+         (bytes (asql.storage::catalog-encode cat))
+         (len (length bytes)))
+    ;; 1-3 byte truncated trailing header must raise IO-ERROR (58030), not silently skip.
+    (dolist (drop '(1 2 3))
+      (let* ((short (subseq bytes 0 (- len drop)))
+             (failed nil))
+        (handler-case
+            (asql.storage::catalog-decode short)
+          (asql.util:io-error () (setq failed t)))
+        (unless failed
+          (error "expected IO-ERROR for ~D-byte truncated tail" drop))))
+    ;; Corrupt the serial value string "1" -> "X" (last byte of encoded catalog).
+    (let ((bad (copy-seq bytes))
+          (failed nil))
+      (setf (aref bad (1- len)) (char-code #\\X))
+      (handler-case
+          (asql.storage::catalog-decode bad)
+        (asql.util:io-error () (setq failed t)))
+      (unless failed
+        (error "expected IO-ERROR for malformed serial sequence integer")))
+    (format t "OK~%")))
+"""
+        r = _run_lisp(code, dialect="pg")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("OK", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

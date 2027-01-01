@@ -32,7 +32,8 @@
   (without-rowid nil)                        ; WITHOUT ROWID table option
   (foreign-keys nil)                         ; composite table-level FKs: ((child-col-names fk-def) ...)
   (max-rowid 0)                              ; high-water implicit rowid for non-PK tables
-  (serial-seqs nil))                         ; PG SERIAL/BIGSERIAL/SMALLSERIAL counters: ((col-name . last-val) ...)
+  (serial-seqs nil)                          ; PG SERIAL/BIGSERIAL/SMALLSERIAL counters: ((col-name . last-val) ...)
+  (serial-seqs-retired nil))                 ; tx-scoped dropped/replaced serial high-water: ((col-name . last-val) ...)
 (defstruct asql-index name table columns unique entries ; entries: (key-values . rowid) mirror
   (predicate nil) (predicate-text nil)
   (seq 0)                                    ; creation order (PRAGMA index_list ordering)
@@ -43,7 +44,7 @@
 (defstruct snapshot tables indexes (user-version 0) (attached-versions nil)
   (views nil) (autoinc nil) (triggers nil) (temp-triggers nil)
   (temp-tables nil) (temp-indexes nil) (temp-views nil) (temp-autoinc nil)
-  (fts-tables nil))
+  (fts-tables nil) (lightweight-p nil))
 ;; One ATTACHed database: owns its own tables, indexes and per-database
 ;; PRAGMA state, plus optional file-backed DB handle and path (Wave 4).
 (defstruct attached-schema name
@@ -314,18 +315,51 @@ Always sets DIRTY-STRUCTURAL-P without clearing tracked deletes so
   "Shallow-copy a table's PG SERIAL sequence alist ((col-name . last-val) ...)."
   (mapcar (lambda (p) (cons (car p) (cdr p))) seqs))
 
-(defun %merge-serial-seqs (cols snap-seqs live-seqs)
-  "Merge SNAP-SEQS and LIVE-SEQS keeping the highest value per column name for
-columns present in COLS (PostgreSQL sequences do not roll back)."
+(defun %merge-serial-seqs (cols snap-seqs live-seqs &optional live-retired snap-retired)
+  "Merge SNAP-SEQS with LIVE-SEQS keeping the highest value per column name for
+columns present in COLS (PostgreSQL sequences do not roll back).  When a column
+was dropped or replaced inside the transaction (present in LIVE-RETIRED but not
+in SNAP-RETIRED), merge from LIVE-RETIRED instead of the new column's counter."
   (let ((out (%copy-serial-seqs snap-seqs)))
-    (dolist (lp live-seqs out)
-      (let ((cname (car lp))
-            (lval (cdr lp)))
-        (when (find-if (lambda (c) (string= (colinfo-name c) cname)) cols)
-          (let ((cell (assoc cname out :test #'string=)))
+    (dolist (c (coerce cols 'list) out)
+      (let* ((cname (colinfo-name c))
+             (ret-live (and live-retired (assoc cname live-retired :test #'string=)))
+             (ret-snap (and snap-retired (assoc cname snap-retired :test #'string=)))
+             (use-pair (if (and ret-live (not ret-snap))
+                           ret-live
+                           (and live-seqs (assoc cname live-seqs :test #'string=)))))
+        (when use-pair
+          (let ((lval (cdr use-pair))
+                (cell (assoc cname out :test #'string=)))
             (if cell
                 (when (> lval (cdr cell)) (setf (cdr cell) lval))
                 (push (cons cname lval) out))))))))
+
+(defun %retire-serial-seq (tbl cname)
+  "Move CNAME's counter from TBL's active SERIAL-SEQS into SERIAL-SEQS-RETIRED
+(keeping the highest consumed value) so ROLLBACK / ROLLBACK TO restores progress
+even after DROP COLUMN or DROP + ADD of the same column name."
+  (let ((seqs (asql-table-serial-seqs tbl)))
+    (when seqs
+      (let ((cell (assoc cname seqs :test #'string=)))
+        (when cell
+          (let* ((val (cdr cell))
+                 (rcell (assoc cname (asql-table-serial-seqs-retired tbl) :test #'string=)))
+            (if rcell
+                (when (> val (cdr rcell)) (setf (cdr rcell) val))
+                (push (cons cname val) (asql-table-serial-seqs-retired tbl))))
+          (setf (asql-table-serial-seqs tbl)
+                (remove cname seqs :key #'car :test #'string=)))))))
+
+(defun %clear-retired-serial-seqs (db)
+  "Clear transaction-scoped retired SERIAL entries after COMMIT or ROLLBACK."
+  (when db
+    (maphash (lambda (k tbl)
+               (declare (ignore k))
+               (when (asql-table-serial-seqs-retired tbl)
+                 (setf (asql-table-serial-seqs-retired tbl) nil)))
+             (asql-db-tables db)))
+  (values))
 
 (defun %copy-list-and-tail (list)
   "Copy LIST returning (values copy last-cell)."
@@ -368,7 +402,9 @@ UNIQUE-CACHE is left NIL to avoid eagerly copying every table's hash tables on B
                        :strict (asql-table-strict tbl)
                        :without-rowid (asql-table-without-rowid tbl)
                        :foreign-keys (asql-table-foreign-keys tbl)
-                       :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs tbl))))))
+                       :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs tbl))
+                       :serial-seqs-retired (%copy-serial-seqs
+                                             (asql-table-serial-seqs-retired tbl))))))
 
 (defun copy-hash-shallow (ht)
   (let ((new (make-hash-table :test 'equal)))
@@ -441,7 +477,9 @@ so views pointing at the shared database keep seeing it."
                   (asql-table-serial-seqs tbl)
                   (%merge-serial-seqs (asql-table-columns src)
                                       (asql-table-serial-seqs src)
-                                      (asql-table-serial-seqs tbl)))
+                                      (asql-table-serial-seqs tbl)
+                                      (asql-table-serial-seqs-retired tbl)
+                                      (asql-table-serial-seqs-retired src)))
             (setf (gethash (car p) tables)
                   (make-asql-table :name (asql-table-name src)
                                    :columns (asql-table-columns src)
@@ -1199,7 +1237,9 @@ applying declared view column aliases when ASQL-VIEW-COLUMNS is non-nil."
                               :strict (asql-table-strict v)
                               :without-rowid (asql-table-without-rowid v)
                               :foreign-keys (asql-table-foreign-keys v)
-                              :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs v))))
+                              :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs v))
+                              :serial-seqs-retired (%copy-serial-seqs
+                                                    (asql-table-serial-seqs-retired v))))
                      out))
              (asql-db-tables db))
     out))
@@ -1219,7 +1259,9 @@ applying declared view column aliases when ASQL-VIEW-COLUMNS is non-nil."
                                         :without-rowid (asql-table-without-rowid v)
                                         :foreign-keys (asql-table-foreign-keys v)
                                         :serial-seqs (%copy-serial-seqs
-                                                      (asql-table-serial-seqs v)))))
+                                                      (asql-table-serial-seqs v))
+                                        :serial-seqs-retired (%copy-serial-seqs
+                                                              (asql-table-serial-seqs-retired v)))))
                src))
     out))
 
@@ -1276,10 +1318,11 @@ private main copy on ROLLBACK."
                  :temp-autoinc (copy-hash-shallow (asql-db-temp-autoinc db))
                  :triggers nil
                  :fts-tables (copy-hash-shallow (db-fts-tables db))
-                 :temp-triggers (copy-hash-shallow (asql-db-temp-triggers db))))
+                 :temp-triggers (copy-hash-shallow (asql-db-temp-triggers db))
+                 :lightweight-p t))
 
 (defun restore-snapshot (db snap)
-  (when (snapshot-tables snap)
+  (unless (snapshot-lightweight-p snap)
     (let ((old-tables (asql-db-tables db))
           (new (make-hash-table :test 'equal)))
       (dolist (p (snapshot-tables snap))
@@ -1289,7 +1332,9 @@ private main copy on ROLLBACK."
                (merged-seqs (if live
                                 (%merge-serial-seqs (asql-table-columns src)
                                                     (asql-table-serial-seqs src)
-                                                    (asql-table-serial-seqs live))
+                                                    (asql-table-serial-seqs live)
+                                                    (asql-table-serial-seqs-retired live)
+                                                    (asql-table-serial-seqs-retired src))
                                 (%copy-serial-seqs (asql-table-serial-seqs src)))))
           (setf (gethash k new)
                 (make-asql-table :name (asql-table-name src)
@@ -1300,7 +1345,9 @@ private main copy on ROLLBACK."
                                  :strict (asql-table-strict src)
                                  :without-rowid (asql-table-without-rowid src)
                                  :foreign-keys (asql-table-foreign-keys src)
-                                 :serial-seqs merged-seqs))))
+                                 :serial-seqs merged-seqs
+                                 :serial-seqs-retired (%copy-serial-seqs
+                                                       (asql-table-serial-seqs-retired src))))))
       (setf (asql-db-tables db) new)
       (setf (asql-db-indexes db) (copy-db-indexes-of (snapshot-indexes snap)))
       (when (snapshot-views snap)
@@ -1797,22 +1844,44 @@ even when the DML statement affects 0 rows."
             (t 2147483647)))
         2147483647)))
 
+(defvar *tx-serial-allocs* nil
+  "When bound to (CONS :CAPTURE rev-list) while executing inside a detached
+pgwire session, %PG-NEXT-SERIAL-VAL records each allocated value here.")
+
+(defvar *tx-serial-replay* nil
+  "When bound to (CONS :REPLAY remaining-list) during TX-REPLAY-INTO-SHARED,
+%PG-NEXT-SERIAL-VAL consumes the exact recorded session values verbatim.")
+
 (defun %pg-next-serial-val (tbl colidx)
   "Advance and return the next sequence value for PG SERIAL column COLIDX of TBL,
-raising SQLSTATE 2200H when the column's sequence reaches its maximum value."
+raising SQLSTATE 2200H when the column's sequence reaches its maximum value.
+Inside an isolated pgwire session records allocated values in *TX-SERIAL-ALLOCS*;
+during replay consumes *TX-SERIAL-REPLAY* verbatim while advancing SHARED's counter."
   (let* ((col (aref (asql-table-columns tbl) colidx))
          (cname (colinfo-name col))
          (max-val (%pg-serial-max-val col))
-         (cell (assoc cname (asql-table-serial-seqs tbl) :test #'string=))
-         (next (if cell (1+ (cdr cell)) 1)))
-    (when (> next max-val)
-      (error 'sql-runtime-error :code "2200H"
-             :message (format nil "nextval: reached maximum value of sequence \"~A_~A_seq\" (~D)"
-                              (asql-table-name tbl) cname max-val)))
-    (if cell
-        (setf (cdr cell) next)
-        (push (cons cname next) (asql-table-serial-seqs tbl)))
-    next))
+         (cell (assoc cname (asql-table-serial-seqs tbl) :test #'string=)))
+    (when (and *tx-serial-replay* (consp (cdr *tx-serial-replay*)))
+      (let ((forced (pop (cdr *tx-serial-replay*))))
+        (when (> forced max-val)
+          (error 'sql-runtime-error :code "2200H"
+                 :message (format nil "nextval: reached maximum value of sequence \"~A_~A_seq\" (~D)"
+                                  (asql-table-name tbl) cname max-val)))
+        (if cell
+            (when (> forced (cdr cell)) (setf (cdr cell) forced))
+            (push (cons cname forced) (asql-table-serial-seqs tbl)))
+        (return-from %pg-next-serial-val forced)))
+    (let ((next (if cell (1+ (cdr cell)) 1)))
+      (when (> next max-val)
+        (error 'sql-runtime-error :code "2200H"
+               :message (format nil "nextval: reached maximum value of sequence \"~A_~A_seq\" (~D)"
+                                (asql-table-name tbl) cname max-val)))
+      (if cell
+          (setf (cdr cell) next)
+          (push (cons cname next) (asql-table-serial-seqs tbl)))
+      (when (consp *tx-serial-allocs*)
+        (push next (cdr *tx-serial-allocs*)))
+      next)))
 
 (defun %eval-col-default (tbl colidx db params)
   "Evaluate the DEFAULT value for column COLIDX of TBL: explicit DEFAULT expr,
@@ -4453,20 +4522,24 @@ the last remaining column is refused loudly rather than left dangling."
              (asql-db-tables db)))
   (values))
 
-(defun %merge-session-serial-seqs-to-shared (db shared)
+(defun %merge-session-serial-seqs-to-shared (db shared &optional include-retired)
   "Propagate PG SERIAL sequence advancements from a detached session view DB
-back into SHARED (PostgreSQL sequences do not roll back)."
+back into SHARED (PostgreSQL sequences do not roll back).  INCLUDE-RETIRED is
+T on ROLLBACK (so dropped/replaced columns still advance SHARED's sequence) and
+NIL on COMMIT (where TX-REPLAY-INTO-SHARED already replayed DDL verbatim)."
   (when (and shared (db-isolated-p db))
     (let ((stables (asql-db-tables shared))
           (advanced nil))
       (maphash (lambda (k tbl)
-                 (let ((seqs (asql-table-serial-seqs tbl)))
-                   (when seqs
+                 (let ((seqs (asql-table-serial-seqs tbl))
+                       (retired (when include-retired
+                                  (asql-table-serial-seqs-retired tbl))))
+                   (when (or seqs retired)
                      (let ((stbl (gethash k stables)))
                        (when stbl
                          (let* ((old (asql-table-serial-seqs stbl))
                                 (merged (%merge-serial-seqs (asql-table-columns stbl)
-                                                            old seqs)))
+                                                            old seqs retired nil)))
                            (unless (equal old merged)
                              (setf (asql-table-serial-seqs stbl) merged
                                    advanced t))))))))
@@ -4485,7 +4558,11 @@ refused COMMIT publishes nothing at all."
       (let ((snap (or existing-snap (take-snapshot shared))))
         (handler-case
             (dolist (entry log)
-              (exec-statement-1 shared (car entry) (cdr entry)))
+              (let* ((stmt (first entry))
+                     (params (second entry))
+                     (serials (third entry))
+                     (*tx-serial-replay* (when serials (cons :replay (copy-list serials)))))
+                (exec-statement-1 shared stmt params)))
           (error (e)
             (ignore-errors (restore-snapshot-in-place shared snap))
             (error e))))))
@@ -4535,10 +4612,12 @@ refused COMMIT publishes nothing at all."
                            "off"))
           (when shared
             (%prune-dead-serial-seqs shared)
+            (%clear-retired-serial-seqs shared)
             (%merge-session-serial-seqs-to-shared db shared)
             (attach-db-view db))
           (unless shared
-            (%prune-dead-serial-seqs db)))
+            (%prune-dead-serial-seqs db)
+            (%clear-retired-serial-seqs db)))
       (error (e)
         ;; a failed COMMIT keeps the transaction open (and its deferred
         ;; obligations pending) so the client can ROLLBACK or retry COMMIT;
@@ -4579,7 +4658,8 @@ refused COMMIT publishes nothing at all."
   ;; throw the private working copy away: the session sees committed rows again
   ;; (after propagating any consumed PG SERIAL sequence values to SHARED).
   (when (asql-db-shared db)
-    (%merge-session-serial-seqs-to-shared db (asql-db-shared db)))
+    (%merge-session-serial-seqs-to-shared db (asql-db-shared db) t))
+  (%clear-retired-serial-seqs db)
   (attach-db-view db)
   (make-exec-result :command-p t :tag "ROLLBACK"))
 
@@ -5409,7 +5489,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                            no-active-tx
                            (null (asql-db-foreign-keys db))
                            (null (asql-db-deferred-fk-pending db))))
-              (let ((res (exec-statement-1 db stmt params)))
+              (let* ((*tx-serial-allocs* (when (db-isolated-p db) (cons :capture nil)))
+                     (res (exec-statement-1 db stmt params)))
                 (when (asql-db-ssi-tx db)
                   (ssi-record-stmt db stmt))
                 (when (asql-db-shared db)
@@ -5443,6 +5524,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                    (null file-backed)
                    (or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)))
           (let* ((*exec-update-pk-fast-hit* nil)
+                 (*tx-serial-allocs* (when (and (db-isolated-p db) (stmt-insert-p stmt))
+                                       (cons :capture nil)))
                  (res (or (and (stmt-update-p stmt)
                                (%try-exec-update-pk-fast-direct db stmt params))
                           (exec-statement-1 db stmt params))))
@@ -5474,6 +5557,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
           (return-from exec-statement
             (unwind-protect
                  (let* ((*exec-update-pk-fast-hit* nil)
+                        (*tx-serial-allocs* (when (and (db-isolated-p db) (stmt-insert-p stmt))
+                                              (cons :capture nil)))
                         (res (exec-statement-1 db stmt params)))
                    (unless *exec-update-pk-fast-hit*
                      (if (or (stmt-insert-p stmt) (stmt-update-p stmt))
@@ -5655,6 +5740,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                          (db-reload-from-disk db)))))))
                (handler-case
                    (let* ((*exec-update-pk-fast-hit* nil)
+                          (*tx-serial-allocs* (when (and (db-isolated-p db) (stmt-insert-p stmt))
+                                                (cons :capture nil)))
                           (*pending-tx-begin-mode* (when (stmt-begin-p stmt)
                                                      (asql.sql::stmt-begin-mode stmt)))
                           (res (or (and (stmt-update-p stmt)
