@@ -27,17 +27,7 @@ if str(REPO_ROOT / "tests") not in sys.path:
 
 import pg_oracle  # noqa: E402
 
-# Steps that currently diverge from PostgreSQL 17.12:
-#   33: SELECT TRUE -> PG [['t']], arterial [['1']]
-#   34: SELECT FALSE -> PG [['f']], arterial [['0']]
-#   41: SELECT GREATEST(3, 1, 9, 2) AS g, LEAST(3, 1, 9, 2) AS l -> arterial SQLSTATE 42883
-#   42: SELECT GREATEST('a', 'c', 'b') AS gs, LEAST('a', 'c', 'b') AS ls -> arterial SQLSTATE 42883
-KNOWN_DIVERGENCE_STEPS: dict[int, str] = {
-    33: "PG returns [['t']], arterial returns [['1']]",
-    34: "PG returns [['f']], arterial returns [['0']]",
-    41: "GREATEST/LEAST unimplemented: arterial returns SQLSTATE 42883",
-    42: "GREATEST/LEAST unimplemented: arterial returns SQLSTATE 42883",
-}
+KNOWN_DIVERGENCE_STEPS: dict[int, str] = {}
 
 
 def _diff_step(exp: dict[str, Any], act: dict[str, Any]) -> list[str]:
@@ -150,20 +140,16 @@ class TestPgWave3Diff(unittest.TestCase):
                 )
         self.assertEqual(unexpected_diffs, [], "\n".join(unexpected_diffs))
 
-    @unittest.expectedFailure
-    def test_divergent_select_true(self) -> None:
+    def test_select_true(self) -> None:
         self._assert_step_matches(33)
 
-    @unittest.expectedFailure
-    def test_divergent_select_false(self) -> None:
+    def test_select_false(self) -> None:
         self._assert_step_matches(34)
 
-    @unittest.expectedFailure
-    def test_divergent_greatest_least_numeric(self) -> None:
+    def test_greatest_least_numeric(self) -> None:
         self._assert_step_matches(41)
 
-    @unittest.expectedFailure
-    def test_divergent_greatest_least_text(self) -> None:
+    def test_greatest_least_text(self) -> None:
         self._assert_step_matches(42)
 
 
