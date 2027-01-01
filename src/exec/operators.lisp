@@ -2123,6 +2123,9 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
 (defun %pg-round-decimal-parts (kind sign sig dec-exp target-scale)
   "Round decimal (KIND SIGN SIG DEC-EXP) half-away-from-zero to TARGET-SCALE fractional digits.
 Returns (VALUES rounded-kind rounded-sign rounded-mag-int target-scale msb-exp)."
+  (when (or (> target-scale 16383) (< target-scale -1000))
+    (error 'sql-runtime-error :code "22003"
+           :message (format nil "NUMERIC scale ~D is out of range" target-scale)))
   (case kind
     ((:nan :pos-inf :neg-inf) (values kind sign 0 target-scale 0))
     (:zero (values :zero 0 0 target-scale 0))
@@ -2891,7 +2894,7 @@ Returns (VALUES rounded-kind rounded-sign rounded-mag-int target-scale msb-exp).
 (defun %pg-avg-interval-canon (months days us cnt)
   "Compute PostgreSQL interval AVG over accumulated (MONTHS DAYS US) and count CNT."
   (multiple-value-bind (qm rm) (truncate months cnt)
-    (let ((tot-days (+ days (/ (* rm 30) cnt))))
+    (let ((tot-days (+ days (* rm 30))))
       (multiple-value-bind (qd rd) (truncate tot-days cnt)
         (let* ((tot-us (+ us (* rd 86400000000)))
                (qu (round tot-us cnt)))

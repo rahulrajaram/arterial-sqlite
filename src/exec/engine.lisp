@@ -6179,6 +6179,7 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                    (%tx-lock-api-ready-p)
                    (eq (funcall *fn-tx-lock-level* db) :exclusive))
           (when (stmt-update-p stmt)
+            (%ensure-stmt-tables-owned db stmt)
             (let* ((*exec-update-pk-fast-hit* nil)
                    (fast-res (%try-exec-update-pk-fast-direct db stmt params)))
               (when fast-res

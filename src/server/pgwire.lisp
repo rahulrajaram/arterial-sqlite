@@ -2886,7 +2886,8 @@ Returns NIL when no explicit scale is declared."
         (let* ((raw (string-trim-ws (subseq type-str (1+ comma) rp)))
                (n (length raw)))
           (when (and (> n 0) (every #'digit-char-p raw))
-            (parse-integer raw)))))))
+            (let ((val (parse-integer raw)))
+              (when (<= val 1000) val))))))))
 
 (defun pg-string-decimal-scale (s)
   "Return explicit fractional digit count of plain decimal string S, or NIL."
