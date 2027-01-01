@@ -1423,6 +1423,387 @@ to the full incremental rebuild."
           (%clear-heap-snaps pager)))
       ok)))
 
+(defun %ensure-snap-capacity (snap need)
+  "Grow SNAP's parallel row arrays by doubling when capacity < NEED."
+  (let* ((vecs (hs-row-vecs snap))
+         (cap (length vecs)))
+    (when (< cap need)
+      (let* ((new-cap (max need (* 2 (max 8 cap))))
+             (cnt (hs-count snap))
+             (nvecs (make-array new-cap))
+             (npids (make-array new-cap))
+             (nslots (make-array new-cap))
+             (nlens (make-array new-cap))
+             (pids (hs-row-pids snap))
+             (slots (hs-row-slots snap))
+             (lens (hs-row-lens snap)))
+        (dotimes (i cnt)
+          (setf (aref nvecs i) (aref vecs i)
+                (aref npids i) (aref pids i)
+                (aref nslots i) (aref slots i)
+                (aref nlens i) (aref lens i)))
+        (setf (hs-row-vecs snap) nvecs
+              (hs-row-pids snap) npids
+              (hs-row-slots snap) nslots
+              (hs-row-lens snap) nlens)))))
+
+(defun %persist-try-incr-append-fast (db pager layout roots dirty-tables dirty-indexes)
+  "Incremental fast path for pure INSERT appends and/or tracked unindexed
+in-place UPDATEs across 1 or more dirty tables (including tables with plain
+non-expression, non-partial secondary indexes).
+
+For each dirty table, verifies that every existing row 0..(cnt-1) is either
+pointer-EQ to its heap snapshot entry or is a tracked in-place UPDATE cell
+fitting its existing slot with indexed columns unchanged.  Appended rows are
+written directly onto the table's tail heap page (allocating a new tail page
+only when full) and inserted into each plain secondary B+tree index via
+BTREE-INSERT.
+
+Rewrites the catalog only when a heap tail pid or B+tree root changes, and
+writes the meta page only when n-pages or free-head changes.  Returns T when
+handled, NIL to fall back cleanly to the full incremental rebuild."
+  (when (or (asql.storage::pg-meta-dirty pager)
+            (> (hash-table-count dirty-indexes) 0))
+    (return-from %persist-try-incr-append-fast nil))
+  (let ((dt-count (hash-table-count dirty-tables)))
+    (when (zerop dt-count)
+      (return-from %persist-try-incr-append-fast nil)))
+  (let ((dirty-rows (asql-db-dirty-rows db)))
+    (when (eq dirty-rows :overflow)
+      (return-from %persist-try-incr-append-fast nil))
+    (let* ((cat-root (asql.storage::pg-catalog-root pager))
+           (n-pages (asql.storage::pg-n-pages pager))
+           (free-head (asql.storage::pg-free-head pager))
+           (heap-tab (gethash pager *persist-heap-cache*))
+           (tables (asql-db-tables db))
+           (indexes (asql-db-indexes db))
+           (max-cell (- asql.storage::+page-size+ asql.storage::+page-header-size+))
+           (hinted-by-table nil)
+           (plans nil)
+           (has-any-change nil))
+      (unless heap-tab
+        (return-from %persist-try-incr-append-fast nil))
+      ;; Collect any tracked in-place UPDATE cells; bail out on DELETE entries.
+      (when (consp dirty-rows)
+        (setq hinted-by-table (make-hash-table :test 'equal))
+        (dolist (entry dirty-rows)
+          (when (and (consp (cdr entry))
+                     (eq (cadr entry) :delete))
+            (return-from %persist-try-incr-append-fast nil))
+          (let* ((tname (car entry))
+                 (cell (cdr entry))
+                 (ht (or (gethash tname hinted-by-table)
+                         (setf (gethash tname hinted-by-table)
+                               (make-hash-table :test 'eq)))))
+            (setf (gethash cell ht) t))))
+      ;; Preflight every dirty table and its indexes before mutating any page buffer.
+      (maphash
+       (lambda (tname dv)
+         (declare (ignore dv))
+         (let* ((old (gethash tname layout))
+                (tbl (gethash tname tables))
+                (snap (gethash tname heap-tab)))
+           (unless (and old (consp old)
+                        (integerp (car old)) (> (car old) 0)
+                        (integerp (cdr old)) (> (cdr old) 0) (< (cdr old) n-pages)
+                        tbl (not (asql-table-without-rowid tbl))
+                        snap
+                        (let ((rows (asql-table-rows tbl)))
+                          (and rows
+                               (eq (hs-pager snap) pager)
+                               (not (hs-has-tombstones snap))
+                               (equal (hs-layout snap) old)
+                               (eql (hs-catalog-root snap) cat-root)
+                               (eql (hs-n-pages snap) n-pages)
+                               (eql (hs-free-head snap) free-head)
+                               (> (hs-count snap) 0))))
+             (return-from %persist-try-incr-append-fast nil))
+           ;; Preflight all indexes on TNAME: must be plain persisted indexes.
+           (let ((idx-info-list nil))
+             (when (and indexes (> (hash-table-count indexes) 0))
+               (maphash
+                (lambda (iname ix)
+                  (when (string= (asql-index-table ix) tname)
+                    (let ((root (gethash iname roots)))
+                      (when (or (null root)
+                                (asql-index-key-exprs ix)
+                                (asql-index-predicate ix))
+                        (return-from %persist-try-incr-append-fast nil))
+                      (let ((positions (index-positions ix tbl)))
+                        (when (or (null positions) (member nil positions))
+                          (return-from %persist-try-incr-append-fast nil))
+                        (push (list iname ix positions root) idx-info-list)))))
+                indexes))
+             ;; Walk existing rows 0..(cnt-1) with pointer-EQ verification, then collect appends.
+             ;; When the list spine was replaced (e.g., general UPDATE ... WHERE id IN (...)),
+             ;; allow modified rows only when indexed columns are unchanged and they fit their
+             ;; existing slots; refresh hs-rows-head and clear hs-cell-idx on commit.
+             (let* ((rows (asql-table-rows tbl))
+                    (same-spine (eq (hs-rows-head snap) rows))
+                    (cnt (hs-count snap))
+                    (rvecs (hs-row-vecs snap))
+                    (rlens (hs-row-lens snap))
+                    (hinted (and same-spine hinted-by-table (gethash tname hinted-by-table)))
+                    (cell rows)
+                    (patches nil)
+                    (patch-count 0)
+                    (appends nil))
+               (dotimes (i cnt)
+                 (when (null cell)
+                   (return-from %persist-try-incr-append-fast nil))
+                 (let ((r (car cell))
+                       (old-r (aref rvecs i)))
+                   (unless (eq r old-r)
+                     (when (and same-spine hinted (not (gethash cell hinted)))
+                       (return-from %persist-try-incr-append-fast nil))
+                     (incf patch-count)
+                     ;; Bail out if too many rows changed (bulk rewrite is faster).
+                     (when (> patch-count 64)
+                       (return-from %persist-try-incr-append-fast nil))
+                     (dolist (info idx-info-list)
+                       (unless (%index-columns-unchanged-p (third info) old-r r)
+                         (return-from %persist-try-incr-append-fast nil)))
+                     (let ((nlen (%fast-row-encoded-length r)))
+                       (when (> nlen (aref rlens i))
+                         (return-from %persist-try-incr-append-fast nil))
+                       (push (list i r nlen) patches))))
+                 (setq cell (cdr cell)))
+               (do ((ac cell (cdr ac)))
+                   ((null ac))
+                 (let* ((ar (car ac))
+                        (alen (%fast-row-encoded-length ar)))
+                   (when (> (+ asql.storage::+slot-size+ alen) max-cell)
+                     (return-from %persist-try-incr-append-fast nil))
+                   (push (list ac ar alen) appends)))
+               (setq appends (nreverse appends))
+               (when (or patches appends)
+                 (setq has-any-change t)
+                 (push (list tname snap old idx-info-list patches appends rows same-spine) plans))))))
+       dirty-tables)
+      (unless has-any-change
+        (return-from %persist-try-incr-append-fast nil))
+      ;; Apply phase: mutate pinned frames, update snaps & B+trees, stage & commit.
+      (let ((tm (asql-db-txm db))
+            (wal (asql-db-wal db))
+            (changed-layouts nil)
+            (changed-roots nil)
+            (ok nil)
+            (recyclable nil))
+        (unwind-protect
+             (progn
+               ;; 1. Apply in-place updates (if any).
+               (dolist (plan plans)
+                 (let* ((snap (second plan))
+                        (patches (fifth plan)))
+                   (when patches
+                     (let ((rvecs (hs-row-vecs snap))
+                           (rlens (hs-row-lens snap))
+                           (rpids (hs-row-pids snap))
+                           (rslots (hs-row-slots snap))
+                           (dirty-frames nil)
+                           (last-pid nil)
+                           (last-frame nil))
+                       (unwind-protect
+                            (dolist (p patches)
+                              (let* ((idx (first p))
+                                     (new-row (second p))
+                                     (new-len (third p))
+                                     (pid (aref rpids idx))
+                                     (slot (aref rslots idx))
+                                     (f (cond
+                                          ((eql pid last-pid) last-frame)
+                                          (t
+                                           (let ((found nil))
+                                             (dolist (df dirty-frames)
+                                               (when (eql (asql.storage::bframe-page-id df) pid)
+                                                 (setq found df)
+                                                 (return)))
+                                             (unless found
+                                               (setq found (asql.storage::pager-pin-frame pager pid))
+                                               (push found dirty-frames))
+                                             (setq last-pid pid last-frame found)
+                                             found))))
+                                     (buf (asql.storage::bframe-data f))
+                                     (old-slot-len (asql.storage::page-slot-length buf slot)))
+                                (when (or (zerop old-slot-len) (> new-len old-slot-len))
+                                  (error "in-place heap patch slot mismatch"))
+                                (let ((off (asql.storage::page-slot-offset buf slot)))
+                                  (%fast-encode-row-into buf off new-row)
+                                  (when (< new-len old-slot-len)
+                                    (asql.storage::page-set-slot buf slot off new-len))
+                                  (setf (asql.storage::bframe-dirty f) t
+                                        (aref rvecs idx) new-row
+                                        (aref rlens idx) new-len))))
+                         (dolist (df dirty-frames)
+                           (asql.storage::pager-unpin-frame pager df)))))))
+               ;; 2. Apply appends to tail heap page(s) and secondary B+tree indexes.
+               (dolist (plan plans)
+                 (let* ((tname (first plan))
+                        (snap (second plan))
+                        (old-layout (third plan))
+                        (idx-info-list (fourth plan))
+                        (appends (sixth plan)))
+                   (when appends
+                     (let* ((cnt (hs-count snap))
+                            (nadd (length appends))
+                            (appended-rowids nil)
+                            (cur-last-pid (cdr old-layout)))
+                       (%ensure-snap-capacity snap (+ cnt nadd))
+                       (let* ((rvecs (hs-row-vecs snap))
+                              (rpids (hs-row-pids snap))
+                              (rslots (hs-row-slots snap))
+                              (rlens (hs-row-lens snap))
+                              (cell-idx (let ((ci (hs-cell-idx snap)))
+                                          (and (hash-table-p ci) ci)))
+                              (snap-idx cnt)
+                              (f (asql.storage::pager-pin-frame pager cur-last-pid))
+                              (buf (asql.storage::bframe-data f))
+                              (nslots (asql.storage::page-nslots buf))
+                              (free-start (asql.storage::page-free-start buf))
+                              (free-end (asql.storage::page-free-end buf)))
+                         (unwind-protect
+                              (dolist (ap appends)
+                                (let* ((ac (first ap))
+                                       (row (second ap))
+                                       (len (third ap))
+                                       (need (+ asql.storage::+slot-size+ len)))
+                                  (when (> need (- free-end free-start))
+                                    (asql.storage::page-set-nslots buf nslots)
+                                    (asql.storage::page-set-free-start buf free-start)
+                                    (asql.storage::page-set-free-end buf free-end)
+                                    (multiple-value-bind (nf npid)
+                                        (asql.storage::%pager-alloc-and-pin pager asql.storage::+pt-heap+)
+                                      (let ((nbuf (asql.storage::bframe-data nf)))
+                                        (asql.storage::page-set-next buf npid)
+                                        (asql.storage::page-set-extra nbuf cur-last-pid)
+                                        (setf (asql.storage::bframe-dirty f) t)
+                                        (asql.storage::pager-unpin-frame pager f)
+                                        (setq f nf
+                                              buf nbuf
+                                              cur-last-pid npid
+                                              nslots 0
+                                              free-start asql.storage::+page-header-size+
+                                              free-end asql.storage::+page-size+))))
+                                  (let ((end (- free-end len))
+                                        (slot nslots))
+                                    (%fast-encode-row-into buf end row)
+                                    (asql.storage::page-set-slot buf slot end len)
+                                    (setf (aref rvecs snap-idx) row
+                                          (aref rpids snap-idx) cur-last-pid
+                                          (aref rslots snap-idx) slot
+                                          (aref rlens snap-idx) len)
+                                    (when cell-idx
+                                      (setf (gethash ac cell-idx) snap-idx))
+                                    (push (cons row (+ (* cur-last-pid 65536) slot))
+                                          appended-rowids)
+                                    (incf snap-idx)
+                                    (incf nslots)
+                                    (setq free-end end)
+                                    (incf free-start asql.storage::+slot-size+))))
+                           (when f
+                             (asql.storage::page-set-nslots buf nslots)
+                             (asql.storage::page-set-free-start buf free-start)
+                             (asql.storage::page-set-free-end buf free-end)
+                             (setf (asql.storage::bframe-dirty f) t)
+                             (asql.storage::pager-unpin-frame pager f)))
+                         (setf (hs-count snap) snap-idx)
+                         (unless (eql cur-last-pid (cdr old-layout))
+                           (let ((new-pair (cons (car old-layout) cur-last-pid)))
+                             (setf (hs-layout snap) new-pair)
+                             (push (cons tname new-pair) changed-layouts)))
+                         (setq appended-rowids (nreverse appended-rowids))
+                         ;; Insert each appended row into every plain secondary B+tree index.
+                         (dolist (info idx-info-list)
+                           (let* ((iname (first info))
+                                  (ix (second info))
+                                  (positions (third info))
+                                  (old-root (fourth info))
+                                  (cur-root old-root)
+                                  (klen (length positions)))
+                             (dolist (pair appended-rowids)
+                               (let ((row (car pair))
+                                     (rowid (cdr pair))
+                                     (key (make-array klen))
+                                     (ki 0))
+                                 (dolist (p positions)
+                                   (setf (aref key ki) (aref row p))
+                                   (incf ki))
+                                 (setq cur-root
+                                       (asql.storage::btree-insert pager cur-root key rowid))
+                                 (when (asql-index-entries ix)
+                                   (push (cons key rowid) (asql-index-entries ix)))))
+                             (unless (eql cur-root old-root)
+                               (push (cons iname cur-root) changed-roots)))))))))
+               ;; 3. Refresh spine metadata for tables whose row list head changed.
+               (dolist (plan plans)
+                 (let ((snap (second plan))
+                       (rows (seventh plan))
+                       (same-spine (eighth plan)))
+                   (unless same-spine
+                     (setf (hs-rows-head snap) rows
+                           (hs-cell-idx snap) nil))))
+               ;; 4. Persist catalog/meta ONLY when needed; otherwise stage dirty frames directly.
+               (let* ((catalog-changed (or changed-layouts changed-roots))
+                      (meta-changed (or (not (eql (asql.storage::pg-n-pages pager) n-pages))
+                                        (not (eql (asql.storage::pg-free-head pager) free-head))))
+                      (new-heaps (when catalog-changed
+                                   (let ((ht (make-hash-table :test 'equal)))
+                                     (maphash (lambda (k v) (setf (gethash k ht) v)) layout)
+                                     (dolist (p changed-layouts)
+                                       (setf (gethash (car p) ht) (cdr p)))
+                                     ht)))
+                      (new-roots (when catalog-changed
+                                   (let ((ht (make-hash-table :test 'equal)))
+                                     (maphash (lambda (k v) (setf (gethash k ht) v)) roots)
+                                     (dolist (p changed-roots)
+                                       (setf (gethash (car p) ht) (cdr p)))
+                                     ht))))
+                 (if catalog-changed
+                     (progn
+                       (asql.storage::heap-free-chain pager (asql.storage::pg-catalog-root pager))
+                       (asql.storage::catalog-write pager (db->catalog db new-heaps new-roots))
+                       (asql.storage::pager-flush-all pager))
+                     (let ((frames (asql.storage::pg-frames pager)))
+                       (dotimes (fi (length frames))
+                         (let ((df (aref frames fi)))
+                           (when (and df (asql.storage::bframe-page-id df)
+                                      (asql.storage::bframe-dirty df))
+                             (let ((rec (%fast-stage-frame pager df)))
+                               (when rec (push rec recyclable))))))
+                       (when meta-changed
+                         (asql.storage::%pager-write-meta pager))))
+                 (commit-tx tm)
+                 (when (null wal)
+                   (asql.storage::pager-fsync-file pager))
+                 (when recyclable
+                   (let ((ctab (asql.storage::pg-committed-staging pager)))
+                     (dolist (rec recyclable)
+                       (let ((rpid (car rec))
+                             (old-buf (cdr rec)))
+                         (when (or (null ctab)
+                                   (not (eq old-buf (gethash rpid ctab))))
+                           (%push-stage-buf old-buf))))))
+                 (when catalog-changed
+                   (setf (asql-db-layout db) new-heaps
+                         (asql-db-btree-roots db) new-roots))
+                 (when (or catalog-changed meta-changed)
+                   (let ((new-cat (asql.storage::pg-catalog-root pager))
+                         (new-np (asql.storage::pg-n-pages pager))
+                         (new-fh (asql.storage::pg-free-head pager)))
+                     (maphash (lambda (k snap)
+                                (declare (ignore k))
+                                (when snap
+                                  (setf (hs-catalog-root snap) new-cat
+                                        (hs-n-pages snap) new-np
+                                        (hs-free-head snap) new-fh)))
+                              heap-tab)))
+                 (setf (asql-db-persist-valid db) t)
+                 (db-clear-dirty db)
+                 (setq ok t)))
+          (unless ok
+            (%clear-heap-snaps pager)))
+        ok))))
+
 (defun persist-db-incremental (db pager)
   "Publish only what changed since the last persist: the dirty tables get a
 fresh heap (their old chain is recycled onto the free list), the indexes built
@@ -1435,6 +1816,8 @@ only the modified heap page(s) directly without rebuilding the table or catalog.
          (dirty-tables (asql-db-dirty-tables db))
          (dirty-indexes (asql-db-dirty-indexes db)))
     (when (%persist-try-dirty-rows-fast db pager layout roots dirty-tables dirty-indexes)
+      (return-from persist-db-incremental t))
+    (when (%persist-try-incr-append-fast db pager layout roots dirty-tables dirty-indexes)
       (return-from persist-db-incremental t))
     (let ((names (sorted-hash-keys (asql-db-tables db)))
           (inames (if (> (hash-table-count (asql-db-indexes db)) 0)
