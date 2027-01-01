@@ -360,14 +360,92 @@ written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
 (defun %filter-rsource (rs pred-expr db params outers)
   (if (null pred-expr)
       rs
-      (let ((groups (rsource-groups rs))
-            (acc nil))
+      (let* ((groups (rsource-groups rs))
+             (single-group-p (and groups (null (cdr groups))))
+             (cpred (compile-query-expr pred-expr groups db))
+             (frame (make-reusable-frame groups))
+             (cg0 (when single-group-p (car (rowframe-groups frame))))
+             (ec (make-ectx :frame frame :outers outers :db db :params params))
+             (acc nil))
         (dolist (r (rsource-rows rs))
-          (let ((ec (make-ectx :frame (row->frame groups r) :outers outers
-                               :db db :params params)))
-            (when (sql-truthy-p (eval-expr pred-expr ec))
-              (push r acc))))
+          (when groups
+            (if single-group-p
+                (setf (colgroup-values cg0) r)
+                (fill-reusable-frame frame r)))
+          (when (sql-truthy-p (eval-expr cpred ec))
+            (push r acc)))
         (make-rsource :groups groups :rows (nreverse acc)))))
+
+(defun %pure-inner-join-p (ref)
+  "True when REF is a JOIN-REF tree of plain :INNER joins without USING/NATURAL."
+  (and (join-ref-p ref)
+       (eq (join-ref-type ref) :inner)
+       (null (join-ref-using ref))
+       (not (join-ref-natural ref))
+       (let ((l (join-ref-left ref))
+             (r (join-ref-right ref)))
+         (and (or (table-ref-p l) (%pure-inner-join-p l))
+              (or (table-ref-p r) (%pure-inner-join-p r))))))
+
+(defun %build-inner-join-with-preds (ref preds db params outers)
+  "Build a pure :INNER join tree, pushing single-table WHERE conjuncts down onto
+leaf table scans while preserving exact join order and returning unpushed
+conjuncts as (values RSOURCE REMAINING-PREDS).  Only pushes a conjunct when it
+resolves uniquely to a single leaf across ALL joined tables (so ambiguous
+unqualified column names still raise 42702)."
+  (let ((leaf-rsrcs nil)
+        (all-groups nil)
+        (remaining preds)
+        (leaf-idx 0))
+    ;; 1. Materialize all leaf sources in join order to collect full group schema.
+    (labels ((load-leaves (n)
+               (if (table-ref-p n)
+                   (let ((rs (build-from n db params outers)))
+                     (push (cons n rs) leaf-rsrcs)
+                     (setq all-groups (append all-groups (rsource-groups rs))))
+                   (progn
+                     (load-leaves (join-ref-left n))
+                     (load-leaves (join-ref-right n)))))
+             (build-node (n)
+               (if (table-ref-p n)
+                   (let* ((rs (cdr (assoc n leaf-rsrcs :test #'eq)))
+                          (my-idx leaf-idx)
+                          (local nil)
+                          (keep nil))
+                     (incf leaf-idx)
+                     (dolist (p remaining)
+                       (let ((gi (%collect-expr-group-indices p all-groups)))
+                         (if (and (listp gi) (= (length gi) 1) (= (car gi) my-idx))
+                             (push p local)
+                             (push p keep))))
+                     (setq remaining (nreverse keep))
+                     (if local
+                         (%filter-rsource rs (make-and-list (nreverse local)) db params outers)
+                         rs))
+                   (let* ((l (build-node (join-ref-left n)))
+                          (r (build-node (join-ref-right n)))
+                          (lgroups (rsource-groups l))
+                          (rgroups (rsource-groups r))
+                          (groups (append lgroups rgroups))
+                          (lrows (rsource-rows l))
+                          (rrows (rsource-rows r))
+                          (lwidth (rsource-width l))
+                          (rwidth (rsource-width r))
+                          (on (join-ref-on n))
+                          (plan (when on (analyze-join-on on groups (combined-group-offsets groups) lwidth)))
+                          (keys (car plan))
+                          (residual (cadr plan))
+                          (rows (cond
+                                  ((or (null lrows) (null rrows)) nil)
+                                  ((and keys (not (nocase-join-p on nil db)))
+                                   (hash-join-rows lrows rrows keys residual groups outers db params
+                                                   :inner lwidth rwidth))
+                                  (t
+                                   (nested-loop-join lrows rrows on groups outers db params
+                                                     :inner lwidth rwidth)))))
+                     (make-rsource :groups groups :rows rows)))))
+      (load-leaves ref)
+      (values (build-node ref) remaining))))
 
 (defun %has-cross-join-p (ref)
   (and (join-ref-p ref)
@@ -1762,6 +1840,7 @@ Returns (values COLUMN-NAMES ROWS)."
           (values fcols frows)
           (let* ((from (stmt-select-from stmt))
                  (where (stmt-select-where stmt))
+                 (remaining-where where)
                  (rs (if from
                          (or (let ((fts (asql-db-fts-tables db)))
                                (when (or (and fts (> (hash-table-count fts) 0))
@@ -1774,7 +1853,12 @@ Returns (values COLUMN-NAMES ROWS)."
                                (try-window-topk-rsource stmt db params))
                              (if (and where (%has-cross-join-p from))
                                  (%build-cross-with-preds from (conjuncts where) db params outers)
-                                 (build-from from db params outers)))
+                                 (if (and where (not use-rowid) (%pure-inner-join-p from))
+                                     (multiple-value-bind (jrs rem)
+                                         (%build-inner-join-with-preds from (conjuncts where) db params outers)
+                                       (setq remaining-where (when rem (make-and-list rem)))
+                                       jrs)
+                                     (build-from from db params outers))))
                          (make-rsource :groups nil :rows (list (make-array 0)))))
                  (groups (rsource-groups rs))
                  (width (rsource-width rs))
@@ -1790,7 +1874,7 @@ Returns (values COLUMN-NAMES ROWS)."
                  (group-by (expand-group-by (stmt-select-group-by stmt) stmt))
                  (agg-nodes (collect-agg-nodes stmt))
                  (is-agg (or group-by agg-nodes))
-                 (cwhere (when where (compile-query-expr where groups db)))
+                 (cwhere (when remaining-where (compile-query-expr remaining-where groups db)))
                  (single-group-p (and groups (null (cdr groups))))
                  (win-nodes (validate-window-usage stmt)))
             (if (and (null is-agg) (null win-nodes))
@@ -1908,23 +1992,71 @@ Returns (values COLUMN-NAMES ROWS)."
                   ;; window calls are computed over exactly that set, and only then are the
                   ;; projection expressions evaluated with the window values attached.
                   (if is-agg
-                      (let ((buckets nil))
+                      (let* ((frame (make-reusable-frame groups))
+                             (cg0 (when single-group-p (car (rowframe-groups frame))))
+                             (rec-ec (make-ectx :frame frame :outers outers
+                                                :db db :params params))
+                             (pg-p (postgres-dialect-p))
+                             (agg-specs (%compile-agg-specs agg-nodes groups db))
+                             (buckets nil))
                         (if group-by
-                            (let ((tbl (make-hash-table :test 'equal))
-                                  (all nil))
-                              (dolist (r rows)
-                                (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
-                                                      :db db :params params))
-                                       (key (mapcar (lambda (e)
-                                                      (sql-collate-key (eval-expr e ec)
-                                                                       (expr-collation-name e db)))
-                                                    group-by)))
-                                  (let ((b (gethash key tbl)))
-                                    (if b
-                                        (push r (gbucket-rows b))
-                                        (let ((nb (make-gbucket :rep r :rows (list r))))
-                                          (setf (gethash key tbl) nb)
-                                          (push nb all))))))
+                            (let* ((tbl (make-hash-table :test 'equal))
+                                   (cgby (mapcar (lambda (e) (compile-query-expr e groups db)) group-by))
+                                   (gcolls (mapcar (lambda (e) (expr-collation-name e db groups)) group-by))
+                                   (ngby (length cgby))
+                                   (all nil))
+                              (cond
+                                ((= ngby 1)
+                                 (let ((e0 (first cgby))
+                                       (c0 (first gcolls)))
+                                   (dolist (r rows)
+                                     (when groups
+                                       (if single-group-p
+                                           (setf (colgroup-values cg0) r)
+                                           (fill-reusable-frame frame r)))
+                                     (let* ((key (sql-collate-key (eval-expr e0 rec-ec) c0))
+                                            (b (gethash key tbl)))
+                                       (if b
+                                           (push r (gbucket-rows b))
+                                           (let ((nb (make-gbucket :rep r :rows (list r))))
+                                             (setf (gethash key tbl) nb)
+                                             (push nb all)))))))
+                                ((= ngby 2)
+                                 (let ((e0 (first cgby))
+                                       (e1 (second cgby))
+                                       (c0 (first gcolls))
+                                       (c1 (second gcolls)))
+                                   (dolist (r rows)
+                                     (when groups
+                                       (if single-group-p
+                                           (setf (colgroup-values cg0) r)
+                                           (fill-reusable-frame frame r)))
+                                     (let* ((key (cons (sql-collate-key (eval-expr e0 rec-ec) c0)
+                                                       (sql-collate-key (eval-expr e1 rec-ec) c1)))
+                                            (b (gethash key tbl)))
+                                       (if b
+                                           (push r (gbucket-rows b))
+                                           (let ((nb (make-gbucket :rep r :rows (list r))))
+                                             (setf (gethash key tbl) nb)
+                                             (push nb all)))))))
+                                (t
+                                 (dolist (r rows)
+                                   (when groups
+                                     (if single-group-p
+                                         (setf (colgroup-values cg0) r)
+                                         (fill-reusable-frame frame r)))
+                                   (let ((key nil))
+                                     (do ((es cgby (cdr es))
+                                          (cs gcolls (cdr cs)))
+                                         ((null es))
+                                       (push (sql-collate-key (eval-expr (car es) rec-ec) (car cs)) key))
+                                     (setq key (nreverse key))
+                                     (let ((b (gethash key tbl)))
+                                       (if b
+                                           (push r (gbucket-rows b))
+                                           (let ((nb (make-gbucket :rep r :rows (list r))))
+                                             (setf (gethash key tbl) nb)
+                                             (push nb all))))))))
                               (dolist (b all)
                                 (setf (gbucket-rows b) (nreverse (gbucket-rows b))))
                               (setq buckets (nreverse all)))
@@ -1949,14 +2081,11 @@ Returns (values COLUMN-NAMES ROWS)."
                                                       (when found t))))))
                               (passing nil))
                           (dolist (b buckets)
-                            (let* ((amap (let ((ht (make-hash-table :test 'eq)))
-                                           (dolist (node agg-nodes)
-                                             (setf (gethash node ht)
-                                                   (compute-aggregate node (gbucket-rows b) groups
-                                                                      db params outers)))
-                                           ht))
-                                   (frame (row->frame groups (gbucket-rep b)))
-                                   (ec (make-ectx :frame frame :outers outers :db db :params params
+                            (let* ((amap (%compute-bucket-aggs agg-specs (gbucket-rows b) groups
+                                                               db params outers
+                                                               frame cg0 single-group-p rec-ec pg-p))
+                                   (bframe (row->frame groups (gbucket-rep b)))
+                                   (ec (make-ectx :frame bframe :outers outers :db db :params params
                                                   :agg amap)))
                               (when (if having-aliases
                                         (let* ((vals (provisional-project-values proj ec ncols))
@@ -1965,7 +2094,7 @@ Returns (values COLUMN-NAMES ROWS)."
                                                                             :alias nil
                                                                             :names outnames
                                                                             :values vals))))
-                                               (hec (make-ectx :frame frame
+                                               (hec (make-ectx :frame bframe
                                                                :outers (cons alias-frame outers)
                                                                :db db :params params :agg amap)))
                                           (sql-truthy-p (eval-expr having hec)))

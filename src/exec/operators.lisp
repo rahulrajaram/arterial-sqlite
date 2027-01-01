@@ -26,8 +26,38 @@
 (defstruct colref-node gi ci)          ; (group index, column index) inside a frame
 (defstruct cmp-node op left right coll laff raff) ; comparison with pre-resolved collation and affinity
 (defstruct between-node arg low high not-p coll a-lo lo-a a-hi hi-a) ; BETWEEN with pre-resolved collation and affinity
+(defstruct in-const-node arg not-p coll laff ht has-null empty) ; IN (const list) with prebuilt hash set
+(defstruct case-node operand operand-aff whens else) ; compiled CASE (whens: list of (cond/val then) or (val then laff raff coll))
 (defstruct gbucket rep rows)
 (defstruct orow values base-frame agg)
+
+;;;; ---------------------------------------------------------------------------
+;;;; Pure IEEE-754 float -> decimal parts cache (PG dialect SUM/AVG/TOTAL)
+;;;; ---------------------------------------------------------------------------
+
+(defvar *pg-decimal-parts-cache* (make-hash-table :test 'eql :size 1024)
+  "Bounded pure-function cache mapping finite double-floats to (mantissa . scale)
+pairs matching PG-FLOAT-DECIMAL-PARTS.  Capped at 4096 entries.")
+
+(defun %pg-number-decimal-parts-fast (x)
+  "Fast exact replacement for PG-NUMBER-DECIMAL-PARTS.
+Handles integers and +/-0.0 without allocation; caches finite floats."
+  (cond
+    ((integerp x) (values x 0))
+    ((and (floatp x) (= x x) (= (- x x) 0.0d0))
+     (if (zerop x)
+         (values 0 0)
+         (multiple-value-bind (cached found) (gethash x *pg-decimal-parts-cache*)
+           (if found
+               (if (eq cached :nil)
+                   (values nil nil)
+                   (values (car cached) (cdr cached)))
+               (multiple-value-bind (m s) (pg-float-decimal-parts x)
+                 (when (< (hash-table-count *pg-decimal-parts-cache*) 4096)
+                   (setf (gethash x *pg-decimal-parts-cache*)
+                         (if m (cons m s) :nil)))
+                 (values m s))))))
+    (t (values nil nil))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Common table expressions (WITH)
@@ -211,6 +241,328 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
           (when (sql-truthy-p (eval-expr fil ec)) (push r kept))))
       (nreverse kept))))
 
+(defstruct agg-spec
+  "Pre-compiled specification for one aggregate AST node in a query."
+  node           ; original func-expr AST node
+  canon-node     ; earlier equivalent node if deduplicated (else NIL)
+  name           ; downcased aggregate name
+  star           ; COUNT(*) flag
+  distinct       ; DISTINCT flag
+  filter         ; original filter AST node or NIL
+  cfilter        ; compiled filter expr or NIL
+  arg            ; original 1st arg AST node or NIL
+  carg           ; compiled 1st arg expr or NIL
+  csep           ; compiled 2nd arg (separator) expr or NIL
+  coll           ; pre-resolved collation name (for DISTINCT or MIN/MAX)
+  kind)          ; keyword: :count-star :count :sum :avg :total :min :max :bool-and :bool-or :group-concat :other
+
+(defun %expr-equiv-p (a b)
+  "Conservative structural equality for deduplicating aggregate nodes."
+  (cond
+    ((eq a b) t)
+    ((or (null a) (null b)) nil)
+    ((and (col-expr-p a) (col-expr-p b))
+     (and (equal (col-expr-table a) (col-expr-table b))
+          (equal (col-expr-name a) (col-expr-name b))))
+    ((and (lit-expr-p a) (lit-expr-p b))
+     (equal (lit-expr-value a) (lit-expr-value b)))
+    ((and (colref-node-p a) (colref-node-p b))
+     (and (= (colref-node-gi a) (colref-node-gi b))
+          (= (colref-node-ci a) (colref-node-ci b))))
+    ((and (func-expr-p a) (func-expr-p b))
+     (and (string-equal (func-expr-name a) (func-expr-name b))
+          (eq (not (null (func-expr-distinct a))) (not (null (func-expr-distinct b))))
+          (eq (not (null (func-expr-star a))) (not (null (func-expr-star b))))
+          (%expr-equiv-p (func-expr-filter a) (func-expr-filter b))
+          (null (func-expr-over a)) (null (func-expr-over b))
+          (= (length (func-expr-args a)) (length (func-expr-args b)))
+          (every #'%expr-equiv-p (func-expr-args a) (func-expr-args b))))
+    (t nil)))
+
+(defun %compile-agg-specs (agg-nodes groups db)
+  "Pre-compile AGG-NODES once per query into a list of AGG-SPEC structs,
+validating FILTER clauses and deduplicating equivalent nodes."
+  (let ((specs nil)
+        (canon-list nil))
+    (dolist (node agg-nodes (nreverse specs))
+      (let* ((nm (string-downcase (func-expr-name node)))
+             (distinct (func-expr-distinct node))
+             (star (func-expr-star node))
+             (fil (func-expr-filter node))
+             (args (func-expr-args node))
+             (arg (first args))
+             (sep (second args))
+             (dup (find-if (lambda (prev) (%expr-equiv-p node prev)) canon-list)))
+        (if dup
+            (push (make-agg-spec :node node :canon-node dup :name nm) specs)
+            (progn
+              (when fil
+                (walk-expr (lambda (x)
+                             (when (aggregate-func-node-p x)
+                               (error 'sql-runtime-error :code "42803"
+                                      :message "misuse of aggregate function in FILTER clause")))
+                           fil))
+              (when (and distinct (/= (length args) 1))
+                (error 'sql-runtime-error
+                       :message "DISTINCT aggregates must have exactly one argument"))
+              (let ((kind (cond
+                            ((and (string= nm "count") star) :count-star)
+                            ((string= nm "count") :count)
+                            ((string= nm "sum") :sum)
+                            ((string= nm "avg") :avg)
+                            ((string= nm "total") :total)
+                            ((string= nm "min") :min)
+                            ((string= nm "max") :max)
+                            ((or (string= nm "bool_and") (string= nm "every")) :bool-and)
+                            ((string= nm "bool_or") :bool-or)
+                            ((string= nm "group_concat") :group-concat)
+                            (t :other)))
+                    (cfil (when fil (compile-query-expr fil groups db)))
+                    (carg (when arg (compile-query-expr arg groups db)))
+                    (csep (when sep (compile-query-expr sep groups db)))
+                    (coll (when (and arg (or distinct (string= nm "min") (string= nm "max")))
+                            (expr-collation-name arg db groups))))
+                (push node canon-list)
+                (push (make-agg-spec :node node
+                                     :canon-node nil
+                                     :name nm
+                                     :star star
+                                     :distinct distinct
+                                     :filter fil
+                                     :cfilter cfil
+                                     :arg arg
+                                     :carg carg
+                                     :csep csep
+                                     :coll coll
+                                     :kind kind)
+                      specs))))))))
+
+(defstruct agg-state
+  "Mutable per-bucket accumulator state for one compiled AGG-SPEC."
+  spec
+  (cnt 0)
+  (total +sql-null+)
+  (overflow nil)
+  (approx nil)
+  (dec-ok nil)
+  (dec-init nil)
+  (dec-m 0)
+  (dec-s 0)
+  (best +sql-null+)
+  (saw-non-null nil)
+  (acc nil)
+  (parts nil)
+  (seen nil))
+
+(defun %init-agg-state (sp pg-p)
+  (let ((kind (agg-spec-kind sp)))
+    (make-agg-state
+     :spec sp
+     :dec-ok (and pg-p (or (eq kind :sum) (eq kind :avg) (eq kind :total)))
+     :seen (when (agg-spec-distinct sp) (make-hash-table :test 'equal)))))
+
+(defun %update-agg-state (st ec pg-p)
+  "Update one accumulator state ST from the current row context EC."
+  (let* ((sp (agg-state-spec st))
+         (cfil (agg-spec-cfilter sp)))
+    (when (and cfil (not (sql-truthy-p (eval-expr cfil ec))))
+      (return-from %update-agg-state nil))
+    (let ((kind (agg-spec-kind sp)))
+      (case kind
+        (:count-star
+         (setf (agg-state-cnt st) (1+ (agg-state-cnt st))))
+        (:count
+         (let ((v (eval-expr (agg-spec-carg sp) ec)))
+           (unless (sql-null-p v)
+             (if (agg-spec-distinct sp)
+                 (let ((k (sql-collate-key v (agg-spec-coll sp)))
+                       (seen (agg-state-seen st)))
+                   (unless (nth-value 1 (gethash k seen))
+                     (setf (gethash k seen) t)
+                     (setf (agg-state-cnt st) (1+ (agg-state-cnt st)))))
+                 (setf (agg-state-cnt st) (1+ (agg-state-cnt st)))))))
+        ((:sum :avg :total)
+         (let ((v (eval-expr (agg-spec-carg sp) ec)))
+           (unless (sql-null-p v)
+             (let ((distinct (agg-spec-distinct sp)))
+               (when distinct
+                 (let ((k (sql-collate-key v (agg-spec-coll sp)))
+                       (seen (agg-state-seen st)))
+                   (when (nth-value 1 (gethash k seen))
+                     (return-from %update-agg-state nil))
+                   (setf (gethash k seen) t)))
+               (let ((n (if (or (integerp v) (floatp v)) v (sql-to-number v)))
+                     (total (agg-state-total st)))
+                 (cond
+                   ((integerp n)
+                    (when (and pg-p (agg-state-dec-ok st) (agg-state-dec-init st))
+                      (multiple-value-bind (nm ns)
+                          (pg-decimal-add-parts (agg-state-dec-m st) (agg-state-dec-s st) n 0)
+                        (setf (agg-state-dec-m st) nm
+                              (agg-state-dec-s st) ns)))
+                    (cond
+                      ((sql-null-p total)
+                       (setf (agg-state-total st) n))
+                      ((and (not (agg-state-overflow st)) (not (agg-state-approx st)) (integerp total))
+                       (let ((s (+ total n)))
+                         (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
+                             (setf (agg-state-total st) s)
+                             (setf (agg-state-overflow st) t
+                                   (agg-state-total st) (float s 1.0d0)))))
+                      (t
+                       (setf (agg-state-total st) (+ (sql-to-float total) (float n 1.0d0))))))
+                   (t
+                    (when (and pg-p (agg-state-dec-ok st))
+                      (unless (agg-state-dec-init st)
+                        (setf (agg-state-dec-init st) t)
+                        (cond
+                          ((sql-null-p total)
+                           (setf (agg-state-dec-m st) 0
+                                 (agg-state-dec-s st) 0))
+                          ((and (integerp total) (not (agg-state-approx st)))
+                           (setf (agg-state-dec-m st) total
+                                 (agg-state-dec-s st) 0))
+                          (t
+                           (setf (agg-state-dec-ok st) nil))))
+                      (if (and (floatp n) (zerop n))
+                          nil
+                          (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast n)
+                            (if mn
+                                (multiple-value-bind (nm ns)
+                                    (pg-decimal-add-parts (agg-state-dec-m st) (agg-state-dec-s st) mn sn)
+                                  (setf (agg-state-dec-m st) nm
+                                        (agg-state-dec-s st) ns))
+                                (setf (agg-state-dec-ok st) nil)))))
+                    (setf (agg-state-approx st) t)
+                    (setf (agg-state-total st)
+                          (if (sql-null-p total)
+                              (sql-to-float n)
+                              (+ (sql-to-float total) (sql-to-float n)))))))
+               (setf (agg-state-cnt st) (1+ (agg-state-cnt st)))))))
+        ((:min :max)
+         (let ((v (eval-expr (agg-spec-carg sp) ec)))
+           (unless (sql-null-p v)
+             (let ((best (agg-state-best st)))
+               (if (sql-null-p best)
+                   (setf (agg-state-best st) v)
+                   (let ((c (sql-value-compare v best (agg-spec-coll sp))))
+                     (when (if (eq kind :min) (< c 0) (> c 0))
+                       (setf (agg-state-best st) v))))))))
+        ((:bool-and :bool-or)
+         (let ((v (eval-expr (agg-spec-carg sp) ec)))
+           (unless (sql-null-p v)
+             (when (agg-spec-distinct sp)
+               (let ((k (sql-collate-key v (agg-spec-coll sp)))
+                     (seen (agg-state-seen st)))
+                 (when (nth-value 1 (gethash k seen))
+                   (return-from %update-agg-state nil))
+                 (setf (gethash k seen) t)))
+             (let ((tv (sql-truthy-p v)))
+               (cond
+                 ((not (agg-state-saw-non-null st))
+                  (setf (agg-state-saw-non-null st) t
+                        (agg-state-acc st) tv))
+                 ((eq kind :bool-or)
+                  (setf (agg-state-acc st) (or (agg-state-acc st) tv)))
+                 (t
+                  (setf (agg-state-acc st) (and (agg-state-acc st) tv))))))))
+        (:group-concat
+         (let ((v (eval-expr (agg-spec-carg sp) ec)))
+           (unless (sql-null-p v)
+             (when (agg-spec-distinct sp)
+               (let ((k (sql-collate-key v (agg-spec-coll sp)))
+                     (seen (agg-state-seen st)))
+                 (when (nth-value 1 (gethash k seen))
+                   (return-from %update-agg-state nil))
+                 (setf (gethash k seen) t)))
+             (let ((parts (agg-state-parts st))
+                   (csep (agg-spec-csep sp)))
+               (when (> (agg-state-cnt st) 0)
+                 (if csep
+                     (let ((sv (eval-expr csep ec)))
+                       (unless (sql-null-p sv)
+                         (push (sql-to-text sv) parts)))
+                     (push "," parts)))
+               (push (sql-to-text v) parts)
+               (setf (agg-state-parts st) parts
+                     (agg-state-cnt st) (1+ (agg-state-cnt st)))))))))))
+
+(defun %finalize-agg-state (st pg-p)
+  (let* ((sp (agg-state-spec st))
+         (kind (agg-spec-kind sp))
+         (cnt (agg-state-cnt st)))
+    (case kind
+      ((:count-star :count) cnt)
+      (:total
+       (cond ((= cnt 0) 0.0d0)
+             ((and (agg-state-dec-ok st) (agg-state-approx st) (agg-state-dec-init st))
+              (pg-decimal-parts-to-float (agg-state-dec-m st) (agg-state-dec-s st)))
+             (t (sql-to-float (agg-state-total st)))))
+      (:avg
+       (if (= cnt 0)
+           +sql-null+
+           (/ (if (and (agg-state-dec-ok st) (agg-state-approx st) (agg-state-dec-init st))
+                  (pg-decimal-parts-to-float (agg-state-dec-m st) (agg-state-dec-s st))
+                  (sql-to-float (agg-state-total st)))
+              (float cnt 1.0d0))))
+      (:sum
+       (when (and (agg-state-overflow st) (not (agg-state-approx st)))
+         (error 'sql-runtime-error :code "22003" :message "integer overflow"))
+       (if (and (agg-state-approx st) (agg-state-dec-ok st) (agg-state-dec-init st) (> cnt 0))
+           (pg-decimal-parts-to-float (agg-state-dec-m st) (agg-state-dec-s st))
+           (agg-state-total st)))
+      ((:min :max) (agg-state-best st))
+      ((:bool-and :bool-or)
+       (cond ((not (agg-state-saw-non-null st)) +sql-null+)
+             (pg-p (if (agg-state-acc st) "t" "f"))
+             (t (if (agg-state-acc st) 1 0))))
+      (:group-concat
+       (if (= cnt 0)
+           +sql-null+
+           (apply #'concatenate 'string (nreverse (agg-state-parts st))))))))
+
+(defun %compute-bucket-aggs (specs rows groups db params outers frame cg0 single-group-p ec pg-p)
+  "Compute all compiled AGG-SPECS for one bucket's ROWS in a single pass,
+returning the hash table mapping AST node -> value."
+  (let ((amap (make-hash-table :test 'eq))
+        (fast-states nil)
+        (slow-specs nil)
+        (dup-specs nil))
+    (dolist (sp specs)
+      (cond
+        ((agg-spec-canon-node sp)
+         (push sp dup-specs))
+        ((eq (agg-spec-kind sp) :other)
+         (push sp slow-specs))
+        (t
+         (push (%init-agg-state sp pg-p) fast-states))))
+    (setq fast-states (nreverse fast-states))
+    ;; Fast single-pass loop over all rows using the shared mutable frame/ec
+    (when fast-states
+      (if (and (null (cdr fast-states))
+               (eq (agg-spec-kind (agg-state-spec (car fast-states))) :count-star)
+               (null (agg-spec-cfilter (agg-state-spec (car fast-states)))))
+          (setf (agg-state-cnt (car fast-states)) (length rows))
+          (dolist (r rows)
+            (when groups
+              (if single-group-p
+                  (setf (colgroup-values cg0) r)
+                  (fill-reusable-frame frame r)))
+            (dolist (st fast-states)
+              (%update-agg-state st ec pg-p))))
+      (dolist (st fast-states)
+        (setf (gethash (agg-spec-node (agg-state-spec st)) amap)
+              (%finalize-agg-state st pg-p))))
+    ;; Fallback for extension / geopoly aggregates
+    (dolist (sp slow-specs)
+      (setf (gethash (agg-spec-node sp) amap)
+            (compute-aggregate (agg-spec-node sp) rows groups db params outers)))
+    ;; Copy deduplicated aggregate results
+    (dolist (sp dup-specs)
+      (setf (gethash (agg-spec-node sp) amap)
+            (gethash (agg-spec-canon-node sp) amap)))
+    amap))
+
 (defun compute-aggregate (node rows groups db params outers)
   "Evaluate aggregate call NODE over the group's ROWS."
   (let ((nm (string-downcase (func-expr-name node)))
@@ -227,7 +579,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
            (let ((arg (first (func-expr-args node)))
                  (coll (and distinct (expr-collation-name (first (func-expr-args node)) db groups)))
                  (cnt 0)
-                 (seen (make-hash-table :test 'equal)))
+                 (seen (when distinct (make-hash-table :test 'equal))))
              (dolist (r rows)
                (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
                                      :db db :params params))
@@ -246,7 +598,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
              (coll (and distinct (expr-collation-name (first (func-expr-args node)) db groups)))
              (cnt 0)
              (parts nil)
-             (seen (make-hash-table :test 'equal)))
+             (seen (when distinct (make-hash-table :test 'equal))))
          (dolist (r rows)
            (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
                                  :db db :params params))
@@ -275,10 +627,11 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
              (overflow nil)
              (approx nil)
              (dec-ok (postgres-dialect-p))
+             (dec-init nil)
              (dec-m 0)
              (dec-s 0)
              (cnt 0)
-             (seen (make-hash-table :test 'equal)))
+             (seen (when distinct (make-hash-table :test 'equal))))
          (dolist (r rows)
            (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
                                  :db db :params params))
@@ -287,16 +640,13 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                (let ((k (if distinct (sql-collate-key v coll) nil)))
                  (when (or (not distinct) (not (nth-value 1 (gethash k seen))))
                    (when distinct (setf (gethash k seen) t))
-                   (let ((n (sql-to-number v)))
-                     (when dec-ok
-                       (multiple-value-bind (mn sn) (pg-number-decimal-parts n)
-                         (if mn
-                             (multiple-value-bind (nm ns)
-                                 (pg-decimal-add-parts dec-m dec-s mn sn)
-                               (setq dec-m nm dec-s ns))
-                             (setq dec-ok nil))))
+                   (let ((n (if (or (integerp v) (floatp v)) v (sql-to-number v))))
                      (cond
                        ((integerp n)
+                        (when (and dec-ok dec-init)
+                          (multiple-value-bind (nm ns)
+                              (pg-decimal-add-parts dec-m dec-s n 0)
+                            (setq dec-m nm dec-s ns)))
                         (cond
                           ((sql-null-p total)
                            (setq total n))
@@ -309,6 +659,19 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                           (t
                            (setq total (+ (sql-to-float total) (float n 1.0d0))))))
                        (t
+                        (when dec-ok
+                          (unless dec-init
+                            (setq dec-init t)
+                            (cond ((sql-null-p total) (setq dec-m 0 dec-s 0))
+                                  ((and (integerp total) (not approx)) (setq dec-m total dec-s 0))
+                                  (t (setq dec-ok nil))))
+                          (unless (and (floatp n) (zerop n))
+                            (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast n)
+                              (if mn
+                                  (multiple-value-bind (nm ns)
+                                      (pg-decimal-add-parts dec-m dec-s mn sn)
+                                    (setq dec-m nm dec-s ns))
+                                  (setq dec-ok nil)))))
                         (setq approx t)
                         (setq total (if (sql-null-p total)
                                         (sql-to-float n)
@@ -316,12 +679,12 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                    (incf cnt))))))
          (cond ((string= nm "total")
                 (cond ((= cnt 0) 0.0d0)
-                      ((and dec-ok approx) (pg-decimal-parts-to-float dec-m dec-s))
+                      ((and dec-ok approx dec-init) (pg-decimal-parts-to-float dec-m dec-s))
                       (t (sql-to-float total))))
                ((string= nm "avg")
                 (if (= cnt 0)
                     +sql-null+
-                    (/ (if (and dec-ok approx)
+                    (/ (if (and dec-ok approx dec-init)
                            (pg-decimal-parts-to-float dec-m dec-s)
                            (sql-to-float total))
                        (float cnt 1.0d0))))
@@ -329,7 +692,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                 (when (and overflow (not approx))
                   (error 'sql-runtime-error :code "22003"
                          :message "integer overflow"))
-                (if (and approx dec-ok (> cnt 0))
+                (if (and approx dec-ok dec-init (> cnt 0))
                     (pg-decimal-parts-to-float dec-m dec-s)
                     total)))))
       ((or (string= nm "min") (string= nm "max"))
@@ -353,7 +716,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
              (is-or (string= nm "bool_or"))
              (saw-non-null nil)
              (acc nil)
-             (seen (make-hash-table :test 'equal)))
+             (seen (when distinct (make-hash-table :test 'equal))))
          (dolist (r rows)
            (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
                                  :db db :params params))
@@ -1496,6 +1859,8 @@ CMP-NODE / BETWEEN-NODE.  Never mutates cached AST nodes."
     ((colref-node-p e) e)
     ((cmp-node-p e) e)
     ((between-node-p e) e)
+    ((in-const-node-p e) e)
+    ((case-node-p e) e)
     ((binary-expr-p e)
      (let* ((op (binary-expr-op e))
             (orig-l (binary-expr-left e))
@@ -1582,6 +1947,7 @@ CMP-NODE / BETWEEN-NODE.  Never mutates cached AST nodes."
     ((func-expr-p e)
      (if (or (func-expr-over e)
              (func-expr-filter e)
+             (aggregate-func-node-p e)
              (member (string-downcase (func-expr-name e))
                      *fts5-aux-func-names* :test #'string=))
          e
@@ -1600,7 +1966,91 @@ CMP-NODE / BETWEEN-NODE.  Never mutates cached AST nodes."
                                :filter nil
                                :over nil)
                e))))
-    ;; Keep in-expr, case-expr, match-expr, exists-expr, subquery-expr, param-expr,
+    ((in-expr-p e)
+     (let* ((q (in-expr-query e))
+            (arg-e (in-expr-arg e))
+            (items (in-expr-items e)))
+       (if (or q
+               (row-expr-p arg-e)
+               (subquery-expr-p arg-e)
+               (not (or (lit-expr-p arg-e)
+                        (colref-node-p arg-e)
+                        (and (col-expr-p arg-e)
+                             (%resolve-col-gi-ci groups (col-expr-table arg-e) (col-expr-name arg-e))))))
+           e
+           (let ((all-lit t))
+             (dolist (it items)
+               (unless (and (lit-expr-p it)
+                            (not (row-expr-p it)))
+                 (setq all-lit nil)
+                 (return)))
+             (if (not all-lit)
+                 e
+                 (let* ((vaff (expr-affinity arg-e db groups))
+                        (coll (%normalize-coll (expr-collation-name arg-e db groups)))
+                        (has-null nil)
+                        (empty (null items))
+                        (shared-init nil)
+                        (shared-laff nil)
+                        (shared-raff nil)
+                        (aff-ok t)
+                        (ht (when items (make-hash-table :test 'equal :size (max 8 (* 2 (length items)))))))
+                   (dolist (it items)
+                     (let ((rv (let ((raw (lit-expr-value it)))
+                                 (if (eq raw :null) +sql-null+ raw))))
+                       (if (sql-null-p rv)
+                           (setq has-null t)
+                           (multiple-value-bind (laff raff)
+                               (sql-comparison-affinities vaff (expr-affinity it db groups))
+                             (if (not shared-init)
+                                 (setq shared-init t
+                                       shared-laff laff
+                                       shared-raff raff)
+                                 (unless (and (eq laff shared-laff) (eq raff shared-raff))
+                                   (setq aff-ok nil)
+                                   (return)))
+                             (let ((rk (sql-collate-key
+                                        (if raff (sql-apply-affinity rv raff) rv)
+                                        coll)))
+                               (setf (gethash rk ht) t))))))
+                   (if (not aff-ok)
+                       e
+                       (make-in-const-node :arg (compile-query-expr arg-e groups db)
+                                           :not-p (in-expr-not-p e)
+                                           :coll coll
+                                           :laff shared-laff
+                                           :ht ht
+                                           :has-null has-null
+                                           :empty empty))))))))
+    ((case-expr-p e)
+     (let ((operand (case-expr-operand e)))
+       (if operand
+           (let ((oa (expr-affinity operand db groups))
+                 (cwhens nil))
+             (dolist (w (case-expr-whens e))
+               (let ((we (car w))
+                     (te (cdr w)))
+                 (multiple-value-bind (laff raff)
+                     (sql-comparison-affinities oa (expr-affinity we db groups))
+                   (let ((coll (%normalize-coll (compare-collation db operand we groups))))
+                     (push (list (compile-query-expr we groups db)
+                                 (compile-query-expr te groups db)
+                                 laff raff coll)
+                           cwhens)))))
+             (make-case-node :operand (compile-query-expr operand groups db)
+                             :operand-aff oa
+                             :whens (nreverse cwhens)
+                             :else (compile-query-expr (case-expr-else e) groups db)))
+           (let ((cwhens nil))
+             (dolist (w (case-expr-whens e))
+               (push (cons (compile-query-expr (car w) groups db)
+                           (compile-query-expr (cdr w) groups db))
+                     cwhens))
+             (make-case-node :operand nil
+                             :operand-aff nil
+                             :whens (nreverse cwhens)
+                             :else (compile-query-expr (case-expr-else e) groups db))))))
+    ;; Keep match-expr, exists-expr, subquery-expr, param-expr,
     ;; raise-expr, star-expr untouched (they either inspect col-expr directly for
     ;; collations/table names or run their own SELECT compilation).
     (t e)))
@@ -2039,6 +2489,43 @@ honouring per-element affinity and collation."
                                         (if hi-a (sql-apply-affinity hi hi-a) hi)
                                         coll))))
        (if (between-node-not-p e) (sql-not r) r)))
+    ((in-const-node-p e)
+     (let* ((notp (in-const-node-not-p e)))
+       (if (in-const-node-empty e)
+           (if notp 1 0)
+           (let ((v (eval-expr (in-const-node-arg e) ec)))
+             (if (sql-null-p v)
+                 +sql-null+
+                 (let* ((laff (in-const-node-laff e))
+                        (lv (if laff (sql-apply-affinity v laff) v))
+                        (k (sql-collate-key lv (in-const-node-coll e)))
+                        (found (nth-value 1 (gethash k (in-const-node-ht e)))))
+                   (cond
+                     (found (if notp 0 1))
+                     ((in-const-node-has-null e) +sql-null+)
+                     (t (if notp 1 0)))))))))
+    ((case-node-p e)
+     (let ((operand (case-node-operand e)))
+       (if operand
+           (let ((ov (eval-expr operand ec)))
+             (dolist (w (case-node-whens e)
+                        (let ((el (case-node-else e)))
+                          (if el (eval-expr el ec) +sql-null+)))
+               (let ((tv (eval-expr (first w) ec)))
+                 (when (and (not (sql-null-p ov)) (not (sql-null-p tv)))
+                   (let ((laff (third w))
+                         (raff (fourth w))
+                         (coll (fifth w)))
+                     (when (= 0 (sql-value-compare
+                                 (if laff (sql-apply-affinity ov laff) ov)
+                                 (if raff (sql-apply-affinity tv raff) tv)
+                                 coll))
+                       (return (eval-expr (second w) ec))))))))
+           (dolist (w (case-node-whens e)
+                      (let ((el (case-node-else e)))
+                        (if el (eval-expr el ec) +sql-null+)))
+             (when (sql-truthy-p (eval-expr (car w) ec))
+               (return (eval-expr (cdr w) ec)))))))
     ((collate-expr-p e) (eval-expr (collate-expr-arg e) ec))
     ((raise-expr-p e) (eval-raise-expr e ec))
     ((match-expr-p e) (fts5-eval-match e ec))
@@ -3177,47 +3664,87 @@ JTYPE is :inner, :left, :right or :full.  Rows of the preserved side that find
 no partner are emitted NULL-padded on the other side, exactly like the
 nested-loop join."
   (let* ((nr (length rrows))
-         (rrowv (coerce rrows 'vector))
-         (rmatched (make-array nr :initial-element nil))
+         (need-right (or (eq jtype :right) (eq jtype :full)))
+         (need-left (or (eq jtype :left) (eq jtype :full)))
+         (single-key (null (cdr keys)))
+         (sk-l (when single-key (car (car keys))))
+         (sk-r (when single-key (cdr (car keys))))
          (ht (make-hash-table :test 'equal :size (max 16 nr)))
-         (null-left (make-null-vector lwidth))
-         (null-right (make-null-vector rwidth))
-         (residual-expr (when residual (make-and-list residual)))
+         (residual-expr (when residual (compile-query-expr (make-and-list residual) groups db)))
+         (res-frame (when residual-expr (make-reusable-frame groups)))
+         (res-ec (when residual-expr
+                   (make-ectx :frame res-frame :outers outers :db db :params params)))
          (acc nil))
-    ;; build side: the right rows, bucketed by key (a row with a NULL key is
-    ;; never bucketed: NULL = NULL is unknown, so it can never join)
-    (dotimes (i nr)
-      (let ((rr (aref rrowv i)))
-        (multiple-value-bind (k ok) (join-key rr keys nil)
-          (when ok (push (cons i rr) (gethash k ht))))))
-    ;; restore right-source order inside each bucket (never mutate during maphash)
-    (let ((bkeys nil))
-      (maphash (lambda (k v) (declare (ignore v)) (push k bkeys)) ht)
-      (dolist (k bkeys)
-        (setf (gethash k ht) (nreverse (gethash k ht)))))
-    ;; probe side: the left source, in order
-    (dolist (lr lrows)
-      (let ((matched nil))
-        (multiple-value-bind (k ok) (join-key lr keys t)
-          (when ok
-            (dolist (pair (gethash k ht))
-              (let ((combined (concat-rows lr (cdr pair))))
-                (when (or (null residual-expr)
-                          (sql-truthy-p
-                           (eval-expr residual-expr
-                                      (make-ectx :frame (row->frame groups combined)
-                                                 :outers outers :db db :params params))))
-                  (setq matched t)
-                  (setf (aref rmatched (car pair)) t)
-                  (push combined acc))))))
-        (when (and (member jtype '(:left :full)) (not matched))
-          (push (concat-rows lr null-right) acc))))
-    ;; unmatched right rows, in right-source order (RIGHT / FULL joins)
-    (when (member jtype '(:right :full))
-      (dotimes (i nr)
-        (unless (aref rmatched i)
-          (push (concat-rows null-left (aref rrowv i)) acc))))
-    (nreverse acc)))
+    (if need-right
+        (let ((rrowv (coerce rrows 'vector))
+              (rmatched (make-array nr :initial-element nil))
+              (null-left (make-null-vector lwidth))
+              (null-right (make-null-vector rwidth)))
+          ;; Build right rows in reverse order so each bucket is already in forward order.
+          (do ((i (1- nr) (1- i)))
+              ((< i 0))
+            (let ((rr (aref rrowv i)))
+              (if single-key
+                  (let ((v (aref rr sk-r)))
+                    (unless (sql-null-p v)
+                      (let ((k (if (integerp v) v (sql-value-key v))))
+                        (push (cons i rr) (gethash k ht)))))
+                  (multiple-value-bind (k ok) (join-key rr keys nil)
+                    (when ok (push (cons i rr) (gethash k ht)))))))
+          ;; Probe side: the left source, in order
+          (dolist (lr lrows)
+            (let ((matched nil)
+                  (bucket (if single-key
+                              (let ((v (aref lr sk-l)))
+                                (unless (sql-null-p v)
+                                  (gethash (if (integerp v) v (sql-value-key v)) ht)))
+                              (multiple-value-bind (k ok) (join-key lr keys t)
+                                (when ok (gethash k ht))))))
+              (dolist (pair bucket)
+                (let ((combined (concat-rows lr (cdr pair))))
+                  (when (or (null residual-expr)
+                            (progn
+                              (fill-reusable-frame res-frame combined)
+                              (sql-truthy-p (eval-expr residual-expr res-ec))))
+                    (setq matched t)
+                    (setf (aref rmatched (car pair)) t)
+                    (push combined acc))))
+              (when (and need-left (not matched))
+                (push (concat-rows lr null-right) acc))))
+          ;; Unmatched right rows, in right-source order
+          (dotimes (i nr)
+            (unless (aref rmatched i)
+              (push (concat-rows null-left (aref rrowv i)) acc)))
+          (nreverse acc))
+        ;; Fast path for :inner and :left joins: no rmatched array, no (cons i rr) wrappers.
+        (let ((null-right (when need-left (make-null-vector rwidth))))
+          (dolist (rr (reverse rrows))
+            (if single-key
+                (let ((v (aref rr sk-r)))
+                  (unless (sql-null-p v)
+                    (let ((k (if (integerp v) v (sql-value-key v))))
+                      (push rr (gethash k ht)))))
+                (multiple-value-bind (k ok) (join-key rr keys nil)
+                  (when ok (push rr (gethash k ht))))))
+          (dolist (lr lrows)
+            (let ((matched nil)
+                  (bucket (if single-key
+                              (let ((v (aref lr sk-l)))
+                                (unless (sql-null-p v)
+                                  (gethash (if (integerp v) v (sql-value-key v)) ht)))
+                              (multiple-value-bind (k ok) (join-key lr keys t)
+                                (when ok (gethash k ht))))))
+              (dolist (rr bucket)
+                (let ((combined (concat-rows lr rr)))
+                  (when (or (null residual-expr)
+                            (progn
+                              (fill-reusable-frame res-frame combined)
+                              (sql-truthy-p (eval-expr residual-expr res-ec))))
+                    (setq matched t)
+                    (push combined acc))))
+              (when (and need-left (not matched))
+                (push (concat-rows lr null-right) acc))))
+          (nreverse acc)))))
 
 (defun nested-loop-join (lrows rrows on groups outers db params jtype
                          lwidth rwidth)
