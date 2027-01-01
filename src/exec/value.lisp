@@ -121,6 +121,188 @@ In PG mode raise SQLSTATE 22003 (bigint out of range); in SQLite mode promote to
 ;;;; Float / numeric formatting
 ;;;; ---------------------------------------------------------------------------
 
+(defparameter *pg-pow10-table*
+  (let ((arr (make-array 31)))
+    (setf (aref arr 0) 1)
+    (loop for i from 1 to 30 do (setf (aref arr i) (* (aref arr (1- i)) 10)))
+    arr)
+  "Exact powers of 10 from 10^0 through 10^30 for fast decimal formatting.")
+
+(defun %pg-fast-pow10 (k)
+  (if (<= k 30) (svref *pg-pow10-table* k) (expt 10 k)))
+
+(defun %pg-strip-trailing-zeros (s)
+  (let ((end (length s)))
+    (loop while (and (> end 1) (char= (char s (1- end)) #\0))
+          do (decf end))
+    (if (= end (length s)) s (subseq s 0 end))))
+
+(defun %pg-float-finite-p (x)
+  "Return T when float X is finite (neither NaN nor +/-Infinity), safe under trapping runtimes."
+  (and (floatp x)
+       (= x x)
+       (handler-case (= (- x x) (if (typep x 'single-float) 0.0f0 0.0d0))
+         (error () nil))))
+
+(defun %pg-float-shortest-digits (x float4-p)
+  "Compute PostgreSQL-17 Ryu-parity shortest decimal for finite non-zero float X.
+Uses strict-open-interval Burger-Dybvig with tie-to-even rounding.
+Returns (VALUES neg-p digits exp10) where X ~ (-1)^neg * 0.digits * 10^(exp10 + 1)."
+  (multiple-value-bind (sig exp sgn) (integer-decode-float x)
+    (let* ((min-exp (if float4-p -149 -1074))
+           (norm-sig (if float4-p #.(ash 1 23) #.(ash 1 52)))
+           (unequal-margins (and (= sig norm-sig) (> exp min-exp)))
+           (r (if (>= exp 0)
+                  (ash sig (if unequal-margins (+ exp 2) (1+ exp)))
+                  (ash sig (if unequal-margins 2 1))))
+           (s (if (>= exp 0)
+                  (if unequal-margins 4 2)
+                  (ash 1 (- (if unequal-margins 2 1) exp))))
+           (m+ (if (>= exp 0)
+                   (ash 1 (if unequal-margins (1+ exp) exp))
+                   (if unequal-margins 2 1)))
+           (m- (if (>= exp 0) (ash 1 exp) 1))
+           (k 0))
+      (let ((est (floor (* (- (+ (integer-length r) 1) (integer-length s)) 30103) 100000)))
+        (cond
+          ((> est 0)
+           (setq s (* s (%pg-fast-pow10 est))
+                 k est))
+          ((< est 0)
+           (let ((p10 (%pg-fast-pow10 (- est))))
+             (setq r (* r p10)
+                   m+ (* m+ p10)
+                   m- (* m- p10)
+                   k est)))))
+      (loop while (<= (+ r m+) s) do
+        (setq r (* r 10)
+              m+ (* m+ 10)
+              m- (* m- 10)
+              k (1- k)))
+      (loop while (> (+ r m+) (* s 10)) do
+        (setq s (* s 10)
+              k (1+ k)))
+      (let ((mant 0))
+        (loop
+          (multiple-value-bind (d rem) (truncate r s)
+            (setq r rem)
+            (let ((tc1 (< r m-))
+                  (tc2 (> (+ r m+) s)))
+              (cond
+                ((and (not tc1) (not tc2))
+                 (setq mant (+ (* mant 10) d))
+                 (setq r (* r 10)
+                       m+ (* m+ 10)
+                       m- (* m- 10)))
+                ((and tc1 (not tc2))
+                 (setq mant (+ (* mant 10) d))
+                 (return))
+                ((and tc2 (not tc1))
+                 (setq mant (+ (* mant 10) (1+ d)))
+                 (return))
+                (t
+                 (let ((r2 (* r 2)))
+                   (setq mant (+ (* mant 10)
+                                 (if (or (< r2 s) (and (= r2 s) (evenp d)))
+                                     d
+                                     (1+ d)))))
+                 (return))))))
+        (values (< sgn 0) (%pg-strip-trailing-zeros (format nil "~D" mant)) k)))))
+
+(defun %pg-float-g-digits (x ndig)
+  "Round finite non-zero float X to NDIG significant decimal digits (round-half-to-even).
+Returns (VALUES neg-p digits exp10) matching C snprintf(\"%.*g\", ndig, x)."
+  (multiple-value-bind (sig exp sgn) (integer-decode-float x)
+    (let ((num (if (>= exp 0) (ash sig exp) sig))
+          (den (if (>= exp 0) 1 (ash 1 (- exp))))
+          (k 0))
+      (let ((est (floor (* (- (integer-length num) (integer-length den)) 30103) 100000)))
+        (cond
+          ((> est 0)
+           (setq den (* den (%pg-fast-pow10 est))
+                 k est))
+          ((< est 0)
+           (setq num (* num (%pg-fast-pow10 (- est)))
+                 k est))))
+      (loop while (< num den) do
+        (setq num (* num 10)
+              k (1- k)))
+      (loop while (>= num (* den 10)) do
+        (setq den (* den 10)
+              k (1+ k)))
+      (let ((p10-nm1 (%pg-fast-pow10 (1- ndig)))
+            (p10-n (%pg-fast-pow10 ndig)))
+        (multiple-value-bind (q r) (truncate (* num p10-nm1) den)
+          (let ((r2 (* r 2)))
+            (when (or (> r2 den) (and (= r2 den) (oddp q)))
+              (incf q)))
+          (when (= q p10-n)
+            (setq q p10-nm1)
+            (incf k))
+          (values (< sgn 0) (%pg-strip-trailing-zeros (format nil "~D" q)) k))))))
+
+(defun %pg-format-float-digits (neg-p digits k sci-hi)
+  "Render (NEG-P, DIGITS, K) in PostgreSQL text format (scientific when K < -4 or K >= SCI-HI)."
+  (with-output-to-string (out)
+    (when neg-p (write-char #\- out))
+    (let ((len (length digits)))
+      (if (or (< k -4) (>= k sci-hi))
+          (progn
+            (write-char (char digits 0) out)
+            (when (> len 1)
+              (write-char #\. out)
+              (write-string digits out :start 1))
+            (write-char #\e out)
+            (write-char (if (< k 0) #\- #\+) out)
+            (let ((ak (abs k)))
+              (when (< ak 10) (write-char #\0 out))
+              (format out "~D" ak)))
+          (cond
+            ((< k 0)
+             (write-string "0." out)
+             (dotimes (i (- (- k) 1)) (write-char #\0 out))
+             (write-string digits out))
+            ((>= (1+ k) len)
+             (write-string digits out)
+             (dotimes (i (- (1+ k) len)) (write-char #\0 out)))
+            (t
+             (write-string digits out :start 0 :end (1+ k))
+             (write-char #\. out)
+             (write-string digits out :start (1+ k))))))))
+
+(defun pg-format-float (v &optional float4-p (extra-float-digits 1))
+  "Format float V (or special float string) matching PostgreSQL 17 float8/float4 output."
+  (cond
+    ((stringp v) v)
+    ((not (floatp v)) (format nil "~A" v))
+    ((not (%pg-float-finite-p v))
+     (cond ((/= v v) "NaN")
+           ((< v 0) "-Infinity")
+           (t "Infinity")))
+    (t
+     (let* ((f4 (when (and float4-p (not (typep v 'single-float)))
+                  (handler-case (float v 1.0f0) (error () nil))))
+            (f4p (if float4-p
+                     (or (typep v 'single-float)
+                         (and f4 (%pg-float-finite-p f4)))
+                     (typep v 'single-float)))
+            (val (cond ((and float4-p (typep v 'single-float)) v)
+                       ((and float4-p f4p) f4)
+                       (t v)))
+            (efd (if (integerp extra-float-digits)
+                     (max -15 (min 3 extra-float-digits))
+                     1)))
+       (multiple-value-bind (sig exp sgn) (integer-decode-float val)
+         (declare (ignore exp))
+         (if (zerop sig)
+             (if (< sgn 0) "-0" "0")
+             (if (> efd 0)
+                 (multiple-value-bind (neg digits k) (%pg-float-shortest-digits val f4p)
+                   (%pg-format-float-digits neg digits k (if f4p 6 15)))
+                 (let ((ndig (max 1 (+ (if f4p 6 15) efd))))
+                   (multiple-value-bind (neg digits k) (%pg-float-g-digits val ndig)
+                     (%pg-format-float-digits neg digits k ndig))))))))))
+
 (defun format-sql-float (x)
   "Render a double-float as plain decimal text (never with a 'd' marker)."
   (cond ((null x) "0.0")
@@ -135,7 +317,10 @@ In PG mode raise SQLSTATE 22003 (bigint out of range); in SQLite mode promote to
   "Convert a non-NULL SQL value to TEXT."
   (cond ((stringp v) v)
         ((integerp v) (format nil "~D" v))
-        ((floatp v) (format-sql-float v))
+        ((floatp v)
+         (if (postgres-dialect-p)
+             (pg-format-float v nil 1)
+             (format-sql-float v)))
         ((sql-blob-p v) (utf8-to-string v))
         ((sql-null-p v) "")
         (t (format nil "~A" v))))

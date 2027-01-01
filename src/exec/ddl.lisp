@@ -51,7 +51,7 @@ Returns (VALUES base-type array-p)."
       ((or (string= schema "public") (string= schema "main"))
        (not (null (find-table db unqual-lc))))
       (t
-       (not (null (find-table db (string-downcase elem))))))))
+       (not (null (find-table db (concatenate 'string schema "." unqual-lc))))))))
 
 (defun %pg-validate-column-array-type (db raw)
   "In PostgreSQL dialect mode, reject column declarations like `int8_tbl[]' when

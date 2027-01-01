@@ -378,9 +378,8 @@ of nested DROP+ADD / SAVEPOINT / ROLLBACK TO operations."
   "Shallow-copy retired serial alist (((cname . gen) . val) ...)."
   (mapcar (lambda (p) (cons (cons (caar p) (cdar p)) (cdr p))) retired))
 
-(defun %clear-retired-serial-seqs (db)
-  "Clear transaction-scoped retired SERIAL entries and generations after COMMIT/ROLLBACK."
-  (when db
+(defun %clear-retired-serial-seqs-in-map (ht)
+  (when ht
     (maphash (lambda (k tbl)
                (declare (ignore k))
                (when (asql-table-serial-seqs-retired tbl)
@@ -389,7 +388,13 @@ of nested DROP+ADD / SAVEPOINT / ROLLBACK TO operations."
                  (setf (asql-table-serial-col-gens tbl) nil))
                (unless (= (asql-table-serial-gen-next tbl) 1)
                  (setf (asql-table-serial-gen-next tbl) 1)))
-             (asql-db-tables db)))
+             ht)))
+
+(defun %clear-retired-serial-seqs (db)
+  "Clear transaction-scoped retired SERIAL entries and generations after COMMIT/ROLLBACK."
+  (when db
+    (%clear-retired-serial-seqs-in-map (asql-db-tables db))
+    (%clear-retired-serial-seqs-in-map (asql-db-temp-tables db)))
   (values))
 
 (defun %copy-list-and-tail (list)
@@ -593,7 +598,13 @@ so views pointing at the shared database keep seeing it."
                                       (asql-table-serial-seqs tbl)
                                       (asql-table-serial-seqs-retired tbl)
                                       (asql-table-serial-seqs-retired src)
-                                      src tbl))
+                                      src tbl)
+                  (asql-table-serial-seqs-retired tbl)
+                  (%copy-retired-serial-seqs (asql-table-serial-seqs-retired src))
+                  (asql-table-serial-col-gens tbl)
+                  (%copy-serial-seqs (asql-table-serial-col-gens src))
+                  (asql-table-serial-gen-next tbl)
+                  (asql-table-serial-gen-next src))
             (setf (gethash (car p) tables)
                   (make-asql-table :name (asql-table-name src)
                                    :columns (asql-table-columns src)
@@ -604,7 +615,12 @@ so views pointing at the shared database keep seeing it."
                                    :without-rowid (asql-table-without-rowid src)
                                    :foreign-keys (asql-table-foreign-keys src)
                                    :serial-seqs (%copy-serial-seqs
-                                                 (asql-table-serial-seqs src)))))))
+                                                 (asql-table-serial-seqs src))
+                                   :serial-seqs-retired (%copy-retired-serial-seqs
+                                                         (asql-table-serial-seqs-retired src))
+                                   :serial-col-gens (%copy-serial-seqs
+                                                     (asql-table-serial-col-gens src))
+                                   :serial-gen-next (asql-table-serial-gen-next src))))))
     (maphash (lambda (k v) (declare (ignore v))
                (unless (member k want :test #'equal) (push k dead)))
              tables)
@@ -1712,8 +1728,8 @@ KEY / UNIQUE constraint of TBL."
 (defun %fk-spec-parent-cols (db spec &optional child-name)
   "List of parent column names from FK-SPEC (single or composite).
 When the REFERENCES clause omitted parent columns, resolves the parent table's
-PRIMARY KEY column(s) in pk-ordinal order.  Searches TEMP tables when
-CHILD-NAME is a TEMP table or NIL."
+PRIMARY KEY column(s) in pk-ordinal order.  Searches TEMP tables only when
+CHILD-NAME identifies a TEMP table."
   (let ((pcols (third spec)))
     (if pcols
         (if (listp pcols) pcols (list pcols))
@@ -1768,7 +1784,7 @@ non-expression UNIQUE index) on PTBL."
 (defun %fk-resolve-parent-cols (db child-name spec)
   "Resolve SPEC's parent table and column indices for single or composite FKs.
 Returns (values PTBL PARENT-COL-NAMES PARENT-COL-INDICES).  Searches TEMP
-tables when CHILD-NAME is a TEMP table or NIL."
+tables only when CHILD-NAME identifies a TEMP table."
   (let ((cidxs (%fk-spec-child-cols spec))
         (ptable (second spec)))
     (if (null (cdr cidxs))
@@ -4926,7 +4942,8 @@ refused COMMIT publishes nothing at all."
             (%prune-dead-serial-seqs shared)
             (%clear-retired-serial-seqs shared)
             (%merge-session-serial-seqs-to-shared db shared)
-            (attach-db-view db))
+            (attach-db-view db)
+            (%clear-retired-serial-seqs-in-map (asql-db-temp-tables db)))
           (unless shared
             (%prune-dead-serial-seqs db)
             (%clear-retired-serial-seqs db)))
