@@ -623,7 +623,11 @@ out of the alias position).")
     ("timestamp without time zone" . "TIMESTAMP")
     ("timestamp" . "TIMESTAMP")
     ("date" . "DATE")
+    ("timetz" . "TIMETZ")
+    ("time with time zone" . "TIMETZ")
+    ("time without time zone" . "TIME")
     ("time" . "TIME")
+    ("interval" . "INTERVAL")
     ("json" . "JSON")
     ("jsonb" . "JSONB")))
 
@@ -634,6 +638,22 @@ out of the alias position).")
                        (assoc lower *type-aliases* :test #'string=))
                    (assoc lower *type-aliases* :test #'string=))))
     (if pair (cdr pair) (string-upcase name))))
+
+(defun %parse-pg-tz-suffix (name)
+  "Consume optional WITH/WITHOUT TIME ZONE after TIMESTAMP or TIME in PG mode."
+  (if (and (postgres-dialect-p)
+           (or (string= name "timestamp") (string= name "time")))
+      (cond
+        ((accept-kw "with")
+         (expect-kw "time")
+         (expect-kw "zone")
+         (concatenate 'string name " with time zone"))
+        ((accept-kw "without")
+         (expect-kw "time")
+         (expect-kw "zone")
+         (concatenate 'string name " without time zone"))
+        (t name))
+      name))
 
 (defun parse-type-name ()
   (unless (name-token-p (peek)) (syntax-err "expected a type name"))
@@ -647,14 +667,7 @@ out of the alias position).")
          (setq name "double precision"))
         ((and (string= name "character") (accept-kw "varying"))
          (setq name "character varying"))
-        ((and (string= name "timestamp") (accept-kw "with"))
-         (expect-kw "time")
-         (expect-kw "zone")
-         (setq name "timestamp with time zone"))
-        ((and (string= name "timestamp") (accept-kw "without"))
-         (expect-kw "time")
-         (expect-kw "zone")
-         (setq name "timestamp without time zone"))))
+        (t (setq name (%parse-pg-tz-suffix name)))))
     ;; optional length/precision: VARCHAR(20), DECIMAL(10, 2)
     (when (accept-punct "(")
       (do ((more t))
@@ -664,16 +677,7 @@ out of the alias position).")
         (next-tok)
         (setq more (accept-punct ",")))
       (expect-punct ")"))
-    (when (and (postgres-dialect-p) (string= name "timestamp"))
-      (cond
-        ((accept-kw "with")
-         (expect-kw "time")
-         (expect-kw "zone")
-         (setq name "timestamp with time zone"))
-        ((accept-kw "without")
-         (expect-kw "time")
-         (expect-kw "zone")
-         (setq name "timestamp without time zone"))))
+    (setq name (%parse-pg-tz-suffix name))
     (when (and (postgres-dialect-p) (accept-punct "["))
       (expect-punct "]")
       (setq name (concatenate 'string name "[]")))
@@ -1134,6 +1138,88 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
   (or (punct-p n ",") (punct-p n ")")
       (kw-p n "asc") (kw-p n "desc") (kw-p n "collate")))
 
+(defparameter *pg-typed-literal-heads*
+  '("date" "time" "timetz" "timestamp" "timestamptz" "interval"
+    "json" "jsonb"
+    "text" "varchar" "char" "character" "name" "bpchar"
+    "bool" "boolean"
+    "int" "int2" "int4" "int8" "integer" "smallint" "bigint"
+    "numeric" "decimal" "real" "float" "float4" "float8" "double"
+    "bytea" "oid" "uuid" "inet" "cidr" "xml" "regclass" "regproc" "regtype")
+  "Type names accepted as `TYPE ''literal''' in PostgreSQL dialect mode.")
+
+(defun %pg-typed-literal-str-pos (start-pos)
+  "Look ahead from START-POS for a PostgreSQL `type_name [(mods)] [with/without time zone] ''str'''
+typed literal without mutating *TPOS*.  Returns the token index of the trailing
+:STR literal if matched, or NIL."
+  (let* ((kinds *tkinds*)
+         (vals *tvals*)
+         (tlen *tlen*)
+         (head (svref vals start-pos)))
+    (when (and (eq (svref kinds start-pos) :ident)
+               (member head *pg-typed-literal-heads* :test #'string=))
+      (let ((p (1+ start-pos)))
+        (when (< p tlen)
+          ;; Fast path: TYPE 'str'
+          (when (eq (svref kinds p) :str)
+            (return-from %pg-typed-literal-str-pos p))
+          ;; Multi-word heads: double precision, character varying, time[stamp] with/without time zone
+          (when (eq (svref kinds p) :ident)
+            (cond
+              ((and (string= head "double") (string= (svref vals p) "precision"))
+               (incf p))
+              ((and (string= head "character") (string= (svref vals p) "varying"))
+               (incf p))
+              ((and (or (string= head "timestamp") (string= head "time"))
+                    (or (string= (svref vals p) "with") (string= (svref vals p) "without"))
+                    (< (+ p 2) tlen)
+                    (eq (svref kinds (1+ p)) :ident) (string= (svref vals (1+ p)) "time")
+                    (eq (svref kinds (+ p 2)) :ident) (string= (svref vals (+ p 2)) "zone"))
+               (incf p 3))))
+          ;; Optional (int [, int]*) modifier
+          (when (and (< p tlen)
+                     (eq (svref kinds p) :punct)
+                     (eq (svref vals p) *p-lparen*))
+            (incf p)
+            (loop
+              (unless (and (< p tlen) (eq (svref kinds p) :int))
+                (return-from %pg-typed-literal-str-pos nil))
+              (incf p)
+              (cond
+                ((and (< p tlen) (eq (svref kinds p) :punct) (eq (svref vals p) *p-comma*))
+                 (incf p))
+                ((and (< p tlen) (eq (svref kinds p) :punct) (eq (svref vals p) *p-rparen*))
+                 (incf p)
+                 (return))
+                (t (return-from %pg-typed-literal-str-pos nil))))
+            ;; Post-modifier WITH/WITHOUT TIME ZONE on timestamp(p) / time(p)
+            (when (and (or (string= head "timestamp") (string= head "time"))
+                       (< (+ p 2) tlen)
+                       (eq (svref kinds p) :ident)
+                       (or (string= (svref vals p) "with") (string= (svref vals p) "without"))
+                       (eq (svref kinds (1+ p)) :ident) (string= (svref vals (1+ p)) "time")
+                       (eq (svref kinds (+ p 2)) :ident) (string= (svref vals (+ p 2)) "zone"))
+              (incf p 3)))
+          (when (and (< p tlen) (eq (svref kinds p) :str))
+            p))))))
+
+(defun pg-try-parse-typed-literal (start-pos)
+  "If START-POS begins a PostgreSQL typed literal `TYPE ''str''', parse and return
+a CAST-EXPR (advancing *TPOS* past the literal); otherwise return NIL leaving *TPOS*
+unchanged."
+  (when (and (postgres-dialect-p)
+             (%pg-typed-literal-str-pos start-pos))
+    (let ((saved *tpos*))
+      (setq *tpos* start-pos)
+      (let ((ty (parse-type-name)))
+        (if (eq (svref *tkinds* *tpos*) :str)
+            (let ((lit (svref *tvals* *tpos*)))
+              (advance-tok)
+              (pg-make-cast-expr (make-lit-expr :value lit) ty))
+            (progn
+              (setq *tpos* saved)
+              nil))))))
+
 (defun parse-prefix ()
   (let* ((pos *tpos*)
          (kind (svref *tkinds* pos)))
@@ -1167,12 +1253,13 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
                  ;; "(" so CREATE TABLE t(c CHAR(10)) and CAST(x AS CHAR) keep using
                  ;; parse-type-name and a bare CHAR column reference stays a syntax error.
                  ((eq tag :char)
-                  (cond
-                    ((punct-at-p 1 *p-lparen*)
-                     (advance-tok) (parse-func-call "char"))
-                    ((and *index-key-context* (index-key-follower-p (peek 1)))
-                     (parse-ident-expr))
-                    (t (syntax-err "expected an expression"))))
+                  (or (pg-try-parse-typed-literal pos)
+                      (cond
+                        ((punct-at-p 1 *p-lparen*)
+                         (advance-tok) (parse-func-call "char"))
+                        ((and *index-key-context* (index-key-follower-p (peek 1)))
+                         (parse-ident-expr))
+                        (t (syntax-err "expected an expression")))))
                  ;; NATURAL is a join keyword but stays usable as a column / function name
                  ;; inside expressions (it can never start an expression otherwise).
                  ((eq tag :natural) (parse-ident-expr))
@@ -1186,6 +1273,12 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
                   (let ((name (kw-entry-str ke)))
                     (advance-tok)
                     (parse-func-call name)))
+                 ;; PostgreSQL typed literal with reserved type keyword (e.g. text 'a', int '1')
+                 ((and (eq tag :reserved) (postgres-dialect-p))
+                  (or (pg-try-parse-typed-literal pos)
+                      (if (and *index-key-context* (index-key-follower-p (peek 1)))
+                          (parse-ident-expr)
+                          (syntax-err "expected an expression"))))
                  ;; Inside a CREATE INDEX key list a reserved word may still name a column
                  ;; (`CREATE INDEX i ON t(key)`): allow it when the following token can only
                  ;; continue the key list.
@@ -1272,6 +1365,10 @@ program, exactly like SQLite."
          (kind (svref *tkinds* pos))
          (name (svref *tvals* pos))
          (ke (svref *tkws* pos)))
+    (when (and (postgres-dialect-p) (not (eq kind :qident)))
+      (let ((typed-lit (pg-try-parse-typed-literal pos)))
+        (when typed-lit
+          (return-from parse-ident-expr typed-lit))))
     (when (< pos (1- *tlen*)) (incf *tpos*))
     (let* ((npos *tpos*)
            (nkind (svref *tkinds* npos)))
@@ -1341,14 +1438,6 @@ program, exactly like SQLite."
                (make-func-expr :name name :args nil))
               (t (make-col-expr :table nil :name name))))
           (cond
-            ((and (postgres-dialect-p)
-                  (not (eq kind :qident))
-                  (eq nkind :str)
-                  (or (string= name "json") (string= name "jsonb")))
-             (let ((lit (svref *tvals* npos)))
-               (advance-tok)
-               (make-cast-expr :arg (make-lit-expr :value lit)
-                               :type (if (string= name "json") "JSON" "JSONB"))))
             ((and (eq kind :ident) ke
                   (or (eq name *kw-current-date*)
                       (eq name *kw-current-time*)
@@ -1657,7 +1746,7 @@ return the resolved (name . window-spec) alist."
                  (return-from parse-func-call
                    (make-func-expr :name "instr" :args (list str sub))))
                (setq *tpos* saved-pos))))
-        ;; PostgreSQL SUBSTRING(s FROM a [FOR b]) -> substr(s, a[, b])
+        ;; PostgreSQL SUBSTRING(s FROM a [FOR b]) -> substring(s, a[, b])
         ((and (string= name "substring")
               (not (punct-p (peek) "*"))
               (not (punct-p (peek) ")")))
@@ -1667,7 +1756,7 @@ return the resolved (name . window-spec) alist."
                       (len (when (accept-kw "for") (parse-expr))))
                  (expect-punct *p-rparen*)
                  (return-from parse-func-call
-                   (make-func-expr :name "substr"
+                   (make-func-expr :name "substring"
                                    :args (if len (list s start len) (list s start)))))
                (setq *tpos* saved-pos))))
         ;; PostgreSQL TRIM([LEADING | TRAILING | BOTH] [chars] FROM str)
@@ -2422,25 +2511,67 @@ COL-ALIASES after executing INNER with its original column scope intact."
 ;;;; INSERT / UPDATE / DELETE
 ;;;; ---------------------------------------------------------------------------
 
+(defun %parse-pg-set-rhs-expr ()
+  "Parse one RHS expression in a SET assignment, yielding :DEFAULT in PG mode
+for bare DEFAULT followed by ',', ')', or ';'."
+  (if (and (postgres-dialect-p) (accept-ckw *kw-default*))
+      (let ((nxt (peek)))
+        (when (and (not (eq (token-kind nxt) :eof))
+                   (not (eq (token-kind nxt) :ident))
+                   (not (or (punct-p nxt ",")
+                            (punct-p nxt ")")
+                            (punct-p nxt ";"))))
+          (syntax-err "DEFAULT is not allowed in this context"))
+        :default)
+      (parse-expr)))
+
 (defun parse-assignment-list ()
-  "Parse `col = expr [, col = expr ...]' into a list of (COLUMN . EXPRESSION).
-In PostgreSQL dialect mode, bare `col = DEFAULT' is parsed as :DEFAULT."
-  (do ((more t) (out nil))
-      ((not more) (nreverse out))
-    (let ((col (parse-name "column name")))
-      (when (accept-punct ".") (setq col (parse-name "column name")))
-      (expect-punct "=")
-      (if (and (postgres-dialect-p) (accept-ckw *kw-default*))
-          (let ((nxt (peek)))
-            (when (and (not (eq (token-kind nxt) :eof))
-                       (not (eq (token-kind nxt) :ident))
-                       (not (or (punct-p nxt ",")
-                                (punct-p nxt ")")
-                                (punct-p nxt ";"))))
-              (syntax-err "DEFAULT is not allowed in this context"))
-            (push (cons col :default) out))
-          (push (cons col (parse-expr)) out)))
-    (setq more (accept-punct ","))))
+  "Parse `col = expr [, col = expr ...]' (and PG `(col1, col2) = [ROW](e1, e2)')
+into a list of (COLUMN . EXPRESSION).  In PostgreSQL dialect mode, bare
+`col = DEFAULT' is parsed as :DEFAULT and duplicate target columns are rejected."
+  (let ((seen nil))
+    (flet ((record-col (col)
+             (when (postgres-dialect-p)
+               (when (member col seen :test #'string=)
+                 (error 'sql-runtime-error :code "42601"
+                        :message (format nil "multiple assignments to same column ~S" col)))
+               (push col seen))))
+      (do ((more t) (out nil))
+          ((not more) (nreverse out))
+        (cond
+          ((and (postgres-dialect-p) (accept-punct "("))
+           (let ((cols (parse-name-list)))
+             (expect-punct ")")
+             (expect-punct "=")
+             (let ((has-row (accept-kw "row")))
+               (expect-punct "(")
+               (when (or (kw-at-p 0 *kw-select*)
+                         (kw-at-p 0 *kw-with*)
+                         (kw-at-p 0 *kw-values*))
+                 (unsupported "multi-column SET from subquery is not supported"))
+               (let ((exprs nil))
+                 (do ((em t))
+                     ((not em))
+                   (push (%parse-pg-set-rhs-expr) exprs)
+                   (setq em (accept-punct ",")))
+                 (expect-punct ")")
+                 (setq exprs (nreverse exprs))
+                 (when (and (not has-row) (= (length exprs) 1))
+                   (unsupported "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"))
+                 (unless (= (length cols) (length exprs))
+                   (error 'sql-runtime-error :code "42601"
+                          :message "number of columns does not match number of values"))
+                 (mapc (lambda (c e)
+                         (record-col c)
+                         (push (cons c e) out))
+                       cols exprs)))))
+          (t
+           (let ((col (parse-name "column name")))
+             (when (accept-punct ".") (setq col (parse-name "column name")))
+             (record-col col)
+             (expect-punct "=")
+             (push (cons col (%parse-pg-set-rhs-expr)) out))))
+        (setq more (accept-punct ","))))))
 
 (defun parse-returning-item ()
   "One RETURNING output item: an expression (or `*') with an optional alias.
@@ -2746,16 +2877,59 @@ have the same number of terms (checked where the rows are evaluated)."
     (expect-punct ")")
     e))
 
+(defun parse-fk-match-type ()
+  "Parse `FULL | PARTIAL | SIMPLE' after MATCH.
+Returns :full, :partial, or :simple in PG mode (and NIL in SQLite mode,
+where any identifier is accepted and ignored)."
+  (let ((nm (string-downcase (parse-name "MATCH name"))))
+    (if (postgres-dialect-p)
+        (cond ((string= nm "full") :full)
+              ((string= nm "partial") :partial)
+              ((string= nm "simple") :simple)
+              (t (syntax-err "expected FULL, PARTIAL or SIMPLE after MATCH")))
+        nil)))
+
+(defun parse-opt-deferrable-clause ()
+  "Parse optional `[[NOT] DEFERRABLE [INITIALLY DEFERRED|IMMEDIATE]]'.
+Returns (values deferrable initially-deferred saw-clause-p)."
+  (let ((deferrable nil)
+        (initially-deferred nil)
+        (saw nil))
+    (cond
+      ((accept-kw "not")
+       (expect-kw "deferrable")
+       (setq deferrable nil initially-deferred nil saw t)
+       (when (accept-kw "initially")
+         (cond ((accept-kw "immediate") (setq initially-deferred nil))
+               ((accept-kw "deferred")
+                (syntax-err "constraint declared INITIALLY DEFERRED must be DEFERRABLE"))
+               (t (syntax-err "expected DEFERRED or IMMEDIATE after INITIALLY")))))
+      ((accept-kw "deferrable")
+       (setq deferrable t saw t)
+       (when (accept-kw "initially")
+         (cond ((accept-kw "deferred") (setq initially-deferred t))
+               ((accept-kw "immediate") (setq initially-deferred nil))
+               (t (syntax-err "expected DEFERRED or IMMEDIATE after INITIALLY")))))
+      ((accept-kw "initially")
+       (setq saw t)
+       (cond ((accept-kw "deferred")
+              (syntax-err "constraint declared INITIALLY DEFERRED must be DEFERRABLE"))
+             ((accept-kw "immediate") (setq initially-deferred nil))
+             (t (syntax-err "expected DEFERRED or IMMEDIATE after INITIALLY")))))
+    (values deferrable initially-deferred saw)))
+
 (defun parse-references-clause ()
   "Parse `REFERENCES parent [(col, ...)] [MATCH name] [ON DELETE action]
 [ON UPDATE action] [[NOT] DEFERRABLE [INITIALLY DEFERRED|IMMEDIATE]]'.
 Returns an FK-DEF describing the reference."
   (let ((parent (parse-table-name "referenced table name"))
         (pcols nil)
+        (match-type :simple)
         (on-delete :no-action)
         (on-update :no-action)
         (deferrable nil)
         (initially-deferred nil))
+    (declare (ignore match-type))
     (when (accept-punct "(")
       (setq pcols (parse-name-list))
       (expect-punct ")"))
@@ -2770,18 +2944,15 @@ Returns an FK-DEF describing the reference."
             (setq on-update (parse-fk-action "UPDATE")))
            (t (syntax-err "expected DELETE or UPDATE after ON"))))
         ((accept-kw "match")
-         ;; SQLite parses MATCH <name> and ignores the name
-         (parse-name "MATCH name"))
-        ((accept-kw "not")
-         (expect-kw "deferrable")
-         (setq deferrable nil initially-deferred nil))
-        ((accept-kw "deferrable")
-         (setq deferrable t)
-         (when (accept-kw "initially")
-           (cond ((accept-kw "deferred") (setq initially-deferred t))
-                 ((accept-kw "immediate") (setq initially-deferred nil))
-                 (t (syntax-err "expected DEFERRED or IMMEDIATE after INITIALLY")))))
+         (setq match-type (or (parse-fk-match-type) :simple)))
+        ((or (kw-p (peek) "not") (kw-p (peek) "deferrable") (kw-p (peek) "initially"))
+         (multiple-value-bind (def init-def saw) (parse-opt-deferrable-clause)
+           (if saw
+               (setq deferrable def initially-deferred init-def)
+               (setq more nil))))
         (t (setq more nil))))
+    ;; Integration note: once ast.lisp adds :match-type to FK-DEF, pass
+    ;; `:match-type match-type` here (and drop the `(declare (ignore match-type))`).
     (make-fk-def :parent parent :cols pcols :on-delete on-delete
                  :on-update on-update
                  :deferrable deferrable
@@ -2827,10 +2998,21 @@ Returns an FK-DEF describing the reference."
          (expect-kw "key")
          (setq pk t)
          (cond ((accept-kw "asc") (setq pk-desc nil))
-               ((accept-kw "desc") (setq pk-desc t))))
+               ((accept-kw "desc") (setq pk-desc t)))
+         (when (postgres-dialect-p)
+           (multiple-value-bind (def init-def saw) (parse-opt-deferrable-clause)
+             (declare (ignore def))
+             (when (and saw init-def)
+               (unsupported "INITIALLY DEFERRED PRIMARY KEY constraints are not supported")))))
         ((accept-kw "not") (expect-kw "null") (setq notnull t))
         ((accept-kw "null") nil)
-        ((accept-kw "unique") (setq uniq t))
+        ((accept-kw "unique")
+         (setq uniq t)
+         (when (postgres-dialect-p)
+           (multiple-value-bind (def init-def saw) (parse-opt-deferrable-clause)
+             (declare (ignore def))
+             (when (and saw init-def)
+               (unsupported "INITIALLY DEFERRED UNIQUE constraints are not supported")))))
         ((accept-kw "default")
          ;; keep the DEFAULT's own source text: PRAGMA table_info echoes it
          (let ((start *tpos*))
@@ -2914,6 +3096,11 @@ MARK-UNIQUES the accumulated list of UNIQUE column-name lists."
            (push (cons nm desc) cols))
          (setq go-on (accept-punct ",")))
        (expect-punct ")")
+       (when (postgres-dialect-p)
+         (multiple-value-bind (def init-def saw) (parse-opt-deferrable-clause)
+           (declare (ignore def))
+           (when (and saw init-def)
+             (unsupported "INITIALLY DEFERRED PRIMARY KEY constraints are not supported"))))
        (values cols mark-uniques)))
     ((accept-kw "unique")
      (expect-punct "(")
@@ -2925,6 +3112,11 @@ MARK-UNIQUES the accumulated list of UNIQUE column-name lists."
            (push nm cols))
          (setq go-on (accept-punct ",")))
        (expect-punct ")")
+       (when (postgres-dialect-p)
+         (multiple-value-bind (def init-def saw) (parse-opt-deferrable-clause)
+           (declare (ignore def))
+           (when (and saw init-def)
+             (unsupported "INITIALLY DEFERRED UNIQUE constraints are not supported"))))
        (values mark-pk (cons cols mark-uniques))))
     (t (unsupported "table CONSTRAINT form is not supported"))))
 
@@ -3325,8 +3517,11 @@ CREATE [TEMP] VIRTUAL."
   (expect-kw "drop")
   (cond
     ((accept-kw "table")
-     (let ((ie (parse-if-exists)))
-       (make-stmt-drop-table :name (parse-table-name "table name") :if-exists ie)))
+     (let ((ie (parse-if-exists))
+           (name (parse-table-name "table name")))
+       (when (postgres-dialect-p)
+         (or (accept-kw "restrict") (accept-kw "cascade")))
+       (make-stmt-drop-table :name name :if-exists ie)))
     ((accept-kw "index")
      (let ((ie (parse-if-exists)))
        (make-stmt-drop-index :name (parse-table-name "index name") :if-exists ie)))
@@ -3465,6 +3660,18 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
                 ((and (eq (token-kind tok) :punct)
                       (string= (token-val tok) ","))
                  (cons :comma ","))
+                ((and (postgres-dialect-p)
+                      (eq (token-kind tok) :punct)
+                      (or (string= (token-val tok) "-")
+                          (string= (token-val tok) "+"))
+                      (or (eq (token-kind (peek)) :int)
+                          (eq (token-kind (peek)) :float)))
+                 (let ((num (next-tok)))
+                   (cons :word (concatenate 'string
+                                            (token-val tok)
+                                            (if (eq (token-kind num) :int)
+                                                (format nil "~D" (token-val num))
+                                                (format nil "~A" (token-val num)))))))
                 (t (syntax-err "unexpected token ~S in SET value"
                                (token-val tok))))
               parts)))))
@@ -3494,6 +3701,18 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
             (make-stmt-set :name "transaction_isolation" :value isolation)
             (make-stmt-set :name "transaction_read_only"
                            :value (if (eq read-only :read-only) "on" "off"))))))
+  (when (and (postgres-dialect-p)
+             (kw-p (peek) "time")
+             (kw-p (peek 1) "zone"))
+    (next-tok)
+    (next-tok)
+    (let ((value (parse-setting-value)))
+      (return-from parse-set
+        (make-stmt-set :name "timezone"
+                       :value (if (or (eq value :default)
+                                      (and (stringp value) (string-equal value "local")))
+                                  nil
+                                  value)))))
   (let ((name (parse-setting-name)))
     (cond ((accept-punct "=") nil)
           ((accept-kw "to") nil)
