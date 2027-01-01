@@ -2468,6 +2468,44 @@ containing only resolved permanent target names when mixed."
         (let ((*cte-env* env))
           (funcall fn)))))
 
+(defun %type-tx-begin (db)
+  (unless (gethash db *db-type-tx-state*)
+    (setf (gethash db *db-type-tx-state*)
+          (cons (%type-catalog-snapshot db) nil))))
+
+(defun %type-tx-commit (db)
+  (remhash db *db-type-tx-state*))
+
+(defun %type-tx-rollback (db)
+  (multiple-value-bind (state present-p) (gethash db *db-type-tx-state*)
+    (when present-p
+      (%type-catalog-restore db (car state))
+      (remhash db *db-type-tx-state*))))
+
+(defun %type-tx-savepoint (db name)
+  (let* ((key (string-downcase name))
+         (state (or (gethash db *db-type-tx-state*)
+                    (setf (gethash db *db-type-tx-state*)
+                          (cons (%type-catalog-snapshot db) nil)))))
+    (push (cons key (%type-catalog-snapshot db)) (cdr state))))
+
+(defun %type-tx-release (db name)
+  (let* ((key (string-downcase name))
+         (state (gethash db *db-type-tx-state*)))
+    (when state
+      (let ((tail (member key (cdr state) :key #'car :test #'string=)))
+        (when tail
+          (setf (cdr state) (cdr tail)))))))
+
+(defun %type-tx-rollback-to (db name)
+  (let* ((key (string-downcase name))
+         (state (gethash db *db-type-tx-state*)))
+    (when state
+      (let ((tail (member key (cdr state) :key #'car :test #'string=)))
+        (when tail
+          (%type-catalog-restore db (cdar tail))
+          (setf (cdr state) tail))))))
+
 (defun exec-statement-1 (db stmt params)
   (let* ((*current-exec-db* db)
          (att (asql-db-attached db))
@@ -2630,7 +2668,9 @@ containing only resolved permanent target names when mixed."
                      ((stmt-create-index-p stmt) (exec-create-index db stmt))
                      ((stmt-drop-index-p stmt)
                       (unwind-protect (exec-drop-index db stmt) (%invalidate-index-flags-cache)))
-                     ((stmt-begin-p stmt) (exec-begin db))
+                     ((stmt-begin-p stmt)
+                      (prog1 (exec-begin db)
+                        (%type-tx-begin db)))
                      ((stmt-commit-p stmt)
                       ;; Persist attached dirty DBs BEFORE exec-commit clears tx-active /
                       ;; tx-snapshot, so a 40001/55P03/I/O failure on aux leaves main
@@ -2638,14 +2678,24 @@ containing only resolved permanent target names when mixed."
                       (when (and has-att was-tx-active
                                  (fboundp 'attach-persist-attached-dbs))
                         (funcall 'attach-persist-attached-dbs db))
-                      (exec-commit db))
+                      (prog1 (exec-commit db)
+                        (%type-tx-commit db)))
                      ((stmt-rollback-p stmt)
-                      (unwind-protect (exec-rollback db) (%invalidate-index-flags-cache)))
-                     ((stmt-rollback-to-p stmt)
-                      (unwind-protect (exec-rollback-to db (stmt-rollback-to-name stmt))
+                      (unwind-protect
+                           (prog1 (exec-rollback db)
+                             (%type-tx-rollback db))
                         (%invalidate-index-flags-cache)))
-                     ((stmt-savepoint-p stmt) (exec-savepoint db (stmt-savepoint-name stmt)))
-                     ((stmt-release-p stmt) (exec-release db (stmt-release-name stmt)))
+                     ((stmt-rollback-to-p stmt)
+                      (unwind-protect
+                           (prog1 (exec-rollback-to db (stmt-rollback-to-name stmt))
+                             (%type-tx-rollback-to db (stmt-rollback-to-name stmt)))
+                        (%invalidate-index-flags-cache)))
+                     ((stmt-savepoint-p stmt)
+                      (prog1 (exec-savepoint db (stmt-savepoint-name stmt))
+                        (%type-tx-savepoint db (stmt-savepoint-name stmt))))
+                     ((stmt-release-p stmt)
+                      (prog1 (exec-release db (stmt-release-name stmt))
+                        (%type-tx-release db (stmt-release-name stmt))))
                      ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
                      ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
                      ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
