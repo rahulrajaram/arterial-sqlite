@@ -22,6 +22,7 @@
   (generated-text nil)                       ; generated expression source text
   (generated-stored-p nil))                  ; T = STORED, NIL = VIRTUAL
 (defstruct asql-table name columns rows      ; columns: vector of colinfo, rows: list of vectors
+  (rows-shared-p nil)                        ; T when ROWS spine is shared CoW with a snapshot/view
   (col-hash nil)                             ; per-column value index cache, see TABLE-COL-INDEX
   (col-names-cache nil)                      ; (COLUMNS . NAME-VECTOR), see TABLE-COL-NAME-VEC
   (rows-tail nil)                            ; (ROWS-HEAD . (last rows)) for O(1) append in EXEC-INSERT
@@ -580,44 +581,164 @@ a CoW child (and compacting when chain depth reaches 8) if NODE is shared."
       (incf (uc-node-size node))))
   node)
 
+(defun %mark-uc-nodes-shared (src-uc)
+  "Mark every UC-NODE in SRC-UC as shared so writers allocate a CoW child."
+  (when (and src-uc (consp (cdr src-uc)))
+    (dolist (ent (cdr src-uc))
+      (let ((node (third ent)))
+        (when (uc-node-p node)
+          (setf (uc-node-shared-p node) t))))))
+
+(defun %clone-table-cow (src &key (preserve-caches-p nil) serial-seqs serial-gen-next)
+  "Return a fresh ASQL-TABLE sharing SRC's row-list spine copy-on-write.
+Marks both SRC and the returned copy ROWS-SHARED-P = T (and clears ROWS-TAIL on
+both) whenever SRC has rows, so neither can mutate any spine cons cell until
+%ENSURE-TABLE-ROWS-OWNED clones it."
+  (let* ((old-rows (asql-table-rows src))
+         (src-uc (asql-table-unique-cache src))
+         (shared-p (not (null old-rows)))
+         (cloned-uc (when (and preserve-caches-p old-rows src-uc
+                               (eq (car src-uc) old-rows))
+                      (%mark-uc-nodes-shared src-uc)
+                      (cons old-rows
+                            (mapcar (lambda (ent)
+                                      (list (first ent) (second ent) (third ent)))
+                                    (cdr src-uc))))))
+    (when shared-p
+      (setf (asql-table-rows-shared-p src) t
+            (asql-table-rows-tail src) nil))
+    (when (and src-uc (not preserve-caches-p))
+      (%mark-uc-nodes-shared src-uc))
+    (make-asql-table :name (asql-table-name src)
+                     :columns (asql-table-columns src)
+                     :rows old-rows
+                     :rows-shared-p shared-p
+                     :rows-tail nil
+                     :unique-cache cloned-uc
+                     :col-hash (when (and preserve-caches-p shared-p)
+                                 (%clone-col-hash old-rows old-rows
+                                                  (asql-table-col-hash src)))
+                     :col-names-cache (asql-table-col-names-cache src)
+                     :uniques (asql-table-uniques src)
+                     :checks (asql-table-checks src)
+                     :strict (asql-table-strict src)
+                     :without-rowid (asql-table-without-rowid src)
+                     :foreign-keys (asql-table-foreign-keys src)
+                     :serial-seqs (or serial-seqs
+                                      (%copy-serial-seqs (asql-table-serial-seqs src)))
+                     :serial-seqs-retired (%copy-retired-serial-seqs
+                                           (asql-table-serial-seqs-retired src))
+                     :serial-col-gens (%copy-serial-seqs (asql-table-serial-col-gens src))
+                     :serial-col-aliases (%copy-serial-col-aliases
+                                          (asql-table-serial-col-aliases src))
+                     :serial-col-epochs (%copy-serial-seqs
+                                         (asql-table-serial-col-epochs src))
+                     :serial-gen-next (or serial-gen-next
+                                          (asql-table-serial-gen-next src)))))
+
+(defun %ensure-table-rows-owned (tbl &optional db)
+  "Materialize a private row-list spine for TBL if it is currently shared
+copy-on-write with another session view or undo snapshot.  Re-keys COL-HASH,
+ROWS-TAIL, and UNIQUE-CACHE in one pass and invalidates DB's dirty-row cons
+cell pointers if DB already had tracked dirty rows."
+  (when (and tbl (asql-table-rows-shared-p tbl))
+    (let* ((old-rows (asql-table-rows tbl))
+           (src-uc (asql-table-unique-cache tbl)))
+      (multiple-value-bind (new-rows new-tail) (%copy-list-and-tail old-rows)
+        (let ((cloned-uc (when (and old-rows src-uc (eq (car src-uc) old-rows))
+                           (%mark-uc-nodes-shared src-uc)
+                           (cons new-rows
+                                 (mapcar (lambda (ent)
+                                           (list (first ent) (second ent) (third ent)))
+                                         (cdr src-uc))))))
+          (setf (asql-table-rows tbl) new-rows
+                (asql-table-rows-tail tbl) (when new-tail (cons new-rows new-tail))
+                (asql-table-unique-cache tbl) cloned-uc
+                (asql-table-col-hash tbl) (%clone-col-hash old-rows new-rows
+                                                           (asql-table-col-hash tbl))
+                (asql-table-rows-shared-p tbl) nil)))
+      (when (and db (asql-db-dirty-rows db))
+        (db-invalidate-dirty-rows db))))
+  tbl)
+
+(defun %ensure-all-tables-owned (db)
+  "Ensure every main and TEMP table in DB owns a private row-list spine."
+  (when db
+    (let ((tables (asql-db-tables db)))
+      (when tables
+        (maphash (lambda (k tbl)
+                   (declare (ignore k))
+                   (%ensure-table-rows-owned tbl db))
+                 tables)))
+    (let ((tt (asql-db-temp-tables db)))
+      (when (and tt (> (hash-table-count tt) 0))
+        (maphash (lambda (k tbl)
+                   (declare (ignore k))
+                   (%ensure-table-rows-owned tbl db))
+                 tt))))
+  (values))
+
+(defun %db-has-any-triggers-p (db)
+  (let ((tr (asql-db-triggers db))
+        (ttr (asql-db-temp-triggers db)))
+    (or (and tr (> (hash-table-count tr) 0))
+        (and ttr (> (hash-table-count ttr) 0)))))
+
+(defun %db-has-any-attached-p (db)
+  (let ((att (asql-db-attached db)))
+    (and att (> (hash-table-count att) 0))))
+
+(defun %ensure-dml-target-owned (db tname)
+  "Ensure DML target table TNAME owns its row-list spine before mutation.
+Falls back to %ENSURE-ALL-TABLES-OWNED when TNAME is not directly in DB's
+main/TEMP table maps (e.g. an updatable view or schema-qualified reference)."
+  (let ((tt (asql-db-temp-tables db))
+        (found nil))
+    (when (and tt (> (hash-table-count tt) 0))
+      (let ((vt (gethash tname tt)))
+        (when vt
+          (%ensure-table-rows-owned vt db)
+          (setq found t))))
+    (unless found
+      (let ((tbl (gethash tname (asql-db-tables db))))
+        (if tbl
+            (%ensure-table-rows-owned tbl db)
+            (let ((ck (db-catalog-key db tname)))
+              (let ((tbl2 (and (not (string= ck tname))
+                               (gethash ck (asql-db-tables db)))))
+                (if tbl2
+                    (%ensure-table-rows-owned tbl2 db)
+                    (%ensure-all-tables-owned db)))))))))
+
+(defun %ensure-stmt-tables-owned (db stmt)
+  "Ensure any table spine that STMT may mutate in place is privately owned
+before dispatching to executors (including constraints.lisp / engine-ddl-core.lisp).
+Triggers, ATTACHed DBs, DML CTEs, and non-simple DML conservatively own all tables."
+  (when (and db stmt)
+    (cond
+      ((or (%db-has-any-triggers-p db) (%db-has-any-attached-p db))
+       (%ensure-all-tables-owned db))
+      ((stmt-insert-p stmt)
+       (if (asql.sql::stmt-insert-ctes stmt)
+           (%ensure-all-tables-owned db)
+           (%ensure-dml-target-owned db (stmt-insert-table stmt))))
+      ((stmt-update-p stmt)
+       (if (stmt-update-ctes stmt)
+           (%ensure-all-tables-owned db)
+           (%ensure-dml-target-owned db (stmt-update-table stmt))))
+      ((stmt-delete-p stmt)
+       (if (stmt-delete-ctes stmt)
+           (%ensure-all-tables-owned db)
+           (%ensure-dml-target-owned db (stmt-delete-table stmt))))
+      (t
+       (%ensure-all-tables-owned db))))
+  (values))
+
 (defun clone-table-for-view (tbl)
-  "A fresh table struct sharing TBL's column defs and row vectors but owning
-its row list and mutable caches, so appends and deletes stay private to the clone.
-Re-keys immutable COL-HASH buckets (O(#cols)) and captures ROWS-TAIL in one pass.
-UNIQUE-CACHE is shared copy-on-write via UC-NODE (marking the head SHARED-P so
-neither the clone nor the source ever mutates a shared hash table)."
-  (let* ((old-rows (asql-table-rows tbl))
-         (src-uc (asql-table-unique-cache tbl)))
-    (multiple-value-bind (new-rows new-tail) (%copy-list-and-tail old-rows)
-      (let ((cloned-uc (when (and src-uc (eq (car src-uc) old-rows))
-                         (cons new-rows
-                               (mapcar (lambda (ent)
-                                         (let ((node (third ent)))
-                                           (when (uc-node-p node)
-                                             (setf (uc-node-shared-p node) t))
-                                           (list (first ent) (second ent) node)))
-                                       (cdr src-uc))))))
-        (make-asql-table :name (asql-table-name tbl)
-                         :columns (asql-table-columns tbl)
-                         :rows new-rows
-                         :rows-tail (when new-tail (cons new-rows new-tail))
-                         :unique-cache cloned-uc
-                         :col-hash (%clone-col-hash old-rows new-rows (asql-table-col-hash tbl))
-                         :col-names-cache (asql-table-col-names-cache tbl)
-                         :uniques (asql-table-uniques tbl)
-                         :checks (asql-table-checks tbl)
-                         :strict (asql-table-strict tbl)
-                         :without-rowid (asql-table-without-rowid tbl)
-                         :foreign-keys (asql-table-foreign-keys tbl)
-                         :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs tbl))
-                         :serial-seqs-retired (%copy-retired-serial-seqs
-                                               (asql-table-serial-seqs-retired tbl))
-                         :serial-col-gens (%copy-serial-seqs (asql-table-serial-col-gens tbl))
-                         :serial-col-aliases (%copy-serial-col-aliases
-                                              (asql-table-serial-col-aliases tbl))
-                         :serial-col-epochs (%copy-serial-seqs
-                                             (asql-table-serial-col-epochs tbl))
-                         :serial-gen-next (asql-table-serial-gen-next tbl))))))
+  "A fresh table struct sharing TBL's column defs, row vectors, and row-list
+spine copy-on-write until either side mutates it via %ENSURE-TABLE-ROWS-OWNED.
+UNIQUE-CACHE is also shared copy-on-write via UC-NODE (marking nodes SHARED-P)."
+  (%clone-table-cow tbl :preserve-caches-p t))
 
 (defun copy-hash-shallow (ht)
   (let ((new (make-hash-table :test 'equal)))
@@ -679,53 +800,40 @@ so views pointing at the shared database keep seeing it."
       (let ((tbl (gethash (car p) tables))
             (src (cdr p)))
         (if tbl
-            (setf (asql-table-columns tbl) (asql-table-columns src)
-                  (asql-table-rows tbl) (copy-list (asql-table-rows src))
-                  (asql-table-col-hash tbl) nil
-                  (asql-table-rows-tail tbl) nil
-                  (asql-table-unique-cache tbl) nil
-                  (asql-table-uniques tbl) (asql-table-uniques src)
-                  (asql-table-checks tbl) (asql-table-checks src)
-                  (asql-table-strict tbl) (asql-table-strict src)
-                  (asql-table-without-rowid tbl) (asql-table-without-rowid src)
-                  (asql-table-foreign-keys tbl) (asql-table-foreign-keys src)
-                  (asql-table-serial-seqs tbl)
-                  (%merge-serial-seqs (asql-table-columns src)
-                                      (asql-table-serial-seqs src)
-                                      (asql-table-serial-seqs tbl)
-                                      (asql-table-serial-seqs-retired tbl)
-                                      (asql-table-serial-seqs-retired src)
-                                      src tbl)
-                  (asql-table-serial-seqs-retired tbl)
-                  (%copy-retired-serial-seqs (asql-table-serial-seqs-retired src))
-                  (asql-table-serial-col-gens tbl)
-                  (%copy-serial-seqs (asql-table-serial-col-gens src))
-                  (asql-table-serial-col-aliases tbl)
-                  (%copy-serial-col-aliases (asql-table-serial-col-aliases src))
-                  (asql-table-serial-col-epochs tbl)
-                  (%copy-serial-seqs (asql-table-serial-col-epochs src))
-                  (asql-table-serial-gen-next tbl)
-                  (asql-table-serial-gen-next src))
+            (let ((src-rows (asql-table-rows src)))
+              (when src-rows
+                (setf (asql-table-rows-shared-p src) t
+                      (asql-table-rows-tail src) nil))
+              (setf (asql-table-columns tbl) (asql-table-columns src)
+                    (asql-table-rows tbl) src-rows
+                    (asql-table-rows-shared-p tbl) (not (null src-rows))
+                    (asql-table-col-hash tbl) nil
+                    (asql-table-rows-tail tbl) nil
+                    (asql-table-unique-cache tbl) nil
+                    (asql-table-uniques tbl) (asql-table-uniques src)
+                    (asql-table-checks tbl) (asql-table-checks src)
+                    (asql-table-strict tbl) (asql-table-strict src)
+                    (asql-table-without-rowid tbl) (asql-table-without-rowid src)
+                    (asql-table-foreign-keys tbl) (asql-table-foreign-keys src)
+                    (asql-table-serial-seqs tbl)
+                    (%merge-serial-seqs (asql-table-columns src)
+                                        (asql-table-serial-seqs src)
+                                        (asql-table-serial-seqs tbl)
+                                        (asql-table-serial-seqs-retired tbl)
+                                        (asql-table-serial-seqs-retired src)
+                                        src tbl)
+                    (asql-table-serial-seqs-retired tbl)
+                    (%copy-retired-serial-seqs (asql-table-serial-seqs-retired src))
+                    (asql-table-serial-col-gens tbl)
+                    (%copy-serial-seqs (asql-table-serial-col-gens src))
+                    (asql-table-serial-col-aliases tbl)
+                    (%copy-serial-col-aliases (asql-table-serial-col-aliases src))
+                    (asql-table-serial-col-epochs tbl)
+                    (%copy-serial-seqs (asql-table-serial-col-epochs src))
+                    (asql-table-serial-gen-next tbl)
+                    (asql-table-serial-gen-next src)))
             (setf (gethash (car p) tables)
-                  (make-asql-table :name (asql-table-name src)
-                                   :columns (asql-table-columns src)
-                                   :rows (copy-list (asql-table-rows src))
-                                   :uniques (asql-table-uniques src)
-                                   :checks (asql-table-checks src)
-                                   :strict (asql-table-strict src)
-                                   :without-rowid (asql-table-without-rowid src)
-                                   :foreign-keys (asql-table-foreign-keys src)
-                                   :serial-seqs (%copy-serial-seqs
-                                                 (asql-table-serial-seqs src))
-                                   :serial-seqs-retired (%copy-retired-serial-seqs
-                                                         (asql-table-serial-seqs-retired src))
-                                   :serial-col-gens (%copy-serial-seqs
-                                                     (asql-table-serial-col-gens src))
-                                   :serial-col-aliases (%copy-serial-col-aliases
-                                                        (asql-table-serial-col-aliases src))
-                                   :serial-col-epochs (%copy-serial-seqs
-                                                       (asql-table-serial-col-epochs src))
-                                   :serial-gen-next (asql-table-serial-gen-next src))))))
+                  (%clone-table-cow src)))))
     (maphash (lambda (k v) (declare (ignore v))
                (unless (member k want :test #'equal) (push k dead)))
              tables)
@@ -1463,24 +1571,7 @@ applying declared view column aliases when ASQL-VIEW-COLUMNS is non-nil."
 (defun copy-db-tables (db)
   (let ((out nil))
     (maphash (lambda (k v)
-               (push (cons k (make-asql-table
-                              :name (asql-table-name v)
-                              :columns (asql-table-columns v)
-                              :rows (copy-list (asql-table-rows v))
-                              :uniques (asql-table-uniques v)
-                              :checks (asql-table-checks v)
-                              :strict (asql-table-strict v)
-                              :without-rowid (asql-table-without-rowid v)
-                              :foreign-keys (asql-table-foreign-keys v)
-                              :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs v))
-                              :serial-seqs-retired (%copy-retired-serial-seqs
-                                                    (asql-table-serial-seqs-retired v))
-                              :serial-col-gens (%copy-serial-seqs (asql-table-serial-col-gens v))
-                              :serial-col-aliases (%copy-serial-col-aliases
-                                                   (asql-table-serial-col-aliases v))
-                              :serial-col-epochs (%copy-serial-seqs
-                                                  (asql-table-serial-col-epochs v))
-                              :serial-gen-next (asql-table-serial-gen-next v)))
+               (push (cons k (%clone-table-cow v))
                      out))
              (asql-db-tables db))
     out))
@@ -1490,26 +1581,7 @@ applying declared view column aliases when ASQL-VIEW-COLUMNS is non-nil."
         (src (asql-db-temp-tables db)))
     (when src
       (maphash (lambda (k v)
-                 (setf (gethash k out)
-                       (make-asql-table :name (asql-table-name v)
-                                        :columns (asql-table-columns v)
-                                        :rows (copy-list (asql-table-rows v))
-                                        :uniques (asql-table-uniques v)
-                                        :checks (asql-table-checks v)
-                                        :strict (asql-table-strict v)
-                                        :without-rowid (asql-table-without-rowid v)
-                                        :foreign-keys (asql-table-foreign-keys v)
-                                        :serial-seqs (%copy-serial-seqs
-                                                      (asql-table-serial-seqs v))
-                                        :serial-seqs-retired (%copy-retired-serial-seqs
-                                                              (asql-table-serial-seqs-retired v))
-                                        :serial-col-gens (%copy-serial-seqs
-                                                          (asql-table-serial-col-gens v))
-                                        :serial-col-aliases (%copy-serial-col-aliases
-                                                             (asql-table-serial-col-aliases v))
-                                        :serial-col-epochs (%copy-serial-seqs
-                                                            (asql-table-serial-col-epochs v))
-                                        :serial-gen-next (asql-table-serial-gen-next v))))
+                 (setf (gethash k out) (%clone-table-cow v)))
                src))
     out))
 
@@ -1586,27 +1658,12 @@ private main copy on ROLLBACK."
                                                     src live)
                                 (%copy-serial-seqs (asql-table-serial-seqs src)))))
           (setf (gethash k new)
-                (make-asql-table :name (asql-table-name src)
-                                 :columns (asql-table-columns src)
-                                 :rows (copy-list (asql-table-rows src))
-                                 :uniques (asql-table-uniques src)
-                                 :checks (asql-table-checks src)
-                                 :strict (asql-table-strict src)
-                                 :without-rowid (asql-table-without-rowid src)
-                                 :foreign-keys (asql-table-foreign-keys src)
-                                 :serial-seqs merged-seqs
-                                 :serial-seqs-retired (%copy-retired-serial-seqs
-                                                       (asql-table-serial-seqs-retired src))
-                                 :serial-col-gens (%copy-serial-seqs
-                                                   (asql-table-serial-col-gens src))
-                                 :serial-col-aliases (%copy-serial-col-aliases
-                                                      (asql-table-serial-col-aliases src))
-                                 :serial-col-epochs (%copy-serial-seqs
-                                                     (asql-table-serial-col-epochs src))
-                                 :serial-gen-next (if live
-                                                      (max (asql-table-serial-gen-next src)
-                                                           (asql-table-serial-gen-next live))
-                                                      (asql-table-serial-gen-next src))))))
+                (%clone-table-cow src
+                                  :serial-seqs merged-seqs
+                                  :serial-gen-next (if live
+                                                       (max (asql-table-serial-gen-next src)
+                                                            (asql-table-serial-gen-next live))
+                                                       (asql-table-serial-gen-next src))))))
       (setf (asql-db-tables db) new)
       (setf (asql-db-indexes db) (copy-db-indexes-of (snapshot-indexes snap)))
       (when (snapshot-views snap)
@@ -1628,27 +1685,12 @@ private main copy on ROLLBACK."
                                                              src live)
                                          (%copy-serial-seqs (asql-table-serial-seqs src)))))
                    (setf (gethash k new-temps)
-                         (make-asql-table :name (asql-table-name src)
-                                          :columns (asql-table-columns src)
-                                          :rows (copy-list (asql-table-rows src))
-                                          :uniques (asql-table-uniques src)
-                                          :checks (asql-table-checks src)
-                                          :strict (asql-table-strict src)
-                                          :without-rowid (asql-table-without-rowid src)
-                                          :foreign-keys (asql-table-foreign-keys src)
-                                          :serial-seqs merged-seqs
-                                          :serial-seqs-retired (%copy-retired-serial-seqs
-                                                                (asql-table-serial-seqs-retired src))
-                                          :serial-col-gens (%copy-serial-seqs
-                                                            (asql-table-serial-col-gens src))
-                                          :serial-col-aliases (%copy-serial-col-aliases
-                                                               (asql-table-serial-col-aliases src))
-                                          :serial-col-epochs (%copy-serial-seqs
-                                                              (asql-table-serial-col-epochs src))
-                                          :serial-gen-next (if live
-                                                               (max (asql-table-serial-gen-next src)
-                                                                    (asql-table-serial-gen-next live))
-                                                               (asql-table-serial-gen-next src))))))
+                         (%clone-table-cow src
+                                           :serial-seqs merged-seqs
+                                           :serial-gen-next (if live
+                                                                (max (asql-table-serial-gen-next src)
+                                                                     (asql-table-serial-gen-next live))
+                                                                (asql-table-serial-gen-next src))))))
                snap-temps))
     (setf (asql-db-temp-tables db) new-temps))
   (setf (asql-db-temp-indexes db) (copy-hash-shallow (snapshot-temp-indexes snap))
@@ -3134,7 +3176,9 @@ with zero mutation.  Preserves copy-on-write row vectors for SAVEPOINT safety."
                         (aref params pk-key-val))
                        (t nil))))
         (when (integerp pk-val)
-          (let ((rows (asql-table-rows tbl)))
+          (let ((rows (progn
+                        (%ensure-table-rows-owned tbl db)
+                        (asql-table-rows tbl))))
             (unless rows
               (when (= *trigger-depth* 0)
                 (setf (asql-db-last-changes db) 0))
@@ -3688,6 +3732,7 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                            (%expr-touches-temp-p db (stmt-update-where stmt) cte-names)))
               (error 'sql-runtime-error :code "0A000"
                      :message "cannot execute UPDATE referencing a temporary table against a permanent table in an isolated transaction"))))
+        (%ensure-table-rows-owned tbl db)
         (let ((fast-res (%exec-update-pk-fast db stmt params tname tbl alias)))
           (when fast-res
             (return-from exec-update fast-res)))
@@ -3997,6 +4042,7 @@ through to general EXEC-DELETE with zero mutation."
                              (return-from %exec-delete-pk-fast nil)))))
                      ih)))
         ;; Look up the matching row cons cell (and its predecessor) in O(1).
+        (%ensure-table-rows-owned tbl db)
         (let* ((rows (asql-table-rows tbl))
                (ent (gethash tbl *delete-pk-row-cache*))
                (ht nil)
@@ -4186,6 +4232,7 @@ Uses case-sensitive STRING= so quoted aliases like AS \"T\" stay distinct from u
                            (%expr-touches-temp-p db (stmt-delete-where stmt) cte-names)))
               (error 'sql-runtime-error :code "0A000"
                      :message "cannot execute DELETE referencing a temporary table against a permanent table in an isolated transaction"))))
+        (%ensure-table-rows-owned tbl db)
         (let ((fast-res (%exec-delete-pk-fast db stmt params tname tbl alias)))
           (when fast-res
             (return-from exec-delete fast-res)))
@@ -4341,7 +4388,8 @@ and drained once by the outermost frame.")
 (defun restore-table-rows-snapshot (snap)
   "Install the row lists captured by SNAPSHOT-ALL-TABLE-ROWS."
   (dolist (p snap)
-    (setf (asql-table-rows (car p)) (cdr p))
+    (setf (asql-table-rows (car p)) (cdr p)
+          (asql-table-rows-shared-p (car p)) nil)
     (clear-table-row-caches (car p)))
   (values))
 
@@ -4563,7 +4611,8 @@ Ordering guarantees across multi-FK child tables and recursive cascade trees:
                         newrows (nreverse newrows)
                         cpairs (nreverse cpairs))
                   (setf (asql-table-rows ctbl)
-                        (sort-without-rowid-row-list ctbl newrows))
+                        (sort-without-rowid-row-list ctbl newrows)
+                        (asql-table-rows-shared-p ctbl) nil)
                   (clear-table-row-caches ctbl)
                   (when (or has-del cpairs)
                     (db-mark-dirty-structural db t))
@@ -4704,6 +4753,7 @@ SQLite."
             (validate-foreign-keys probe newrows db)))
         (setf (asql-table-columns tbl) newcols
               (asql-table-rows tbl) newrows
+              (asql-table-rows-shared-p tbl) nil
               (asql-table-col-names-cache tbl) nil)
         (when (asql-table-serial-seqs tbl)
           (setf (asql-table-serial-seqs tbl)
@@ -4813,7 +4863,8 @@ the last remaining column is refused loudly rather than left dangling."
               (setf (aref nr j) (aref r i))
               (incf j)))
           (push nr newrows)))
-      (setf (asql-table-rows tbl) (nreverse newrows))
+      (setf (asql-table-rows tbl) (nreverse newrows)
+            (asql-table-rows-shared-p tbl) nil)
       (clear-table-row-caches tbl))
     ;; the cached value indexes and column-name vector no longer describe TBL
     (setf (asql-table-col-hash tbl) nil
@@ -5129,6 +5180,8 @@ refused COMMIT publishes nothing at all."
                      (serials (third entry))
                      (*tx-serial-replay* (when serials (cons :replay (copy-list serials)))))
                 (unless (stmt-declares-temp-p stmt)
+                  (unless (stmt-read-only-p stmt)
+                    (%ensure-stmt-tables-owned shared stmt))
                   (exec-statement-1 shared stmt params))))
           (error (e)
             (ignore-errors (restore-snapshot-in-place shared snap))
@@ -5701,6 +5754,7 @@ on duplicate PK so EXEC-STATEMENT-1 resets LAST_CHANGES and signals 23505)."
                                                (%val-matches-aff-fast-p v2 (aref affs 2))
                                                (%val-matches-aff-fast-p v3 (aref affs 3))))))
                           (when aff-ok
+                            (%ensure-table-rows-owned tbl db)
                             (let ((uc (asql-table-unique-cache tbl))
                                   (old (asql-table-rows tbl)))
                               (when (and uc old (eq (car uc) old)
@@ -6063,7 +6117,9 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                            (null (asql-db-deferred-fk-pending db))))
               (let* ((*tx-serial-db* (when (db-isolated-p db) db))
                      (*tx-serial-allocs* (when *tx-serial-db* (cons :capture nil)))
-                     (res (exec-statement-1 db stmt params)))
+                     (res (progn
+                            (%ensure-stmt-tables-owned db stmt)
+                            (exec-statement-1 db stmt params))))
                 (when (asql-db-ssi-tx db)
                   (ssi-record-stmt db stmt))
                 (when (asql-db-shared db)
@@ -6099,9 +6155,11 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
           (let* ((*exec-update-pk-fast-hit* nil)
                  (*tx-serial-db* (when (and (db-isolated-p db) (stmt-insert-p stmt)) db))
                  (*tx-serial-allocs* (when *tx-serial-db* (cons :capture nil)))
-                 (res (or (and (stmt-update-p stmt)
-                               (%try-exec-update-pk-fast-direct db stmt params))
-                          (exec-statement-1 db stmt params))))
+                 (res (progn
+                        (%ensure-stmt-tables-owned db stmt)
+                        (or (and (stmt-update-p stmt)
+                                 (%try-exec-update-pk-fast-direct db stmt params))
+                            (exec-statement-1 db stmt params)))))
             (unless *exec-update-pk-fast-hit*
               (if (or (stmt-insert-p stmt) (stmt-update-p stmt))
                   (db-invalidate-dirty-rows db)
@@ -6132,7 +6190,9 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                  (let* ((*exec-update-pk-fast-hit* nil)
                         (*tx-serial-db* (when (and (db-isolated-p db) (stmt-insert-p stmt)) db))
                         (*tx-serial-allocs* (when *tx-serial-db* (cons :capture nil)))
-                        (res (exec-statement-1 db stmt params)))
+                        (res (progn
+                               (%ensure-stmt-tables-owned db stmt)
+                               (exec-statement-1 db stmt params))))
                    (unless *exec-update-pk-fast-hit*
                      (if (or (stmt-insert-p stmt) (stmt-update-p stmt))
                          (db-invalidate-dirty-rows db)
@@ -6324,11 +6384,14 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                                          (asql-db-tx-active db)
                                          (tx-replayable-p stmt)
                                          (stmt-touches-temp-p db stmt)))
-                          (res (or (and (stmt-update-p stmt)
-                                        (%try-exec-update-pk-fast-direct db stmt params))
-                                   (and (stmt-delete-p stmt)
-                                        (%try-exec-delete-pk-fast-direct db stmt params))
-                                   (exec-statement-1 db stmt params))))
+                          (res (progn
+                                 (when (and (not read-only) (not is-tx-ctrl))
+                                   (%ensure-stmt-tables-owned db stmt))
+                                 (or (and (stmt-update-p stmt)
+                                          (%try-exec-update-pk-fast-direct db stmt params))
+                                     (and (stmt-delete-p stmt)
+                                          (%try-exec-delete-pk-fast-direct db stmt params))
+                                     (exec-statement-1 db stmt params)))))
                      (when (and (asql-db-ssi-tx db) (not is-tx-ctrl))
                        (ssi-record-stmt db stmt))
                      ;; Any non-fast-path mutating statement invalidates dirty-row tracking
