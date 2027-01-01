@@ -65,7 +65,9 @@
   (export '(extra-agg-name-p
             extra-agg-arity-p
             compute-extra-aggregate
-            compute-extra-aggregate-2)
+            compute-extra-aggregate-2
+            agg-order-rows
+            eval-quantified)
           '#:asql.exec))
 
 (defparameter *extra-agg-1-names*
@@ -407,3 +409,88 @@ ARG2 is either a single constant SQL value or a list of per-row SQL values."
       (t
        (error 'sql-runtime-error
               :message (format nil "no such aggregate function: ~A" name))))))
+
+;;; --- In-aggregate ORDER BY & quantified subquery comparisons (PG parity) ---
+
+(defun agg-order-nulls-effective (dir nulls)
+  "Effective NULL placement for in-aggregate ORDER BY.
+PostgreSQL defaults to ASC -> NULLS LAST, DESC -> NULLS FIRST."
+  (or nulls
+      (if (postgres-dialect-p)
+          (if (eq dir :desc) :first :last)
+          (if (eq dir :desc) :last :first))))
+
+(defun agg-order-rows (node rows groups db params outers)
+  "Stably sort ROWS according to (func-expr-order-by NODE).
+Returns ROWS unchanged when NODE has no ORDER BY or fewer than 2 rows."
+  (let ((order-items (func-expr-order-by node)))
+    (when (or (null order-items) (null rows) (null (cdr rows)))
+      (return-from agg-order-rows rows))
+    (let ((colls (mapcar (lambda (oi)
+                           (expr-collation-name (order-item-expr oi) db groups))
+                         order-items))
+          (eff-items (mapcar (lambda (oi)
+                               (let ((dir (order-item-dir oi)))
+                                 (make-order-item
+                                  :expr (order-item-expr oi)
+                                  :dir dir
+                                  :nulls (agg-order-nulls-effective
+                                          dir (order-item-nulls oi)))))
+                             order-items))
+          (decorated nil)
+          (idx 0))
+      (dolist (r rows)
+        (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                              :db db :params params))
+               (keys (mapcar (lambda (oi) (eval-expr (order-item-expr oi) ec))
+                             order-items)))
+          (push (list keys idx r) decorated)
+          (incf idx)))
+      (let ((sorted (sort (nreverse decorated)
+                          (lambda (a b)
+                            (let ((c (compare-key-lists (first a) (first b)
+                                                        eff-items colls)))
+                              (if (= c 0)
+                                  (< (second a) (second b))
+                                  (< c 0)))))))
+        (mapcar #'third sorted)))))
+
+(defun eval-quantified (e ec)
+  "Evaluate `lhs <op> ALL|ANY|SOME (subquery)' with faithful SQL 3-valued logic.
+Empty subquery -> 1 for ALL, 0 for ANY (even when lhs is NULL).
+Multi-column subquery -> sql-runtime-error (SQLSTATE 21000)."
+  (let* ((db (ectx-db ec))
+         (op (quantified-expr-op e))
+         (quant (quantified-expr-quantifier e))
+         (arg-e (quantified-expr-left e))
+         (q (quantified-expr-query e))
+         (v (eval-expr arg-e ec))
+         (vaff (expr-affinity arg-e db nil ec))
+         (coll (expr-collation-name arg-e db nil ec)))
+    (multiple-value-bind (cols rows)
+        (exec-select q db (ectx-params ec) ec)
+      (unless (= (length cols) 1)
+        (error 'sql-runtime-error :code "21000"
+               :message (format nil "sub-select returns ~D columns - expected 1"
+                                (length cols))))
+      (when (null rows)
+        (return-from eval-quantified (if (eq quant :all) 1 0)))
+      (let ((qaff (or (%select-expr-affinity q db) :none)))
+        (multiple-value-bind (laff-apply raff-apply)
+            (sql-comparison-affinities vaff qaff)
+          (let ((lv (if laff-apply (sql-apply-affinity v laff-apply) v))
+                (has-null nil))
+            (dolist (r rows)
+              (let* ((raw-r (aref r 0))
+                     (rv (if raff-apply (sql-apply-affinity raw-r raff-apply) raw-r))
+                     (cmp (sql-compare-op op lv rv coll)))
+                (cond
+                  ((sql-null-p cmp) (setq has-null t))
+                  ((and (eq quant :all) (eql cmp 0))
+                   (return-from eval-quantified 0))
+                  ((and (eq quant :any) (eql cmp 1))
+                   (return-from eval-quantified 1)))))
+            (cond
+              (has-null +sql-null+)
+              ((eq quant :all) 1)
+              (t 0))))))))
