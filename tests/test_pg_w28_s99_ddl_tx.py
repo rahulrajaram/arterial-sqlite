@@ -302,10 +302,33 @@ class TestW28S99DdlTx(unittest.TestCase):
                                                  :right (asql.sql::make-lit-expr :value 0)))
                                 nil)
 
-                ;; UNIQUE NULLS NOT DISTINCT validation rejects duplicate NULLs
+                ;; NOT VALID on PK/UNIQUE rejected with 0A000 (PG 17.12 parity)
+                (assert (equal "0A000"
+                               (err-code (lambda ()
+                                           (exec-statement db (asql.sql:make-stmt-alter-add-constraint
+                                                               :table "nv" :cname "pk_nv"
+                                                               :kind :primary-key :columns '("x")
+                                                               :not-valid t) nil)))))
+                (assert (equal "0A000"
+                               (err-code (lambda ()
+                                           (exec-statement db (asql.sql:make-stmt-alter-add-constraint
+                                                               :table "nv" :cname "uq_nv"
+                                                               :kind :unique :columns '("x")
+                                                               :not-valid t) nil)))))
+                ;; Historical NOT VALID CHECK must NOT block adding a separate valid CHECK
+                (exec-statement db (asql.sql:make-stmt-alter-add-constraint
+                                    :table "nv" :cname "chk_nv_ok"
+                                    :kind :check
+                                    :check-expr (asql.sql::make-binary-expr
+                                                 :op :lt
+                                                 :left (asql.sql::make-col-expr :name "x")
+                                                 :right (asql.sql::make-lit-expr :value 10)))
+                                nil)
+
+                ;; UNIQUE NULLS NOT DISTINCT explicitly rejected with 0A000
                 (execute-sql db "CREATE TABLE nnd (x INT)" nil)
                 (execute-sql db "INSERT INTO nnd VALUES (NULL), (NULL)" nil)
-                (assert (equal "23505"
+                (assert (equal "0A000"
                                (err-code (lambda ()
                                            (exec-statement db (asql.sql:make-stmt-alter-add-constraint
                                                                :table "nnd" :cname "uq_nnd"
@@ -354,6 +377,38 @@ class TestW28S99DdlTx(unittest.TestCase):
                 (assert (null (find-table db "a")))
                 (assert (null (find-table db "b")))
                 (assert (null (db-lookup-view db nil "vb")))
+
+                ;; TEMP view shadowing permanent table is NOT dropped by DROP perm CASCADE
+                (execute-sql db "CREATE TABLE sh (id INT)" nil)
+                (execute-sql db "CREATE TEMP TABLE sh (id INT)" nil)
+                (execute-sql db "CREATE TEMP VIEW v_sh AS SELECT id FROM sh" nil)
+                (exec-statement db (asql.sql::make-stmt-drop-table
+                                    :name "public.sh" :cascade nil) nil)
+                (assert (null (find-table db "sh")))
+                (assert (db-lookup-view db "temp" "v_sh"))
+                (assert (gethash "sh" (db-temp-tables db)))
+
+                ;; DROP TABLE pg_temp.v_sh raises 42809 (recognized as view)
+                (assert (equal "42809"
+                               (err-code (lambda ()
+                                           (exec-statement db (asql.sql::make-stmt-drop-table
+                                                               :name "pg_temp.v_sh" :if-exists nil :cascade nil) nil)))))
+
+                ;; Multi-table DROP of parent + child where surviving child also references parent
+                (execute-sql db "PRAGMA foreign_keys = ON" nil)
+                (execute-sql db "CREATE TABLE p1 (id INT PRIMARY KEY)" nil)
+                (execute-sql db "CREATE TABLE c_drop (pid INT REFERENCES p1(id))" nil)
+                (execute-sql db "CREATE TABLE c_keep (pid INT REFERENCES p1(id))" nil)
+                (execute-sql db "INSERT INTO p1 VALUES (1)" nil)
+                (execute-sql db "INSERT INTO c_keep VALUES (1)" nil)
+                (assert (equal "23503"
+                               (err-code (lambda ()
+                                           (exec-statement db (asql.sql::make-stmt-drop-table
+                                                               :name "p1" :extra-names '("c_drop")
+                                                               :if-exists nil :cascade nil) nil)))))
+                (assert (find-table db "p1"))
+                (assert (find-table db "c_drop"))
+                (assert (find-table db "c_keep"))
 
                 (format t "OK_MULTI_DROP~%")))
             """
