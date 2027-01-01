@@ -316,10 +316,41 @@ collation (NOCASE / RTRIM / BINARY).  Returns :NULL if any key part is NULL."
           ((listp cols) cols)
           (t nil))))
 
+(defun %infer-view-col-types (db view)
+  "Best-effort list of canonical PG column type strings for VIEW's SELECT list,
+or NIL when type info cannot be determined."
+  (handler-case
+      (let ((q (view-parse-query view)))
+        (when (stmt-select-p q)
+          (let ((items (stmt-select-columns q))
+                (from (stmt-select-from q)))
+            (when (and items (every #'select-item-p items))
+              (mapcar (lambda (item)
+                        (let ((e (select-item-expr item)))
+                          (%pg-canon-col-type
+                           (cond
+                            ((col-expr-p e)
+                             (when from
+                               (let ((tbl (col-expr-table e))
+                                     (col (col-expr-name e)))
+                                 (if tbl
+                                     (%from-find-alias-col-type from tbl col db)
+                                     (%from-find-col-type from col db)))))
+                            ((and (lit-expr-p e)
+                                  (not (lit-expr-bool-p e))
+                                  (integerp (lit-expr-value e)))
+                             (let ((v (lit-expr-value e)))
+                               (cond ((<= -2147483648 v 2147483647) "integer")
+                                     ((<= -9223372036854775808 v 9223372036854775807) "bigint")
+                                     (t "numeric"))))
+                             (t (%pg-infer-scalar-type e nil))))))
+                      items)))))
+    (error () nil)))
+
 (defun %validate-view-replace-columns (db name existing-view new-view)
   "Enforce PostgreSQL CREATE OR REPLACE VIEW column-list rules:
-existing columns cannot be dropped, renamed, or reordered; new columns may
-only be appended at the end.  Signals SQLSTATE 42P16 on violation."
+existing columns cannot be dropped, renamed, reordered, or change data type;
+new columns may only be appended at the end.  Signals SQLSTATE 42P16 on violation."
   (let ((old-cols (or (%prepare-view-col-names db existing-view)
                       (asql-view-columns existing-view)))
         (new-cols (let ((cols (handler-case (prepare-view-cols db new-view)
@@ -347,7 +378,20 @@ only be appended at the end.  Signals SQLSTATE 42P16 on violation."
             unless (string= oc nc)
               do (error 'sql-runtime-error :code "42P16"
                         :message (format nil "cannot change name of view column \"~A\" to \"~A\""
-                                         oc nc))))))
+                                         oc nc)))
+      (when (postgres-dialect-p)
+        (let ((old-types (%infer-view-col-types db existing-view))
+              (new-types (%infer-view-col-types db new-view)))
+          (when (and old-types new-types
+                     (<= (length old-cols) (length old-types))
+                     (<= (length old-cols) (length new-types)))
+            (loop for oc in old-cols
+                  for ot in old-types
+                  for nt in new-types
+                  when (and ot nt (not (string= ot nt)))
+                    do (error 'sql-runtime-error :code "42P16"
+                              :message (format nil "cannot change data type of view column \"~A\" from ~A to ~A"
+                                               oc ot nt)))))))))
 
 (defun exec-create-view (db stmt)
   (let* ((name (stmt-create-view-name stmt))
@@ -3253,128 +3297,210 @@ return (values INNER-QUERY COL-ALIASES T); otherwise (values Q NIL NIL)."
     nf))
 
 (defun exec-alter-rename-table (db stmt)
-  "Handle ALTER TABLE tbl RENAME TO new-name on TEMP tables without leaking
-them into the permanent catalog hash; atomically rewrites TEMP indexes,
-TEMP triggers, TEMP FK parent references, and TEMP autoinc entries.
-Delegates permanent tables to ddl.lisp."
-  (let* ((old (stmt-alter-rename-table-table stmt))
-         (new (stmt-alter-rename-table-new-name stmt))
-         (tbl (find-table-for-query db old)))
-    (if (and tbl (table-temp-p db tbl))
-        (progn
-          (when (or (gethash new (db-temp-tables db))
-                    (nth-value 1 (gethash new (db-temp-indexes db))))
-            (error 'sql-runtime-error :code "42P07"
-                   :message (format nil "there is already another table or index with this name: ~A"
-                                    new)))
-          ;; Stage all rewritten structures before mutating any temp hash so a
-          ;; failure mid-rewrite leaves the temp catalog unchanged.
-          (let ((idx-updates nil)
-                (trg-updates nil)
-                (fk-updates nil)
-                (ti (db-temp-indexes db))
-                (tt (db-temp-tables db))
-                (ttrg (asql-db-temp-triggers db)))
-            (maphash (lambda (k ix)
-                       (when (string= (asql-index-table ix) old)
-                         (push (cons k
-                                     (make-asql-index
-                                      :name (asql-index-name ix)
-                                      :table new
-                                      :columns (asql-index-columns ix)
-                                      :unique (asql-index-unique ix)
-                                      :predicate (let ((p (asql-index-predicate ix)))
-                                                   (and p (rename-table-in-expr p old new)))
-                                      :predicate-text (asql-index-predicate-text ix)
-                                      :entries (asql-index-entries ix)
-                                      :seq (asql-index-seq ix)
-                                      :key-exprs (let ((ks (asql-index-key-exprs ix)))
-                                                   (and ks
-                                                        (mapcar (lambda (e)
-                                                                  (rename-table-in-expr e old new))
-                                                                ks)))
-                                      :key-texts (asql-index-key-texts ix)))
-                               idx-updates)))
-                     ti)
-            (when ttrg
-              (maphash (lambda (k v)
-                         (let* ((rw (if (fboundp 'rewrite-trigger-struct)
-                                        (funcall 'rewrite-trigger-struct v (list (cons old new)))
-                                        v))
-                                (needs-target (string= (asql-trigger-table rw) old)))
-                           (cond
-                             (needs-target
-                              (push (cons k
-                                          (make-asql-trigger
-                                           :name (asql-trigger-name rw) :table new
-                                           :timing (asql-trigger-timing rw)
-                                           :event (asql-trigger-event rw)
-                                           :of-columns (asql-trigger-of-columns rw)
-                                           :when (asql-trigger-when rw)
-                                           :body-stmts (asql-trigger-body-stmts rw)
-                                           :body-text (asql-trigger-body-text rw)
-                                           :temp (asql-trigger-temp rw)
-                                           :seq (asql-trigger-seq rw)))
-                                    trg-updates))
-                             ((not (eq rw v))
-                              (push (cons k rw) trg-updates)))))
-                       ttrg))
-            (maphash (lambda (k ctbl)
-                       (declare (ignore k))
-                       (let* ((cols (asql-table-columns ctbl))
-                              (n (length cols))
-                              (cols-changed nil)
-                              (new-cols nil)
-                              (comp (asql-table-foreign-keys ctbl))
-                              (comp-changed nil)
-                              (new-comp nil))
-                         (dotimes (i n)
-                           (let* ((c (aref cols i))
-                                  (fks (colinfo-fks c)))
-                             (when (some (lambda (fk) (string= (asql.sql::fk-def-parent fk) old)) fks)
-                               (unless cols-changed
-                                 (setq cols-changed t
-                                       new-cols (vec-copy cols)))
-                               (let ((nc (copy-colinfo c)))
-                                 (setf (colinfo-fks nc)
-                                       (mapcar (lambda (fk)
-                                                 (if (string= (asql.sql::fk-def-parent fk) old)
-                                                     (%copy-fk-def-with-parent fk new)
-                                                     fk))
-                                               fks))
-                                 (setf (aref new-cols i) nc)))))
-                         (when (some (lambda (entry)
-                                       (string= (asql.sql::fk-def-parent (second entry)) old))
-                                     comp)
-                           (setq comp-changed t
-                                 new-comp (mapcar (lambda (entry)
-                                                    (let ((fk (second entry)))
-                                                      (if (string= (asql.sql::fk-def-parent fk) old)
-                                                          (list (first entry) (%copy-fk-def-with-parent fk new))
-                                                          entry)))
-                                                  comp)))
-                         (when (or cols-changed comp-changed)
-                           (push (list ctbl cols-changed new-cols comp-changed new-comp)
-                                 fk-updates))))
-                     tt)
-            ;; Commit all staged updates atomically.
-            (remhash old tt)
-            (setf (asql-table-name tbl) new)
-            (setf (gethash new tt) tbl)
-            (multiple-value-bind (av present) (gethash old (db-temp-autoinc db))
-              (when present
-                (remhash old (db-temp-autoinc db))
-                (setf (gethash new (db-temp-autoinc db)) av)))
-            (dolist (u idx-updates)
-              (setf (gethash (car u) ti) (cdr u)))
-            (dolist (u trg-updates)
-              (setf (gethash (car u) ttrg) (cdr u)))
-            (dolist (u fk-updates)
-              (destructuring-bind (ctbl cc nc fcc nfc) u
-                (when cc (setf (asql-table-columns ctbl) nc))
-                (when fcc (setf (asql-table-foreign-keys ctbl) nfc)))))
-          (make-exec-result :command-p t :tag "ALTER TABLE"))
-        (funcall *orig-exec-alter-rename-table* db stmt))))
+  "Handle ALTER TABLE tbl RENAME TO new-name on TEMP tables (including explicit
+temp./pg_temp. qualifiers) without leaking them into the permanent catalog hash;
+atomically rewrites TEMP indexes, TEMP triggers, TEMP FK parent references,
+TEMP views, and TEMP autoinc entries.  Delegates permanent tables to ddl.lisp."
+  (multiple-value-bind (schema base-old)
+      (db-schema-qualifier (stmt-alter-rename-table-table stmt))
+    (let* ((schema-lc (and schema (string-downcase schema)))
+           (temp-qual-p (and schema-lc
+                             (or (string= schema-lc "temp")
+                                 (string= schema-lc "pg_temp"))))
+           (old (if temp-qual-p base-old (stmt-alter-rename-table-table stmt)))
+           (new (stmt-alter-rename-table-new-name stmt))
+           (tbl (if temp-qual-p
+                    (gethash base-old (db-temp-tables db))
+                    (find-table-for-query db old))))
+      (when (and temp-qual-p (null tbl))
+        (error 'sql-runtime-error :code "42P01"
+               :message (format nil "no such table: ~A"
+                                (stmt-alter-rename-table-table stmt))))
+      (if (and tbl (table-temp-p db tbl))
+          (progn
+            (when (or (gethash new (db-temp-tables db))
+                      (nth-value 1 (gethash new (db-temp-views db)))
+                      (nth-value 1 (gethash new (db-temp-indexes db))))
+              (error 'sql-runtime-error :code "42P07"
+                     :message (format nil "there is already another relation or index with this name: ~A"
+                                      new)))
+            ;; Stage all rewritten structures before mutating any temp hash so a
+            ;; failure mid-rewrite leaves the temp catalog unchanged.
+            (let ((idx-updates nil)
+                  (trg-updates nil)
+                  (fk-updates nil)
+                  (view-updates nil)
+                  (ti (db-temp-indexes db))
+                  (tt (db-temp-tables db))
+                  (tv (db-temp-views db))
+                  (ttrg (asql-db-temp-triggers db)))
+              (maphash (lambda (k ix)
+                         (when (string= (asql-index-table ix) old)
+                           (push (cons k
+                                       (make-asql-index
+                                        :name (asql-index-name ix)
+                                        :table new
+                                        :columns (asql-index-columns ix)
+                                        :unique (asql-index-unique ix)
+                                        :predicate (let ((p (asql-index-predicate ix)))
+                                                     (and p (rename-table-in-expr p old new)))
+                                        :predicate-text (asql-index-predicate-text ix)
+                                        :entries (asql-index-entries ix)
+                                        :seq (asql-index-seq ix)
+                                        :key-exprs (let ((ks (asql-index-key-exprs ix)))
+                                                     (and ks
+                                                          (mapcar (lambda (e)
+                                                                    (rename-table-in-expr e old new))
+                                                                  ks)))
+                                        :key-texts (asql-index-key-texts ix)))
+                                 idx-updates)))
+                       ti)
+              (when ttrg
+                (maphash (lambda (k v)
+                           (let* ((rw (if (fboundp 'rewrite-trigger-struct)
+                                          (funcall 'rewrite-trigger-struct v (list (cons old new)))
+                                          v))
+                                  (needs-target (string= (asql-trigger-table rw) old)))
+                             (cond
+                               (needs-target
+                                (push (cons k
+                                            (make-asql-trigger
+                                             :name (asql-trigger-name rw) :table new
+                                             :timing (asql-trigger-timing rw)
+                                             :event (asql-trigger-event rw)
+                                             :of-columns (asql-trigger-of-columns rw)
+                                             :when (asql-trigger-when rw)
+                                             :body-stmts (asql-trigger-body-stmts rw)
+                                             :body-text (asql-trigger-body-text rw)
+                                             :temp (asql-trigger-temp rw)
+                                             :seq (asql-trigger-seq rw)))
+                                      trg-updates))
+                               ((not (eq rw v))
+                                (push (cons k rw) trg-updates)))))
+                         ttrg))
+              (maphash (lambda (k ctbl)
+                         (declare (ignore k))
+                         (let* ((cols (asql-table-columns ctbl))
+                                (n (length cols))
+                                (cols-changed nil)
+                                (new-cols nil)
+                                (comp (asql-table-foreign-keys ctbl))
+                                (comp-changed nil)
+                                (new-comp nil))
+                           (dotimes (i n)
+                             (let* ((c (aref cols i))
+                                    (fks (colinfo-fks c)))
+                               (when (some (lambda (fk) (string= (asql.sql::fk-def-parent fk) old)) fks)
+                                 (unless cols-changed
+                                   (setq cols-changed t
+                                         new-cols (vec-copy cols)))
+                                 (let ((nc (copy-colinfo c)))
+                                   (setf (colinfo-fks nc)
+                                         (mapcar (lambda (fk)
+                                                   (if (string= (asql.sql::fk-def-parent fk) old)
+                                                       (%copy-fk-def-with-parent fk new)
+                                                       fk))
+                                                 fks))
+                                   (setf (aref new-cols i) nc)))))
+                           (when (some (lambda (entry)
+                                         (string= (asql.sql::fk-def-parent (second entry)) old))
+                                       comp)
+                             (setq comp-changed t
+                                   new-comp (mapcar (lambda (entry)
+                                                      (let ((fk (second entry)))
+                                                        (if (string= (asql.sql::fk-def-parent fk) old)
+                                                            (list (first entry) (%copy-fk-def-with-parent fk new))
+                                                            entry)))
+                                                    comp)))
+                           (when (or cols-changed comp-changed)
+                             (push (list ctbl cols-changed new-cols comp-changed new-comp)
+                                   fk-updates))))
+                       tt)
+              (when tv
+                (maphash (lambda (k v)
+                           (let* ((qtxt (asql-view-query-text v))
+                                  (ntxt (%rewrite-view-table-refs qtxt old new)))
+                             (unless (string= ntxt qtxt)
+                               (let ((qs (handler-case (asql.sql:parse-sql-all ntxt)
+                                           (error (e)
+                                             (error 'sql-runtime-error :code "XX000"
+                                                    :message (format nil "failed to rewrite temp view \"~A\" for rename of \"~A\" to \"~A\": ~A"
+                                                                     k old new e))))))
+                                 (unless (and qs (null (cdr qs)))
+                                   (error 'sql-runtime-error :code "XX000"
+                                          :message (format nil "failed to rewrite temp view \"~A\" into a single statement for rename of \"~A\" to \"~A\""
+                                                           k old new)))
+                                 (push (cons k
+                                             (if (asql-view-columns v)
+                                                 (make-asql-view :name (asql-view-name v)
+                                                                 :query-text ntxt
+                                                                 :temp (asql-view-temp v)
+                                                                 :columns (asql-view-columns v))
+                                                 (make-asql-view :name (asql-view-name v)
+                                                                 :query-text ntxt
+                                                                 :temp (asql-view-temp v))))
+                                       view-updates)))))
+                         tv))
+              ;; Commit all staged updates atomically; if validating any rewritten
+              ;; TEMP view fails, restore the entire rename and propagate the error.
+              (let ((committed nil)
+                    (old-autoinc-val nil)
+                    (old-autoinc-present nil)
+                    (orig-idxs (mapcar (lambda (u) (cons (car u) (gethash (car u) ti)))
+                                       idx-updates))
+                    (orig-trgs (mapcar (lambda (u) (cons (car u) (gethash (car u) ttrg)))
+                                       trg-updates))
+                    (orig-fks (mapcar (lambda (u)
+                                        (let ((ctbl (first u)))
+                                          (list ctbl
+                                                (second u) (asql-table-columns ctbl)
+                                                (fourth u) (asql-table-foreign-keys ctbl))))
+                                      fk-updates))
+                    (orig-views (mapcar (lambda (u) (cons (car u) (gethash (car u) tv)))
+                                        view-updates)))
+                (multiple-value-bind (av present) (gethash old (db-temp-autoinc db))
+                  (setq old-autoinc-val av
+                        old-autoinc-present present))
+                (unwind-protect
+                     (progn
+                       (remhash old tt)
+                       (setf (asql-table-name tbl) new)
+                       (setf (gethash new tt) tbl)
+                       (when old-autoinc-present
+                         (remhash old (db-temp-autoinc db))
+                         (setf (gethash new (db-temp-autoinc db)) old-autoinc-val))
+                       (dolist (u idx-updates)
+                         (setf (gethash (car u) ti) (cdr u)))
+                       (dolist (u trg-updates)
+                         (setf (gethash (car u) ttrg) (cdr u)))
+                       (dolist (u fk-updates)
+                         (destructuring-bind (ctbl cc nc fcc nfc) u
+                           (when cc (setf (asql-table-columns ctbl) nc))
+                           (when fcc (setf (asql-table-foreign-keys ctbl) nfc))))
+                       (dolist (u view-updates)
+                         (setf (gethash (car u) tv) (cdr u)))
+                       (dolist (u view-updates)
+                         (prepare-view-cols db (cdr u)))
+                       (setq committed t))
+                  (unless committed
+                    (remhash new tt)
+                    (setf (asql-table-name tbl) old)
+                    (setf (gethash old tt) tbl)
+                    (when old-autoinc-present
+                      (remhash new (db-temp-autoinc db))
+                      (setf (gethash old (db-temp-autoinc db)) old-autoinc-val))
+                    (dolist (o orig-idxs)
+                      (setf (gethash (car o) ti) (cdr o)))
+                    (dolist (o orig-trgs)
+                      (setf (gethash (car o) ttrg) (cdr o)))
+                    (dolist (o orig-fks)
+                      (destructuring-bind (ctbl cc oc fcc ofc) o
+                        (when cc (setf (asql-table-columns ctbl) oc))
+                        (when fcc (setf (asql-table-foreign-keys ctbl) ofc))))
+                    (dolist (o orig-views)
+                      (setf (gethash (car o) tv) (cdr o)))))))
+            (make-exec-result :command-p t :tag "ALTER TABLE"))
+          (funcall *orig-exec-alter-rename-table* db stmt)))))
 
 (defun prepare-query (stmt db env frames)
   (let* ((use-rowid (%stmt-uses-implicit-rowid-p stmt))
