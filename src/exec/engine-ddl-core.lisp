@@ -340,7 +340,9 @@ or NIL when type info cannot be determined."
                                   (not (lit-expr-bool-p e))
                                   (integerp (lit-expr-value e)))
                              (let ((v (lit-expr-value e)))
-                               (if (<= -2147483648 v 2147483647) "integer" "bigint")))
+                               (cond ((<= -2147483648 v 2147483647) "integer")
+                                     ((<= -9223372036854775808 v 9223372036854775807) "bigint")
+                                     (t "numeric"))))
                              (t (%pg-infer-scalar-type e nil))))))
                       items)))))
     (error () nil)))
@@ -3317,9 +3319,10 @@ TEMP views, and TEMP autoinc entries.  Delegates permanent tables to ddl.lisp."
       (if (and tbl (table-temp-p db tbl))
           (progn
             (when (or (gethash new (db-temp-tables db))
+                      (nth-value 1 (gethash new (db-temp-views db)))
                       (nth-value 1 (gethash new (db-temp-indexes db))))
               (error 'sql-runtime-error :code "42P07"
-                     :message (format nil "there is already another table or index with this name: ~A"
+                     :message (format nil "there is already another relation or index with this name: ~A"
                                       new)))
             ;; Stage all rewritten structures before mutating any temp hash so a
             ;; failure mid-rewrite leaves the temp catalog unchanged.
@@ -3419,54 +3422,83 @@ TEMP views, and TEMP autoinc entries.  Delegates permanent tables to ddl.lisp."
                                   (ntxt (%rewrite-view-table-refs qtxt old new)))
                              (unless (string= ntxt qtxt)
                                (let ((qs (handler-case (asql.sql:parse-sql-all ntxt)
-                                           (error () nil))))
-                                 (when (and qs (null (cdr qs)))
-                                   (push (cons k
-                                               (if (asql-view-columns v)
-                                                   (make-asql-view :name (asql-view-name v)
-                                                                   :query-text ntxt
-                                                                   :temp (asql-view-temp v)
-                                                                   :columns (asql-view-columns v))
-                                                   (make-asql-view :name (asql-view-name v)
-                                                                   :query-text ntxt
-                                                                   :temp (asql-view-temp v))))
-                                         view-updates))))))
+                                           (error (e)
+                                             (error 'sql-runtime-error :code "XX000"
+                                                    :message (format nil "failed to rewrite temp view \"~A\" for rename of \"~A\" to \"~A\": ~A"
+                                                                     k old new e))))))
+                                 (unless (and qs (null (cdr qs)))
+                                   (error 'sql-runtime-error :code "XX000"
+                                          :message (format nil "failed to rewrite temp view \"~A\" into a single statement for rename of \"~A\" to \"~A\""
+                                                           k old new)))
+                                 (push (cons k
+                                             (if (asql-view-columns v)
+                                                 (make-asql-view :name (asql-view-name v)
+                                                                 :query-text ntxt
+                                                                 :temp (asql-view-temp v)
+                                                                 :columns (asql-view-columns v))
+                                                 (make-asql-view :name (asql-view-name v)
+                                                                 :query-text ntxt
+                                                                 :temp (asql-view-temp v))))
+                                       view-updates)))))
                          tv))
-              ;; Commit all staged updates atomically.
-              (remhash old tt)
-              (setf (asql-table-name tbl) new)
-              (setf (gethash new tt) tbl)
-              (multiple-value-bind (av present) (gethash old (db-temp-autoinc db))
-                (when present
-                  (remhash old (db-temp-autoinc db))
-                  (setf (gethash new (db-temp-autoinc db)) av)))
-              (dolist (u idx-updates)
-                (setf (gethash (car u) ti) (cdr u)))
-              (dolist (u trg-updates)
-                (setf (gethash (car u) ttrg) (cdr u)))
-              (dolist (u fk-updates)
-                (destructuring-bind (ctbl cc nc fcc nfc) u
-                  (when cc (setf (asql-table-columns ctbl) nc))
-                  (when fcc (setf (asql-table-foreign-keys ctbl) nfc))))
-              (when view-updates
-                (let ((originals nil))
-                  (dolist (u view-updates)
-                    (let ((k (car u)))
-                      (push (cons k (gethash k tv)) originals)
-                      (setf (gethash k tv) (cdr u))))
-                  ;; Roll back any rewritten TEMP view that fails PREPARE-VIEW-COLS.
-                  (loop with reverted-any = t
-                        while reverted-any do
-                    (setq reverted-any nil)
-                    (dolist (orig originals)
-                      (let* ((k (car orig))
-                             (old-v (cdr orig))
-                             (cur-v (gethash k tv)))
-                        (unless (eq cur-v old-v)
-                          (unless (handler-case (progn (prepare-view-cols db cur-v) t)
-                                    (error () nil))
-                            (setf (gethash k tv) old-v
-                                  reverted-any t)))))))))
+              ;; Commit all staged updates atomically; if validating any rewritten
+              ;; TEMP view fails, restore the entire rename and propagate the error.
+              (let ((committed nil)
+                    (old-autoinc-val nil)
+                    (old-autoinc-present nil)
+                    (orig-idxs (mapcar (lambda (u) (cons (car u) (gethash (car u) ti)))
+                                       idx-updates))
+                    (orig-trgs (mapcar (lambda (u) (cons (car u) (gethash (car u) ttrg)))
+                                       trg-updates))
+                    (orig-fks (mapcar (lambda (u)
+                                        (let ((ctbl (first u)))
+                                          (list ctbl
+                                                (second u) (asql-table-columns ctbl)
+                                                (fourth u) (asql-table-foreign-keys ctbl))))
+                                      fk-updates))
+                    (orig-views (mapcar (lambda (u) (cons (car u) (gethash (car u) tv)))
+                                        view-updates)))
+                (multiple-value-bind (av present) (gethash old (db-temp-autoinc db))
+                  (setq old-autoinc-val av
+                        old-autoinc-present present))
+                (unwind-protect
+                     (progn
+                       (remhash old tt)
+                       (setf (asql-table-name tbl) new)
+                       (setf (gethash new tt) tbl)
+                       (when old-autoinc-present
+                         (remhash old (db-temp-autoinc db))
+                         (setf (gethash new (db-temp-autoinc db)) old-autoinc-val))
+                       (dolist (u idx-updates)
+                         (setf (gethash (car u) ti) (cdr u)))
+                       (dolist (u trg-updates)
+                         (setf (gethash (car u) ttrg) (cdr u)))
+                       (dolist (u fk-updates)
+                         (destructuring-bind (ctbl cc nc fcc nfc) u
+                           (when cc (setf (asql-table-columns ctbl) nc))
+                           (when fcc (setf (asql-table-foreign-keys ctbl) nfc))))
+                       (dolist (u view-updates)
+                         (setf (gethash (car u) tv) (cdr u)))
+                       (dolist (u view-updates)
+                         (prepare-view-cols db (cdr u)))
+                       (setq committed t))
+                  (unless committed
+                    (remhash new tt)
+                    (setf (asql-table-name tbl) old)
+                    (setf (gethash old tt) tbl)
+                    (when old-autoinc-present
+                      (remhash new (db-temp-autoinc db))
+                      (setf (gethash old (db-temp-autoinc db)) old-autoinc-val))
+                    (dolist (o orig-idxs)
+                      (setf (gethash (car o) ti) (cdr o)))
+                    (dolist (o orig-trgs)
+                      (setf (gethash (car o) ttrg) (cdr o)))
+                    (dolist (o orig-fks)
+                      (destructuring-bind (ctbl cc oc fcc ofc) o
+                        (when cc (setf (asql-table-columns ctbl) oc))
+                        (when fcc (setf (asql-table-foreign-keys ctbl) ofc))))
+                    (dolist (o orig-views)
+                      (setf (gethash (car o) tv) (cdr o)))))))
             (make-exec-result :command-p t :tag "ALTER TABLE"))
           (funcall *orig-exec-alter-rename-table* db stmt)))))
 

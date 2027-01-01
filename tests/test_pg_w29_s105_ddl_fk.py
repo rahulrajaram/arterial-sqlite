@@ -165,6 +165,12 @@ class TestW29S105DdlFk(unittest.TestCase):
                 # Replacing INT column with 32-bit integer literal succeeds (matches PG17).
                 ok2 = cli.simple_query("CREATE OR REPLACE VIEW v_items AS SELECT 1 AS id, name, id * 2 AS dbl FROM items")
                 self.assertIsNone(ok2["sqlstate"], f"expected OK, got {ok2}")
+
+                # Replacing INT column with oversized (>int64) literal (numeric) fails with 42P16.
+                bad3 = cli.simple_query(
+                    "CREATE OR REPLACE VIEW v_items AS SELECT 99999999999999999999 AS id, name, id * 2 AS dbl FROM items"
+                )
+                self.assertEqual(bad3["sqlstate"], "42P16", f"expected 42P16, got {bad3}")
             finally:
                 cli.close()
                 _stop_proc(proc)
@@ -206,6 +212,10 @@ class TestW29S105DdlFk(unittest.TestCase):
                 # Missing temp table with explicit qualifier must error 42P01.
                 miss = cli.simple_query("ALTER TABLE pg_temp.no_such_tbl RENAME TO x")
                 self.assertEqual(miss["sqlstate"], "42P01", f"expected 42P01, got {miss}")
+
+                # Renaming TEMP table to collide with an existing TEMP view must error 42P07.
+                coll = cli.simple_query("ALTER TABLE temp.t_ren3 RENAME TO v_tmp")
+                self.assertEqual(coll["sqlstate"], "42P07", f"expected 42P07, got {coll}")
             finally:
                 cli.close()
                 _stop_proc(proc)
