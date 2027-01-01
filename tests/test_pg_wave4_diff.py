@@ -28,10 +28,6 @@ if str(REPO_ROOT / "tests") not in sys.path:
 import pg_oracle  # noqa: E402
 
 KNOWN_DIVERGENCE_STEPS: dict[int, str] = {
-    4: "POSITION(sub IN str) syntax rejected with 42601 (expected [['7', '0']])",
-    5: "SUBSTRING(s FROM a FOR b) syntax rejected with 42601 (expected [['post', 'gresql']])",
-    6: "TRIM([LEADING|TRAILING|BOTH] ch FROM s) rejected with 42601 (expected [['helloxx', 'xxhello', 'hello']])",
-    28: "= ANY (SELECT ...) rejected with 42601 (expected [['3', 'beta'], ['4', 'gamma']])",
     29: ">= ALL (SELECT ...) rejected with 42601 (expected [['2', 'beta'], ['3', 'beta']])",
     33: "STRING_AGG(col, sep ORDER BY col) aggregate ORDER BY rejected with 42601",
     38: "CAST('12.50' AS NUMERIC) strips trailing zero: got '12.5' instead of '12.50'",
@@ -149,19 +145,13 @@ class TestPgWave4Diff(unittest.TestCase):
                 )
         self.assertEqual(unexpected_diffs, [], "\n".join(unexpected_diffs))
 
-    @unittest.expectedFailure
     def test_position_in_syntax(self) -> None:
-        # PG: [['7', '0']]; arterial: 42601 expected "(" (near "hello world")
         self._assert_step_matches(4)
 
-    @unittest.expectedFailure
     def test_substring_from_for_syntax(self) -> None:
-        # PG: [['post', 'gresql']]; arterial: 42601 expected ")" (near "from")
         self._assert_step_matches(5)
 
-    @unittest.expectedFailure
     def test_trim_leading_trailing_both_from_syntax(self) -> None:
-        # PG: [['helloxx', 'xxhello', 'hello']]; arterial: 42601 expected ")" (near "x")
         self._assert_step_matches(6)
 
     def test_char_length_function(self) -> None:
@@ -182,9 +172,7 @@ class TestPgWave4Diff(unittest.TestCase):
     def test_div_function(self) -> None:
         self._assert_step_matches(21)
 
-    @unittest.expectedFailure
     def test_any_subquery(self) -> None:
-        # PG: [['3', 'beta'], ['4', 'gamma']]; arterial: 42601 expected an expression (near "select")
         self._assert_step_matches(28)
 
     @unittest.expectedFailure
