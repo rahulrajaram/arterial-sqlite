@@ -811,52 +811,59 @@ type names for CAST execution and pgwire scale inference."
 (defun parse-type-name ()
   (unless (name-token-p (peek)) (syntax-err "expected a type name"))
   (let ((name (string-downcase (token-val (next-tok))))
+        (schema nil)
         (typmod nil))
     (when (and (postgres-dialect-p) (accept-punct "."))
       (unless (name-token-p (peek)) (syntax-err "expected a type name after '.'"))
-      (setq name (string-downcase (token-val (next-tok)))))
-    (when (postgres-dialect-p)
-      (cond
-        ((and (string= name "double") (accept-kw "precision"))
-         (setq name "double precision"))
-        ((and (string= name "character") (accept-kw "varying"))
-         (setq name "character varying"))))
-    ;; optional length/precision: VARCHAR(20), DECIMAL(10, 2), NUMERIC(5, -2)
-    (when (accept-punct "(")
-      (let ((parts nil)
-            (allow-signed (and (postgres-dialect-p)
-                               (or (string= name "numeric")
-                                   (string= name "decimal")))))
-        (do ((more t))
-            ((not more))
-          (let ((sign-str ""))
-            (when allow-signed
-              (cond ((accept-punct "-") (setq sign-str "-"))
-                    ((accept-punct "+") (setq sign-str "+"))))
-            (unless (eq (token-kind (peek)) :int)
-              (syntax-err "expected a type length"))
-            (push (format nil "~A~D" sign-str (token-val (next-tok))) parts))
-          (setq more (accept-punct ",")))
-        (expect-punct ")")
-        (setq typmod (format nil "(~{~A~^,~})" (nreverse parts)))))
-    (setq name (%parse-pg-tz-suffix name))
-    (let ((norm (normalize-type-name name)))
-      (when (and typmod (%pg-preserve-typmod-type-p norm))
-        (setq norm (concatenate 'string norm typmod)))
-      (loop while (and (postgres-dialect-p)
-                       (or (punct-at-p 0 "[") (kw-at-p 0 "array"))) do
-        (when (accept-kw "array")
+      (setq schema name
+            name (string-downcase (token-val (next-tok)))))
+    (let ((unqual-pg-p (or (null schema) (string= schema "pg_catalog"))))
+      (when (and (postgres-dialect-p) unqual-pg-p)
+        (cond
+          ((and (string= name "double") (accept-kw "precision"))
+           (setq name "double precision"))
+          ((and (string= name "character") (accept-kw "varying"))
+           (setq name "character varying"))))
+      ;; optional length/precision: VARCHAR(20), DECIMAL(10, 2), NUMERIC(5, -2)
+      (when (accept-punct "(")
+        (let ((parts nil)
+              (allow-signed (and (postgres-dialect-p)
+                                 unqual-pg-p
+                                 (or (string= name "numeric")
+                                     (string= name "decimal")))))
+          (do ((more t))
+              ((not more))
+            (let ((sign-str ""))
+              (when allow-signed
+                (cond ((accept-punct "-") (setq sign-str "-"))
+                      ((accept-punct "+") (setq sign-str "+"))))
+              (unless (eq (token-kind (peek)) :int)
+                (syntax-err "expected a type length"))
+              (push (format nil "~A~D" sign-str (token-val (next-tok))) parts))
+            (setq more (accept-punct ",")))
+          (expect-punct ")")
+          (setq typmod (format nil "(~{~A~^,~})" (nreverse parts)))))
+      (when unqual-pg-p
+        (setq name (%parse-pg-tz-suffix name)))
+      (let ((norm (if unqual-pg-p
+                      (normalize-type-name name)
+                      (concatenate 'string schema "." (string-upcase name)))))
+        (when (and typmod (%pg-preserve-typmod-type-p norm))
+          (setq norm (concatenate 'string norm typmod)))
+        (loop while (and (postgres-dialect-p)
+                         (or (punct-at-p 0 "[") (kw-at-p 0 "array"))) do
+          (when (accept-kw "array")
+            (when (accept-punct "[")
+              (when (eq (token-kind (peek)) :int)
+                (next-tok))
+              (expect-punct "]"))
+            (setq norm (concatenate 'string norm "[]")))
           (when (accept-punct "[")
             (when (eq (token-kind (peek)) :int)
               (next-tok))
-            (expect-punct "]"))
-          (setq norm (concatenate 'string norm "[]")))
-        (when (accept-punct "[")
-          (when (eq (token-kind (peek)) :int)
-            (next-tok))
-          (expect-punct "]")
-          (setq norm (concatenate 'string norm "[]"))))
-      norm)))
+            (expect-punct "]")
+            (setq norm (concatenate 'string norm "[]"))))
+        norm))))
 
 (defun parse-type-name-raw ()
   "Like PARSE-TYPE-NAME, but return the declared type's own source text (so
@@ -3449,8 +3456,10 @@ table factor starting at the LATERAL keyword."
          (when (and (postgres-dialect-p)
                     (or (null schema) (string-equal schema "pg_catalog"))
                     (string-equal name "generate_series")
-                    (accept-punct *p-lparen*))
-           (let ((args nil))
+                    (punct-at-p 0 *p-lparen*))
+           (let ((lparen-pos *tpos*)
+                 (args nil))
+             (advance-tok)
              (unless (accept-punct *p-rparen*)
                (loop
                  (when (eof-p (peek))
@@ -3466,10 +3475,13 @@ table factor starting at the LATERAL keyword."
                     (syntax-err "unterminated generate_series argument list"))
                    (t
                     (syntax-err "expected \",\" or \")\" in generate_series argument list")))))
-             (let* ((alias (parse-opt-alias))
-                    (col-aliases (when alias (parse-opt-col-alias-list))))
-               (return-from parse-table-factor
-                 (%pg-build-generate-series-ref (nreverse args) alias col-aliases)))))
+             (if (and (kw-at-p 0 "with") (kw-at-p 1 "ordinality"))
+                 ;; Route WITH ORDINALITY through parse-pg-tvf-ref below.
+                 (setq *tpos* lparen-pos)
+                 (let* ((alias (parse-opt-alias))
+                        (col-aliases (when alias (parse-opt-col-alias-list))))
+                   (return-from parse-table-factor
+                     (%pg-build-generate-series-ref (nreverse args) alias col-aliases))))))
          (when (and (postgres-dialect-p) (punct-at-p 0 *p-lparen*))
            (if *pg-enable-next-ast*
                (return-from parse-table-factor
@@ -3518,17 +3530,97 @@ for bare DEFAULT followed by ',', ')', or ';'."
         :default)
       (parse-expr)))
 
+(defun %pg-jsonb-subscript-default-container (key-expr)
+  "Return the default empty JSONB container cast-expr for missing level KEY-EXPR:
+`'[]'::jsonb' for integer literals, `'{}'::jsonb' otherwise."
+  (make-cast-expr
+   :arg (make-lit-expr :value (if (and (lit-expr-p key-expr)
+                                       (integerp (lit-expr-value key-expr)))
+                                  "[]"
+                                  "{}"))
+   :type "JSONB"))
+
+(defun %build-pg-jsonb-subscript-expr (base-expr keys rhs)
+  "Rewrite `col[k1]...[kn] = rhs' into nested `jsonb_set_lax' calls so
+missing intermediate containers are created, NULL columns initialize cleanly,
+NULL RHS values become JSON null, and scalar intermediates raise 22023."
+  (let* ((root-target (make-func-expr
+                       :name "coalesce"
+                       :args (list base-expr
+                                   (%pg-jsonb-subscript-default-container (first keys)))))
+         (targets (list root-target))
+         (prefix nil))
+    (loop for rem on keys
+          while (rest rem) do
+            (push (first rem) prefix)
+            (let* ((extracted (make-func-expr
+                               :name "jsonb_extract_path"
+                               :args (cons root-target (reverse prefix))))
+                   (default-c (%pg-jsonb-subscript-default-container (second rem))))
+              (push (make-func-expr :name "coalesce" :args (list extracted default-c))
+                    targets)))
+    (let ((val rhs))
+      (mapc (lambda (target k)
+              (setq val
+                    (make-func-expr
+                     :name "jsonb_set_lax"
+                     :args (list target
+                                 (make-func-expr :name "__asql_pg_array_lit" :args (list k))
+                                 val
+                                 (make-lit-expr :value 1 :bool-p t)
+                                 (make-lit-expr :value "use_json_null")))))
+            targets (reverse keys))
+      val)))
+
+(defun %parse-pg-subscript-assignment (col tbl-qual)
+  "Parse `[k1]...[kn] = rhs' after consuming COL[.].
+Returns (values KEYS RHS BASE-COL-EXPR) for a JSONB subscript assignment, or
+raises SQLSTATE 42804 / 0A000 for slices, float keys, DEFAULT RHS, or non-JSONB subscripts."
+  (let ((keys nil)
+        (saw-str-key nil)
+        (saw-slice nil)
+        (slice-str-key nil))
+    (loop while (punct-at-p 0 "[") do
+      (advance-tok)
+      (multiple-value-bind (slice-p k hi str-k) (%parse-pg-subscript-bracket)
+        (declare (ignore hi))
+        (if slice-p
+            (progn
+              (setq saw-slice t)
+              (when str-k (setq slice-str-key t)))
+            (progn
+              (when str-k (setq saw-str-key t))
+              (push k keys)))))
+    (expect-punct "=")
+    (let ((rhs (%parse-pg-set-rhs-expr)))
+      (when (eq rhs :default)
+        (unsupported "cannot set an array element to DEFAULT"))
+      (when saw-slice
+        (if slice-str-key
+            (error 'sql-runtime-error :code "42804"
+                   :message "jsonb subscripting does not support slices")
+            (unsupported "subscripted column assignment in UPDATE is not supported")))
+      (unless saw-str-key
+        (unsupported "subscripted column assignment in UPDATE is not supported"))
+      (setq keys (nreverse keys))
+      (dolist (k keys)
+        (when (and (lit-expr-p k) (floatp (lit-expr-value k)))
+          (error 'sql-runtime-error :code "42804"
+                 :message "cannot subscript type jsonb because key is not integer or text")))
+      (values keys rhs (make-col-expr :table tbl-qual :name col)))))
+
 (defun parse-assignment-list ()
   "Parse `col = expr [, col = expr ...]' (and PG `(col1, col2) = [ROW](e1, e2)')
 into a list of (COLUMN . EXPRESSION).  In PostgreSQL dialect mode, bare
-`col = DEFAULT' is parsed as :DEFAULT and duplicate target columns are rejected."
+`col = DEFAULT' is parsed as :DEFAULT, duplicate target columns are rejected,
+and JSONB subscripted assignments `col['k']... = expr' are rewritten."
   (let ((seen nil))
-    (flet ((record-col (col)
+    (flet ((record-plain-col (col)
              (when (postgres-dialect-p)
-               (when (member col seen :test #'string=)
+               (when (assoc col seen :test #'string=)
                  (error 'sql-runtime-error :code "42601"
                         :message (format nil "multiple assignments to same column ~S" col)))
-               (push col seen))))
+               (push (cons col :plain) seen))))
       (do ((more t) (out nil))
           ((not more) (nreverse out))
         (cond
@@ -3557,24 +3649,35 @@ into a list of (COLUMN . EXPRESSION).  In PostgreSQL dialect mode, bare
                    (error 'sql-runtime-error :code "42601"
                           :message "number of columns does not match number of values"))
                  (mapc (lambda (c e)
-                         (record-col c)
+                         (record-plain-col c)
                          (push (cons c e) out))
                        cols exprs)))))
           (t
-           (let ((col (parse-name "column name")))
-             (when (accept-punct ".") (setq col (parse-name "column name")))
-             (record-col col)
-             (when (and (postgres-dialect-p) (punct-at-p 0 "["))
-               (loop while (punct-at-p 0 "[") do
-                 (advance-tok)
-                 (%parse-pg-subscript-bracket))
-               (expect-punct "=")
-               (%parse-pg-set-rhs-expr)
-               ;; Integration note: stmt-update sets only hold (colname . expr) pairs;
-               ;; supporting UPDATE ... SET col[k] = val requires subscript LHS AST/exec support.
-               (unsupported "subscripted column assignment in UPDATE is not supported"))
-             (expect-punct "=")
-             (push (cons col (%parse-pg-set-rhs-expr)) out))))
+           (let ((col (parse-name "column name"))
+                 (tbl-qual nil))
+             (when (accept-punct ".")
+               (setq tbl-qual col
+                     col (parse-name "column name")))
+             (if (and (postgres-dialect-p) (punct-at-p 0 "["))
+                 (multiple-value-bind (keys rhs base-col-expr)
+                     (%parse-pg-subscript-assignment col tbl-qual)
+                   (let ((prev (assoc col seen :test #'string=)))
+                     (when (and prev (eq (cdr prev) :plain))
+                       (error 'sql-runtime-error :code "42601"
+                              :message (format nil "multiple assignments to same column ~S" col)))
+                     (if prev
+                         (let ((existing (assoc col out :test #'string=)))
+                           (setf (cdr existing)
+                                 (%build-pg-jsonb-subscript-expr (cdr existing) keys rhs)))
+                         (progn
+                           (push (cons col :subscript) seen)
+                           (push (cons col
+                                       (%build-pg-jsonb-subscript-expr base-col-expr keys rhs))
+                                 out)))))
+                 (progn
+                   (record-plain-col col)
+                   (expect-punct "=")
+                   (push (cons col (%parse-pg-set-rhs-expr)) out))))))
         (setq more (accept-punct ","))))))
 
 (defun parse-returning-item ()
