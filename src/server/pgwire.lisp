@@ -29,6 +29,9 @@
 (defparameter +tag-flush+ 72)        ; 'H'
 (defparameter +tag-terminate+ 88)    ; 'X'
 (defparameter +tag-query+ 81)        ; 'Q'
+(defparameter +tag-copy-data+ 100)   ; 'd'
+(defparameter +tag-copy-done+ 99)    ; 'c'
+(defparameter +tag-copy-fail+ 102)   ; 'f'
 
 (defparameter +r-auth-ok+ 82)                ; 'R'
 (defparameter +r-parameter-status+ 83)       ; 'S'
@@ -42,6 +45,11 @@
 (defparameter +r-parse-complete+ 49)         ; '1'
 (defparameter +r-bind-complete+ 50)          ; '2'
 (defparameter +r-close-complete+ 51)         ; '3'
+(defparameter +r-notification-response+ 65)  ; 'A'
+(defparameter +r-copy-in-response+ 71)       ; 'G'
+(defparameter +r-copy-out-response+ 72)      ; 'H'
+(defparameter +r-copy-data+ 100)             ; 'd'
+(defparameter +r-copy-done+ 99)              ; 'c'
 (defparameter +r-parameter-description+ 116) ; 't'
 (defparameter +r-no-data+ 110)               ; 'n'
 (defparameter +r-portal-suspended+ 115)      ; 's'
@@ -96,6 +104,8 @@
   (options "")
   ;; extended-protocol error recovery: ignore everything until Sync
   (ignore-until-sync nil)
+  ;; active COPY ... FROM STDIN state plist (or NIL)
+  (copy-in nil)
   ;; transaction error state (ReadyForQuery 'E')
   (failed-tx nil)
   (cancel-requested nil)
@@ -104,6 +114,20 @@
 
 (defvar *pg-session-counter* 0)
 (defvar *pg-session-registry* (make-hash-table :test 'equal))
+(defvar *pg-listen-channels* (make-hash-table :test 'equal))
+
+(defun pg-unlisten-all (sess)
+  "Remove SESS from every channel subscription in *PG-LISTEN-CHANNELS*."
+  (let ((empty nil))
+    (maphash (lambda (chan subs)
+               (let ((remaining (delete sess subs :test #'eq)))
+                 (if remaining
+                     (setf (gethash chan *pg-listen-channels*) remaining)
+                     (push chan empty))))
+             *pg-listen-channels*)
+    (dolist (chan empty)
+      (remhash chan *pg-listen-channels*)))
+  (values))
 
 (defun pg-register-session (sess)
   (setf (gethash (cons (pg-session-pid sess) (pg-session-secret sess))
@@ -112,6 +136,7 @@
   sess)
 
 (defun pg-unregister-session (sess)
+  (pg-unlisten-all sess)
   (remhash (cons (pg-session-pid sess) (pg-session-secret sess))
            *pg-session-registry*)
   (values))
@@ -540,6 +565,27 @@
       (pg-buf-u32 b (or (and oids (nth i oids)) 0)))
     (pg-out-frame sess +r-parameter-description+ (pg-buf->octets b))))
 
+(defun pg-out-notification (sess pid channel payload)
+  (let ((b (pg-new-buf)))
+    (pg-buf-u32 b pid)
+    (pg-buf-cstr b channel)
+    (pg-buf-cstr b (or payload ""))
+    (pg-out-frame sess +r-notification-response+ (pg-buf->octets b))))
+
+(defun pg-out-copy-response (sess tag ncols)
+  (let ((b (pg-new-buf)))
+    (pg-buf-u8 b 0)            ; overall format: 0=text
+    (pg-buf-u16 b ncols)
+    (dotimes (i ncols)
+      (pg-buf-u16 b 0))        ; column format: 0=text
+    (pg-out-frame sess tag (pg-buf->octets b))))
+
+(defun pg-out-copy-data (sess str)
+  (pg-out-frame sess +r-copy-data+ (string-to-utf8 str)))
+
+(defun pg-out-copy-done (sess)
+  (pg-out-frame sess +r-copy-done+ (make-octet-vec 0)))
+
 (defun pg-result-tag-for (res)
   (let ((tag (and res (result-tag res))))
     (cond ((and (stringp tag) (> (length tag) 0)) tag)
@@ -897,6 +943,350 @@ numerically; everything else stays TEXT."
               nil))))))))
 
 ;;;; ---------------------------------------------------------------------------
+;;;; LISTEN / UNLISTEN / NOTIFY and COPY ... FROM STDIN / TO STDOUT (text mode)
+;;;; ---------------------------------------------------------------------------
+
+(defun pg-skip-ws (s i)
+  (let ((n (length s)))
+    (loop while (and (< i n) (pg-ws-p (char s i))) do (incf i))
+    i))
+
+(defun pg-ident-char-p (ch)
+  (or (alphanumericp ch) (char= ch #\_) (char= ch #\$)))
+
+(defun pg-read-ident (s i)
+  "Read an unquoted or double-quoted SQL identifier at I.
+Returns (values lowercased-name next-index) or (values NIL I)."
+  (let ((i (pg-skip-ws s i))
+        (n (length s)))
+    (cond
+      ((>= i n) (values nil i))
+      ((char= (char s i) #\")
+       (let ((j (1+ i))
+             (out (make-array 0 :element-type 'character :fill-pointer 0 :adjustable t)))
+         (loop while (< j n)
+               do (let ((ch (char s j)))
+                    (cond ((char= ch #\")
+                           (if (and (< (1+ j) n) (char= (char s (1+ j)) #\"))
+                               (progn (vector-push-extend #\" out) (incf j 2))
+                               (return-from pg-read-ident
+                                 (values (string-downcase (coerce out 'string)) (1+ j)))))
+                          (t (vector-push-extend ch out) (incf j)))))
+         (pg-raise "42601" "unterminated quoted identifier")))
+      ((pg-ident-char-p (char s i))
+       (let ((j i))
+         (loop while (and (< j n) (pg-ident-char-p (char s j))) do (incf j))
+         (values (string-downcase (subseq s i j)) j)))
+      (t (values nil i)))))
+
+(defun pg-read-word (s i)
+  "Read an ASCII keyword word at I. Returns (values lowercased-word next-index) or (values NIL I)."
+  (let ((i (pg-skip-ws s i))
+        (n (length s)))
+    (if (and (< i n) (alpha-char-p (char s i)))
+        (let ((j i))
+          (loop while (and (< j n) (or (alpha-char-p (char s j)) (char= (char s j) #\_)))
+                do (incf j))
+          (values (string-downcase (subseq s i j)) j))
+        (values nil i))))
+
+(defun pg-read-sql-string (s i)
+  "Read a single-quoted SQL string literal at I, honoring '' escapes."
+  (let ((i (pg-skip-ws s i))
+        (n (length s)))
+    (unless (and (< i n) (char= (char s i) #\'))
+      (pg-raise "42601" "expected single-quoted string literal"))
+    (let ((j (1+ i))
+          (out (make-array 0 :element-type 'character :fill-pointer 0 :adjustable t)))
+      (loop while (< j n)
+            do (let ((ch (char s j)))
+                 (cond ((char= ch #\')
+                        (if (and (< (1+ j) n) (char= (char s (1+ j)) #\'))
+                            (progn (vector-push-extend #\' out) (incf j 2))
+                            (return-from pg-read-sql-string
+                              (values (coerce out 'string) (1+ j)))))
+                       (t (vector-push-extend ch out) (incf j)))))
+      (pg-raise "42601" "unterminated string literal"))))
+
+(defun pg-quote-ident (name)
+  (with-output-to-string (s)
+    (write-char #\" s)
+    (loop for ch across name
+          do (when (char= ch #\") (write-char #\" s))
+             (write-char ch s))
+    (write-char #\" s)))
+
+(defun pg-ensure-at-end (s i context)
+  (let ((j (pg-skip-ws s i)))
+    (when (< j (length s))
+      (pg-raise "42601" (format nil "unexpected trailing text in ~A" context)))))
+
+(defun pg-handle-listen (sess s i)
+  (multiple-value-bind (chan j) (pg-read-ident s i)
+    (unless chan
+      (pg-raise "42601" "LISTEN requires a channel name"))
+    (pg-ensure-at-end s j "LISTEN")
+    (let ((subs (gethash chan *pg-listen-channels*)))
+      (unless (member sess subs :test #'eq)
+        (setf (gethash chan *pg-listen-channels*) (cons sess subs))))
+    (pg-out-command-complete sess "LISTEN")))
+
+(defun pg-handle-unlisten (sess s i)
+  (let ((j (pg-skip-ws s i))
+        (n (length s)))
+    (cond
+      ((and (< j n) (char= (char s j) #\*))
+       (pg-ensure-at-end s (1+ j) "UNLISTEN")
+       (pg-unlisten-all sess))
+      (t
+       (multiple-value-bind (chan k) (pg-read-ident s j)
+         (unless chan
+           (pg-raise "42601" "UNLISTEN requires a channel name or *"))
+         (pg-ensure-at-end s k "UNLISTEN")
+         (let ((remaining (delete sess (gethash chan *pg-listen-channels*) :test #'eq)))
+           (if remaining
+               (setf (gethash chan *pg-listen-channels*) remaining)
+               (remhash chan *pg-listen-channels*))))))
+    (pg-out-command-complete sess "UNLISTEN")))
+
+(defun pg-handle-notify (sess s i)
+  (multiple-value-bind (chan j) (pg-read-ident s i)
+    (unless chan
+      (pg-raise "42601" "NOTIFY requires a channel name"))
+    (let* ((j (pg-skip-ws s j))
+           (payload "")
+           (end j))
+      (when (and (< j (length s)) (char= (char s j) #\,))
+        (multiple-value-bind (val k) (pg-read-sql-string s (1+ j))
+          (setq payload val
+                end k)))
+      (pg-ensure-at-end s end "NOTIFY")
+      (pg-out-command-complete sess "NOTIFY")
+      (let ((pid (pg-session-pid sess)))
+        (dolist (sub (gethash chan *pg-listen-channels*))
+          (unless (pg-closed-p sub)
+            (pg-out-notification sub pid chan payload)))))))
+
+(defun pg-copy-escape-text (str)
+  (with-output-to-string (out)
+    (loop for ch across str
+          do (cond ((char= ch #\\) (write-string "\\\\" out))
+                   ((char= ch #\Tab) (write-string "\\t" out))
+                   ((char= ch #\Newline) (write-string "\\n" out))
+                   ((char= ch #\Return) (write-string "\\r" out))
+                   (t (write-char ch out))))))
+
+(defun pg-copy-format-field (v)
+  (cond ((sql-null-p v) "\\N")
+        ((stringp v) (pg-copy-escape-text v))
+        ((integerp v) (format nil "~D" v))
+        ((floatp v) (format-sql-float v))
+        ((sql-blob-p v) (pg-copy-escape-text (concatenate 'string "\\x" (bytes-to-hex v))))
+        (t (pg-copy-escape-text (format nil "~A" v)))))
+
+(defun pg-copy-unescape-field (str)
+  (if (not (find #\\ str))
+      str
+      (let ((n (length str))
+            (i 0)
+            (out (make-array 0 :element-type 'character :fill-pointer 0 :adjustable t)))
+        (loop while (< i n)
+              do (let ((ch (char str i)))
+                   (if (and (char= ch #\\) (< (1+ i) n))
+                       (let ((next (char str (1+ i))))
+                         (vector-push-extend
+                          (cond ((char= next #\\) #\\)
+                                ((char= next #\t) #\Tab)
+                                ((char= next #\n) #\Newline)
+                                ((char= next #\r) #\Return)
+                                ((char= next #\b) #\Backspace)
+                                ((char= next #\f) #\Page)
+                                ((char= next #\v) (code-char 11))
+                                (t next))
+                          out)
+                         (incf i 2))
+                       (progn
+                         (vector-push-extend ch out)
+                         (incf i)))))
+        (coerce out 'string))))
+
+(defun pg-parse-copy-cols (s i)
+  (let ((i (pg-skip-ws s i))
+        (n (length s)))
+    (unless (and (< i n) (char= (char s i) #\())
+      (return-from pg-parse-copy-cols (values nil i)))
+    (incf i)
+    (let ((cols nil))
+      (loop
+        (multiple-value-bind (col j) (pg-read-ident s i)
+          (unless col
+            (pg-raise "42601" "expected column name in COPY column list"))
+          (push col cols)
+          (let ((k (pg-skip-ws s j)))
+            (cond ((and (< k n) (char= (char s k) #\,))
+                   (setq i (1+ k)))
+                  ((and (< k n) (char= (char s k) #\)))
+                   (return-from pg-parse-copy-cols (values (nreverse cols) (1+ k))))
+                  (t (pg-raise "42601" "expected ',' or ')' in COPY column list")))))))))
+
+(defun pg-handle-copy (sess s i)
+  "Handle COPY <table> [(<cols>)] FROM STDIN | TO STDOUT (text mode).
+Returns :COPY-IN when entering copy-in mode, NIL otherwise."
+  (multiple-value-bind (table p1) (pg-read-ident s i)
+    (unless table
+      (pg-raise "42601" "COPY requires a table name"))
+    (multiple-value-bind (cols p2) (pg-parse-copy-cols s p1)
+      (multiple-value-bind (dir p3) (pg-read-word s p2)
+        (unless (or (equal dir "from") (equal dir "to"))
+          (pg-raise "42601" "COPY requires FROM or TO"))
+        (multiple-value-bind (target p4) (pg-read-word s p3)
+          (let ((tail (string-downcase (string-trim-ws (subseq s (min p4 (length s)))))))
+            (unless (or (string= tail "")
+                        (string= tail "text")
+                        (string= tail "with (format text)")
+                        (string= tail "with (format 'text')"))
+              (pg-raise "0A000" (format nil "unsupported COPY option: ~A" tail))))
+          (cond
+            ((and (equal dir "from") (equal target "stdin"))
+             (pg-handle-copy-in-start sess table cols)
+             :copy-in)
+            ((and (equal dir "to") (equal target "stdout"))
+             (pg-handle-copy-out sess table cols)
+             nil)
+            (t
+             (pg-raise "0A000" "COPY only supports FROM STDIN and TO STDOUT"))))))))
+
+(defun pg-copy-col-list-sql (cols)
+  (format nil "~{~A~^, ~}" (mapcar #'pg-quote-ident cols)))
+
+(defun pg-handle-copy-out (sess table cols)
+  (let* ((db (pg-session-db sess))
+         (sel-list (if cols (pg-copy-col-list-sql cols) "*"))
+         (sql (format nil "SELECT ~A FROM ~A" sel-list (pg-quote-ident table)))
+         (res (execute-sql db sql nil))
+         (ncols (length (result-columns res)))
+         (rows (result-rows res)))
+    (pg-out-copy-response sess +r-copy-out-response+ ncols)
+    (dolist (row rows)
+      (let ((line (with-output-to-string (out)
+                    (let ((first t))
+                      (dolist (v row)
+                        (if first (setq first nil) (write-char #\Tab out))
+                        (write-string (pg-copy-format-field v) out)))
+                    (write-char #\Newline out))))
+        (pg-out-copy-data sess line)))
+    (pg-out-copy-done sess)
+    (pg-out-command-complete sess (format nil "COPY ~D" (length rows)))))
+
+(defun pg-handle-copy-in-start (sess table cols)
+  (let* ((db (pg-session-db sess))
+         (ncols (if cols
+                    (length cols)
+                    (let ((res (execute-sql db
+                                            (format nil "SELECT * FROM ~A LIMIT 0"
+                                                    (pg-quote-ident table))
+                                            nil)))
+                      (length (result-columns res))))))
+    (setf (pg-session-copy-in sess)
+          (list :table table :cols cols :ncols ncols :chunks nil))
+    (pg-out-copy-response sess +r-copy-in-response+ ncols)))
+
+(defun pg-copy-split-lines (data)
+  (let ((lines nil)
+        (start 0)
+        (n (length data)))
+    (loop for i from 0 below n
+          do (when (char= (char data i) #\Newline)
+               (let ((end (if (and (> i start) (char= (char data (1- i)) #\Return))
+                              (1- i)
+                              i)))
+                 (push (subseq data start end) lines))
+               (setq start (1+ i))))
+    (when (< start n)
+      (let ((end (if (and (> n start) (char= (char data (1- n)) #\Return))
+                     (1- n)
+                     n)))
+        (push (subseq data start end) lines)))
+    (nreverse lines)))
+
+(defun pg-handle-copy-in-data (sess payload)
+  (let ((state (pg-session-copy-in sess))
+        (chunk (utf8-to-string payload)))
+    (setf (getf state :chunks) (cons chunk (getf state :chunks))))
+  (values))
+
+(defun pg-handle-copy-in-done (sess)
+  (let ((state (pg-session-copy-in sess)))
+    (setf (pg-session-copy-in sess) nil)
+    (let* ((db (pg-session-db sess))
+           (table (getf state :table))
+           (cols (getf state :cols))
+           (ncols (getf state :ncols))
+           (chunks (nreverse (getf state :chunks)))
+           (data (apply #'concatenate 'string chunks))
+           (lines (pg-copy-split-lines data))
+           (placeholders (format nil "~{$~D~^, ~}"
+                                 (loop for k from 1 to ncols collect k)))
+           (insert-sql (if cols
+                           (format nil "INSERT INTO ~A (~A) VALUES (~A)"
+                                   (pg-quote-ident table)
+                                   (pg-copy-col-list-sql cols)
+                                   placeholders)
+                           (format nil "INSERT INTO ~A VALUES (~A)"
+                                   (pg-quote-ident table)
+                                   placeholders)))
+           (count 0))
+      (dolist (line lines)
+        (unless (or (string= line "") (string= line "\\."))
+          (let ((fields (split-string-char line #\Tab)))
+            (when (/= (length fields) ncols)
+              (pg-raise "22P04"
+                        (format nil "COPY expected ~D columns, got ~D"
+                                ncols (length fields))))
+            (let ((vals (make-array ncols)))
+              (loop for f in fields
+                    for idx from 0
+                    do (setf (aref vals idx)
+                             (if (string= f "\\N")
+                                 +sql-null+
+                                 (pg-text-param->value (pg-copy-unescape-field f)))))
+              (execute-sql-params db insert-sql vals)
+              (incf count)))))
+      (pg-out-command-complete sess (format nil "COPY ~D" count))
+      (pg-out-ready sess)))
+  (values))
+
+(defun pg-handle-copy-in-fail (sess payload)
+  (setf (pg-session-copy-in sess) nil)
+  (let* ((msg (if (> (length payload) 0)
+                  (pg-read-cstr payload 0)
+                  "COPY canceled by client"))
+         (text (if (and (stringp msg) (> (length msg) 0))
+                   msg
+                   "COPY canceled by client")))
+    (pg-out-error sess "57014" text)
+    (pg-out-ready sess))
+  (values))
+
+(defun pg-dispatch-special-stmt (sess stmt-sql)
+  "Intercept LISTEN/UNLISTEN/NOTIFY/COPY statements before SQL parser.
+Returns (values handled-p mode) where MODE is :COPY-IN or NIL."
+  (multiple-value-bind (kw next) (pg-read-word stmt-sql 0)
+    (cond
+      ((equal kw "listen")
+       (pg-handle-listen sess stmt-sql next)
+       (values t nil))
+      ((equal kw "unlisten")
+       (pg-handle-unlisten sess stmt-sql next)
+       (values t nil))
+      ((equal kw "notify")
+       (pg-handle-notify sess stmt-sql next)
+       (values t nil))
+      ((equal kw "copy")
+       (values t (pg-handle-copy sess stmt-sql next)))
+      (t (values nil nil)))))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; Simple query ('Q')
 ;;;; ---------------------------------------------------------------------------
 
@@ -919,9 +1309,10 @@ numerically; everything else stays TEXT."
           (pg-out-empty-query sess)
           (pg-out-ready sess))
         (let ((db (pg-session-db sess))
-              (aborted nil))
+              (aborted nil)
+              (copy-in nil))
           (dolist (stmt-sql stmts)
-            (unless aborted
+            (unless (or aborted copy-in)
               (cond
                 ((and (pg-db-tx-active-p sess)
                       (pg-session-failed-tx sess)
@@ -930,18 +1321,23 @@ numerically; everything else stays TEXT."
                                "current transaction is aborted, commands ignored until end of transaction block")
                  (setq aborted t))
                 (t
-                 (let ((res (handler-case (execute-sql db stmt-sql nil)
-                              (asql-error (e)
-                                (pg-out-error sess (asql-error-code e) (asql-error-message e))
-                                (setq aborted t)
-                                nil)
-                              (error (e)
-                                (pg-out-error sess "XX000"
-                                              (format nil "internal error: ~A" e))
-                                (setq aborted t)
-                                nil))))
-                   (when res (pg-emit-result sess res)))))))
-          (pg-out-ready sess))))
+                 (handler-case
+                     (multiple-value-bind (handled mode)
+                         (pg-dispatch-special-stmt sess stmt-sql)
+                       (if handled
+                           (when (eq mode :copy-in)
+                             (setq copy-in t))
+                           (let ((res (execute-sql db stmt-sql nil)))
+                             (when res (pg-emit-result sess res)))))
+                   (asql-error (e)
+                     (pg-out-error sess (asql-error-code e) (asql-error-message e))
+                     (setq aborted t))
+                   (error (e)
+                     (pg-out-error sess "XX000"
+                                   (format nil "internal error: ~A" e))
+                     (setq aborted t)))))))
+          (unless copy-in
+            (pg-out-ready sess)))))
   (values))
 
 ;;;; ---------------------------------------------------------------------------
@@ -1212,6 +1608,20 @@ numerically; everything else stays TEXT."
 
 (defun pg-dispatch-1 (sess tag payload)
   (cond
+    ((pg-session-copy-in sess)
+     (cond ((= tag +tag-copy-data+) (pg-handle-copy-in-data sess payload))
+           ((= tag +tag-copy-done+) (pg-handle-copy-in-done sess))
+           ((= tag +tag-copy-fail+) (pg-handle-copy-in-fail sess payload))
+           ((= tag +tag-flush+) nil)
+           ((= tag +tag-terminate+)
+            (setf (pg-session-copy-in sess) nil)
+            (pg-unregister-session sess)
+            (setf (pg-session-closed-p sess) t))
+           (t
+            (setf (pg-session-copy-in sess) nil)
+            (pg-out-error sess "08P01"
+                          (format nil "unexpected message type byte ~D during COPY" tag))
+            (pg-out-ready sess))))
     ((pg-session-ignore-until-sync sess)
      ;; after an error in the extended protocol only Sync/Terminate matter
      (cond ((= tag +tag-sync+)
