@@ -203,7 +203,7 @@ subquery — so a parent LIMIT can soundly stop CTE fixpoint evaluation early."
                 (and (select-item-p item)
                      (let ((e (select-item-expr item)))
                        (or (star-expr-p e)
-                           (col-ref-p e)
+                           (col-expr-p e)
                            (lit-expr-p e)))))
               (stmt-select-columns stmt))))
 
@@ -245,6 +245,295 @@ return the tighter of LIMIT and STMT's own outer limit (if any)."
                                          db params outer-ectx)))
           (if own (min limit own) limit))))))
 
+(defun %cte-check-direct-agg-p (expr)
+  "True when EXPR contains an aggregate function call outside any nested
+expression subquery."
+  (cond
+    ((null expr) nil)
+    ((or (subquery-expr-p expr) (exists-expr-p expr)) nil)
+    ((and (in-expr-p expr) (in-expr-query expr))
+     (or (%cte-check-direct-agg-p (in-expr-arg expr))
+         (some #'%cte-check-direct-agg-p (in-expr-items expr))))
+    ((quantified-expr-p expr)
+     (%cte-check-direct-agg-p (quantified-expr-left expr)))
+    ((aggregate-func-node-p expr) t)
+    (t (some #'%cte-check-direct-agg-p (expr-subexprs expr)))))
+
+(defun %from-has-direct-self-ref-p (ref name)
+  "True when FROM tree REF directly references table NAME at this query level
+(does not descend into derived-table subqueries or nested WITH CTEs)."
+  (cond
+    ((null ref) nil)
+    ((table-ref-p ref)
+     (let ((schema (asql.sql::table-ref-schema ref)))
+       (and (or (null schema) (string= schema ""))
+            (string-equal (table-ref-name ref) name)
+            t)))
+    ((join-ref-p ref)
+     (or (%from-has-direct-self-ref-p (join-ref-left ref) name)
+         (%from-has-direct-self-ref-p (join-ref-right ref) name)))
+    (t nil)))
+
+(defun %validate-recursive-cte-term (body last-arm name)
+  "Validate PostgreSQL well-formedness rules for a recursive CTE term:
+- No top-level ORDER BY / OFFSET / LIMIT on the recursive compound query (0A000).
+- No recursive reference on the nullable side of an outer join (42P19).
+- No recursive reference on the RHS of EXCEPT, or either side of EXCEPT ALL /
+  INTERSECT ALL (42P19).
+- No recursive reference inside an expression subquery (42P19).
+- At most one recursive reference in the recursive term (42P19).
+- No aggregate functions directly at the same query level as a direct recursive
+  reference (42P19).
+Allows nested WITH CTEs and FROM subqueries when they contain at most one
+linear reference in a non-nullable, non-forbidden-setop position, honoring
+PostgreSQL simultaneous sibling scoping for nested WITH RECURSIVE."
+  (when (stmt-setop-p body)
+    (when (stmt-setop-order-by body)
+      (error 'sql-unsupported-error :code "0A000"
+             :message "ORDER BY in a recursive query is not implemented"))
+    (when (stmt-setop-offset body)
+      (error 'sql-unsupported-error :code "0A000"
+             :message "OFFSET in a recursive query is not implemented"))
+    (when (stmt-setop-limit body)
+      (error 'sql-unsupported-error :code "0A000"
+             :message "LIMIT in a recursive query is not implemented")))
+  (let ((ref-count 0))
+    (labels
+        ((walk-expr-rec (e in-nullable in-except in-intersect-all)
+           (cond
+             ((null e) nil)
+             ((subquery-expr-p e)
+              (walk-stmt (subquery-expr-query e) in-nullable in-except in-intersect-all t))
+             ((exists-expr-p e)
+              (walk-stmt (exists-expr-query e) in-nullable in-except in-intersect-all t))
+             ((in-expr-p e)
+              (walk-expr-rec (in-expr-arg e) in-nullable in-except in-intersect-all)
+              (dolist (it (in-expr-items e))
+                (walk-expr-rec it in-nullable in-except in-intersect-all))
+              (when (in-expr-query e)
+                (walk-stmt (in-expr-query e) in-nullable in-except in-intersect-all t)))
+             ((quantified-expr-p e)
+              (walk-expr-rec (quantified-expr-left e) in-nullable in-except in-intersect-all)
+              (when (quantified-expr-query e)
+                (walk-stmt (quantified-expr-query e) in-nullable in-except in-intersect-all t)))
+             (t
+              (dolist (ch (expr-subexprs e))
+                (walk-expr-rec ch in-nullable in-except in-intersect-all)))))
+         (walk-from (ref in-nullable in-except in-intersect-all in-subq)
+           (cond
+             ((null ref) nil)
+             ((table-ref-p ref)
+              (let ((schema (asql.sql::table-ref-schema ref)))
+                (when (and (or (null schema) (string= schema ""))
+                           (string-equal (table-ref-name ref) name))
+                  (when in-subq
+                    (error 'sql-runtime-error :code "42P19"
+                           :message (format nil "recursive reference to query \"~A\" must not appear within a subquery" name)))
+                  (when in-nullable
+                    (error 'sql-runtime-error :code "42P19"
+                           :message (format nil "recursive reference to query \"~A\" must not appear within an outer join" name)))
+                  (when in-except
+                    (error 'sql-runtime-error :code "42P19"
+                           :message (format nil "recursive reference to query \"~A\" must not appear within EXCEPT" name)))
+                  (when in-intersect-all
+                    (error 'sql-runtime-error :code "42P19"
+                           :message (format nil "recursive reference to query \"~A\" must not appear within INTERSECT" name)))
+                  (incf ref-count)
+                  (when (> ref-count 1)
+                    (error 'sql-runtime-error :code "42P19"
+                           :message (format nil "recursive reference to query \"~A\" must not appear more than once" name))))))
+             ((subquery-ref-p ref)
+              (walk-stmt (subquery-ref-query ref) in-nullable in-except in-intersect-all in-subq))
+             ((join-ref-p ref)
+              (let ((jt (join-ref-type ref)))
+                (case jt
+                  (:left
+                   (walk-from (join-ref-left ref) in-nullable in-except in-intersect-all in-subq)
+                   (walk-from (join-ref-right ref) t in-except in-intersect-all in-subq))
+                  (:right
+                   (walk-from (join-ref-left ref) t in-except in-intersect-all in-subq)
+                   (walk-from (join-ref-right ref) in-nullable in-except in-intersect-all in-subq))
+                  (:full
+                   (walk-from (join-ref-left ref) t in-except in-intersect-all in-subq)
+                   (walk-from (join-ref-right ref) t in-except in-intersect-all in-subq))
+                  (otherwise
+                   (walk-from (join-ref-left ref) in-nullable in-except in-intersect-all in-subq)
+                   (walk-from (join-ref-right ref) in-nullable in-except in-intersect-all in-subq)))
+                (when (join-ref-on ref)
+                  (walk-expr-rec (join-ref-on ref) in-nullable in-except in-intersect-all))))))
+         (walk-stmt (s in-nullable in-except in-intersect-all in-subq)
+           (cond
+             ((null s) nil)
+             ((stmt-select-p s)
+              (when (and (not in-subq)
+                         (%from-has-direct-self-ref-p (stmt-select-from s) name))
+                (when (or (some (lambda (it) (%cte-check-direct-agg-p (select-item-expr it)))
+                                (stmt-select-columns s))
+                          (%cte-check-direct-agg-p (stmt-select-having s))
+                          (some (lambda (oi) (%cte-check-direct-agg-p (order-item-expr oi)))
+                                (stmt-select-order-by s)))
+                  (error 'sql-runtime-error :code "42P19"
+                         :message "aggregate functions are not allowed in a recursive query's recursive term")))
+              (walk-from (stmt-select-from s) in-nullable in-except in-intersect-all in-subq)
+              (dolist (it (stmt-select-columns s))
+                (walk-expr-rec (select-item-expr it) in-nullable in-except in-intersect-all))
+              (walk-expr-rec (stmt-select-where s) in-nullable in-except in-intersect-all)
+              (dolist (g (stmt-select-group-by s))
+                (walk-expr-rec g in-nullable in-except in-intersect-all))
+              (walk-expr-rec (stmt-select-having s) in-nullable in-except in-intersect-all)
+              (dolist (oi (stmt-select-order-by s))
+                (walk-expr-rec (order-item-expr oi) in-nullable in-except in-intersect-all))
+              (dolist (d (stmt-select-distinct-on s))
+                (walk-expr-rec d in-nullable in-except in-intersect-all)))
+             ((stmt-setop-p s)
+              (let ((op (stmt-setop-op s)))
+                (cond
+                  ((eq op :except-all)
+                   (walk-stmt (stmt-setop-left s) in-nullable t in-intersect-all in-subq)
+                   (walk-stmt (stmt-setop-right s) in-nullable t in-intersect-all in-subq))
+                  ((eq op :intersect-all)
+                   (walk-stmt (stmt-setop-left s) in-nullable in-except t in-subq)
+                   (walk-stmt (stmt-setop-right s) in-nullable in-except t in-subq))
+                  ((eq op :except)
+                   (walk-stmt (stmt-setop-left s) in-nullable in-except in-intersect-all in-subq)
+                   (walk-stmt (stmt-setop-right s) in-nullable t in-intersect-all in-subq))
+                  (t
+                   (walk-stmt (stmt-setop-left s) in-nullable in-except in-intersect-all in-subq)
+                   (walk-stmt (stmt-setop-right s) in-nullable in-except in-intersect-all in-subq)))))
+             ((stmt-with-p s)
+              (let ((ctes (stmt-with-ctes s)))
+                (if (some #'cte-def-recursive ctes)
+                    ;; PG WITH RECURSIVE: all sibling CTE names are in scope
+                    ;; simultaneously before any sibling definition is analyzed.
+                    (unless (find name ctes :key #'cte-def-name :test #'string-equal)
+                      (dolist (c ctes)
+                        (walk-stmt (cte-def-query c) in-nullable in-except in-intersect-all in-subq))
+                      (walk-stmt (stmt-with-query s) in-nullable in-except in-intersect-all in-subq))
+                    ;; Non-recursive WITH: incremental scoping (each CTE sees
+                    ;; only earlier siblings; body sees all siblings).
+                    (let ((shadowed nil))
+                      (dolist (c ctes)
+                        (walk-stmt (cte-def-query c) in-nullable in-except in-intersect-all in-subq)
+                        (when (string-equal (cte-def-name c) name)
+                          (setq shadowed t)
+                          (return)))
+                      (unless shadowed
+                        (walk-stmt (stmt-with-query s) in-nullable in-except in-intersect-all in-subq))))))
+             ((stmt-values-p s)
+              (dolist (row (stmt-values-rows s))
+                (dolist (e row)
+                  (walk-expr-rec e in-nullable in-except in-intersect-all)))))))
+      (walk-stmt last-arm nil nil nil nil))))
+
+(defun %cte-stmt-refs (stmt targets)
+  "Return the list of CTE names in TARGETS referenced by STMT (respecting
+inner WITH shadowing and expression subqueries)."
+  (let ((found nil))
+    (labels
+        ((add-name (nm)
+           (let ((hit (find nm targets :test #'string-equal)))
+             (when (and hit (not (member hit found :test #'string=)))
+               (push hit found))))
+         (walk-e (e shadowed)
+           (cond
+             ((null e) nil)
+             ((subquery-expr-p e) (walk-s (subquery-expr-query e) shadowed))
+             ((exists-expr-p e) (walk-s (exists-expr-query e) shadowed))
+             ((in-expr-p e)
+              (walk-e (in-expr-arg e) shadowed)
+              (dolist (it (in-expr-items e)) (walk-e it shadowed))
+              (when (in-expr-query e) (walk-s (in-expr-query e) shadowed)))
+             ((quantified-expr-p e)
+              (walk-e (quantified-expr-left e) shadowed)
+              (when (quantified-expr-query e) (walk-s (quantified-expr-query e) shadowed)))
+             (t (dolist (ch (expr-subexprs e)) (walk-e ch shadowed)))))
+         (walk-f (ref shadowed)
+           (cond
+             ((null ref) nil)
+             ((table-ref-p ref)
+              (let ((schema (asql.sql::table-ref-schema ref))
+                    (nm (table-ref-name ref)))
+                (when (and (or (null schema) (string= schema ""))
+                           (not (member nm shadowed :test #'string-equal)))
+                  (add-name nm))))
+             ((subquery-ref-p ref) (walk-s (subquery-ref-query ref) shadowed))
+             ((join-ref-p ref)
+              (walk-f (join-ref-left ref) shadowed)
+              (walk-f (join-ref-right ref) shadowed)
+              (when (join-ref-on ref) (walk-e (join-ref-on ref) shadowed)))))
+         (walk-s (s shadowed)
+           (cond
+             ((null s) nil)
+             ((stmt-select-p s)
+              (walk-f (stmt-select-from s) shadowed)
+              (dolist (it (stmt-select-columns s)) (walk-e (select-item-expr it) shadowed))
+              (walk-e (stmt-select-where s) shadowed)
+              (dolist (g (stmt-select-group-by s)) (walk-e g shadowed))
+              (walk-e (stmt-select-having s) shadowed)
+              (dolist (oi (stmt-select-order-by s)) (walk-e (order-item-expr oi) shadowed)))
+             ((stmt-setop-p s)
+              (walk-s (stmt-setop-left s) shadowed)
+              (walk-s (stmt-setop-right s) shadowed))
+             ((stmt-with-p s)
+              (let ((ctes (stmt-with-ctes s))
+                    (sh shadowed))
+                (if (some #'cte-def-recursive ctes)
+                    (progn
+                      (dolist (c ctes)
+                        (push (cte-def-name c) sh))
+                      (dolist (c ctes)
+                        (walk-s (cte-def-query c) sh))
+                      (walk-s (stmt-with-query s) sh))
+                    (progn
+                      (dolist (c ctes)
+                        (walk-s (cte-def-query c) sh)
+                        (push (cte-def-name c) sh))
+                      (walk-s (stmt-with-query s) sh)))))
+             ((stmt-values-p s)
+              (dolist (row (stmt-values-rows s))
+                (dolist (e row) (walk-e e shadowed)))))))
+      (walk-s stmt nil))
+    found))
+
+(defun %check-mutual-recursion (ctes)
+  "Reject mutual recursion (any dependency cycle of length >= 2) among WITH
+items in PostgreSQL mode with SQLSTATE 0A000, and return CTES ordered
+topologically (dependencies before dependents, source order on ties) so forward
+references inside WITH RECURSIVE resolve cleanly."
+  (if (and (postgres-dialect-p)
+           (cdr ctes)
+           (some #'cte-def-recursive ctes))
+      (let* ((names (mapcar #'cte-def-name ctes))
+             (by-name (make-hash-table :test 'equal))
+             (deps (make-hash-table :test 'equal))
+             (state (make-hash-table :test 'equal))
+             (ordered nil))
+        (dolist (c ctes)
+          (let ((nm (cte-def-name c)))
+            (setf (gethash nm by-name) c)
+            (setf (gethash nm deps)
+                  (remove nm (%cte-stmt-refs (cte-def-query c) names)
+                          :test #'string-equal))))
+        ;; DFS for any cycle of length >= 2 (self-edges already excluded above)
+        ;; while building dependency-first topological order.
+        (labels ((visit (n)
+                   (setf (gethash n state) :active)
+                   (dolist (d (gethash n deps))
+                     (let ((st (gethash d state)))
+                       (cond
+                         ((eq st :active)
+                          (error 'sql-unsupported-error :code "0A000"
+                                 :message "mutual recursion between WITH items is not implemented"))
+                         ((null st)
+                          (visit d)))))
+                   (setf (gethash n state) :done)
+                   (push (gethash n by-name) ordered)))
+          (dolist (nm names)
+            (unless (gethash nm state)
+              (visit nm))))
+        (nreverse ordered))
+      ctes))
+
 (defun exec-cte-def (def db params env &optional row-limit)
   "Evaluate one CTE definition DEF.  A CTE of a WITH RECURSIVE clause whose
 body is an anchor UNION [ALL] recursive-term chain is evaluated as a fixpoint:
@@ -266,13 +555,19 @@ Returns (values COLUMN-NAMES ROWS)."
       ;; ("no such table"), exactly like a non-recursive WITH.
       ((null split)
        (let ((*cte-env* env)) (exec-select body db params nil)))
-      ((not (stmt-references-name-p last-arm name))
+      ((not (if (postgres-dialect-p)
+                (member name (%cte-stmt-refs last-arm (list name)) :test #'string-equal)
+                (stmt-references-name-p last-arm name)))
        (dolist (a (butlast arms))
-         (when (stmt-references-name-p a name)
+         (when (if (postgres-dialect-p)
+                   (member name (%cte-stmt-refs a (list name)) :test #'string-equal)
+                   (stmt-references-name-p a name))
            (error 'sql-runtime-error :code "42P19"
                   :message (format nil "circular reference: ~A" name))))
        (let ((*cte-env* env)) (exec-select body db params nil)))
       (t
+       (when (postgres-dialect-p)
+         (%validate-recursive-cte-term body last-arm name))
        ;; ---- anchor: the arms before the recursive one, evaluated once ------
        (let ((cols nil)
              (anchor nil)
@@ -372,6 +667,7 @@ written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
          (ctes (stmt-with-ctes stmt))
          (query (stmt-with-query stmt))
          (tail-ctes ctes))
+    (setq tail-ctes (%check-mutual-recursion ctes))
     (loop while tail-ctes do
       (let* ((c (car tail-ctes))
              (rest (cdr tail-ctes))
@@ -5840,6 +6136,237 @@ STMT's GROUPS rather than any intermediate subquery."
         (scan-outer-expr (order-item-expr oi) nil)))
     (nreverse lifted)))
 
+(defun %pg-canon-col-type (raw)
+  "Normalize a PostgreSQL column type string for USING coercion comparison."
+  (when (stringp raw)
+    (let* ((s (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) raw)))
+           (p (position #\( s))
+           (base (if p (string-trim '(#\Space #\Tab) (subseq s 0 p)) s)))
+      (cond
+        ((member base '("int" "int4" "integer" "serial" "serial4") :test #'string=) "integer")
+        ((member base '("bigint" "int8" "bigserial" "serial8") :test #'string=) "bigint")
+        ((member base '("smallint" "int2" "smallserial" "serial2") :test #'string=) "smallint")
+        ((member base '("real" "float4") :test #'string=) "real")
+        ((member base '("double precision" "float8" "float") :test #'string=) "double precision")
+        ((member base '("bool" "boolean") :test #'string=) "boolean")
+        ((member base '("varchar" "character varying") :test #'string=) "character varying")
+        ((member base '("char" "character" "bpchar") :test #'string=) "character")
+        ((member base '("decimal" "numeric") :test #'string=) "numeric")
+        ((member base '("timestamptz" "timestamp with time zone") :test #'string=) "timestamp with time zone")
+        ((member base '("timestamp" "timestamp without time zone") :test #'string=) "timestamp")
+        (t base)))))
+
+(defun %pg-using-common-type (t1 t2)
+  "Return the PG merged USING column type for canonical types T1 and T2,
+or NIL if unknown."
+  (cond
+    ((or (null t1) (null t2)) nil)
+    ((string= t1 t2) t1)
+    (t (let ((num '("smallint" "integer" "bigint" "numeric" "real" "double precision"))
+             (str '("character" "character varying" "text"))
+             (dt  '("date" "timestamp" "timestamp with time zone")))
+         (labels ((pick (order)
+                    (let ((p1 (position t1 order :test #'string=))
+                          (p2 (position t2 order :test #'string=)))
+                      (when (and p1 p2)
+                        (nth (max p1 p2) order)))))
+           (or (pick num) (pick str) (pick dt)))))))
+
+(defun %from-subtree-has-alias-p (ref alias)
+  "True when FROM item REF introduces table/subquery alias ALIAS."
+  (cond
+    ((null ref) nil)
+    ((table-ref-p ref)
+     (string-equal (or (table-ref-alias ref) (table-ref-name ref)) alias))
+    ((subquery-ref-p ref)
+     (and (subquery-ref-alias ref)
+          (string-equal (subquery-ref-alias ref) alias)))
+    ((join-ref-p ref)
+     (or (%from-subtree-has-alias-p (join-ref-left ref) alias)
+         (%from-subtree-has-alias-p (join-ref-right ref) alias)))
+    (t nil)))
+
+(defun %from-find-col-type (ref col db)
+  "Best-effort canonical PG column type of COL in FROM subtree REF."
+  (cond
+    ((null ref) nil)
+    ((table-ref-p ref)
+     (let ((schema (asql.sql::table-ref-schema ref))
+           (tname (table-ref-name ref)))
+       (when (or (and schema (not (string= schema "")))
+                 (not (cte-lookup tname)))
+         (multiple-value-bind (kind obj)
+             (relation-resolve db schema tname)
+           (when (eq kind :table)
+             (let ((cols (asql-table-columns obj)))
+               (dotimes (i (length cols))
+                 (let ((c (aref cols i)))
+                   (when (string-equal (colinfo-name c) col)
+                     (return-from %from-find-col-type
+                       (%pg-canon-col-type (colinfo-type c))))))))))))
+    ((join-ref-p ref)
+     (let ((lt (%from-find-col-type (join-ref-left ref) col db))
+           (rt (%from-find-col-type (join-ref-right ref) col db))
+           (using (join-ref-using ref)))
+       (if (and using (member col using :test #'string-equal) lt rt)
+           (or (%pg-using-common-type lt rt) lt)
+           (or lt rt))))
+    (t nil)))
+
+(defun %from-find-alias-col-type (ref alias col db)
+  "Best-effort canonical PG column type of ALIAS.COL in FROM subtree REF."
+  (cond
+    ((null ref) nil)
+    ((table-ref-p ref)
+     (when (string-equal (or (table-ref-alias ref) (table-ref-name ref)) alias)
+       (%from-find-col-type ref col db)))
+    ((join-ref-p ref)
+     (or (%from-find-alias-col-type (join-ref-left ref) alias col db)
+         (%from-find-alias-col-type (join-ref-right ref) alias col db)))
+    (t nil)))
+
+(defun %using-ref-invalid-for-group-by-p (from tbl col db)
+  "True when qualified TBL.COL cannot be satisfied by unqualified COL in GROUP BY
+because TBL is on the nullable side of the JOIN ... USING or TBL.COL itself was
+coerced when forming the merged USING column (the uncoerced input stays valid)."
+  (labels ((walk (ref)
+             (when (join-ref-p ref)
+               (let* ((l (join-ref-left ref))
+                      (r (join-ref-right ref))
+                      (using (join-ref-using ref))
+                      (jt (join-ref-type ref)))
+                 (when (and using (member col using :test #'string-equal))
+                   (let ((in-l (%from-subtree-has-alias-p l tbl))
+                         (in-r (%from-subtree-has-alias-p r tbl)))
+                     (when (or in-l in-r)
+                       (when (or (eq jt :full)
+                                 (and (eq jt :left) in-r)
+                                 (and (eq jt :right) in-l))
+                         (return-from %using-ref-invalid-for-group-by-p t))
+                       (let* ((lt (%from-find-col-type l col db))
+                              (rt (%from-find-col-type r col db))
+                              (self-t (%from-find-alias-col-type (if in-l l r) tbl col db))
+                              (common (%pg-using-common-type lt rt)))
+                         (cond
+                           ((and self-t common)
+                            (when (not (string= self-t common))
+                              (return-from %using-ref-invalid-for-group-by-p t)))
+                           ((and lt rt (not (string= lt rt)))
+                            (return-from %using-ref-invalid-for-group-by-p t)))))))
+                 (walk l)
+                 (walk r)))))
+    (walk from)
+    nil))
+
+(defun %check-pg-using-group-by (stmt from groups group-by db)
+  "Enforce PostgreSQL 42803 when a qualified JOIN ... USING column appears
+outside aggregates and only the unqualified merged USING column is in GROUP BY
+(nullable side or type-coerced)."
+  (let ((using-gby nil)
+        (qual-gby nil))
+    (dolist (g group-by)
+      (when (col-expr-p g)
+        (let ((tbl (col-expr-table g))
+              (nm (col-expr-name g)))
+          (if tbl
+              (push (cons tbl nm) qual-gby)
+              (when (some (lambda (grp)
+                            (and (using-group-p grp)
+                                 (find nm (cdr grp) :test #'string-equal)))
+                          groups)
+                (push nm using-gby))))))
+    (when using-gby
+      (labels ((check-e (e)
+                 (cond
+                   ((null e) nil)
+                   ((or (aggregate-func-node-p e)
+                        (subquery-expr-p e)
+                        (exists-expr-p e)
+                        (quantified-expr-p e))
+                    nil)
+                   ((and (in-expr-p e) (in-expr-query e))
+                    (check-e (in-expr-arg e))
+                    (dolist (it (in-expr-items e)) (check-e it)))
+                   ((col-expr-p e)
+                    (let ((tbl (col-expr-table e))
+                          (nm (col-expr-name e)))
+                      (when (and tbl
+                                 (member nm using-gby :test #'string-equal)
+                                 (not (find-if (lambda (p)
+                                                 (and (string-equal (car p) tbl)
+                                                      (string-equal (cdr p) nm)))
+                                               qual-gby))
+                                 (%using-ref-invalid-for-group-by-p from tbl nm db))
+                        (error 'sql-runtime-error :code "42803"
+                               :message (format nil "column \"~A.~A\" must appear in the GROUP BY clause or be used in an aggregate function"
+                                                tbl nm)))))
+                   (t (dolist (ch (expr-subexprs e)) (check-e ch))))))
+        (dolist (si (stmt-select-columns stmt))
+          (check-e (select-item-expr si)))
+        (check-e (stmt-select-having stmt))
+        (dolist (oi (stmt-select-order-by stmt))
+          (check-e (order-item-expr oi)))))))
+
+(defun %validate-unresolved-cols-empty (expr ec)
+  "Walk a compiled or raw expression outside nested subqueries and call
+RESOLVE-COLUMN on any remaining unresolved COL-EXPR so empty result sets still
+report 42703.  Does not exempt SELECT output aliases inside subexpressions."
+  (cond
+    ((null expr) nil)
+    ((or (lit-expr-p expr) (colref-node-p expr) (in-const-node-p expr)) nil)
+    ((col-expr-p expr)
+     (resolve-column ec (col-expr-table expr) (col-expr-name expr)))
+    ((or (subquery-expr-p expr) (exists-expr-p expr)) nil)
+    ((and (in-expr-p expr) (in-expr-query expr))
+     (%validate-unresolved-cols-empty (in-expr-arg expr) ec)
+     (dolist (it (in-expr-items expr))
+       (%validate-unresolved-cols-empty it ec)))
+    ((quantified-expr-p expr)
+     (%validate-unresolved-cols-empty (quantified-expr-left expr) ec))
+    ((cmp-node-p expr)
+     (%validate-unresolved-cols-empty (cmp-node-left expr) ec)
+     (%validate-unresolved-cols-empty (cmp-node-right expr) ec))
+    ((between-node-p expr)
+     (%validate-unresolved-cols-empty (between-node-arg expr) ec)
+     (%validate-unresolved-cols-empty (between-node-low expr) ec)
+     (%validate-unresolved-cols-empty (between-node-high expr) ec))
+    ((case-node-p expr)
+     (%validate-unresolved-cols-empty (case-node-operand expr) ec)
+     (dolist (w (case-node-whens expr))
+       (%validate-unresolved-cols-empty (car w) ec)
+       (%validate-unresolved-cols-empty (cdr w) ec))
+     (%validate-unresolved-cols-empty (case-node-else expr) ec))
+    ((func-expr-p expr)
+     (dolist (ch (expr-subexprs expr))
+       (%validate-unresolved-cols-empty ch ec))
+     (let ((w (func-expr-over expr)))
+       (when w
+         (let ((sb (window-spec-start w))
+               (eb (window-spec-end w)))
+           (when (and sb (window-bound-expr sb))
+             (%validate-unresolved-cols-empty (window-bound-expr sb) ec))
+           (when (and eb (window-bound-expr eb))
+             (%validate-unresolved-cols-empty (window-bound-expr eb) ec))))))
+    (t (dolist (ch (expr-subexprs expr))
+         (%validate-unresolved-cols-empty ch ec)))))
+
+(defun %validate-bare-alias-or-cols-empty (expr aliases ec)
+  "Validate EXPR on empty result sets, allowing a SELECT output alias only as
+a bare top-level unqualified COL-EXPR (never nested inside subexpressions)."
+  (unless (and aliases
+               (col-expr-p expr)
+               (null (col-expr-table expr))
+               (find (col-expr-name expr) aliases :test #'string-equal))
+    (%validate-unresolved-cols-empty expr ec)))
+
+(defun %validate-order-by-empty (order-by outnames ec)
+  "Validate ORDER BY expressions on empty result sets, allowing unqualified
+output column aliases only as bare top-level COL-EXPRs."
+  (dolist (oi order-by)
+    (let ((e (order-item-expr oi)))
+      (unless (and (lit-expr-p e) (integerp (lit-expr-value e)))
+        (%validate-bare-alias-or-cols-empty e outnames ec)))))
+
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
@@ -5926,6 +6453,8 @@ Returns (values COLUMN-NAMES ROWS)."
                  (single-group-p (and groups (null (cdr groups)))))
             (dolist (e group-by)
               (window-check-misuse e "GROUP BY"))
+            (when (and (postgres-dialect-p) group-by (some #'using-group-p groups))
+              (%check-pg-using-group-by stmt from groups group-by db))
             (if (and (null is-agg) (null win-nodes))
                 ;; ---- Fused non-aggregate, non-window fast path -------------
                 ;; Reuses one mutable ROWFRAME/ECTX across all scanned rows,
@@ -5945,6 +6474,8 @@ Returns (values COLUMN-NAMES ROWS)."
                     (dolist (p proj)
                       (setf (aref cproj pidx) (compile-query-expr (car p) groups db))
                       (incf pidx)))
+                  (when (and (postgres-dialect-p) (null outer-ectx) (null rows))
+                    (%validate-unresolved-cols-empty cwhere ec))
                   (if (or order-by distinct-on)
                       (progn
                         (dolist (r rows)
@@ -5960,6 +6491,12 @@ Returns (values COLUMN-NAMES ROWS)."
                                                :base-frame (row->frame groups r)
                                                :agg nil)
                                     acc))))
+                        (when (and (postgres-dialect-p) (null outer-ectx) (null acc))
+                          (dotimes (i ncols)
+                            (%validate-unresolved-cols-empty (aref cproj i) ec))
+                          (dolist (d distinct-on)
+                            (%validate-bare-alias-or-cols-empty d outnames ec))
+                          (%validate-order-by-empty order-by outnames ec))
                         (let ((records (nreverse acc)))
                           (cond
                             (distinct-on
@@ -6001,6 +6538,9 @@ Returns (values COLUMN-NAMES ROWS)."
                               (dotimes (i ncols)
                                 (setf (aref vals i) (eval-expr (aref cproj i) ec)))
                               (push vals acc))))
+                        (when (and (postgres-dialect-p) (null outer-ectx) (null acc))
+                          (dotimes (i ncols)
+                            (%validate-unresolved-cols-empty (aref cproj i) ec)))
                         (let ((out-rows (nreverse acc)))
                           (when distinct
                             (let ((seen (make-hash-table :test 'equal))
@@ -6039,6 +6579,22 @@ Returns (values COLUMN-NAMES ROWS)."
                               (fill-reusable-frame frame r)))
                         (when (sql-truthy-p (eval-expr cwhere ec)) (push r acc)))
                       (setq rows (nreverse acc))))
+                  (when (and (postgres-dialect-p) (null outer-ectx) (null rows))
+                    (let* ((vframe (make-reusable-frame groups))
+                           (vec (make-ectx :frame vframe :outers outers
+                                           :db db :params params :agg outer-agg-map))
+                           (alias-names (loop for si in (stmt-select-columns stmt)
+                                              when (select-item-alias si)
+                                                collect (select-item-alias si))))
+                      (%validate-unresolved-cols-empty cwhere vec)
+                      (dolist (p proj)
+                        (%validate-unresolved-cols-empty (car p) vec))
+                      (dolist (g group-by)
+                        (%validate-bare-alias-or-cols-empty g alias-names vec))
+                      (%validate-unresolved-cols-empty having vec)
+                      (dolist (d (stmt-select-distinct-on stmt))
+                        (%validate-bare-alias-or-cols-empty d outnames vec))
+                      (%validate-order-by-empty (stmt-select-order-by stmt) outnames vec)))
                   ;; Windows run over the post-WHERE / post-GROUP-BY / post-HAVING row set:
                   ;; the evaluation context of every surviving row is collected first, the
                   ;; window calls are computed over exactly that set, and only then are the
