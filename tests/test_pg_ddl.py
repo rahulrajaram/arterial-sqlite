@@ -146,11 +146,14 @@ class TestPgDdlAndStrictTyping(unittest.TestCase):
 
     def test_sqlite_dynamic_typing_untouched(self) -> None:
         sql = "CREATE TABLE t (x INTEGER); INSERT INTO t VALUES ('abc'); SELECT x, typeof(x) FROM t;"
-        for dialect in ("sqlite", None):
-            with self.subTest(dialect=dialect):
-                res = run_sql(sql, dialect=dialect)
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stdout.strip(), "abc\ttext")
+        res = run_sql(sql, dialect="sqlite")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "abc\ttext")
+
+        # Default (unset ASQL_DIALECT) now uses PostgreSQL strict typing (S13 / A1).
+        res_default = run_sql(sql, dialect=None)
+        self.assertNotEqual(res_default.returncode, 0, f"expected error for default dialect, got stdout={res_default.stdout!r}")
+        self.assertIn("22P02", res_default.stderr, res_default.stderr)
 
     def test_sqlite_strict_still_rejects_pg_only_types(self) -> None:
         res = run_sql("CREATE TABLE t (x UUID) STRICT;", dialect="sqlite")

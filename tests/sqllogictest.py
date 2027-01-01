@@ -30,6 +30,7 @@ class SltClient:
         env["ASQL_ROOT"] = repo
         env["ASQL_MODE"] = "slt"
         env["ASQL_DB"] = db_path
+        env["ASQL_DIALECT"] = "sqlite"
         env["ASQL_BUFFER_PAGES"] = str(buf_pages)
         load_lisp = os.path.join(repo, "load.lisp")
         if cl == "arterial":
