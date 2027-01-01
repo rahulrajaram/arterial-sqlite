@@ -1658,14 +1658,32 @@ even when the DML statement affects 0 rows."
                       :test #'string=)
               t))))
 
+(defun %pg-serial-max-val (col)
+  "Maximum sequence value for PG SERIAL/BIGSERIAL/SMALLSERIAL column COL."
+  (let ((ty (colinfo-type col)))
+    (if (stringp ty)
+        (let ((norm (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) ty))))
+          (cond
+            ((or (string= norm "smallserial") (string= norm "serial2")) 32767)
+            ((or (string= norm "bigserial") (string= norm "serial8")) 9223372036854775807)
+            (t 2147483647)))
+        2147483647)))
+
 (defun %pg-next-serial-val (tbl colidx)
-  "Advance and return the next sequence value for PG SERIAL column COLIDX of TBL."
-  (let ((cell (assoc colidx (asql-table-serial-seqs tbl))))
+  "Advance and return the next sequence value for PG SERIAL column COLIDX of TBL,
+raising SQLSTATE 2200H when the column's sequence reaches its maximum value."
+  (let* ((col (aref (asql-table-columns tbl) colidx))
+         (max-val (%pg-serial-max-val col))
+         (cell (assoc colidx (asql-table-serial-seqs tbl)))
+         (next (if cell (1+ (cdr cell)) 1)))
+    (when (> next max-val)
+      (error 'sql-runtime-error :code "2200H"
+             :message (format nil "nextval: reached maximum value of sequence \"~A_~A_seq\" (~D)"
+                              (asql-table-name tbl) (colinfo-name col) max-val)))
     (if cell
-        (incf (cdr cell))
-        (progn
-          (push (cons colidx 1) (asql-table-serial-seqs tbl))
-          1))))
+        (setf (cdr cell) next)
+        (push (cons colidx next) (asql-table-serial-seqs tbl)))
+    next))
 
 (defun %eval-col-default (tbl colidx db params)
   "Evaluate the DEFAULT value for column COLIDX of TBL: explicit DEFAULT expr,
@@ -1680,29 +1698,30 @@ or next PG SERIAL sequence value, or SQL NULL."
 
 (defun %make-insert-default-row (tbl db params &optional explicit-idxs explicit-exprs)
   "Build a proposed row vector for TBL with DEFAULT expressions evaluated.
-In PG mode, SERIAL columns advance their sequence unless EXPLICIT-IDXS supplies
-a non-:DEFAULT expression for that column (or EXPLICIT-EXPRS is :EXPLICIT)."
+A column's DEFAULT expression (or PG SERIAL sequence) is evaluated only when
+EXPLICIT-IDXS does not supply a non-:DEFAULT expression for that column (or
+EXPLICIT-EXPRS is :EXPLICIT)."
   (let* ((cols (asql-table-columns tbl))
          (n (length cols))
          (row (make-array n :initial-element +sql-null+))
          (ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
     (dotimes (i n row)
-      (let* ((c (aref cols i))
-             (d (colinfo-default c)))
-        (cond
-          (d (setf (aref row i) (eval-expr d ec)))
-          ((%pg-serial-col-p c)
-           (let ((skip nil))
-             (when explicit-idxs
-               (if (eq explicit-exprs :explicit)
-                   (when (member i explicit-idxs) (setq skip t))
-                   (do ((is explicit-idxs (cdr is))
-                        (es explicit-exprs (cdr es)))
-                       ((or (null is) (null es)))
-                     (when (and (= (car is) i) (not (eq (car es) :default)))
-                       (setq skip t)
-                       (return)))))
-             (unless skip
+      (let ((skip nil))
+        (when explicit-idxs
+          (if (eq explicit-exprs :explicit)
+              (when (member i explicit-idxs) (setq skip t))
+              (do ((is explicit-idxs (cdr is))
+                   (es explicit-exprs (cdr es)))
+                  ((or (null is) (null es)))
+                (when (and (= (car is) i) (not (eq (car es) :default)))
+                  (setq skip t)
+                  (return)))))
+        (unless skip
+          (let* ((c (aref cols i))
+                 (d (colinfo-default c)))
+            (cond
+              (d (setf (aref row i) (eval-expr d ec)))
+              ((%pg-serial-col-p c)
                (setf (aref row i) (%pg-next-serial-val tbl i))))))))))
 
 ;;;; ---------------------------------------------------------------------------
@@ -2968,6 +2987,9 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
             (validate-returning-subqueries returning alias cnamev db))
           (when (trigger-fire-enabled-p db (asql-table-name tbl) :update
                                         (set-column-names tbl resolved))
+            (when (and (postgres-dialect-p) returning from)
+              (let ((src (build-from from db params nil)))
+                (validate-returning-subqueries returning alias cnamev db (rsource-groups src))))
             (return-from exec-update (exec-update-triggered db stmt params)))
         (if from
             ;; UPDATE ... FROM: nested loop of every target row against the FROM

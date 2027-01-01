@@ -111,7 +111,12 @@ parent delivers SIGKILL.  Never returns."
                      *wal-checkpoint-bytes-override*
                      *wal-checkpoint-bytes*)))
         (and (integerp lim) (> lim 0)
-             (>= (- (wal-pos w) (wal-last-checkpoint-pos w)) lim)))))
+             (let* ((pos (max 0 (wal-pos w)))
+                    (lcp (wal-last-checkpoint-pos w)))
+               (when (or (< lcp 0) (> lcp pos))
+                 (setf lcp 0
+                       (wal-last-checkpoint-pos w) 0))
+               (>= (- pos lcp) lim))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; POSIX primitives (borrowed from the storage layer's OS wrapper)
@@ -614,6 +619,7 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
       (multiple-value-bind (recs valid-end) (wal-scan-bytes bytes)
         (setf (wal-records w) recs
               (wal-pos w) valid-end
+              (wal-last-checkpoint-pos w) 0
               (wal-size w) (length bytes))
         ;; a torn tail is dead space: blank it so it can never be misread;
         ;; skip the redundant zero-write + fsync for an already-zero prealloc tail

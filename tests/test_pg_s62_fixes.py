@@ -275,6 +275,148 @@ class TestS62Fixes(unittest.TestCase):
             self.assertEqual(r5.returncode, 0, r5.stderr)
             self.assertEqual(r5.stdout.strip(), "5")
 
+    def test_pg_window_avg_exact_int64_overflow_division(self) -> None:
+        # Both bounded frame (window-aggregate-over-frame) and running frame
+        # (window-running-agg-partition) must divide dec-m exactly before float
+        # conversion when all inputs are integers and SUM overflows int64.
+        sql = (
+            "CREATE TABLE wavg(i int, x bigint);"
+            "INSERT INTO wavg VALUES (1, 9223372036854775807), (2, 9223372036854775807);"
+            "SELECT i, "
+            "AVG(x) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), "
+            "AVG(x) OVER (ORDER BY i) "
+            "FROM wavg ORDER BY i;"
+        )
+        r = _run_cli(sql, dialect="pg")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        # Row 1 bounded frame overflows (2 rows) -> exact 9223372036854775807.
+        self.assertEqual(lines[0].split("\t")[:2], ["1", "9223372036854775807"])
+        # Row 2 overflows in BOTH bounded and running frames -> exact 9223372036854775807.
+        self.assertEqual(lines[1].split("\t"), ["2", "9223372036854775807", "9223372036854775807"])
+
+        # Non-exact overflowing sum uses exact rational division before float conversion.
+        sql_inexact = (
+            "CREATE TABLE wavg2(i int, x bigint);"
+            "INSERT INTO wavg2 VALUES (1, 9223372036854775807), (2, 2), (3, -9223372036854775807);"
+            "SELECT AVG(x) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) "
+            "FROM wavg2 LIMIT 1;"
+        )
+        ri = _run_cli(sql_inexact, dialect="pg")
+        self.assertEqual(ri.returncode, 0, ri.stderr)
+        self.assertAlmostEqual(float(ri.stdout.strip()), 2.0 / 3.0, places=12)
+
+    def test_persistence_forced_overflow_mixed_update_delete_append_with_cell_idx(self) -> None:
+        # Exercise %persist-try-incr-append-fast directly under :overflow with
+        # hs-cell-idx populated as a hash table, combining UPDATE + DELETE + APPEND
+        # in one transaction (both same-spine tail delete and replaced-spine early
+        # delete), verifying both in-memory snap invalidation and disk reopen.
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "fovf.db")
+            lisp = f"""
+(load "{REPO_ROOT / "load.lisp"}")
+(let* ((asql.util::*sql-dialect* :sqlite)
+       (db (asql.exec:open-db "{db_path}")))
+  (unwind-protect
+       (progn
+         (asql.exec:execute-sql db "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, v TEXT);")
+         (asql.exec:execute-sql db "CREATE INDEX idx_t_k ON t(k);")
+         (asql.exec:execute-sql db "BEGIN;")
+         (dotimes (i 70)
+           (asql.exec:execute-sql db
+             (format nil "INSERT INTO t VALUES (~D, 1, 'aaaa');" (1+ i))))
+         (asql.exec:execute-sql db "COMMIT;")
+         ;; Two multi-row PK-fast updates populate hs-cell-idx as a hash table
+         ;; (first marks :deferred, second materializes the EQ hash table).
+         (dotimes (_ 2)
+           (asql.exec:execute-sql db "BEGIN;")
+           (asql.exec:execute-sql db "UPDATE t SET v = 'bbbb' WHERE id = 1;")
+           (asql.exec:execute-sql db "UPDATE t SET v = 'bbbb' WHERE id = 2;")
+           (asql.exec:execute-sql db "COMMIT;"))
+         (let* ((pager (asql.exec::asql-db-pager db))
+                (ht (gethash pager asql.exec::*persist-heap-cache*))
+                (snap (and ht (gethash "t" ht))))
+           (unless (and snap (hash-table-p (asql.exec::hs-cell-idx snap)))
+             (error "expected hs-cell-idx hash table before overflow tx, got ~S"
+                    (and snap (asql.exec::hs-cell-idx snap)))))
+         ;; Forced :overflow tx mixing UPDATE (60 rows + 5 repeats on id=1 -> >64
+         ;; dirty entries while keeping distinct patch-count=62 <= 64), DELETE
+         ;; (id=69 near tail, keeps same-spine=T), and APPEND (id=71, 72).
+         (asql.exec:execute-sql db "BEGIN;")
+         (loop for id from 1 to 60 do
+           (asql.exec:execute-sql db (format nil "UPDATE t SET v = 'uuuu' WHERE id = ~D;" id)))
+         (asql.exec:execute-sql db "DELETE FROM t WHERE id = 69;")
+         (asql.exec:execute-sql db "INSERT INTO t VALUES (71, 1, 'nnnn');")
+         (asql.exec:execute-sql db "INSERT INTO t VALUES (72, 1, 'mmmm');")
+         (dotimes (_ 5)
+           (asql.exec:execute-sql db "UPDATE t SET v = 'uuuu' WHERE id = 1;"))
+         ;; Verify dirty-rows really overflowed before COMMIT.
+         (unless (eq (asql.exec::asql-db-dirty-rows db) :overflow)
+           (error "expected :overflow dirty-rows, got ~S" (asql.exec::asql-db-dirty-rows db)))
+         (asql.exec:execute-sql db "COMMIT;")
+         ;; Confirm hs-cell-idx was cleared if snap is still cached.
+         (let* ((pager (asql.exec::asql-db-pager db))
+                (ht (gethash pager asql.exec::*persist-heap-cache*))
+                (snap (and ht (gethash "t" ht))))
+           (when (and snap (hash-table-p (asql.exec::hs-cell-idx snap)))
+             (error "expected hs-cell-idx cleared after overflow commit")))
+         ;; Follow-up single-row UPDATE and DELETE using post-overflow snap.
+         (asql.exec:execute-sql db "UPDATE t SET v = 'post' WHERE id = 72;")
+         (asql.exec:execute-sql db "DELETE FROM t WHERE id = 68;")
+         (format t "MEM_OK~%"))
+    (asql.exec:close-db db)))
+"""
+            with tempfile.NamedTemporaryFile("w", suffix=".lisp", delete=False) as tf:
+                tf.write(lisp)
+                lpath = tf.name
+            try:
+                env = os.environ.copy()
+                env["ASQL_DIALECT"] = "sqlite"
+                r = subprocess.run(
+                    [DEFAULT_ARTERIAL, "run", lpath],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=60,
+                )
+            finally:
+                os.unlink(lpath)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn("MEM_OK", r.stdout)
+
+            # Reopen and verify every single row + index consistency.
+            r_all = _run_cli_file(
+                db_path,
+                "SELECT id, k, v FROM t ORDER BY id;",
+                dialect="sqlite",
+            )
+            self.assertEqual(r_all.returncode, 0, r_all.stderr)
+            got_rows = r_all.stdout.strip().splitlines()
+            expected_rows = []
+            for rid in range(1, 73):
+                if rid in (68, 69):
+                    continue
+                if rid <= 60:
+                    v = "uuuu"
+                elif rid == 71:
+                    v = "nnnn"
+                elif rid == 72:
+                    v = "post"
+                else:
+                    v = "aaaa"
+                expected_rows.append(f"{rid}\t1\t{v}")
+            self.assertEqual(got_rows, expected_rows)
+
+            r_idx = _run_cli_file(
+                db_path,
+                "SELECT COUNT(*) FROM t WHERE k = 1;",
+                dialect="sqlite",
+            )
+            self.assertEqual(r_idx.returncode, 0, r_idx.stderr)
+            self.assertEqual(r_idx.stdout.strip(), "70")
+
 
 if __name__ == "__main__":
     unittest.main()
