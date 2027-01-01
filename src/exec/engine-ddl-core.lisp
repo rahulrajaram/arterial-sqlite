@@ -930,21 +930,38 @@ invalidate automatically.")
                   (or (find-table-for-query db name) (find-table db name)))))
     (when (and (db-isolated-p db)
                (asql-db-tx-active db)
-               tbl
-               (not (table-temp-p db tbl))
                (or has-tt
                    (let ((tv (asql-db-temp-views db)))
                      (and tv (> (hash-table-count tv) 0)))))
-      (multiple-value-bind (cte-hit cte-names)
-          (%ctes-touch-temp-p db (asql.sql::stmt-insert-ctes stmt))
-        (when (or cte-hit
-                  (and (stmt-insert-query stmt)
-                       (%query-touches-temp-p db (stmt-insert-query stmt) cte-names))
-                  (some (lambda (row)
-                          (some (lambda (e) (%expr-touches-temp-p db e cte-names)) row))
-                        (stmt-insert-rows stmt)))
-          (error 'sql-runtime-error :code "0A000"
-                 :message "cannot execute INSERT referencing a temporary table against a permanent table in an isolated transaction"))))
+      (if (and tbl (not (table-temp-p db tbl)))
+          (multiple-value-bind (cte-hit cte-names)
+              (%ctes-touch-temp-p db (asql.sql::stmt-insert-ctes stmt))
+            (when (or cte-hit
+                      (and (stmt-insert-query stmt)
+                           (%query-touches-temp-p db (stmt-insert-query stmt) cte-names))
+                      (some (lambda (row)
+                              (some (lambda (e) (%expr-touches-temp-p db e cte-names)) row))
+                            (stmt-insert-rows stmt)))
+              (error 'sql-runtime-error :code "0A000"
+                     :message "cannot execute INSERT referencing a temporary table against a permanent table in an isolated transaction")))
+          (when (null tbl)
+            (multiple-value-bind (schema base) (db-schema-qualifier name)
+              (let ((view (db-lookup-view db schema base)))
+                (when view
+                  (let ((temp-view-p (asql-view-temp view)))
+                    (multiple-value-bind (cte-hit cte-names)
+                        (%ctes-touch-temp-p db (asql.sql::stmt-insert-ctes stmt))
+                      (when (or temp-view-p
+                                cte-hit
+                                (and (stmt-insert-query stmt)
+                                     (%query-touches-temp-p db (stmt-insert-query stmt) cte-names))
+                                (some (lambda (row)
+                                        (some (lambda (e) (%expr-touches-temp-p db e cte-names)) row))
+                                      (stmt-insert-rows stmt))
+                                (let ((vq (view-parse-query view)))
+                                  (and vq (%query-touches-temp-p db vq nil))))
+                        (error 'sql-runtime-error :code "0A000"
+                               :message "cannot execute INSERT through a view involving a temporary object in an isolated transaction"))))))))))
     (let ((plan-valid-p nil))
       ;; Ultra-fast cached path for simple single-row $1..$N prepared INSERT.
       (when (and simple-name-p tbl
