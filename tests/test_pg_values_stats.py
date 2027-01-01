@@ -229,8 +229,9 @@ class TestPgValuesStats(unittest.TestCase):
         self._assert_pg(sql_zero, "0\t5\t5")
 
     def test_bonus_pg_scalars(self) -> None:
-        # cbrt
-        self._assert_pg("SELECT cbrt(0.0), cbrt(-8.0), cbrt(64), cbrt(-64), cbrt(NULL);", "0\t-2\t4\t-4\t\\N")
+        # cbrt always returns double precision (matching PG 17.12).
+        self._assert_pg("SELECT cbrt(0.0), cbrt(-8.0), cbrt(64), cbrt(-64), cbrt(NULL);", "0.0\t-2.0\t4.0\t-4.0\t\\N")
+        self._assert_pg("SELECT cbrt(27) / 2;", "1.5")
         # -0.0d0 sign is preserved (CLI format-sql-float renders -0.0d0 as -0.0).
         self._assert_pg("SELECT cbrt('-0.0'::float8);", "-0.0")
         res = run_sql("SELECT cbrt(27.0);", dialect="pg")

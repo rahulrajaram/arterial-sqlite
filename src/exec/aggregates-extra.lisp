@@ -378,11 +378,12 @@ are integers, and raises SQLSTATE 22003 on finite-input arithmetic overflow."
         (let ((sk (pg-special-float-kind v)))
           (cond
             (sk (setq saw-special t))
-            (saw-special nil)
             ((integerp v)
-             (push v raw))
+             (unless saw-special
+               (push v raw)))
             (t
-             (setq all-int-p nil)
+             (unless saw-special
+               (setq all-int-p nil))
              (let ((x (cond
                         ((floatp v)
                          (let ((d (float v 1.0d0)))
@@ -399,7 +400,7 @@ are integers, and raises SQLSTATE 22003 on finite-input arithmetic overflow."
                (cond
                  ((null x) nil)
                  ((not (finite-double-p x)) (setq saw-special t))
-                 (t (push x raw)))))))))
+                 ((not saw-special) (push x raw)))))))))
     (cond
       ((= n 0) +sql-null+)
       ((and sample-p (= n 1)) +sql-null+)
@@ -528,12 +529,14 @@ Returns (values NUM SPECIAL-KIND) where SPECIAL-KIND is :nan/:pos-inf/:neg-inf o
                                ((< d 0.0d0) :neg-inf)
                                (t :pos-inf))))))
       ((stringp v)
-       (let ((parsed (pg-parse-float v "double precision")))
-         (if (finite-double-p parsed)
-             (values parsed nil)
-             (values nil (cond ((/= parsed parsed) :nan)
-                               ((< parsed 0.0d0) :neg-inf)
-                               (t :pos-inf))))))
+       (let* ((parsed (pg-parse-float v "double precision"))
+              (psk (pg-special-float-kind parsed)))
+         (cond
+           (psk (values nil psk))
+           ((finite-double-p parsed) (values parsed nil))
+           (t (values nil (cond ((/= parsed parsed) :nan)
+                                ((< parsed 0.0d0) :neg-inf)
+                                (t :pos-inf)))))))
       (t
        (error 'sql-runtime-error :code "42883"
               :message (format nil "function ~A(unknown, unknown) does not exist" fn-name))))))
@@ -563,7 +566,7 @@ Per SQL2003 and PostgreSQL, Y is the 1st argument and X is the 2nd argument."
   ;; Fast counting-only path for regr_count (avoids materializing X/Y lists).
   (when (string= fn-name "regr_count")
     (let ((cnt 0))
-      (dolist (p pairs cnt)
+      (dolist (p pairs (return-from %agg-pg-binary-stats cnt))
         (let ((y (car p))
               (x (cdr p)))
           (unless (or (sql-null-p y) (sql-null-p x))
@@ -592,9 +595,6 @@ Per SQL2003 and PostgreSQL, Y is the 1st argument and X is the 2nd argument."
               (when (and (null xsk) (null x-special))
                 (unless (integerp xp) (setq all-int-p nil))
                 (push xp xs)))))))
-    ;; regr_count counts all pairs with both Y and X non-NULL (including Inf/NaN).
-    (when (string= fn-name "regr_count")
-      (return-from %agg-pg-binary-stats n))
     ;; Empty / all-incomplete-pairs -> NULL for all other binary aggregates.
     (when (= n 0)
       (return-from %agg-pg-binary-stats +sql-null+))

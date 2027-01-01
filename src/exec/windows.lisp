@@ -26,22 +26,29 @@
       (walk-expr (lambda (x) (when (window-func-node-p x) (setq found t))) e))
     found))
 
-(defun window-misuse (e)
-  "Signal SQLite's \"misuse of window function\" runtime error for E."
-  (error 'sql-runtime-error :code "42803"
-         :message (format nil "misuse of window function ~A()"
-                          (string-downcase (func-expr-name e)))))
+(defun window-misuse (e &optional clause)
+  "Signal \"misuse of window function\" runtime error for E (SQLSTATE 42P20 in
+PostgreSQL mode, 42803 in SQLite mode)."
+  (if (postgres-dialect-p)
+      (error 'sql-runtime-error :code "42P20"
+             :message (if clause
+                          (format nil "window functions are not allowed in ~A" clause)
+                          (format nil "misuse of window function ~A()"
+                                  (string-downcase (func-expr-name e)))))
+      (error 'sql-runtime-error :code "42803"
+             :message (format nil "misuse of window function ~A()"
+                              (string-downcase (func-expr-name e))))))
 
-(defun window-check-misuse (e)
-  "Refuse a window call inside E, a clause position where SQLite forbids one."
+(defun window-check-misuse (e &optional clause)
+  "Refuse a window call inside E, a clause position where window calls are forbidden."
   (when e
-    (walk-expr (lambda (x) (when (window-func-node-p x) (window-misuse x))) e)))
+    (walk-expr (lambda (x) (when (window-func-node-p x) (window-misuse x clause))) e)))
 
 (defun window-check-from (ref)
   "Refuse a window call in a JOIN ... ON predicate of the FROM clause REF."
   (when ref
     (cond ((join-ref-p ref)
-           (window-check-misuse (join-ref-on ref))
+           (window-check-misuse (join-ref-on ref) "JOIN/ON")
            (window-check-from (join-ref-left ref))
            (window-check-from (join-ref-right ref)))
           (t nil))))
@@ -249,13 +256,15 @@ row is scanned."
              :message "DISTINCT is not supported for window functions"))
     (dolist (a (func-expr-args node))
       (when (expr-has-window-p a)
-        (error 'sql-runtime-error :code "42803"
+        (error 'sql-runtime-error
+               :code (if (postgres-dialect-p) "42P20" "42803")
                :message "misuse of window function: nested window call")))
     (dolist (e (window-spec-subexprs (func-expr-over node)))
       (when (expr-has-window-p e)
-        (error 'sql-runtime-error :code "42803"
+        (error 'sql-runtime-error
+               :code (if (postgres-dialect-p) "42P20" "42803")
                :message "misuse of window function: nested window call")))
-    (window-check-misuse (func-expr-filter node))
+    (window-check-misuse (func-expr-filter node) "FILTER")
     (case kind
       ((:row-number :rank :dense-rank :percent-rank :cume-dist)
        (unless (null (func-expr-args node)) (wrong-arg-count nm)))
@@ -275,14 +284,14 @@ row is scanned."
 that forbid them.  Returns the select list's (and in PostgreSQL mode, ORDER
 BY's) window call nodes."
   (let ((wins (collect-window-nodes stmt)))
-    (window-check-misuse (stmt-select-where stmt))
-    (dolist (e (stmt-select-group-by stmt)) (window-check-misuse e))
-    (window-check-misuse (stmt-select-having stmt))
+    (window-check-misuse (stmt-select-where stmt) "WHERE")
+    (dolist (e (stmt-select-group-by stmt)) (window-check-misuse e "GROUP BY"))
+    (window-check-misuse (stmt-select-having stmt) "HAVING")
     (unless (postgres-dialect-p)
       (dolist (oi (stmt-select-order-by stmt))
-        (window-check-misuse (order-item-expr oi))))
-    (window-check-misuse (stmt-select-limit stmt))
-    (window-check-misuse (stmt-select-offset stmt))
+        (window-check-misuse (order-item-expr oi) "ORDER BY")))
+    (window-check-misuse (stmt-select-limit stmt) "LIMIT")
+    (window-check-misuse (stmt-select-offset stmt) "OFFSET")
     (window-check-from (stmt-select-from stmt))
     (dolist (w wins) (window-validate-node w))
     wins))
@@ -937,8 +946,13 @@ an empty or all-NULL frame = NULL)."
                          (let ((s (+ total n)))
                            (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
                                (setq total s)
-                               (setq overflow t
-                                     total (float s 1.0d0)))))
+                               (progn
+                                 (when (and pg-p dec-ok (not dec-init))
+                                   (setq dec-init t
+                                         dec-m s
+                                         dec-s 0))
+                                 (setq overflow t
+                                       total (float s 1.0d0))))))
                         (t
                          (setq total (+ (sql-to-float total) (float n 1.0d0))))))
                      (t
@@ -1149,8 +1163,13 @@ rows in that peer group; otherwise (ROWS frame) emits after each row."
                                 (let ((s (+ total nv)))
                                   (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
                                       (setq total s)
-                                      (setq overflow t
-                                            total (float s 1.0d0)))))
+                                      (progn
+                                        (when (and pg-p dec-ok (not dec-init))
+                                          (setq dec-init t
+                                                dec-m s
+                                                dec-s 0))
+                                        (setq overflow t
+                                              total (float s 1.0d0))))))
                                (t
                                 (setq total (+ (sql-to-float total) (float nv 1.0d0))))))
                             (t
