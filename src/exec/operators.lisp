@@ -1468,6 +1468,187 @@ collated column through a collation-blind hash key."
                                 (char es 0))))))
         (if (sql-like-cs-match-p ttext tpat esc-ch) 1 0))))
 
+(defun %sql-regex-ch-eq (a b ci-p)
+  (if ci-p (sql-char-ci-equal a b) (char= a b)))
+
+(defun %sql-regex-in-range-p (tc lo hi ci-p)
+  (if ci-p
+      (let ((c (char-downcase tc))
+            (l (char-downcase lo))
+            (h (char-downcase hi)))
+        (and (char>= c l) (char<= c h)))
+      (and (char>= tc lo) (char<= tc hi))))
+
+(defun %sql-regex-parse-class (pattern pos plen)
+  "Parse [...] starting after '['. Returns (CONS (:class negated items) next-pos)."
+  (let ((j pos)
+        (negated nil)
+        (items nil)
+        (first-p t))
+    (when (and (< j plen) (char= (char pattern j) #\^))
+      (setq negated t)
+      (incf j))
+    (loop while (< j plen) do
+      (let ((c (char pattern j)))
+        (when (and (not first-p) (char= c #\]))
+          (return-from %sql-regex-parse-class
+            (cons (list :class negated (nreverse items)) (1+ j))))
+        (setq first-p nil)
+        (cond
+          ((and (char= c #\\) (< (1+ j) plen))
+           (let ((ec (char pattern (1+ j))))
+             (push ec items)
+             (incf j 2)))
+          ((and (< (+ j 2) plen)
+                (char= (char pattern (1+ j)) #\-)
+                (not (char= (char pattern (+ j 2)) #\])))
+           (push (cons c (char pattern (+ j 2))) items)
+           (incf j 3))
+          (t
+           (push c items)
+           (incf j)))))
+    ;; Unterminated '[': treat opening '[' as literal
+    (cons (list :lit #\[) pos)))
+
+(defun %sql-regex-parse-alt (pattern pos plen)
+  "Parse alternation (branch | branch ...). Returns (CONS node next-pos)."
+  (let ((res (%sql-regex-parse-seq pattern pos plen)))
+    (let ((branches (list (car res)))
+          (j (cdr res)))
+      (loop while (and (< j plen) (char= (char pattern j) #\|)) do
+        (let ((next (%sql-regex-parse-seq pattern (1+ j) plen)))
+          (push (car next) branches)
+          (setq j (cdr next))))
+      (if (null (cdr branches))
+          (cons (car branches) j)
+          (cons (cons :alt (nreverse branches)) j)))))
+
+(defun %sql-regex-parse-seq (pattern pos plen)
+  "Parse concatenation of quantified atoms. Returns (CONS node next-pos)."
+  (let ((elems nil)
+        (j pos))
+    (loop while (< j plen) do
+      (let ((c (char pattern j)))
+        (when (or (char= c #\|) (char= c #\)))
+          (return))
+        (let ((atom-res
+                (cond
+                  ((char= c #\^) (cons (list :bol) (1+ j)))
+                  ((char= c #\$) (cons (list :eol) (1+ j)))
+                  ((char= c #\.) (cons (list :any) (1+ j)))
+                  ((char= c #\[) (%sql-regex-parse-class pattern (1+ j) plen))
+                  ((char= c #\()
+                   (let ((inner (%sql-regex-parse-alt pattern (1+ j) plen)))
+                     (if (and (< (cdr inner) plen) (char= (char pattern (cdr inner)) #\)))
+                         (cons (car inner) (1+ (cdr inner)))
+                         inner)))
+                  ((char= c #\\)
+                   (if (< (1+ j) plen)
+                       (cons (list :lit (char pattern (1+ j))) (+ j 2))
+                       (cons (list :lit #\\) (1+ j))))
+                  (t (cons (list :lit c) (1+ j))))))
+          (let ((atom (car atom-res))
+                (nj (cdr atom-res)))
+            (if (and (< nj plen)
+                     (let ((q (char pattern nj)))
+                       (or (char= q #\*) (char= q #\+) (char= q #\?))))
+                (let ((q (char pattern nj)))
+                  (push (list :quant
+                              (cond ((char= q #\*) :*)
+                                    ((char= q #\+) :+)
+                                    (t :?))
+                              atom)
+                        elems)
+                  (setq j (1+ nj)))
+                (progn
+                  (push atom elems)
+                  (setq j nj)))))))
+    (cond ((null elems) (cons (list :seq) j))
+          ((null (cdr elems)) (cons (car elems) j))
+          (t (cons (cons :seq (nreverse elems)) j)))))
+
+(defun %sql-regex-match-class-p (tc negated items ci-p)
+  (let ((hit nil))
+    (dolist (it items)
+      (when (if (consp it)
+                (%sql-regex-in-range-p tc (car it) (cdr it) ci-p)
+                (%sql-regex-ch-eq tc it ci-p))
+        (setq hit t)
+        (return)))
+    (if negated (not hit) hit)))
+
+(defun sql-regex-match-p (text pattern &optional ci-p)
+  "Unanchored POSIX ERE matcher supporting ^, $, ., *, +, ?, [...], (...), |, \\x.
+When CI-P is true, character matching is case-insensitive."
+  (let* ((slen (length text))
+         (plen (length pattern))
+         (ast (car (%sql-regex-parse-alt pattern 0 plen))))
+    (labels ((match-node (node si cont)
+               (let ((tag (car node)))
+                 (cond
+                   ((eq tag :bol)
+                    (and (= si 0) (funcall cont si)))
+                   ((eq tag :eol)
+                    (and (= si slen) (funcall cont si)))
+                   ((eq tag :any)
+                    (and (< si slen) (funcall cont (1+ si))))
+                   ((eq tag :lit)
+                    (and (< si slen)
+                         (%sql-regex-ch-eq (char text si) (second node) ci-p)
+                         (funcall cont (1+ si))))
+                   ((eq tag :class)
+                    (and (< si slen)
+                         (%sql-regex-match-class-p (char text si)
+                                                   (second node)
+                                                   (third node)
+                                                   ci-p)
+                         (funcall cont (1+ si))))
+                   ((eq tag :seq)
+                    (match-seq (cdr node) si cont))
+                   ((eq tag :alt)
+                    (dolist (b (cdr node) nil)
+                      (when (match-node b si cont)
+                        (return t))))
+                   ((eq tag :quant)
+                    (let ((kind (second node))
+                          (atom (third node)))
+                      (cond
+                        ((eq kind :?)
+                         (or (match-node atom si cont)
+                             (funcall cont si)))
+                        ((eq kind :*)
+                         (match-star atom si cont))
+                        ((eq kind :+)
+                         (match-node atom si
+                                     (lambda (si2)
+                                       (match-star atom si2 cont))))
+                        (t nil))))
+                   (t nil))))
+             (match-star (atom si cont)
+               (or (match-node atom si
+                               (lambda (si2)
+                                 (and (> si2 si)
+                                      (match-star atom si2 cont))))
+                   (funcall cont si)))
+             (match-seq (nodes si cont)
+               (if (null nodes)
+                   (funcall cont si)
+                   (match-node (car nodes) si
+                               (lambda (si2)
+                                 (match-seq (cdr nodes) si2 cont))))))
+      (dotimes (start (1+ slen) nil)
+        (when (match-node ast start (lambda (si) (declare (ignore si)) t))
+          (return t))))))
+
+(defun sql-regex (text pattern ci-p not-p)
+  "NULL-propagating POSIX ERE match (~, ~*, !~, !~*). Returns 1/0/NULL."
+  (if (or (sql-null-p text) (sql-null-p pattern))
+      +sql-null+
+      (let ((matched (sql-regex-match-p (sql-to-text text) (sql-to-text pattern) ci-p)))
+        (if not-p
+            (if matched 0 1)
+            (if matched 1 0)))))
+
 (defun %row-value-misused ()
   (error 'sql-runtime-error :code "21000" :message "row value misused"))
 
@@ -1706,6 +1887,10 @@ honouring per-element affinity and collation."
             (cond ((eq op :concat) (sql-concat l r))
                   ((eq op :json-arrow) (fn-json-arrow l r nil))
                   ((eq op :json-arrow2) (fn-json-arrow l r t))
+                  ((eq op :pg-regex) (sql-regex l r nil nil))
+                  ((eq op :pg-regex-ci) (sql-regex l r t nil))
+                  ((eq op :pg-not-regex) (sql-regex l r nil t))
+                  ((eq op :pg-not-regex-ci) (sql-regex l r t t))
                   ((member op '(:add :sub :mul :div :mod)) (sql-arith op l r))
                   ((member op '(:lshift :rshift))
                    (if (or (sql-null-p l) (sql-null-p r))
@@ -2546,9 +2731,13 @@ column order; an empty list means the join degenerates to a cross join."
   "pg_catalog.pg_type rows as (oid typname typnamespace typtype typbasetype
 typcategory typlen typbyval typelem typarray).")
 
+(defparameter *pg-am-catalog*
+  '((2 "heap") (403 "btree"))
+  "pg_catalog.pg_am contents as (oid amname) pairs.")
+
 (defparameter *pg-namespace-catalog*
-  '((11 "pg_catalog") (2200 "public") (13441 "information_schema"))
-  "pg_catalog.pg_namespace contents as (oid nspname) pairs.")
+  '((11 "pg_catalog" 10) (2200 "public" 10) (13441 "information_schema" 10))
+  "pg_catalog.pg_namespace contents as (oid nspname nspowner) triples.")
 
 (defparameter *pg-default-settings*
   '(("DateStyle" "ISO, MDY")
@@ -2564,7 +2753,7 @@ typcategory typlen typbyval typelem typarray).")
   "Baseline pg_catalog.pg_settings (name setting) pairs.")
 
 (defparameter *pg-catalog-table-names*
-  '("pg_class" "pg_namespace" "pg_type"
+  '("pg_class" "pg_namespace" "pg_type" "pg_am"
     "pg_attribute" "pg_database" "pg_settings"
     "pg_roles" "pg_user"
     "pg_tables" "pg_views" "pg_indexes")
@@ -2699,15 +2888,16 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
              (pages (ceiling nrows 100)))
         (push (vector (pg-class-oid "r" n) n 2200 10 "r" nrows pages "p"
                       (if (pg-table-has-index-p db n) 1 0)
-                      (pg-table-check-count tbl))
+                      (pg-table-check-count tbl)
+                      2)
               rows)))
     (dolist (n (pg-sorted-index-names db))
       (let* ((idx (gethash n (asql-db-indexes db)))
              (nrows (length (asql-index-entries idx))))
-        (push (vector (pg-class-oid "i" n) n 2200 10 "i" nrows 1 "p" 0 0)
+        (push (vector (pg-class-oid "i" n) n 2200 10 "i" nrows 1 "p" 0 0 403)
               rows)))
     (dolist (n (pg-sorted-view-names db))
-      (push (vector (pg-class-oid "v" n) n 2200 10 "v" 0 0 "p" 0 0)
+      (push (vector (pg-class-oid "v" n) n 2200 10 "v" 0 0 "p" 0 0 0)
             rows))
     (nreverse rows)))
 
@@ -2765,13 +2955,17 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
        (values '("oid" "typname" "typnamespace" "typtype" "typbasetype"
                  "typcategory" "typlen" "typbyval" "typelem" "typarray")
                (mapcar #'list-to-vec *pg-type-catalog*)))
-      ((string= lc "pg_namespace")
-       (values '("oid" "nspname")
+      ((string= lc "pg_am")
+       (values '("oid" "amname")
                (mapcar (lambda (p) (vector (first p) (second p)))
+                       *pg-am-catalog*)))
+      ((string= lc "pg_namespace")
+       (values '("oid" "nspname" "nspowner")
+               (mapcar (lambda (p) (vector (first p) (second p) (third p)))
                        *pg-namespace-catalog*)))
       ((string= lc "pg_class")
        (values '("oid" "relname" "relnamespace" "relowner" "relkind"
-                 "reltuples" "relpages" "relpersistence" "relhasindex" "relchecks")
+                 "reltuples" "relpages" "relpersistence" "relhasindex" "relchecks" "relam")
                (pg-class-rows db)))
       ((string= lc "pg_attribute")
        (values '("attrelid" "attname" "atttypid" "attnum" "attnotnull" "attisdropped")
