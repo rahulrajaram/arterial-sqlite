@@ -3455,6 +3455,9 @@ the last remaining column is refused loudly rather than left dangling."
 (defun %ssi-collect-from-reads (from reads ctes)
   (when from
     (cond
+      ((consp from)
+       (dolist (f from)
+         (%ssi-collect-from-reads f reads ctes)))
       ((asql.sql::table-ref-p from)
        (let ((nm (string-downcase (asql.sql::table-ref-name from))))
          (unless (member nm ctes :test #'string=)
@@ -3470,8 +3473,7 @@ the last remaining column is refused loudly rather than left dangling."
   (when stmt
     (cond
       ((stmt-select-p stmt)
-       (dolist (f (asql.sql::stmt-select-from stmt))
-         (%ssi-collect-from-reads f reads ctes))
+       (%ssi-collect-from-reads (asql.sql::stmt-select-from stmt) reads ctes)
        (dolist (si (asql.sql::stmt-select-columns stmt))
          (%ssi-collect-expr-reads (asql.sql::select-item-expr si) reads ctes))
        (%ssi-collect-expr-reads (asql.sql::stmt-select-where stmt) reads ctes)
@@ -3497,8 +3499,12 @@ the last remaining column is refused loudly rather than left dangling."
        (let ((tn (string-downcase (stmt-insert-table stmt)))
              (inner-ctes ctes))
          (dolist (c (asql.sql::stmt-insert-ctes stmt))
-           (%ssi-collect-stmt-tables (asql.sql::cte-def-query c) reads nil inner-ctes)
-           (push (string-downcase (asql.sql::cte-def-name c)) inner-ctes))
+           (let ((cname (string-downcase (asql.sql::cte-def-name c))))
+             (%ssi-collect-stmt-tables (asql.sql::cte-def-query c) reads nil
+                                       (if (asql.sql::cte-def-recursive c)
+                                           (cons cname inner-ctes)
+                                           inner-ctes))
+             (push cname inner-ctes)))
          (when writes (setf (gethash tn writes) t))
          (when (or (asql.sql::stmt-insert-upsert-action stmt)
                    (asql.sql::stmt-insert-returning stmt))
@@ -3512,15 +3518,18 @@ the last remaining column is refused loudly rather than left dangling."
        (let ((tn (string-downcase (stmt-update-table stmt)))
              (inner-ctes ctes))
          (dolist (c (asql.sql::stmt-update-ctes stmt))
-           (%ssi-collect-stmt-tables (asql.sql::cte-def-query c) reads nil inner-ctes)
-           (push (string-downcase (asql.sql::cte-def-name c)) inner-ctes))
+           (let ((cname (string-downcase (asql.sql::cte-def-name c))))
+             (%ssi-collect-stmt-tables (asql.sql::cte-def-query c) reads nil
+                                       (if (asql.sql::cte-def-recursive c)
+                                           (cons cname inner-ctes)
+                                           inner-ctes))
+             (push cname inner-ctes)))
          (when writes (setf (gethash tn writes) t))
          (when (or (stmt-update-where stmt)
                    (asql.sql::stmt-update-from stmt)
                    (asql.sql::stmt-update-returning stmt))
            (setf (gethash tn reads) t))
-         (dolist (f (asql.sql::stmt-update-from stmt))
-           (%ssi-collect-from-reads f reads inner-ctes))
+         (%ssi-collect-from-reads (asql.sql::stmt-update-from stmt) reads inner-ctes)
          (dolist (pair (stmt-update-sets stmt))
            (%ssi-collect-expr-reads (cdr pair) reads inner-ctes))
          (%ssi-collect-expr-reads (stmt-update-where stmt) reads inner-ctes)))
@@ -3528,8 +3537,12 @@ the last remaining column is refused loudly rather than left dangling."
        (let ((tn (string-downcase (stmt-delete-table stmt)))
              (inner-ctes ctes))
          (dolist (c (asql.sql::stmt-delete-ctes stmt))
-           (%ssi-collect-stmt-tables (asql.sql::cte-def-query c) reads nil inner-ctes)
-           (push (string-downcase (asql.sql::cte-def-name c)) inner-ctes))
+           (let ((cname (string-downcase (asql.sql::cte-def-name c))))
+             (%ssi-collect-stmt-tables (asql.sql::cte-def-query c) reads nil
+                                       (if (asql.sql::cte-def-recursive c)
+                                           (cons cname inner-ctes)
+                                           inner-ctes))
+             (push cname inner-ctes)))
          (when writes (setf (gethash tn writes) t))
          (when (or (stmt-delete-where stmt)
                    (asql.sql::stmt-delete-returning stmt))
@@ -3553,16 +3566,26 @@ the last remaining column is refused loudly rather than left dangling."
                  writes))))
   (values))
 
+(defun %ro-setting-on-p (val)
+  (and val
+       (or (string-equal val "on")
+           (string-equal val "true")
+           (string-equal val "1")
+           (string-equal val "yes"))))
+
 (defun exec-begin (db)
   (when (asql-db-tx-active db)
     (error 'sql-runtime-error :code "25001"
            :message "cannot start a transaction within a transaction"))
   (let* ((bmode *pending-tx-begin-mode*)
          (raw-iso (or (%begin-mode-isolation bmode)
+                      (setting-get db "transaction_isolation")
                       (setting-get db "default_transaction_isolation")
                       "read committed"))
          (iso (normalize-isolation-level raw-iso))
-         (ro (%begin-mode-read-only bmode)))
+         (ro (or (%begin-mode-read-only bmode)
+                 (and (%ro-setting-on-p (setting-get db "default_transaction_read_only"))
+                      :read-only))))
     ;; a pgwire session works on its own copy of the committed catalog from here
     ;; on, so nothing it writes is visible to another connection before COMMIT
     (detach-db-view db)
@@ -3579,6 +3602,7 @@ the last remaining column is refused loudly rather than left dangling."
       (setf (asql-db-query-only db) t)
       (setting-set db "transaction_read_only" "on"))
     (when (eq ro :read-write)
+      (setf (asql-db-query-only db) nil)
       (setting-set db "transaction_read_only" "off")))
   (begin-tx (asql-db-txm db))
   (make-exec-result :command-p t :tag "BEGIN"))
@@ -3609,16 +3633,23 @@ refused COMMIT publishes nothing at all."
         (progn
           ;; 1. deferred FOREIGN KEY obligations are discharged at COMMIT time
           (fk-deferred-commit db)
-          ;; 2. opt-in Serializable MVCC conflict validation (SQLSTATE 40001)
-          (when (asql-db-ssi-tx db)
-            (asql.wal:ssi-validate-and-commit (db-ssi-tracker db) (asql-db-ssi-tx db)))
-          ;; 3. merge the session's changes into the latest committed catalog
-          (when shared
-            (tx-replay-into-shared db shared)
+          ;; 2. merge the session's changes into the latest committed catalog
+          ;; (validate SSI *after* replay succeeds, rolling back shared snapshot
+          ;; if SSI aborts, so a replay failure never leaves a phantom SSI commit)
+          (let ((shared-snap (and shared (take-snapshot shared))))
+            (when shared
+              (tx-replay-into-shared db shared))
+            (when (asql-db-ssi-tx db)
+              (handler-case
+                  (asql.wal:ssi-validate-and-commit (db-ssi-tracker db) (asql-db-ssi-tx db))
+                (error (e)
+                  (when shared-snap
+                    (ignore-errors (restore-snapshot-in-place shared shared-snap)))
+                  (error e)))))
+          (when (and shared (asql-db-txm db))
             ;; the session's own transaction manager staged no pages: close it
-            (when (asql-db-txm db)
-              (commit-tx (asql-db-txm db))))
-          ;; 4. only once all succeeded: clear the transaction state and the
+            (commit-tx (asql-db-txm db)))
+          ;; 3. only once all succeeded: clear the transaction state and the
           ;; deferred-FK flags and rejoin the shared committed catalog
           (setf (asql-db-tx-active db) nil
                 (asql-db-tx-snapshot db) nil
@@ -3631,6 +3662,9 @@ refused COMMIT publishes nothing at all."
           (setting-set db "transaction_isolation"
                        (or (setting-get db "default_transaction_isolation")
                            "read committed"))
+          (setting-set db "transaction_read_only"
+                       (or (setting-get db "default_transaction_read_only")
+                           "off"))
           (when shared
             (attach-db-view db)))
       (error (e)
@@ -3667,6 +3701,9 @@ refused COMMIT publishes nothing at all."
   (setting-set db "transaction_isolation"
                (or (setting-get db "default_transaction_isolation")
                    "read committed"))
+  (setting-set db "transaction_read_only"
+               (or (setting-get db "default_transaction_read_only")
+                   "off"))
   ;; throw the private working copy away: the session sees committed rows again
   (attach-db-view db)
   (make-exec-result :command-p t :tag "ROLLBACK"))
@@ -4251,6 +4288,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
     (when (stmt-select-p stmt)
       (when (null file-backed)
         (let ((res (%exec-select-fast db stmt params)))
+          (when (asql-db-ssi-tx db)
+            (ssi-record-stmt db stmt))
           (when (asql-db-shared db)
             (tx-log-record db stmt params))
           (return-from exec-statement res)))
@@ -4288,6 +4327,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
            (let* ((*exec-update-pk-fast-hit* nil)
                   (fast-res (%try-exec-update-pk-fast-direct db stmt params)))
              (when fast-res
+               (when (asql-db-ssi-tx db)
+                 (ssi-record-stmt db stmt))
                (return-from exec-statement fast-res))))
           ((and (not tx-active)
                 (eq (asql-db-locking-mode db) :normal)
@@ -4374,7 +4415,12 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
     (let* ((read-only (stmt-read-only-p stmt)))
       (when (and (or (not read-only) (stmt-pragma-p stmt))
                  (asql-db-query-only db)
-                 (stmt-mutating-p stmt))
+                 (or (stmt-mutating-p stmt)
+                     (and (stmt-pragma-p stmt)
+                          (string-equal (asql.sql::stmt-pragma-name stmt) "query_only")
+                          (let ((v (asql.sql::stmt-pragma-value stmt)))
+                            (and v (not (%ro-setting-on-p
+                                         (if (stringp v) v (format nil "~A" v)))))))))
         (error 'sql-runtime-error :code "25006"
                :message "read-only transaction"))
       (let* ((autocommit (not (asql-db-tx-active db))))
@@ -4728,11 +4774,43 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
              (setting-set db "transaction_isolation" iso)
              (when (asql-db-tx-active db)
                (setf (asql-db-tx-isolation db) iso)
-               (when (and (string= iso "serializable")
-                          (null (asql-db-ssi-tx db)))
-                 (setf (asql-db-ssi-tx db)
-                       (asql.wal:ssi-begin-tx (db-ssi-tracker db))))))
-           (setting-reset db "transaction_isolation")))
+               (if (string= iso "serializable")
+                   (when (null (asql-db-ssi-tx db))
+                     (setf (asql-db-ssi-tx db)
+                           (asql.wal:ssi-begin-tx (db-ssi-tracker db))))
+                   (setf (asql-db-ssi-tx db) nil))))
+           (progn
+             (setting-set db "transaction_isolation"
+                          (or (setting-get db "default_transaction_isolation")
+                              "read committed"))
+             (when (asql-db-tx-active db)
+               (let ((iso (setting-get db "transaction_isolation")))
+                 (setf (asql-db-tx-isolation db) iso)
+                 (if (string= iso "serializable")
+                     (when (null (asql-db-ssi-tx db))
+                       (setf (asql-db-ssi-tx db)
+                             (asql.wal:ssi-begin-tx (db-ssi-tracker db))))
+                     (setf (asql-db-ssi-tx db) nil)))))))
+      ((string-equal name "default_transaction_read_only")
+       (if value
+           (let ((ro (if (%ro-setting-on-p value) "on" "off")))
+             (setting-set db "default_transaction_read_only" ro)
+             (unless (asql-db-tx-active db)
+               (setting-set db "transaction_read_only" ro)
+               (setf (asql-db-query-only db) (string= ro "on"))))
+           (progn
+             (setting-reset db "default_transaction_read_only")
+             (unless (asql-db-tx-active db)
+               (setting-reset db "transaction_read_only")
+               (setf (asql-db-query-only db) nil)))))
+      ((string-equal name "transaction_read_only")
+       (if value
+           (let ((ro (if (%ro-setting-on-p value) "on" "off")))
+             (setting-set db "transaction_read_only" ro)
+             (setf (asql-db-query-only db) (string= ro "on")))
+           (let ((ro (or (setting-get db "default_transaction_read_only") "off")))
+             (setting-set db "transaction_read_only" ro)
+             (setf (asql-db-query-only db) (string= ro "on")))))
       (value
        (setting-set db name value))
       (t
@@ -4742,9 +4820,37 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
 (defun exec-reset (db stmt)
   "RESET name / RESET ALL."
   (let ((name (asql.sql::stmt-reset-name stmt)))
-    (if (string-equal name "all")
-        (clrhash (db-settings db))
-        (setting-reset db name))
+    (cond
+      ((string-equal name "all")
+       (clrhash (db-settings db))
+       (unless (asql-db-tx-active db)
+         (setf (asql-db-query-only db) nil)))
+      ((string-equal name "default_transaction_isolation")
+       (setting-reset db "default_transaction_isolation")
+       (unless (asql-db-tx-active db)
+         (setting-reset db "transaction_isolation")))
+      ((string-equal name "transaction_isolation")
+       (let ((iso (or (setting-get db "default_transaction_isolation")
+                      "read committed")))
+         (setting-set db "transaction_isolation" iso)
+         (when (asql-db-tx-active db)
+           (setf (asql-db-tx-isolation db) iso)
+           (if (string= iso "serializable")
+               (when (null (asql-db-ssi-tx db))
+                 (setf (asql-db-ssi-tx db)
+                       (asql.wal:ssi-begin-tx (db-ssi-tracker db))))
+               (setf (asql-db-ssi-tx db) nil)))))
+      ((string-equal name "default_transaction_read_only")
+       (setting-reset db "default_transaction_read_only")
+       (unless (asql-db-tx-active db)
+         (setting-reset db "transaction_read_only")
+         (setf (asql-db-query-only db) nil)))
+      ((string-equal name "transaction_read_only")
+       (let ((ro (or (setting-get db "default_transaction_read_only") "off")))
+         (setting-set db "transaction_read_only" ro)
+         (setf (asql-db-query-only db) (string= ro "on"))))
+      (t
+       (setting-reset db name)))
     (make-exec-result :command-p t :tag "RESET")))
 
 (defun exec-show (db stmt)

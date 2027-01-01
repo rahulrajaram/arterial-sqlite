@@ -2840,6 +2840,8 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
     (multiple-value-bind (isolation read-only saw-modes) (parse-tx-modes)
       (unless saw-modes
         (syntax-err "expected transaction mode after SET TRANSACTION"))
+      (when (and isolation read-only)
+        (syntax-err "combining ISOLATION LEVEL and READ ONLY/WRITE in one SET TRANSACTION is not supported"))
       (return-from parse-set
         (if isolation
             (make-stmt-set :name "transaction_isolation" :value isolation)
