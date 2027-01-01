@@ -685,8 +685,11 @@ an empty or all-NULL frame = NULL)."
          (a1 (second argvecs))
          (cnt 0)
          (total +sql-null+)
-        (overflow nil)
-        (approx nil)
+         (overflow nil)
+         (approx nil)
+         (dec-ok (postgres-dialect-p))
+         (dec-m 0)
+         (dec-s 0)
          (best +sql-null+)
          (parts nil))
     (do ((q s (1+ q)))
@@ -726,6 +729,13 @@ an empty or all-NULL frame = NULL)."
              (let ((v (aref a0 ri)))
                (unless (sql-null-p v)
                  (let ((n (sql-to-number v)))
+                   (when dec-ok
+                     (multiple-value-bind (mn sn) (pg-number-decimal-parts n)
+                       (if mn
+                           (multiple-value-bind (nm ns)
+                               (pg-decimal-add-parts dec-m dec-s mn sn)
+                             (setq dec-m nm dec-s ns))
+                           (setq dec-ok nil))))
                    (cond
                      ((integerp n)
                       (cond
@@ -752,14 +762,24 @@ an empty or all-NULL frame = NULL)."
        (if (= cnt 0)
            +sql-null+
            (apply #'concatenate 'string (nreverse parts))))
-      ((string= nm "total") (if (= cnt 0) 0.0d0 (sql-to-float total)))
+      ((string= nm "total")
+       (cond ((= cnt 0) 0.0d0)
+             ((and dec-ok approx) (pg-decimal-parts-to-float dec-m dec-s))
+             (t (sql-to-float total))))
       ((string= nm "avg")
-       (if (= cnt 0) +sql-null+ (/ (sql-to-float total) (float cnt 1.0d0))))
+       (if (= cnt 0)
+           +sql-null+
+           (/ (if (and dec-ok approx)
+                  (pg-decimal-parts-to-float dec-m dec-s)
+                  (sql-to-float total))
+              (float cnt 1.0d0))))
       (t
        (when (and overflow (not approx))
          (error 'sql-runtime-error :code "22003"
                 :message "integer overflow"))
-       total))))
+       (if (and approx dec-ok (> cnt 0))
+           (pg-decimal-parts-to-float dec-m dec-s)
+           total)))))
 
 (defun window-lag-offset (node ecv i)
   "The non-negative integer offset of the LAG/LEAD call NODE at row I."

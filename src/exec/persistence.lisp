@@ -161,7 +161,8 @@
   row-pids
   row-slots
   row-lens
-  cell-idx)
+  cell-idx
+  (has-tombstones nil))
 
 (defvar *persist-heap-cache* (make-hash-table :test 'eq))
 (defvar *persist-stage-buf-pool* nil)
@@ -727,18 +728,178 @@ CELLS is a (table-name . row-cons) entry.  Returns an EQ hash table cell -> inde
         (incf i)))
     want))
 
+(defun %persist-try-dirty-delete-fast (db pager layout roots dirty-tables single-tname cell)
+  "O(1) fast path for a single-row DELETE tracked by %EXEC-DELETE-PK-FAST.
+Tombstones the row's heap slot in place (len=0), deletes its entry from each
+plain secondary B+tree index via BTREE-DELETE, and WAL-commits only the dirtied
+page(s) without rebuilding the heap, B+trees, or catalog.  Returns T when
+handled, NIL to fall back to the full incremental rebuild."
+  (when (or (not (consp cell))
+            (not (= (hash-table-count dirty-tables) 1))
+            (not (gethash single-tname dirty-tables)))
+    (return-from %persist-try-dirty-delete-fast nil))
+  (let* ((cat-root (asql.storage::pg-catalog-root pager))
+         (n-pages (asql.storage::pg-n-pages pager))
+         (free-head (asql.storage::pg-free-head pager))
+         (heap-tab (gethash pager *persist-heap-cache*))
+         (old (gethash single-tname layout))
+         (tbl (gethash single-tname (asql-db-tables db)))
+         (snap (and heap-tab (gethash single-tname heap-tab))))
+    (unless (and old tbl snap
+                 (let ((rows (asql-table-rows tbl)))
+                   (and rows
+                        (eq (hs-pager snap) pager)
+                        (or (eq (hs-rows-head snap) rows)
+                            (eq (cdr cell) rows))
+                        (equal (hs-layout snap) old)
+                        (eql (hs-catalog-root snap) cat-root)
+                        (eql (hs-n-pages snap) n-pages)
+                        (eql (hs-free-head snap) free-head))))
+      (return-from %persist-try-dirty-delete-fast nil))
+    ;; Preflight all indexes on SINGLE-TNAME: must be persisted plain indexes.
+    (let ((idx-info-list nil)
+          (ih (asql-db-indexes db)))
+      (when (and ih (> (hash-table-count ih) 0))
+        (maphash (lambda (iname ix)
+                   (when (string= (asql-index-table ix) single-tname)
+                     (let ((root (gethash iname roots)))
+                       (when (or (null root)
+                                 (asql-index-key-exprs ix)
+                                 (asql-index-predicate ix))
+                         (return-from %persist-try-dirty-delete-fast nil))
+                       (let ((positions (index-positions ix tbl)))
+                         (when (or (null positions) (member nil positions))
+                           (return-from %persist-try-dirty-delete-fast nil))
+                         (push (list ix positions root) idx-info-list)))))
+                 ih))
+      (let* ((rows (asql-table-rows tbl))
+             (cnt (hs-count snap))
+             (rvecs (hs-row-vecs snap))
+             (rlens (hs-row-lens snap))
+             (rpids (hs-row-pids snap))
+             (rslots (hs-row-slots snap))
+             (old-row (car cell))
+             (cell-idx-raw (hs-cell-idx snap))
+             (built-cell-idx nil)
+             (del-idx nil))
+        (cond
+          ((hash-table-p cell-idx-raw)
+           (setq del-idx (gethash cell cell-idx-raw)))
+          ((hs-has-tombstones snap)
+           (return-from %persist-try-dirty-delete-fast nil))
+          (t
+           ;; First delete on this snap: locate OLD-ROW in rvecs and build
+           ;; cell-idx for all remaining live rows so subsequent ops are O(1).
+           (dotimes (i cnt)
+             (when (eq (aref rvecs i) old-row)
+               (setq del-idx i)
+               (return)))
+           (unless del-idx
+             (return-from %persist-try-dirty-delete-fast nil))
+           (let ((ht (make-hash-table :test 'eq :size (max 16 cnt)))
+                 (i 0))
+             (do ((node rows (cdr node)))
+                 ((null node))
+               (when (= i del-idx) (incf i))
+               (when (>= i cnt)
+                 (return-from %persist-try-dirty-delete-fast nil))
+               (setf (gethash node ht) i)
+               (incf i))
+             (when (= i del-idx) (incf i))
+             (unless (= i cnt)
+               (return-from %persist-try-dirty-delete-fast nil))
+             (setq built-cell-idx ht))))
+        (unless (and del-idx (>= del-idx 0) (< del-idx cnt)
+                     (> (aref rlens del-idx) 0)
+                     (eq (aref rvecs del-idx) old-row))
+          (return-from %persist-try-dirty-delete-fast nil))
+        (let* ((pid (aref rpids del-idx))
+               (slot (aref rslots del-idx))
+               (rowid (+ (* pid 65536) slot))
+               (tm (asql-db-txm db))
+               (wal (asql-db-wal db))
+               (ok nil)
+               (recyclable nil))
+          (unwind-protect
+               (progn
+                 ;; 1. Tombstone the heap slot (len = 0).
+                 (let ((f (asql.storage::pager-pin-frame pager pid)))
+                   (unwind-protect
+                        (let ((buf (asql.storage::bframe-data f)))
+                          (when (zerop (asql.storage::page-slot-length buf slot))
+                            (error "in-place heap delete slot already dead"))
+                          (asql.storage::page-set-slot buf slot 0 0)
+                          (setf (asql.storage::bframe-dirty f) t))
+                     (asql.storage::pager-unpin-frame pager f)))
+                 ;; 2. Delete entry from each plain secondary B+tree index.
+                 (dolist (info idx-info-list)
+                   (let* ((positions (second info))
+                          (root (third info))
+                          (klen (length positions))
+                          (key (make-array klen))
+                          (ki 0))
+                     (dolist (p positions)
+                       (setf (aref key ki) (aref old-row p))
+                       (incf ki))
+                     (asql.storage::btree-delete pager root key rowid)))
+                 ;; 3. Update heap snapshot metadata & tombstones.
+                 (when built-cell-idx
+                   (setf (hs-cell-idx snap) built-cell-idx))
+                 (when (hash-table-p (hs-cell-idx snap))
+                   (remhash cell (hs-cell-idx snap)))
+                 (setf (aref rvecs del-idx) nil
+                       (aref rlens del-idx) 0
+                       (hs-has-tombstones snap) t
+                       (hs-rows-head snap) rows)
+                 ;; 4. Stage only dirty frames (heap page + touched index leaves) & WAL-commit.
+                 (let ((frames (asql.storage::pg-frames pager)))
+                   (dotimes (fi (length frames))
+                     (let ((df (aref frames fi)))
+                       (when (and df (asql.storage::bframe-page-id df)
+                                  (asql.storage::bframe-dirty df))
+                         (let ((rec (%fast-stage-frame pager df)))
+                           (when rec (push rec recyclable)))))))
+                 (commit-tx tm)
+                 (when (null wal)
+                   (asql.storage::pager-fsync-file pager))
+                 (when recyclable
+                   (let ((ctab (asql.storage::pg-committed-staging pager)))
+                     (dolist (rec recyclable)
+                       (let ((rpid (car rec))
+                             (old-buf (cdr rec)))
+                         (when (or (null ctab)
+                                   (not (eq old-buf (gethash rpid ctab))))
+                           (%push-stage-buf old-buf))))))
+                 (setf (asql-db-persist-valid db) t)
+                 (db-clear-dirty db)
+                 (setq ok t))
+            (unless ok
+              (%clear-heap-snaps pager)))
+          ok)))))
+
 (defun %persist-try-dirty-rows-fast (db pager layout roots dirty-tables dirty-indexes)
-  "O(K) fast path for in-place UPDATE commits tracked by %EXEC-UPDATE-PK-FAST.
+  "O(K) fast path for in-place UPDATE/DELETE commits tracked by
+%EXEC-UPDATE-PK-FAST and %EXEC-DELETE-PK-FAST.
 Avoids calling SORTED-HASH-KEYS and walking every row of a dirty table when
-dirty-rows holds the exact mutated (table-name . row-cons) pairs and no secondary
-indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
-  (declare (ignore roots))
+dirty-rows holds the exact mutated (table-name . row-cons) pairs and no affected
+secondary index needs rebuilding.  Returns T when handled, NIL to fall back."
   (let ((dirty-rows (asql-db-dirty-rows db)))
     (when (or (not (consp dirty-rows))
               (asql.storage::pg-meta-dirty pager)
-              (> (hash-table-count dirty-indexes) 0)
-              (> (hash-table-count (asql-db-indexes db)) 0))
+              (> (hash-table-count dirty-indexes) 0))
       (return-from %persist-try-dirty-rows-fast nil))
+    ;; Single-row DELETE fast path.
+    (when (and (null (cdr dirty-rows))
+               (consp (cdar dirty-rows))
+               (eq (cadar dirty-rows) :delete))
+      (return-from %persist-try-dirty-rows-fast
+        (%persist-try-dirty-delete-fast db pager layout roots dirty-tables
+                                        (caar dirty-rows) (cddar dirty-rows))))
+    ;; Multi-row / mixed DELETE falls back safely to full rebuild.
+    (dolist (entry dirty-rows)
+      (when (and (consp (cdr entry))
+                 (eq (cadr entry) :delete))
+        (return-from %persist-try-dirty-rows-fast nil)))
     (let ((dt-count (hash-table-count dirty-tables)))
       (when (zerop dt-count)
         (return-from %persist-try-dirty-rows-fast nil))
@@ -771,7 +932,22 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                                   (eql (hs-n-pages snap) n-pages)
                                   (eql (hs-free-head snap) free-head))))
                 (return-from %persist-try-dirty-rows-fast nil))
-              (let* ((cnt (hs-count snap))
+              ;; Collect column positions of any persisted plain indexes on SINGLE-TNAME.
+              (let ((idx-pos-list nil)
+                    (ih (asql-db-indexes db)))
+                (when (and ih (> (hash-table-count ih) 0))
+                  (maphash (lambda (iname ix)
+                             (when (string= (asql-index-table ix) single-tname)
+                               (when (or (null (gethash iname roots))
+                                         (asql-index-key-exprs ix)
+                                         (asql-index-predicate ix))
+                                 (return-from %persist-try-dirty-rows-fast nil))
+                               (let ((positions (index-positions ix tbl)))
+                                 (when (or (null positions) (member nil positions))
+                                   (return-from %persist-try-dirty-rows-fast nil))
+                                 (push positions idx-pos-list))))
+                           ih))
+                (let* ((cnt (hs-count snap))
                      (rvecs (hs-row-vecs snap))
                      (rlens (hs-row-lens snap))
                      (rpids (hs-row-pids snap))
@@ -800,6 +976,9 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                           (old-r (aref rvecs idx)))
                       (when (eq new-row old-r)
                         (return-from %persist-try-dirty-rows-fast nil))
+                      (dolist (positions idx-pos-list)
+                        (unless (%index-columns-unchanged-p positions old-r new-row)
+                          (return-from %persist-try-dirty-rows-fast nil)))
                       (let ((new-len (%fast-row-encoded-length new-row)))
                         (when (> new-len (aref rlens idx))
                           (return-from %persist-try-dirty-rows-fast nil))
@@ -899,6 +1078,9 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                     (let ((r (car cell))
                           (old-r (aref rvecs idx)))
                       (unless (eq r old-r)
+                        (dolist (positions idx-pos-list)
+                          (unless (%index-columns-unchanged-p positions old-r r)
+                            (return-from %persist-try-dirty-rows-fast nil)))
                         (let ((nlen (%fast-row-encoded-length r))
                               (old-len (aref rlens idx)))
                           (when (> nlen old-len)
@@ -1004,8 +1186,10 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                          (setq ok t))
                     (unless ok
                       (%clear-heap-snaps pager)))
-                  (return-from %persist-try-dirty-rows-fast ok))))))
-          ;; Multi-table fallback path.
+                  (return-from %persist-try-dirty-rows-fast ok)))))))
+          ;; Multi-table fallback path (only when no secondary indexes exist).
+          (when (> (hash-table-count (asql-db-indexes db)) 0)
+            (return-from %persist-try-dirty-rows-fast nil))
           (let ((patches nil)
                 (first-tname nil)
                 (covered-tables nil)
@@ -1147,6 +1331,7 @@ to the full incremental rebuild."
                          rows
                          (eq (hs-pager snap) pager)
                          (eq (hs-rows-head snap) rows)
+                         (not (hs-has-tombstones snap))
                          (equal (hs-layout snap) old)
                          (eql (hs-catalog-root snap) cat-root)
                          (eql (hs-n-pages snap) n-pages)

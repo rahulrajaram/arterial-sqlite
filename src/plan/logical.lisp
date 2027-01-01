@@ -48,6 +48,7 @@
     "geopoly_group_bbox"
     "string_agg" "json_group_array" "json_group_object"
     "jsonb_group_array" "jsonb_group_object"
+    "bool_and" "every" "bool_or"
     "median" "percentile" "percentile_cont" "percentile_disc"))
 
 (defun aggregate-name-p (name)
