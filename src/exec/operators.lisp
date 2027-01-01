@@ -148,6 +148,7 @@ holds COALESCE(left.c, right.c) as SQLite requires."
 
 (defparameter *aggregate-names*
   '("count" "sum" "avg" "total" "min" "max" "group_concat"
+    "bool_and" "every" "bool_or"
     "geopoly_group_bbox"
     "string_agg" "json_group_array" "json_group_object"
     "jsonb_group_array" "jsonb_group_object"
@@ -167,6 +168,7 @@ over the window frame, never by the GROUP BY aggregation)."
                ((string= nm "group_concat")
                 (or (= nargs 1) (= nargs 2)))
                ((member nm '("min" "max") :test #'string=) (= nargs 1))
+               ((member nm '("bool_and" "every" "bool_or") :test #'string=) (= nargs 1))
                ((and (string= nm "geopoly_group_bbox")
                      (fboundp 'geopoly-agg-group-bbox))
                 (= nargs 1))
@@ -327,6 +329,31 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
                    (let ((c (sql-value-compare v best coll)))
                      (when (if ismin (< c 0) (> c 0)) (setq best v)))))))
          best))
+      ((member nm '("bool_and" "every" "bool_or") :test #'string=)
+       (let ((arg (first (func-expr-args node)))
+             (coll (and distinct (expr-collation-name (first (func-expr-args node)) db groups)))
+             (is-or (string= nm "bool_or"))
+             (saw-non-null nil)
+             (acc nil)
+             (seen (make-hash-table :test 'equal)))
+         (dolist (r rows)
+           (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                                 :db db :params params))
+                  (v (eval-expr arg ec)))
+             (unless (sql-null-p v)
+               (let ((k (if distinct (sql-collate-key v coll) nil)))
+                 (when (or (not distinct) (not (nth-value 1 (gethash k seen))))
+                   (when distinct (setf (gethash k seen) t))
+                   (let ((tv (sql-truthy-p v)))
+                     (cond
+                       ((not saw-non-null)
+                        (setq saw-non-null t
+                              acc tv))
+                       (is-or (setq acc (or acc tv)))
+                       (t (setq acc (and acc tv))))))))))
+         (cond ((not saw-non-null) +sql-null+)
+               ((postgres-dialect-p) (if acc "t" "f"))
+               (t (if acc 1 0)))))
       ((and (string= nm "geopoly_group_bbox")
             (fboundp 'geopoly-agg-group-bbox))
        (let ((arg (first (func-expr-args node)))
@@ -400,6 +427,17 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
 
 (defun require-min-args (name args n)
   (when (< (length args) n) (wrong-arg-count name)))
+
+(defun pg-maybe-int (r)
+  "In PostgreSQL dialect, return an exact integer when finite float R has no
+fractional part and fits in exact IEEE-754 integer range; otherwise return R."
+  (if (and (postgres-dialect-p)
+           (floatp r)
+           (finite-double-p r)
+           (<= (abs r) 9007199254740992.0d0))
+      (let ((tr (truncate r)))
+        (if (= r (float tr 1.0d0)) tr r))
+      r))
 
 (defun finite-double-p (x)
   "True when X is a float that is neither NaN nor an infinity."
@@ -548,7 +586,7 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
                            :message "integer overflow"))
                    ((integerp n) (abs n))
                    (t (abs (sql-to-float n))))))))
-    ((string= name "length")
+    ((member name '("length" "char_length" "character_length") :test #'string=)
      (let ((v (first args)))
        (cond ((sql-null-p v) +sql-null+)
              ((sql-blob-p v) (length v))
@@ -597,9 +635,13 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
        (if (sql-null-p v)
            +sql-null+
            (let* ((x (sql-to-float v))
-                  (n (if (second args) (sql-to-integer (second args)) 0))
-                  (scale (expt 10.0d0 n)))
-             (/ (float (round (* x scale)) 1.0d0) scale)))))
+                  (has-scale (not (null (second args))))
+                  (n (if has-scale (sql-to-integer (second args)) 0))
+                  (scale (expt 10.0d0 n))
+                  (r (/ (float (round (* x scale)) 1.0d0) scale)))
+             (if (or (not has-scale) (<= n 0))
+                 (pg-maybe-int r)
+                 r)))))
     ((string= name "version")
      ;; PostgreSQL-style server version banner (names arterial-sql).
      (concatenate 'string
@@ -865,7 +907,7 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
          ((< num 0) +sql-null+)
          (t (handler-case
                 (let ((r (sqrt (float num 1.0d0))))
-                  (if (finite-double-p r) r +sql-null+))
+                  (if (finite-double-p r) (pg-maybe-int r) +sql-null+))
               (error () +sql-null+))))))
     ((member name '("floor" "ceil" "ceiling") :test #'string=)
      (require-exact-args name args 1)
@@ -878,7 +920,7 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
                                     (floor (float num 1.0d0))
                                     (ceiling (float num 1.0d0)))
                                 1.0d0)))
-                  (if (finite-double-p r) r +sql-null+))
+                  (if (finite-double-p r) (pg-maybe-int r) +sql-null+))
               (error () +sql-null+))))))
     ((string= name "sign")
      (require-exact-args name args 1)
@@ -893,7 +935,14 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
            (b (math-coerced-number (second args))))
        (cond
          ((or (null a) (null b)) +sql-null+)
-         ((= b 0) +sql-null+)
+         ((= b 0)
+          (if (postgres-dialect-p)
+              (error 'sql-runtime-error :code "22012" :message "division by zero")
+              +sql-null+))
+         ((postgres-dialect-p)
+          (if (and (integerp a) (integerp b))
+              (sql-int64-or-real (rem a b))
+              (pg-exact-float-mod a b)))
          (t (handler-case
                 (let ((r (rem (float a 1.0d0) (float b 1.0d0))))
                   (if (finite-double-p r) r +sql-null+))
