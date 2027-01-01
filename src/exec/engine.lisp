@@ -1953,6 +1953,28 @@ alist of (EXPRESSION . OUTPUT-NAME)."
                   (push (cons (make-col-expr :table alias :name cn) cn) out))))
             (push (cons e (or nm (if (col-expr-p e) (col-expr-name e) "expr"))) out))))))
 
+(defun %returning-plan-groups (items groups)
+  "Expand RETURNING ITEMS against GROUPS ((alias . cnamev) ...).
+Returns an alist of (EXPRESSION . OUTPUT-NAME)."
+  (let ((out nil))
+    (dolist (it items (nreverse out))
+      (let ((e (select-item-expr it))
+            (nm (select-item-alias it)))
+        (if (star-expr-p e)
+            (let ((tbl (star-expr-table e))
+                  (matched nil))
+              (dolist (g groups)
+                (when (or (null tbl) (string= tbl (car g)))
+                  (setq matched t)
+                  (let ((cnv (cdr g)))
+                    (dotimes (i (length cnv))
+                      (let ((cn (aref cnv i)))
+                        (push (cons (make-col-expr :table (car g) :name cn) cn) out))))))
+              (unless matched
+                (error 'sql-runtime-error :code "42P01"
+                       :message (format nil "no such table: ~A" tbl))))
+            (push (cons e (or nm (if (col-expr-p e) (col-expr-name e) "expr"))) out))))))
+
 (defun returning-eval (plan alias cnames row db params)
   "Evaluate a RETURNING PLAN against one post-statement ROW; list of values."
   (let ((ec (make-ectx :frame (row->frame (list (cons alias cnames)) row)
@@ -2831,6 +2853,9 @@ Callable from EXEC-INSERT when target is a view."
 
 (defun exec-delete-view-instead-of (db stmt params view)
   "Handle DELETE on VIEW via INSTEAD OF DELETE triggers."
+  (when (asql.sql::stmt-delete-using stmt)
+    (error 'sql-unsupported-error
+           :message "DELETE ... USING on a view is not supported"))
   (let ((vname (asql-view-name view))
         (tname (stmt-delete-table stmt)))
     (unless (%instead-of-triggers-ready-p db vname :delete)
@@ -3526,6 +3551,22 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
         (return-from exec-update (exec-update-view-instead-of db stmt params target)))
       (let* ((tbl target)
              (alias (or (stmt-update-alias stmt) tname)))
+        (when (and (db-isolated-p db)
+                   (asql-db-tx-active db)
+                   (not (table-temp-p db tbl)))
+          (multiple-value-bind (cte-hit cte-names)
+              (%ctes-touch-temp-p db (stmt-update-ctes stmt))
+            (when (or cte-hit
+                      (and (stmt-update-from stmt)
+                           (%from-touches-temp-p db (stmt-update-from stmt) cte-names))
+                      (some (lambda (pair)
+                              (and (not (eq (cdr pair) :default))
+                                   (%expr-touches-temp-p db (cdr pair) cte-names)))
+                            (stmt-update-sets stmt))
+                      (and (stmt-update-where stmt)
+                           (%expr-touches-temp-p db (stmt-update-where stmt) cte-names)))
+              (error 'sql-runtime-error :code "0A000"
+                     :message "cannot execute UPDATE referencing a temporary table against a permanent table in an isolated transaction"))))
         (let ((fast-res (%exec-update-pk-fast db stmt params tname tbl alias)))
           (when fast-res
             (return-from exec-update fast-res)))
@@ -3770,8 +3811,9 @@ Returns *DELETE-0-1-RESULT* or *DELETE-0-0-RESULT* on success, or NIL to fall
 through to general EXEC-DELETE with zero mutation."
   (let ((returning (stmt-delete-returning stmt))
         (ctes (stmt-delete-ctes stmt))
+        (using (asql.sql::stmt-delete-using stmt))
         (where (stmt-delete-where stmt)))
-    (when (or returning ctes (null where))
+    (when (or returning ctes using (null where))
       (return-from %exec-delete-pk-fast nil)))
   (when (or (%sql-name-has-dot-p tname)
             (asql-db-deferred-fk-pending db)
@@ -3925,6 +3967,7 @@ through to general EXEC-DELETE with zero mutation."
 Returns the exec-result and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with
 zero mutation."
   (when (and (null (stmt-delete-ctes stmt))
+             (null (asql.sql::stmt-delete-using stmt))
              (null (stmt-delete-returning stmt))
              (null (asql-db-deferred-fk-pending db))
              (let ((att (asql-db-attached db)))
@@ -3946,34 +3989,53 @@ zero mutation."
                   (setf (asql-db-last-changes db) 0)))
             res))))))
 
-(defun %check-delete-hidden-table-ref (tname raw-alias where returning)
+(defun %collect-from-clause-aliases (from)
+  "Return a list of exposed relation/alias names in FROM-clause AST node FROM."
+  (cond
+    ((null from) nil)
+    ((consp from) (mapcan #'%collect-from-clause-aliases from))
+    ((asql.sql::table-ref-p from)
+     (list (or (asql.sql::table-ref-alias from)
+               (asql.sql::table-ref-name from))))
+    ((asql.sql::subquery-ref-p from)
+     (when (asql.sql::subquery-ref-alias from)
+       (list (asql.sql::subquery-ref-alias from))))
+    ((asql.sql::join-ref-p from)
+     (nconc (%collect-from-clause-aliases (asql.sql::join-ref-left from))
+            (%collect-from-clause-aliases (asql.sql::join-ref-right from))))
+    (t nil)))
+
+(defun %check-delete-hidden-table-ref (tname raw-alias where returning &optional using)
   "In PostgreSQL dialect, when DELETE declares an alias that hides the base
 table name, reject references to the hidden table name in WHERE or RETURNING
-(outside subqueries) with SQLSTATE 42P01.  Uses case-sensitive STRING= so
-quoted aliases like AS \"T\" stay distinct from unquoted t."
+(outside subqueries) with SQLSTATE 42P01, unless USING exposes that name.
+Uses case-sensitive STRING= so quoted aliases like AS \"T\" stay distinct from unquoted t."
   (when (and (postgres-dialect-p) raw-alias)
     (multiple-value-bind (schema base) (db-schema-qualifier tname)
       (declare (ignore schema))
-      (unless (string= raw-alias base)
-        (flet ((check-table-ref (tbl-ref)
-                 (when (and tbl-ref
-                            (or (string= tbl-ref base)
-                                (string= tbl-ref tname)))
-                   (error 'sql-runtime-error :code "42P01"
-                          :message (format nil "invalid reference to FROM-clause entry for table \"~A\""
-                                           base)))))
-          (flet ((check-expr (expr)
-                   (when expr
-                     (walk-expr (lambda (e)
-                                  (cond
-                                    ((col-expr-p e)
-                                     (check-table-ref (col-expr-table e)))
-                                    ((star-expr-p e)
-                                     (check-table-ref (star-expr-table e)))))
-                                expr))))
-            (check-expr where)
-            (dolist (it returning)
-              (check-expr (select-item-expr it)))))))))
+      (let ((using-names (when using (%collect-from-clause-aliases using))))
+        (unless (or (string= raw-alias base)
+                    (member base using-names :test #'string=)
+                    (member tname using-names :test #'string=))
+          (flet ((check-table-ref (tbl-ref)
+                   (when (and tbl-ref
+                              (or (string= tbl-ref base)
+                                  (string= tbl-ref tname)))
+                     (error 'sql-runtime-error :code "42P01"
+                            :message (format nil "invalid reference to FROM-clause entry for table \"~A\""
+                                             base)))))
+            (flet ((check-expr (expr)
+                     (when expr
+                       (walk-expr (lambda (e)
+                                    (cond
+                                      ((col-expr-p e)
+                                       (check-table-ref (col-expr-table e)))
+                                      ((star-expr-p e)
+                                       (check-table-ref (star-expr-table e)))))
+                                  expr))))
+              (check-expr where)
+              (dolist (it returning)
+                (check-expr (select-item-expr it))))))))))
 
 (defun exec-delete (db stmt params)
   (when (stmt-delete-where stmt)
@@ -3981,66 +4043,114 @@ quoted aliases like AS \"T\" stay distinct from unquoted t."
   (when (stmt-delete-returning stmt)
     (dolist (it (stmt-delete-returning stmt))
       (window-check-misuse (select-item-expr it) "RETURNING")))
-  (let ((tname (stmt-delete-table stmt)))
+  (let ((tname (stmt-delete-table stmt))
+        (using (asql.sql::stmt-delete-using stmt)))
     (multiple-value-bind (kind target) (%lookup-dml-target db tname)
       (%check-delete-hidden-table-ref tname (stmt-delete-alias stmt)
                                       (stmt-delete-where stmt)
-                                      (stmt-delete-returning stmt))
+                                      (stmt-delete-returning stmt)
+                                      using)
       (when (eq kind :view)
         (return-from exec-delete (exec-delete-view-instead-of db stmt params target)))
       (let* ((tbl target)
              (alias (or (stmt-delete-alias stmt) tname)))
+        (when (and (db-isolated-p db)
+                   (asql-db-tx-active db)
+                   (not (table-temp-p db tbl)))
+          (multiple-value-bind (cte-hit cte-names)
+              (%ctes-touch-temp-p db (stmt-delete-ctes stmt))
+            (when (or cte-hit
+                      (and using (%from-touches-temp-p db using cte-names))
+                      (and (stmt-delete-where stmt)
+                           (%expr-touches-temp-p db (stmt-delete-where stmt) cte-names)))
+              (error 'sql-runtime-error :code "0A000"
+                     :message "cannot execute DELETE referencing a temporary table against a permanent table in an isolated transaction"))))
         (let ((fast-res (%exec-delete-pk-fast db stmt params tname tbl alias)))
           (when fast-res
             (return-from exec-delete fast-res)))
         (let* ((cnamev (table-col-name-vec tbl))
                (groups (list (cons alias cnamev)))
-             (where (stmt-delete-where stmt))
-             (returning (stmt-delete-returning stmt))
-             (rplan (when returning (returning-plan returning alias cnamev)))
-             (new-rows nil)
-             (gone nil)
-             (count 0))
-        (when returning
-          (validate-returning-subqueries returning alias cnamev db))
-        (when (trigger-fire-enabled-p db (asql-table-name tbl) :delete)
-          (db-mark-dirty-structural db t)
-          (return-from exec-delete (exec-delete-triggered db stmt params)))
-        (dolist (r (asql-table-rows tbl))
-          (let* ((frame (row->frame groups r))
-                 (ec (make-ectx :frame frame :outers nil :db db :params params)))
-            (if (or (null where) (sql-truthy-p (eval-expr where ec)))
-                (progn (incf count) (push r gone))
-                (push r new-rows))))
-        (setq new-rows (nreverse new-rows)
-              gone (nreverse gone))
-        ;; a child row still pointing at a deleted parent key refuses the DELETE,
-        ;; unless the foreign key cascades, nulls, or defaults the child column
-        (when (> count 0)
-          (let ((snap (and (asql-db-foreign-keys db) (snapshot-all-table-rows db)))
-                (old (asql-table-rows tbl))
-                (sorted (sort-without-rowid-row-list tbl new-rows)))
-            (setf (asql-table-rows tbl) sorted)
-            (clear-table-row-caches tbl)
-            (handler-case (fk-enforce-parent-change db tname old new-rows params :delete nil tbl)
-              (error (e) (when snap (restore-table-rows-snapshot snap)) (error e)))
-            (sort-without-rowid-rows tbl)))
-        (when (zerop count)
-          (setf (asql-table-rows tbl) (sort-without-rowid-row-list tbl new-rows)))
-        (when (null (asql-table-rows tbl))
-          (setf (asql-table-max-rowid tbl) 0))
-        (clear-table-row-caches tbl)
-        (when (> count 0)
-          (db-mark-dirty-structural db t)
-          (db-mark-table-dirty db tname))
-        (if rplan
-            (make-exec-result :columns (mapcar #'cdr rplan)
-                              :rows (mapcar (lambda (r)
-                                              (returning-eval rplan alias cnamev r
-                                                              db params))
-                                            gone)
-                              :command-p t :tag (format nil "DELETE ~D" count))
-            (make-exec-result :command-p t :tag (format nil "DELETE ~D" count))))))))
+               (where (stmt-delete-where stmt))
+               (returning (stmt-delete-returning stmt))
+               (rplan nil)
+               (new-rows nil)
+               (gone nil)
+               (ret-rows nil)
+               (count 0))
+          (when (trigger-fire-enabled-p db (asql-table-name tbl) :delete)
+            (when using
+              (error 'sql-unsupported-error
+                     :message "DELETE ... USING on a table with DELETE triggers is not supported"))
+            (db-mark-dirty-structural db t)
+            (return-from exec-delete (exec-delete-triggered db stmt params)))
+          (if using
+              ;; DELETE ... USING: nested loop matching UPDATE ... FROM; each
+              ;; target row is deleted at most once (first matching USING row).
+              (let* ((src (build-from using db params nil))
+                     (fgroups (rsource-groups src))
+                     (frows (rsource-rows src))
+                     (allgroups (append groups fgroups)))
+                (when returning
+                  (validate-returning-subqueries returning alias cnamev db fgroups)
+                  (setq rplan (%returning-plan-groups returning allgroups)))
+                (dolist (r (asql-table-rows tbl))
+                  (let ((match nil))
+                    (dolist (fr frows)
+                      (unless match
+                        (let ((ec (make-ectx :frame (row->frame allgroups (concat-rows r fr))
+                                             :outers nil :db db :params params)))
+                          (when (or (null where) (sql-truthy-p (eval-expr where ec)))
+                            (setq match ec)))))
+                    (if match
+                        (progn
+                          (incf count)
+                          (push r gone)
+                          (when rplan
+                            (push (mapcar (lambda (p) (eval-expr (car p) match)) rplan)
+                                  ret-rows)))
+                        (push r new-rows))))
+                (setq ret-rows (nreverse ret-rows)))
+              (progn
+                (when returning
+                  (setq rplan (returning-plan returning alias cnamev))
+                  (validate-returning-subqueries returning alias cnamev db))
+                (dolist (r (asql-table-rows tbl))
+                  (let* ((frame (row->frame groups r))
+                         (ec (make-ectx :frame frame :outers nil :db db :params params)))
+                    (if (or (null where) (sql-truthy-p (eval-expr where ec)))
+                        (progn (incf count) (push r gone))
+                        (push r new-rows))))))
+          (setq new-rows (nreverse new-rows)
+                gone (nreverse gone))
+          ;; a child row still pointing at a deleted parent key refuses the DELETE,
+          ;; unless the foreign key cascades, nulls, or defaults the child column
+          (when (> count 0)
+            (let ((snap (and (asql-db-foreign-keys db) (snapshot-all-table-rows db)))
+                  (old (asql-table-rows tbl))
+                  (sorted (sort-without-rowid-row-list tbl new-rows)))
+              (setf (asql-table-rows tbl) sorted)
+              (clear-table-row-caches tbl)
+              (handler-case (fk-enforce-parent-change db tname old new-rows params :delete nil tbl)
+                (error (e) (when snap (restore-table-rows-snapshot snap)) (error e)))
+              (sort-without-rowid-rows tbl)))
+          (when (zerop count)
+            (setf (asql-table-rows tbl) (sort-without-rowid-row-list tbl new-rows)))
+          (when (null (asql-table-rows tbl))
+            (setf (asql-table-max-rowid tbl) 0))
+          (clear-table-row-caches tbl)
+          (when (> count 0)
+            (db-mark-dirty-structural db t)
+            (db-mark-table-dirty db tname))
+          (if rplan
+              (make-exec-result :columns (mapcar #'cdr rplan)
+                                :rows (if using
+                                          ret-rows
+                                          (mapcar (lambda (r)
+                                                    (returning-eval rplan alias cnamev r
+                                                                    db params))
+                                                  gone))
+                                :command-p t :tag (format nil "DELETE ~D" count))
+              (make-exec-result :command-p t :tag (format nil "DELETE ~D" count))))))))
 
 (defun fk-value-keys (rows colidx)
   "Hash of the value keys held by ROWS' column COLIDX (NULLs skipped)."
@@ -4766,8 +4876,10 @@ the last remaining column is refused loudly rather than left dangling."
              (push cname inner-ctes)))
          (when writes (setf (gethash tn writes) t))
          (when (or (stmt-delete-where stmt)
+                   (asql.sql::stmt-delete-using stmt)
                    (asql.sql::stmt-delete-returning stmt))
            (setf (gethash tn reads) t))
+         (%ssi-collect-from-reads (asql.sql::stmt-delete-using stmt) reads inner-ctes)
          (%ssi-collect-expr-reads (stmt-delete-where stmt) reads inner-ctes))))))
 
 (defun ssi-record-stmt (db stmt)
@@ -4890,7 +5002,8 @@ refused COMMIT publishes nothing at all."
                      (params (second entry))
                      (serials (third entry))
                      (*tx-serial-replay* (when serials (cons :replay (copy-list serials)))))
-                (exec-statement-1 shared stmt params)))
+                (unless (stmt-declares-temp-p stmt)
+                  (exec-statement-1 shared stmt params))))
           (error (e)
             (ignore-errors (restore-snapshot-in-place shared snap))
             (error e))))))
@@ -6088,6 +6201,13 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                           (*tx-serial-allocs* (when *tx-serial-db* (cons :capture nil)))
                           (*pending-tx-begin-mode* (when (stmt-begin-p stmt)
                                                      (asql.sql::stmt-begin-mode stmt)))
+                          ;; Capture temp targeting before execution so DROP/RENAME of
+                          ;; session-local TEMP objects stays excluded from txlog even
+                          ;; after the object has been removed or renamed.
+                          (pre-temp (and (db-isolated-p db)
+                                         (asql-db-tx-active db)
+                                         (tx-replayable-p stmt)
+                                         (stmt-touches-temp-p db stmt)))
                           (res (or (and (stmt-update-p stmt)
                                         (%try-exec-update-pk-fast-direct db stmt params))
                                    (and (stmt-delete-p stmt)
@@ -6105,7 +6225,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                            (db-mark-dirty-structural db t)))
                      ;; inside an isolated session transaction, remember the change so COMMIT
                      ;; can merge it into the latest committed catalog
-                     (tx-log-record db stmt params)
+                     (unless pre-temp
+                       (tx-log-record db stmt params))
                      (when (and (or autocommit is-commit)
                                 (not (or read-only
                                          (stmt-begin-p stmt)

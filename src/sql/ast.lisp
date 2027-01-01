@@ -165,6 +165,7 @@
 
 (defstruct stmt-delete table alias where
   (ctes nil)
+  (using nil)
   (returning nil))
 
 ;; A standalone VALUES (e1, e2), (e3, e4) query: ROWS is a list of expression
@@ -189,11 +190,12 @@
 ;; from the query's output columns and every returned row is inserted.
 (defstruct stmt-create-table-as name if-not-exists query (temp nil))
 
-;; CREATE [TEMP|TEMPORARY] VIEW [IF NOT EXISTS] name [(cols)] AS <select>
+;; CREATE [OR REPLACE] [TEMP|TEMPORARY] VIEW [IF NOT EXISTS] name [(cols)] AS <select>
 ;; QUERY-TEXT holds the verbatim SELECT source, which is what the catalog
 ;; persists and re-parses on demand.
 (defstruct stmt-create-view name query-text (temp nil) (if-not-exists nil)
-  (columns nil))
+  (columns nil)
+  (or-replace nil))
 
 ;; DROP VIEW [IF EXISTS] name
 (defstruct stmt-drop-view name if-exists)
@@ -272,7 +274,12 @@
             stmt-insert-ctes
             stmt-update-ctes
             stmt-delete-ctes
+            stmt-delete-using
             stmt-create-view-columns
+            stmt-create-view-or-replace
+            stmt-truncate make-stmt-truncate stmt-truncate-p
+            stmt-truncate-tables stmt-truncate-restart-identity
+            stmt-truncate-cascade
             lit-expr-bool-p
             func-expr-order-by
             quantified-expr make-quantified-expr quantified-expr-p
@@ -312,6 +319,9 @@
 (defstruct stmt-attach target name)
 (defstruct stmt-detach name)
 
+;; TRUNCATE [TABLE] tbl [, ...] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]
+(defstruct stmt-truncate tables (restart-identity nil) (cascade nil))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; Helpers
 ;;;; ---------------------------------------------------------------------------
@@ -341,7 +351,8 @@
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
       (stmt-release-p x) (stmt-set-p x) (stmt-show-p x) (stmt-reset-p x)
       (stmt-explain-p x) (stmt-vacuum-p x) (stmt-reindex-p x)
-      (stmt-analyze-p x) (stmt-attach-p x) (stmt-detach-p x)))
+      (stmt-analyze-p x) (stmt-attach-p x) (stmt-detach-p x)
+      (stmt-truncate-p x)))
 
 (defun window-spec-subexprs (w)
   "The expressions reachable from the window specification W: every PARTITION
