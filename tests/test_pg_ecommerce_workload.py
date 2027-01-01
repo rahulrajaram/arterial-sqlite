@@ -66,10 +66,6 @@ KNOWN_DIVERGENCES: dict[str, str] = {
     "fulfillment_insert_item": (
         "NUMERIC(12,2) trailing zeros stripped on RETURNING: line_total expected '199.00', got '199.0'."
     ),
-    "constraint_fk_missing_user": (
-        "FOREIGN KEY constraint not enforced on INSERT into orders.user_id=999999: "
-        "expected sqlstate '23503', got None."
-    ),
 }
 
 WORKLOAD_QUERIES: list[tuple[str, str]] = [

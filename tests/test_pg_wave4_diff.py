@@ -36,7 +36,6 @@ KNOWN_DIVERGENCE_STEPS: dict[int, str] = {
     33: "STRING_AGG(col, sep ORDER BY col) aggregate ORDER BY rejected with 42601",
     38: "CAST('12.50' AS NUMERIC) strips trailing zero: got '12.5' instead of '12.50'",
     42: "CAST(TRUE/FALSE AS TEXT) returns [['1', '0']] instead of [['true', 'false']]",
-    51: "FOREIGN KEY violation not enforced on INSERT: got sqlstate=None instead of '23503'",
 }
 
 
@@ -214,9 +213,7 @@ class TestPgWave4Diff(unittest.TestCase):
         # PG: [['true', 'false']]; arterial: [['1', '0']]
         self._assert_step_matches(42)
 
-    @unittest.expectedFailure
     def test_foreign_key_violation_sqlstate(self) -> None:
-        # PG: sqlstate='23503'; arterial: sqlstate=None (orphan row inserted)
         self._assert_step_matches(51)
 
 
