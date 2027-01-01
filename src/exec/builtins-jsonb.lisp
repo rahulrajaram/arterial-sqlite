@@ -926,6 +926,8 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
     (jnode->jsonb-blob (make-jnode :kind :array :items (nreverse items)))))
 
 (defun fn-jsonb-object (args)
+  (when (postgres-dialect-p)
+    (return-from fn-jsonb-object (%fn-jsonb-object-pg args)))
   (when (oddp (length args))
     (error 'sql-runtime-error :code "42725"
            :message "json_object() requires an even number of arguments"))
@@ -993,8 +995,16 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
         (setq pairs (cddr pairs))))
     (jnode->jsonb-blob root)))
 
-(defun fn-jsonb-set (args) (%fn-jsonb-edit "jsonb_set" args :set))
-(defun fn-jsonb-insert (args) (%fn-jsonb-edit "jsonb_insert" args :insert))
+(defun fn-jsonb-set (args)
+  (if (postgres-dialect-p)
+      (%fn-jsonb-set-pg args)
+      (%fn-jsonb-edit "jsonb_set" args :set)))
+
+(defun fn-jsonb-insert (args)
+  (if (postgres-dialect-p)
+      (%fn-jsonb-insert-pg args)
+      (%fn-jsonb-edit "jsonb_insert" args :insert)))
+
 (defun fn-jsonb-replace (args) (%fn-jsonb-edit "jsonb_replace" args :replace))
 (defun fn-jsonb-array-insert (args) (%fn-jsonb-edit "jsonb_array_insert" args :array-insert))
 
@@ -1052,10 +1062,934 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
       (jnode->jsonb-blob (%jsonb-merge-patch (%jsonb-parse-doc-arg (first args))
                                              (%jsonb-parse-doc-arg (second args))))))
 
+;;; --- PostgreSQL 17.12 JSONB parity helpers & scalar functions ---------------
+
+(defun %pg-jsonb-parse-num (text)
+  "Parse validated JSON number TEXT into exact base-10 PG numeric representation:
+(neg-p digits scale extra-zeros). Signals 22003 when exponent exceeds PG limits."
+  (let* ((n (length text))
+         (i 0)
+         (neg-p nil)
+         (int-start 0)
+         (int-end 0)
+         (frac-start 0)
+         (frac-end 0)
+         (exp-val 0)
+         (exp-neg nil))
+    (when (and (< i n) (char= (char text i) #\-))
+      (setq neg-p t)
+      (incf i))
+    (setq int-start i)
+    (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+    (setq int-end i)
+    (when (and (< i n) (char= (char text i) #\.))
+      (incf i)
+      (setq frac-start i)
+      (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+      (setq frac-end i))
+    (when (and (< i n) (let ((c (char text i))) (or (char= c #\e) (char= c #\E))))
+      (incf i)
+      (when (< i n)
+        (cond ((char= (char text i) #\-) (setq exp-neg t) (incf i))
+              ((char= (char text i) #\+) (incf i))))
+      (loop while (< i n) do
+        (let ((d (digit-char-p (char text i))))
+          (when d
+            (setq exp-val (+ (* exp-val 10) d))
+            (when (> exp-val 524288)
+              (error 'sql-runtime-error :code "22003"
+                     :message "value out of range: numeric overflow"))))
+        (incf i)))
+    (let* ((signed-exp (if exp-neg (- exp-val) exp-val))
+           (f (- frac-end frac-start))
+           (raw-digits (concatenate 'string
+                                    (subseq text int-start int-end)
+                                    (subseq text frac-start frac-end)))
+           (rlen (length raw-digits))
+           (nz 0))
+      (loop while (and (< nz rlen) (char= (char raw-digits nz) #\0)) do (incf nz))
+      (if (= nz rlen)
+          (list nil "0" (max 0 (- f signed-exp)) 0)
+          (let* ((sig (subseq raw-digits nz))
+                 (shift (- f signed-exp)))
+            (if (<= shift 0)
+                (list neg-p sig 0 (- shift))
+                (list neg-p sig shift 0)))))))
+
+(defun %pg-jsonb-format-num (num)
+  "Render exact PG numeric tuple (neg-p digits scale extra-zeros) to string."
+  (let ((neg-p (first num))
+        (digits (second num))
+        (scale (third num))
+        (extra (fourth num)))
+    (with-output-to-string (out)
+      (when neg-p (write-char #\- out))
+      (cond
+        ((= scale 0)
+         (write-string digits out)
+         (dotimes (k extra) (write-char #\0 out)))
+        ((string= digits "0")
+         (write-string "0." out)
+         (dotimes (k scale) (write-char #\0 out)))
+        (t
+         (let ((dlen (length digits)))
+           (if (<= dlen scale)
+               (progn
+                 (write-string "0." out)
+                 (dotimes (k (- scale dlen)) (write-char #\0 out))
+                 (write-string digits out))
+               (let ((split (- dlen scale)))
+                 (write-string digits out :end split)
+                 (write-char #\. out)
+                 (write-string digits out :start split)))))))))
+
+(defun %pg-jsonb-num-norm (num)
+  "Normalize PG numeric tuple to (neg-p sig-digits pow10) for exact equality."
+  (let ((neg-p (first num))
+        (digits (second num))
+        (scale (third num))
+        (extra (fourth num)))
+    (if (string= digits "0")
+        (list nil "0" 0)
+        (let ((end (length digits)))
+          (loop while (and (> end 0) (char= (char digits (1- end)) #\0)) do (decf end))
+          (let ((stripped (- (length digits) end)))
+            (list neg-p
+                  (subseq digits 0 end)
+                  (if (= scale 0)
+                      (+ extra stripped)
+                      (- stripped scale))))))))
+
+(defun %pg-jsonb-num-equal-p (n1 n2)
+  (let ((a (%pg-jsonb-num-norm n1))
+        (b (%pg-jsonb-num-norm n2)))
+    (and (eq (first a) (first b))
+         (= (third a) (third b))
+         (string= (second a) (second b)))))
+
+(defun %pg-jsonb-key< (a b)
+  "PG jsonb object key ordering: UTF-8 byte length ascending, then bytewise memcmp."
+  (let* ((ba (string-to-utf8 a))
+         (bb (string-to-utf8 b))
+         (la (length ba))
+         (lb (length bb)))
+    (cond
+      ((< la lb) t)
+      ((> la lb) nil)
+      (t
+       (dotimes (i la nil)
+         (let ((va (aref ba i))
+               (vb (aref bb i)))
+           (cond ((< va vb) (return t))
+                 ((> va vb) (return nil)))))))))
+
+(defun %pg-jsonb-dedup-sort-object (items)
+  "Deduplicate object pairs (last-key-wins) and sort by PG jsonb key order."
+  (let ((seen (make-hash-table :test 'equal))
+        (unique nil))
+    (dolist (kv items)
+      (setf (gethash (car kv) seen) (cdr kv)))
+    (maphash (lambda (k v) (push (cons k v) unique)) seen)
+    (sort unique #'%pg-jsonb-key< :key #'car)))
+
+(defun %pg-jsonb-canonicalize (node src)
+  "Convert parsed JNODE (and optional source string SRC) to canonical PG JSONB JNODE."
+  (case (jnode-kind node)
+    ((:null :true :false :string :pg-num) node)
+    ((:int :real :raw-num)
+     (let ((num-text
+             (cond
+               ((and src (>= (jnode-start node) 0))
+                (subseq src (jnode-start node) (jnode-end node)))
+               ((eq (jnode-kind node) :int)
+                (format nil "~D" (jnode-val node)))
+               ((eq (jnode-kind node) :real)
+                (let ((v (jnode-val node)))
+                  (if (= v 0.0d0) "0.0" (format-sql-float v))))
+               (t (jnode-val node)))))
+       (make-jnode :kind :pg-num :val (%pg-jsonb-parse-num num-text))))
+    (:array
+     (make-jnode :kind :array
+                 :items (mapcar (lambda (it) (%pg-jsonb-canonicalize it src))
+                                (jnode-items node))))
+    (:object
+     (let ((pairs nil))
+       (dolist (kv (jnode-items node))
+         (push (cons (car kv) (%pg-jsonb-canonicalize (cdr kv) src)) pairs))
+       (make-jnode :kind :object
+                   :items (%pg-jsonb-dedup-sort-object (nreverse pairs)))))
+    (t node)))
+
+(defun %pg-jsonb-parse (arg &optional (fn-name "jsonb"))
+  "Parse a SQL argument as PG JSONB with strict Unicode checks and canonicalization."
+  (unless (stringp arg)
+    (error 'sql-runtime-error :code "42883"
+           :message (format nil "function ~A expects jsonb argument" fn-name)))
+  (let ((*json-pg-strict-unicode* t))
+    (let ((node (json-parse-document arg)))
+      (%pg-jsonb-canonicalize node arg))))
+
+(defun %pg-jsonb-write-node (node out)
+  (case (jnode-kind node)
+    (:null (write-string "null" out))
+    (:true (write-string "true" out))
+    (:false (write-string "false" out))
+    (:pg-num (write-string (%pg-jsonb-format-num (jnode-val node)) out))
+    (:int (format out "~D" (jnode-val node)))
+    (:real (let ((v (jnode-val node)))
+             (write-string (if (= v 0.0d0) "0.0" (format-sql-float v)) out)))
+    (:raw-num (write-string (jnode-val node) out))
+    (:string (%json-write-string (jnode-val node) out))
+    (:array
+     (let ((items (jnode-items node)))
+       (if (null items)
+           (write-string "[]" out)
+           (progn
+             (write-char #\[ out)
+             (let ((firstp t))
+               (dolist (it items)
+                 (unless firstp (write-string ", " out))
+                 (setq firstp nil)
+                 (%pg-jsonb-write-node it out)))
+             (write-char #\] out)))))
+    (:object
+     (let ((items (jnode-items node)))
+       (if (null items)
+           (write-string "{}" out)
+           (progn
+             (write-char #\{ out)
+             (let ((firstp t))
+               (dolist (kv items)
+                 (unless firstp (write-string ", " out))
+                 (setq firstp nil)
+                 (%json-write-string (car kv) out)
+                 (write-string ": " out)
+                 (%pg-jsonb-write-node (cdr kv) out)))
+             (write-char #\} out)))))))
+
+(defun %pg-jsonb-render (node)
+  (with-output-to-string (out)
+    (%pg-jsonb-write-node node out)))
+
+(defun %pg-jsonb-write-pretty (node out depth)
+  (case (jnode-kind node)
+    (:array
+     (let ((items (jnode-items node)))
+       (write-char #\[ out)
+       (write-char #\Newline out)
+       (let ((firstp t))
+         (dolist (it items)
+           (unless firstp
+             (write-char #\, out)
+             (write-char #\Newline out))
+           (setq firstp nil)
+           (dotimes (k (* 4 (1+ depth))) (write-char #\Space out))
+           (%pg-jsonb-write-pretty it out (1+ depth))))
+       (when items (write-char #\Newline out))
+       (dotimes (k (* 4 depth)) (write-char #\Space out))
+       (write-char #\] out)))
+    (:object
+     (let ((items (jnode-items node)))
+       (write-char #\{ out)
+       (write-char #\Newline out)
+       (let ((firstp t))
+         (dolist (kv items)
+           (unless firstp
+             (write-char #\, out)
+             (write-char #\Newline out))
+           (setq firstp nil)
+           (dotimes (k (* 4 (1+ depth))) (write-char #\Space out))
+           (%json-write-string (car kv) out)
+           (write-string ": " out)
+           (%pg-jsonb-write-pretty (cdr kv) out (1+ depth))))
+       (when items (write-char #\Newline out))
+       (dotimes (k (* 4 depth)) (write-char #\Space out))
+       (write-char #\} out)))
+    (t (%pg-jsonb-write-node node out))))
+
+(defun %pg-jsonb-pretty (node)
+  (with-output-to-string (out)
+    (%pg-jsonb-write-pretty node out 0)))
+
+(defun %pg-jsonb-1d-path (path-val fn-name)
+  "Parse a PG text[] path argument into a list of strings/+SQL-NULL+.
+Rejects >1D arrays with SQLSTATE 2202E."
+  (unless (stringp path-val)
+    (error 'sql-runtime-error :code "42883"
+           :message (format nil "function ~A expects text[] path" fn-name)))
+  (multiple-value-bind (ndim dims flat) (%json-parse-pg-text-array path-val)
+    (declare (ignore dims))
+    (cond
+      ((= ndim 0) nil)
+      ((= ndim 1) flat)
+      (t (error 'sql-runtime-error :code "2202E"
+                :message "wrong number of array subscripts")))))
+
+(defun %pg-jsonb-parse-path-int (elem pos)
+  "Parse PG array path subscript ELEM at 1-based POS as signed 32-bit int."
+  (let* ((trimmed (pg-trim-ws elem))
+         (n (length trimmed))
+         (i 0))
+    (when (= n 0)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "path element at position ~D is not an integer: \"~A\"" pos elem)))
+    (when (or (char= (char trimmed i) #\-) (char= (char trimmed i) #\+))
+      (incf i))
+    (when (>= i n)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "path element at position ~D is not an integer: \"~A\"" pos elem)))
+    (loop for k from i below n do
+      (unless (digit-char-p (char trimmed k))
+        (error 'sql-runtime-error :code "22P02"
+               :message (format nil "path element at position ~D is not an integer: \"~A\"" pos elem))))
+    (let ((v (handler-case (parse-integer trimmed)
+               (error () nil))))
+      (unless (and v (>= v -2147483648) (<= v 2147483647))
+        (error 'sql-runtime-error :code "22P02"
+               :message (format nil "path element at position ~D is not an integer: \"~A\"" pos elem)))
+      v)))
+
+(defun %pg-jsonb-parse-bool (v fn-name)
+  (cond
+    ((integerp v) (not (zerop v)))
+    ((floatp v) (not (= v 0.0d0)))
+    ((stringp v) (not (zerop (pg-parse-boolean v))))
+    (t (error 'sql-runtime-error :code "42883"
+              :message (format nil "~A() expects boolean argument" fn-name)))))
+
+(defun %pg-jsonb-sql->jnode (v)
+  "Convert a SQL value for jsonb_build_object/jsonb_build_array in PG mode."
+  (cond
+    ((sql-null-p v) (make-jnode :kind :null))
+    ((integerp v) (make-jnode :kind :pg-num
+                              :val (%pg-jsonb-parse-num (format nil "~D" v))))
+    ((floatp v)
+     (if (finite-double-p v)
+         (make-jnode :kind :pg-num
+                     :val (%pg-jsonb-parse-num (if (= v 0.0d0) "0.0" (format-sql-float v))))
+         (error 'sql-runtime-error :code "22P02"
+                :message "cannot convert non-finite float to jsonb")))
+    ((stringp v) (make-jnode :kind :string :val v))
+    (t (make-jnode :kind :string :val (sql-to-text v)))))
+
+(defun %fn-jsonb-object-pg (args)
+  (let ((n (length args)))
+    (cond
+      ((= n 1)
+       (when (sql-null-p (first args))
+         (return-from %fn-jsonb-object-pg +sql-null+))
+       (multiple-value-bind (ndim dims flat) (%json-parse-pg-text-array (first args))
+         (cond
+           ((= ndim 0) "{}")
+           ((= ndim 1)
+            (when (oddp (length flat))
+              (error 'sql-runtime-error :code "2202E"
+                     :message "array must have even number of elements"))
+            (let ((pairs nil)
+                  (cur flat))
+              (loop while cur do
+                (let ((k (first cur))
+                      (v (second cur)))
+                  (when (sql-null-p k)
+                    (error 'sql-runtime-error :code "22004"
+                           :message "null value not allowed for object key"))
+                  (push (cons k (if (sql-null-p v)
+                                    (make-jnode :kind :null)
+                                    (make-jnode :kind :string :val v)))
+                        pairs))
+                (setq cur (cddr cur)))
+              (%pg-jsonb-render
+               (make-jnode :kind :object
+                           :items (%pg-jsonb-dedup-sort-object (nreverse pairs))))))
+           ((= ndim 2)
+            (unless (= (second dims) 2)
+              (error 'sql-runtime-error :code "2202E"
+                     :message "array must have two columns"))
+            (let ((pairs nil)
+                  (cur flat))
+              (loop while cur do
+                (let ((k (first cur))
+                      (v (second cur)))
+                  (when (sql-null-p k)
+                    (error 'sql-runtime-error :code "22004"
+                           :message "null value not allowed for object key"))
+                  (push (cons k (if (sql-null-p v)
+                                    (make-jnode :kind :null)
+                                    (make-jnode :kind :string :val v)))
+                        pairs))
+                (setq cur (cddr cur)))
+              (%pg-jsonb-render
+               (make-jnode :kind :object
+                           :items (%pg-jsonb-dedup-sort-object (nreverse pairs))))))
+           (t
+            (error 'sql-runtime-error :code "2202E"
+                   :message "wrong number of array subscripts")))))
+      ((= n 2)
+       (when (or (sql-null-p (first args)) (sql-null-p (second args)))
+         (return-from %fn-jsonb-object-pg +sql-null+))
+       (multiple-value-bind (ndim1 dims1 flat1) (%json-parse-pg-text-array (first args))
+         (declare (ignore dims1))
+         (multiple-value-bind (ndim2 dims2 flat2) (%json-parse-pg-text-array (second args))
+           (declare (ignore dims2))
+           (cond
+             ((and (= ndim1 0) (= ndim2 0)) "{}")
+             ((or (> ndim1 1) (> ndim2 1) (/= ndim1 ndim2))
+              (error 'sql-runtime-error :code "2202E"
+                     :message "wrong number of array subscripts"))
+             ((/= (length flat1) (length flat2))
+              (error 'sql-runtime-error :code "2202E"
+                     :message "mismatched array dimensions"))
+             (t
+              (let ((pairs nil))
+                (mapc (lambda (k v)
+                        (when (sql-null-p k)
+                          (error 'sql-runtime-error :code "22004"
+                                 :message "null value not allowed for object key"))
+                        (push (cons k (if (sql-null-p v)
+                                          (make-jnode :kind :null)
+                                          (make-jnode :kind :string :val v)))
+                              pairs))
+                      flat1 flat2)
+                (%pg-jsonb-render
+                 (make-jnode :kind :object
+                             :items (%pg-jsonb-dedup-sort-object (nreverse pairs))))))))))
+      (t
+       (error 'sql-runtime-error :code "42883"
+              :message "function jsonb_object does not exist for given argument count")))))
+
+(defun %pg-jsonb-set-walk (node path pos new-val create-p)
+  (when (null path)
+    (return-from %pg-jsonb-set-walk node))
+  (let ((elem (first path))
+        (rest (rest path)))
+    (when (sql-null-p elem)
+      (error 'sql-runtime-error :code "22004"
+             :message (format nil "path element at position ~D is null" pos)))
+    (case (jnode-kind node)
+      (:object
+       (let* ((items (jnode-items node))
+              (hit (assoc elem items :test #'string=)))
+         (cond
+           ((null rest)
+            (cond
+              (hit
+               (make-jnode :kind :object
+                           :items (%jsonb-replace-first-key items elem new-val)))
+              (create-p
+               (make-jnode :kind :object
+                           :items (%pg-jsonb-dedup-sort-object
+                                   (cons (cons elem new-val) items))))
+              (t node)))
+           (hit
+            (let ((new-child (%pg-jsonb-set-walk (cdr hit) rest (1+ pos) new-val create-p)))
+              (if (eq new-child (cdr hit))
+                  node
+                  (make-jnode :kind :object
+                              :items (%jsonb-replace-first-key items elem new-child)))))
+           (t node))))
+      (:array
+       (let* ((idx (%pg-jsonb-parse-path-int elem pos))
+              (items (jnode-items node))
+              (len (length items)))
+         (if (null rest)
+             (if (< idx 0)
+                 (let ((eff (+ len idx)))
+                   (cond
+                     ((>= eff 0)
+                      (make-jnode :kind :array
+                                  :items (%jsonb-replace-nth items eff new-val)))
+                     (create-p
+                      (make-jnode :kind :array :items (cons new-val items)))
+                     (t node)))
+                 (cond
+                   ((< idx len)
+                    (make-jnode :kind :array
+                                :items (%jsonb-replace-nth items idx new-val)))
+                   (create-p
+                    (make-jnode :kind :array
+                                :items (%jsonb-snoc items new-val)))
+                   (t node)))
+             (let ((eff (if (< idx 0) (+ len idx) idx)))
+               (if (and (>= eff 0) (< eff len))
+                   (let* ((old-child (nth eff items))
+                          (new-child (%pg-jsonb-set-walk old-child rest (1+ pos) new-val create-p)))
+                     (if (eq new-child old-child)
+                         node
+                         (make-jnode :kind :array
+                                     :items (%jsonb-replace-nth items eff new-child))))
+                   node)))))
+      (t node))))
+
+(defun %fn-jsonb-set-pg (args)
+  (let ((n (length args)))
+    (unless (or (= n 3) (= n 4))
+      (error 'sql-runtime-error :code "42883"
+             :message "function jsonb_set does not exist for given argument count"))
+    (when (builtin-null-arg-p args)
+      (return-from %fn-jsonb-set-pg +sql-null+))
+    (let* ((target (%pg-jsonb-parse (first args) "jsonb_set"))
+           (new-val (%pg-jsonb-parse (third args) "jsonb_set"))
+           (create-p (if (= n 4) (%pg-jsonb-parse-bool (fourth args) "jsonb_set") t)))
+      (unless (member (jnode-kind target) '(:object :array))
+        (error 'sql-runtime-error :code "22023"
+               :message "cannot set path in scalar"))
+      (let ((path (%pg-jsonb-1d-path (second args) "jsonb_set")))
+        (if (null path)
+            (%pg-jsonb-render target)
+            (%pg-jsonb-render (%pg-jsonb-set-walk target path 1 new-val create-p)))))))
+
+(defun %pg-jsonb-insert-walk (node path pos new-val insert-after-p)
+  (when (null path)
+    (return-from %pg-jsonb-insert-walk node))
+  (let ((elem (first path))
+        (rest (rest path)))
+    (when (sql-null-p elem)
+      (error 'sql-runtime-error :code "22004"
+             :message (format nil "path element at position ~D is null" pos)))
+    (case (jnode-kind node)
+      (:object
+       (let* ((items (jnode-items node))
+              (hit (assoc elem items :test #'string=)))
+         (cond
+           ((null rest)
+            (when hit
+              (error 'sql-runtime-error :code "22023"
+                     :message "cannot replace existing key"))
+            (make-jnode :kind :object
+                        :items (%pg-jsonb-dedup-sort-object
+                                (cons (cons elem new-val) items))))
+           (hit
+            (let ((new-child (%pg-jsonb-insert-walk (cdr hit) rest (1+ pos) new-val insert-after-p)))
+              (if (eq new-child (cdr hit))
+                  node
+                  (make-jnode :kind :object
+                              :items (%jsonb-replace-first-key items elem new-child)))))
+           (t node))))
+      (:array
+       (let* ((idx (%pg-jsonb-parse-path-int elem pos))
+              (items (jnode-items node))
+              (len (length items)))
+         (if (null rest)
+             (let ((ins-pos
+                     (if (< idx 0)
+                         (let ((eff (+ len idx)))
+                           (if (< eff 0)
+                               0
+                               (if insert-after-p (1+ eff) eff)))
+                         (if (>= idx len)
+                             len
+                             (if insert-after-p (1+ idx) idx)))))
+               (make-jnode :kind :array
+                           :items (%jsonb-insert-nth items ins-pos new-val)))
+             (let ((eff (if (< idx 0) (+ len idx) idx)))
+               (if (and (>= eff 0) (< eff len))
+                   (let* ((old-child (nth eff items))
+                          (new-child (%pg-jsonb-insert-walk old-child rest (1+ pos) new-val insert-after-p)))
+                     (if (eq new-child old-child)
+                         node
+                         (make-jnode :kind :array
+                                     :items (%jsonb-replace-nth items eff new-child))))
+                   node)))))
+      (t node))))
+
+(defun %fn-jsonb-insert-pg (args)
+  (let ((n (length args)))
+    (unless (or (= n 3) (= n 4))
+      (error 'sql-runtime-error :code "42883"
+             :message "function jsonb_insert does not exist for given argument count"))
+    (when (builtin-null-arg-p args)
+      (return-from %fn-jsonb-insert-pg +sql-null+))
+    (let* ((target (%pg-jsonb-parse (first args) "jsonb_insert"))
+           (new-val (%pg-jsonb-parse (third args) "jsonb_insert"))
+           (insert-after-p (if (= n 4) (%pg-jsonb-parse-bool (fourth args) "jsonb_insert") nil)))
+      (unless (member (jnode-kind target) '(:object :array))
+        (error 'sql-runtime-error :code "22023"
+               :message "cannot replace existing key"))
+      (let ((path (%pg-jsonb-1d-path (second args) "jsonb_insert")))
+        (if (null path)
+            (%pg-jsonb-render target)
+            (%pg-jsonb-render (%pg-jsonb-insert-walk target path 1 new-val insert-after-p)))))))
+
+(defun %pg-jsonb-delete-path-walk (node path pos)
+  (when (null path)
+    (return-from %pg-jsonb-delete-path-walk node))
+  (let ((elem (first path))
+        (rest (rest path)))
+    (when (sql-null-p elem)
+      (error 'sql-runtime-error :code "22004"
+             :message (format nil "path element at position ~D is null" pos)))
+    (case (jnode-kind node)
+      (:object
+       (let* ((items (jnode-items node))
+              (hit (assoc elem items :test #'string=)))
+         (cond
+           ((null hit) node)
+           ((null rest)
+            (make-jnode :kind :object
+                        :items (%jsonb-remove-first-key items elem)))
+           (t
+            (let ((new-child (%pg-jsonb-delete-path-walk (cdr hit) rest (1+ pos))))
+              (if (eq new-child (cdr hit))
+                  node
+                  (make-jnode :kind :object
+                              :items (%jsonb-replace-first-key items elem new-child))))))))
+      (:array
+       (let* ((idx (%pg-jsonb-parse-path-int elem pos))
+              (items (jnode-items node))
+              (len (length items))
+              (eff (if (< idx 0) (+ len idx) idx)))
+         (cond
+           ((or (< eff 0) (>= eff len)) node)
+           ((null rest)
+            (make-jnode :kind :array
+                        :items (%jsonb-delete-nth items eff)))
+           (t
+            (let* ((old-child (nth eff items))
+                   (new-child (%pg-jsonb-delete-path-walk old-child rest (1+ pos))))
+              (if (eq new-child old-child)
+                  node
+                  (make-jnode :kind :array
+                              :items (%jsonb-replace-nth items eff new-child))))))))
+      (t node))))
+
+(defun %fn-jsonb-delete-path-pg (args)
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_delete_path does not exist for given argument count"))
+  (when (builtin-null-arg-p args)
+    (return-from %fn-jsonb-delete-path-pg +sql-null+))
+  (let ((target (%pg-jsonb-parse (first args) "jsonb_delete_path")))
+    (unless (member (jnode-kind target) '(:object :array))
+      (error 'sql-runtime-error :code "22023"
+             :message "cannot delete path in scalar"))
+    (let ((path (%pg-jsonb-1d-path (second args) "jsonb_delete_path")))
+      (if (null path)
+          (%pg-jsonb-render target)
+          (%pg-jsonb-render (%pg-jsonb-delete-path-walk target path 1))))))
+
+(defun %fn-jsonb-set-lax-pg (args)
+  (let ((n (length args)))
+    (unless (<= 3 n 5)
+      (error 'sql-runtime-error :code "42883"
+             :message "function jsonb_set_lax does not exist for given argument count"))
+    (when (and (= n 5) (sql-null-p (fifth args)))
+      (error 'sql-runtime-error :code "22023"
+             :message "null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\""))
+    (when (or (sql-null-p (first args))
+              (sql-null-p (second args))
+              (and (>= n 4) (sql-null-p (fourth args))))
+      (return-from %fn-jsonb-set-lax-pg +sql-null+))
+    (let ((create-p (if (>= n 4) (fourth args) 1))
+          (new-val (third args)))
+      (if (not (sql-null-p new-val))
+          (%fn-jsonb-set-pg (list (first args) (second args) new-val create-p))
+          (let ((treatment (if (= n 5) (fifth args) "use_json_null")))
+            (unless (and (stringp treatment)
+                         (member treatment '("delete_key" "return_target" "use_json_null" "raise_exception")
+                                 :test #'string=))
+              (error 'sql-runtime-error :code "22023"
+                     :message "null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\""))
+            (cond
+              ((string= treatment "raise_exception")
+               (error 'sql-runtime-error :code "22004"
+                      :message "JSON value must not be null"))
+              ((string= treatment "return_target")
+               (%pg-jsonb-render (%pg-jsonb-parse (first args) "jsonb_set_lax")))
+              ((string= treatment "use_json_null")
+               (%fn-jsonb-set-pg (list (first args) (second args) "null" create-p)))
+              ((string= treatment "delete_key")
+               (%fn-jsonb-delete-path-pg (list (first args) (second args))))))))))
+
+(defun %fn-jsonb-typeof-pg (args)
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_typeof does not exist for given argument count"))
+  (when (sql-null-p (first args))
+    (return-from %fn-jsonb-typeof-pg +sql-null+))
+  (let ((root (%pg-jsonb-parse (first args) "jsonb_typeof")))
+    (case (jnode-kind root)
+      (:object "object")
+      (:array "array")
+      (:string "string")
+      ((:pg-num :int :real :raw-num) "number")
+      ((:true :false) "boolean")
+      (:null "null")
+      (t "null"))))
+
+(defun %pg-jsonb-strip-nulls-node (node)
+  (case (jnode-kind node)
+    (:object
+     (let ((kept nil))
+       (dolist (kv (jnode-items node))
+         (unless (eq (jnode-kind (cdr kv)) :null)
+           (push (cons (car kv) (%pg-jsonb-strip-nulls-node (cdr kv))) kept)))
+       (make-jnode :kind :object :items (nreverse kept))))
+    (:array
+     (make-jnode :kind :array
+                 :items (mapcar #'%pg-jsonb-strip-nulls-node (jnode-items node))))
+    (t node)))
+
+(defun %fn-jsonb-strip-nulls-pg (args)
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_strip_nulls does not exist for given argument count"))
+  (when (sql-null-p (first args))
+    (return-from %fn-jsonb-strip-nulls-pg +sql-null+))
+  (%pg-jsonb-render (%pg-jsonb-strip-nulls-node (%pg-jsonb-parse (first args) "jsonb_strip_nulls"))))
+
+(defun %pg-jsonb-scalar-equal-p (a b)
+  (let ((ka (jnode-kind a))
+        (kb (jnode-kind b)))
+    (and (eq ka kb)
+         (case ka
+           ((:null :true :false) t)
+           (:string (string= (jnode-val a) (jnode-val b)))
+           (:pg-num (%pg-jsonb-num-equal-p (jnode-val a) (jnode-val b)))
+           (t nil)))))
+
+(defun %pg-jsonb-contains-p (a b)
+  (let ((ka (jnode-kind a))
+        (kb (jnode-kind b)))
+    (cond
+      ((eq kb :object)
+       (and (eq ka :object)
+            (let ((aitems (jnode-items a)))
+              (every (lambda (bkv)
+                       (let ((hit (assoc (car bkv) aitems :test #'string=)))
+                         (and hit (%pg-jsonb-contains-p (cdr hit) (cdr bkv)))))
+                     (jnode-items b)))))
+      ((eq kb :array)
+       (and (eq ka :array)
+            (let ((aitems (jnode-items a)))
+              (every (lambda (be)
+                       (some (lambda (ae) (%pg-jsonb-contains-p ae be)) aitems))
+                     (jnode-items b)))))
+      (t
+       (if (eq ka :array)
+           (some (lambda (ae) (%pg-jsonb-scalar-equal-p ae b)) (jnode-items a))
+           (%pg-jsonb-scalar-equal-p a b))))))
+
+(defun %fn-jsonb-contains-pg (args)
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_contains does not exist for given argument count"))
+  (when (builtin-null-arg-p args)
+    (return-from %fn-jsonb-contains-pg +sql-null+))
+  (let ((a (%pg-jsonb-parse (first args) "jsonb_contains"))
+        (b (%pg-jsonb-parse (second args) "jsonb_contains")))
+    (if (%pg-jsonb-contains-p a b) "t" "f")))
+
+(defun %fn-jsonb-contained-pg (args)
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_contained does not exist for given argument count"))
+  (when (builtin-null-arg-p args)
+    (return-from %fn-jsonb-contained-pg +sql-null+))
+  (let ((a (%pg-jsonb-parse (first args) "jsonb_contained"))
+        (b (%pg-jsonb-parse (second args) "jsonb_contained")))
+    (if (%pg-jsonb-contains-p b a) "t" "f")))
+
+(defun %pg-jsonb-try-parse-int32 (s)
+  "Parse S as signed 32-bit integer, returning integer or NIL."
+  (let* ((trimmed (pg-trim-ws s))
+         (n (length trimmed))
+         (i 0))
+    (when (= n 0) (return-from %pg-jsonb-try-parse-int32 nil))
+    (when (or (char= (char trimmed i) #\-) (char= (char trimmed i) #\+))
+      (incf i))
+    (when (>= i n) (return-from %pg-jsonb-try-parse-int32 nil))
+    (loop for k from i below n do
+      (unless (digit-char-p (char trimmed k))
+        (return-from %pg-jsonb-try-parse-int32 nil)))
+    (let ((v (handler-case (parse-integer trimmed) (error () nil))))
+      (when (and v (>= v -2147483648) (<= v 2147483647))
+        v))))
+
+(defun %fn-jsonb-extract-path-pg (args text-p)
+  (when (< (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message (format nil "function ~A does not exist for given argument count"
+                            (if text-p "jsonb_extract_path_text" "jsonb_extract_path"))))
+  (when (builtin-null-arg-p args)
+    (return-from %fn-jsonb-extract-path-pg +sql-null+))
+  (let ((cur (%pg-jsonb-parse (first args)
+                              (if text-p "jsonb_extract_path_text" "jsonb_extract_path"))))
+    (dolist (p (rest args))
+      (let ((key (sql-to-text p)))
+        (case (jnode-kind cur)
+          (:object
+           (let ((hit (assoc key (jnode-items cur) :test #'string=)))
+             (unless hit (return-from %fn-jsonb-extract-path-pg +sql-null+))
+             (setq cur (cdr hit))))
+          (:array
+           (let ((idx (%pg-jsonb-try-parse-int32 key)))
+             (unless idx (return-from %fn-jsonb-extract-path-pg +sql-null+))
+             (let* ((items (jnode-items cur))
+                    (len (length items))
+                    (eff (if (< idx 0) (+ len idx) idx)))
+               (unless (and (>= eff 0) (< eff len))
+                 (return-from %fn-jsonb-extract-path-pg +sql-null+))
+               (setq cur (nth eff items)))))
+          (t (return-from %fn-jsonb-extract-path-pg +sql-null+)))))
+    (if text-p
+        (case (jnode-kind cur)
+          (:null +sql-null+)
+          (:string (jnode-val cur))
+          (t (%pg-jsonb-render cur)))
+        (%pg-jsonb-render cur))))
+
+(defun %fn-jsonb-build-object-pg (args)
+  (when (oddp (length args))
+    (error 'sql-runtime-error :code "22023"
+           :message "argument list must have even number of elements"))
+  (let ((pairs nil)
+        (cur args)
+        (arg-idx 1))
+    (loop while cur do
+      (let ((k (first cur))
+            (v (second cur)))
+        (when (sql-null-p k)
+          (error 'sql-runtime-error :code "22023"
+                 :message (format nil "argument ~D: key must not be null" arg-idx)))
+        (push (cons (sql-to-text k) (%pg-jsonb-sql->jnode v)) pairs)
+        (incf arg-idx 2)
+        (setq cur (cddr cur))))
+    (%pg-jsonb-render
+     (make-jnode :kind :object
+                 :items (%pg-jsonb-dedup-sort-object (nreverse pairs))))))
+
+(defun %fn-jsonb-build-array-pg (args)
+  (%pg-jsonb-render
+   (make-jnode :kind :array
+               :items (mapcar #'%pg-jsonb-sql->jnode args))))
+
+(defun %pg-jsonb-key-exists-p (doc key)
+  (case (jnode-kind doc)
+    (:object (not (null (assoc key (jnode-items doc) :test #'string=))))
+    (:array (some (lambda (it)
+                    (and (eq (jnode-kind it) :string)
+                         (string= (jnode-val it) key)))
+                  (jnode-items doc)))
+    (:string (string= (jnode-val doc) key))
+    (t nil)))
+
+(defun %fn-jsonb-exists-pg (args)
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_exists does not exist for given argument count"))
+  (when (builtin-null-arg-p args)
+    (return-from %fn-jsonb-exists-pg +sql-null+))
+  (let ((doc (%pg-jsonb-parse (first args) "jsonb_exists"))
+        (key (sql-to-text (second args))))
+    (if (%pg-jsonb-key-exists-p doc key) "t" "f")))
+
+(defun %fn-jsonb-exists-any-pg (args)
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_exists_any does not exist for given argument count"))
+  (when (builtin-null-arg-p args)
+    (return-from %fn-jsonb-exists-any-pg +sql-null+))
+  (let ((doc (%pg-jsonb-parse (first args) "jsonb_exists_any"))
+        (keys (%pg-jsonb-1d-path (second args) "jsonb_exists_any")))
+    (if (some (lambda (k) (and (not (sql-null-p k)) (%pg-jsonb-key-exists-p doc k))) keys)
+        "t" "f")))
+
+(defun %fn-jsonb-exists-all-pg (args)
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_exists_all does not exist for given argument count"))
+  (when (builtin-null-arg-p args)
+    (return-from %fn-jsonb-exists-all-pg +sql-null+))
+  (let ((doc (%pg-jsonb-parse (first args) "jsonb_exists_all"))
+        (keys (%pg-jsonb-1d-path (second args) "jsonb_exists_all")))
+    (if (every (lambda (k) (or (sql-null-p k) (%pg-jsonb-key-exists-p doc k))) keys)
+        "t" "f")))
+
+(defun %fn-jsonb-array-length-pg (args)
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_array_length does not exist for given argument count"))
+  (when (sql-null-p (first args))
+    (return-from %fn-jsonb-array-length-pg +sql-null+))
+  (let ((root (%pg-jsonb-parse (first args) "jsonb_array_length")))
+    (case (jnode-kind root)
+      (:array (length (jnode-items root)))
+      (:object (error 'sql-runtime-error :code "22023"
+                      :message "cannot get array length of a non-array"))
+      (t (error 'sql-runtime-error :code "22023"
+                :message "cannot get array length of a scalar")))))
+
+(defun %fn-jsonb-pretty-pg (args)
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_pretty does not exist for given argument count"))
+  (when (sql-null-p (first args))
+    (return-from %fn-jsonb-pretty-pg +sql-null+))
+  (%pg-jsonb-pretty (%pg-jsonb-parse (first args) "jsonb_pretty")))
+
+(defun %fn-jsonb-delete-pg (args)
+  (when (< (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_delete does not exist for given argument count"))
+  (when (or (sql-null-p (first args))
+            (and (= (length args) 2) (sql-null-p (second args))))
+    (return-from %fn-jsonb-delete-pg +sql-null+))
+  (let ((target (%pg-jsonb-parse (first args) "jsonb_delete")))
+    (unless (member (jnode-kind target) '(:object :array))
+      (error 'sql-runtime-error :code "22023"
+             :message "cannot delete from scalar"))
+    (if (and (= (length args) 2) (integerp (second args)))
+        (let ((idx (second args)))
+          (unless (eq (jnode-kind target) :array)
+            (error 'sql-runtime-error :code "22023"
+                   :message "cannot delete from object using integer index"))
+          (let* ((items (jnode-items target))
+                 (len (length items))
+                 (eff (if (< idx 0) (+ len idx) idx)))
+            (%pg-jsonb-render
+             (if (and (>= eff 0) (< eff len))
+                 (make-jnode :kind :array :items (%jsonb-delete-nth items eff))
+                 target))))
+        (dolist (k (rest args) (%pg-jsonb-render target))
+          (unless (sql-null-p k)
+            (let ((ks (sql-to-text k)))
+              (setq target
+                    (case (jnode-kind target)
+                      (:object
+                       (make-jnode :kind :object
+                                   :items (%jsonb-remove-first-key (jnode-items target) ks)))
+                      (:array
+                       (make-jnode :kind :array
+                                   :items (remove-if (lambda (it)
+                                                       (and (eq (jnode-kind it) :string)
+                                                            (string= (jnode-val it) ks)))
+                                                     (jnode-items target))))
+                      (t target)))))))))
+
+(defun %fn-jsonb-concat-pg (args)
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_concat does not exist for given argument count"))
+  (when (builtin-null-arg-p args)
+    (return-from %fn-jsonb-concat-pg +sql-null+))
+  (let ((a (%pg-jsonb-parse (first args) "jsonb_concat"))
+        (b (%pg-jsonb-parse (second args) "jsonb_concat")))
+    (%pg-jsonb-render
+     (cond
+       ((and (eq (jnode-kind a) :object) (eq (jnode-kind b) :object))
+        (make-jnode :kind :object
+                    :items (%pg-jsonb-dedup-sort-object
+                            (append (jnode-items a) (jnode-items b)))))
+       (t
+        (let ((la (if (eq (jnode-kind a) :array) (jnode-items a) (list a)))
+              (lb (if (eq (jnode-kind b) :array) (jnode-items b) (list b))))
+          (make-jnode :kind :array :items (append la lb))))))))
+
 ;;; --- Public dispatcher for Wave 3 wiring -----------------------------------
 
 (defun jsonb-scalar-func (name args)
-  "Dispatch SQLite JSONB scalar functions. Returns (values result handled-p)."
+  "Dispatch SQLite JSONB (and in PG mode, PostgreSQL JSONB) scalar functions.
+Returns (values result handled-p)."
   (let ((nm (string-downcase name)))
     (cond
       ((string= nm "jsonb")              (values (fn-jsonb args) t))
@@ -1068,4 +2002,22 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
       ((string= nm "jsonb_remove")       (values (fn-jsonb-remove args) t))
       ((string= nm "jsonb_replace")      (values (fn-jsonb-replace args) t))
       ((string= nm "jsonb_set")          (values (fn-jsonb-set args) t))
+      ((not (postgres-dialect-p))        (values nil nil))
+      ((string= nm "jsonb_typeof")            (values (%fn-jsonb-typeof-pg args) t))
+      ((string= nm "jsonb_strip_nulls")       (values (%fn-jsonb-strip-nulls-pg args) t))
+      ((string= nm "jsonb_contains")          (values (%fn-jsonb-contains-pg args) t))
+      ((string= nm "jsonb_contained")         (values (%fn-jsonb-contained-pg args) t))
+      ((string= nm "jsonb_extract_path")      (values (%fn-jsonb-extract-path-pg args nil) t))
+      ((string= nm "jsonb_extract_path_text") (values (%fn-jsonb-extract-path-pg args t) t))
+      ((string= nm "jsonb_build_object")      (values (%fn-jsonb-build-object-pg args) t))
+      ((string= nm "jsonb_build_array")       (values (%fn-jsonb-build-array-pg args) t))
+      ((string= nm "jsonb_set_lax")           (values (%fn-jsonb-set-lax-pg args) t))
+      ((string= nm "jsonb_exists")            (values (%fn-jsonb-exists-pg args) t))
+      ((string= nm "jsonb_exists_any")        (values (%fn-jsonb-exists-any-pg args) t))
+      ((string= nm "jsonb_exists_all")        (values (%fn-jsonb-exists-all-pg args) t))
+      ((string= nm "jsonb_array_length")      (values (%fn-jsonb-array-length-pg args) t))
+      ((string= nm "jsonb_pretty")            (values (%fn-jsonb-pretty-pg args) t))
+      ((string= nm "jsonb_delete")            (values (%fn-jsonb-delete-pg args) t))
+      ((string= nm "jsonb_delete_path")       (values (%fn-jsonb-delete-path-pg args) t))
+      ((string= nm "jsonb_concat")            (values (%fn-jsonb-concat-pg args) t))
       (t (values nil nil)))))
