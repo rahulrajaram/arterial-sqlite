@@ -519,6 +519,160 @@ class TestRevenueRollupParity(unittest.TestCase):
         self.assertEqual(art_empty, sq_empty)
         self.assertEqual(art_empty, [])
 
+    def test_w21_s63_regressions_sqlite(self) -> None:
+        """Wave 21 Astra findings #4, #6, #7, #8, #11 in SQLite mode vs sqlite3."""
+        setup = [
+            "CREATE TABLE s63_w_a (k INTEGER, s TEXT COLLATE NOCASE, v REAL)",
+            "CREATE TABLE s63_w_b (k INTEGER, tag TEXT)",
+            "CREATE TABLE s63_w_c (k INTEGER)",
+            "INSERT INTO s63_w_a VALUES (1, 'abc', 10.5), (2, 'xyz', 20.0)",
+            "INSERT INTO s63_w_b VALUES (1, 't1'), (2, 't2')",
+            "INSERT INTO s63_w_c VALUES (1), (2)",
+        ]
+        queries = [
+            # #4: COLLATE NOCASE in HAVING
+            "SELECT a.s, COUNT(DISTINCT b.k) FROM s63_w_a a JOIN s63_w_b b ON a.k = b.k "
+            "GROUP BY a.s HAVING a.s = 'ABC'",
+            # #4: mixed affinity (INTEGER col vs string literal '1') in HAVING
+            "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_w_a a JOIN s63_w_b b ON a.k = b.k "
+            "GROUP BY a.k HAVING a.k = '1'",
+            # #6: 3VL short-circuit OR/AND avoiding div-by-zero
+            "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_w_a a JOIN s63_w_b b ON a.k = b.k "
+            "GROUP BY a.k HAVING COUNT(*) > 0 OR 1 / (COUNT(*) - COUNT(*)) > 0 ORDER BY a.k",
+            "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_w_a a JOIN s63_w_b b ON a.k = b.k "
+            "GROUP BY a.k HAVING COUNT(*) < 0 AND 1 / (COUNT(*) - COUNT(*)) > 0 ORDER BY a.k",
+            # #6: 3VL NULL handling
+            "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_w_a a JOIN s63_w_b b ON a.k = b.k "
+            "GROUP BY a.k HAVING NULL OR COUNT(*) > 0 ORDER BY a.k",
+            "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_w_a a JOIN s63_w_b b ON a.k = b.k "
+            "GROUP BY a.k HAVING NULL AND COUNT(*) < 0 ORDER BY a.k",
+            # #8: ambiguous ORDER BY output alias (SQLite permits it)
+            "SELECT a.k AS x, COUNT(DISTINCT b.k) AS x FROM s63_w_a a "
+            "JOIN s63_w_b b ON a.k = b.k GROUP BY a.k ORDER BY x",
+            # #11: 3-key BINARY sort hitting %fmjg-cmp-val with float/int keys
+            "SELECT SUM(a.v) AS total, a.s, b.tag FROM s63_w_a a "
+            "JOIN s63_w_b b ON a.k = b.k GROUP BY a.s, b.tag "
+            "ORDER BY total DESC, a.s ASC, b.tag ASC",
+        ]
+        for q in queries:
+            art_rows = _run_arterial_sqlite(setup + [q])
+            sq_rows = _sqlite_rows(setup, q)
+            self.assertEqual(
+                _norm_rows(art_rows),
+                _norm_rows(sq_rows),
+                f"SQLite mismatch for:\n{q}\nart={art_rows}\nsq={sq_rows}",
+            )
+        # #7: forward ref in ON must bail out of %fmjg (matches ordinary evaluator 42703)
+        q_fwd = (
+            "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_w_a a "
+            "JOIN s63_w_b b ON a.k = c.k JOIN s63_w_c c ON b.k = c.k GROUP BY a.k ORDER BY a.k"
+        )
+        with self.assertRaisesRegex(AssertionError, r"42703"):
+            _run_arterial_sqlite(setup + [q_fwd])
+
+    def test_w21_s63_regressions_pg(self) -> None:
+        """Wave 21 Astra findings #5, #6, #7, #8, #11 in PG mode."""
+        schema = [
+            "CREATE TABLE s63_p_a (k INT, s TEXT, amt DOUBLE PRECISION)",
+            "CREATE TABLE s63_p_b (k INT, tag TEXT)",
+            "CREATE TABLE s63_p_c (k INT)",
+        ]
+        data = [
+            "INSERT INTO s63_p_a VALUES (1, 'a', 10.0), (2, 'b', 'NaN'::float8), (3, 'c', 5.0), (4, 'd', 'Infinity'::float8)",
+            "INSERT INTO s63_p_b VALUES (1, 'x'), (2, 'y'), (3, 'z'), (4, 'w')",
+            "INSERT INTO s63_p_c VALUES (1), (2), (3), (4)",
+        ]
+        err_queries = [
+            # #5: non-boolean operand inside AND/OR -> 42804 (even on empty tables)
+            (
+                "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_p_a a "
+                "JOIN s63_p_b b ON a.k = b.k GROUP BY a.k HAVING COUNT(*) AND TRUE",
+                "42804",
+            ),
+            (
+                "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_p_a a "
+                "JOIN s63_p_b b ON a.k = b.k GROUP BY a.k HAVING (a.k = 1) AND COUNT(*)",
+                "42804",
+            ),
+            # #7: forward reference in ON clause -> 42P01 (even on empty tables)
+            (
+                "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_p_a a "
+                "JOIN s63_p_b b ON a.k = c.k JOIN s63_p_c c ON b.k = c.k GROUP BY a.k",
+                "42P01",
+            ),
+            # #8: ambiguous ORDER BY output alias -> 42702 (even on empty tables)
+            (
+                "SELECT a.k AS x, COUNT(DISTINCT b.k) AS x FROM s63_p_a a "
+                "JOIN s63_p_b b ON a.k = b.k GROUP BY a.k ORDER BY x",
+                "42702",
+            ),
+        ]
+        with tempfile.TemporaryDirectory(prefix="s63-w21-pg-") as tmpdir:
+            art_proc = None
+            art_client = None
+            try:
+                art_proc, art_port = pg_oracle._start_arterial_server(
+                    str(REPO_ROOT), self.arterial_bin, os.path.join(tmpdir, "w21.db")
+                )
+                art_client = be._connect_pg_with_retry(
+                    pg_oracle.PG_DEFAULT_HOST, art_port, timeout=15.0, retry_timeout=15.0
+                )
+                for s in schema:
+                    be._exec_pg(art_client, s, label="arterial-sql")
+                # Check error SQLSTATEs on EMPTY tables first.
+                for q, expected_code in err_queries:
+                    r = art_client.simple_query(q)
+                    self.assertEqual(r["sqlstate"], expected_code, f"empty-table error mismatch for:\n{q}\ngot={r}")
+                # Load data and re-check error SQLSTATEs.
+                for s in data:
+                    be._exec_pg(art_client, s, label="arterial-sql")
+                for q, expected_code in err_queries:
+                    r = art_client.simple_query(q)
+                    self.assertEqual(r["sqlstate"], expected_code, f"non-empty error mismatch for:\n{q}\ngot={r}")
+            finally:
+                if art_client is not None:
+                    art_client.close()
+                if art_proc is not None and art_proc.poll() is None:
+                    art_proc.terminate()
+                    try:
+                        art_proc.wait(timeout=5)
+                    except Exception:
+                        art_proc.kill()
+                        art_proc.wait(timeout=5)
+
+        # Parity vs live PG 17 for #6 (short-circuit 3VL), valid #5, and #11 (3-key NaN/Inf sort).
+        parity_queries = [
+            "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_p_a a "
+            "JOIN s63_p_b b ON a.k = b.k GROUP BY a.k HAVING COUNT(*) > 0 AND TRUE ORDER BY a.k",
+            "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_p_a a "
+            "JOIN s63_p_b b ON a.k = b.k GROUP BY a.k "
+            "HAVING COUNT(*) > 0 OR 1 / (COUNT(*) - COUNT(*)) > 0 ORDER BY a.k",
+            "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_p_a a "
+            "JOIN s63_p_b b ON a.k = b.k GROUP BY a.k "
+            "HAVING COUNT(*) < 0 AND 1 / (COUNT(*) - COUNT(*)) > 0 ORDER BY a.k",
+            "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_p_a a "
+            "JOIN s63_p_b b ON a.k = b.k GROUP BY a.k HAVING NULL OR COUNT(*) > 0 ORDER BY a.k",
+            "SELECT a.k, COUNT(DISTINCT b.k) FROM s63_p_a a "
+            "JOIN s63_p_b b ON a.k = b.k GROUP BY a.k HAVING NULL AND COUNT(*) < 0 ORDER BY a.k",
+            # #11: 3-key BINARY sort hitting %fmjg-cmp-val with NaN/Infinity/finite floats
+            "SELECT a.s, b.tag, SUM(a.amt) AS total FROM s63_p_a a "
+            "JOIN s63_p_b b ON a.k = b.k GROUP BY a.s, b.tag "
+            "ORDER BY total DESC, a.s ASC, b.tag ASC",
+        ]
+        art_res, pg_res = self._run_pair(schema + data, parity_queries)
+        if pg_res is not None:
+            for q, ar, pr in zip(parity_queries, art_res, pg_res):
+                self.assertEqual(ar["columns"], pr["columns"], f"col mismatch for:\n{q}")
+                self.assertEqual(
+                    _norm_rows(ar["rows"]),
+                    _norm_rows(pr["rows"]),
+                    f"row mismatch for:\n{q}\nart={ar['rows']}\npg={pr['rows']}",
+                )
+        else:
+            self.assertEqual(len(art_res[1]["rows"]), 4)
+            self.assertEqual(art_res[2]["rows"], [])
+            self.assertEqual(len(art_res[5]["rows"]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()
