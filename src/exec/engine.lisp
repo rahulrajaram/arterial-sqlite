@@ -75,6 +75,7 @@
   (dirty-indexes nil)                           ; hash: index name -> T since last persist
   (dirty-rows nil)                              ; fast-path dirty rows: NIL, list of (tname . cell), or :overflow
   (dirty-rows-count 0)                          ; number of entries in DIRTY-ROWS
+  (dirty-structural-p nil)                      ; sticky T on delete/reorder/replace/cascade/schema/rollback-to
   (schema-dirty nil)                            ; T => next persist rebuilds the whole image
   (layout nil)                                  ; hash: table name -> (heap-first . heap-last) on disk
   (btree-roots nil)                             ; hash: index name -> B+tree root page on disk
@@ -187,6 +188,19 @@
 (defvar *exec-update-pk-fast-hit* nil
   "Dynamic flag bound in EXEC-STATEMENT; T when %EXEC-UPDATE-PK-FAST handled the statement.")
 
+(defun db-mark-dirty-structural (db &optional invalidate-rows)
+  "Mark DB (and SHARED when attached) as having a structural row mutation
+(delete, reorder, OR REPLACE, FK cascade, schema change, trigger, or
+rollback-to).  Sticky until DB-CLEAR-DIRTY so %PERSIST-TRY-INCR-APPEND-FAST
+always fails closed even when DIRTY-ROWS overflows."
+  (setf (asql-db-dirty-structural-p db) t)
+  (let ((shared (asql-db-shared db)))
+    (when (and shared (not (db-isolated-p db)))
+      (setf (asql-db-dirty-structural-p shared) t)))
+  (when invalidate-rows
+    (db-invalidate-dirty-rows db))
+  db)
+
 (defun db-invalidate-dirty-rows (db)
   "Force the next in-place persistence attempt to fall back to full row scan."
   (setf (asql-db-dirty-rows db) :overflow
@@ -228,7 +242,11 @@ Overflows cleanly to :OVERFLOW when > *DIRTY-ROWS-MAX* entries are tracked."
 
 (defun db-record-dirty-delete (db tname cell)
   "Record a fast-path single-row DELETE (TNAME :DELETE . CELL) for file-backed DBs.
-Overflows cleanly to :OVERFLOW when > *DIRTY-ROWS-MAX* entries are tracked."
+Overflows cleanly to :OVERFLOW when > *DIRTY-ROWS-MAX* entries are tracked.
+Always sets DIRTY-STRUCTURAL-P without clearing tracked deletes so
+%PERSIST-TRY-DIRTY-ROWS-FAST can still handle small deletes while
+%PERSIST-TRY-INCR-APPEND-FAST always fails closed."
+  (db-mark-dirty-structural db)
   (let* ((shared (asql-db-shared db))
          (shared-ok (and shared (not (db-isolated-p db)))))
     (when (or (asql-db-pager db) (and shared-ok (asql-db-pager shared)))
@@ -252,7 +270,7 @@ Overflows cleanly to :OVERFLOW when > *DIRTY-ROWS-MAX* entries are tracked."
 (defun db-mark-schema-dirty (db)
   "Note a schema change: the next persist rebuilds the whole image."
   (setf (asql-db-schema-dirty db) t)
-  (db-invalidate-dirty-rows db)
+  (db-mark-dirty-structural db t)
   (let ((shared (asql-db-shared db)))
     (when (and shared (not (db-isolated-p db)))
       (setf (asql-db-schema-dirty shared) t)))
@@ -265,7 +283,8 @@ Overflows cleanly to :OVERFLOW when > *DIRTY-ROWS-MAX* entries are tracked."
     (when (and dt (> (hash-table-count dt) 0)) (clrhash dt))
     (when (and di (> (hash-table-count di) 0)) (clrhash di)))
   (db-clear-dirty-rows db)
-  (setf (asql-db-schema-dirty db) nil)
+  (setf (asql-db-dirty-structural-p db) nil
+        (asql-db-schema-dirty db) nil)
   db)
 
 (defun db-dirty-p (db)
@@ -308,18 +327,48 @@ columns present in COLS (PostgreSQL sequences do not roll back)."
                 (when (> lval (cdr cell)) (setf (cdr cell) lval))
                 (push (cons cname lval) out))))))))
 
+(defun %copy-list-and-tail (list)
+  "Copy LIST returning (values copy last-cell)."
+  (when list
+    (let* ((head (cons (car list) nil))
+           (tail head))
+      (do ((cur (cdr list) (cdr cur)))
+          ((null cur) (values head tail))
+        (let ((cell (cons (car cur) nil)))
+          (setf (cdr tail) cell
+                tail cell))))))
+
+(defun %clone-col-hash (old-rows new-rows col-hash)
+  "Clone COL-HASH re-keyed to NEW-ROWS.  Bucket hash tables are immutable
+once built, so only the outer map and 3-element descriptor vectors are copied."
+  (when (and col-hash (> (hash-table-count col-hash) 0))
+    (let ((out (make-hash-table :test 'eql)))
+      (maphash (lambda (colidx entry)
+                 (when (and entry (eq (aref entry 0) old-rows))
+                   (setf (gethash colidx out)
+                         (vector new-rows (aref entry 1) (aref entry 2)))))
+               col-hash)
+      (when (> (hash-table-count out) 0) out))))
+
 (defun clone-table-for-view (tbl)
   "A fresh table struct sharing TBL's column defs and row vectors but owning
-its row list, so appends and deletes stay private to the clone."
-  (make-asql-table :name (asql-table-name tbl)
-                   :columns (asql-table-columns tbl)
-                   :rows (copy-list (asql-table-rows tbl))
-                   :uniques (asql-table-uniques tbl)
-                   :checks (asql-table-checks tbl)
-                   :strict (asql-table-strict tbl)
-                   :without-rowid (asql-table-without-rowid tbl)
-                   :foreign-keys (asql-table-foreign-keys tbl)
-                   :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs tbl))))
+its row list and mutable caches, so appends and deletes stay private to the clone.
+Re-keys immutable COL-HASH buckets (O(#cols)) and captures ROWS-TAIL in one pass;
+UNIQUE-CACHE is left NIL to avoid eagerly copying every table's hash tables on BEGIN."
+  (let ((old-rows (asql-table-rows tbl)))
+    (multiple-value-bind (new-rows new-tail) (%copy-list-and-tail old-rows)
+      (make-asql-table :name (asql-table-name tbl)
+                       :columns (asql-table-columns tbl)
+                       :rows new-rows
+                       :rows-tail (when new-tail (cons new-rows new-tail))
+                       :col-hash (%clone-col-hash old-rows new-rows (asql-table-col-hash tbl))
+                       :col-names-cache (asql-table-col-names-cache tbl)
+                       :uniques (asql-table-uniques tbl)
+                       :checks (asql-table-checks tbl)
+                       :strict (asql-table-strict tbl)
+                       :without-rowid (asql-table-without-rowid tbl)
+                       :foreign-keys (asql-table-foreign-keys tbl)
+                       :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs tbl))))))
 
 (defun copy-hash-shallow (ht)
   (let ((new (make-hash-table :test 'equal)))
@@ -1211,60 +1260,79 @@ applying declared view column aliases when ASQL-VIEW-COLUMNS is non-nil."
                  :fts-tables (copy-hash-shallow (db-fts-tables db))
                  :temp-triggers (copy-hash-shallow (asql-db-temp-triggers db))))
 
+(defun take-session-snapshot (db)
+  "Lightweight snapshot for a freshly detached pgwire session view: skips main
+tables/indexes/views/triggers/autoinc because ATTACH-DB-VIEW discards the
+private main copy on ROLLBACK."
+  (make-snapshot :tables nil
+                 :indexes nil
+                 :user-version (asql-db-user-version db)
+                 :attached-versions (attached-versions-snapshot db)
+                 :views nil
+                 :autoinc nil
+                 :temp-tables (copy-temp-tables db)
+                 :temp-indexes (copy-hash-shallow (asql-db-temp-indexes db))
+                 :temp-views (copy-hash-shallow (asql-db-temp-views db))
+                 :temp-autoinc (copy-hash-shallow (asql-db-temp-autoinc db))
+                 :triggers nil
+                 :fts-tables (copy-hash-shallow (db-fts-tables db))
+                 :temp-triggers (copy-hash-shallow (asql-db-temp-triggers db))))
+
 (defun restore-snapshot (db snap)
-  (let ((old-tables (asql-db-tables db))
-        (new (make-hash-table :test 'equal)))
-    (dolist (p (snapshot-tables snap))
-      (let* ((k (car p))
-             (src (cdr p))
-             (live (and old-tables (gethash k old-tables)))
-             (merged-seqs (if live
-                              (%merge-serial-seqs (asql-table-columns src)
-                                                  (asql-table-serial-seqs src)
-                                                  (asql-table-serial-seqs live))
-                              (%copy-serial-seqs (asql-table-serial-seqs src)))))
-        (setf (gethash k new)
-              (make-asql-table :name (asql-table-name src)
-                               :columns (asql-table-columns src)
-                               :rows (copy-list (asql-table-rows src))
-                               :uniques (asql-table-uniques src)
-                               :checks (asql-table-checks src)
-                               :strict (asql-table-strict src)
-                               :without-rowid (asql-table-without-rowid src)
-                               :foreign-keys (asql-table-foreign-keys src)
-                               :serial-seqs merged-seqs))))
-    (setf (asql-db-tables db) new)
-    (setf (asql-db-indexes db) (copy-db-indexes-of (snapshot-indexes snap)))
-    (when (snapshot-views snap)
-      (setf (asql-db-views db) (copy-hash-shallow (snapshot-views snap))))
-    (when (snapshot-autoinc snap)
-      (setf (asql-db-autoinc db) (copy-hash-shallow (snapshot-autoinc snap))))
-    (let ((old-temps (asql-db-temp-tables db))
-          (new-temps (make-hash-table :test 'equal))
-          (snap-temps (snapshot-temp-tables snap)))
-      (when snap-temps
-        (maphash (lambda (k src)
-                   (let* ((live (and old-temps (gethash k old-temps)))
-                          (merged-seqs (if live
-                                           (%merge-serial-seqs (asql-table-columns src)
-                                                               (asql-table-serial-seqs src)
-                                                               (asql-table-serial-seqs live))
-                                           (%copy-serial-seqs (asql-table-serial-seqs src)))))
-                     (setf (gethash k new-temps)
-                           (make-asql-table :name (asql-table-name src)
-                                            :columns (asql-table-columns src)
-                                            :rows (copy-list (asql-table-rows src))
-                                            :uniques (asql-table-uniques src)
-                                            :checks (asql-table-checks src)
-                                            :strict (asql-table-strict src)
-                                            :without-rowid (asql-table-without-rowid src)
-                                            :foreign-keys (asql-table-foreign-keys src)
-                                            :serial-seqs merged-seqs))))
-                 snap-temps))
-      (setf (asql-db-temp-tables db) new-temps))
-    (setf (asql-db-temp-indexes db) (copy-hash-shallow (snapshot-temp-indexes snap))
-          (asql-db-temp-views db) (copy-hash-shallow (snapshot-temp-views snap))
-          (asql-db-temp-autoinc db) (copy-hash-shallow (snapshot-temp-autoinc snap))))
+  (when (snapshot-tables snap)
+    (let ((old-tables (asql-db-tables db))
+          (new (make-hash-table :test 'equal)))
+      (dolist (p (snapshot-tables snap))
+        (let* ((k (car p))
+               (src (cdr p))
+               (live (and old-tables (gethash k old-tables)))
+               (merged-seqs (if live
+                                (%merge-serial-seqs (asql-table-columns src)
+                                                    (asql-table-serial-seqs src)
+                                                    (asql-table-serial-seqs live))
+                                (%copy-serial-seqs (asql-table-serial-seqs src)))))
+          (setf (gethash k new)
+                (make-asql-table :name (asql-table-name src)
+                                 :columns (asql-table-columns src)
+                                 :rows (copy-list (asql-table-rows src))
+                                 :uniques (asql-table-uniques src)
+                                 :checks (asql-table-checks src)
+                                 :strict (asql-table-strict src)
+                                 :without-rowid (asql-table-without-rowid src)
+                                 :foreign-keys (asql-table-foreign-keys src)
+                                 :serial-seqs merged-seqs))))
+      (setf (asql-db-tables db) new)
+      (setf (asql-db-indexes db) (copy-db-indexes-of (snapshot-indexes snap)))
+      (when (snapshot-views snap)
+        (setf (asql-db-views db) (copy-hash-shallow (snapshot-views snap))))
+      (when (snapshot-autoinc snap)
+        (setf (asql-db-autoinc db) (copy-hash-shallow (snapshot-autoinc snap))))))
+  (let ((old-temps (asql-db-temp-tables db))
+        (new-temps (make-hash-table :test 'equal))
+        (snap-temps (snapshot-temp-tables snap)))
+    (when snap-temps
+      (maphash (lambda (k src)
+                 (let* ((live (and old-temps (gethash k old-temps)))
+                        (merged-seqs (if live
+                                         (%merge-serial-seqs (asql-table-columns src)
+                                                             (asql-table-serial-seqs src)
+                                                             (asql-table-serial-seqs live))
+                                         (%copy-serial-seqs (asql-table-serial-seqs src)))))
+                   (setf (gethash k new-temps)
+                         (make-asql-table :name (asql-table-name src)
+                                          :columns (asql-table-columns src)
+                                          :rows (copy-list (asql-table-rows src))
+                                          :uniques (asql-table-uniques src)
+                                          :checks (asql-table-checks src)
+                                          :strict (asql-table-strict src)
+                                          :without-rowid (asql-table-without-rowid src)
+                                          :foreign-keys (asql-table-foreign-keys src)
+                                          :serial-seqs merged-seqs))))
+               snap-temps))
+    (setf (asql-db-temp-tables db) new-temps))
+  (setf (asql-db-temp-indexes db) (copy-hash-shallow (snapshot-temp-indexes snap))
+        (asql-db-temp-views db) (copy-hash-shallow (snapshot-temp-views snap))
+        (asql-db-temp-autoinc db) (copy-hash-shallow (snapshot-temp-autoinc snap)))
   (when (snapshot-fts-tables snap)
     (setf (asql-db-fts-tables db) (copy-hash-shallow (snapshot-fts-tables snap))))
   (when (snapshot-triggers snap)
@@ -2125,6 +2193,7 @@ raising RAISE(IGNORE) skips the row."
 (defun insert-replace-row (st cand)
   "INSERT OR REPLACE one row: delete every row conflicting on any PRIMARY KEY /
 UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
+  (db-mark-dirty-structural (ins-state-db st) t)
   (let* ((tbl (ins-state-tbl st))
          (db (ins-state-db st))
          (params (ins-state-params st))
@@ -2338,6 +2407,11 @@ restores the pre-statement rows."
                                :rows rows
                                :tail (last rows)
                                :tally 0)))
+      (when (or (eq or-clause :replace)
+                (triggers-present-p db tkey :insert)
+                (triggers-present-p db tkey :update)
+                (triggers-present-p db tkey :delete))
+        (db-mark-dirty-structural db t))
       (validate-active-triggers db tbl :insert nil)
       (dolist (scols update-setcols-list)
         (validate-active-triggers db tbl :update scols))
@@ -3024,6 +3098,158 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
                     (setf (asql-db-last-changes db) 0)))
               res)))))))
 
+(defun %exec-update-pk-in-fast (db stmt params tname tbl alias)
+  "Fast path for `UPDATE t SET ... WHERE <int-pk> IN (lit-or-param, ...)` with
+simple arithmetic/literal SET expressions and no FK/UNIQUE/index/generated
+column impact.  Replaces matched cell CARs with copied vectors so the row list
+spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intact."
+  (let ((from (stmt-update-from stmt))
+        (returning (stmt-update-returning stmt))
+        (ctes (stmt-update-ctes stmt))
+        (where (stmt-update-where stmt))
+        (sets (stmt-update-sets stmt)))
+    (when (or from returning ctes (null where) (null sets)
+              (asql-table-without-rowid tbl)
+              (not (asql.sql::in-expr-p where))
+              (asql.sql::in-expr-not-p where)
+              (asql.sql::in-expr-query where)
+              (null (asql.sql::in-expr-items where)))
+      (return-from %exec-update-pk-in-fast nil))
+    (let* ((cols (asql-table-columns tbl))
+           (ncols (length cols))
+           (pk-col nil)
+           (arg (asql.sql::in-expr-arg where)))
+      (unless (asql.sql::col-expr-p arg)
+        (return-from %exec-update-pk-in-fast nil))
+      (let ((qt (asql.sql::col-expr-table arg))
+            (qn (asql.sql::col-expr-name arg)))
+        (when (and qt (not (string= qt alias)))
+          (return-from %exec-update-pk-in-fast nil))
+        (dotimes (i ncols)
+          (let ((ci (aref cols i)))
+            (when (colinfo-generated-expr ci)
+              (return-from %exec-update-pk-in-fast nil))
+            (when (colinfo-primary-key ci)
+              (when (or pk-col
+                        (colinfo-pk-desc ci)
+                        (not (string-equal (or (colinfo-type ci) "") "INTEGER")))
+                (return-from %exec-update-pk-in-fast nil))
+              (setq pk-col i))))
+        (unless (and pk-col (string= qn (colinfo-name (aref cols pk-col))))
+          (return-from %exec-update-pk-in-fast nil))
+        ;; Extract integer keys from IN list.
+        (let ((keys nil))
+          (dolist (it (asql.sql::in-expr-items where))
+            (let ((kv nil) (kok nil))
+              (cond
+                ((asql.sql::lit-expr-p it)
+                 (setq kv (asql.sql::lit-expr-value it) kok t))
+                ((asql.sql::param-expr-p it)
+                 (let ((idx (asql.sql::param-expr-index it)))
+                   (when (and idx (vectorp params) (<= idx (length params)))
+                     (setq kv (aref params (1- idx)) kok t)))))
+              (unless (and kok (integerp kv))
+                (return-from %exec-update-pk-in-fast nil))
+              (push kv keys)))
+          (let* ((cnames (table-col-name-vec tbl))
+                 (resolved (resolve-assignment-columns tbl sets))
+                 (tidxs (mapcar #'car resolved))
+                 (tnames (mapcar (lambda (s) (colinfo-name (aref cols (car s))))
+                                 resolved)))
+            ;; Bail out on triggers, PK/UNIQUE/unique-index/expression-index, or FK columns.
+            (when (or (member pk-col tidxs :test #'=)
+                      (trigger-fire-enabled-p db (asql-table-name tbl) :update tnames))
+              (return-from %exec-update-pk-in-fast nil))
+            (when (some (lambda (ucs)
+                          (some (lambda (ci) (member ci tidxs :test #'=)) ucs))
+                        (unique-constraint-columns tbl))
+              (return-from %exec-update-pk-in-fast nil))
+            (let ((ih (asql-db-indexes db))
+                  (tbl-name (asql-table-name tbl)))
+              (when ih
+                (maphash (lambda (in ix)
+                           (declare (ignore in))
+                           (when (and (string= (asql-index-table ix) tbl-name)
+                                      (or (asql-index-key-exprs ix)
+                                          (and (asql-index-unique ix)
+                                               (or (asql-index-predicate ix)
+                                                   (some (lambda (cn)
+                                                           (member cn tnames :test #'string=))
+                                                         (asql-index-columns ix))))))
+                             (return-from %exec-update-pk-in-fast nil)))
+                         ih)))
+            (when (asql-db-foreign-keys db)
+              (when (or (some (lambda (ci) (colinfo-fks (aref cols ci))) tidxs)
+                        (some (lambda (tfk)
+                                (some (lambda (cn) (member cn tnames :test #'string=))
+                                      (first tfk)))
+                              (asql-table-foreign-keys tbl)))
+                (return-from %exec-update-pk-in-fast nil))
+              (let ((specs (fk-child-specs-referencing db tname)))
+                (when (and specs
+                           (some (lambda (sp)
+                                   (let ((pcols (third (third sp))))
+                                     (or (null pcols)
+                                         (some (lambda (pc) (member pc tnames :test #'string=))
+                                               pcols))))
+                                 specs))
+                  (return-from %exec-update-pk-in-fast nil))))
+            ;; Scan rows with direct integer PK comparison (no eval-expr / row->frame),
+            ;; validate all new rows before committing any mutation.
+            (let* ((strict-p (asql-table-strict tbl))
+                   (pg-p (postgres-dialect-p))
+                   (affs (unless (or strict-p pg-p) (%cached-table-affs cols)))
+                   (patches nil)
+                   (changed nil)
+                   (count 0))
+              (do ((cell (asql-table-rows tbl) (cdr cell)))
+                  ((null cell))
+                (let* ((r (car cell))
+                       (rv (aref r pk-col)))
+                  (when (and (integerp rv) (member rv keys :test #'eql))
+                    (let ((nr (vec-copy r)))
+                      (dolist (s resolved)
+                        (let ((idx (car s)))
+                          (multiple-value-bind (val ok)
+                              (%update-pk-eval-simple-expr (cdr s) alias cnames r params)
+                            (unless ok
+                              (return-from %exec-update-pk-in-fast nil))
+                            (cond
+                              (strict-p
+                               (setq val (strict-check-value (asql-table-name tbl)
+                                                             (aref cols idx) val)))
+                              (pg-p
+                               (setq val (pg-check-column-value (asql-table-name tbl)
+                                                                (aref cols idx) val)))
+                              (t
+                               (let ((aff (aref affs idx)))
+                                 (unless (eq aff :blob)
+                                   (setq val (sql-apply-affinity val aff))))))
+                            (when (and (colinfo-not-null (aref cols idx)) (sql-null-p val))
+                              (error 'sql-runtime-error :code "23502"
+                                     :message (format nil "NOT NULL constraint failed: ~A.~A"
+                                                      (asql-table-name tbl)
+                                                      (colinfo-name (aref cols idx)))))
+                            (setf (aref nr idx) val))))
+                      (push (cons cell nr) patches)
+                      (push nr changed)
+                      (incf count)))))
+              (when (and (> count 0) (%table-has-checks-p tbl))
+                (validate-checks tbl changed db params))
+              ;; Commit point: patch matched cell CARs in place (rows spine stays intact).
+              (when (> count 0)
+                (let ((tname-dirty (if (%sql-name-has-dot-p tname)
+                                       (db-catalog-key db tname)
+                                       tname)))
+                  (dolist (p patches)
+                    (setf (car (car p)) (cdr p))
+                    (db-record-dirty-row db tname-dirty (car p)))
+                  (when (asql-table-col-hash tbl)
+                    (setf (asql-table-col-hash tbl) nil))
+                  (db-mark-table-dirty db tname-dirty)))
+              (setq *exec-update-pk-fast-hit* t)
+              (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count)))))))))
+
 (defun exec-update (db stmt params)
   (let ((tname (stmt-update-table stmt)))
     (multiple-value-bind (kind target) (%lookup-dml-target db tname)
@@ -3034,6 +3260,9 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
         (let ((fast-res (%exec-update-pk-fast db stmt params tname tbl alias)))
           (when fast-res
             (return-from exec-update fast-res)))
+        (let ((in-fast-res (%exec-update-pk-in-fast db stmt params tname tbl alias)))
+          (when in-fast-res
+            (return-from exec-update in-fast-res)))
         (let* ((cnamev (table-col-name-vec tbl))
                (groups (list (cons alias cnamev)))
                (resolved (resolve-assignment-columns tbl (stmt-update-sets stmt)))
@@ -3051,7 +3280,10 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
             (when (and (postgres-dialect-p) returning from)
               (let ((src (build-from from db params nil)))
                 (validate-returning-subqueries returning alias cnamev db (rsource-groups src))))
-            (return-from exec-update (exec-update-triggered db stmt params)))
+            (return-from exec-update
+              (progn
+                (db-mark-dirty-structural db t)
+                (exec-update-triggered db stmt params))))
         (if from
             ;; UPDATE ... FROM: nested loop of every target row against the FROM
             ;; sources; the first matching source row updates the target row (SQLite
@@ -3103,18 +3335,104 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
           (when (fboundp 'fts5-reject-locale-blob)
             (funcall 'fts5-reject-locale-blob db tbl changed))
           ;; NOT NULL / CHECK / FOREIGN KEY only apply to the rows this UPDATE
-          ;; rewrote; uniqueness is checked against the whole post-update row set
-          (validate-row-set tbl new-rows changed db params)
-          ;; a child row still pointing at a key this UPDATE removes refuses it,
-          ;; unless the foreign key cascades, nulls, or defaults the child column
-          (let ((snap (and (asql-db-foreign-keys db) (snapshot-all-table-rows db)))
-                (old (asql-table-rows tbl))
-                (sorted (sort-without-rowid-row-list tbl new-rows)))
-            (setf (asql-table-rows tbl) sorted)
-            (clear-table-row-caches tbl)
-            (handler-case (fk-enforce-parent-change db tname old new-rows params :update)
-              (error (e) (when snap (restore-table-rows-snapshot snap)) (error e)))
-            (sort-without-rowid-rows tbl)))
+          ;; rewrote; skip full-table uniqueness, snapshot-all-table-rows, and
+          ;; fk-enforce-parent-change when no updated column affects them.
+          (let* ((cols (asql-table-columns tbl))
+                 (has-gen (dotimes (i (length cols) nil)
+                            (when (colinfo-generated-expr (aref cols i))
+                              (return t))))
+                 (touches-unique
+                   (or has-gen
+                       (let ((tidxs (mapcar #'car resolved))
+                             (tnames (mapcar (lambda (s) (colinfo-name (aref cols (car s))))
+                                             resolved))
+                             (ih (asql-db-indexes db))
+                             (tbl-name (asql-table-name tbl)))
+                         (or (some (lambda (ucs)
+                                     (some (lambda (ci) (member ci tidxs :test #'=)) ucs))
+                                   (unique-constraint-columns tbl))
+                             (and ih
+                                  (let ((hit nil))
+                                    (maphash (lambda (in ix)
+                                               (declare (ignore in))
+                                               (when (and (not hit)
+                                                          (string= (asql-index-table ix) tbl-name)
+                                                          (or (asql-index-key-exprs ix)
+                                                              (and (asql-index-unique ix)
+                                                                   (or (asql-index-predicate ix)
+                                                                       (some (lambda (cn)
+                                                                               (member cn tnames :test #'string=))
+                                                                             (asql-index-columns ix))))))
+                                                 (setq hit t)))
+                                             ih)
+                                    hit))))))
+                 (touches-parent-fk
+                   (and (asql-db-foreign-keys db)
+                        (or has-gen
+                            (let ((specs (fk-child-specs-referencing db tname)))
+                              (when specs
+                                (let ((tnames (mapcar (lambda (s) (colinfo-name (aref cols (car s))))
+                                                      resolved)))
+                                  (some (lambda (sp)
+                                          (let ((pcols (third (third sp))))
+                                            (or (null pcols)
+                                                (some (lambda (pc) (member pc tnames :test #'string=))
+                                                      pcols))))
+                                        specs)))))))
+                 (touches-child-fk
+                   (and (asql-db-foreign-keys db)
+                        (or has-gen
+                            (let ((tidxs (mapcar #'car resolved))
+                                  (tnames (mapcar (lambda (s) (colinfo-name (aref cols (car s))))
+                                                  resolved)))
+                              (or (some (lambda (ci) (colinfo-fks (aref cols ci))) tidxs)
+                                  (some (lambda (tfk)
+                                          (some (lambda (cn) (member cn tnames :test #'string=))
+                                                (first tfk)))
+                                        (asql-table-foreign-keys tbl))))))))
+            (if touches-unique
+                (validate-row-set tbl new-rows changed db params)
+                (let ((ncols (length cols))
+                      (strict-p (asql-table-strict tbl))
+                      (pg-p (postgres-dialect-p))
+                      (affs (unless (or (asql-table-strict tbl) (postgres-dialect-p))
+                              (%cached-table-affs cols))))
+                  (dolist (r changed)
+                    (dotimes (i ncols)
+                      (let ((c (aref cols i)))
+                        (cond
+                          (strict-p
+                           (setf (aref r i) (strict-check-value (asql-table-name tbl) c (aref r i))))
+                          (pg-p
+                           (let* ((ov (aref r i))
+                                  (nv (pg-check-column-value (asql-table-name tbl) c ov)))
+                             (unless (eq nv ov) (setf (aref r i) nv))))
+                          (t
+                           (let ((aff (aref affs i)))
+                             (unless (eq aff :blob)
+                               (let* ((ov (aref r i))
+                                      (nv (sql-apply-affinity ov aff)))
+                                 (unless (eq nv ov) (setf (aref r i) nv)))))))
+                        (when (and (colinfo-not-null c) (sql-null-p (aref r i)))
+                          (error 'sql-runtime-error :code "23502"
+                                 :message (format nil "NOT NULL constraint failed: ~A.~A"
+                                                  (asql-table-name tbl) (colinfo-name c)))))))
+                  (when (%table-has-checks-p tbl)
+                    (validate-checks tbl changed db params))
+                  (when touches-child-fk
+                    (validate-foreign-keys tbl changed db nil :replace new-rows))))
+            (if touches-parent-fk
+                (let ((snap (snapshot-all-table-rows db))
+                      (old (asql-table-rows tbl))
+                      (sorted (sort-without-rowid-row-list tbl new-rows)))
+                  (setf (asql-table-rows tbl) sorted)
+                  (clear-table-row-caches tbl)
+                  (handler-case (fk-enforce-parent-change db tname old new-rows params :update)
+                    (error (e) (when snap (restore-table-rows-snapshot snap)) (error e)))
+                  (sort-without-rowid-rows tbl))
+                (progn
+                  (setf (asql-table-rows tbl) (sort-without-rowid-row-list tbl new-rows))
+                  (clear-table-row-caches tbl)))))
         (when (zerop count)
           (setf (asql-table-rows tbl) (sort-without-rowid-row-list tbl new-rows)))
         (clear-table-row-caches tbl)
@@ -3299,7 +3617,7 @@ through to general EXEC-DELETE with zero mutation."
                         (when (and dht (not (gethash tname-dirty dht)))
                           (setf (gethash tname-dirty dht) t)))))
                 (if (null (asql-table-rows tbl))
-                    (db-invalidate-dirty-rows db)
+                    (db-mark-dirty-structural db t)
                     (db-record-dirty-delete db tname-dirty cell)))
               (setq *exec-update-pk-fast-hit* t)
               *delete-0-1-result*)))))))
@@ -3383,6 +3701,7 @@ quoted aliases like AS \"T\" stay distinct from unquoted t."
         (when returning
           (validate-returning-subqueries returning alias cnamev db))
         (when (trigger-fire-enabled-p db (asql-table-name tbl) :delete)
+          (db-mark-dirty-structural db t)
           (return-from exec-delete (exec-delete-triggered db stmt params)))
         (dolist (r (asql-table-rows tbl))
           (let* ((frame (row->frame groups r))
@@ -3408,7 +3727,9 @@ quoted aliases like AS \"T\" stay distinct from unquoted t."
         (when (null (asql-table-rows tbl))
           (setf (asql-table-max-rowid tbl) 0))
         (clear-table-row-caches tbl)
-        (when (> count 0) (db-mark-table-dirty db tname))
+        (when (> count 0)
+          (db-mark-dirty-structural db t)
+          (db-mark-table-dirty db tname))
         (if rplan
             (make-exec-result :columns (mapcar #'cdr rplan)
                               :rows (mapcar (lambda (r)
@@ -3568,6 +3889,7 @@ PTABLE's NEW-ROWS are already installed in the catalog."
                        (setq keep (nreverse keep))
                        (setf (asql-table-rows ctbl) keep)
                        (clear-table-row-caches ctbl)
+                       (db-mark-dirty-structural db t)
                        (db-mark-table-dirty db ctname)
                        (let ((*fk-cascade-depth* (1+ *fk-cascade-depth*)))
                          (fk-enforce-parent-change db ctname before keep params :delete))))
@@ -3599,6 +3921,7 @@ PTABLE's NEW-ROWS are already installed in the catalog."
                        (setf (asql-table-rows ctbl)
                              (sort-without-rowid-row-list ctbl newrows))
                        (clear-table-row-caches ctbl)
+                       (db-mark-dirty-structural db t)
                        (db-mark-table-dirty db ctname)
                        (validate-row-set ctbl (asql-table-rows ctbl) changed db params)
                        (let ((*fk-cascade-depth* (1+ *fk-cascade-depth*)))
@@ -4091,7 +4414,9 @@ the last remaining column is refused loudly rather than left dangling."
     ;; on, so nothing it writes is visible to another connection before COMMIT
     (detach-db-view db)
     (setf (asql-db-tx-active db) t
-          (asql-db-tx-snapshot db) (take-snapshot db)
+          (asql-db-tx-snapshot db) (if (asql-db-shared db)
+                                       (take-session-snapshot db)
+                                       (take-snapshot db))
           (asql-db-savepoints db) nil
           (asql-db-tx-isolation db) iso
           (asql-db-ssi-tx db) (if (string= iso "serializable")
@@ -4108,14 +4433,56 @@ the last remaining column is refused loudly rather than left dangling."
   (begin-tx (asql-db-txm db))
   (make-exec-result :command-p t :tag "BEGIN"))
 
-(defun tx-replay-into-shared (db shared)
+(defun %prune-dead-serial-seqs (db)
+  "Remove any PG SERIAL sequence entry whose column no longer exists in TBL
+(handles committed DROP COLUMN without losing progress on ROLLBACK)."
+  (when db
+    (maphash (lambda (k tbl)
+               (declare (ignore k))
+               (let ((seqs (asql-table-serial-seqs tbl)))
+                 (when seqs
+                   (let* ((cols (asql-table-columns tbl))
+                          (kept (remove-if-not
+                                 (lambda (pair)
+                                   (let ((cn (car pair)))
+                                     (find-if (lambda (c) (string= (colinfo-name c) cn))
+                                              cols)))
+                                 seqs)))
+                     (unless (= (length kept) (length seqs))
+                       (setf (asql-table-serial-seqs tbl) kept))))))
+             (asql-db-tables db)))
+  (values))
+
+(defun %merge-session-serial-seqs-to-shared (db shared)
+  "Propagate PG SERIAL sequence advancements from a detached session view DB
+back into SHARED (PostgreSQL sequences do not roll back)."
+  (when (and shared (db-isolated-p db))
+    (let ((stables (asql-db-tables shared))
+          (advanced nil))
+      (maphash (lambda (k tbl)
+                 (let ((seqs (asql-table-serial-seqs tbl)))
+                   (when seqs
+                     (let ((stbl (gethash k stables)))
+                       (when stbl
+                         (let* ((old (asql-table-serial-seqs stbl))
+                                (merged (%merge-serial-seqs (asql-table-columns stbl)
+                                                            old seqs)))
+                           (unless (equal old merged)
+                             (setf (asql-table-serial-seqs stbl) merged
+                                   advanced t))))))))
+               (asql-db-tables db))
+      (when advanced
+        (setf (asql-db-schema-dirty shared) t))))
+  (values))
+
+(defun tx-replay-into-shared (db shared &optional existing-snap)
   "Replay the statements DB recorded during its isolated transaction against
 SHARED's latest committed catalog.  SHARED is restored (without replacing its
 hash tables, so other sessions keep sharing it) when any statement fails, so a
 refused COMMIT publishes nothing at all."
   (let ((log (reverse (asql-db-txlog db))))
     (when log
-      (let ((snap (take-snapshot shared)))
+      (let ((snap (or existing-snap (take-snapshot shared))))
         (handler-case
             (dolist (entry log)
               (exec-statement-1 shared (car entry) (cdr entry)))
@@ -4137,9 +4504,9 @@ refused COMMIT publishes nothing at all."
           ;; 2. merge the session's changes into the latest committed catalog
           ;; (validate SSI *after* replay succeeds, rolling back shared snapshot
           ;; if SSI aborts, so a replay failure never leaves a phantom SSI commit)
-          (let ((shared-snap (and shared (take-snapshot shared))))
+          (let ((shared-snap (and shared (asql-db-ssi-tx db) (take-snapshot shared))))
             (when shared
-              (tx-replay-into-shared db shared))
+              (tx-replay-into-shared db shared shared-snap))
             (when (asql-db-ssi-tx db)
               (handler-case
                   (asql.wal:ssi-validate-and-commit (db-ssi-tracker db) (asql-db-ssi-tx db))
@@ -4167,7 +4534,11 @@ refused COMMIT publishes nothing at all."
                        (or (setting-get db "default_transaction_read_only")
                            "off"))
           (when shared
-            (attach-db-view db)))
+            (%prune-dead-serial-seqs shared)
+            (%merge-session-serial-seqs-to-shared db shared)
+            (attach-db-view db))
+          (unless shared
+            (%prune-dead-serial-seqs db)))
       (error (e)
         ;; a failed COMMIT keeps the transaction open (and its deferred
         ;; obligations pending) so the client can ROLLBACK or retry COMMIT;
@@ -4206,6 +4577,9 @@ refused COMMIT publishes nothing at all."
                (or (setting-get db "default_transaction_read_only")
                    "off"))
   ;; throw the private working copy away: the session sees committed rows again
+  ;; (after propagating any consumed PG SERIAL sequence values to SHARED).
+  (when (asql-db-shared db)
+    (%merge-session-serial-seqs-to-shared db (asql-db-shared db)))
   (attach-db-view db)
   (make-exec-result :command-p t :tag "ROLLBACK"))
 
@@ -4213,7 +4587,9 @@ refused COMMIT publishes nothing at all."
   (unless (asql-db-tx-active db)
     (detach-db-view db)
     (setf (asql-db-tx-active db) t
-          (asql-db-tx-snapshot db) (take-snapshot db)))
+          (asql-db-tx-snapshot db) (if (asql-db-shared db)
+                                       (take-session-snapshot db)
+                                       (take-snapshot db))))
   (savepoint-tx (asql-db-txm db) name)
   ;; the savepoint also remembers how many statements had been recorded, so a
   ;; ROLLBACK TO never replays a statement that was rolled back, and whether a
@@ -4244,7 +4620,7 @@ refused COMMIT publishes nothing at all."
              :message (format nil "no such savepoint: ~A" name)))
     (rollback-to-savepoint-tx (asql-db-txm db) name)
     (restore-snapshot db (second sp))
-    (db-invalidate-dirty-rows db)
+    (db-mark-dirty-structural db t)
     (tx-log-truncate db (third sp))
     ;; deferred-constraint state returns to what it was at the savepoint;
     ;; PRAGMA defer_foreign_keys is left alone by ROLLBACK TO
@@ -4743,7 +5119,7 @@ CTEs, views, subqueries, and catalog virtual tables."
      (let* ((name (table-ref-name from))
             (schema (asql.sql::table-ref-schema from))
             (alias (or (table-ref-alias from) name)))
-       (when (and (not (and (pg-real-schema-name-p schema)
+       (when (and (not (and (null schema)
                             (member name cte-names :test #'string=)))
                   (fboundp 'relation-resolve))
          (multiple-value-bind (kind obj) (relation-resolve db schema name)
@@ -5071,7 +5447,9 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                                (%try-exec-update-pk-fast-direct db stmt params))
                           (exec-statement-1 db stmt params))))
             (unless *exec-update-pk-fast-hit*
-              (db-invalidate-dirty-rows db))
+              (if (or (stmt-insert-p stmt) (stmt-update-p stmt))
+                  (db-invalidate-dirty-rows db)
+                  (db-mark-dirty-structural db t)))
             (when (asql-db-ssi-tx db)
               (ssi-record-stmt db stmt))
             (when (asql-db-shared db)
@@ -5098,7 +5476,9 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                  (let* ((*exec-update-pk-fast-hit* nil)
                         (res (exec-statement-1 db stmt params)))
                    (unless *exec-update-pk-fast-hit*
-                     (db-invalidate-dirty-rows db))
+                     (if (or (stmt-insert-p stmt) (stmt-update-p stmt))
+                         (db-invalidate-dirty-rows db)
+                         (db-mark-dirty-structural db t)))
                    (when (asql-db-ssi-tx db)
                      (ssi-record-stmt db stmt))
                    (tx-log-record db stmt params)
@@ -5289,7 +5669,9 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                      (when (and (not *exec-update-pk-fast-hit*)
                                 (not read-only)
                                 (not is-tx-ctrl))
-                       (db-invalidate-dirty-rows db))
+                       (if (or (stmt-insert-p stmt) (stmt-update-p stmt))
+                           (db-invalidate-dirty-rows db)
+                           (db-mark-dirty-structural db t)))
                      ;; inside an isolated session transaction, remember the change so COMMIT
                      ;; can merge it into the latest committed catalog
                      (tx-log-record db stmt params)
