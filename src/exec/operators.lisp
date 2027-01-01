@@ -1276,11 +1276,15 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
           "json")
          ((member fn '("jsonb" "jsonb_object" "jsonb_build_object" "jsonb_build_array"
                        "to_jsonb" "jsonb_set" "jsonb_set_lax" "jsonb_insert"
-                       "jsonb_strip_nulls" "jsonb_pretty" "jsonb_concat"
+                       "jsonb_strip_nulls" "jsonb_concat"
                        "jsonb_delete" "jsonb_delete_path" "jsonb_extract_path"
                        "jsonb_agg" "jsonb_object_agg")
                   :test #'string=)
           "jsonb")
+         ((member fn '("jsonb_pretty" "json_extract_path_text" "jsonb_extract_path_text"
+                       "json_typeof" "jsonb_typeof")
+                  :test #'string=)
+          "text")
          (t nil))))
     ((subquery-expr-p e)
      (let ((fe (%pg-subquery-first-expr (subquery-expr-query e))))
@@ -1452,6 +1456,19 @@ raise SQLSTATE 42809 matching PostgreSQL."
                          always (digit-char-p (char s i))))
           (parse-integer s))))))
 
+(defun %pg-validate-array-bound-pair (lb ub)
+  "Validate a single PG array [lb:ub] bound pair."
+  (when (or (< lb -2147483648) (> lb 2147483647)
+            (< ub -2147483648) (> ub 2147483647))
+    (error 'sql-runtime-error :code "54000"
+           :message "array bound is out of integer range"))
+  (when (< ub lb)
+    (error 'sql-runtime-error :code "2202E"
+           :message "upper bound cannot be less than lower bound"))
+  (when (= ub 2147483647)
+    (error 'sql-runtime-error :code "54000"
+           :message (format nil "array upper bound is too large: ~D" ub))))
+
 (defun %pg-extract-array-bounds (s)
   "Parse optional leading 1D `[lb:ub]=' or `[ub]=' prefix from PG array literal S.
 Returns (VALUES body has-bounds lb ub)."
@@ -1468,12 +1485,16 @@ Returns (VALUES body has-bounds lb ub)."
                       (let ((lb (%pg-parse-strict-int (subseq s 1 colon)))
                             (ub (%pg-parse-strict-int (subseq s (1+ colon) rbrack))))
                         (if (and lb ub)
-                            (values (pg-trim-ws (subseq s (1+ eqpos))) t lb ub)
+                            (progn
+                              (%pg-validate-array-bound-pair lb ub)
+                              (values (pg-trim-ws (subseq s (1+ eqpos))) t lb ub))
                             (values s nil nil nil)))
                       (values s nil nil nil))
                   (let ((ub (%pg-parse-strict-int (subseq s 1 rbrack))))
                     (if ub
-                        (values (pg-trim-ws (subseq s (1+ eqpos))) t 1 ub)
+                        (progn
+                          (%pg-validate-array-bound-pair 1 ub)
+                          (values (pg-trim-ws (subseq s (1+ eqpos))) t 1 ub))
                         (values s nil nil nil))))
               (values s nil nil nil)))
         (values s nil nil nil))))
@@ -1508,16 +1529,7 @@ Raises 22P02/2202E/54000 on malformed or out-of-range bracket prefixes."
                      (setq lb 1
                            ub (%pg-parse-strict-int (subseq s (1+ i) rbrack))))
                  (unless (and lb ub) (fail-malformed))
-                 (when (or (< lb -2147483648) (> lb 2147483647)
-                           (< ub -2147483648) (> ub 2147483647))
-                   (error 'sql-runtime-error :code "54000"
-                          :message "array bound is out of integer range"))
-                 (when (< ub lb)
-                   (error 'sql-runtime-error :code "2202E"
-                          :message "upper bound cannot be less than lower bound"))
-                 (when (= ub 2147483647)
-                   (error 'sql-runtime-error :code "54000"
-                          :message (format nil "array upper bound is too large: ~D" ub)))
+                 (%pg-validate-array-bound-pair lb ub)
                  (push (cons lb ub) bounds)
                  (when (> (length bounds) 6)
                    (error 'sql-runtime-error :code "54000"
@@ -1624,18 +1636,24 @@ Rejects empty elements (`{foo,,bar}', `{1,}'), stray quotes (`{a\"b\"}', `{\"a\"
 (defun %pg-parse-array-literal (s)
   "Parse a 1D PostgreSQL array literal string S into a list of strings / +sql-null+.
 Raises SQLSTATE 22P02 if S is not a valid `{...}' literal."
-  (let* ((trimmed (pg-trim-ws s))
-         (body (%pg-strip-array-bounds trimmed))
-         (n (length body)))
-    (unless (and (>= n 2)
-                 (char= (char body 0) #\{)
-                 (char= (char body (1- n)) #\}))
-      (error 'sql-runtime-error :code "22P02"
-             :message (format nil "malformed array literal: \"~A\"" s)))
-    (let ((inner (pg-trim-ws (subseq body 1 (1- n)))))
-      (if (= (length inner) 0)
-          nil
-          (%pg-parse-array-1d-strict inner s)))))
+  (let ((trimmed (pg-trim-ws s)))
+    (multiple-value-bind (body has-bounds lb ub)
+        (%pg-extract-array-bounds trimmed)
+      (let ((n (length body)))
+        (unless (and (>= n 2)
+                     (char= (char body 0) #\{)
+                     (char= (char body (1- n)) #\}))
+          (error 'sql-runtime-error :code "22P02"
+                 :message (format nil "malformed array literal: \"~A\"" s)))
+        (let* ((inner (pg-trim-ws (subseq body 1 (1- n))))
+               (elems (if (= (length inner) 0)
+                          nil
+                          (%pg-parse-array-1d-strict inner s))))
+          (when has-bounds
+            (when (or (null elems) (/= (1+ (- ub lb)) (length elems)))
+              (error 'sql-runtime-error :code "22P02"
+                     :message (format nil "malformed array literal: \"~A\"" s))))
+          elems)))))
 
 (defun %pg-format-array-float (x)
   "Format float X (or canonical PG special float string) as PG array text:
@@ -1907,9 +1925,186 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
                            (round (* sec-rat 1000000)))))
             (if neg (- tot-us) tot-us)))))))
 
+(defun %pg-parse-interval-ym (tok)
+  "Parse SQL-standard [+-]Y-M into signed integer months, or NIL."
+  (let ((n (length tok))
+        (i 0)
+        (neg nil))
+    (when (= n 0) (return-from %pg-parse-interval-ym nil))
+    (when (or (char= (char tok 0) #\+) (char= (char tok 0) #\-))
+      (setq neg (char= (char tok 0) #\-))
+      (incf i))
+    (let ((dash (position #\- tok :start i)))
+      (when (and dash (> dash i) (< (1+ dash) n))
+        (let ((y-s (subseq tok i dash))
+              (m-s (subseq tok (1+ dash))))
+          (when (and (every #'digit-char-p y-s)
+                     (every #'digit-char-p m-s))
+            (let ((tot (+ (* (parse-integer y-s) 12) (parse-integer m-s))))
+              (if neg (- tot) tot))))))))
+
+(defun %pg-tokenize-interval-chunk (chunk)
+  "Split CHUNK at glued numeric/alpha boundaries (e.g. `1day', `1y2m') while preserving HMS and Y-M."
+  (when (or (position #\: chunk) (%pg-parse-interval-ym chunk))
+    (return-from %pg-tokenize-interval-chunk (list chunk)))
+  (let ((n (length chunk))
+        (i 0)
+        (out nil))
+    (loop while (< i n) do
+      (let ((ch (char chunk i)))
+        (cond
+          ((or (digit-char-p ch)
+               (and (or (char= ch #\+) (char= ch #\-))
+                    (< (1+ i) n)
+                    (or (digit-char-p (char chunk (1+ i)))
+                        (char= (char chunk (1+ i)) #\.)))
+               (and (char= ch #\.)
+                    (< (1+ i) n)
+                    (digit-char-p (char chunk (1+ i)))))
+           (let ((start i)
+                 (saw-dot nil))
+             (when (or (char= ch #\+) (char= ch #\-)) (incf i))
+             (loop while (< i n) do
+               (let ((c (char chunk i)))
+                 (cond
+                   ((digit-char-p c) (incf i))
+                   ((and (not saw-dot) (char= c #\.))
+                    (setq saw-dot t)
+                    (incf i))
+                   (t (return)))))
+             (push (subseq chunk start i) out)))
+          ((alpha-char-p ch)
+           (let ((start i))
+             (loop while (and (< i n) (alpha-char-p (char chunk i))) do (incf i))
+             (push (subseq chunk start i) out)))
+          (t (return-from %pg-tokenize-interval-chunk (list chunk))))))
+    (nreverse out)))
+
+(defun %pg-parse-iso8601-interval (trimmed)
+  "Parse ISO 8601 interval string starting with P/p into (values months days us) or NIL."
+  (let ((n (length trimmed)))
+    (when (and (>= n 2) (char-equal (char trimmed 0) #\P))
+      (let ((rest (subseq trimmed 1))
+            (months 0)
+            (days 0)
+            (us 0)
+            (saw-any nil))
+        ;; Alternative ISO 8601: PYYYY-MM-DDTHH:MM:SS[.fff]
+        (let ((tpos (position #\T rest :test #'char-equal)))
+          (when (and (find #\- rest) (not (find #\Y rest :test #'char-equal))
+                     (not (find #\D rest :test #'char-equal))
+                     (not (find #\W rest :test #'char-equal)))
+            (let ((dpart (if tpos (subseq rest 0 tpos) rest))
+                  (tpart (when tpos (subseq rest (1+ tpos)))))
+              (let ((p1 (position #\- dpart))
+                    (p2 (and (position #\- dpart)
+                             (position #\- dpart :start (1+ (position #\- dpart))))))
+                (when (and p1 p2 (not (position #\- dpart :start (1+ p2))))
+                  (let ((ys (subseq dpart 0 p1))
+                        (ms (subseq dpart (1+ p1) p2))
+                        (ds (subseq dpart (1+ p2))))
+                    (when (and (> (length ys) 0) (every #'digit-char-p ys)
+                               (> (length ms) 0) (every #'digit-char-p ms)
+                               (> (length ds) 0) (every #'digit-char-p ds))
+                      (setq months (+ (* (parse-integer ys) 12) (parse-integer ms))
+                            days (parse-integer ds)
+                            saw-any t)
+                      (when (and tpart (> (length tpart) 0))
+                        (let ((hms (%pg-parse-interval-hms tpart)))
+                          (unless hms (return-from %pg-parse-iso8601-interval nil))
+                          (setq us hms)))
+                      (return-from %pg-parse-iso8601-interval
+                        (values months days us)))))))))
+        ;; Standard ISO 8601: P[nY][nM][nW][nD][T[nH][nM][nS]]
+        (let ((i 1)
+              (in-time nil))
+          (loop while (< i n) do
+            (let ((ch (char trimmed i)))
+              (cond
+                ((and (not in-time) (char-equal ch #\T))
+                 (setq in-time t)
+                 (incf i)
+                 (when (= i n) (return-from %pg-parse-iso8601-interval nil)))
+                (t
+                 (let ((start i))
+                   (when (or (char= ch #\+) (char= ch #\-)) (incf i))
+                   (loop while (and (< i n)
+                                    (or (digit-char-p (char trimmed i))
+                                        (char= (char trimmed i) #\.)))
+                         do (incf i))
+                   (when (or (= i start) (>= i n))
+                     (return-from %pg-parse-iso8601-interval nil))
+                   (let ((val (%pg-parse-interval-decimal (subseq trimmed start i)))
+                         (desig (char-upcase (char trimmed i))))
+                     (unless val (return-from %pg-parse-iso8601-interval nil))
+                     (incf i)
+                     (setq saw-any t)
+                     (if in-time
+                         (case desig
+                           (#\H (incf us (round (* val 3600000000))))
+                           (#\M (incf us (round (* val 60000000))))
+                           (#\S (incf us (round (* val 1000000))))
+                           (otherwise (return-from %pg-parse-iso8601-interval nil)))
+                         (case desig
+                           (#\Y (incf months (round (* val 12))))
+                           (#\M (multiple-value-bind (wm fm) (truncate val)
+                                  (incf months wm)
+                                  (when (/= fm 0)
+                                    (multiple-value-bind (wd fd) (truncate (* fm 30))
+                                      (incf days wd)
+                                      (incf us (round (* fd 86400000000)))))))
+                           (#\W (multiple-value-bind (wd fd) (truncate (* val 7))
+                                  (incf days wd)
+                                  (incf us (round (* fd 86400000000)))))
+                           (#\D (multiple-value-bind (wd fd) (truncate val)
+                                  (incf days wd)
+                                  (incf us (round (* fd 86400000000)))))
+                           (otherwise (return-from %pg-parse-iso8601-interval nil))))))))))
+          (when saw-any
+            (values months days us)))))))
+
+(defun %pg-format-interval-canon (months days us)
+  "Render (MONTHS DAYS US) into PostgreSQL `postgres` interval output string."
+  (let* ((years (truncate months 12))
+         (rem-mons (rem months 12))
+         (parts nil)
+         (prev-neg nil))
+    (when (/= years 0)
+      (push (format nil "~D year~A" years (if (= years 1) "" "s")) parts)
+      (setq prev-neg (< years 0)))
+    (when (/= rem-mons 0)
+      (push (format nil "~D mon~A" rem-mons (if (= rem-mons 1) "" "s")) parts)
+      (setq prev-neg (< rem-mons 0)))
+    (when (/= days 0)
+      (push (format nil "~A~D day~A"
+                    (if (and prev-neg (> days 0)) "+" "")
+                    days
+                    (if (= days 1) "" "s"))
+            parts)
+      (setq prev-neg (< days 0)))
+    (when (or (/= us 0) (and (= years 0) (= rem-mons 0) (= days 0)))
+      (let* ((neg (< us 0))
+             (abs-us (abs us))
+             (tot-s (truncate abs-us 1000000))
+             (frac (rem abs-us 1000000))
+             (hh (truncate tot-s 3600))
+             (mm (truncate (rem tot-s 3600) 60))
+             (ss (rem tot-s 60))
+             (sign-str (cond (neg "-")
+                             ((and prev-neg (> us 0)) "+")
+                             (t "")))
+             (hms (format nil "~A~2,'0D:~2,'0D:~2,'0D" sign-str hh mm ss)))
+        (if (= frac 0)
+            (push hms parts)
+            (let* ((fs (format nil "~6,'0D" frac))
+                   (trimmed-fs (string-right-trim '(#\0) fs)))
+              (push (concatenate 'string hms "." trimmed-fs) parts)))))
+    (format nil "~{~A~^ ~}" (nreverse parts))))
+
 (defun %pg-parse-and-format-interval (s)
   "Parse PostgreSQL interval literal S and return canonical postgres-style string."
   (let* ((trimmed (pg-trim-ws s))
+         (low (string-downcase trimmed))
          (n (length trimmed))
          (i 0)
          (tokens nil))
@@ -1917,6 +2112,15 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
                (error 'sql-runtime-error :code "22007"
                       :message (format nil "invalid input syntax for type interval: \"~A\"" s))))
       (when (= n 0) (fail))
+      (when (or (string= low "infinity") (string= low "+infinity"))
+        (return-from %pg-parse-and-format-interval "infinity"))
+      (when (string= low "-infinity")
+        (return-from %pg-parse-and-format-interval "-infinity"))
+      (when (char-equal (char trimmed 0) #\P)
+        (multiple-value-bind (m d u) (%pg-parse-iso8601-interval trimmed)
+          (unless m (fail))
+          (return-from %pg-parse-and-format-interval
+            (%pg-format-interval-canon m d u))))
       (loop while (< i n) do
         (loop while (and (< i n) (sql-ws-p (char trimmed i))) do (incf i))
         (when (< i n)
@@ -1927,78 +2131,82 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
                                  (not (sql-ws-p (char trimmed i)))
                                  (char/= (char trimmed i) #\@))
                       do (incf i))
-                (push (subseq trimmed start i) tokens)))))
+                (dolist (sub (%pg-tokenize-interval-chunk (subseq trimmed start i)))
+                  (push sub tokens))))))
       (setq tokens (nreverse tokens))
-      (when (and tokens (string= (first tokens) "@"))
-        (pop tokens))
       (when (null tokens) (fail))
       (let ((months 0)
             (days 0)
             (us 0)
-            (ago-p nil))
+            (ago-p nil)
+            (saw-field nil))
         (loop while tokens do
           (let ((tok (pop tokens)))
             (cond
               ((string= tok "@")
                (when (null tokens) (fail)))
               ((string-equal tok "ago")
-               (when tokens (fail))
+               (when (or tokens (not saw-field)) (fail))
                (setq ago-p t))
               ((position #\: tok)
                (let ((hms-us (%pg-parse-interval-hms tok)))
                  (unless hms-us (fail))
-                 (incf us hms-us)))
+                 (incf us hms-us)
+                 (setq saw-field t)))
+              ((%pg-parse-interval-ym tok)
+               (incf months (%pg-parse-interval-ym tok))
+               (setq saw-field t))
               (t
                (let ((val (%pg-parse-interval-decimal tok)))
                  (unless val (fail))
-                 (when (null tokens) (fail))
-                 (let ((unit (string-downcase (pop tokens))))
-                   (cond
-                     ((member unit '("y" "yr" "yrs" "year" "years") :test #'string=)
-                      (incf months (round (* val 12))))
-                     ((member unit '("mon" "mons" "month" "months") :test #'string=)
-                      (incf months (round val)))
-                     ((member unit '("w" "wk" "wks" "week" "weeks") :test #'string=)
-                      (incf days (round (* val 7))))
-                     ((member unit '("d" "day" "days") :test #'string=)
-                      (incf days (round val)))
-                     ((member unit '("h" "hr" "hrs" "hour" "hours") :test #'string=)
-                      (incf us (round (* val 3600000000))))
-                     ((member unit '("m" "min" "mins" "minute" "minutes") :test #'string=)
-                      (incf us (round (* val 60000000))))
-                     ((member unit '("s" "sec" "secs" "second" "seconds") :test #'string=)
-                      (incf us (round (* val 1000000))))
-                     ((member unit '("ms" "millisecond" "milliseconds") :test #'string=)
-                      (incf us (round (* val 1000))))
-                     ((member unit '("us" "microsecond" "microseconds") :test #'string=)
-                      (incf us (round val)))
-                     (t (fail)))))))))
+                 (setq saw-field t)
+                 (cond
+                   ((or (null tokens) (string-equal (first tokens) "ago"))
+                    (incf us (round (* val 1000000))))
+                   ((position #\: (first tokens))
+                    (unless (integerp val) (fail))
+                    (incf days val))
+                   (t
+                    (let ((unit (string-downcase (pop tokens))))
+                      (cond
+                        ((member unit '("mil" "millennium" "millennia" "millenniums") :test #'string=)
+                         (incf months (round (* val 12000))))
+                        ((member unit '("c" "cent" "century" "centuries") :test #'string=)
+                         (incf months (round (* val 1200))))
+                        ((member unit '("dec" "decade" "decades") :test #'string=)
+                         (incf months (round (* val 120))))
+                        ((member unit '("y" "yr" "yrs" "year" "years") :test #'string=)
+                         (incf months (round (* val 12))))
+                        ((member unit '("mon" "mons" "month" "months") :test #'string=)
+                         (multiple-value-bind (wm fm) (truncate val)
+                           (incf months wm)
+                           (when (/= fm 0)
+                             (multiple-value-bind (wd fd) (truncate (* fm 30))
+                               (incf days wd)
+                               (incf us (round (* fd 86400000000)))))))
+                        ((member unit '("w" "wk" "wks" "week" "weeks") :test #'string=)
+                         (multiple-value-bind (wd fd) (truncate (* val 7))
+                           (incf days wd)
+                           (incf us (round (* fd 86400000000)))))
+                        ((member unit '("d" "day" "days") :test #'string=)
+                         (multiple-value-bind (wd fd) (truncate val)
+                           (incf days wd)
+                           (incf us (round (* fd 86400000000)))))
+                        ((member unit '("h" "hr" "hrs" "hour" "hours") :test #'string=)
+                         (incf us (round (* val 3600000000))))
+                        ((member unit '("m" "min" "mins" "minute" "minutes") :test #'string=)
+                         (incf us (round (* val 60000000))))
+                        ((member unit '("s" "sec" "secs" "second" "seconds") :test #'string=)
+                         (incf us (round (* val 1000000))))
+                        ((member unit '("ms" "millisecond" "milliseconds") :test #'string=)
+                         (incf us (round (* val 1000))))
+                        ((member unit '("us" "microsecond" "microseconds") :test #'string=)
+                         (incf us (round val)))
+                        (t (fail)))))))))))
+        (unless saw-field (fail))
         (when ago-p
           (setq months (- months) days (- days) us (- us)))
-        (let* ((years (truncate months 12))
-               (rem-mons (rem months 12))
-               (parts nil))
-          (when (/= years 0)
-            (push (format nil "~D year~A" years (if (= years 1) "" "s")) parts))
-          (when (/= rem-mons 0)
-            (push (format nil "~D mon~A" rem-mons (if (= rem-mons 1) "" "s")) parts))
-          (when (/= days 0)
-            (push (format nil "~D day~A" days (if (= days 1) "" "s")) parts))
-          (when (or (/= us 0) (and (= years 0) (= rem-mons 0) (= days 0)))
-            (let* ((neg (< us 0))
-                   (abs-us (abs us))
-                   (tot-s (truncate abs-us 1000000))
-                   (frac (rem abs-us 1000000))
-                   (hh (truncate tot-s 3600))
-                   (mm (truncate (rem tot-s 3600) 60))
-                   (ss (rem tot-s 60))
-                   (hms (format nil "~A~2,'0D:~2,'0D:~2,'0D" (if neg "-" "") hh mm ss)))
-              (if (= frac 0)
-                  (push hms parts)
-                  (let* ((fs (format nil "~6,'0D" frac))
-                         (trimmed-fs (string-right-trim '(#\0) fs)))
-                    (push (concatenate 'string hms "." trimmed-fs) parts)))))
-          (format nil "~{~A~^ ~}" (nreverse parts)))))))
+        (%pg-format-interval-canon months days us)))))
 
 (defun %pg-parse-and-format-datetime-elem (s type-u)
   "Parse PG date/timestamp/timestamptz array element S (supporting today/yesterday/tomorrow/now/infinity)."
@@ -2275,6 +2483,7 @@ Returns (VALUES tree dims has-bounds bounds)."
     ((sql-null-p str) +sql-null+)
     ((sql-null-p delim)
      (let* ((s (sql-to-text str))
+            (ns (if (and null-str (not (sql-null-p null-str))) (sql-to-text null-str) nil))
             (n (length s))
             (out nil))
        (if (= n 0)
@@ -2282,11 +2491,7 @@ Returns (VALUES tree dims has-bounds bounds)."
            (progn
              (dotimes (i n)
                (let ((ch (subseq s i (1+ i))))
-                 (push (if (and null-str (not (sql-null-p null-str))
-                                (string= ch null-str))
-                           +sql-null+
-                           ch)
-                       out)))
+                 (push (if (and ns (string= ch ns)) +sql-null+ ch) out)))
              (%pg-format-array-values
               (mapcar (lambda (x) (%pg-format-array-elem x)) (nreverse out)))))))
     (t
@@ -2769,13 +2974,28 @@ rules and explicit array lower bounds:
                      :pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci
                      :jsonb-contains :jsonb-contained
                      :jsonb-exists :jsonb-exists-any :jsonb-exists-all)))
+      (and (case-expr-p e)
+           (or (some (lambda (w) (%pg-bool-ast-p (cdr w) ec)) (case-expr-whens e))
+               (and (case-expr-else e) (%pg-bool-ast-p (case-expr-else e) ec))))
+      (and (case-node-p e)
+           (let ((has-op (not (null (case-node-operand e)))))
+             (or (some (lambda (w) (%pg-bool-ast-p (if has-op (second w) (cdr w)) ec))
+                       (case-node-whens e))
+                 (and (case-node-else e) (%pg-bool-ast-p (case-node-else e) ec)))))
       (and (func-expr-p e)
-           (member (string-downcase (func-expr-name e))
-                   '("bool_and" "every" "bool_or"
-                     "jsonb_contains" "jsonb_contained"
-                     "jsonb_exists" "jsonb_exists_any" "jsonb_exists_all"
-                     "__asql_pg_any_all" "__asql_pg_any_all_nonbool")
-                   :test #'string=))))
+           (let ((fn (string-downcase (func-expr-name e))))
+             (or (member fn
+                         '("bool_and" "every" "bool_or"
+                           "jsonb_contains" "jsonb_contained"
+                           "jsonb_exists" "jsonb_exists_any" "jsonb_exists_all"
+                           "__asql_pg_any_all" "__asql_pg_any_all_nonbool")
+                         :test #'string=)
+                 (and (member fn '("coalesce" "ifnull" "nullif" "greatest" "least")
+                              :test #'string=)
+                      (some (lambda (a) (%pg-bool-ast-p a ec)) (func-expr-args e)))
+                 (and (string= fn "iif")
+                      (or (%pg-bool-ast-p (second (func-expr-args e)) ec)
+                          (%pg-bool-ast-p (third (func-expr-args e)) ec))))))))
 
 (defun %pg-coerce-bool-val (v expr ec)
   "Normalize PG boolean string values (\"t\"/\"f\"/\"true\"/\"false\") to 1/0
@@ -3092,7 +3312,7 @@ when EXPR is provably boolean-valued."
            (elem (second args)))
        (if (sql-null-p v)
            +sql-null+
-           (multiple-value-bind (tree dims) (%pg-array-parse-with-bounds v)
+           (multiple-value-bind (tree dims has-bounds bounds) (%pg-array-parse-with-bounds v)
              (cond
                ((null dims) "{}")
                ((> (length dims) 1)
@@ -3105,7 +3325,12 @@ when EXPR is provably boolean-valued."
                       (push el kept)))
                   (if (null kept)
                       "{}"
-                      (%pg-render-array-tree (nreverse kept) 1)))))))))
+                      (let* ((kept-elems (nreverse kept))
+                             (body (%pg-render-array-tree kept-elems 1))
+                             (lb (if has-bounds (car (first bounds)) 1)))
+                        (if (/= lb 1)
+                            (format nil "[~D:~D]=~A" lb (+ lb (length kept-elems) -1) body)
+                            body))))))))))
     ((string= name "array_replace")
      (require-exact-args name args 3)
      (let ((v (first args))
@@ -3184,7 +3409,7 @@ when EXPR is provably boolean-valued."
            (cs (second args)))
        (cond
          ((or (sql-null-p v)
-              (and (postgres-dialect-p) (= (length args) 2) (sql-null-p cs)))
+              (and (= (length args) 2) (sql-null-p cs)))
           +sql-null+)
          ((and (postgres-dialect-p)
                (or (sql-blob-p v) (and cs (sql-blob-p cs))))
@@ -5217,13 +5442,13 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
           :json)
          ((member fn '("jsonb" "jsonb_object" "jsonb_build_object" "jsonb_build_array"
                        "to_jsonb" "jsonb_set" "jsonb_set_lax" "jsonb_insert"
-                       "jsonb_strip_nulls" "jsonb_pretty" "jsonb_concat"
+                       "jsonb_strip_nulls" "jsonb_concat"
                        "jsonb_delete" "jsonb_delete_path" "jsonb_extract_path"
                        "jsonb_agg" "jsonb_object_agg")
                   :test #'string=)
           :jsonb)
          ((member fn '("json_extract_path_text" "jsonb_extract_path_text"
-                       "json_typeof" "jsonb_typeof" "repeat" "lower" "upper"
+                       "jsonb_pretty" "json_typeof" "jsonb_typeof" "repeat" "lower" "upper"
                        "substr" "substring" "trim" "ltrim" "rtrim" "replace")
                   :test #'string=)
           :text)
@@ -6053,6 +6278,18 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
                (eq (%pg-json-ast-kind inner ec) :jsonb)
                (not (%pg-text-cast-type-p ty)))
           (%pg-cast-from-jsonb v ty))
+         ((and (postgres-dialect-p) (%pg-interval-type-name-p ty))
+          (cond
+            ((sql-null-p v) +sql-null+)
+            ((or (integerp v) (floatp v) (%pg-bool-ast-p inner ec) (sql-blob-p v))
+             (let ((src-ty (cond ((%pg-bool-ast-p inner ec) "boolean")
+                                 ((integerp v) "integer")
+                                 ((floatp v) "double precision")
+                                 ((sql-blob-p v) "bytea")
+                                 (t "unknown"))))
+               (error 'sql-runtime-error :code "42846"
+                      :message (format nil "cannot cast type ~A to interval" src-ty))))
+            (t (%pg-parse-and-format-interval (sql-to-text v)))))
          ((and (postgres-dialect-p) (%pg-array-type-name-p ty))
           (multiple-value-bind (res handled) (%pg-cast-array v ty)
             (if handled res (sql-cast v ty))))
@@ -6490,6 +6727,11 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
     ((case-expr-p e)
      (or (some (lambda (w) (%pg-int8-expr-p (cdr w) ec)) (case-expr-whens e))
          (and (case-expr-else e) (%pg-int8-expr-p (case-expr-else e) ec))))
+    ((case-node-p e)
+     (let ((has-op (not (null (case-node-operand e)))))
+       (or (some (lambda (w) (%pg-int8-expr-p (if has-op (second w) (cdr w)) ec))
+                 (case-node-whens e))
+           (and (case-node-else e) (%pg-int8-expr-p (case-node-else e) ec)))))
     ((subquery-expr-p e)
      (let ((fe (%pg-subquery-first-expr (subquery-expr-query e))))
        (and fe (%pg-int8-expr-p fe ec))))
@@ -6552,7 +6794,11 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
             (let ((n (pg-parse-integer el (if int2-p "smallint" "bigint"))))
               (if int2-p
                   (push (write-to-string (pg-int-cast-result n "INT2")) out)
-                  (push (write-to-string (logand n #xFFFFFFFF)) out))))
+                  (progn
+                    (when (or (< n -2147483648) (> n 4294967295))
+                      (error 'sql-runtime-error :code "22003"
+                             :message "OID out of range"))
+                    (push (write-to-string (logand n #xFFFFFFFF)) out)))))
           (return-from %pg-cast-vector
             (with-output-to-string (s)
               (let ((firstp t))
@@ -6574,7 +6820,11 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
                  (num (pg-parse-integer tok (if int2-p "smallint" "bigint"))))
             (if int2-p
                 (push (write-to-string (pg-int-cast-result num "INT2")) out)
-                (push (write-to-string (logand num #xFFFFFFFF)) out)))))
+                (progn
+                  (when (or (< num -2147483648) (> num 4294967295))
+                    (error 'sql-runtime-error :code "22003"
+                           :message (format nil "value \"~A\" is out of range for type oid" tok)))
+                  (push (write-to-string (logand num #xFFFFFFFF)) out))))))
       (with-output-to-string (s)
         (let ((firstp t))
           (dolist (tok (nreverse out))

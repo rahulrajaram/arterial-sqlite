@@ -441,10 +441,33 @@ only be appended at the end.  Signals SQLSTATE 42P16 on violation."
           (setf (asql-table-rows tbl) nil
                 (asql-table-max-rowid tbl) 0)
           (when restart-id
-            (setf (asql-table-serial-seqs tbl) nil
-                  (asql-table-serial-seqs-retired tbl) nil
-                  (asql-table-serial-col-gens tbl) nil
-                  (asql-table-serial-gen-next tbl) 1)
+            (if (asql-db-tx-active db)
+                ;; Keep pre-truncate sequence advancement in SERIAL-SEQS-RETIRED
+                ;; and bump generations/epochs so ROLLBACK preserves pre-truncate
+                ;; sequence values (matching PostgreSQL's transactional TRUNCATE
+                ;; RESTART IDENTITY) without conflating post-truncate counters.
+                (let ((old-seqs (asql-table-serial-seqs tbl)))
+                  (dolist (pair old-seqs)
+                    (%retire-serial-seq tbl (car pair))
+                    (%bump-serial-col-gen tbl (car pair))
+                    (%bump-serial-col-epoch tbl (car pair)))
+                  (dolist (col (coerce (asql-table-columns tbl) 'list))
+                    (let ((cn (colinfo-name col)))
+                      (unless (assoc cn old-seqs :test #'string=)
+                        (%bump-serial-col-gen tbl cn)
+                        (%bump-serial-col-epoch tbl cn))))
+                  ;; Clear any pre-truncate rename lineage even for columns that
+                  ;; had no active counter yet, so post-truncate inserts cannot
+                  ;; leak back to the original column name on ROLLBACK.
+                  (setf (asql-table-serial-col-aliases tbl) nil))
+                (progn
+                  (setf (asql-table-serial-seqs tbl) nil
+                        (asql-table-serial-seqs-retired tbl) nil
+                        (asql-table-serial-col-gens tbl) nil
+                        (asql-table-serial-col-aliases tbl) nil
+                        (asql-table-serial-gen-next tbl) 1)
+                  (dolist (col (coerce (asql-table-columns tbl) 'list))
+                    (%bump-serial-col-epoch tbl (colinfo-name col)))))
             (remhash tname (if is-temp (db-temp-autoinc db) (db-main-autoinc db))))
           (clear-table-row-caches tbl)
           (unless is-temp
@@ -3284,6 +3307,7 @@ SQLite by refusing non-constant DEFAULT expressions on non-empty tables."
               (when (asql-table-serial-seqs tbl)
                 (setf (asql-table-serial-seqs tbl)
                       (remove cname (asql-table-serial-seqs tbl) :key #'car :test #'string=))))
+          (%bump-serial-col-epoch tbl cname)
           (clear-table-row-caches tbl))))
     (db-mark-table-dirty db name)
     (db-mark-schema-dirty db)
@@ -3409,7 +3433,8 @@ referenced by a constraint, generated column, index, trigger, or view."
             (%bump-serial-col-gen tbl cname))
           (when (asql-table-serial-seqs tbl)
             (setf (asql-table-serial-seqs tbl)
-                  (remove cname (asql-table-serial-seqs tbl) :key #'car :test #'string=)))))
+                  (remove cname (asql-table-serial-seqs tbl) :key #'car :test #'string=))))
+      (%bump-serial-col-epoch tbl cname))
     (let ((newrows nil))
       (dolist (r (asql-table-rows tbl))
         (let ((nr (make-array (1- n))))
