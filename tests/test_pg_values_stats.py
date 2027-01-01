@@ -144,6 +144,22 @@ class TestPgValuesStats(unittest.TestCase):
         """
         self._assert_pg(sql_nan, "NaN\tNaN\tNaN\tNaN")
 
+        # Exact integer precision above 2^53 (must not collapse to 0).
+        sql_bigint = """
+        CREATE TABLE s_bigint (x BIGINT);
+        INSERT INTO s_bigint VALUES (9007199254740992), (9007199254740993);
+        SELECT var_pop(x), stddev_pop(x) FROM s_bigint;
+        """
+        self._assert_pg(sql_bigint, "0.25\t0.5")
+
+        # Finite float arithmetic overflow must raise 22003, not return NaN.
+        sql_ovf = """
+        CREATE TABLE s_ovf (x FLOAT);
+        INSERT INTO s_ovf VALUES (1e308), (-1e308);
+        SELECT var_pop(x) FROM s_ovf;
+        """
+        self._assert_pg_err(sql_ovf, "22003")
+
     def test_stats_distinct_and_group_by(self) -> None:
         sql = """
         CREATE TABLE s_grp (g INT, x INT);
@@ -214,7 +230,9 @@ class TestPgValuesStats(unittest.TestCase):
 
     def test_bonus_pg_scalars(self) -> None:
         # cbrt
-        self._assert_pg("SELECT cbrt(0.0), cbrt(-8.0), cbrt(NULL);", "0\t-2\t\\N")
+        self._assert_pg("SELECT cbrt(0.0), cbrt(-8.0), cbrt(64), cbrt(-64), cbrt(NULL);", "0\t-2\t4\t-4\t\\N")
+        # -0.0d0 sign is preserved (CLI format-sql-float renders -0.0d0 as -0.0).
+        self._assert_pg("SELECT cbrt('-0.0'::float8);", "-0.0")
         res = run_sql("SELECT cbrt(27.0);", dialect="pg")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(math.isclose(float(res.stdout.strip()), 3.0, rel_tol=1e-12))
@@ -226,6 +244,7 @@ class TestPgValuesStats(unittest.TestCase):
         # factorial
         self._assert_pg("SELECT factorial(0), factorial(5), factorial(20), factorial(NULL);", "1\t120\t2432902008176640000\t\\N")
         self._assert_pg_err("SELECT factorial(-1);", "22003")
+        self._assert_pg_err("SELECT factorial(32178);", "22003")
 
         # gcd / lcm
         self._assert_pg("SELECT gcd(0, 0), gcd(-12, 18), lcm(0, 5), lcm(-12, 18), gcd(NULL, 5), lcm(5, NULL);", "0\t6\t0\t36\t\\N\t\\N")

@@ -355,9 +355,11 @@ a sorted vector of double-floats (or NIL when all rows were NULL)."
   "Compute PG 17.12 var_pop/var_samp/stddev_pop/stddev_samp using shifted two-pass.
 Returns NULL for 0 non-NULL rows; NULL for sample stats on 1 row; 0 for pop stats on
 1 finite row; 'NaN' for pop stats on 1 non-finite row or any stats on >=2 rows with
-any NaN/Infinity/-Infinity."
+any NaN/Infinity/-Infinity. Uses exact integer/rational arithmetic when all inputs
+are integers, and raises SQLSTATE 22003 on finite-input arithmetic overflow."
   (let ((n 0)
-        (xs nil)
+        (raw nil)
+        (all-int-p t)
         (saw-special nil))
     (dolist (v vals)
       (unless (sql-null-p v)
@@ -366,13 +368,11 @@ any NaN/Infinity/-Infinity."
           (cond
             (sk (setq saw-special t))
             (saw-special nil)
+            ((integerp v)
+             (push v raw))
             (t
+             (setq all-int-p nil)
              (let ((x (cond
-                        ((integerp v)
-                         (handler-case (float v 1.0d0)
-                           (arithmetic-error ()
-                             (setq saw-special t)
-                             nil)))
                         ((floatp v)
                          (let ((d (float v 1.0d0)))
                            (if (finite-double-p d)
@@ -388,22 +388,69 @@ any NaN/Infinity/-Infinity."
                (cond
                  ((null x) nil)
                  ((not (finite-double-p x)) (setq saw-special t))
-                 (t (push x xs)))))))))
+                 (t (push x raw)))))))))
     (cond
       ((= n 0) +sql-null+)
       ((and sample-p (= n 1)) +sql-null+)
       (saw-special "NaN")
       ((= n 1) (pg-maybe-int 0.0d0))
+      (all-int-p
+       (let* ((denom (if sample-p (1- n) n))
+              (x0 (first raw))
+              (sum-dx 0))
+         (dolist (x raw)
+           (incf sum-dx (- x x0)))
+         (let ((mean-dx (/ sum-dx n))
+               (m2 0))
+           (dolist (x raw)
+             (let ((d (- (- x x0) mean-dx)))
+               (incf m2 (* d d))))
+           (let ((var-rat (/ m2 denom)))
+             (when (< var-rat 0) (setq var-rat 0))
+             (handler-case
+                 (let ((var-d (float var-rat 1.0d0)))
+                   (unless (finite-double-p var-d)
+                     (error 'sql-runtime-error :code "22003"
+                            :message "value out of range: overflow"))
+                   (if stddev-p
+                       (let ((sd (sqrt var-d)))
+                         (if (finite-double-p sd)
+                             (pg-maybe-int sd)
+                             (error 'sql-runtime-error :code "22003"
+                                    :message "value out of range: overflow")))
+                       (pg-maybe-int var-d)))
+               (sql-runtime-error (e) (error e))
+               (arithmetic-error ()
+                 (error 'sql-runtime-error :code "22003"
+                        :message "value out of range: overflow")))))))
       (t
        (let ((nf (float n 1.0d0))
              (denom (float (if sample-p (1- n) n) 1.0d0))
-             (x0 (first xs)))
+             (xs (mapcar (lambda (v)
+                           (if (integerp v)
+                               (handler-case
+                                   (let ((d (float v 1.0d0)))
+                                     (unless (finite-double-p d)
+                                       (error 'sql-runtime-error :code "22003"
+                                              :message "value out of range: overflow"))
+                                     d)
+                                 (sql-runtime-error (e) (error e))
+                                 (arithmetic-error ()
+                                   (error 'sql-runtime-error :code "22003"
+                                          :message "value out of range: overflow")))
+                               v))
+                         raw))
+             (x0 nil))
+         (setq x0 (first xs))
          (handler-case
              ;; Shift by x0 to avoid catastrophic cancellation on large offsets,
              ;; then apply exact two-pass variance.
              (let ((sum-dx 0.0d0))
                (dolist (x xs)
                  (incf sum-dx (- x x0)))
+               (unless (finite-double-p sum-dx)
+                 (error 'sql-runtime-error :code "22003"
+                        :message "value out of range: overflow"))
                (let ((mean-dx (/ sum-dx nf))
                      (m2 0.0d0))
                  (dolist (x xs)
@@ -411,15 +458,21 @@ any NaN/Infinity/-Infinity."
                      (incf m2 (* d d))))
                  (let ((var (/ m2 denom)))
                    (cond
-                     ((not (finite-double-p var)) "NaN")
+                     ((not (finite-double-p var))
+                      (error 'sql-runtime-error :code "22003"
+                             :message "value out of range: overflow"))
                      ((< var 0.0d0) (pg-maybe-int 0.0d0))
                      (stddev-p
                       (let ((sd (sqrt var)))
                         (if (finite-double-p sd)
                             (pg-maybe-int sd)
-                            "NaN")))
+                            (error 'sql-runtime-error :code "22003"
+                                   :message "value out of range: overflow"))))
                      (t (pg-maybe-int var))))))
-           (arithmetic-error () "NaN")))))))
+           (sql-runtime-error (e) (error e))
+           (arithmetic-error ()
+             (error 'sql-runtime-error :code "22003"
+                    :message "value out of range: overflow"))))))))
 
 (defun %agg-any-value (vals)
   "PG 17.12 any_value(x): return the first non-NULL value, or NULL if empty/all-NULL."

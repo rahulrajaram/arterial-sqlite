@@ -297,6 +297,25 @@ class TestPgGenerateSeriesAndValues(unittest.TestCase):
             [["10", "20"]],
         )
 
+    def test_generate_series_guard_and_malformed_encoded_name(self) -> None:
+        self._assert_err(
+            "SELECT * FROM generate_series(1, 9223372036854775807) LIMIT 1",
+            "0A000",
+            "materialization limit",
+        )
+        self._assert_err(
+            "SELECT * FROM __asql_gs__a_b_c",
+            "42P01",
+        )
+        self._assert_err(
+            "SELECT * FROM __asql_gs__1_2_3_4",
+            "42P01",
+        )
+        self._assert_err(
+            'SELECT * FROM "__asql_gs__1_+2_1"',
+            "42P01",
+        )
+
     def test_sqlite_dialect_unchanged(self) -> None:
         r = _run_cli("VALUES (1, 'a'), (2, 'b');", dialect="sqlite")
         self.assertEqual(r.returncode, 0, r.stderr)

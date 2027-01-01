@@ -463,9 +463,21 @@
                :message (format nil "invalid input syntax for type double precision: ~S" v)))
       (let ((d (float num 1.0d0)))
         (cond
-          ((= d 0.0d0) (pg-maybe-int 0.0d0))
-          ((> d 0.0d0) (pg-maybe-int (expt d (/ 1.0d0 3.0d0))))
-          (t (pg-maybe-int (- (expt (- d) (/ 1.0d0 3.0d0))))))))))
+          ((= d 0.0d0)
+           ;; Preserve IEEE-754 negative zero (-0.0d0) instead of collapsing via pg-maybe-int.
+           (if (= (logand (ash (double-to-u64-bits d) -63) 1) 1)
+               d
+               (pg-maybe-int 0.0d0)))
+          (t
+           (let* ((mag (abs d))
+                  (r (if (and (integerp num) (<= (abs num) 9007199254740992))
+                         (let* ((approx (round (expt mag (/ 1.0d0 3.0d0))))
+                                (cube (* approx approx approx)))
+                           (if (= cube (abs num))
+                               (float approx 1.0d0)
+                               (expt mag (/ 1.0d0 3.0d0))))
+                         (expt mag (/ 1.0d0 3.0d0)))))
+             (pg-maybe-int (if (> d 0.0d0) r (- r))))))))))
 
 (defun %extra-pg-factorial (args)
   (require-exact-args "factorial" args 1)
@@ -477,7 +489,7 @@
     (when (< v 0)
       (error 'sql-runtime-error :code "22003"
              :message "factorial of a negative number is undefined"))
-    (when (> v 5000)
+    (when (> v 32177)
       (error 'sql-runtime-error :code "22003"
              :message "value out of range: overflow"))
     (let ((acc 1))

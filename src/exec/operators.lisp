@@ -4064,49 +4064,85 @@ typcategory typlen typbyval typelem typarray).")
   "Virtual tables this build serves under the information_schema schema.")
 
 (defparameter *pg-gs-prefix* "__asql_gs__")
+(defparameter *pg-gs-max-rows* 10000000
+  "Safety ceiling for eagerly materialized generate_series() row sets.")
 
-(defun %pg-gs-encoded-name-p (name)
-  (and (postgres-dialect-p)
-       (stringp name)
-       (>= (length name) (length *pg-gs-prefix*))
-       (string-equal name *pg-gs-prefix* :end1 (length *pg-gs-prefix*))))
+(defun %pg-gs-ascii-digits-p (s start)
+  (and (< start (length s))
+       (loop for i from start below (length s)
+             for ch = (char s i)
+             always (char<= #\0 ch #\9))))
 
 (defun %pg-gs-decode-token (tok)
-  (if (string-equal tok "null")
-      :null
-      (let* ((neg (and (> (length tok) 0)
-                       (or (char= (char tok 0) #\n) (char= (char tok 0) #\N))))
-             (digits (if neg (subseq tok 1) tok))
-             (n (parse-integer digits :junk-allowed nil)))
-        (if neg (- n) n))))
+  "Strictly decode a generate_series encoded token.
+Returns (values decoded-value ok-p)."
+  (cond
+    ((string-equal tok "null")
+     (values :null t))
+    ((= (length tok) 0)
+     (values nil nil))
+    (t
+     (let* ((first (char tok 0))
+            (neg (or (char= first #\n) (char= first #\N)))
+            (start (if neg 1 0)))
+       (if (%pg-gs-ascii-digits-p tok start)
+           (let ((n (parse-integer tok :start start :junk-allowed nil)))
+             (values (if neg (- n) n) t))
+           (values nil nil))))))
+
+(defun %pg-gs-parse-encoded (name)
+  "Parse __asql_gs__<start>_<stop>_<step>.
+Returns (values start stop step ok-p)."
+  (if (and (postgres-dialect-p)
+           (stringp name)
+           (> (length name) (length *pg-gs-prefix*))
+           (string-equal name *pg-gs-prefix* :end1 (length *pg-gs-prefix*)))
+      (let* ((body (subseq name (length *pg-gs-prefix*)))
+             (p1 (position #\_ body))
+             (p2 (and p1 (position #\_ body :start (1+ p1))))
+             (p3 (and p2 (position #\_ body :start (1+ p2)))))
+        (if (and p1 p2 (not p3))
+            (multiple-value-bind (start ok1) (%pg-gs-decode-token (subseq body 0 p1))
+              (multiple-value-bind (stop ok2) (%pg-gs-decode-token (subseq body (1+ p1) p2))
+                (multiple-value-bind (step ok3) (%pg-gs-decode-token (subseq body (1+ p2)))
+                  (if (and ok1 ok2 ok3)
+                      (values start stop step t)
+                      (values nil nil nil nil)))))
+            (values nil nil nil nil)))
+      (values nil nil nil nil)))
+
+(defun %pg-gs-encoded-name-p (name)
+  (multiple-value-bind (start stop step ok) (%pg-gs-parse-encoded name)
+    (declare (ignore start stop step))
+    ok))
 
 (defun %pg-gs-rows-from-encoded (name)
   "Decode __asql_gs__<start>_<stop>_<step> and return (values '(\"generate_series\") ROWS)."
-  (let* ((body (subseq name (length *pg-gs-prefix*)))
-         (p1 (position #\_ body))
-         (p2 (and p1 (position #\_ body :start (1+ p1)))))
-    (unless (and p1 p2)
+  (multiple-value-bind (start stop step ok) (%pg-gs-parse-encoded name)
+    (unless ok
       (error 'sql-runtime-error :code "42P01"
              :message (format nil "no such table: pg_catalog.~A" name)))
-    (let ((start (%pg-gs-decode-token (subseq body 0 p1)))
-          (stop (%pg-gs-decode-token (subseq body (1+ p1) p2)))
-          (step (%pg-gs-decode-token (subseq body (1+ p2)))))
-      (cond
-        ((or (eq start :null) (eq stop :null) (eq step :null))
-         (values '("generate_series") nil))
-        ((zerop step)
-         (error 'sql-runtime-error :code "22023"
-                :message "step size cannot equal zero"))
-        (t
+    (cond
+      ((or (eq start :null) (eq stop :null) (eq step :null))
+       (values '("generate_series") nil))
+      ((zerop step)
+       (error 'sql-runtime-error :code "22023"
+              :message "step size cannot equal zero"))
+      (t
+       (let ((count (if (or (and (> step 0) (> start stop))
+                            (and (< step 0) (< start stop)))
+                        0
+                        (1+ (truncate (- stop start) step)))))
+         (when (> count *pg-gs-max-rows*)
+           (error 'sql-unsupported-error :code "0A000"
+                  :message (format nil "generate_series range exceeds materialization limit (~D rows)"
+                                   *pg-gs-max-rows*)))
          (let ((rows nil)
                (cur start))
-           (if (> step 0)
-               (loop while (<= cur stop) do
-                 (push (vector cur) rows)
-                 (incf cur step))
-               (loop while (>= cur stop) do
-                 (push (vector cur) rows)
-                 (incf cur step)))
+           (dotimes (_ count)
+             (declare (ignore _))
+             (push (vector cur) rows)
+             (incf cur step))
            (values '("generate_series") (nreverse rows))))))))
 
 (defun pg-catalog-name-p (name)
