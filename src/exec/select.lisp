@@ -203,7 +203,7 @@ subquery — so a parent LIMIT can soundly stop CTE fixpoint evaluation early."
                 (and (select-item-p item)
                      (let ((e (select-item-expr item)))
                        (or (star-expr-p e)
-                           (col-ref-p e)
+                           (col-expr-p e)
                            (lit-expr-p e)))))
               (stmt-select-columns stmt))))
 
