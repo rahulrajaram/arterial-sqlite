@@ -1112,8 +1112,11 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
        (cond
          ((member op '(:and :or :eq :ne :lt :le :gt :ge
                        :like :not-like :ilike :not-ilike
-                       :pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci))
+                       :pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci
+                       :jsonb-contains :jsonb-contained
+                       :jsonb-exists :jsonb-exists-any :jsonb-exists-all))
           "bool")
+         ((eq op :jsonb-delete-path) "jsonb")
          ((member op '(:add :sub :mul :div :mod))
           (%pg-merge-elem-types (%pg-infer-scalar-type (binary-expr-left e) ec)
                                 (%pg-infer-scalar-type (binary-expr-right e) ec)))
@@ -1124,6 +1127,9 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
     ((subquery-expr-p e)
      (let ((fe (%pg-subquery-first-expr (subquery-expr-query e))))
        (and fe (%pg-array-declared-type fe ec))))
+    ((subquery-expr-p e)
+     (let ((fe (%pg-subquery-first-expr (subquery-expr-query e))))
+       (if fe (%pg-json-ast-kind fe ec) :unknown)))
     ((and ec (col-expr-p e) (ectx-db ec))
      (multiple-value-bind (ci ok)
          (%resolve-colinfo-scoped (ectx-db ec) (col-expr-table e) (col-expr-name e) nil ec)
@@ -1179,6 +1185,9 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
     ((subquery-expr-p e)
      (let ((fe (%pg-subquery-first-expr (subquery-expr-query e))))
        (and fe (%pg-array-declared-type fe ec))))
+    ((subquery-expr-p e)
+     (let ((fe (%pg-subquery-first-expr (subquery-expr-query e))))
+       (if fe (%pg-json-ast-kind fe ec) :unknown)))
     ((and ec (col-expr-p e) (ectx-db ec))
      (multiple-value-bind (ci ok)
          (%resolve-colinfo-scoped (ectx-db ec) (col-expr-table e) (col-expr-name e) nil ec)
@@ -1803,11 +1812,18 @@ rules and explicit array lower bounds:
     (return-from %pg-any-all-reduce (if (eq quant :all) 1 0)))
   (let ((has-null nil)
         (regex-p (member op '(:pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci)))
-        (like-p (member op '(:like :not-like :ilike :not-ilike)))
-        (coll (compare-collation (ectx-db ec) lhs-e rhs-e nil ec)))
+                   (like-p (member op '(:like :not-like :ilike :not-ilike)))
+                   (jsonb-bool-p (member op '(:jsonb-contains :jsonb-contained :jsonb-exists)))
+                   (coll (compare-collation (ectx-db ec) lhs-e rhs-e nil ec)))
     (dolist (raw-el elems)
       (let ((cmp (cond
                    ((or (sql-null-p lhs-v) (sql-null-p raw-el)) +sql-null+)
+                   (jsonb-bool-p
+                    (let ((el-lit (make-lit-expr :value raw-el)))
+                      (case op
+                        (:jsonb-contains (%pg-jsonb-eval-contains lhs-e lhs-v el-lit raw-el ec))
+                        (:jsonb-contained (%pg-jsonb-eval-contains el-lit raw-el lhs-e lhs-v ec))
+                        (:jsonb-exists (%pg-jsonb-eval-exists lhs-e lhs-v el-lit raw-el :single ec)))))
                    (regex-p
                     (case op
                       (:pg-regex (sql-regex lhs-v raw-el nil nil))
@@ -1931,7 +1947,9 @@ rules and explicit array lower bounds:
       (and (binary-expr-p e)
            (member (binary-expr-op e)
                    '(:eq :ne :lt :le :gt :ge :and :or
-                     :pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci)))
+                     :pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci
+                     :jsonb-contains :jsonb-contained
+                     :jsonb-exists :jsonb-exists-any :jsonb-exists-all)))
       (and (func-expr-p e)
            (member (string-downcase (func-expr-name e))
                    '("bool_and" "every" "bool_or"
@@ -3472,6 +3490,1096 @@ honouring per-element affinity and collation."
              (unless (= 0 (sql-value-compare lv rv coll))
                (return nil)))))))))
 
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL JSON / JSONB CAST and operators (PG dialect mode)
+;;;; ---------------------------------------------------------------------------
+
+(defun %pg-json-type-name-p (ty)
+  (and (stringp ty)
+       (string= (string-upcase (pg-trim-ws ty)) "JSON")))
+
+(defun %pg-jsonb-type-name-p (ty)
+  (and (stringp ty)
+       (string= (string-upcase (pg-trim-ws ty)) "JSONB")))
+
+(defun %pg-json-or-jsonb-type-name-p (ty)
+  (or (%pg-json-type-name-p ty) (%pg-jsonb-type-name-p ty)))
+
+(defun %pg-json-fail (&optional (code "22P02") (msg "invalid input syntax for type json"))
+  (error 'sql-runtime-error :code code :message msg))
+
+(defun %pg-json-untyped-str-lit-p (e)
+  (and (lit-expr-p e) (stringp (lit-expr-value e))))
+
+(defun %pg-json-untyped-null-lit-p (e)
+  (and (lit-expr-p e) (eq (lit-expr-value e) :null)))
+
+(defun %pg-json-parse-string (p strict-unicode)
+  "Parse a JSON double-quoted string at P. When STRICT-UNICODE is true,
+reject \\u0000 with 22P05 and lone surrogates with 22P02; otherwise accept any
+valid 4-hex-digit \\uXXXX escape as PG json input validation does."
+  (let* ((s (jparse-src p))
+         (n (jparse-len p))
+         (i (jparse-pos p))
+         (acc nil))
+    (unless (and (< i n) (char= (char s i) #\")) (%pg-json-fail))
+    (incf i)
+    (loop
+      (when (>= i n) (%pg-json-fail))
+      (let ((c (char s i)))
+        (cond
+          ((char= c #\")
+           (incf i)
+           (return))
+          ((char= c #\\)
+           (incf i)
+           (when (>= i n) (%pg-json-fail))
+           (let ((e (char s i)))
+             (incf i)
+             (cond
+               ((char= e #\") (push #\" acc))
+               ((char= e #\\) (push #\\ acc))
+               ((char= e #\/) (push #\/ acc))
+               ((char= e #\b) (push (code-char 8) acc))
+               ((char= e #\f) (push (code-char 12) acc))
+               ((char= e #\n) (push #\Newline acc))
+               ((char= e #\r) (push #\Return acc))
+               ((char= e #\t) (push #\Tab acc))
+               ((char= e #\u)
+                (when (> (+ i 4) n) (%pg-json-fail))
+                (let ((code 0))
+                  (dotimes (k 4)
+                    (let ((d (digit-char-p (char s (+ i k)) 16)))
+                      (unless d (%pg-json-fail))
+                      (setq code (+ (* code 16) d))))
+                  (incf i 4)
+                  (cond
+                    ((= code 0)
+                     (when strict-unicode
+                       (%pg-json-fail "22P05" "unsupported Unicode escape sequence"))
+                     (push (char-from-codepoint 0) acc))
+                    ((<= #xd800 code #xdbff)
+                     (multiple-value-bind (low i3) (jp-peek-u s i n)
+                       (if (and low (<= #xdc00 low #xdfff))
+                           (progn
+                             (setq i i3)
+                             (push (char-from-codepoint
+                                    (+ #x10000
+                                       (ash (- code #xd800) 10)
+                                       (- low #xdc00)))
+                                   acc))
+                           (if strict-unicode
+                               (%pg-json-fail)
+                               (push (char-from-codepoint #xfffd) acc)))))
+                    ((<= #xdc00 code #xdfff)
+                     (if strict-unicode
+                         (%pg-json-fail)
+                         (push (char-from-codepoint #xfffd) acc)))
+                    (t (push (char-from-codepoint code) acc)))))
+               (t (%pg-json-fail)))))
+          ((< (char-code c) #x20) (%pg-json-fail))
+          (t (push c acc) (incf i)))))
+    (setf (jparse-pos p) i)
+    (chars-to-string (nreverse acc))))
+
+(defun %pg-jsonb-normalize-number (text)
+  "Normalize validated RFC 8259 JSON number TEXT to PostgreSQL numeric string."
+  (let* ((n (length text))
+         (i 0)
+         (neg nil)
+         (int-start 0)
+         (int-end 0)
+         (frac-start 0)
+         (frac-end 0)
+         (exp-val 0)
+         (exp-neg nil)
+         (exp-clamped nil))
+    (when (and (< i n) (char= (char text i) #\-))
+      (setq neg t)
+      (incf i))
+    (setq int-start i)
+    (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+    (setq int-end i)
+    (when (and (< i n) (char= (char text i) #\.))
+      (incf i)
+      (setq frac-start i)
+      (loop while (and (< i n) (digit-char-p (char text i))) do (incf i))
+      (setq frac-end i))
+    (when (and (< i n) (let ((c (char text i))) (or (char= c #\e) (char= c #\E))))
+      (incf i)
+      (when (and (< i n) (let ((c (char text i))) (or (char= c #\+) (char= c #\-))))
+        (when (char= (char text i) #\-) (setq exp-neg t))
+        (incf i))
+      (loop while (< i n) do
+        (let ((d (digit-char-p (char text i))))
+          (when d
+            (if (> exp-val 200000)
+                (setq exp-clamped t)
+                (setq exp-val (+ (* exp-val 10) d)))))
+        (incf i))
+      (when exp-neg (setq exp-val (- exp-val))))
+    (let* ((int-str (subseq text int-start int-end))
+           (frac-str (subseq text frac-start frac-end))
+           (all-digits (concatenate 'string int-str frac-str))
+           (nz (position-if (lambda (c) (char/= c #\0)) all-digits)))
+      (unless nz
+        ;; Zero value: -0 -> 0; keep explicit trailing zeros when scaled to >0 frac digits
+        (let ((dscale (max 0 (- (length frac-str) exp-val))))
+          (when (and exp-clamped (< exp-val 0))
+            (setq dscale 200000))
+          (when (> dscale 16383)
+            (%pg-json-fail "22003" "value overflows numeric format"))
+          (return-from %pg-jsonb-normalize-number
+            (if (> dscale 0)
+                (concatenate 'string "0." (make-string dscale :initial-element #\0))
+                "0"))))
+      (when exp-clamped
+        (%pg-json-fail "22003" "value overflows numeric format"))
+      (let* ((sig (subseq all-digits nz))
+             (dot-pos (- (+ (length int-str) exp-val) nz))
+             (sci-exp (1- dot-pos))
+             (dscale (max 0 (- (length sig) dot-pos))))
+        (when (or (> sci-exp 131071) (> dscale 16383))
+          (%pg-json-fail "22003" "value overflows numeric format"))
+        (let ((sign-s (if neg "-" ""))
+              (slen (length sig)))
+          (cond
+            ((<= dot-pos 0)
+             (concatenate 'string sign-s "0."
+                          (make-string (- dot-pos) :initial-element #\0)
+                          sig))
+            ((>= dot-pos slen)
+             (concatenate 'string sign-s sig
+                          (make-string (- dot-pos slen) :initial-element #\0)))
+            (t
+             (concatenate 'string sign-s
+                          (subseq sig 0 dot-pos) "."
+                          (subseq sig dot-pos)))))))))
+
+(defun %pg-json-parse-number (p normalize-p)
+  (let* ((s (jparse-src p))
+         (n (jparse-len p))
+         (i (jparse-pos p))
+         (k i))
+    (when (and (< k n) (char= (char s k) #\-)) (incf k))
+    (when (>= k n) (%pg-json-fail))
+    (cond
+      ((char= (char s k) #\0) (incf k))
+      ((and (>= (char-code (char s k)) 49) (<= (char-code (char s k)) 57))
+       (incf k)
+       (loop while (and (< k n) (digit-char-p (char s k))) do (incf k)))
+      (t (%pg-json-fail)))
+    (when (and (< k n) (char= (char s k) #\.))
+      (incf k)
+      (let ((ds k))
+        (loop while (and (< k n) (digit-char-p (char s k))) do (incf k))
+        (when (= k ds) (%pg-json-fail))))
+    (when (and (< k n) (let ((c (char s k))) (or (char= c #\e) (char= c #\E))))
+      (incf k)
+      (when (and (< k n) (let ((c (char s k))) (or (char= c #\+) (char= c #\-))))
+        (incf k))
+      (let ((ds k))
+        (loop while (and (< k n) (digit-char-p (char s k))) do (incf k))
+        (when (= k ds) (%pg-json-fail))))
+    (setf (jparse-pos p) k)
+    (let ((raw (subseq s i k)))
+      (make-jnode :kind :raw-num
+                  :val (if normalize-p (%pg-jsonb-normalize-number raw) raw)
+                  :start i :end k))))
+
+(defun %pg-json-skip-ws (p)
+  (let ((s (jparse-src p))
+        (n (jparse-len p))
+        (i (jparse-pos p)))
+    (loop while (and (< i n)
+                     (let ((c (char s i)))
+                       (or (char= c #\Space) (char= c #\Tab)
+                           (char= c #\Newline) (char= c #\Return))))
+          do (incf i))
+    (setf (jparse-pos p) i)))
+
+(defun %pg-json-expect (p text)
+  (let* ((s (jparse-src p))
+         (i (jparse-pos p))
+         (len (length text)))
+    (when (or (> (+ i len) (jparse-len p))
+              (not (string= s text :start1 i :end1 (+ i len))))
+      (%pg-json-fail))
+    (setf (jparse-pos p) (+ i len))))
+
+(defun %pg-jsonb-key< (a b)
+  "PostgreSQL jsonb object key ordering: UTF-8 byte length, then unsigned UTF-8 bytes."
+  (let* ((ba (string-to-utf8 a))
+         (bb (string-to-utf8 b))
+         (la (length ba))
+         (lb (length bb)))
+    (cond
+      ((< la lb) t)
+      ((> la lb) nil)
+      (t
+       (dotimes (i la nil)
+         (let ((xa (aref ba i))
+               (xb (aref bb i)))
+           (when (< xa xb) (return-from %pg-jsonb-key< t))
+           (when (> xa xb) (return-from %pg-jsonb-key< nil))))))))
+
+(defun %pg-jsonb-dedup-sort-items (rev-items)
+  "Deduplicate REV-ITEMS (newest-first alist) with last-key-wins and sort by PG jsonb key order."
+  (let ((seen (make-hash-table :test 'equal))
+        (unique nil))
+    (dolist (kv rev-items)
+      (unless (gethash (car kv) seen)
+        (setf (gethash (car kv) seen) t)
+        (push kv unique)))
+    (sort unique #'%pg-jsonb-key< :key #'car)))
+
+(defun %pg-json-parse-value (p depth jsonb-p strict-unicode)
+  (when (> depth 500) (%pg-json-fail))
+  (%pg-json-skip-ws p)
+  (let* ((s (jparse-src p))
+         (n (jparse-len p))
+         (i (jparse-pos p)))
+    (when (>= i n) (%pg-json-fail))
+    (let ((c (char s i)))
+      (cond
+        ((char= c #\{)
+         (setf (jparse-pos p) (1+ i))
+         (%pg-json-skip-ws p)
+         (let ((rev-items nil))
+           (if (and (< (jparse-pos p) n) (char= (char s (jparse-pos p)) #\}))
+               (incf (jparse-pos p))
+               (loop
+                 (%pg-json-skip-ws p)
+                 (let ((key (%pg-json-parse-string p strict-unicode)))
+                   (%pg-json-skip-ws p)
+                   (unless (and (< (jparse-pos p) n)
+                                (char= (char s (jparse-pos p)) #\:))
+                     (%pg-json-fail))
+                   (incf (jparse-pos p))
+                   (push (cons key (%pg-json-parse-value p (1+ depth) jsonb-p strict-unicode))
+                         rev-items)
+                   (%pg-json-skip-ws p)
+                   (cond
+                     ((>= (jparse-pos p) n) (%pg-json-fail))
+                     ((char= (char s (jparse-pos p)) #\,) (incf (jparse-pos p)))
+                     ((char= (char s (jparse-pos p)) #\})
+                      (incf (jparse-pos p))
+                      (return))
+                     (t (%pg-json-fail))))))
+           (make-jnode :kind :object
+                       :items (if jsonb-p
+                                  (%pg-jsonb-dedup-sort-items rev-items)
+                                  (nreverse rev-items))
+                       :start i :end (jparse-pos p))))
+        ((char= c #\[)
+         (setf (jparse-pos p) (1+ i))
+         (%pg-json-skip-ws p)
+         (let ((items nil))
+           (if (and (< (jparse-pos p) n) (char= (char s (jparse-pos p)) #\]))
+               (incf (jparse-pos p))
+               (loop
+                 (push (%pg-json-parse-value p (1+ depth) jsonb-p strict-unicode) items)
+                 (%pg-json-skip-ws p)
+                 (cond
+                   ((>= (jparse-pos p) n) (%pg-json-fail))
+                   ((char= (char s (jparse-pos p)) #\,) (incf (jparse-pos p)))
+                   ((char= (char s (jparse-pos p)) #\])
+                    (incf (jparse-pos p))
+                    (return))
+                   (t (%pg-json-fail)))))
+           (make-jnode :kind :array :items (nreverse items) :start i :end (jparse-pos p))))
+        ((char= c #\")
+         (let ((txt (%pg-json-parse-string p strict-unicode)))
+           (make-jnode :kind :string :val txt :start i :end (jparse-pos p))))
+        ((char= c #\t) (%pg-json-expect p "true")
+         (make-jnode :kind :true :start i :end (+ i 4)))
+        ((char= c #\f) (%pg-json-expect p "false")
+         (make-jnode :kind :false :start i :end (+ i 5)))
+        ((char= c #\n) (%pg-json-expect p "null")
+         (make-jnode :kind :null :start i :end (+ i 4)))
+        (t (%pg-json-parse-number p jsonb-p))))))
+
+(defun %pg-json-parse-doc (text jsonb-p &optional (strict-unicode jsonb-p))
+  (let ((p (make-jparse :src text :pos 0 :len (length text))))
+    (let ((node (%pg-json-parse-value p 0 jsonb-p strict-unicode)))
+      (%pg-json-skip-ws p)
+      (unless (= (jparse-pos p) (jparse-len p)) (%pg-json-fail))
+      node)))
+
+(defun %pg-jsonb-write-node (node out)
+  (case (jnode-kind node)
+    (:null (write-string "null" out))
+    (:true (write-string "true" out))
+    (:false (write-string "false" out))
+    (:raw-num (write-string (jnode-val node) out))
+    (:int (format out "~D" (jnode-val node)))
+    (:real (write-string (format-sql-float (jnode-val node)) out))
+    (:string (%json-write-string (jnode-val node) out))
+    (:array
+     (let ((items (jnode-items node)))
+       (if (null items)
+           (write-string "[]" out)
+           (progn
+             (write-char #\[ out)
+             (let ((firstp t))
+               (dolist (it items)
+                 (if firstp (setq firstp nil) (write-string ", " out))
+                 (%pg-jsonb-write-node it out)))
+             (write-char #\] out)))))
+    (:object
+     (let ((items (jnode-items node)))
+       (if (null items)
+           (write-string "{}" out)
+           (progn
+             (write-char #\{ out)
+             (let ((firstp t))
+               (dolist (kv items)
+                 (if firstp (setq firstp nil) (write-string ", " out))
+                 (%json-write-string (car kv) out)
+                 (write-string ": " out)
+                 (%pg-jsonb-write-node (cdr kv) out)))
+             (write-char #\} out)))))))
+
+(defun %pg-jsonb-render (node)
+  (with-output-to-string (out)
+    (%pg-jsonb-write-node node out)))
+
+(defun %pg-jsonb-num-canonical (num-str)
+  "Canonicalize normalized decimal NUM-STR for PG numeric equality (1 == 1.0, -0 == 0)."
+  (let* ((dot (position #\. num-str))
+         (s (if dot
+                (let ((end (length num-str)))
+                  (loop while (and (> end (1+ dot))
+                                   (char= (char num-str (1- end)) #\0))
+                        do (decf end))
+                  (if (= end (1+ dot))
+                      (subseq num-str 0 dot)
+                      (subseq num-str 0 end)))
+                num-str)))
+    (if (string= s "-0") "0" s)))
+
+(defun %pg-jsonb-scalar-eq-p (a b)
+  (let ((ka (jnode-kind a))
+        (kb (jnode-kind b)))
+    (and (eq ka kb)
+         (case ka
+           ((:null :true :false) t)
+           (:string (string= (jnode-val a) (jnode-val b)))
+           (:raw-num (string= (%pg-jsonb-num-canonical (jnode-val a))
+                              (%pg-jsonb-num-canonical (jnode-val b))))
+           (t nil)))))
+
+(defun %pg-jsonb-contains-p (a b)
+  "PostgreSQL jsonb @> containment semantics."
+  (let ((ka (jnode-kind a))
+        (kb (jnode-kind b)))
+    (cond
+      ((and (eq ka :object) (eq kb :object))
+       (let ((aitems (jnode-items a)))
+         (dolist (kv (jnode-items b) t)
+           (let ((hit (assoc (car kv) aitems :test #'string=)))
+             (unless (and hit (%pg-jsonb-contains-p (cdr hit) (cdr kv)))
+               (return-from %pg-jsonb-contains-p nil))))))
+      ((and (eq ka :array) (eq kb :array))
+       (let ((aitems (jnode-items a)))
+         (dolist (eb (jnode-items b) t)
+           (unless (some (lambda (ea) (%pg-jsonb-contains-p ea eb)) aitems)
+             (return-from %pg-jsonb-contains-p nil)))))
+      ((and (eq ka :array) (member kb '(:null :true :false :string :raw-num)))
+       (some (lambda (ea) (%pg-jsonb-scalar-eq-p ea b)) (jnode-items a)))
+      ((and (member ka '(:null :true :false :string :raw-num))
+            (member kb '(:null :true :false :string :raw-num)))
+       (%pg-jsonb-scalar-eq-p a b))
+      (t nil))))
+
+(defun %pg-json-parse-text-array (val flatten-p)
+  "Parse PostgreSQL text[] literal VAL. Returns (VALUES flat-list ndim).
+Raises 2202E when FLATTEN-P is NIL and ndim > 1, or 22P02 when malformed."
+  (unless (stringp val)
+    (error 'sql-runtime-error :code "22P02"
+           :message (format nil "malformed array literal: \"~A\"" val)))
+  (let* ((trimmed (pg-trim-ws val))
+         (body (%pg-strip-array-bounds trimmed))
+         (n (length body)))
+    (unless (and (>= n 2) (char= (char body 0) #\{) (char= (char body (1- n)) #\}))
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "malformed array literal: \"~A\"" val)))
+    (labels ((fail ()
+               (error 'sql-runtime-error :code "22P02"
+                      :message (format nil "malformed array literal: \"~A\"" val)))
+             (parse-brace (pos depth)
+               (when (> depth 64) (fail))
+               (unless (and (< pos n) (char= (char body pos) #\{)) (fail))
+               (let ((i (1+ pos)))
+                 (loop while (and (< i n) (sql-ws-p (char body i))) do (incf i))
+                 (when (and (< i n) (char= (char body i) #\}))
+                   (return-from parse-brace (values nil 0 (1+ i))))
+                 (when (>= i n) (fail))
+                 (if (char= (char body i) #\{)
+                     (let ((acc nil) (child-dim nil))
+                       (loop
+                         (loop while (and (< i n) (sql-ws-p (char body i))) do (incf i))
+                         (multiple-value-bind (cflat cdim next) (parse-brace i (1+ depth))
+                           (if (null child-dim)
+                               (setq child-dim cdim)
+                               (when (/= child-dim cdim) (fail)))
+                           (dolist (el cflat) (push el acc))
+                           (setq i next))
+                         (loop while (and (< i n) (sql-ws-p (char body i))) do (incf i))
+                         (cond
+                           ((>= i n) (fail))
+                           ((char= (char body i) #\,) (incf i))
+                           ((char= (char body i) #\})
+                            (return-from parse-brace
+                              (values (nreverse acc) (1+ child-dim) (1+ i))))
+                           (t (fail)))))
+                     (let ((elems nil))
+                       (loop
+                         (loop while (and (< i n) (sql-ws-p (char body i))) do (incf i))
+                         (when (>= i n) (fail))
+                         (cond
+                           ((char= (char body i) #\")
+                            (incf i)
+                            (let ((chars nil) (closed nil))
+                              (loop while (< i n) do
+                                (let ((ch (char body i)))
+                                  (cond
+                                    ((and (char= ch #\\) (< (1+ i) n))
+                                     (push (char body (1+ i)) chars)
+                                     (incf i 2))
+                                    ((char= ch #\\) (fail))
+                                    ((char= ch #\") (incf i) (setq closed t) (return))
+                                    (t (push ch chars) (incf i)))))
+                              (unless closed (fail))
+                              (push (chars-to-string (nreverse chars)) elems)))
+                           (t
+                            (let ((chars nil) (saw-esc nil))
+                              (loop while (and (< i n)
+                                               (let ((ch (char body i)))
+                                                 (and (char/= ch #\,) (char/= ch #\}))))
+                                    do
+                                      (let ((ch (char body i)))
+                                        (cond
+                                          ((and (char= ch #\\) (< (1+ i) n))
+                                           (setq saw-esc t)
+                                           (push (char body (1+ i)) chars)
+                                           (incf i 2))
+                                          ((char= ch #\\) (fail))
+                                          ((or (char= ch #\") (char= ch #\{)) (fail))
+                                          (t (push ch chars) (incf i)))))
+                              (let ((raw (pg-trim-ws (chars-to-string (nreverse chars)))))
+                                (when (= (length raw) 0) (fail))
+                                (push (if (and (not saw-esc) (string-equal raw "NULL"))
+                                          +sql-null+
+                                          raw)
+                                      elems)))))
+                         (loop while (and (< i n) (sql-ws-p (char body i))) do (incf i))
+                         (cond
+                           ((>= i n) (fail))
+                           ((char= (char body i) #\,) (incf i))
+                           ((char= (char body i) #\})
+                            (return-from parse-brace (values (nreverse elems) 1 (1+ i))))
+                           (t (fail)))))))))
+      (multiple-value-bind (flat ndim end-pos) (parse-brace 0 0)
+        (when (/= end-pos n) (fail))
+        (when (and (not flatten-p) (> ndim 1))
+          (error 'sql-runtime-error :code "2202E"
+                 :message "wrong number of array subscripts"))
+        (values flat ndim)))))
+
+(defun %pg-json-ast-kind (e ec)
+  "Classify AST expression E for PG JSON/JSONB cast & operator type checking.
+Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
+  (cond
+    ((null e) :unknown)
+    ((lit-expr-p e)
+     (let ((v (lit-expr-value e)))
+       (cond
+         ((eq v :null) :unknown)
+         ((lit-expr-bool-p e) '(:disallowed "boolean"))
+         ((integerp v) '(:disallowed "integer"))
+         ((floatp v) '(:disallowed "numeric"))
+         ((sql-blob-p v) '(:disallowed "bytea"))
+         ((stringp v) :unknown)
+         (t :unknown))))
+    ((cast-expr-p e)
+     (let ((ty (string-upcase (pg-trim-ws (cast-expr-type e)))))
+       (cond
+         ((string= ty "JSON") :json)
+         ((string= ty "JSONB") :jsonb)
+         ((%pg-text-cast-type-p ty) :text)
+         ((%pg-array-type-name-p ty) '(:disallowed "array"))
+         ((%pg-bool-type-name-p ty) '(:disallowed "boolean"))
+         ((member ty '("INTEGER" "INT" "INT2" "INT4" "INT8" "BIGINT" "SMALLINT"
+                       "SERIAL" "BIGSERIAL" "SMALLSERIAL")
+                  :test #'string=)
+          '(:disallowed "integer"))
+         ((member ty '("NUMERIC" "DECIMAL") :test #'string=) '(:disallowed "numeric"))
+         ((member ty '("REAL" "FLOAT4") :test #'string=) '(:disallowed "real"))
+         ((member ty '("FLOAT" "FLOAT8" "DOUBLE PRECISION") :test #'string=)
+          '(:disallowed "double precision"))
+         ((member ty '("BYTEA" "BLOB") :test #'string=) '(:disallowed "bytea"))
+         (t (list :disallowed (string-downcase ty))))))
+    ((unary-expr-p e)
+     (if (eq (unary-expr-op e) :not)
+         '(:disallowed "boolean")
+         (%pg-json-ast-kind (unary-expr-arg e) ec)))
+    ((binary-expr-p e)
+     (let ((op (binary-expr-op e)))
+       (cond
+         ((member op '(:and :or :eq :ne :lt :le :gt :ge
+                       :like :not-like :ilike :not-ilike
+                       :pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci
+                       :jsonb-contains :jsonb-contained
+                       :jsonb-exists :jsonb-exists-any :jsonb-exists-all))
+          '(:disallowed "boolean"))
+         ((eq op :jsonb-delete-path) :jsonb)
+         ((member op '(:json-arrow :json-path))
+          (if (eq (%pg-json-ast-kind (binary-expr-left e) ec) :jsonb) :jsonb :json))
+         ((member op '(:json-arrow2 :json-path-text)) :text)
+         ((eq op :concat)
+          (let ((lk (%pg-json-ast-kind (binary-expr-left e) ec))
+                (rk (%pg-json-ast-kind (binary-expr-right e) ec)))
+            (if (and (or (eq lk :jsonb) (eq rk :jsonb))
+                     (not (eq lk :text)) (not (eq rk :text))
+                     (not (eq lk :json)) (not (eq rk :json)))
+                :jsonb
+                :text)))
+         ((and (eq op :sub)
+               (eq (%pg-json-ast-kind (binary-expr-left e) ec) :jsonb))
+          :jsonb)
+         ((member op '(:add :sub :mul :div :mod :lshift :rshift))
+          '(:disallowed "numeric"))
+         (t :unknown))))
+    ((func-expr-p e)
+     (let ((fn (string-downcase (func-expr-name e))))
+       (cond
+         ((string= fn "__asql_pg_array_lit") '(:disallowed "array"))
+         ((member fn '("json" "json_object" "json_build_object" "json_build_array"
+                       "to_json" "array_to_json" "row_to_json" "json_strip_nulls"
+                       "json_extract_path")
+                  :test #'string=)
+          :json)
+         ((member fn '("jsonb" "jsonb_object" "jsonb_build_object" "jsonb_build_array"
+                       "to_jsonb" "jsonb_set" "jsonb_set_lax" "jsonb_insert"
+                       "jsonb_strip_nulls" "jsonb_pretty" "jsonb_concat"
+                       "jsonb_delete" "jsonb_delete_path" "jsonb_extract_path")
+                  :test #'string=)
+          :jsonb)
+         ((member fn '("json_extract_path_text" "jsonb_extract_path_text"
+                       "json_typeof" "jsonb_typeof" "repeat" "lower" "upper"
+                       "substr" "substring" "trim" "ltrim" "rtrim" "replace")
+                  :test #'string=)
+          :text)
+         ((%pg-bool-ast-p e ec) '(:disallowed "boolean"))
+         (t :unknown))))
+    ((or (like-expr-p e) (is-null-expr-p e) (is-distinct-expr-p e)
+         (between-expr-p e) (between-node-p e) (in-expr-p e) (in-const-node-p e)
+         (exists-expr-p e) (quantified-expr-p e) (cmp-node-p e))
+     '(:disallowed "boolean"))
+    ((subquery-expr-p e)
+     (let ((fe (%pg-subquery-first-expr (subquery-expr-query e))))
+       (if fe (%pg-json-ast-kind fe ec) :unknown)))
+    ((and ec (col-expr-p e) (ectx-db ec))
+     (multiple-value-bind (ci ok)
+         (%resolve-colinfo-scoped (ectx-db ec) (col-expr-table e) (col-expr-name e) nil ec)
+       (if (and ok ci (colinfo-type ci) (> (length (pg-trim-ws (colinfo-type ci))) 0))
+           (%pg-json-decl-kind (colinfo-type ci))
+           :unknown)))
+    ((and ec (colref-node-p e) (ectx-db ec) (ectx-frame ec))
+     (let* ((gs (rowframe-groups (ectx-frame ec)))
+            (gi (colref-node-gi e))
+            (g (if (= gi 0) (car gs) (nth gi gs))))
+       (if g
+           (let ((tbl (%cvec-owner-table (ectx-db ec) (colgroup-alias g) (colgroup-names g)))
+                 (ci (colref-node-ci e)))
+             (if tbl
+                 (let ((tcols (asql-table-columns tbl)))
+                   (if (< ci (length tcols))
+                       (%pg-json-decl-kind (colinfo-type (aref tcols ci)))
+                       :unknown))
+                 :unknown))
+           :unknown)))
+    (t :unknown)))
+
+(defun %pg-json-decl-kind (decl)
+  (let* ((raw (string-upcase (pg-trim-ws (or decl ""))))
+         (paren (position #\( raw))
+         (ty (if paren (pg-trim-ws (subseq raw 0 paren)) raw)))
+    (cond
+      ((= (length ty) 0) :unknown)
+      ((string= ty "JSON") :json)
+      ((string= ty "JSONB") :jsonb)
+      ((%pg-text-cast-type-p ty) :text)
+      ((%pg-array-type-name-p raw) '(:disallowed "array"))
+      ((%pg-bool-type-name-p ty) '(:disallowed "boolean"))
+      ((member ty '("INTEGER" "INT" "INT2" "INT4" "INT8" "BIGINT" "SMALLINT"
+                    "SERIAL" "BIGSERIAL" "SMALLSERIAL")
+               :test #'string=)
+       '(:disallowed "integer"))
+      ((member ty '("NUMERIC" "DECIMAL") :test #'string=) '(:disallowed "numeric"))
+      ((member ty '("REAL" "FLOAT4") :test #'string=) '(:disallowed "real"))
+      ((member ty '("FLOAT" "FLOAT8" "DOUBLE PRECISION") :test #'string=)
+       '(:disallowed "double precision"))
+      ((member ty '("BYTEA" "BLOB") :test #'string=) '(:disallowed "bytea"))
+      (t (list :disallowed (string-downcase ty))))))
+
+(defun %pg-cast-to-json-or-jsonb (inner v target-ty ec)
+  "Handle PostgreSQL CAST(x AS json) and CAST(x AS jsonb)."
+  (let ((src-kind (%pg-json-ast-kind inner ec))
+        (jsonb-p (%pg-jsonb-type-name-p target-ty))
+        (tname (if (%pg-jsonb-type-name-p target-ty) "jsonb" "json")))
+    (when (and (consp src-kind) (eq (car src-kind) :disallowed))
+      (error 'sql-runtime-error :code "42846"
+             :message (format nil "cannot cast type ~A to ~A" (second src-kind) tname)))
+    (when (sql-null-p v)
+      (return-from %pg-cast-to-json-or-jsonb +sql-null+))
+    (unless (stringp v)
+      (error 'sql-runtime-error :code "42846"
+             :message (format nil "cannot cast non-text value to ~A" tname)))
+    (let ((node (%pg-json-parse-doc v jsonb-p)))
+      (if jsonb-p
+          (%pg-jsonb-render node)
+          v))))
+
+(defun %pg-jsonb-decimal-round-int (num-str)
+  "Round normalized decimal NUM-STR half-away-from-zero to an exact integer."
+  (let* ((neg (and (> (length num-str) 0) (char= (char num-str 0) #\-)))
+         (body (if neg (subseq num-str 1) num-str))
+         (dot (position #\. body))
+         (int-s (if dot (subseq body 0 dot) body))
+         (frac-s (if dot (subseq body (1+ dot)) ""))
+         (mag (parse-integer int-s)))
+    (when (and (> (length frac-s) 0) (char>= (char frac-s 0) #\5))
+      (incf mag))
+    (if neg (- mag) mag)))
+
+(defun %pg-cast-from-jsonb (v target-ty)
+  "Handle PostgreSQL CAST(jsonb_val AS integer/numeric/float/boolean)."
+  (when (sql-null-p v)
+    (return-from %pg-cast-from-jsonb +sql-null+))
+  (let* ((u (string-upcase (pg-trim-ws target-ty)))
+         (node (%pg-json-parse-doc (sql-to-text v) t))
+         (kind (jnode-kind node)))
+    (cond
+      ((member u '("INTEGER" "INT" "INT2" "INT4" "INT8" "BIGINT" "SMALLINT"
+                   "SERIAL" "BIGSERIAL" "SMALLSERIAL")
+               :test #'string=)
+       (unless (eq kind :raw-num)
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "cannot cast jsonb value to type ~A" (string-downcase u))))
+       (pg-int-cast-result (%pg-jsonb-decimal-round-int (jnode-val node)) u))
+      ((member u '("NUMERIC" "DECIMAL") :test #'string=)
+       (unless (eq kind :raw-num)
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "cannot cast jsonb value to type ~A" (string-downcase u))))
+       (jnode-val node))
+      ((member u '("REAL" "FLOAT4" "FLOAT" "FLOAT8" "DOUBLE PRECISION")
+               :test #'string=)
+       (unless (eq kind :raw-num)
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "cannot cast jsonb value to type ~A" (string-downcase u))))
+       (sql-cast-pg (jnode-val node) u))
+      ((%pg-bool-type-name-p u)
+       (case kind
+         (:true 1)
+         (:false 0)
+         (t (error 'sql-runtime-error :code "22023"
+                   :message "cannot cast jsonb value to type boolean"))))
+      (t
+       (error 'sql-runtime-error :code "42846"
+              :message (format nil "cannot cast type jsonb to ~A" (string-downcase u)))))))
+
+(defun %pg-json-lookup-object-key (items key)
+  (let ((hit nil))
+    (dolist (kv items hit)
+      (when (string= (car kv) key)
+        (setq hit (cdr kv))))))
+
+(defun %pg-json-eval-path-steps (root steps)
+  (let ((cur root))
+    (dolist (step steps cur)
+      (when (sql-null-p step)
+        (return-from %pg-json-eval-path-steps nil))
+      (case (jnode-kind cur)
+        (:object
+         (setq cur (%pg-json-lookup-object-key (jnode-items cur) step)))
+        (:array
+         (let ((idx (%pg-parse-strict-int step)))
+           (unless idx
+             (return-from %pg-json-eval-path-steps nil))
+           (let* ((items (jnode-items cur))
+                  (len (length items))
+                  (pos (if (< idx 0) (+ len idx) idx)))
+             (if (and (>= pos 0) (< pos len))
+                 (setq cur (nth pos items))
+                 (return-from %pg-json-eval-path-steps nil)))))
+        (t (return-from %pg-json-eval-path-steps nil)))
+      (unless cur
+        (return-from %pg-json-eval-path-steps nil)))))
+
+(defun %pg-json-path-extract (le l re r unwrap-p ec)
+  "Evaluate PostgreSQL #> (UNWRAP-P=NIL) and #>> (UNWRAP-P=T)."
+  (when (and (%pg-json-untyped-str-lit-p le) (%pg-json-untyped-str-lit-p re))
+    (error 'sql-runtime-error :code "42725"
+           :message "operator is not unique: unknown #> unknown"))
+  (let ((lk (%pg-json-ast-kind le ec))
+        (rk (%pg-json-ast-kind re ec))
+        (arr-ty (%pg-array-declared-type re ec)))
+    (when (or (eq lk :text)
+              (and (consp lk) (eq (car lk) :disallowed)))
+      (error 'sql-runtime-error :code "42883"
+             :message "operator does not exist for left operand of #>/#>>"))
+    (when (or (eq rk :json) (eq rk :jsonb) (eq rk :text)
+              (and (consp rk) (eq (car rk) :disallowed)
+                   (not (string= (second rk) "array"))))
+      (error 'sql-runtime-error :code "42883"
+             :message "operator does not exist for right operand of #>/#>>"))
+    (when arr-ty
+      (let ((et (%pg-array-elem-type arr-ty)))
+        (when (and et (not (%pg-text-cast-type-p et)))
+          (error 'sql-runtime-error :code "42883"
+                 :message (format nil "operator does not exist: json #> ~A" arr-ty)))))
+    (when (or (sql-null-p l) (sql-null-p r))
+      (return-from %pg-json-path-extract +sql-null+))
+    (unless (and (stringp l) (stringp r))
+      (error 'sql-runtime-error :code "42883"
+             :message "operator does not exist for #>/#>>"))
+    (let* ((jsonb-p (eq lk :jsonb))
+           (root (%pg-json-parse-doc l jsonb-p t))
+           (steps (%pg-json-parse-text-array r t))
+           (node (%pg-json-eval-path-steps root steps)))
+      (cond
+        ((null node) +sql-null+)
+        (jsonb-p
+         (if (not unwrap-p)
+             (%pg-jsonb-render node)
+             (case (jnode-kind node)
+               (:null +sql-null+)
+               (:string (jnode-val node))
+               (t (%pg-jsonb-render node)))))
+        (t
+         (if (not unwrap-p)
+             (subseq l (jnode-start node) (jnode-end node))
+             (case (jnode-kind node)
+               (:null +sql-null+)
+               (:string
+                ;; Strict unicode check on extracted json text leaf
+                (let ((p (make-jparse :src l :pos (jnode-start node) :len (jnode-end node))))
+                  (%pg-json-parse-string p t)))
+               (:true "true")
+               (:false "false")
+               (t (subseq l (jnode-start node) (jnode-end node))))))))))
+
+(defun %pg-jsonb-arrow-eval (l re r unwrap-p ec)
+  "Evaluate PostgreSQL jsonb -> (UNWRAP-P=NIL) and ->> (UNWRAP-P=T)."
+  (when (%pg-bool-ast-p re ec)
+    (error 'sql-runtime-error :code "42883"
+           :message "operator does not exist: jsonb -> boolean"))
+  (when (or (sql-null-p l) (sql-null-p r))
+    (return-from %pg-jsonb-arrow-eval +sql-null+))
+  (unless (and (stringp l) (or (integerp r) (stringp r)))
+    (error 'sql-runtime-error :code "42883"
+           :message "operator does not exist for jsonb ->"))
+  (let* ((root (%pg-json-parse-doc l t))
+         (node (cond
+                 ((integerp r)
+                  (when (eq (jnode-kind root) :array)
+                    (let* ((items (jnode-items root))
+                           (len (length items))
+                           (idx (if (< r 0) (+ len r) r)))
+                      (when (and (>= idx 0) (< idx len))
+                        (nth idx items)))))
+                 (t
+                  (when (eq (jnode-kind root) :object)
+                    (cdr (assoc r (jnode-items root) :test #'string=)))))))
+    (cond
+      ((null node) +sql-null+)
+      ((not unwrap-p) (%pg-jsonb-render node))
+      (t
+       (case (jnode-kind node)
+         (:null +sql-null+)
+         (:string (jnode-val node))
+         (t (%pg-jsonb-render node)))))))
+
+(defun %pg-jsonb-eval-contains (le l re r ec)
+  (when (and (%pg-json-untyped-str-lit-p le) (%pg-json-untyped-str-lit-p re))
+    (error 'sql-runtime-error :code "42725"
+           :message "operator is not unique: unknown @> unknown"))
+  (let ((lk (%pg-json-ast-kind le ec))
+        (rk (%pg-json-ast-kind re ec)))
+    (when (or (eq lk :json) (eq rk :json)
+              (eq lk :text) (eq rk :text)
+              (and (consp lk) (eq (car lk) :disallowed))
+              (and (consp rk) (eq (car rk) :disallowed)))
+      (error 'sql-runtime-error :code "42883"
+             :message "operator does not exist for @>/<@")))
+  (when (or (sql-null-p l) (sql-null-p r))
+    (return-from %pg-jsonb-eval-contains +sql-null+))
+  (unless (and (stringp l) (stringp r))
+    (error 'sql-runtime-error :code "42883"
+           :message "operator does not exist for @>/<@"))
+  (if (%pg-jsonb-contains-p (%pg-json-parse-doc l t) (%pg-json-parse-doc r t))
+      1
+      0))
+
+(defun %pg-jsonb-has-key-p (node key)
+  (case (jnode-kind node)
+    (:object (not (null (assoc key (jnode-items node) :test #'string=))))
+    (:array (some (lambda (el)
+                    (and (eq (jnode-kind el) :string)
+                         (string= (jnode-val el) key)))
+                  (jnode-items node)))
+    (:string (string= (jnode-val node) key))
+    (t nil)))
+
+(defun %pg-jsonb-eval-exists (le l re r mode ec)
+  "Evaluate PG jsonb ?, ?|, ?& (MODE in :single, :any, :all)."
+  (let ((lk (%pg-json-ast-kind le ec))
+        (rk (%pg-json-ast-kind re ec)))
+    (when (or (eq lk :json) (eq lk :text)
+              (and (consp lk) (eq (car lk) :disallowed)))
+      (error 'sql-runtime-error :code "42883"
+             :message "operator does not exist for left operand of ?/?|/?&"))
+    (if (eq mode :single)
+        (when (or (eq rk :json) (eq rk :jsonb)
+                  (and (consp rk) (eq (car rk) :disallowed)))
+          (error 'sql-runtime-error :code "42883"
+                 :message "operator does not exist: jsonb ? non-text"))
+        (let ((arr-ty (%pg-array-declared-type re ec)))
+          (when (or (eq rk :json) (eq rk :jsonb) (eq rk :text)
+                    (and (consp rk) (eq (car rk) :disallowed)
+                         (not (string= (second rk) "array"))))
+            (error 'sql-runtime-error :code "42883"
+                   :message "operator does not exist: jsonb ?|/?& non-text[]"))
+          (when arr-ty
+            (let ((et (%pg-array-elem-type arr-ty)))
+              (when (and et (not (%pg-text-cast-type-p et)))
+                (error 'sql-runtime-error :code "42883"
+                       :message (format nil "operator does not exist: jsonb ?| ~A" arr-ty))))))))
+  (when (or (sql-null-p l) (sql-null-p r))
+    (return-from %pg-jsonb-eval-exists +sql-null+))
+  (unless (and (stringp l) (stringp r))
+    (error 'sql-runtime-error :code "42883"
+           :message "operator does not exist for ?/?|/?&"))
+  (let ((node (%pg-json-parse-doc l t)))
+    (case mode
+      (:single (if (%pg-jsonb-has-key-p node r) 1 0))
+      (:any
+       (let ((keys (%pg-json-parse-text-array r t)))
+         (if (some (lambda (k)
+                     (and (not (sql-null-p k))
+                          (%pg-jsonb-has-key-p node k)))
+                   keys)
+             1 0)))
+      (:all
+       (let ((keys (%pg-json-parse-text-array r t)))
+         (if (every (lambda (k)
+                      (or (sql-null-p k)
+                          (%pg-jsonb-has-key-p node k)))
+                    keys)
+             1 0))))))
+
+(defun %pg-jsonb-delete-at-steps (node steps pos)
+  (when (null steps)
+    (return-from %pg-jsonb-delete-at-steps node))
+  (let ((st (first steps))
+        (rest-steps (rest steps)))
+    (case (jnode-kind node)
+      (:object
+       (let ((items (jnode-items node))
+             (hit (assoc st (jnode-items node) :test #'string=)))
+         (cond
+           ((null hit) node)
+           ((null rest-steps)
+            (make-jnode :kind :object
+                        :items (remove st items :key #'car :test #'string=)))
+           ((member (jnode-kind (cdr hit)) '(:object :array))
+            (let ((new-child (%pg-jsonb-delete-at-steps (cdr hit) rest-steps (1+ pos))))
+              (if (eq new-child (cdr hit))
+                  node
+                  (make-jnode :kind :object
+                              :items (mapcar (lambda (kv)
+                                               (if (string= (car kv) st)
+                                                   (cons st new-child)
+                                                   kv))
+                                             items)))))
+           (t node))))
+      (:array
+       (let ((idx (%pg-parse-strict-int st)))
+         (unless idx
+           (error 'sql-runtime-error :code "22P02"
+                  :message (format nil "path element at position ~D is not an integer: ~S"
+                                   pos st)))
+         (let* ((items (jnode-items node))
+                (len (length items))
+                (target (if (< idx 0) (+ len idx) idx)))
+           (cond
+             ((or (< target 0) (>= target len)) node)
+             ((null rest-steps)
+              (let ((out nil) (i 0))
+                (dolist (it items)
+                  (unless (= i target) (push it out))
+                  (incf i))
+                (make-jnode :kind :array :items (nreverse out))))
+             ((member (jnode-kind (nth target items)) '(:object :array))
+              (let* ((orig (nth target items))
+                     (new-child (%pg-jsonb-delete-at-steps orig rest-steps (1+ pos))))
+                (if (eq new-child orig)
+                    node
+                    (let ((out nil) (i 0))
+                      (dolist (it items)
+                        (push (if (= i target) new-child it) out)
+                        (incf i))
+                      (make-jnode :kind :array :items (nreverse out))))))
+             (t node)))))
+      (t node))))
+
+(defun %pg-jsonb-eval-delete-path (le l re r ec)
+  (let ((lk (%pg-json-ast-kind le ec))
+        (rk (%pg-json-ast-kind re ec))
+        (arr-ty (%pg-array-declared-type re ec)))
+    (when (or (eq lk :json) (eq lk :text)
+              (and (consp lk) (eq (car lk) :disallowed)))
+      (error 'sql-runtime-error :code "42883"
+             :message "operator does not exist for left operand of #-"))
+    (when (or (eq rk :json) (eq rk :jsonb) (eq rk :text)
+              (and (consp rk) (eq (car rk) :disallowed)
+                   (not (string= (second rk) "array"))))
+      (error 'sql-runtime-error :code "42883"
+             :message "operator does not exist for right operand of #-"))
+    (when arr-ty
+      (let ((et (%pg-array-elem-type arr-ty)))
+        (when (and et (not (%pg-text-cast-type-p et)))
+          (error 'sql-runtime-error :code "42883"
+                 :message (format nil "operator does not exist: jsonb #- ~A" arr-ty))))))
+  (when (or (sql-null-p l) (sql-null-p r))
+    (return-from %pg-jsonb-eval-delete-path +sql-null+))
+  (unless (and (stringp l) (stringp r))
+    (error 'sql-runtime-error :code "42883"
+           :message "operator does not exist for #-"))
+  (let ((node (%pg-json-parse-doc l t))
+        (steps (%pg-json-parse-text-array r nil)))
+    (let ((pos 1))
+      (dolist (st steps)
+        (when (sql-null-p st)
+          (error 'sql-runtime-error :code "22004"
+                 :message (format nil "path element at position ~D is null" pos)))
+        (incf pos)))
+    (unless (member (jnode-kind node) '(:object :array))
+      (error 'sql-runtime-error :code "22023"
+             :message "cannot delete path in scalar"))
+    (%pg-jsonb-render (%pg-jsonb-delete-at-steps node steps 1))))
+
+(defun %pg-jsonb-eval-concat (le l re r ec)
+  (let ((lk (%pg-json-ast-kind le ec))
+        (rk (%pg-json-ast-kind re ec)))
+    (when (or (eq lk :json) (eq rk :json)
+              (and (consp lk) (eq (car lk) :disallowed))
+              (and (consp rk) (eq (car rk) :disallowed)))
+      (error 'sql-runtime-error :code "42883"
+             :message "operator does not exist for jsonb ||")))
+  (when (or (sql-null-p l) (sql-null-p r))
+    (return-from %pg-jsonb-eval-concat +sql-null+))
+  (unless (and (stringp l) (stringp r))
+    (error 'sql-runtime-error :code "42883"
+           :message "operator does not exist for jsonb ||"))
+  (let* ((ln (%pg-json-parse-doc l t))
+         (rn (%pg-json-parse-doc r t))
+         (lk (jnode-kind ln))
+         (rk (jnode-kind rn))
+         (res (cond
+                ((and (eq lk :object) (eq rk :object))
+                 (let ((rev nil))
+                   (dolist (kv (jnode-items ln)) (push kv rev))
+                   (dolist (kv (jnode-items rn)) (push kv rev))
+                   (make-jnode :kind :object :items (%pg-jsonb-dedup-sort-items rev))))
+                ((and (eq lk :array) (eq rk :array))
+                 (make-jnode :kind :array :items (append (jnode-items ln) (jnode-items rn))))
+                ((eq lk :array)
+                 (make-jnode :kind :array :items (append (jnode-items ln) (list rn))))
+                ((eq rk :array)
+                 (make-jnode :kind :array :items (cons ln (jnode-items rn))))
+                (t
+                 (make-jnode :kind :array :items (list ln rn))))))
+    (%pg-jsonb-render res)))
+
+(defun %pg-jsonb-eval-sub (l re r ec)
+  (let ((rk (%pg-json-ast-kind re ec))
+        (arr-ty (%pg-array-declared-type re ec)))
+    (when (or (eq rk :json) (eq rk :jsonb)
+              (and (consp rk) (eq (car rk) :disallowed)
+                   (not (member (second rk) '("integer" "array") :test #'string=))))
+      (error 'sql-runtime-error :code "42883"
+             :message "operator does not exist for jsonb -"))
+    (when arr-ty
+      (let ((et (%pg-array-elem-type arr-ty)))
+        (when (and et (not (%pg-text-cast-type-p et)))
+          (error 'sql-runtime-error :code "42883"
+                 :message (format nil "operator does not exist: jsonb - ~A" arr-ty)))))
+    (when (or (sql-null-p l) (sql-null-p r))
+      (return-from %pg-jsonb-eval-sub +sql-null+))
+    (unless (stringp l)
+      (error 'sql-runtime-error :code "42883"
+             :message "operator does not exist for jsonb -"))
+    (let* ((node (%pg-json-parse-doc l t))
+           (kind (jnode-kind node)))
+      (cond
+        ((%pg-array-ast-p re ec)
+         (let ((keys (%pg-json-parse-text-array r nil)))
+           (unless (member kind '(:object :array))
+             (error 'sql-runtime-error :code "22023"
+                    :message "cannot delete from scalar"))
+           (let ((kset (remove-if #'sql-null-p keys)))
+             (%pg-jsonb-render
+              (if (eq kind :object)
+                  (make-jnode :kind :object
+                              :items (remove-if (lambda (kv) (member (car kv) kset :test #'string=))
+                                                (jnode-items node)))
+                  (make-jnode :kind :array
+                              :items (remove-if (lambda (el)
+                                                  (and (eq (jnode-kind el) :string)
+                                                       (member (jnode-val el) kset :test #'string=)))
+                                                (jnode-items node))))))))
+        ((and (integerp r) (not (%pg-bool-ast-p re ec)))
+         (cond
+           ((eq kind :array)
+            (let* ((items (jnode-items node))
+                   (len (length items))
+                   (idx (if (< r 0) (+ len r) r)))
+              (if (or (< idx 0) (>= idx len))
+                  (%pg-jsonb-render node)
+                  (let ((out nil) (i 0))
+                    (dolist (it items)
+                      (unless (= i idx) (push it out))
+                      (incf i))
+                    (%pg-jsonb-render (make-jnode :kind :array :items (nreverse out)))))))
+           ((eq kind :object)
+            (error 'sql-runtime-error :code "22023"
+                   :message "cannot delete from object using integer index"))
+           (t
+            (error 'sql-runtime-error :code "22023"
+                   :message "cannot delete from scalar"))))
+        ((stringp r)
+         (cond
+           ((eq kind :object)
+            (%pg-jsonb-render
+             (make-jnode :kind :object
+                         :items (remove r (jnode-items node) :key #'car :test #'string=))))
+           ((eq kind :array)
+            (%pg-jsonb-render
+             (make-jnode :kind :array
+                         :items (remove-if (lambda (el)
+                                             (and (eq (jnode-kind el) :string)
+                                                  (string= (jnode-val el) r)))
+                                           (jnode-items node)))))
+           (t
+            (error 'sql-runtime-error :code "22023"
+                   :message "cannot delete from scalar"))))
+        (t
+         (error 'sql-runtime-error :code "42883"
+                :message "operator does not exist for jsonb -"))))))
+
 (defun eval-expr (e ec)
   (cond
     ((lit-expr-p e)
@@ -3619,21 +4727,56 @@ honouring per-element affinity and collation."
                                        (compare-collation db le re nil ec)))))
                   (t (%row-value-misused)))))))
          (t
-          (let ((l (eval-expr (binary-expr-left e) ec))
+          (let ((le (binary-expr-left e))
+                (re (binary-expr-right e))
+                (l (eval-expr (binary-expr-left e) ec))
                 (r (eval-expr (binary-expr-right e) ec)))
             (cond ((eq op :concat)
+                   (cond
+                     ((and (postgres-dialect-p)
+                           (or (%pg-array-ast-p le ec) (%pg-array-ast-p re ec)))
+                      (%pg-eval-array-concat le l re r ec))
+                     ((and (postgres-dialect-p)
+                           (let ((lk (%pg-json-ast-kind le ec))
+                                 (rk (%pg-json-ast-kind re ec)))
+                             (or (and (or (eq lk :jsonb) (eq rk :jsonb))
+                                      (not (eq lk :text)) (not (eq rk :text)))
+                                 (and (eq lk :json) (eq rk :json)))))
+                      (%pg-jsonb-eval-concat le l re r ec))
+                     (t (sql-concat l r))))
+                  ((eq op :json-arrow)
                    (if (and (postgres-dialect-p)
-                            (or (%pg-array-ast-p (binary-expr-left e) ec)
-                                (%pg-array-ast-p (binary-expr-right e) ec)))
-                       (%pg-eval-array-concat (binary-expr-left e) l
-                                              (binary-expr-right e) r ec)
-                       (sql-concat l r)))
-                  ((eq op :json-arrow) (fn-json-arrow l r nil))
-                  ((eq op :json-arrow2) (fn-json-arrow l r t))
+                            (eq (%pg-json-ast-kind le ec) :jsonb))
+                       (%pg-jsonb-arrow-eval l re r nil ec)
+                       (fn-json-arrow l r nil)))
+                  ((eq op :json-arrow2)
+                   (if (and (postgres-dialect-p)
+                            (eq (%pg-json-ast-kind le ec) :jsonb))
+                       (%pg-jsonb-arrow-eval l re r t ec)
+                       (fn-json-arrow l r t)))
+                  ((and (postgres-dialect-p) (eq op :jsonb-contains))
+                   (%pg-jsonb-eval-contains le l re r ec))
+                  ((and (postgres-dialect-p) (eq op :jsonb-contained))
+                   (%pg-jsonb-eval-contains re r le l ec))
+                  ((and (postgres-dialect-p) (eq op :jsonb-exists))
+                   (%pg-jsonb-eval-exists le l re r :single ec))
+                  ((and (postgres-dialect-p) (eq op :jsonb-exists-any))
+                   (%pg-jsonb-eval-exists le l re r :any ec))
+                  ((and (postgres-dialect-p) (eq op :jsonb-exists-all))
+                   (%pg-jsonb-eval-exists le l re r :all ec))
+                  ((and (postgres-dialect-p) (eq op :json-path))
+                   (%pg-json-path-extract le l re r nil ec))
+                  ((and (postgres-dialect-p) (eq op :json-path-text))
+                   (%pg-json-path-extract le l re r t ec))
+                  ((and (postgres-dialect-p) (eq op :jsonb-delete-path))
+                   (%pg-jsonb-eval-delete-path le l re r ec))
                   ((eq op :pg-regex) (sql-regex l r nil nil))
                   ((eq op :pg-regex-ci) (sql-regex l r t nil))
                   ((eq op :pg-not-regex) (sql-regex l r nil t))
                   ((eq op :pg-not-regex-ci) (sql-regex l r t t))
+                  ((and (postgres-dialect-p) (eq op :sub)
+                        (eq (%pg-json-ast-kind le ec) :jsonb))
+                   (%pg-jsonb-eval-sub l re r ec))
                   ((member op '(:add :sub :mul :div :mod)) (sql-arith op l r))
                   ((member op '(:lshift :rshift))
                    (if (or (sql-null-p l) (sql-null-p r))
@@ -3714,6 +4857,17 @@ honouring per-element affinity and collation."
                        (t (if (sql-truthy-p v) "true" "false"))))
                 ((sql-truthy-p v) "true")
                 (t "false")))
+         ((and (postgres-dialect-p) (%pg-json-or-jsonb-type-name-p ty))
+          (%pg-cast-to-json-or-jsonb inner v ty ec))
+         ((and (postgres-dialect-p)
+               (eq (%pg-json-ast-kind inner ec) :json)
+               (not (%pg-text-cast-type-p ty)))
+          (error 'sql-runtime-error :code "42846"
+                 :message (format nil "cannot cast type json to ~A" (string-downcase ty))))
+         ((and (postgres-dialect-p)
+               (eq (%pg-json-ast-kind inner ec) :jsonb)
+               (not (%pg-text-cast-type-p ty)))
+          (%pg-cast-from-jsonb v ty))
          ((and (postgres-dialect-p) (%pg-array-type-name-p ty))
           (multiple-value-bind (res handled) (%pg-cast-array-1d v ty)
             (if handled res (sql-cast v ty))))

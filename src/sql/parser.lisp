@@ -623,7 +623,9 @@ out of the alias position).")
     ("timestamp without time zone" . "TIMESTAMP")
     ("timestamp" . "TIMESTAMP")
     ("date" . "DATE")
-    ("time" . "TIME")))
+    ("time" . "TIME")
+    ("json" . "JSON")
+    ("jsonb" . "JSONB")))
 
 (defun normalize-type-name (name)
   (let* ((lower (string-downcase name))
@@ -922,6 +924,23 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
        (if (pg-quantified-tail-p)
            (parse-pg-quantified-array-tail left :json-arrow2 nil)
            (make-binary-expr :op :json-arrow2 :left left :right (parse-expr prec))))
+      ((and (postgres-dialect-p)
+            (member class '(:json-path :json-path-text :jsonb-delete-path)))
+       (advance-tok)
+       (if (pg-quantified-tail-p)
+           (parse-pg-quantified-array-tail left class nil)
+           (make-binary-expr :op class :left left :right (parse-expr prec))))
+      ((and (postgres-dialect-p)
+            (member class '(:jsonb-contains :jsonb-contained
+                            :jsonb-exists :jsonb-exists-any :jsonb-exists-all)))
+       (advance-tok)
+       (if (pg-quantified-tail-p)
+           (parse-pg-quantified-array-tail left class t)
+           ;; Wrap in `expr = 1' so pgwire infers PG bool OID (16) and emits `t'/`f'
+           ;; while keeping the unaliased output column name `?column?'.
+           (make-binary-expr :op :eq
+                             :left (make-binary-expr :op class :left left :right (parse-expr prec))
+                             :right (make-lit-expr :value 1))))
       ((eq class :is)
        (advance-tok)
        (let ((neg (accept-kw *kw-not*)))
@@ -1015,12 +1034,24 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
                  ((string= op-text "~*")  :pg-regex-ci)
                  ((string= op-text "!~")  :pg-not-regex)
                  ((string= op-text "!~*") :pg-not-regex-ci)
+                 ((string= op-text "@>")  :jsonb-contains)
+                 ((string= op-text "<@")  :jsonb-contained)
+                 ((string= op-text "?")   :jsonb-exists)
+                 ((string= op-text "?|")  :jsonb-exists-any)
+                 ((string= op-text "?&")  :jsonb-exists-all)
+                 ((string= op-text "#>")  :json-path)
+                 ((string= op-text "#>>") :json-path-text)
+                 ((string= op-text "#-")  :jsonb-delete-path)
                  (t (lookup-compare-op op-text)))))
       (unless op
         (syntax-err "unsupported operator ~S in OPERATOR(...)" op-text))
       (advance-tok)
       (expect-punct *p-rparen*)
-      (make-binary-expr :op op :left left :right (parse-expr prec)))))
+      (let ((node (make-binary-expr :op op :left left :right (parse-expr prec))))
+        (if (member op '(:jsonb-contains :jsonb-contained
+                         :jsonb-exists :jsonb-exists-any :jsonb-exists-all))
+            (make-binary-expr :op :eq :left node :right (make-lit-expr :value 1))
+            node)))))
 
 (defun parse-collation-name ()
   "Parse the collation name after COLLATE; unknown names are refused loudly."
@@ -1309,12 +1340,21 @@ program, exactly like SQLite."
                         (eq name *kw-current-timestamp*)))
                (make-func-expr :name name :args nil))
               (t (make-col-expr :table nil :name name))))
-          (if (and (eq kind :ident) ke
-                   (or (eq name *kw-current-date*)
-                       (eq name *kw-current-time*)
-                       (eq name *kw-current-timestamp*)))
-              (make-func-expr :name name :args nil)
-              (make-col-expr :table nil :name name))))))
+          (cond
+            ((and (postgres-dialect-p)
+                  (not (eq kind :qident))
+                  (eq nkind :str)
+                  (or (string= name "json") (string= name "jsonb")))
+             (let ((lit (svref *tvals* npos)))
+               (advance-tok)
+               (make-cast-expr :arg (make-lit-expr :value lit)
+                               :type (if (string= name "json") "JSON" "JSONB"))))
+            ((and (eq kind :ident) ke
+                  (or (eq name *kw-current-date*)
+                      (eq name *kw-current-time*)
+                      (eq name *kw-current-timestamp*)))
+             (make-func-expr :name name :args nil))
+            (t (make-col-expr :table nil :name name)))))))
 
 (defun filter-applicable-p (name args star)
   "True when NAME(...) is an aggregate call that can carry a FILTER clause.
