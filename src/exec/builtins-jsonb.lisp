@@ -1358,7 +1358,7 @@ Rejects >1D arrays with SQLSTATE 2202E."
               :message (format nil "~A() expects boolean argument" fn-name)))))
 
 (defun %pg-jsonb-sql->jnode (v)
-  "Convert a SQL value for jsonb_build_object/jsonb_build_array in PG mode."
+  "Convert a SQL value for to_jsonb/jsonb_build_object/jsonb_build_array in PG mode."
   (cond
     ((sql-null-p v) (make-jnode :kind :null))
     ((integerp v) (make-jnode :kind :pg-num
@@ -1367,8 +1367,13 @@ Rejects >1D arrays with SQLSTATE 2202E."
      (if (finite-double-p v)
          (make-jnode :kind :pg-num
                      :val (%pg-jsonb-parse-num (if (= v 0.0d0) "0.0" (format-sql-float v))))
-         (error 'sql-runtime-error :code "22P02"
-                :message "cannot convert non-finite float to jsonb")))
+         (make-jnode :kind :string
+                     :val (cond ((/= v v) "NaN")
+                                ((> v 0.0d0) "Infinity")
+                                (t "-Infinity")))))
+    ((sql-blob-p v)
+     (make-jnode :kind :string
+                 :val (concatenate 'string "\\x" (bytes-to-hex v))))
     ((stringp v) (make-jnode :kind :string :val v))
     (t (make-jnode :kind :string :val (sql-to-text v)))))
 
@@ -1612,6 +1617,8 @@ Rejects >1D arrays with SQLSTATE 2202E."
 
 (defun %pg-jsonb-delete-path-walk (node path pos)
   (when (null path)
+    (return-from %pg-jsonb-delete-path-walk node))
+  (when (and (eq (jnode-kind node) :array) (null (jnode-items node)))
     (return-from %pg-jsonb-delete-path-walk node))
   (let ((elem (first path))
         (rest (rest path)))
@@ -1985,6 +1992,14 @@ Rejects >1D arrays with SQLSTATE 2202E."
               (lb (if (eq (jnode-kind b) :array) (jnode-items b) (list b))))
           (make-jnode :kind :array :items (append la lb))))))))
 
+(defun %fn-to-jsonb-pg (args)
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message "function to_jsonb does not exist for given argument count"))
+  (when (sql-null-p (first args))
+    (return-from %fn-to-jsonb-pg +sql-null+))
+  (%pg-jsonb-render (%pg-jsonb-sql->jnode (first args))))
+
 ;;; --- Public dispatcher for Wave 3 wiring -----------------------------------
 
 (defun jsonb-scalar-func (name args)
@@ -2003,6 +2018,7 @@ Returns (values result handled-p)."
       ((string= nm "jsonb_replace")      (values (fn-jsonb-replace args) t))
       ((string= nm "jsonb_set")          (values (fn-jsonb-set args) t))
       ((not (postgres-dialect-p))        (values nil nil))
+      ((string= nm "to_jsonb")                (values (%fn-to-jsonb-pg args) t))
       ((string= nm "jsonb_typeof")            (values (%fn-jsonb-typeof-pg args) t))
       ((string= nm "jsonb_strip_nulls")       (values (%fn-jsonb-strip-nulls-pg args) t))
       ((string= nm "jsonb_contains")          (values (%fn-jsonb-contains-pg args) t))

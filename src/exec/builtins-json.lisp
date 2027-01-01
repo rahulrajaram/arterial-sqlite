@@ -1415,3 +1415,392 @@ Returns (values NEW-NODE CHANGED-P)."
               (when changed (setq root new-root)))))
         (setq pairs (cddr pairs))))
     (%json-render root)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL 17.12 JSON parity helpers & scalar functions
+;;;; ---------------------------------------------------------------------------
+
+(defun %pg-json-parse (arg &optional (fn-name "json"))
+  "Parse ARG as strict PG JSON with Unicode checks. Returns (values NODE SRC)."
+  (unless (stringp arg)
+    (error 'sql-runtime-error :code "42883"
+           :message (format nil "function ~A expects json argument" fn-name)))
+  (let ((*json-pg-strict-unicode* t))
+    (values (json-parse-document arg) arg)))
+
+(defun %pg-json-try-parse-int32 (s)
+  "Parse S as signed 32-bit integer, returning integer or NIL."
+  (let* ((trimmed (pg-trim-ws s))
+         (n (length trimmed))
+         (i 0))
+    (when (= n 0) (return-from %pg-json-try-parse-int32 nil))
+    (when (or (char= (char trimmed i) #\-) (char= (char trimmed i) #\+))
+      (incf i))
+    (when (>= i n) (return-from %pg-json-try-parse-int32 nil))
+    (loop for k from i below n do
+      (unless (digit-char-p (char trimmed k))
+        (return-from %pg-json-try-parse-int32 nil)))
+    (let ((v (handler-case (parse-integer trimmed) (error () nil))))
+      (when (and v (>= v -2147483648) (<= v 2147483647))
+        v))))
+
+(defun %pg-json-sql->jnode (v)
+  "Convert a SQL runtime value to a JNODE for PG json_build_* / to_json."
+  (cond
+    ((sql-null-p v) (make-jnode :kind :null))
+    ((integerp v) (make-jnode :kind :int :val v))
+    ((floatp v)
+     (if (finite-double-p v)
+         (make-jnode :kind :real :val v)
+         (make-jnode :kind :string
+                     :val (cond ((/= v v) "NaN")
+                                ((> v 0.0d0) "Infinity")
+                                (t "-Infinity")))))
+    ((sql-blob-p v)
+     (make-jnode :kind :string
+                 :val (concatenate 'string "\\x" (bytes-to-hex v))))
+    ((stringp v) (make-jnode :kind :string :val v))
+    (t (make-jnode :kind :string :val (sql-to-text v)))))
+
+(defun %pg-json-build-write-node (node out)
+  "Render JNODE using PG json_build_object / json_build_array spacing."
+  (case (jnode-kind node)
+    (:null (write-string "null" out))
+    (:true (write-string "true" out))
+    (:false (write-string "false" out))
+    (:int (format out "~D" (jnode-val node)))
+    (:real (write-string (format-sql-float (jnode-val node)) out))
+    (:raw-num (write-string (jnode-val node) out))
+    (:string (%json-write-string (jnode-val node) out))
+    (:array
+     (let ((items (jnode-items node)))
+       (if (null items)
+           (write-string "[]" out)
+           (progn
+             (write-char #\[ out)
+             (let ((firstp t))
+               (dolist (it items)
+                 (unless firstp (write-string ", " out))
+                 (setq firstp nil)
+                 (%pg-json-build-write-node it out)))
+             (write-char #\] out)))))
+    (:object
+     (let ((items (jnode-items node)))
+       (if (null items)
+           (write-string "{}" out)
+           (progn
+             (write-char #\{ out)
+             (let ((firstp t))
+               (dolist (kv items)
+                 (unless firstp (write-string ", " out))
+                 (setq firstp nil)
+                 (%json-write-string (car kv) out)
+                 (write-string " : " out)
+                 (%pg-json-build-write-node (cdr kv) out)))
+             (write-char #\} out)))))))
+
+(defun %pg-json-build-render (node)
+  (with-output-to-string (out)
+    (%pg-json-build-write-node node out)))
+
+(defun %fn-json-build-object-pg (args)
+  (when (oddp (length args))
+    (error 'sql-runtime-error :code "22023"
+           :message "argument list must have even number of elements"))
+  (let ((pairs nil)
+        (cur args))
+    (loop while cur do
+      (let ((k (first cur))
+            (v (second cur)))
+        (when (sql-null-p k)
+          (error 'sql-runtime-error :code "22004"
+                 :message "null value not allowed for object key"))
+        (push (cons (sql-to-text k) (%pg-json-sql->jnode v)) pairs)
+        (setq cur (cddr cur))))
+    (%pg-json-build-render
+     (make-jnode :kind :object :items (nreverse pairs)))))
+
+(defun %fn-json-build-array-pg (args)
+  (%pg-json-build-render
+   (make-jnode :kind :array
+               :items (mapcar #'%pg-json-sql->jnode args))))
+
+(defun %pg-json-strip-nulls-node (node)
+  (case (jnode-kind node)
+    (:object
+     (let ((kept nil))
+       (dolist (kv (jnode-items node))
+         (unless (eq (jnode-kind (cdr kv)) :null)
+           (push (cons (car kv) (%pg-json-strip-nulls-node (cdr kv))) kept)))
+       (make-jnode :kind :object :items (nreverse kept)
+                   :start (jnode-start node) :end (jnode-end node))))
+    (:array
+     (make-jnode :kind :array
+                 :items (mapcar #'%pg-json-strip-nulls-node (jnode-items node))
+                 :start (jnode-start node) :end (jnode-end node)))
+    (t node)))
+
+(defun %pg-json-strip-write-node (node src out)
+  "Compact PG JSON writer preserving raw source numbers when available."
+  (case (jnode-kind node)
+    (:null (write-string "null" out))
+    (:true (write-string "true" out))
+    (:false (write-string "false" out))
+    ((:int :real :raw-num)
+     (if (and src (>= (jnode-start node) 0))
+         (write-string src out :start (jnode-start node) :end (jnode-end node))
+         (if (eq (jnode-kind node) :int)
+             (format out "~D" (jnode-val node))
+             (if (eq (jnode-kind node) :real)
+                 (write-string (format-sql-float (jnode-val node)) out)
+                 (write-string (jnode-val node) out)))))
+    (:string (%json-write-string (jnode-val node) out))
+    (:array
+     (let ((items (jnode-items node)))
+       (write-char #\[ out)
+       (let ((firstp t))
+         (dolist (it items)
+           (unless firstp (write-char #\, out))
+           (setq firstp nil)
+           (%pg-json-strip-write-node it src out)))
+       (write-char #\] out)))
+    (:object
+     (let ((items (jnode-items node)))
+       (write-char #\{ out)
+       (let ((firstp t))
+         (dolist (kv items)
+           (unless firstp (write-char #\, out))
+           (setq firstp nil)
+           (%json-write-string (car kv) out)
+           (write-char #\: out)
+           (%pg-json-strip-write-node (cdr kv) src out)))
+       (write-char #\} out)))))
+
+(defun %fn-json-strip-nulls-pg (args)
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message "function json_strip_nulls does not exist for given argument count"))
+  (when (sql-null-p (first args))
+    (return-from %fn-json-strip-nulls-pg +sql-null+))
+  (multiple-value-bind (root src) (%pg-json-parse (first args) "json_strip_nulls")
+    (let ((stripped (%pg-json-strip-nulls-node root)))
+      (with-output-to-string (out)
+        (%pg-json-strip-write-node stripped src out)))))
+
+(defun %fn-json-typeof-pg (args)
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message "function json_typeof does not exist for given argument count"))
+  (when (sql-null-p (first args))
+    (return-from %fn-json-typeof-pg +sql-null+))
+  (multiple-value-bind (root src) (%pg-json-parse (first args) "json_typeof")
+    (declare (ignore src))
+    (case (jnode-kind root)
+      (:object "object")
+      (:array "array")
+      (:string "string")
+      ((:int :real :raw-num) "number")
+      ((:true :false) "boolean")
+      (:null "null")
+      (t "null"))))
+
+(defun %fn-json-extract-path-pg (args text-p)
+  (when (< (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message (format nil "function ~A does not exist for given argument count"
+                            (if text-p "json_extract_path_text" "json_extract_path"))))
+  (when (builtin-null-arg-p args)
+    (return-from %fn-json-extract-path-pg +sql-null+))
+  (multiple-value-bind (cur src)
+      (%pg-json-parse (first args)
+                      (if text-p "json_extract_path_text" "json_extract_path"))
+    (dolist (p (rest args))
+      (let ((key (sql-to-text p)))
+        (case (jnode-kind cur)
+          (:object
+           ;; PG json preserves duplicate keys and takes the last matching key.
+           (let ((hit nil)
+                 (found nil))
+             (dolist (kv (jnode-items cur))
+               (when (string= (car kv) key)
+                 (setq hit (cdr kv) found t)))
+             (unless found (return-from %fn-json-extract-path-pg +sql-null+))
+             (setq cur hit)))
+          (:array
+           (let ((idx (%pg-json-try-parse-int32 key)))
+             (unless idx (return-from %fn-json-extract-path-pg +sql-null+))
+             (let* ((items (jnode-items cur))
+                    (len (length items))
+                    (eff (if (< idx 0) (+ len idx) idx)))
+               (unless (and (>= eff 0) (< eff len))
+                 (return-from %fn-json-extract-path-pg +sql-null+))
+               (setq cur (nth eff items)))))
+          (t (return-from %fn-json-extract-path-pg +sql-null+)))))
+    (if text-p
+        (case (jnode-kind cur)
+          (:null +sql-null+)
+          (:string (jnode-val cur))
+          (:true "true")
+          (:false "false")
+          (t (jp-node->json-text cur src)))
+        (jp-node->json-text cur src))))
+
+(defun %fn-to-json-pg (args)
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message "function to_json does not exist for given argument count"))
+  (when (sql-null-p (first args))
+    (return-from %fn-to-json-pg +sql-null+))
+  (%json-render (%pg-json-sql->jnode (first args))))
+
+(defun %pg-json-strict-number-p (s)
+  "True when S is a valid RFC 8259 JSON number token."
+  (let ((n (length s))
+        (i 0))
+    (when (= n 0) (return-from %pg-json-strict-number-p nil))
+    (when (char= (char s i) #\-) (incf i))
+    (when (>= i n) (return-from %pg-json-strict-number-p nil))
+    (cond
+      ((char= (char s i) #\0) (incf i))
+      ((and (char>= (char s i) #\1) (char<= (char s i) #\9))
+       (incf i)
+       (loop while (and (< i n) (digit-char-p (char s i))) do (incf i)))
+      (t (return-from %pg-json-strict-number-p nil)))
+    (when (and (< i n) (char= (char s i) #\.))
+      (incf i)
+      (let ((ds i))
+        (loop while (and (< i n) (digit-char-p (char s i))) do (incf i))
+        (when (= i ds) (return-from %pg-json-strict-number-p nil))))
+    (when (and (< i n) (let ((c (char s i))) (or (char= c #\e) (char= c #\E))))
+      (incf i)
+      (when (and (< i n) (let ((c (char s i))) (or (char= c #\+) (char= c #\-))))
+        (incf i))
+      (let ((ds i))
+        (loop while (and (< i n) (digit-char-p (char s i))) do (incf i))
+        (when (= i ds) (return-from %pg-json-strict-number-p nil))))
+    (= i n)))
+
+(defun %pg-json-array-parse-brace (s pos n orig depth)
+  "Parse PG array `{...}' keeping track of quoted vs unquoted scalars."
+  (when (> depth 64) (%json-pg-array-fail orig))
+  (unless (and (< pos n) (char= (char s pos) #\{))
+    (%json-pg-array-fail orig))
+  (let ((i (1+ pos)))
+    (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+    (when (and (< i n) (char= (char s i) #\}))
+      (return-from %pg-json-array-parse-brace (values (list :empty) (1+ i))))
+    (when (>= i n) (%json-pg-array-fail orig))
+    (if (char= (char s i) #\{)
+        (let ((children nil))
+          (loop
+            (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+            (multiple-value-bind (child next)
+                (%pg-json-array-parse-brace s i n orig (1+ depth))
+              (push child children)
+              (setq i next))
+            (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+            (cond
+              ((>= i n) (%json-pg-array-fail orig))
+              ((char= (char s i) #\,) (incf i))
+              ((char= (char s i) #\})
+               (return-from %pg-json-array-parse-brace
+                 (values (list :nested (nreverse children)) (1+ i))))
+              (t (%json-pg-array-fail orig)))))
+        (let ((elems nil))
+          (loop
+            (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+            (let ((quoted-p (and (< i n) (char= (char s i) #\"))))
+              (multiple-value-bind (val next)
+                  (%json-pg-parse-array-scalar s i n orig)
+                (push (cons val quoted-p) elems)
+                (setq i next)))
+            (cond
+              ((>= i n) (%json-pg-array-fail orig))
+              ((char= (char s i) #\,) (incf i))
+              ((char= (char s i) #\})
+               (return-from %pg-json-array-parse-brace
+                 (values (list :scalars (nreverse elems)) (1+ i))))
+              (t (%json-pg-array-fail orig))))))))
+
+(defun %pg-json-array-tree->jnode (tree orig)
+  "Validate rectangular PG array TREE and convert to nested JNODE arrays."
+  (labels ((shape-only (tr)
+             (case (first tr)
+               (:empty (values 0 nil))
+               (:scalars (values 1 (list (length (second tr)))))
+               (:nested
+                (let* ((chs (second tr))
+                       (f (multiple-value-list (shape-only (first chs))))
+                       (cd (first f))
+                       (cs (second f)))
+                  (if (= cd 0)
+                      (progn
+                        (dolist (c (rest chs))
+                          (when (/= (shape-only c) 0) (%json-pg-array-fail orig)))
+                        (values 0 nil))
+                      (progn
+                        (dolist (c chs)
+                          (multiple-value-bind (nd ds) (shape-only c)
+                            (unless (and (= nd cd) (equal ds cs))
+                              (%json-pg-array-fail orig))))
+                        (values (1+ cd) (cons (length chs) cs))))))))
+           (build (tr)
+             (case (first tr)
+               (:empty (make-jnode :kind :array :items nil))
+               (:scalars
+                (make-jnode
+                 :kind :array
+                 :items (mapcar (lambda (pair)
+                                  (let ((val (car pair))
+                                        (qp (cdr pair)))
+                                    (cond
+                                      ((sql-null-p val) (make-jnode :kind :null))
+                                      ((and (not qp) (%pg-json-strict-number-p val))
+                                       (make-jnode :kind :raw-num :val val))
+                                      (t (make-jnode :kind :string :val val)))))
+                                (second tr))))
+               (:nested
+                (make-jnode :kind :array
+                            :items (mapcar #'build (second tr)))))))
+    (shape-only tree)
+    (build tree)))
+
+(defun %fn-array-to-json-pg (args)
+  (let ((n (length args)))
+    (unless (or (= n 1) (= n 2))
+      (error 'sql-runtime-error :code "42883"
+             :message "function array_to_json does not exist for given argument count"))
+    (when (builtin-null-arg-p args)
+      (return-from %fn-array-to-json-pg +sql-null+))
+    (let* ((arr-arg (first args))
+           (pretty-p (when (= n 2)
+                       (let ((b (second args)))
+                         (cond ((integerp b) (not (zerop b)))
+                               ((floatp b) (not (= b 0.0d0)))
+                               ((stringp b) (not (zerop (pg-parse-boolean b))))
+                               (t (error 'sql-runtime-error :code "42883"
+                                         :message "array_to_json() expects boolean second argument")))))))
+      (unless (stringp arr-arg)
+        (error 'sql-runtime-error :code "42883"
+               :message "function array_to_json expects array argument"))
+      (let* ((trimmed (pg-trim-ws arr-arg))
+             (len (length trimmed)))
+        (multiple-value-bind (expected-dims start) (%json-pg-parse-array-dims trimmed arr-arg)
+          (declare (ignore expected-dims))
+          (multiple-value-bind (tree next)
+              (%pg-json-array-parse-brace trimmed start len arr-arg 0)
+            (unless (= next len) (%json-pg-array-fail arr-arg))
+            (let ((node (%pg-json-array-tree->jnode tree arr-arg)))
+              (if (and pretty-p (eq (jnode-kind node) :array) (jnode-items node))
+                  (with-output-to-string (out)
+                    (write-char #\[ out)
+                    (let ((firstp t))
+                      (dolist (it (jnode-items node))
+                        (unless firstp
+                          (write-char #\, out)
+                          (write-char #\Newline out)
+                          (write-char #\Space out))
+                        (setq firstp nil)
+                        (%json-write-node it out nil 0)))
+                    (write-char #\] out))
+                  (%json-render node)))))))))

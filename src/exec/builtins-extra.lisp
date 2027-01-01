@@ -1129,6 +1129,973 @@
                            (write-char (code-char val) out)
                            (setq i next-i))))))))))))
 
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL SHA-224 / SHA-256 / SHA-384 / SHA-512 (FIPS 180-4)
+;;;; ---------------------------------------------------------------------------
+
+(defparameter *sha256-k*
+  #(#x428a2f98 #x71374491 #xb5c0fbcf #xe9b5dba5 #x3956c25b #x59f111f1 #x923f82a4 #xab1c5ed5
+    #xd807aa98 #x12835b01 #x243185be #x550c7dc3 #x72be5d74 #x80deb1fe #x9bdc06a7 #xc19bf174
+    #xe49b69c1 #xefbe4786 #x0fc19dc6 #x240ca1cc #x2de92c6f #x4a7484aa #x5cb0a9dc #x76f988da
+    #x983e5152 #xa831c66d #xb00327c8 #xbf597fc7 #xc6e00bf3 #xd5a79147 #x06ca6351 #x14292967
+    #x27b70a85 #x2e1b2138 #x4d2c6dfc #x53380d13 #x650a7354 #x766a0abb #x81c2c92e #x92722c85
+    #xa2bfe8a1 #xa81a664b #xc24b8b70 #xc76c51a3 #xd192e819 #xd6990624 #xf40e3585 #x106aa070
+    #x19a4c116 #x1e376c08 #x2748774c #x34b0bcb5 #x391c0cb3 #x4ed8aa4a #x5b9cca4f #x682e6ff3
+    #x748f82ee #x78a5636f #x84c87814 #x8cc70208 #x90befffa #xa4506ceb #xbef9a3f7 #xc67178f2))
+
+(defparameter *sha256-iv*
+  #(#x6a09e667 #xbb67ae85 #x3c6ef372 #xa54ff53a #x510e527f #x9b05688c #x1f83d9ab #x5be0cd19))
+
+(defparameter *sha224-iv*
+  #(#xc1059ed8 #x367cd507 #x3070dd17 #xf70e5939 #xffc00b31 #x68581511 #x64f98fa7 #xbefa4fa4))
+
+(defparameter *sha512-k*
+  #(#x428a2f98d728ae22 #x7137449123ef65cd #xb5c0fbcfec4d3b2f #xe9b5dba58189dbbc
+    #x3956c25bf348b538 #x59f111f1b605d019 #x923f82a4af194f9b #xab1c5ed5da6d8118
+    #xd807aa98a3030242 #x12835b0145706fbe #x243185be4ee4b28c #x550c7dc3d5ffb4e2
+    #x72be5d74f27b896f #x80deb1fe3b1696b1 #x9bdc06a725c71235 #xc19bf174cf692694
+    #xe49b69c19ef14ad2 #xefbe4786384f25e3 #x0fc19dc68b8cd5b5 #x240ca1cc77ac9c65
+    #x2de92c6f592b0275 #x4a7484aa6ea6e483 #x5cb0a9dcbd41fbd4 #x76f988da831153b5
+    #x983e5152ee66dfab #xa831c66d2db43210 #xb00327c898fb213f #xbf597fc7beef0ee4
+    #xc6e00bf33da88fc2 #xd5a79147930aa725 #x06ca6351e003826f #x142929670a0e6e70
+    #x27b70a8546d22ffc #x2e1b21385c26c926 #x4d2c6dfc5ac42aed #x53380d139d95b3df
+    #x650a73548baf63de #x766a0abb3c77b2a8 #x81c2c92e47edaee6 #x92722c851482353b
+    #xa2bfe8a14cf10364 #xa81a664bbc423001 #xc24b8b70d0f89791 #xc76c51a30654be30
+    #xd192e819d6ef5218 #xd69906245565a910 #xf40e35855771202a #x106aa07032bbd1b8
+    #x19a4c116b8d2d0c8 #x1e376c085141ab53 #x2748774cdf8eeb99 #x34b0bcb5e19b48a8
+    #x391c0cb3c5c95a63 #x4ed8aa4ae3418acb #x5b9cca4f7763e373 #x682e6ff3d6b2b8a3
+    #x748f82ee5defb2fc #x78a5636f43172f60 #x84c87814a1f0ab72 #x8cc702081a6439ec
+    #x90befffa23631e28 #xa4506cebde82bde9 #xbef9a3f7b2c67915 #xc67178f2e372532b
+    #xca273eceea26619c #xd186b8c721c0c207 #xeada7dd6cde0eb1e #xf57d4f7fee6ed178
+    #x06f067aa72176fba #x0a637dc5a2c898a6 #x113f9804bef90dae #x1b710b35131c471b
+    #x28db77f523047d84 #x32caab7b40c72493 #x3c9ebe0a15c9bebc #x431d67c49c100d4c
+    #x4cc5d4becb3e42b6 #x597f299cfc657e2a #x5fcb6fab3ad6faec #x6c44198c4a475817))
+
+(defparameter *sha512-iv*
+  #(#x6a09e667f3bcc908 #xbb67ae8584caa73b #x3c6ef372fe94f82b #xa54ff53a5f1d36f1
+    #x510e527fade682d1 #x9b05688c2b3e6c1f #x1f83d9abfb41bd6b #x5be0cd19137e2179))
+
+(defparameter *sha384-iv*
+  #(#xcbbb9d5dc1059ed8 #x629a292a367cd507 #x9159015a3070dd17 #x152fecd8f70e5939
+    #x67332667ffc00b31 #x8eb44a8768581511 #xdb0c2e0d64f98fa7 #x47b5481dbefa4fa4))
+
+(defun %sha-rotr32 (x n)
+  (let ((u (logand x #xffffffff)))
+    (logior (ash u (- n))
+            (logand (ash u (- 32 n)) #xffffffff))))
+
+(defun %sha-rotr64 (x n)
+  (let ((u (logand x #xffffffffffffffff)))
+    (logior (ash u (- n))
+            (logand (ash u (- 64 n)) #xffffffffffffffff))))
+
+(defun %sha-pad-bytes (bytes block-size len-bytes)
+  (let* ((len (length bytes))
+         (bit-len (* len 8))
+         (rem-len (mod (+ len 1 len-bytes) block-size))
+         (pad-zeros (if (= rem-len 0) 0 (- block-size rem-len)))
+         (total (+ len 1 pad-zeros len-bytes))
+         (out (make-octet-vec total 0)))
+    (replace out bytes)
+    (setf (aref out len) #x80)
+    ;; Big-endian bit length in the trailing LEN-BYTES octets
+    (dotimes (k 8)
+      (setf (aref out (- total 1 k))
+            (logand (ash bit-len (* -8 k)) #xff)))
+    out))
+
+(defun %sha256-digest (bytes is-224)
+  (let* ((padded (%sha-pad-bytes bytes 64 8))
+         (nblocks (/ (length padded) 64))
+         (iv (if is-224 *sha224-iv* *sha256-iv*))
+         (h (make-array 8))
+         (w (make-array 64 :initial-element 0))
+         (k *sha256-k*))
+    (dotimes (i 8) (setf (aref h i) (aref iv i)))
+    (dotimes (blk nblocks)
+      (let ((base (* blk 64)))
+        (dotimes (i 16)
+          (setf (aref w i) (u32be-ref padded (+ base (* i 4)))))
+        (loop for i from 16 below 64 do
+          (let* ((w15 (aref w (- i 15)))
+                 (w2  (aref w (- i 2)))
+                 (s0 (logxor (%sha-rotr32 w15 7) (%sha-rotr32 w15 18) (ash w15 -3)))
+                 (s1 (logxor (%sha-rotr32 w2 17) (%sha-rotr32 w2 19) (ash w2 -10))))
+            (setf (aref w i)
+                  (logand (+ (aref w (- i 16)) s0 (aref w (- i 7)) s1) #xffffffff)))))
+      (let ((a (aref h 0)) (b (aref h 1)) (c (aref h 2)) (d (aref h 3))
+            (e (aref h 4)) (f (aref h 5)) (g (aref h 6)) (hh (aref h 7)))
+        (dotimes (i 64)
+          (let* ((s1 (logxor (%sha-rotr32 e 6) (%sha-rotr32 e 11) (%sha-rotr32 e 25)))
+                 (ch (logxor (logand e f) (logand (logxor e #xffffffff) g)))
+                 (t1 (logand (+ hh s1 ch (aref k i) (aref w i)) #xffffffff))
+                 (s0 (logxor (%sha-rotr32 a 2) (%sha-rotr32 a 13) (%sha-rotr32 a 22)))
+                 (maj (logxor (logand a b) (logand a c) (logand b c)))
+                 (t2 (logand (+ s0 maj) #xffffffff)))
+            (setq hh g g f f e e (logand (+ d t1) #xffffffff)
+                  d c c b b a a (logand (+ t1 t2) #xffffffff))))
+        (setf (aref h 0) (logand (+ (aref h 0) a) #xffffffff)
+              (aref h 1) (logand (+ (aref h 1) b) #xffffffff)
+              (aref h 2) (logand (+ (aref h 2) c) #xffffffff)
+              (aref h 3) (logand (+ (aref h 3) d) #xffffffff)
+              (aref h 4) (logand (+ (aref h 4) e) #xffffffff)
+              (aref h 5) (logand (+ (aref h 5) f) #xffffffff)
+              (aref h 6) (logand (+ (aref h 6) g) #xffffffff)
+              (aref h 7) (logand (+ (aref h 7) hh) #xffffffff))))
+    (let* ((words (if is-224 7 8))
+           (out (make-octet-vec (* words 4))))
+      (dotimes (i words out)
+        (u32be-set out (* i 4) (aref h i))))))
+
+(defun %sha512-digest (bytes is-384)
+  (let* ((padded (%sha-pad-bytes bytes 128 16))
+         (nblocks (/ (length padded) 128))
+         (iv (if is-384 *sha384-iv* *sha512-iv*))
+         (h (make-array 8))
+         (w (make-array 80 :initial-element 0))
+         (k *sha512-k*)
+         (mask #xffffffffffffffff))
+    (dotimes (i 8) (setf (aref h i) (aref iv i)))
+    (dotimes (blk nblocks)
+      (let ((base (* blk 128)))
+        (dotimes (i 16)
+          (let ((off (+ base (* i 8))))
+            (setf (aref w i)
+                  (logior (ash (u32be-ref padded off) 32)
+                          (u32be-ref padded (+ off 4))))))
+        (loop for i from 16 below 80 do
+          (let* ((w15 (aref w (- i 15)))
+                 (w2  (aref w (- i 2)))
+                 (s0 (logxor (%sha-rotr64 w15 1) (%sha-rotr64 w15 8) (ash w15 -7)))
+                 (s1 (logxor (%sha-rotr64 w2 19) (%sha-rotr64 w2 61) (ash w2 -6))))
+            (setf (aref w i)
+                  (logand (+ (aref w (- i 16)) s0 (aref w (- i 7)) s1) mask)))))
+      (let ((a (aref h 0)) (b (aref h 1)) (c (aref h 2)) (d (aref h 3))
+            (e (aref h 4)) (f (aref h 5)) (g (aref h 6)) (hh (aref h 7)))
+        (dotimes (i 80)
+          (let* ((s1 (logxor (%sha-rotr64 e 14) (%sha-rotr64 e 18) (%sha-rotr64 e 41)))
+                 (ch (logxor (logand e f) (logand (logxor e mask) g)))
+                 (t1 (logand (+ hh s1 ch (aref k i) (aref w i)) mask))
+                 (s0 (logxor (%sha-rotr64 a 28) (%sha-rotr64 a 34) (%sha-rotr64 a 39)))
+                 (maj (logxor (logand a b) (logand a c) (logand b c)))
+                 (t2 (logand (+ s0 maj) mask)))
+            (setq hh g g f f e e (logand (+ d t1) mask)
+                  d c c b b a a (logand (+ t1 t2) mask))))
+        (setf (aref h 0) (logand (+ (aref h 0) a) mask)
+              (aref h 1) (logand (+ (aref h 1) b) mask)
+              (aref h 2) (logand (+ (aref h 2) c) mask)
+              (aref h 3) (logand (+ (aref h 3) d) mask)
+              (aref h 4) (logand (+ (aref h 4) e) mask)
+              (aref h 5) (logand (+ (aref h 5) f) mask)
+              (aref h 6) (logand (+ (aref h 6) g) mask)
+              (aref h 7) (logand (+ (aref h 7) hh) mask))))
+    (let* ((words (if is-384 6 8))
+           (out (make-octet-vec (* words 8))))
+      (dotimes (i words out)
+        (let ((v (aref h i))
+              (off (* i 8)))
+          (u32be-set out off (logand (ash v -32) #xffffffff))
+          (u32be-set out (+ off 4) (logand v #xffffffff)))))))
+
+(defun %extra-pg-sha2 (name args)
+  (require-exact-args name args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-sha2 +sql-null+))
+    (let ((bytes (%extra-pg-coerce-bytea name v)))
+      (cond
+        ((string= name "sha224") (%sha256-digest bytes t))
+        ((string= name "sha256") (%sha256-digest bytes nil))
+        ((string= name "sha384") (%sha512-digest bytes t))
+        (t (%sha512-digest bytes nil))))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL pg_input_is_valid(text, text)
+;;;; ---------------------------------------------------------------------------
+
+(defun %extra-pg-valid-numeric-p (s)
+  (let* ((trimmed (pg-trim-ws s))
+         (n (length trimmed))
+         (i 0)
+         (digits 0))
+    (when (= n 0)
+      (error 'sql-runtime-error :code "22P02" :message "invalid input syntax for type numeric"))
+    (let ((low (string-downcase trimmed)))
+      (when (member low '("nan" "+nan" "-nan" "infinity" "+infinity" "-infinity"
+                          "inf" "+inf" "-inf")
+                    :test #'string=)
+        (return-from %extra-pg-valid-numeric-p t)))
+    (when (or (char= (char trimmed i) #\-) (char= (char trimmed i) #\+))
+      (incf i))
+    (loop while (and (< i n) (digit-char-p (char trimmed i))) do (incf i) (incf digits))
+    (when (and (< i n) (char= (char trimmed i) #\.))
+      (incf i)
+      (loop while (and (< i n) (digit-char-p (char trimmed i))) do (incf i) (incf digits)))
+    (when (= digits 0)
+      (error 'sql-runtime-error :code "22P02" :message "invalid input syntax for type numeric"))
+    (when (and (< i n) (let ((c (char trimmed i))) (or (char= c #\e) (char= c #\E))))
+      (incf i)
+      (when (and (< i n) (or (char= (char trimmed i) #\+) (char= (char trimmed i) #\-)))
+        (incf i))
+      (let ((ed 0))
+        (loop while (and (< i n) (digit-char-p (char trimmed i))) do (incf i) (incf ed))
+        (when (= ed 0)
+          (error 'sql-runtime-error :code "22P02" :message "invalid input syntax for type numeric"))))
+    (unless (= i n)
+      (error 'sql-runtime-error :code "22P02" :message "invalid input syntax for type numeric"))
+    t))
+
+(defun %extra-pg-input-is-valid (args)
+  (require-exact-args "pg_input_is_valid" args 2)
+  (let ((val-arg (first args))
+        (ty-arg (second args)))
+    (when (or (sql-null-p val-arg) (sql-null-p ty-arg))
+      (return-from %extra-pg-input-is-valid +sql-null+))
+    (let* ((s (sql-to-text val-arg))
+           (raw-ty (sql-to-text ty-arg))
+           (norm (string-downcase (pg-trim-ws raw-ty))))
+      (when (and (>= (length norm) 11)
+                 (string= norm "pg_catalog." :end1 11))
+        (setq norm (subseq norm 11)))
+      (let ((paren (position #\( norm)))
+        (when paren
+          (setq norm (pg-trim-ws (subseq norm 0 paren)))))
+      (cond
+        ((member norm '("bool" "boolean") :test #'string=)
+         (handler-case (progn (pg-parse-boolean s) "t")
+           (sql-runtime-error () "f")))
+        ((member norm '("int2" "smallint") :test #'string=)
+         (handler-case (progn (pg-int-cast-result (pg-parse-integer s "smallint") "INT2") "t")
+           (sql-runtime-error () "f")))
+        ((member norm '("int4" "int" "integer") :test #'string=)
+         (handler-case (progn (pg-int-cast-result (pg-parse-integer s "integer") "INT4") "t")
+           (sql-runtime-error () "f")))
+        ((member norm '("int8" "bigint") :test #'string=)
+         (handler-case (progn (pg-int-cast-result (pg-parse-integer s "bigint") "INT8") "t")
+           (sql-runtime-error () "f")))
+        ((member norm '("float4" "real") :test #'string=)
+         (handler-case (progn (pg-coerce-float4 (pg-parse-float s "real") s) "t")
+           (sql-runtime-error () "f")))
+        ((member norm '("float8" "float" "double precision") :test #'string=)
+         (handler-case (progn (pg-parse-float s "double precision") "t")
+           (sql-runtime-error () "f")))
+        ((member norm '("numeric" "decimal") :test #'string=)
+         (handler-case (progn (%extra-pg-valid-numeric-p s) "t")
+           (sql-runtime-error () "f")))
+        ((member norm '("text" "varchar" "character varying" "char" "character" "bpchar" "name")
+                 :test #'string=)
+         (if (find (code-char 0) s) "f" "t"))
+        ((string= norm "bytea")
+         (handler-case (progn (pg-parse-bytea s) "t")
+           (sql-runtime-error () "f")))
+        ((string= norm "json")
+         (handler-case
+             (let ((*json-pg-strict-unicode* nil))
+               (json-parse-document s)
+               "t")
+           (sql-runtime-error () "f")))
+        ((string= norm "jsonb")
+         (handler-case (progn (%pg-jsonb-parse s "jsonb") "t")
+           (sql-runtime-error () "f")))
+        ((member norm '("date" "time" "timestamp" "timestamptz"
+                        "timestamp without time zone" "timestamp with time zone")
+                 :test #'string=)
+         (let ((cty (cond ((string= norm "timestamp without time zone") "TIMESTAMP")
+                          ((string= norm "timestamp with time zone") "TIMESTAMPTZ")
+                          (t (string-upcase norm)))))
+           (handler-case (progn (sql-cast-pg s cty) "t")
+             (sql-runtime-error () "f"))))
+        (t
+         (error 'sql-runtime-error :code "42704"
+                :message (format nil "type \"~A\" does not exist" raw-ty)))))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL ARE regex engine & regexp_* scalar functions
+;;;; ---------------------------------------------------------------------------
+
+(defstruct rx-flags
+  (ci-p nil)
+  (dot-nl-p t)
+  (anchor-nl-p nil)
+  (expanded-p nil)
+  (quote-p nil)
+  (global-p nil))
+
+(defun %rx-parse-flags (flags-str allow-global fn-name)
+  (let ((fl (make-rx-flags)))
+    (dotimes (i (length flags-str) fl)
+      (let ((ch (char flags-str i)))
+        (cond
+          ((char= ch #\c) (setf (rx-flags-ci-p fl) nil))
+          ((char= ch #\i) (setf (rx-flags-ci-p fl) t))
+          ((or (char= ch #\n) (char= ch #\m))
+           (setf (rx-flags-dot-nl-p fl) nil
+                 (rx-flags-anchor-nl-p fl) t))
+          ((char= ch #\s)
+           (setf (rx-flags-dot-nl-p fl) t
+                 (rx-flags-anchor-nl-p fl) nil))
+          ((char= ch #\p)
+           (setf (rx-flags-dot-nl-p fl) nil
+                 (rx-flags-anchor-nl-p fl) nil))
+          ((char= ch #\w)
+           (setf (rx-flags-dot-nl-p fl) t
+                 (rx-flags-anchor-nl-p fl) t))
+          ((char= ch #\x) (setf (rx-flags-expanded-p fl) t))
+          ((char= ch #\q) (setf (rx-flags-quote-p fl) t))
+          ((char= ch #\g)
+           (unless allow-global
+             (error 'sql-runtime-error :code "22023"
+                    :message (format nil "~A() does not support the \"global\" option" fn-name)))
+           (setf (rx-flags-global-p fl) t))
+          ((or (char= ch #\e) (char= ch #\t) (char= ch #\b)) nil)
+          (t
+           (error 'sql-runtime-error :code "22023"
+                  :message (format nil "invalid regular expression option: \"~C\"" ch))))))))
+
+(defun %rx-ws-p (ch)
+  (let ((c (char-code ch)))
+    (or (= c 32) (= c 9) (= c 10) (= c 13) (= c 11) (= c 12))))
+
+(defun %rx-word-char-p (ch)
+  (or (alphanumericp ch) (char= ch #\_)))
+
+(defun %rx-posix-class-pred (name)
+  (cond
+    ((string= name "digit") #'digit-char-p)
+    ((string= name "alpha") #'alpha-char-p)
+    ((string= name "alnum") #'alphanumericp)
+    ((string= name "lower") #'lower-case-p)
+    ((string= name "upper") #'upper-case-p)
+    ((string= name "space") #'%rx-ws-p)
+    ((string= name "blank") (lambda (ch) (or (char= ch #\Space) (char= ch #\Tab))))
+    ((string= name "xdigit") (lambda (ch) (digit-char-p ch 16)))
+    ((string= name "cntrl") (lambda (ch) (let ((c (char-code ch))) (or (< c 32) (= c 127)))))
+    ((string= name "print") (lambda (ch) (let ((c (char-code ch))) (and (>= c 32) (<= c 126)))))
+    ((string= name "graph") (lambda (ch) (let ((c (char-code ch))) (and (>= c 33) (<= c 126)))))
+    ((string= name "punct")
+     (lambda (ch)
+       (let ((c (char-code ch)))
+         (and (>= c 33) (<= c 126) (not (alphanumericp ch))))))
+    (t nil)))
+
+(defun %rx-parse-escape-atom (ch)
+  (cond
+    ((char= ch #\d) (list :cpred (lambda (c) (digit-char-p c))))
+    ((char= ch #\D) (list :cpred (lambda (c) (not (digit-char-p c)))))
+    ((char= ch #\s) (list :cpred #'%rx-ws-p))
+    ((char= ch #\S) (list :cpred (lambda (c) (not (%rx-ws-p c)))))
+    ((char= ch #\w) (list :cpred #'%rx-word-char-p))
+    ((char= ch #\W) (list :cpred (lambda (c) (not (%rx-word-char-p c)))))
+    ((char= ch #\n) (list :lit #\Newline))
+    ((char= ch #\r) (list :lit #\Return))
+    ((char= ch #\t) (list :lit #\Tab))
+    ((char= ch #\f) (list :lit (code-char 12)))
+    ((char= ch #\v) (list :lit (code-char 11)))
+    ((char= ch #\A) (list :bos))
+    ((char= ch #\Z) (list :eos))
+    ((and (char>= ch #\1) (char<= ch #\9))
+     (list :backref (- (char-code ch) 48)))
+    (t (list :lit ch))))
+
+(defun %rx-parse-class (pat pos plen)
+  "Parse [...] starting after '['. Returns (values node next-pos)."
+  (let ((j pos)
+        (negated nil)
+        (items nil)
+        (first-p t))
+    (when (and (< j plen) (char= (char pat j) #\^))
+      (setq negated t)
+      (incf j))
+    (loop while (< j plen) do
+      (let ((c (char pat j)))
+        (when (and (not first-p) (char= c #\]))
+          (return-from %rx-parse-class
+            (values (list :class negated (nreverse items)) (1+ j))))
+        (setq first-p nil)
+        (cond
+          ((and (char= c #\[) (< (1+ j) plen) (char= (char pat (1+ j)) #\:))
+           (let ((end (search ":]" pat :start2 (+ j 2))))
+             (unless end
+               (error 'sql-runtime-error :code "2201B"
+                      :message "invalid regular expression: brackets [] not balanced"))
+             (let* ((cname (subseq pat (+ j 2) end))
+                    (pred (%rx-posix-class-pred cname)))
+               (unless pred
+                 (error 'sql-runtime-error :code "2201B"
+                        :message (format nil "invalid regular expression: invalid character class ~A" cname)))
+               (push (cons :pred pred) items)
+               (setq j (+ end 2)))))
+          ((and (char= c #\\) (< (1+ j) plen))
+           (let ((ec (char pat (1+ j))))
+             (cond
+               ((char= ec #\d) (push (cons :pred (lambda (x) (digit-char-p x))) items))
+               ((char= ec #\D) (push (cons :pred (lambda (x) (not (digit-char-p x)))) items))
+               ((char= ec #\s) (push (cons :pred #'%rx-ws-p) items))
+               ((char= ec #\S) (push (cons :pred (lambda (x) (not (%rx-ws-p x)))) items))
+               ((char= ec #\w) (push (cons :pred #'%rx-word-char-p) items))
+               ((char= ec #\W) (push (cons :pred (lambda (x) (not (%rx-word-char-p x)))) items))
+               ((char= ec #\n) (push (cons :char #\Newline) items))
+               ((char= ec #\r) (push (cons :char #\Return) items))
+               ((char= ec #\t) (push (cons :char #\Tab) items))
+               (t (push (cons :char ec) items)))
+             (incf j 2)))
+          ((and (< (+ j 2) plen)
+                (char= (char pat (1+ j)) #\-)
+                (not (char= (char pat (+ j 2)) #\])))
+           (let ((hi (char pat (+ j 2))))
+             (when (char> c hi)
+               (error 'sql-runtime-error :code "2201B"
+                      :message "invalid regular expression: invalid character range"))
+             (push (cons :range (cons c hi)) items)
+             (incf j 3)))
+          (t
+           (push (cons :char c) items)
+           (incf j)))))
+    (error 'sql-runtime-error :code "2201B"
+           :message "invalid regular expression: brackets [] not balanced")))
+
+(defun %rx-parse-braced-quant (pat pos plen)
+  "Parse {m}, {m,}, or {m,n} starting at '{'. Returns (values min max next-pos) or NIL."
+  (when (and (< pos plen) (char= (char pat pos) #\{))
+    (let ((close (position #\} pat :start (1+ pos))))
+      (when close
+        (let* ((body (subseq pat (1+ pos) close))
+               (comma (position #\, body)))
+          (flet ((parse-num (s)
+                   (when (and (> (length s) 0)
+                              (loop for k from 0 below (length s)
+                                    always (digit-char-p (char s k))))
+                     (parse-integer s))))
+            (if comma
+                (let* ((s1 (subseq body 0 comma))
+                       (s2 (subseq body (1+ comma)))
+                       (m (parse-num s1))
+                       (n (if (= (length s2) 0) :unbounded (parse-num s2))))
+                  (when (and m n)
+                    (when (and (integerp n) (> m n))
+                      (error 'sql-runtime-error :code "2201B"
+                             :message "invalid regular expression: invalid repetition count(s)"))
+                    (values m (if (eq n :unbounded) nil n) (1+ close))))
+                (let ((m (parse-num body)))
+                  (when m
+                    (values m m (1+ close)))))))))))
+
+(defun %rx-compile (pattern flags)
+  "Compile PATTERN with RX-FLAGS into (values ast num-caps)."
+  (when (rx-flags-quote-p flags)
+    (let ((lits nil))
+      (dotimes (i (length pattern))
+        (push (list :lit (char pattern i)) lits))
+      (return-from %rx-compile
+        (values (if (null lits) (list :seq) (cons :seq (nreverse lits))) 0))))
+  (let ((plen (length pattern))
+        (expanded-p (rx-flags-expanded-p flags))
+        (cap-count 0))
+    (labels ((skip-x (j)
+               (when expanded-p
+                 (loop while (< j plen) do
+                   (let ((c (char pattern j)))
+                     (cond
+                       ((%rx-ws-p c) (incf j))
+                       ((char= c #\#)
+                        (let ((nl (position #\Newline pattern :start (1+ j))))
+                          (setq j (if nl (1+ nl) plen))))
+                       (t (return))))))
+               j)
+             (parse-alt (j)
+               (multiple-value-bind (first-seq nj) (parse-seq j)
+                 (let ((branches (list first-seq)))
+                   (loop while (and (< nj plen) (char= (char pattern nj) #\|)) do
+                     (multiple-value-bind (next-seq nj2) (parse-seq (1+ nj))
+                       (push next-seq branches)
+                       (setq nj nj2)))
+                   (values (if (null (cdr branches))
+                               (car branches)
+                               (cons :alt (nreverse branches)))
+                           nj))))
+             (parse-seq (j)
+               (let ((elems nil))
+                 (loop
+                   (setq j (skip-x j))
+                   (when (>= j plen) (return))
+                   (let ((c (char pattern j)))
+                     (when (or (char= c #\|) (char= c #\)))
+                       (return))
+                     (when (or (char= c #\*) (char= c #\+) (char= c #\?))
+                       (error 'sql-runtime-error :code "2201B"
+                              :message "invalid regular expression: quantifier operand invalid"))
+                     (multiple-value-bind (atom nj)
+                         (cond
+                           ((char= c #\^) (values (list :bol) (1+ j)))
+                           ((char= c #\$) (values (list :eol) (1+ j)))
+                           ((char= c #\.) (values (list :any) (1+ j)))
+                           ((char= c #\[) (%rx-parse-class pattern (1+ j) plen))
+                           ((char= c #\()
+                            (cond
+                              ((and (< (+ j 2) plen)
+                                    (char= (char pattern (1+ j)) #\?)
+                                    (char= (char pattern (+ j 2)) #\:))
+                               (multiple-value-bind (inner nj2) (parse-alt (+ j 3))
+                                 (unless (and (< nj2 plen) (char= (char pattern nj2) #\)))
+                                   (error 'sql-runtime-error :code "2201B"
+                                          :message "invalid regular expression: parentheses () not balanced"))
+                                 (values inner (1+ nj2))))
+                              (t
+                               (let ((cid (incf cap-count)))
+                                 (multiple-value-bind (inner nj2) (parse-alt (1+ j))
+                                   (unless (and (< nj2 plen) (char= (char pattern nj2) #\)))
+                                     (error 'sql-runtime-error :code "2201B"
+                                            :message "invalid regular expression: parentheses () not balanced"))
+                                   (values (list :cap cid inner) (1+ nj2)))))))
+                           ((char= c #\\)
+                            (if (< (1+ j) plen)
+                                (values (%rx-parse-escape-atom (char pattern (1+ j))) (+ j 2))
+                                (error 'sql-runtime-error :code "2201B"
+                                       :message "invalid regular expression: trailing backslash")))
+                           (t (values (list :lit c) (1+ j))))
+                       (setq nj (skip-x nj))
+                       (let ((qmin nil) (qmax nil) (qend nj) (lazy nil))
+                         (when (< nj plen)
+                           (let ((qc (char pattern nj)))
+                             (cond
+                               ((char= qc #\*) (setq qmin 0 qmax nil qend (1+ nj)))
+                               ((char= qc #\+) (setq qmin 1 qmax nil qend (1+ nj)))
+                               ((char= qc #\?) (setq qmin 0 qmax 1 qend (1+ nj)))
+                               ((char= qc #\{)
+                                (multiple-value-bind (mn mx qe)
+                                    (%rx-parse-braced-quant pattern nj plen)
+                                  (when mn
+                                    (setq qmin mn qmax mx qend qe)))))))
+                         (when qmin
+                           (setq qend (skip-x qend))
+                           (when (and (< qend plen) (char= (char pattern qend) #\?))
+                             (setq lazy t)
+                             (incf qend))
+                           (setq atom (list :rep qmin qmax lazy atom)
+                                 nj qend)))
+                       (push atom elems)
+                       (setq j nj))))
+                 (values (cond ((null elems) (list :seq))
+                               ((null (cdr elems)) (car elems))
+                               (t (cons :seq (nreverse elems))))
+                         j))))
+      (multiple-value-bind (ast end-pos) (parse-alt 0)
+        (when (< end-pos plen)
+          (error 'sql-runtime-error :code "2201B"
+                 :message "invalid regular expression: parentheses () not balanced"))
+        (values ast cap-count)))))
+
+(defun %rx-class-match-p (ch negated items ci-p)
+  (let ((hit nil))
+    (dolist (it items)
+      (when (case (car it)
+              (:char (if ci-p (sql-char-ci-equal ch (cdr it)) (char= ch (cdr it))))
+              (:range
+               (let ((lo (car (cdr it)))
+                     (hi (cdr (cdr it))))
+                 (if ci-p
+                     (let ((c (char-downcase ch)))
+                       (and (char>= c (char-downcase lo)) (char<= c (char-downcase hi))))
+                     (and (char>= ch lo) (char<= ch hi)))))
+              (:pred
+               (if ci-p
+                   (or (funcall (cdr it) ch)
+                       (funcall (cdr it) (char-downcase ch))
+                       (funcall (cdr it) (char-upcase ch)))
+                   (funcall (cdr it) ch))))
+        (setq hit t)
+        (return)))
+    (if negated (not hit) hit)))
+
+(defun %rx-match-at (ast num-caps text start-pos flags)
+  "Attempt match of compiled AST at START-POS in TEXT.
+Returns (values end-pos caps-vec) or (values NIL NIL)."
+  (let ((slen (length text))
+        (ci-p (rx-flags-ci-p flags))
+        (dot-nl-p (rx-flags-dot-nl-p flags))
+        (anchor-nl-p (rx-flags-anchor-nl-p flags))
+        (caps (make-array (1+ num-caps) :initial-element nil)))
+    (labels ((match-node (node si cont)
+               (let ((tag (car node)))
+                 (case tag
+                   (:bos (and (= si 0) (funcall cont si)))
+                   (:eos (and (= si slen) (funcall cont si)))
+                   (:bol
+                    (and (or (= si 0)
+                             (and anchor-nl-p (> si 0) (char= (char text (1- si)) #\Newline)))
+                         (funcall cont si)))
+                   (:eol
+                    (and (or (= si slen)
+                             (and anchor-nl-p (< si slen) (char= (char text si) #\Newline)))
+                         (funcall cont si)))
+                   (:any
+                    (and (< si slen)
+                         (or dot-nl-p (char/= (char text si) #\Newline))
+                         (funcall cont (1+ si))))
+                   (:lit
+                    (and (< si slen)
+                         (if ci-p
+                             (sql-char-ci-equal (char text si) (second node))
+                             (char= (char text si) (second node)))
+                         (funcall cont (1+ si))))
+                   (:cpred
+                    (and (< si slen)
+                         (funcall (second node) (char text si))
+                         (funcall cont (1+ si))))
+                   (:class
+                    (and (< si slen)
+                         (%rx-class-match-p (char text si) (second node) (third node) ci-p)
+                         (funcall cont (1+ si))))
+                   (:backref
+                    (let* ((idx (second node))
+                           (span (and (<= idx num-caps) (aref caps idx))))
+                      (when span
+                        (let* ((bs (car span))
+                               (be (cdr span))
+                               (blen (- be bs)))
+                          (when (<= (+ si blen) slen)
+                            (let ((ok t))
+                              (dotimes (k blen)
+                                (let ((c1 (char text (+ bs k)))
+                                      (c2 (char text (+ si k))))
+                                  (unless (if ci-p (sql-char-ci-equal c1 c2) (char= c1 c2))
+                                    (setq ok nil)
+                                    (return))))
+                              (when ok (funcall cont (+ si blen)))))))))
+                   (:cap
+                    (let* ((cid (second node))
+                           (inner (third node))
+                           (saved (aref caps cid)))
+                      (or (match-node inner si
+                                      (lambda (si2)
+                                        (setf (aref caps cid) (cons si si2))
+                                        (funcall cont si2)))
+                          (progn
+                            (setf (aref caps cid) saved)
+                            nil))))
+                   (:seq
+                    (match-seq (cdr node) si cont))
+                   (:alt
+                    (dolist (b (cdr node) nil)
+                      (let ((r (match-node b si cont)))
+                        (when r (return r)))))
+                   (:rep
+                    (match-rep (second node) (third node) (fourth node) (fifth node)
+                               0 si cont))
+                   (t nil))))
+             (match-seq (nodes si cont)
+               (if (null nodes)
+                   (funcall cont si)
+                   (match-node (car nodes) si
+                               (lambda (si2) (match-seq (cdr nodes) si2 cont)))))
+             (match-rep (qmin qmax lazy atom count si cont)
+               (cond
+                 ((< count qmin)
+                  (match-node atom si
+                              (lambda (si2)
+                                (match-rep qmin qmax lazy atom (1+ count) si2 cont))))
+                 ((and qmax (>= count qmax))
+                  (funcall cont si))
+                 (lazy
+                  (or (funcall cont si)
+                      (match-node atom si
+                                  (lambda (si2)
+                                    (and (> si2 si)
+                                         (match-rep qmin qmax lazy atom (1+ count) si2 cont))))))
+                 (t
+                  (or (match-node atom si
+                                  (lambda (si2)
+                                    (and (> si2 si)
+                                         (match-rep qmin qmax lazy atom (1+ count) si2 cont))))
+                      (funcall cont si))))))
+      (let ((end-pos (match-node ast start-pos (lambda (si) si))))
+        (if end-pos
+            (progn
+              (setf (aref caps 0) (cons start-pos end-pos))
+              (values end-pos caps))
+            (values nil nil))))))
+
+(defun %rx-find-next (ast num-caps text from-pos flags)
+  "Find earliest leftmost match at or after FROM-POS.
+Returns (values mstart mend caps) or (values NIL NIL NIL)."
+  (let ((slen (length text)))
+    (loop for p from from-pos to slen do
+      (multiple-value-bind (end-pos caps)
+          (%rx-match-at ast num-caps text p flags)
+        (when end-pos
+          (return-from %rx-find-next (values p end-pos caps)))))
+    (values nil nil nil)))
+
+(defun %rx-find-all (ast num-caps text start-0 flags &optional limit)
+  "Collect list of (mstart mend caps) matches starting at START-0."
+  (let ((slen (length text))
+        (pos start-0)
+        (out nil)
+        (cnt 0))
+    (when (> start-0 slen)
+      (return-from %rx-find-all nil))
+    (loop while (<= pos slen) do
+      (multiple-value-bind (ms me caps)
+          (%rx-find-next ast num-caps text pos flags)
+        (unless ms (return))
+        (push (list ms me caps) out)
+        (incf cnt)
+        (when (and limit (>= cnt limit)) (return))
+        (setq pos (if (> me ms) me (1+ me)))))
+    (nreverse out)))
+
+(defun %rx-expand-replacement (repl text caps)
+  (let ((rlen (length repl))
+        (i 0))
+    (with-output-to-string (out)
+      (loop while (< i rlen) do
+        (let ((ch (char repl i)))
+          (cond
+            ((char/= ch #\\)
+             (write-char ch out)
+             (incf i))
+            ((>= (1+ i) rlen)
+             (write-char #\\ out)
+             (incf i))
+            (t
+             (let ((nx (char repl (1+ i))))
+               (cond
+                 ((char= nx #\\)
+                  (write-char #\\ out)
+                  (incf i 2))
+                 ((char= nx #\&)
+                  (let ((sp (aref caps 0)))
+                    (when sp (write-string text out :start (car sp) :end (cdr sp))))
+                  (incf i 2))
+                 ((and (char>= nx #\1) (char<= nx #\9))
+                  (let ((idx (- (char-code nx) 48)))
+                    (when (< idx (length caps))
+                      (let ((sp (aref caps idx)))
+                        (when sp (write-string text out :start (car sp) :end (cdr sp))))))
+                  (incf i 2))
+                 (t
+                  (write-char #\\ out)
+                  (write-char nx out)
+                  (incf i 2)))))))))))
+
+(defun %extra-pg-regexp-like (args)
+  (let ((n (length args)))
+    (unless (or (= n 2) (= n 3))
+      (error 'sql-runtime-error :code "42883"
+             :message "function regexp_like does not exist for given argument count"))
+    (when (builtin-null-arg-p args)
+      (return-from %extra-pg-regexp-like +sql-null+))
+    (let* ((text (sql-to-text (first args)))
+           (pat (sql-to-text (second args)))
+           (fl (%rx-parse-flags (if (= n 3) (sql-to-text (third args)) "") nil "regexp_like")))
+      (multiple-value-bind (ast ncaps) (%rx-compile pat fl)
+        (if (%rx-find-next ast ncaps text 0 fl) "t" "f")))))
+
+(defun %extra-pg-regexp-count (args)
+  (let ((n (length args)))
+    (unless (<= 2 n 4)
+      (error 'sql-runtime-error :code "42883"
+             :message "function regexp_count does not exist for given argument count"))
+    (when (builtin-null-arg-p args)
+      (return-from %extra-pg-regexp-count +sql-null+))
+    (let* ((text (sql-to-text (first args)))
+           (pat (sql-to-text (second args)))
+           (start (if (>= n 3) (sql-to-integer (third args)) 1))
+           (flags-str (if (= n 4) (sql-to-text (fourth args)) "")))
+      (when (< start 1)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for parameter \"start\": ~D" start)))
+      (let ((fl (%rx-parse-flags flags-str nil "regexp_count")))
+        (multiple-value-bind (ast ncaps) (%rx-compile pat fl)
+          (length (%rx-find-all ast ncaps text (1- start) fl)))))))
+
+(defun %extra-pg-regexp-instr (args)
+  (let ((n (length args)))
+    (unless (<= 2 n 7)
+      (error 'sql-runtime-error :code "42883"
+             :message "function regexp_instr does not exist for given argument count"))
+    (when (builtin-null-arg-p args)
+      (return-from %extra-pg-regexp-instr +sql-null+))
+    (let* ((text (sql-to-text (first args)))
+           (pat (sql-to-text (second args)))
+           (start (if (>= n 3) (sql-to-integer (third args)) 1))
+           (occ (if (>= n 4) (sql-to-integer (fourth args)) 1))
+           (endopt (if (>= n 5) (sql-to-integer (fifth args)) 0))
+           (flags-str (if (>= n 6) (sql-to-text (nth 5 args)) ""))
+           (subexpr (if (= n 7) (sql-to-integer (nth 6 args)) 0)))
+      (when (< start 1)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for parameter \"start\": ~D" start)))
+      (when (< occ 1)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for parameter \"N\": ~D" occ)))
+      (unless (or (= endopt 0) (= endopt 1))
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for parameter \"endoption\": ~D" endopt)))
+      (when (< subexpr 0)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for parameter \"subexpr\": ~D" subexpr)))
+      (let ((fl (%rx-parse-flags flags-str nil "regexp_instr")))
+        (multiple-value-bind (ast ncaps) (%rx-compile pat fl)
+          (let ((matches (%rx-find-all ast ncaps text (1- start) fl occ)))
+            (if (< (length matches) occ)
+                0
+                (let* ((m (nth (1- occ) matches))
+                       (caps (third m))
+                       (span (and (<= subexpr ncaps) (aref caps subexpr))))
+                  (if (null span)
+                      0
+                      (if (= endopt 0) (1+ (car span)) (1+ (cdr span))))))))))))
+
+(defun %extra-pg-regexp-substr (args)
+  (let ((n (length args)))
+    (unless (<= 2 n 6)
+      (error 'sql-runtime-error :code "42883"
+             :message "function regexp_substr does not exist for given argument count"))
+    (when (builtin-null-arg-p args)
+      (return-from %extra-pg-regexp-substr +sql-null+))
+    (let* ((text (sql-to-text (first args)))
+           (pat (sql-to-text (second args)))
+           (start (if (>= n 3) (sql-to-integer (third args)) 1))
+           (occ (if (>= n 4) (sql-to-integer (fourth args)) 1))
+           (flags-str (if (>= n 5) (sql-to-text (fifth args)) ""))
+           (subexpr (if (= n 6) (sql-to-integer (nth 5 args)) 0)))
+      (when (< start 1)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for parameter \"start\": ~D" start)))
+      (when (< occ 1)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for parameter \"N\": ~D" occ)))
+      (when (< subexpr 0)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for parameter \"subexpr\": ~D" subexpr)))
+      (let ((fl (%rx-parse-flags flags-str nil "regexp_substr")))
+        (multiple-value-bind (ast ncaps) (%rx-compile pat fl)
+          (let ((matches (%rx-find-all ast ncaps text (1- start) fl occ)))
+            (if (< (length matches) occ)
+                +sql-null+
+                (let* ((m (nth (1- occ) matches))
+                       (caps (third m))
+                       (span (and (<= subexpr ncaps) (aref caps subexpr))))
+                  (if (null span)
+                      +sql-null+
+                      (subseq text (car span) (cdr span)))))))))))
+
+(defun %extra-pg-regexp-replace (args)
+  (let ((n (length args)))
+    (unless (<= 3 n 6)
+      (error 'sql-runtime-error :code "42883"
+             :message "function regexp_replace does not exist for given argument count"))
+    (when (builtin-null-arg-p args)
+      (return-from %extra-pg-regexp-replace +sql-null+))
+    (let ((text (sql-to-text (first args)))
+          (pat (sql-to-text (second args)))
+          (repl (sql-to-text (third args)))
+          (start 1)
+          (occ 1)
+          (flags-str "")
+          (extended-p nil))
+      (cond
+        ((= n 3) nil)
+        ((= n 4)
+         (let ((a4 (fourth args)))
+           (if (integerp a4)
+               (setq start a4 occ 1 extended-p t)
+               (setq flags-str (sql-to-text a4)))))
+        (t
+         (setq extended-p t)
+         (setq start (sql-to-integer (fourth args)))
+         (setq occ (sql-to-integer (fifth args)))
+         (when (= n 6) (setq flags-str (sql-to-text (nth 5 args))))))
+      (when (< start 1)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for parameter \"start\": ~D" start)))
+      (when (< occ 0)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for parameter \"N\": ~D" occ)))
+      (let ((fl (%rx-parse-flags flags-str t "regexp_replace")))
+        (multiple-value-bind (ast ncaps) (%rx-compile pat fl)
+          (let* ((replace-all-p (if extended-p (= occ 0) (rx-flags-global-p fl)))
+                 (limit (cond (replace-all-p nil) (extended-p occ) (t 1)))
+                 (matches (%rx-find-all ast ncaps text (1- start) fl limit)))
+            (cond
+              ((null matches) text)
+              ((and extended-p (> occ 0) (< (length matches) occ)) text)
+              (t
+               (let ((targets (if (and extended-p (> occ 0))
+                                  (list (nth (1- occ) matches))
+                                  matches))
+                     (cursor 0))
+                 (with-output-to-string (out)
+                   (dolist (m targets)
+                     (let ((ms (first m))
+                           (me (second m))
+                           (caps (third m)))
+                       (write-string text out :start cursor :end ms)
+                       (write-string (%rx-expand-replacement repl text caps) out)
+                       (setq cursor me)))
+                   (write-string text out :start cursor)))))))))))
+
+(defun %extra-pg-format-array-elem (s)
+  (if (or (= (length s) 0)
+          (string-equal s "NULL")
+          (let ((need nil))
+            (dotimes (i (length s) need)
+              (let ((ch (char s i)))
+                (when (or (char= ch #\,) (char= ch #\{) (char= ch #\})
+                          (char= ch #\") (char= ch #\\) (%rx-ws-p ch))
+                  (setq need t)
+                  (return t))))))
+      (with-output-to-string (out)
+        (write-char #\" out)
+        (dotimes (i (length s))
+          (let ((ch (char s i)))
+            (when (or (char= ch #\\) (char= ch #\"))
+              (write-char #\\ out))
+            (write-char ch out)))
+        (write-char #\" out))
+      s))
+
+(defun %extra-pg-regexp-split-to-array (args)
+  (let ((n (length args)))
+    (unless (or (= n 2) (= n 3))
+      (error 'sql-runtime-error :code "42883"
+             :message "function regexp_split_to_array does not exist for given argument count"))
+    (when (builtin-null-arg-p args)
+      (return-from %extra-pg-regexp-split-to-array +sql-null+))
+    (let* ((text (sql-to-text (first args)))
+           (pat (sql-to-text (second args)))
+           (fl (%rx-parse-flags (if (= n 3) (sql-to-text (third args)) "")
+                                nil "regexp_split_to_array")))
+      (multiple-value-bind (ast ncaps) (%rx-compile pat fl)
+        (let ((slen (length text))
+              (search-pos 0)
+              (last-end 0)
+              (parts nil))
+          (loop while (<= search-pos slen) do
+            (multiple-value-bind (ms me caps) (%rx-find-next ast ncaps text search-pos fl)
+              (declare (ignore caps))
+              (unless ms (return))
+              (if (= ms me)
+                  (progn
+                    (when (= me slen) (return))
+                    (when (> ms last-end)
+                      (push (subseq text last-end ms) parts)
+                      (setq last-end me))
+                    (setq search-pos (1+ me)))
+                  (progn
+                    (push (subseq text last-end ms) parts)
+                    (setq last-end me
+                          search-pos me)))))
+          (push (subseq text last-end slen) parts)
+          (with-output-to-string (out)
+            (write-char #\{ out)
+            (let ((firstp t))
+              (dolist (p (nreverse parts))
+                (unless firstp (write-char #\, out))
+                (setq firstp nil)
+                (write-string (%extra-pg-format-array-elem p) out)))
+            (write-char #\} out)))))))
+
 (defun extra-scalar-func (name args)
   "Handle extended SQLite 3.53.1 scalar functions. Returns (values VALUE T) when
 handled, (values NIL NIL) otherwise."
@@ -1326,4 +2293,38 @@ handled, (values NIL NIL) otherwise."
      (values (%extra-pg-set-byte args) t))
     ((and (postgres-dialect-p) (string= name "bit_count"))
      (values (%extra-pg-bit-count args) t))
+    ((and (postgres-dialect-p)
+          (or (string= name "sha224") (string= name "sha256")
+              (string= name "sha384") (string= name "sha512")))
+     (values (%extra-pg-sha2 name args) t))
+    ((and (postgres-dialect-p) (string= name "pg_input_is_valid"))
+     (values (%extra-pg-input-is-valid args) t))
+    ((and (postgres-dialect-p) (string= name "regexp_like"))
+     (values (%extra-pg-regexp-like args) t))
+    ((and (postgres-dialect-p) (string= name "regexp_count"))
+     (values (%extra-pg-regexp-count args) t))
+    ((and (postgres-dialect-p) (string= name "regexp_instr"))
+     (values (%extra-pg-regexp-instr args) t))
+    ((and (postgres-dialect-p) (string= name "regexp_substr"))
+     (values (%extra-pg-regexp-substr args) t))
+    ((and (postgres-dialect-p) (string= name "regexp_replace"))
+     (values (%extra-pg-regexp-replace args) t))
+    ((and (postgres-dialect-p) (string= name "regexp_split_to_array"))
+     (values (%extra-pg-regexp-split-to-array args) t))
+    ((and (postgres-dialect-p) (string= name "json_build_object"))
+     (values (%fn-json-build-object-pg args) t))
+    ((and (postgres-dialect-p) (string= name "json_build_array"))
+     (values (%fn-json-build-array-pg args) t))
+    ((and (postgres-dialect-p) (string= name "json_strip_nulls"))
+     (values (%fn-json-strip-nulls-pg args) t))
+    ((and (postgres-dialect-p) (string= name "json_extract_path"))
+     (values (%fn-json-extract-path-pg args nil) t))
+    ((and (postgres-dialect-p) (string= name "json_extract_path_text"))
+     (values (%fn-json-extract-path-pg args t) t))
+    ((and (postgres-dialect-p) (string= name "json_typeof"))
+     (values (%fn-json-typeof-pg args) t))
+    ((and (postgres-dialect-p) (string= name "to_json"))
+     (values (%fn-to-json-pg args) t))
+    ((and (postgres-dialect-p) (string= name "array_to_json"))
+     (values (%fn-array-to-json-pg args) t))
     (t (values nil nil))))
