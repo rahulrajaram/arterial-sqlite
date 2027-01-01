@@ -180,7 +180,7 @@ and returns the new commit-seq."
                         (and wkeys (%ssi-sets-overlap-p wkeys committed-writes)))
                 (error 'sql-runtime-error
                        :code "40001"
-                       :message "could not serialize access due to concurrent update")))))))
+                       :message "could not serialize access due to read/write dependencies among transactions")))))))
     (if wkeys
         (let* ((new-seq (incf (ssi-tracker-commit-seq tracker)))
                (cap (ssi-tracker-capacity tracker))

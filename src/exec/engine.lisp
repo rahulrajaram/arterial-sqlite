@@ -93,6 +93,11 @@
   ;; --- multi-connection transaction isolation (pgwire sessions) -------------
   (shared nil)                                  ; the committed DB this session view mirrors
   (txlog nil)                                   ; reversed list of (stmt . params) since BEGIN
+  ;; --- opt-in Serializable MVCC / SQL isolation (S23) ----------------------
+  (ssi-tracker nil)                             ; shared ssi-tracker on root DB
+  (ssi-tx nil)                                  ; active ssi-tx when isolation is serializable
+  (tx-isolation nil)                            ; active transaction isolation level or NIL
+  (tx-prev-query-only nil)                      ; saved query-only flag for BEGIN READ ONLY
   ;; --- views / AUTOINCREMENT / temporary schema (P1-DDL-CORE) --------------
   (views nil)                                   ; main catalog views: name -> asql-view
   (autoinc nil)                                 ; AUTOINCREMENT high-water: table name -> integer
@@ -3367,16 +3372,214 @@ the last remaining column is refused loudly rather than left dangling."
 ;;;; Transactions
 ;;;; ---------------------------------------------------------------------------
 
+(defvar *pending-tx-begin-mode* nil
+  "Transaction begin mode plist/keyword bound by EXEC-STATEMENT for EXEC-BEGIN.")
+
+(defun %begin-mode-lock-mode (mode)
+  (if (consp mode)
+      (or (getf mode :lock) :deferred)
+      (or mode :deferred)))
+
+(defun %begin-mode-isolation (mode)
+  (when (consp mode)
+    (getf mode :isolation)))
+
+(defun %begin-mode-read-only (mode)
+  (when (consp mode)
+    (getf mode :read-only)))
+
+(defun normalize-isolation-level (value)
+  "Normalize and validate a PostgreSQL transaction isolation level string."
+  (let ((norm (string-downcase (string-trim-ws (if (stringp value) value (format nil "~A" value))))))
+    (if (member norm '("serializable" "repeatable read" "read committed" "read uncommitted")
+                :test #'string=)
+        norm
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid value for parameter \"transaction_isolation\": \"~A\"" value)))))
+
+(defun db-ssi-tracker (db)
+  "Return the shared SSI-TRACKER for DB (lazily created on the root database)."
+  (let ((root (or (asql-db-shared db) db)))
+    (or (asql-db-ssi-tracker root)
+        (setf (asql-db-ssi-tracker root) (asql.wal:make-ssi-tracker)))))
+
+(defun %ssi-collect-expr-reads (e reads ctes)
+  (when e
+    (cond
+      ((asql.sql::subquery-expr-p e)
+       (%ssi-collect-stmt-tables (asql.sql::subquery-expr-query e) reads nil ctes))
+      ((asql.sql::exists-expr-p e)
+       (%ssi-collect-stmt-tables (asql.sql::exists-expr-query e) reads nil ctes))
+      ((asql.sql::in-expr-p e)
+       (%ssi-collect-expr-reads (asql.sql::in-expr-arg e) reads ctes)
+       (dolist (it (asql.sql::in-expr-items e))
+         (%ssi-collect-expr-reads it reads ctes))
+       (when (asql.sql::in-expr-query e)
+         (%ssi-collect-stmt-tables (asql.sql::in-expr-query e) reads nil ctes)))
+      ((asql.sql::binary-expr-p e)
+       (%ssi-collect-expr-reads (asql.sql::binary-expr-left e) reads ctes)
+       (%ssi-collect-expr-reads (asql.sql::binary-expr-right e) reads ctes))
+      ((asql.sql::unary-expr-p e)
+       (%ssi-collect-expr-reads (asql.sql::unary-expr-arg e) reads ctes))
+      ((asql.sql::func-expr-p e)
+       (dolist (a (asql.sql::func-expr-args e))
+         (%ssi-collect-expr-reads a reads ctes))
+       (%ssi-collect-expr-reads (asql.sql::func-expr-filter e) reads ctes))
+      ((asql.sql::case-expr-p e)
+       (%ssi-collect-expr-reads (asql.sql::case-expr-operand e) reads ctes)
+       (dolist (w (asql.sql::case-expr-whens e))
+         (%ssi-collect-expr-reads (car w) reads ctes)
+         (%ssi-collect-expr-reads (cdr w) reads ctes))
+       (%ssi-collect-expr-reads (asql.sql::case-expr-else e) reads ctes))
+      ((asql.sql::cast-expr-p e)
+       (%ssi-collect-expr-reads (asql.sql::cast-expr-arg e) reads ctes))
+      ((asql.sql::between-expr-p e)
+       (%ssi-collect-expr-reads (asql.sql::between-expr-arg e) reads ctes)
+       (%ssi-collect-expr-reads (asql.sql::between-expr-low e) reads ctes)
+       (%ssi-collect-expr-reads (asql.sql::between-expr-high e) reads ctes))
+      ((asql.sql::is-null-expr-p e)
+       (%ssi-collect-expr-reads (asql.sql::is-null-expr-arg e) reads ctes))
+      ((asql.sql::is-distinct-expr-p e)
+       (%ssi-collect-expr-reads (asql.sql::is-distinct-expr-left e) reads ctes)
+       (%ssi-collect-expr-reads (asql.sql::is-distinct-expr-right e) reads ctes))
+      ((asql.sql::like-expr-p e)
+       (%ssi-collect-expr-reads (asql.sql::like-expr-arg e) reads ctes)
+       (%ssi-collect-expr-reads (asql.sql::like-expr-pattern e) reads ctes)
+       (%ssi-collect-expr-reads (asql.sql::like-expr-escape e) reads ctes))
+      ((asql.sql::collate-expr-p e)
+       (%ssi-collect-expr-reads (asql.sql::collate-expr-arg e) reads ctes))
+      ((asql.sql::row-expr-p e)
+       (dolist (it (asql.sql::row-expr-items e))
+         (%ssi-collect-expr-reads it reads ctes))))))
+
+(defun %ssi-collect-from-reads (from reads ctes)
+  (when from
+    (cond
+      ((asql.sql::table-ref-p from)
+       (let ((nm (string-downcase (asql.sql::table-ref-name from))))
+         (unless (member nm ctes :test #'string=)
+           (setf (gethash nm reads) t))))
+      ((asql.sql::subquery-ref-p from)
+       (%ssi-collect-stmt-tables (asql.sql::subquery-ref-query from) reads nil ctes))
+      ((asql.sql::join-ref-p from)
+       (%ssi-collect-from-reads (asql.sql::join-ref-left from) reads ctes)
+       (%ssi-collect-from-reads (asql.sql::join-ref-right from) reads ctes)
+       (%ssi-collect-expr-reads (asql.sql::join-ref-on from) reads ctes)))))
+
+(defun %ssi-collect-stmt-tables (stmt reads writes ctes)
+  (when stmt
+    (cond
+      ((stmt-select-p stmt)
+       (dolist (f (asql.sql::stmt-select-from stmt))
+         (%ssi-collect-from-reads f reads ctes))
+       (dolist (si (asql.sql::stmt-select-columns stmt))
+         (%ssi-collect-expr-reads (asql.sql::select-item-expr si) reads ctes))
+       (%ssi-collect-expr-reads (asql.sql::stmt-select-where stmt) reads ctes)
+       (dolist (g (asql.sql::stmt-select-group-by stmt))
+         (%ssi-collect-expr-reads g reads ctes))
+       (%ssi-collect-expr-reads (asql.sql::stmt-select-having stmt) reads ctes)
+       (dolist (o (asql.sql::stmt-select-order-by stmt))
+         (%ssi-collect-expr-reads (asql.sql::order-item-expr o) reads ctes)))
+      ((stmt-setop-p stmt)
+       (%ssi-collect-stmt-tables (asql.sql::stmt-setop-left stmt) reads nil ctes)
+       (%ssi-collect-stmt-tables (asql.sql::stmt-setop-right stmt) reads nil ctes))
+      ((stmt-with-p stmt)
+       (let ((inner-ctes ctes))
+         (dolist (c (asql.sql::stmt-with-ctes stmt))
+           (let ((cname (string-downcase (asql.sql::cte-def-name c))))
+             (%ssi-collect-stmt-tables (asql.sql::cte-def-query c) reads nil
+                                       (if (asql.sql::cte-def-recursive c)
+                                           (cons cname inner-ctes)
+                                           inner-ctes))
+             (push cname inner-ctes)))
+         (%ssi-collect-stmt-tables (asql.sql::stmt-with-query stmt) reads nil inner-ctes)))
+      ((stmt-insert-p stmt)
+       (let ((tn (string-downcase (stmt-insert-table stmt)))
+             (inner-ctes ctes))
+         (dolist (c (asql.sql::stmt-insert-ctes stmt))
+           (%ssi-collect-stmt-tables (asql.sql::cte-def-query c) reads nil inner-ctes)
+           (push (string-downcase (asql.sql::cte-def-name c)) inner-ctes))
+         (when writes (setf (gethash tn writes) t))
+         (when (or (asql.sql::stmt-insert-upsert-action stmt)
+                   (asql.sql::stmt-insert-returning stmt))
+           (setf (gethash tn reads) t))
+         (when (asql.sql::stmt-insert-query stmt)
+           (%ssi-collect-stmt-tables (asql.sql::stmt-insert-query stmt) reads nil inner-ctes))
+         (dolist (row (asql.sql::stmt-insert-rows stmt))
+           (dolist (e row)
+             (%ssi-collect-expr-reads e reads inner-ctes)))))
+      ((stmt-update-p stmt)
+       (let ((tn (string-downcase (stmt-update-table stmt)))
+             (inner-ctes ctes))
+         (dolist (c (asql.sql::stmt-update-ctes stmt))
+           (%ssi-collect-stmt-tables (asql.sql::cte-def-query c) reads nil inner-ctes)
+           (push (string-downcase (asql.sql::cte-def-name c)) inner-ctes))
+         (when writes (setf (gethash tn writes) t))
+         (when (or (stmt-update-where stmt)
+                   (asql.sql::stmt-update-from stmt)
+                   (asql.sql::stmt-update-returning stmt))
+           (setf (gethash tn reads) t))
+         (dolist (f (asql.sql::stmt-update-from stmt))
+           (%ssi-collect-from-reads f reads inner-ctes))
+         (dolist (pair (stmt-update-sets stmt))
+           (%ssi-collect-expr-reads (cdr pair) reads inner-ctes))
+         (%ssi-collect-expr-reads (stmt-update-where stmt) reads inner-ctes)))
+      ((stmt-delete-p stmt)
+       (let ((tn (string-downcase (stmt-delete-table stmt)))
+             (inner-ctes ctes))
+         (dolist (c (asql.sql::stmt-delete-ctes stmt))
+           (%ssi-collect-stmt-tables (asql.sql::cte-def-query c) reads nil inner-ctes)
+           (push (string-downcase (asql.sql::cte-def-name c)) inner-ctes))
+         (when writes (setf (gethash tn writes) t))
+         (when (or (stmt-delete-where stmt)
+                   (asql.sql::stmt-delete-returning stmt))
+           (setf (gethash tn reads) t))
+         (%ssi-collect-expr-reads (stmt-delete-where stmt) reads inner-ctes))))))
+
+(defun ssi-record-stmt (db stmt)
+  "Record table-level reads and writes for STMT on DB's active SSI transaction."
+  (let ((stx (asql-db-ssi-tx db)))
+    (when (and stx (asql-db-tx-active db))
+      (let ((reads (make-hash-table :test 'equal))
+            (writes (make-hash-table :test 'equal)))
+        (%ssi-collect-stmt-tables stmt reads writes nil)
+        (maphash (lambda (tn _)
+                   (declare (ignore _))
+                   (asql.wal:ssi-record-read stx (cons :table tn)))
+                 reads)
+        (maphash (lambda (tn _)
+                   (declare (ignore _))
+                   (asql.wal:ssi-record-write stx (cons :table tn)))
+                 writes))))
+  (values))
+
 (defun exec-begin (db)
   (when (asql-db-tx-active db)
     (error 'sql-runtime-error :code "25001"
            :message "cannot start a transaction within a transaction"))
-  ;; a pgwire session works on its own copy of the committed catalog from here
-  ;; on, so nothing it writes is visible to another connection before COMMIT
-  (detach-db-view db)
-  (setf (asql-db-tx-active db) t
-        (asql-db-tx-snapshot db) (take-snapshot db)
-        (asql-db-savepoints db) nil)
+  (let* ((bmode *pending-tx-begin-mode*)
+         (raw-iso (or (%begin-mode-isolation bmode)
+                      (setting-get db "default_transaction_isolation")
+                      "read committed"))
+         (iso (normalize-isolation-level raw-iso))
+         (ro (%begin-mode-read-only bmode)))
+    ;; a pgwire session works on its own copy of the committed catalog from here
+    ;; on, so nothing it writes is visible to another connection before COMMIT
+    (detach-db-view db)
+    (setf (asql-db-tx-active db) t
+          (asql-db-tx-snapshot db) (take-snapshot db)
+          (asql-db-savepoints db) nil
+          (asql-db-tx-isolation db) iso
+          (asql-db-ssi-tx db) (if (string= iso "serializable")
+                                  (asql.wal:ssi-begin-tx (db-ssi-tracker db))
+                                  nil)
+          (asql-db-tx-prev-query-only db) (asql-db-query-only db))
+    (setting-set db "transaction_isolation" iso)
+    (when (eq ro :read-only)
+      (setf (asql-db-query-only db) t)
+      (setting-set db "transaction_read_only" "on"))
+    (when (eq ro :read-write)
+      (setting-set db "transaction_read_only" "off")))
   (begin-tx (asql-db-txm db))
   (make-exec-result :command-p t :tag "BEGIN"))
 
@@ -3406,19 +3609,28 @@ refused COMMIT publishes nothing at all."
         (progn
           ;; 1. deferred FOREIGN KEY obligations are discharged at COMMIT time
           (fk-deferred-commit db)
-          ;; 2. merge the session's changes into the latest committed catalog
+          ;; 2. opt-in Serializable MVCC conflict validation (SQLSTATE 40001)
+          (when (asql-db-ssi-tx db)
+            (asql.wal:ssi-validate-and-commit (db-ssi-tracker db) (asql-db-ssi-tx db)))
+          ;; 3. merge the session's changes into the latest committed catalog
           (when shared
             (tx-replay-into-shared db shared)
             ;; the session's own transaction manager staged no pages: close it
             (when (asql-db-txm db)
               (commit-tx (asql-db-txm db))))
-          ;; 3. only once both succeeded: clear the transaction state and the
+          ;; 4. only once all succeeded: clear the transaction state and the
           ;; deferred-FK flags and rejoin the shared committed catalog
           (setf (asql-db-tx-active db) nil
                 (asql-db-tx-snapshot db) nil
                 (asql-db-savepoints db) nil
                 (asql-db-deferred-fk-pending db) nil
-                (asql-db-defer-fk-all db) nil)
+                (asql-db-defer-fk-all db) nil
+                (asql-db-ssi-tx db) nil
+                (asql-db-tx-isolation db) nil
+                (asql-db-query-only db) (asql-db-tx-prev-query-only db))
+          (setting-set db "transaction_isolation"
+                       (or (setting-get db "default_transaction_isolation")
+                           "read committed"))
           (when shared
             (attach-db-view db)))
       (error (e)
@@ -3448,7 +3660,13 @@ refused COMMIT publishes nothing at all."
         (asql-db-savepoints db) nil
         ;; deferred FK state belongs to the transaction that just ended
         (asql-db-deferred-fk-pending db) nil
-        (asql-db-defer-fk-all db) nil)
+        (asql-db-defer-fk-all db) nil
+        (asql-db-ssi-tx db) nil
+        (asql-db-tx-isolation db) nil
+        (asql-db-query-only db) (asql-db-tx-prev-query-only db))
+  (setting-set db "transaction_isolation"
+               (or (setting-get db "default_transaction_isolation")
+                   "read committed"))
   ;; throw the private working copy away: the session sees committed rows again
   (attach-db-view db)
   (make-exec-result :command-p t :tag "ROLLBACK"))
@@ -4148,6 +4366,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                            (null (asql-db-foreign-keys db))
                            (null (asql-db-deferred-fk-pending db))))
               (let ((res (exec-statement-1 db stmt params)))
+                (when (asql-db-ssi-tx db)
+                  (ssi-record-stmt db stmt))
                 (when (asql-db-shared db)
                   (tx-log-record db stmt params))
                 (return-from exec-statement res)))))))
@@ -4161,6 +4381,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
         ;; Fast path 1: non-file-backed read-only (:memory: / pgwire session view).
         (when (and read-only (null file-backed))
           (let ((res (exec-statement-1 db stmt params)))
+            (when (asql-db-ssi-tx db)
+              (ssi-record-stmt db stmt))
             (when (asql-db-shared db)
               (tx-log-record db stmt params))
             (return-from exec-statement res)))
@@ -4174,6 +4396,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                           (exec-statement-1 db stmt params))))
             (unless *exec-update-pk-fast-hit*
               (db-invalidate-dirty-rows db))
+            (when (asql-db-ssi-tx db)
+              (ssi-record-stmt db stmt))
             (when (asql-db-shared db)
               (tx-log-record db stmt params))
             (return-from exec-statement res)))
@@ -4190,6 +4414,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
             (let* ((*exec-update-pk-fast-hit* nil)
                    (fast-res (%try-exec-update-pk-fast-direct db stmt params)))
               (when fast-res
+                (when (asql-db-ssi-tx db)
+                  (ssi-record-stmt db stmt))
                 (return-from exec-statement fast-res))))
           (return-from exec-statement
             (unwind-protect
@@ -4197,6 +4423,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                         (res (exec-statement-1 db stmt params)))
                    (unless *exec-update-pk-fast-hit*
                      (db-invalidate-dirty-rows db))
+                   (when (asql-db-ssi-tx db)
+                     (ssi-record-stmt db stmt))
                    (tx-log-record db stmt params)
                    res)
               (unless (asql-db-tx-active db)
@@ -4265,7 +4493,7 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                   (cond
                     ;; --- Autocommit statements ---
                     ((and autocommit (stmt-begin-p stmt))
-                     (let ((mode (or (asql.sql::stmt-begin-mode stmt) :deferred)))
+                     (let ((mode (%begin-mode-lock-mode (asql.sql::stmt-begin-mode stmt))))
                        (setq release-on-no-tx t)
                        (multiple-value-bind (lvl stale) (funcall *fn-tx-lock-begin* db mode)
                          (when stale
@@ -4371,9 +4599,13 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                          (db-reload-from-disk db)))))))
                (handler-case
                    (let* ((*exec-update-pk-fast-hit* nil)
+                          (*pending-tx-begin-mode* (when (stmt-begin-p stmt)
+                                                     (asql.sql::stmt-begin-mode stmt)))
                           (res (or (and (stmt-update-p stmt)
                                         (%try-exec-update-pk-fast-direct db stmt params))
                                    (exec-statement-1 db stmt params))))
+                     (when (and (asql-db-ssi-tx db) (not is-tx-ctrl))
+                       (ssi-record-stmt db stmt))
                      ;; Any non-fast-path mutating statement invalidates dirty-row tracking
                      ;; so persistence falls back to the full row-scan in-place path.
                      (when (and (not *exec-update-pk-fast-hit*)
@@ -4479,9 +4711,32 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
   "SET name = value / SET name TO value / SET name TO DEFAULT."
   (let ((name (asql.sql::stmt-set-name stmt))
         (value (asql.sql::stmt-set-value stmt)))
-    (if value
-        (setting-set db name value)
-        (setting-reset db name))
+    (cond
+      ((string-equal name "default_transaction_isolation")
+       (if value
+           (let ((iso (normalize-isolation-level value)))
+             (setting-set db "default_transaction_isolation" iso)
+             (unless (asql-db-tx-active db)
+               (setting-set db "transaction_isolation" iso)))
+           (progn
+             (setting-reset db "default_transaction_isolation")
+             (unless (asql-db-tx-active db)
+               (setting-reset db "transaction_isolation")))))
+      ((string-equal name "transaction_isolation")
+       (if value
+           (let ((iso (normalize-isolation-level value)))
+             (setting-set db "transaction_isolation" iso)
+             (when (asql-db-tx-active db)
+               (setf (asql-db-tx-isolation db) iso)
+               (when (and (string= iso "serializable")
+                          (null (asql-db-ssi-tx db)))
+                 (setf (asql-db-ssi-tx db)
+                       (asql.wal:ssi-begin-tx (db-ssi-tracker db))))))
+           (setting-reset db "transaction_isolation")))
+      (value
+       (setting-set db name value))
+      (t
+       (setting-reset db name)))
     (make-exec-result :command-p t :tag "SET")))
 
 (defun exec-reset (db stmt)
