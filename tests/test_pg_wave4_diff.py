@@ -30,7 +30,6 @@ import pg_oracle  # noqa: E402
 KNOWN_DIVERGENCE_STEPS: dict[int, str] = {
     29: ">= ALL (SELECT ...) rejected with 42601 (expected [['2', 'beta'], ['3', 'beta']])",
     33: "STRING_AGG(col, sep ORDER BY col) aggregate ORDER BY rejected with 42601",
-    38: "CAST('12.50' AS NUMERIC) strips trailing zero: got '12.5' instead of '12.50'",
     42: "CAST(TRUE/FALSE AS TEXT) returns [['1', '0']] instead of [['true', 'false']]",
 }
 
@@ -191,9 +190,7 @@ class TestPgWave4Diff(unittest.TestCase):
     def test_bool_or_aggregate(self) -> None:
         self._assert_step_matches(35)
 
-    @unittest.expectedFailure
     def test_cast_numeric_preserves_scale(self) -> None:
-        # PG: [['42', '42', '12.50', 't']]; arterial: [['42', '42', '12.5', 't']]
         self._assert_step_matches(38)
 
     @unittest.expectedFailure

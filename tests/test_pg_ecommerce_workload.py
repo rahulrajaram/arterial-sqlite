@@ -36,37 +36,7 @@ SEED = 20261231
 BATCH_SIZE = 25
 
 # Known PG 17.12 vs arterial-sql divergences (populated strictly from real runs).
-KNOWN_DIVERGENCES: dict[str, str] = {
-    "revenue_rollup": (
-        "NUMERIC(12,2) evaluated/formatted as binary float: trailing zeros stripped "
-        "(e.g. '0.00'->'0.0', '36863.10'->'36863.1') and SUM float drift "
-        "(e.g. '25871.94'->'25871.939999999995', '10587.24'->'10587.240000000002', "
-        "'21582.72'->'21582.719999999998', '1395.90'->'1395.8999999999999')."
-    ),
-    "customer_ltv_ranking": (
-        "NUMERIC(12,2) evaluated/formatted as binary float: trailing zeros stripped "
-        "(e.g. '3523.50'->'3523.5', '9369.00'->'9369.0') and SUM/window float drift "
-        "(e.g. '50840.46'->'50840.46000000001', '7803.54'->'7803.540000000001', "
-        "'5173.20'->'5173.200000000001')."
-    ),
-    "cohort_funnel": (
-        "NUMERIC(12,2) trailing zeros stripped: starter refunded_amt expected '0.00', got '0.0'."
-    ),
-    "unpaid_invoices_reconcile": (
-        "NUMERIC(12,2) trailing zeros stripped: e.g. '0.00'->'0.0', '4009.50'->'4009.5', "
-        "'6112.80'->'6112.8', '2840.40'->'2840.4', '1177.20'->'1177.2'."
-    ),
-    "double_entry_ledger_check": (
-        "NUMERIC(12,2) trailing zeros stripped: net_balance expected '0.00', got '0.0' for all 5 tenants."
-    ),
-    "top_products_per_tenant": (
-        "NUMERIC(12,2) trailing zeros stripped: e.g. '799.00'->'799.0', '63920.00'->'63920.0', "
-        "'99.50'->'99.5', '995.00'->'995.0'."
-    ),
-    "fulfillment_insert_item": (
-        "NUMERIC(12,2) trailing zeros stripped on RETURNING: line_total expected '199.00', got '199.0'."
-    ),
-}
+KNOWN_DIVERGENCES: dict[str, str] = {}
 
 WORKLOAD_QUERIES: list[tuple[str, str]] = [
     (
