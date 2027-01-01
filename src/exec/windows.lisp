@@ -989,22 +989,25 @@ an empty or all-NULL frame = NULL)."
            (apply #'concatenate 'string (nreverse parts))))
       ((string= nm "total")
        (cond ((= cnt 0) 0.0d0)
-             ((and dec-ok approx dec-init) (%pg-dec-to-float-fast dec-m dec-s))
+             ((and dec-ok dec-init (or approx overflow)) (%pg-dec-to-float-fast dec-m dec-s))
              (t (sql-to-float total))))
       ((string= nm "avg")
        (if (= cnt 0)
            +sql-null+
-           (/ (if (and dec-ok approx dec-init)
+           (/ (if (and dec-ok dec-init (or approx overflow))
                   (%pg-dec-to-float-fast dec-m dec-s)
                   (sql-to-float total))
               (float cnt 1.0d0))))
       (t
-       (when (and overflow (not approx))
-         (error 'sql-runtime-error :code "22003"
-                :message "integer overflow"))
-       (if (and approx dec-ok dec-init (> cnt 0))
-           (%pg-dec-to-float-fast dec-m dec-s)
-           total)))))
+       (cond
+         ((and pg-p dec-ok dec-init (not approx) (= dec-s 0))
+          dec-m)
+         ((and overflow (not approx))
+          (error 'sql-runtime-error :code "22003"
+                 :message "integer overflow"))
+         ((and approx dec-ok dec-init (> cnt 0))
+          (%pg-dec-to-float-fast dec-m dec-s))
+         (t total))))))
 
 (defun window-lag-offset (node ecv i)
   "The non-negative integer offset of the LAG/LEAD call NODE at row I."
@@ -1110,23 +1113,26 @@ rows in that peer group; otherwise (ROWS frame) emits after each row."
                  ((or is-min is-max) best)
                  (is-total
                   (cond ((= cnt 0) 0.0d0)
-                        ((and dec-ok approx dec-init)
+                        ((and dec-ok dec-init (or approx overflow))
                          (%pg-dec-to-float-fast dec-m dec-s))
                         (t (sql-to-float total))))
                  (is-avg
                   (if (= cnt 0)
                       +sql-null+
-                      (/ (if (and dec-ok approx dec-init)
+                      (/ (if (and dec-ok dec-init (or approx overflow))
                              (%pg-dec-to-float-fast dec-m dec-s)
                              (sql-to-float total))
                          (float cnt 1.0d0))))
                  (t
-                  (when (and overflow (not approx))
-                    (error 'sql-runtime-error :code "22003"
-                           :message "integer overflow"))
-                  (if (and approx dec-ok dec-init (> cnt 0))
-                      (%pg-dec-to-float-fast dec-m dec-s)
-                      total))))
+                  (cond
+                    ((and pg-p dec-ok dec-init (not approx) (= dec-s 0))
+                     dec-m)
+                    ((and overflow (not approx))
+                     (error 'sql-runtime-error :code "22003"
+                            :message "integer overflow"))
+                    ((and approx dec-ok dec-init (> cnt 0))
+                     (%pg-dec-to-float-fast dec-m dec-s))
+                    (t total)))))
              (step-row (ri)
                (unless (and filtvec (= 0 (aref filtvec ri)))
                  (cond

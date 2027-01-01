@@ -2703,7 +2703,7 @@ Otherwise returns (values :flat flat-ci gi ci). Returns NIL values if missing/am
                  (setf (fgbc-slot-total st)
                        (cond
                          ((and (floatp n) (zerop n))
-                          (if (eq total :sql-null) 0.0d0 (sql-to-float total)))
+                          (if (eq total :sql-null) (sql-to-float n) (sql-to-float total)))
                          ((eq total :sql-null) (sql-to-float n))
                          (t (+ (sql-to-float total) (sql-to-float n)))))))
               (setf (fgbc-slot-cnt st) (1+ (fgbc-slot-cnt st)))))))))))
