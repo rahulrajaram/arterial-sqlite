@@ -27,7 +27,18 @@
 ;;;   (jnode->jsonb-blob node)      -> (simple-array (unsigned-byte 8) (*))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(jsonb-scalar-func jsonb-blob->jnode jnode->jsonb-blob) '#:asql.exec))
+  (export '(jsonb-scalar-func
+            jsonb-blob->jnode
+            jnode->jsonb-blob
+            %pg-to-jsonb-typed
+            %pg-jsonb-populate-record-row
+            %pg-jsonb-populate-recordset-rows
+            %pg-jsonb-to-record-row
+            %pg-jsonb-to-recordset-rows
+            %pg-jsonb-each-rows
+            %pg-jsonb-array-elements-rows
+            %pg-jsonb-object-keys-rows)
+          '#:asql.exec))
 
 (defconstant +jsonb-null+    0)
 (defconstant +jsonb-true+    1)
@@ -1372,7 +1383,10 @@ Rejects >1D arrays with SQLSTATE 2202E."
               :message (format nil "~A() expects boolean argument" fn-name)))))
 
 (defun %pg-jsonb-sql->jnode (v)
-  "Convert a SQL value for to_jsonb/jsonb_build_object/jsonb_build_array in PG mode."
+  "Convert an untyped SQL value for to_jsonb/jsonb_build_object/jsonb_build_array in PG mode.
+Note: canonical JSONB runtime values and plain TEXT strings are both CL strings at
+runtime, so untyped strings must be encoded as JSON strings (to_jsonb('{\"a\":1}'::text)
+-> '\"{\\\"a\\\":1}\"'); AST-typed json/jsonb/array values use %PG-TO-JSONB-TYPED."
   (cond
     ((sql-null-p v) (make-jnode :kind :null))
     ((integerp v) (make-jnode :kind :pg-num
@@ -2013,6 +2027,89 @@ Rejects >1D arrays with SQLSTATE 2202E."
   (when (sql-null-p (first args))
     (return-from %fn-to-jsonb-pg +sql-null+))
   (%pg-jsonb-render (%pg-jsonb-sql->jnode (first args))))
+
+;;; --- PostgreSQL 17.12 Typed to_jsonb & Record-Population / SRF Helpers -----
+
+(defun %pg-to-jsonb-typed (val type-name)
+  "Convert SQL value VAL with declared PG TYPE-NAME to canonical JSONB text."
+  (when (sql-null-p val)
+    (return-from %pg-to-jsonb-typed +sql-null+))
+  (let ((ty (if type-name (pg-trim-ws (sql-to-text type-name)) "")))
+    (multiple-value-bind (elem-ty array-p) (%pg-json-strip-array-suffix ty)
+      (when array-p
+        (let* ((json-txt (%pg-json-array->json-text (sql-to-text val) elem-ty nil))
+               (node (%pg-jsonb-parse json-txt "to_jsonb")))
+          (return-from %pg-to-jsonb-typed (%pg-jsonb-render node))))
+      (let ((u (string-upcase ty)))
+        (cond
+          ((member u '("JSON" "JSONB") :test #'string=)
+           (%pg-jsonb-render (%pg-jsonb-parse (sql-to-text val) "to_jsonb")))
+          ((member u '("BOOL" "BOOLEAN") :test #'string=)
+           (let ((b (cond ((integerp val) (not (zerop val)))
+                          ((floatp val) (not (= val 0.0d0)))
+                          ((stringp val) (not (zerop (pg-parse-boolean val))))
+                          (t (sql-truthy-p val)))))
+             (if b "true" "false")))
+          ((member u '("TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE") :test #'string=)
+           (let* ((s (sql-to-text val))
+                  (sp (position #\Space s))
+                  (iso (if (and sp (> sp 0) (< (1+ sp) (length s))
+                                (digit-char-p (char s (1- sp)))
+                                (digit-char-p (char s (1+ sp))))
+                           (let ((cp (copy-seq s))) (setf (char cp sp) #\T) cp)
+                           s)))
+             (with-output-to-string (out)
+               (%json-write-string iso out))))
+          (t (%pg-jsonb-render (%pg-jsonb-sql->jnode val))))))))
+
+(defun %pg-jsonb-populate-record-row (base-row doc col-specs &key resolve-type)
+  "Populate a single record row vector for PG jsonb_populate_record(base, doc)."
+  (if (sql-null-p doc)
+      (%pg-json-populate-record-row-from-node base-row nil nil col-specs t resolve-type)
+      (let ((root (%pg-jsonb-parse doc "jsonb_populate_record")))
+        (%pg-json-populate-record-row-from-node base-row root nil col-specs t resolve-type))))
+
+(defun %pg-jsonb-populate-recordset-rows (base-row doc col-specs &key resolve-type)
+  "Populate a list of record row vectors for PG jsonb_populate_recordset(base, doc)."
+  (if (sql-null-p doc)
+      nil
+      (let ((root (%pg-jsonb-parse doc "jsonb_populate_recordset")))
+        (%pg-json-populate-recordset-rows-from-node
+         base-row root nil col-specs t "jsonb_populate_recordset" resolve-type))))
+
+(defun %pg-jsonb-to-record-row (doc col-specs &key resolve-type)
+  "Populate a single record row vector for PG jsonb_to_record(doc)."
+  (%pg-jsonb-populate-record-row nil doc col-specs :resolve-type resolve-type))
+
+(defun %pg-jsonb-to-recordset-rows (doc col-specs &key resolve-type)
+  "Populate a list of record row vectors for PG jsonb_to_recordset(doc)."
+  (if (sql-null-p doc)
+      nil
+      (let ((root (%pg-jsonb-parse doc "jsonb_to_recordset")))
+        (%pg-json-populate-recordset-rows-from-node
+         nil root nil col-specs t "jsonb_to_recordset" resolve-type))))
+
+(defun %pg-jsonb-each-rows (doc &optional text-p)
+  "Return list of #(key value) row vectors for PG jsonb_each / jsonb_each_text."
+  (if (sql-null-p doc)
+      nil
+      (let ((root (%pg-jsonb-parse doc (if text-p "jsonb_each_text" "jsonb_each"))))
+        (%pg-json-each-rows-from-node root nil text-p t))))
+
+(defun %pg-jsonb-array-elements-rows (doc &optional text-p)
+  "Return list of #(value) row vectors for PG jsonb_array_elements / jsonb_array_elements_text."
+  (if (sql-null-p doc)
+      nil
+      (let ((root (%pg-jsonb-parse doc (if text-p "jsonb_array_elements_text" "jsonb_array_elements"))))
+        (%pg-json-array-elements-rows-from-node
+         root nil text-p t (if text-p "jsonb_array_elements_text" "jsonb_array_elements")))))
+
+(defun %pg-jsonb-object-keys-rows (doc)
+  "Return list of #(key) row vectors for PG jsonb_object_keys."
+  (if (sql-null-p doc)
+      nil
+      (let ((root (%pg-jsonb-parse doc "jsonb_object_keys")))
+        (%pg-json-object-keys-rows-from-node root "jsonb_object_keys"))))
 
 ;;; --- Public dispatcher for Wave 3 wiring -----------------------------------
 
