@@ -368,6 +368,102 @@ class TestS72PgWire(unittest.TestCase):
         finally:
             c.close()
 
+    def test_astra_p1_multi_fk_snapshot_and_no_action_deferral(self) -> None:
+        c = self._client()
+        try:
+            # P1 #1: SET DEFAULT before composite DELETE CASCADE on original row (1, 1)
+            # must NOT lose the cascade when (0, 1) already exists in parent.
+            _, _, err = _q(c, "CREATE TEMP TABLE p1 (id INT PRIMARY KEY, b INT, UNIQUE (id, b))")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO p1 VALUES (0, 1), (1, 1)")
+            self.assertIsNone(err)
+            _, _, err = _q(
+                c,
+                "CREATE TEMP TABLE c1 ("
+                "a INT DEFAULT 0 REFERENCES p1(id) ON DELETE SET DEFAULT, "
+                "b INT, "
+                "FOREIGN KEY (a, b) REFERENCES p1(id, b) ON DELETE CASCADE)",
+            )
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO c1 VALUES (1, 1)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "DELETE FROM p1 WHERE id = 1")
+            self.assertIsNone(err)
+            _, rows, err = _q(c, "SELECT a, b FROM c1")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [])
+
+            # P1 #2a: NO ACTION declared before ON DELETE CASCADE must succeed when
+            # the cascade removes the referencing child row.
+            _, _, err = _q(c, "CREATE TEMP TABLE p2 (id INT PRIMARY KEY)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO p2 VALUES (1), (2), (3), (4)")
+            self.assertIsNone(err)
+            _, _, err = _q(
+                c,
+                "CREATE TEMP TABLE c_na_cas ("
+                "a INT REFERENCES p2(id) ON DELETE NO ACTION, "
+                "b INT REFERENCES p2(id) ON DELETE CASCADE)",
+            )
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO c_na_cas VALUES (1, 1)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "DELETE FROM p2 WHERE id = 1")
+            self.assertIsNone(err)
+            _, rows, err = _q(c, "SELECT a, b FROM c_na_cas")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [])
+
+            # P1 #2b: NO ACTION + SET NULL must still fail 23503 and roll back.
+            _, _, err = _q(
+                c,
+                "CREATE TEMP TABLE c_na_sn ("
+                "a INT REFERENCES p2(id) ON DELETE NO ACTION, "
+                "b INT REFERENCES p2(id) ON DELETE SET NULL)",
+            )
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO c_na_sn VALUES (2, 2)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "DELETE FROM p2 WHERE id = 2")
+            self.assertEqual(err, "23503")
+            _, rows, err = _q(c, "SELECT a, b FROM c_na_sn")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["2", "2"]])
+
+            # P1 #2c: RESTRICT declared before CASCADE must fail 23503 immediately.
+            _, _, err = _q(
+                c,
+                "CREATE TEMP TABLE c_res_cas ("
+                "a INT REFERENCES p2(id) ON DELETE RESTRICT, "
+                "b INT REFERENCES p2(id) ON DELETE CASCADE)",
+            )
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO c_res_cas VALUES (3, 3)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "DELETE FROM p2 WHERE id = 3")
+            self.assertEqual(err, "23503")
+            _, rows, err = _q(c, "SELECT a, b FROM c_res_cas")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["3", "3"]])
+
+            # P1 #2d: CASCADE declared before RESTRICT must still fail 23503 immediately.
+            _, _, err = _q(
+                c,
+                "CREATE TEMP TABLE c_cas_res ("
+                "a INT REFERENCES p2(id) ON DELETE CASCADE, "
+                "b INT REFERENCES p2(id) ON DELETE RESTRICT)",
+            )
+            self.assertIsNone(err)
+            _, _, err = _q(c, "INSERT INTO c_cas_res VALUES (4, 4)")
+            self.assertIsNone(err)
+            _, _, err = _q(c, "DELETE FROM p2 WHERE id = 4")
+            self.assertEqual(err, "23503")
+            _, rows, err = _q(c, "SELECT a, b FROM c_cas_res")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["4", "4"]])
+        finally:
+            c.close()
+
 
 if __name__ == "__main__":
     unittest.main()
