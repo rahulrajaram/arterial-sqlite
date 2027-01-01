@@ -31,7 +31,8 @@
   (strict nil)                               ; STRICT table option
   (without-rowid nil)                        ; WITHOUT ROWID table option
   (foreign-keys nil)                         ; composite table-level FKs: ((child-col-names fk-def) ...)
-  (max-rowid 0))                             ; high-water implicit rowid for non-PK tables
+  (max-rowid 0)                              ; high-water implicit rowid for non-PK tables
+  (serial-seqs nil))                         ; PG SERIAL/BIGSERIAL/SMALLSERIAL counters: ((colidx . last-val) ...)
 (defstruct asql-index name table columns unique entries ; entries: (key-values . rowid) mirror
   (predicate nil) (predicate-text nil)
   (seq 0)                                    ; creation order (PRAGMA index_list ordering)
@@ -1616,6 +1617,94 @@ alist of (EXPRESSION . OUTPUT-NAME)."
           (mapcar (lambda (r) (returning-eval plan alias cnames r db params))
                   rows)))
 
+(defun %validate-returning-expr-subqueries (expr frames db)
+  "Validate embedded subqueries inside RETURNING expression EXPR via PREPARE-QUERY
+so nonexistent tables/columns signal 42P01/42703 even when 0 rows are affected."
+  (when (and expr (fboundp 'prepare-query))
+    (cond
+      ((asql.sql::in-expr-p expr)
+       (%validate-returning-expr-subqueries (asql.sql::in-expr-arg expr) frames db)
+       (dolist (it (asql.sql::in-expr-items expr))
+         (%validate-returning-expr-subqueries it frames db))
+       (let ((q (asql.sql::in-expr-query expr)))
+         (when q (prepare-query q db nil frames))))
+      ((asql.sql::exists-expr-p expr)
+       (prepare-query (asql.sql::exists-expr-query expr) db nil frames))
+      ((asql.sql::subquery-expr-p expr)
+       (prepare-query (asql.sql::subquery-expr-query expr) db nil frames))
+      ((asql.sql::quantified-expr-p expr)
+       (%validate-returning-expr-subqueries (asql.sql::quantified-expr-left expr) frames db)
+       (prepare-query (asql.sql::quantified-expr-query expr) db nil frames))
+      ((asql.sql::expr-node-p expr)
+       (dolist (sub (asql.sql::expr-subexprs expr))
+         (%validate-returning-expr-subqueries sub frames db))))))
+
+(defun validate-returning-subqueries (items alias cnames db &optional extra-groups)
+  "In PostgreSQL mode, validate all subqueries in RETURNING ITEMS against DB
+even when the DML statement affects 0 rows."
+  (when (and (postgres-dialect-p) items db)
+    (let ((frames (list (cons (cons alias cnames) extra-groups))))
+      (dolist (it items)
+        (%validate-returning-expr-subqueries (select-item-expr it) frames db)))))
+
+(defun %pg-serial-col-p (col)
+  "T when COL is a PostgreSQL SERIAL/BIGSERIAL/SMALLSERIAL pseudo-type column."
+  (and (postgres-dialect-p)
+       (colinfo-type-given col)
+       (let ((ty (colinfo-type col)))
+         (and (stringp ty)
+              (member (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) ty))
+                      '("serial" "bigserial" "smallserial" "serial2" "serial4" "serial8")
+                      :test #'string=)
+              t))))
+
+(defun %pg-next-serial-val (tbl colidx)
+  "Advance and return the next sequence value for PG SERIAL column COLIDX of TBL."
+  (let ((cell (assoc colidx (asql-table-serial-seqs tbl))))
+    (if cell
+        (incf (cdr cell))
+        (progn
+          (push (cons colidx 1) (asql-table-serial-seqs tbl))
+          1))))
+
+(defun %eval-col-default (tbl colidx db params)
+  "Evaluate the DEFAULT value for column COLIDX of TBL: explicit DEFAULT expr,
+or next PG SERIAL sequence value, or SQL NULL."
+  (let* ((col (aref (asql-table-columns tbl) colidx))
+         (d (colinfo-default col)))
+    (cond
+      (d (eval-expr d (make-ectx :frame (make-rowframe :groups nil)
+                                 :db db :params params)))
+      ((%pg-serial-col-p col) (%pg-next-serial-val tbl colidx))
+      (t +sql-null+))))
+
+(defun %make-insert-default-row (tbl db params &optional explicit-idxs explicit-exprs)
+  "Build a proposed row vector for TBL with DEFAULT expressions evaluated.
+In PG mode, SERIAL columns advance their sequence unless EXPLICIT-IDXS supplies
+a non-:DEFAULT expression for that column (or EXPLICIT-EXPRS is :EXPLICIT)."
+  (let* ((cols (asql-table-columns tbl))
+         (n (length cols))
+         (row (make-array n :initial-element +sql-null+))
+         (ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
+    (dotimes (i n row)
+      (let* ((c (aref cols i))
+             (d (colinfo-default c)))
+        (cond
+          (d (setf (aref row i) (eval-expr d ec)))
+          ((%pg-serial-col-p c)
+           (let ((skip nil))
+             (when explicit-idxs
+               (if (eq explicit-exprs :explicit)
+                   (when (member i explicit-idxs) (setq skip t))
+                   (do ((is explicit-idxs (cdr is))
+                        (es explicit-exprs (cdr es)))
+                       ((or (null is) (null es)))
+                     (when (and (= (car is) i) (not (eq (car es) :default)))
+                       (setq skip t)
+                       (return)))))
+             (unless skip
+               (setf (aref row i) (%pg-next-serial-val tbl i))))))))))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; INSERT
 ;;;; ---------------------------------------------------------------------------
@@ -1740,7 +1829,7 @@ installs a fresh column vector, so entries invalidate automatically.")
         (setf (aref affs i) (sql-type-affinity (colinfo-type c)))
         (when (colinfo-not-null c) (setq any-nn t))
         (when (colinfo-checks c) (setq has-chk t))
-        (when (or (colinfo-default c) (colinfo-generated-expr c)) (setq has-dg t))))
+        (when (or (colinfo-default c) (colinfo-generated-expr c) (%pg-serial-col-p c)) (setq has-dg t))))
     (let ((meta (vector affs any-nn has-chk has-dg)))
       (when (>= (hash-table-count *table-col-meta-cache*) 4096)
         (clrhash *table-col-meta-cache*))
@@ -1754,10 +1843,15 @@ installs a fresh column vector, so entries invalidate automatically.")
 (defun insert-candidate-rows (db stmt tbl idxs params)
   "Evaluate the VALUES / SELECT / DEFAULT VALUES source of STMT into the list of
 proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritten)."
+  (when (stmt-insert-returning stmt)
+    (validate-returning-subqueries (stmt-insert-returning stmt)
+                                   (stmt-insert-table stmt)
+                                   (table-col-name-vec tbl)
+                                   db))
   (let ((rows nil))
     (cond
       ((stmt-insert-default-values stmt)
-       (let ((row (make-default-row tbl db params)))
+       (let ((row (%make-insert-default-row tbl db params)))
          (compute-generated-columns tbl row db params)
          (return-from insert-candidate-rows (list row))))
       ((stmt-insert-rows stmt)
@@ -1804,15 +1898,23 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                (error 'sql-runtime-error :code "42601"
                       :message (format nil "INSERT has ~D values for ~D columns"
                                        (length rexprs) (length idxs))))
-             (let ((vals (eval-row-values rexprs ec))
-                   (row (if has-def-gen
-                            (make-default-row tbl db params)
-                            (make-array (length (asql-table-columns tbl))
-                                        :initial-element +sql-null+))))
+             (let* ((has-default-kw (some (lambda (x) (eq x :default)) rexprs))
+                    (vals (if has-default-kw
+                              (mapcar (lambda (e)
+                                        (if (eq e :default)
+                                            :default
+                                            (eval-expr e ec)))
+                                      rexprs)
+                              (eval-row-values rexprs ec)))
+                    (row (if has-def-gen
+                             (%make-insert-default-row tbl db params idxs rexprs)
+                             (make-array (length (asql-table-columns tbl))
+                                         :initial-element +sql-null+))))
                (do ((is idxs (cdr is))
                     (vs vals (cdr vs)))
                    ((null is))
-                 (setf (aref row (car is)) (car vs)))
+                 (unless (eq (car vs) :default)
+                   (setf (aref row (car is)) (car vs))))
                (when has-def-gen
                  (compute-generated-columns tbl row db params))
                (push row rows))))))
@@ -1828,7 +1930,7 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
              (error 'sql-runtime-error :code "42601"
                     :message (format nil "INSERT has ~D values for ~D columns"
                                      (length r) (length idxs))))
-           (let ((row (make-default-row tbl db params)))
+           (let ((row (%make-insert-default-row tbl db params idxs :explicit)))
              (do ((is idxs (cdr is))
                   (i 0 (1+ i)))
                  ((null is))
@@ -2018,7 +2120,10 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
                (tkey (asql-table-name tbl))
                (setcols (set-column-names tbl eff-sets)))
           (dolist (s eff-sets)
-            (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
+            (setf (aref nr (car s))
+                  (if (eq (cdr s) :default)
+                      (%eval-col-default tbl (car s) db params)
+                      (eval-expr (cdr s) ec))))
           (compute-generated-columns tbl nr db params)
           (signal-violation (row-violation tbl nr others db params))
           (unless (eq (fire-trigger-phase db tkey :before :update setcols params
@@ -2271,6 +2376,8 @@ Callable from EXEC-INSERT when target is a view."
            (allgroups (when fsrc (append groups fgroups)))
            (ret-rows nil)
            (snap (snapshot-trigger-state db)))
+      (when returning
+        (validate-returning-subqueries returning alias cnamev db fgroups))
       (handler-case
           (dolist (r vrows)
             (let ((match nil))
@@ -2288,7 +2395,10 @@ Callable from EXEC-INSERT when target is a view."
               (when match
                 (let ((nr (vec-copy r)))
                   (dolist (s resolved)
-                    (setf (aref nr (car s)) (eval-expr (cdr s) match)))
+                    (setf (aref nr (car s))
+                          (if (eq (cdr s) :default)
+                              +sql-null+
+                              (eval-expr (cdr s) match))))
                   (when (funcall 'exec-instead-of-triggers
                                  db vname :update params r nr setcols)
                     (when rplan
@@ -2321,6 +2431,8 @@ Callable from EXEC-INSERT when target is a view."
            (rplan (when returning (returning-plan returning alias cnamev)))
            (ret-rows nil)
            (snap (snapshot-trigger-state db)))
+      (when returning
+        (validate-returning-subqueries returning alias cnamev db))
       (handler-case
           (dolist (r vrows)
             (let* ((frame (row->frame groups r))
@@ -2852,6 +2964,8 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
                (new-rows nil)
                (changed nil)
                (count 0))
+          (when (and returning (null from))
+            (validate-returning-subqueries returning alias cnamev db))
           (when (trigger-fire-enabled-p db (asql-table-name tbl) :update
                                         (set-column-names tbl resolved))
             (return-from exec-update (exec-update-triggered db stmt params)))
@@ -2863,6 +2977,8 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
                    (fgroups (rsource-groups src))
                    (frows (rsource-rows src))
                    (allgroups (append groups fgroups)))
+              (when returning
+                (validate-returning-subqueries returning alias cnamev db fgroups))
               (dolist (r (asql-table-rows tbl))
                 (let ((match nil))
                   (dolist (fr frows)
@@ -2874,7 +2990,10 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
                   (if match
                       (let ((nr (vec-copy r)))
                         (dolist (s resolved)
-                          (setf (aref nr (car s)) (eval-expr (cdr s) match)))
+                          (setf (aref nr (car s))
+                                (if (eq (cdr s) :default)
+                                    (%eval-col-default tbl (car s) db params)
+                                    (eval-expr (cdr s) match))))
                         (compute-generated-columns tbl nr db params)
                         (incf count)
                         (push nr changed)
@@ -2886,7 +3005,10 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
                 (if (or (null where) (sql-truthy-p (eval-expr where ec)))
                     (let ((nr (vec-copy r)))
                       (dolist (s resolved)
-                        (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
+                        (setf (aref nr (car s))
+                              (if (eq (cdr s) :default)
+                                  (%eval-col-default tbl (car s) db params)
+                                  (eval-expr (cdr s) ec))))
                       (compute-generated-columns tbl nr db params)
                       (incf count)
                       (push nr changed)
@@ -3175,6 +3297,8 @@ quoted aliases like AS \"T\" stay distinct from unquoted t."
              (new-rows nil)
              (gone nil)
              (count 0))
+        (when returning
+          (validate-returning-subqueries returning alias cnamev db))
         (when (trigger-fire-enabled-p db (asql-table-name tbl) :delete)
           (return-from exec-delete (exec-delete-triggered db stmt params)))
         (dolist (r (asql-table-rows tbl))
