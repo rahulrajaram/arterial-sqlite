@@ -2190,7 +2190,7 @@ whose value is exactly m/100 for integer |m| <= 9e13; NIL otherwise."
                      (when (fused-agg-slot-dec-ok st)
                        (if (and (floatp nv) (zerop nv))
                            nil
-                           (multiple-value-bind (mn sn) (%pg-number-decimal-parts-inline nv)
+                           (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast nv)
                              (if mn
                                  (multiple-value-bind (nm ns)
                                      (%pg-dec-add-fast (fused-agg-slot-dec-m st)
@@ -2728,7 +2728,7 @@ Otherwise returns (values :flat flat-ci gi ci). Returns NIL values if missing/am
                         (setf (fgbc-slot-dec-ok st) nil))))
                    (when (and (fgbc-slot-dec-ok st)
                               (not (and (floatp n) (zerop n))))
-                     (multiple-value-bind (mn sn) (%pg-number-decimal-parts-inline n)
+                     (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast n)
                        (if mn
                            (multiple-value-bind (nm ns)
                                (%pg-dec-add-fast (fgbc-slot-dec-m st)
