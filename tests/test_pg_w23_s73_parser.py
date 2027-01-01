@@ -423,6 +423,8 @@ class TestPgW23S73ParserDdl(unittest.TestCase):
                 "DROP TABLE s73_uniq_def RESTRICT",
                 "CREATE TABLE s73_uniq_tbl (i int, UNIQUE (i) DEFERRABLE INITIALLY IMMEDIATE)",
                 "DROP TABLE s73_uniq_tbl CASCADE",
+                "CREATE TABLE s73_pknn (id int PRIMARY KEY NOT NULL, x int UNIQUE NOT NULL)",
+                "DROP TABLE s73_pknn",
             ]
         )
         # INITIALLY DEFERRED on UNIQUE must refuse with 0A000 (not silent immediate).
