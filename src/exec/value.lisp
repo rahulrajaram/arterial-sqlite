@@ -437,15 +437,31 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
                (* (sql-to-float x) (sql-to-float y))))
           ((eq op :div)
            (if (and (integerp x) (integerp y))
-               (if (zerop y) +sql-null+ (sql-int64-or-real (truncate x y)))
+               (if (zerop y)
+                   (if (postgres-dialect-p)
+                       (error 'sql-runtime-error :code "22012" :message "division by zero")
+                       +sql-null+)
+                   (sql-int64-or-real (truncate x y)))
                (let ((fy (sql-to-float y)))
-                 (if (= fy 0.0d0) +sql-null+ (/ (sql-to-float x) fy)))))
+                 (if (= fy 0.0d0)
+                     (if (postgres-dialect-p)
+                         (error 'sql-runtime-error :code "22012" :message "division by zero")
+                         +sql-null+)
+                     (/ (sql-to-float x) fy)))))
           ((eq op :mod)
            (if (and (integerp x) (integerp y))
-               (if (zerop y) +sql-null+ (sql-int64-or-real (rem x y)))
+               (if (zerop y)
+                   (if (postgres-dialect-p)
+                       (error 'sql-runtime-error :code "22012" :message "division by zero")
+                       +sql-null+)
+                   (sql-int64-or-real (rem x y)))
                (let ((ix (sql-to-integer x))
                      (iy (sql-to-integer y)))
-                 (if (zerop iy) +sql-null+ (float (rem ix iy) 1.0d0)))))
+                 (if (zerop iy)
+                     (if (postgres-dialect-p)
+                         (error 'sql-runtime-error :code "22012" :message "division by zero")
+                         +sql-null+)
+                     (float (rem ix iy) 1.0d0)))))
           (t (error 'sql-runtime-error
                     :message (format nil "unknown arithmetic operator ~S" op)))))))
 
@@ -472,10 +488,14 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
     (= ca cb)))
 
 (defun sql-like-match-p (text pattern esc)
-  "Case-insensitive (ASCII) LIKE matcher. ESC is NIL or a character."
+  "LIKE matcher: case-sensitive in PG mode, ASCII case-insensitive in SQLite mode.
+ESC is NIL or a character."
   (let ((slen (length text))
-        (plen (length pattern)))
-    (labels ((rec (si pj)
+        (plen (length pattern))
+        (cs (postgres-dialect-p)))
+    (labels ((ch-eq (a b)
+               (if cs (char= a b) (sql-char-ci-equal a b)))
+             (rec (si pj)
                (cond
                  ((>= pj plen) (>= si slen))
                  (t (let ((pc (char pattern pj)))
@@ -483,16 +503,16 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
                         ((and esc (char= pc esc))
                          (if (>= (1+ pj) plen)
                              (and (< si slen)
-                                  (sql-char-ci-equal (char text si) pc)
+                                  (ch-eq (char text si) pc)
                                   (rec (1+ si) (1+ pj)))
                              (and (< si slen)
-                                  (sql-char-ci-equal (char text si) (char pattern (1+ pj)))
+                                  (ch-eq (char text si) (char pattern (1+ pj)))
                                   (rec (1+ si) (+ pj 2)))))
                         ((char= pc #\%) (or (rec si (1+ pj))
                                             (and (< si slen) (rec (1+ si) pj))))
                         ((char= pc #\_) (and (< si slen) (rec (1+ si) (1+ pj))))
                         (t (and (< si slen)
-                                (sql-char-ci-equal (char text si) pc)
+                                (ch-eq (char text si) pc)
                                 (rec (1+ si) (1+ pj))))))))))
       (rec 0 0))))
 
@@ -569,13 +589,140 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
 ;;;; CAST
 ;;;; ---------------------------------------------------------------------------
 
+(defun pg-trim-ws (s)
+  "Return copy of S with leading and trailing SQL whitespace removed."
+  (let ((start 0)
+        (end (length s)))
+    (do () ((or (>= start end) (not (sql-ws-p (char s start)))))
+      (incf start))
+    (do () ((or (<= end start) (not (sql-ws-p (char s (1- end))))))
+      (decf end))
+    (if (and (= start 0) (= end (length s)))
+        s
+        (subseq s start end))))
+
+(defun pg-parse-integer (s)
+  "Strict PostgreSQL integer parser. Raises sql-runtime-error 22P02 on invalid syntax."
+  (let* ((trimmed (pg-trim-ws s))
+         (n (length trimmed))
+         (i 0)
+         (digits 0))
+    (when (= n 0)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "invalid input syntax for type integer: \"~A\"" s)))
+    (when (or (char= (char trimmed i) #\-) (char= (char trimmed i) #\+))
+      (incf i))
+    (do () ((or (>= i n) (not (digit-char-p (char trimmed i)))))
+      (incf i)
+      (incf digits))
+    (when (or (= digits 0) (/= i n))
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "invalid input syntax for type integer: \"~A\"" s)))
+    (let ((val (handler-case (parse-integer trimmed)
+                 (error ()
+                   (error 'sql-runtime-error :code "22P02"
+                          :message (format nil "invalid input syntax for type integer: \"~A\"" s))))))
+      (sql-clamp-int64 val))))
+
+(defun pg-parse-float (s)
+  "Strict PostgreSQL float/numeric parser. Raises sql-runtime-error 22P02 on invalid syntax."
+  (let* ((trimmed (pg-trim-ws s))
+         (n (length trimmed))
+         (i 0)
+         (digits 0))
+    (when (= n 0)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "invalid input syntax for type double precision: \"~A\"" s)))
+    (when (or (char= (char trimmed i) #\-) (char= (char trimmed i) #\+))
+      (incf i))
+    (do () ((or (>= i n) (not (digit-char-p (char trimmed i)))))
+      (incf i)
+      (incf digits))
+    (when (and (< i n) (char= (char trimmed i) #\.))
+      (incf i)
+      (do () ((or (>= i n) (not (digit-char-p (char trimmed i)))))
+        (incf i)
+        (incf digits)))
+    (when (= digits 0)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "invalid input syntax for type double precision: \"~A\"" s)))
+    (when (and (< i n) (let ((c (char trimmed i))) (or (char= c #\e) (char= c #\E))))
+      (incf i)
+      (when (and (< i n) (or (char= (char trimmed i) #\+) (char= (char trimmed i) #\-)))
+        (incf i))
+      (let ((edigits 0))
+        (do () ((or (>= i n) (not (digit-char-p (char trimmed i)))))
+          (incf i)
+          (incf edigits))
+        (when (= edigits 0)
+          (error 'sql-runtime-error :code "22P02"
+                 :message (format nil "invalid input syntax for type double precision: \"~A\"" s)))))
+    (when (/= i n)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "invalid input syntax for type double precision: \"~A\"" s)))
+    (let ((*read-default-float-format* 'double-float))
+      (handler-case (float (read-from-string trimmed) 1.0d0)
+        (error ()
+          (error 'sql-runtime-error :code "22P02"
+                 :message (format nil "invalid input syntax for type double precision: \"~A\"" s)))))))
+
+(defun pg-parse-boolean (s)
+  "Strict PostgreSQL boolean parser. Returns 1 or 0, or raises sql-runtime-error 22P02."
+  (let ((low (string-downcase (pg-trim-ws s))))
+    (cond ((or (string= low "true") (string= low "t") (string= low "1")
+               (string= low "yes") (string= low "on"))
+           1)
+          ((or (string= low "false") (string= low "f") (string= low "0")
+               (string= low "no") (string= low "off"))
+           0)
+          (t (error 'sql-runtime-error :code "22P02"
+                    :message (format nil "invalid input syntax for type boolean: \"~A\"" s))))))
+
+(defun sql-cast-pg (v type)
+  "PostgreSQL strict CAST semantics (assumes V is non-NULL)."
+  (let ((ty (string-upcase (pg-trim-ws type))))
+    (cond ((member ty '("INTEGER" "INT" "INT2" "INT4" "INT8"
+                        "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
+                   :test #'string=)
+           (cond ((integerp v) (sql-clamp-int64 v))
+                 ((floatp v) (sql-to-integer v))
+                 ((stringp v) (pg-parse-integer v))
+                 ((sql-blob-p v) (pg-parse-integer (utf8-to-string v)))
+                 (t (error 'sql-runtime-error :code "22P02"
+                           :message (format nil "invalid input syntax for type ~A: \"~A\"" ty v)))))
+          ((member ty '("REAL" "FLOAT" "FLOAT4" "FLOAT8"
+                        "DOUBLE PRECISION" "NUMERIC" "DECIMAL")
+                   :test #'string=)
+           (cond ((floatp v) v)
+                 ((integerp v) (float v 1.0d0))
+                 ((stringp v) (pg-parse-float v))
+                 ((sql-blob-p v) (pg-parse-float (utf8-to-string v)))
+                 (t (error 'sql-runtime-error :code "22P02"
+                           :message (format nil "invalid input syntax for type ~A: \"~A\"" ty v)))))
+          ((member ty '("BOOL" "BOOLEAN") :test #'string=)
+           (cond ((integerp v) (if (zerop v) 0 1))
+                 ((floatp v) (if (= v 0.0d0) 0 1))
+                 ((stringp v) (pg-parse-boolean v))
+                 (t (error 'sql-runtime-error :code "22P02"
+                           :message (format nil "invalid input syntax for type boolean: \"~A\"" v)))))
+          ((member ty '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER"
+                        "TIMESTAMPTZ" "TIMESTAMP" "DATE" "TIME")
+                   :test #'string=)
+           (sql-to-text v))
+          ((member ty '("BLOB" "BYTEA") :test #'string=)
+           (if (sql-blob-p v) v (string-to-utf8 (sql-to-text v))))
+          (t (error 'sql-unsupported-error
+                    :message (format nil "CAST to ~A is not supported" type))))))
+
 (defun sql-cast (v type)
   (if (sql-null-p v)
       +sql-null+
-      (cond ((string= type "INTEGER") (sql-to-integer v))
-            ((string= type "REAL") (sql-to-float v))
-            ((string= type "TEXT") (sql-to-text v))
-            ((string= type "BLOB")
-             (if (sql-blob-p v) v (string-to-utf8 (sql-to-text v))))
-            (t (error 'sql-unsupported-error
-                      :message (format nil "CAST to ~A is not supported" type))))))
+      (if (postgres-dialect-p)
+          (sql-cast-pg v type)
+          (cond ((string= type "INTEGER") (sql-to-integer v))
+                ((string= type "REAL") (sql-to-float v))
+                ((string= type "TEXT") (sql-to-text v))
+                ((string= type "BLOB")
+                 (if (sql-blob-p v) v (string-to-utf8 (sql-to-text v))))
+                (t (error 'sql-unsupported-error
+                          :message (format nil "CAST to ~A is not supported" type)))))))
