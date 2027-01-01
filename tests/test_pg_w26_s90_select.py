@@ -371,6 +371,105 @@ class TestW26S90Select(unittest.TestCase):
         self._assert_matches_pg("SELECT j1.x FROM j1 JOIN j3 ON (j1.a = j3.x)")
         self._assert_matches_pg("SELECT j1.a FROM j1 WHERE j1.no_such_col = 1")
         self._assert_matches_pg("SELECT j1.a FROM j1 JOIN j3 ON (j1.a = j3.x)")
+        # Astra P1 #5: ORDER BY, aggregate arg, FILTER, window PARTITION/ORDER,
+        # HAVING, and GROUP BY on empty inputs must report 42703 while output aliases stay valid.
+        self._assert_matches_pg("SELECT j1.a FROM j1 ORDER BY j1.bad_col")
+        self._assert_matches_pg("SELECT a AS alias_a FROM j1 ORDER BY alias_a")
+        self._assert_matches_pg("SELECT count(bad_col) FROM j1")
+        self._assert_matches_pg("SELECT count(*) FILTER (WHERE bad_col = 1) FROM j1")
+        self._assert_matches_pg("SELECT row_number() OVER (PARTITION BY bad_col) FROM j1")
+        self._assert_matches_pg("SELECT row_number() OVER (ORDER BY bad_col) FROM j1")
+        self._assert_matches_pg("SELECT count(*) FROM j1 HAVING bad_col > 0")
+        self._assert_matches_pg("SELECT count(*) FROM j1 GROUP BY bad_col")
+        self._assert_matches_pg("SELECT count(bad_col) FROM j1 GROUP BY a")
+
+    def test_astra_p1_recursive_cte_and_using_refinements(self) -> None:
+        # Astra P1 #1: aggregate check is direct query-level self-ref only.
+        self._assert_matches_pg(
+            "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL "
+            "SELECT count(*)::int FROM (SELECT * FROM x WHERE n < 0) s HAVING count(*) > 0) "
+            "SELECT * FROM x"
+        )
+        self._assert_matches_pg(
+            "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL "
+            "SELECT s.c FROM (SELECT count(*) AS c FROM x) s) SELECT * FROM x"
+        )
+        # Astra P1 #3: nested WITH RECURSIVE simultaneous sibling scoping.
+        self._assert_matches_pg(
+            "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL "
+            "(WITH RECURSIVE a(n) AS (SELECT * FROM x), x(n) AS (SELECT 2) SELECT * FROM x)) "
+            "SELECT * FROM x LIMIT 4",
+            unordered=True,
+        )
+        self._assert_matches_pg(
+            "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL "
+            "SELECT n+1 FROM (WITH RECURSIVE a(n) AS (SELECT n FROM x), x(n) AS (SELECT 1) SELECT n FROM x) s "
+            "WHERE s.n < 0) SELECT * FROM x"
+        )
+        # Astra P1 #4: uncoerced USING side stays valid; coerced or nullable side reports 42803.
+        assert self.pg_client is not None and self.art_pg is not None
+        for ddl in (
+            "CREATE TEMP TABLE u_big (k bigint, v integer)",
+            "CREATE TEMP TABLE u_int (k integer, v integer)",
+            "CREATE TEMP TABLE u_num (k numeric, v integer)",
+        ):
+            self.assertIsNone(self.pg_client.simple_query(ddl)["sqlstate"])
+            self.assertIsNone(self.art_pg.simple_query(ddl)["sqlstate"])
+        self._assert_matches_pg("SELECT u_big.k FROM u_big JOIN u_int USING (k) GROUP BY k")
+        self._assert_matches_pg("SELECT u_int.k FROM u_big JOIN u_int USING (k) GROUP BY k")
+        self._assert_matches_pg("SELECT u_big.k FROM u_big LEFT JOIN u_int USING (k) GROUP BY k")
+        self._assert_matches_pg("SELECT u_int.k FROM u_int LEFT JOIN u_big USING (k) GROUP BY k")
+        self._assert_matches_pg("SELECT u_big.k FROM u_big RIGHT JOIN u_int USING (k) GROUP BY k")
+        self._assert_matches_pg("SELECT u_num.k FROM u_big JOIN u_num USING (k) GROUP BY k")
+        self._assert_matches_pg("SELECT u_big.k FROM u_big JOIN u_num USING (k) GROUP BY k")
+        # Astra P1 #2: verify :except-all (both sides) and :intersect-all (both sides)
+        # directly in %validate-recursive-cte-term (parser currently rejects ALL forms with 0A000).
+        lisp_probe = """
+(in-package #:asql.exec)
+(let* ((ref-x (make-stmt-select :columns (list (make-select-item :expr (make-col-expr :name "n")))
+                                :from (make-table-ref :name "x")))
+       (lit-99 (make-stmt-select :columns (list (make-select-item :expr (make-lit-expr :value 99))))))
+  (flet ((expect-42p19 (op left right substr label)
+           (let* ((arm (make-stmt-setop :op op :left left :right right))
+                  (body (make-stmt-setop :op :union-all :left lit-99 :right arm)))
+             (handler-case
+                 (progn (%validate-recursive-cte-term body arm "x")
+                        (error "expected 42P19 for ~A" label))
+               (sql-runtime-error (c)
+                 (unless (and (string= (asql-error-code c) "42P19")
+                              (search substr (asql-error-message c)))
+                   (error "wrong error for ~A: ~A ~A" label (asql-error-code c) (asql-error-message c))))))))
+    (expect-42p19 :except-all ref-x lit-99 "EXCEPT" "except-all-lhs")
+    (expect-42p19 :except-all lit-99 ref-x "EXCEPT" "except-all-rhs")
+    (expect-42p19 :intersect-all ref-x lit-99 "INTERSECT" "intersect-all-lhs")
+    (expect-42p19 :intersect-all lit-99 ref-x "INTERSECT" "intersect-all-rhs"))
+  ;; Verify simultaneous sibling scoping in %cte-stmt-refs for nested WITH RECURSIVE.
+  (let* ((inner-a (make-cte-def :name "a" :recursive t
+                                :query (make-stmt-select :columns (list (make-select-item :expr (make-star-expr)))
+                                                         :from (make-table-ref :name "x"))))
+         (inner-x (make-cte-def :name "x" :recursive t :query lit-99))
+         (nested (make-stmt-with :ctes (list inner-a inner-x)
+                                 :query (make-stmt-select :columns (list (make-select-item :expr (make-star-expr)))
+                                                          :from (make-table-ref :name "a")))))
+    (when (%cte-stmt-refs nested '("x"))
+      (error "expected nested WITH RECURSIVE sibling x to shadow outer x")))
+  (format t "AST_CHECKS_OK~%"))
+"""
+        env = os.environ.copy()
+        env["ASQL_ROOT"] = str(REPO_ROOT)
+        with tempfile.NamedTemporaryFile("w", suffix=".lisp", dir=self.tmpdir.name, delete=False) as tf:
+            tf.write(f'(load "{REPO_ROOT / "load.lisp"}")\n')
+            tf.write(lisp_probe)
+            probe_path = tf.name
+        proc = subprocess.run(
+            [DEFAULT_ARTERIAL, "run", probe_path],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"AST probe failed:\nstdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("AST_CHECKS_OK", proc.stdout)
 
     def test_sqlite_dialect_recursive_cte_smoke(self) -> None:
         assert self.art_sq is not None
