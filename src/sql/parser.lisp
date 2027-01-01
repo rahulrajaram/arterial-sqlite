@@ -795,10 +795,18 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
                                  (when ke2 (kw-entry-not-infix-info ke2)))))
                            entry)))
               (when (and res
-                         (or (postgres-dialect-p)
-                             (let ((cls (car res)))
-                               (and (not (eq cls :ilike))
-                                    (not (eq cls :not-ilike))))))
+                         (let ((cls (car res)))
+                           (cond
+                             ((postgres-dialect-p)
+                              (if (eq cls :operator)
+                                  (let ((idx2 (if (< (1+ idx) *tlen*) (1+ idx) (1- *tlen*))))
+                                    (and (eq (svref *tkinds* idx2) :punct)
+                                         (eq (svref *tvals* idx2) *p-lparen*)))
+                                  t))
+                             (t
+                              (and (not (eq cls :ilike))
+                                   (not (eq cls :not-ilike))
+                                   (not (eq cls :operator)))))))
                 res)))))))
 
 (defun peek-infix ()
@@ -883,6 +891,16 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
       ((eq class :glob) (advance-tok) (parse-like-tail left nil t))
       ((eq class :not-glob) (advance-tok) (expect-kw "glob") (parse-like-tail left t t))
       ((eq class :cast-op) (advance-tok) (make-cast-expr :arg left :type (parse-type-name)))
+      ((and (postgres-dialect-p)
+            (or (eq class :pg-regex)
+                (eq class :pg-regex-ci)
+                (eq class :pg-not-regex)
+                (eq class :pg-not-regex-ci)))
+       (advance-tok)
+       (make-binary-expr :op class :left left :right (parse-expr prec)))
+      ((and (postgres-dialect-p) (eq class :operator))
+       (advance-tok)
+       (parse-pg-operator-tail left prec))
       ((eq class :match)
        (advance-tok)
        (make-match-expr :left left :right (parse-expr prec)))
@@ -894,13 +912,45 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
        (make-collate-expr :arg left :collation (parse-collation-name)))
       (t (syntax-err "unexpected infix operator")))))
 
+(defun parse-pg-operator-tail (left prec)
+  "Parse `([schema.]op) rhs' for PostgreSQL OPERATOR(...) syntax."
+  (expect-punct *p-lparen*)
+  (when (and (name-at-p 0) (punct-at-p 1 *p-dot*))
+    (advance-tok)
+    (advance-tok))
+  (let ((pos *tpos*))
+    (unless (eq (svref *tkinds* pos) :punct)
+      (syntax-err "expected operator symbol in OPERATOR(...)"))
+    (let* ((op-text (svref *tvals* pos))
+           (op (cond
+                 ((string= op-text "~")   :pg-regex)
+                 ((string= op-text "~*")  :pg-regex-ci)
+                 ((string= op-text "!~")  :pg-not-regex)
+                 ((string= op-text "!~*") :pg-not-regex-ci)
+                 (t (lookup-compare-op op-text)))))
+      (unless op
+        (syntax-err "unsupported operator ~S in OPERATOR(...)" op-text))
+      (advance-tok)
+      (expect-punct *p-rparen*)
+      (make-binary-expr :op op :left left :right (parse-expr prec)))))
+
 (defun parse-collation-name ()
   "Parse the collation name after COLLATE; unknown names are refused loudly."
-  (let ((name (string-upcase (parse-name "collation name"))))
-    (unless (member name '("BINARY" "NOCASE" "RTRIM") :test #'string=)
-      (error 'sql-runtime-error :code "42704"
-             :message (format nil "no such collation sequence: ~A" name)))
-    name))
+  (let ((first (parse-name "collation name")))
+    (if (and (postgres-dialect-p) (accept-punct *p-dot*))
+        (let ((name (string-upcase (parse-name "collation name"))))
+          (unless (member name '("DEFAULT" "BINARY" "NOCASE" "RTRIM") :test #'string=)
+            (error 'sql-runtime-error :code "42704"
+                   :message (format nil "no such collation sequence: ~A" name)))
+          (if (string= name "DEFAULT") "BINARY" name))
+        (let ((name (string-upcase first)))
+          (if (and (postgres-dialect-p) (string= name "DEFAULT"))
+              "BINARY"
+              (progn
+                (unless (member name '("BINARY" "NOCASE" "RTRIM") :test #'string=)
+                  (error 'sql-runtime-error :code "42704"
+                         :message (format nil "no such collation sequence: ~A" name)))
+                name))))))
 
 (defun parse-between-tail (left notp min-prec)
   (let ((low (parse-expr min-prec)))
@@ -1121,14 +1171,20 @@ program, exactly like SQLite."
                    ((or (eq k2 :ident) (eq k2 :qident))
                     (let ((second (svref *tvals* p2)))
                       (advance-tok)
-                      (if (punct-at-p 0 *p-dot*)
-                          ;; schema.table.column or schema.table.*
-                          (progn
-                            (advance-tok)
-                            (if (punct-at-p 0 *p-star*)
-                                (progn (advance-tok) (make-star-expr :table second))
-                                (make-col-expr :table second :name (parse-name "column name"))))
-                          (make-col-expr :table name :name second))))
+                      (cond
+                        ((punct-at-p 0 *p-dot*)
+                         ;; schema.table.column or schema.table.*
+                         (advance-tok)
+                         (if (punct-at-p 0 *p-star*)
+                             (progn (advance-tok) (make-star-expr :table second))
+                             (make-col-expr :table second :name (parse-name "column name"))))
+                        ((and (postgres-dialect-p)
+                              (punct-at-p 0 *p-lparen*)
+                              (string= name "pg_catalog"))
+                         ;; pg_catalog.func(...) -> strip pg_catalog. prefix
+                         (parse-func-call second))
+                        (t
+                         (make-col-expr :table name :name second)))))
                    (t (syntax-err "expected a column name after \".\"")))))
               ((and (eq kind :ident) ke
                     (or (eq name *kw-current-date*)

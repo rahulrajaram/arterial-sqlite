@@ -109,7 +109,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
     (do ((code 48 (1+ code))) ((> code 57))
       (setf (svref tbl code) 4))
     (setf (svref tbl 36) 5)
-    (dolist (ch '(#\( #\) #\, #\; #\+ #\* #\% #\& #\~))
+    (dolist (ch '(#\( #\) #\, #\; #\+ #\* #\% #\&))
       (setf (svref tbl (char-code ch)) 6))
     tbl))
 
@@ -146,6 +146,11 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
 (defparameter *infix-arrow2-info* (cons :json-arrow2 80))
 (defparameter *infix-shift-info*  (cons :shift 55))
 (defparameter *infix-cast-info*   (cons :cast-op 98))
+(defparameter *infix-pg-regex-info*        (cons :pg-regex 40))
+(defparameter *infix-pg-regex-ci-info*     (cons :pg-regex-ci 40))
+(defparameter *infix-pg-not-regex-info*    (cons :pg-not-regex 40))
+(defparameter *infix-pg-not-regex-ci-info* (cons :pg-not-regex-ci 40))
+(defparameter *infix-operator-info*        (cons :operator 40))
 
 (defparameter *punct-infix-table*
   (let ((tbl (make-array 128 :initial-element nil)))
@@ -180,6 +185,10 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
 (defparameter *p-arrow*   "->")
 (defparameter *p-arrow2*  "->>")
 (defparameter *p-double-colon* "::")
+(defparameter *p-tilde*           (svref *punct-table* (char-code #\~)))
+(defparameter *p-tilde-star*      "~*")
+(defparameter *p-bang-tilde*      "!~")
+(defparameter *p-bang-tilde-star* "!~*")
 
 ;; Canonical keyword entry shared between lexer and parser for O(1) eq dispatch
 ;; and zero-alloc keyword scanning.
@@ -231,7 +240,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
     "truncate" "grant" "revoke" "merge" "call" "prepare" "execute" "deallocate"
     "copy" "listen" "notify" "bigint" "smallint" "tinyint" "int2" "int4" "int8"
     "bool" "decimal" "character" "clob" "string" "bytea" "unindexed" "using"
-    "binary" "nocase" "rtrim" "ilike"))
+    "binary" "nocase" "rtrim" "ilike" "operator"))
 
 (defparameter *kw-canon-map*
   (let ((map (make-hash-table :test 'equal))
@@ -251,6 +260,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
                      ("collate" . ,*infix-collate-info*)
                      ("notnull" . ,*infix-notnull-info*)
                      ("isnull" . ,*infix-isnull-info*)
+                     ("operator" . ,*infix-operator-info*)
                      ("not" . :not)))
         (not-infix-map `(("in" . ,*not-infix-in-info*)
                          ("like" . ,*not-infix-like-info*)
@@ -815,6 +825,15 @@ Returns TS with LEN/POS/SQL initialized."
                      ((and (= code 62)  (char= c1 #\>)) (setq two *p-rshift* two-inf *infix-shift-info*))
                      ((and (= code 58)  (char= c1 #\:) (postgres-dialect-p))
                       (setq two *p-double-colon* two-inf *infix-cast-info*))
+                     ((and (= code 126) (char= c1 #\*) (postgres-dialect-p))
+                      (setq two *p-tilde-star* two-inf *infix-pg-regex-ci-info*))
+                     ((and (= code 33)  (char= c1 #\~) (postgres-dialect-p))
+                      (if (and (< (+ i 2) n) (char= (char sql (+ i 2)) #\*))
+                          (progn
+                            (incf i 3)
+                            (emit :punct *p-bang-tilde-star* i *infix-pg-not-regex-ci-info*)
+                            (setq two :emitted3))
+                          (setq two *p-bang-tilde* two-inf *infix-pg-not-regex-info*)))
                      ((and (= code 45)  (char= c1 #\>))
                       (if (and (< (+ i 2) n) (char= (char sql (+ i 2)) #\>))
                           (progn
@@ -827,6 +846,9 @@ Returns TS with LEN/POS/SQL initialized."
                  (two
                   (incf i 2)
                   (emit :punct two i two-inf))
+                 ((and (= code 126) (postgres-dialect-p))
+                  (incf i)
+                  (emit :punct *p-tilde* i *infix-pg-regex-info*))
                  ((and (< code 128) (svref ptbl code))
                   (incf i)
                   (emit :punct (svref ptbl code) i (svref pitbl code)))
