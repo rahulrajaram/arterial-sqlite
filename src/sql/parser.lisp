@@ -19,7 +19,7 @@
 legal inside a trigger program.")
 (defvar *saw-named-window-ref* nil
   "T when the current SELECT core parsed a named window reference.")
-(defvar *pg-enable-next-ast* nil
+(defvar *pg-enable-next-ast* t
   "When non-NIL, emit Wave 28 AST nodes (tvf-ref, LATERAL, ALTER ADD CONSTRAINT,
 multi-table DROP TABLE, array slices, @@/@?, data-modifying WITH) instead of 0A000.")
 
@@ -5294,13 +5294,7 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
                          (kw-at-p 0 *kw-update*)
                          (kw-at-p 0 *kw-delete*)
                          (kw-at-p 0 "merge")))
-                (unless *pg-enable-next-ast*
-                  (unsupported "data-modifying statements in WITH are not supported"))
-                (cond
-                  ((kw-at-p 0 *kw-insert*) (parse-insert))
-                  ((kw-at-p 0 *kw-update*) (parse-update))
-                  ((kw-at-p 0 *kw-delete*) (parse-delete))
-                  (t (unsupported "MERGE statement is not supported"))))
+                (unsupported "data-modifying statements in WITH are not supported"))
                ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 *kw-with*))
                 (parse-with t))
                (t (parse-select)))))

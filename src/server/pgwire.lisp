@@ -3405,7 +3405,7 @@ Returns (values NIL NIL NIL) when no explicit typmod is present."
 Returns NIL when no explicit scale is declared."
   (multiple-value-bind (ok _p s) (pg-parse-numeric-precision-scale type-str)
     (declare (ignore _p))
-    (when ok s)))
+    (when (and ok (or (null s) (<= s 1000))) s)))
 
 (defun pg-string-decimal-scale (s)
   "Return explicit fractional digit count of plain decimal string S, or NIL."

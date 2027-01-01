@@ -2128,6 +2128,9 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
 (defun %pg-round-decimal-parts (kind sign sig dec-exp target-scale)
   "Round decimal (KIND SIGN SIG DEC-EXP) half-away-from-zero to TARGET-SCALE fractional digits.
 Returns (VALUES rounded-kind rounded-sign rounded-mag-int target-scale msb-exp)."
+  (when (or (> target-scale 16383) (< target-scale -1000))
+    (error 'sql-runtime-error :code "22003"
+           :message (format nil "NUMERIC scale ~D is out of range" target-scale)))
   (case kind
     ((:nan :pos-inf :neg-inf) (values kind sign 0 target-scale 0))
     (:zero (values :zero 0 0 target-scale 0))
@@ -2911,7 +2914,7 @@ Returns (VALUES rounded-kind rounded-sign rounded-mag-int target-scale msb-exp).
 (defun %pg-avg-interval-canon (months days us cnt)
   "Compute PostgreSQL interval AVG over accumulated (MONTHS DAYS US) and count CNT."
   (multiple-value-bind (qm rm) (truncate months cnt)
-    (let ((tot-days (+ days (/ (* rm 30) cnt))))
+    (let ((tot-days (+ days (* rm 30))))
       (multiple-value-bind (qd rd) (truncate tot-days cnt)
         (let* ((tot-us (+ us (* rd 86400000000)))
                (qu (round tot-us cnt)))
@@ -7414,15 +7417,19 @@ Raises SQLSTATE 22023 on invalid syntax."
      (let ((op (binary-expr-op e)))
        (cond
          ((eq op :and)
-          (let ((le (binary-expr-left e))
-                (re (binary-expr-right e)))
-            (sql-and (%pg-coerce-bool-val (eval-expr le ec) le ec)
-                     (%pg-coerce-bool-val (eval-expr re ec) re ec))))
+          (let* ((le (binary-expr-left e))
+                 (lv (%pg-coerce-bool-val (eval-expr le ec) le ec)))
+            (if (and (integerp lv) (zerop lv))
+                0
+                (let ((re (binary-expr-right e)))
+                  (sql-and lv (%pg-coerce-bool-val (eval-expr re ec) re ec))))))
          ((eq op :or)
-          (let ((le (binary-expr-left e))
-                (re (binary-expr-right e)))
-            (sql-or (%pg-coerce-bool-val (eval-expr le ec) le ec)
-                    (%pg-coerce-bool-val (eval-expr re ec) re ec))))
+          (let* ((le (binary-expr-left e))
+                 (lv (%pg-coerce-bool-val (eval-expr le ec) le ec)))
+            (if (and (integerp lv) (not (zerop lv)))
+                1
+                (let ((re (binary-expr-right e)))
+                  (sql-or lv (%pg-coerce-bool-val (eval-expr re ec) re ec))))))
          ((and (member op '(:eq :ne :lt :le :gt :ge))
                (or (row-expr-p (binary-expr-left e))
                    (row-expr-p (binary-expr-right e))
