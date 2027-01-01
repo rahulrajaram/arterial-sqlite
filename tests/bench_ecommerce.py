@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Scaled multi-table SaaS e-commerce benchmark: arterial-sql (pgwire) vs tuned sqlite3.
+"""Scaled multi-table SaaS e-commerce benchmark: arterial-sql vs PostgreSQL 17 (pgwire).
 
 Reuses the 9-table normalized schema from tests/suites/pg/ecommerce_schema.sql
 and compares arterial-sql (resolved via ARTERIAL_BIN or PATH, speaking pgwire v3
-with ASQL_DIALECT=pg) against Python sqlite3 tuned with:
+with ASQL_DIALECT=pg) against an ephemeral local PostgreSQL instance over TCP
+loopback pgwire with fsync=on and synchronous_commit=on.
+
+Pass --with-sqlite to also include tuned embedded Python sqlite3:
   PRAGMA journal_mode=WAL;
   PRAGMA synchronous=NORMAL;
   PRAGMA mmap_size=268435456;
@@ -47,6 +50,10 @@ import pg_oracle  # noqa: E402
 SEED = 20261231
 BATCH_SIZE = 50
 TX_BASE_ID = 1_000_000
+PG_CONNECT_TIMEOUT_S = 60.0
+PG_START_RETRY_TIMEOUT_S = 30.0
+PG_START_RETRY_INTERVAL_S = 0.1
+PG_STOP_TIMEOUT_S = 15.0
 
 TABLE_NAMES: tuple[str, ...] = (
     "tenants",
@@ -178,6 +185,76 @@ def _resolve_arterial_bin() -> str:
     raise FileNotFoundError(
         "Could not find 'arterial' binary; set ARTERIAL_BIN or add it to PATH."
     )
+
+
+def _resolve_pg_bin(cli_pg_bin: str | None) -> str:
+    candidate = cli_pg_bin or os.environ.get("PG_BIN")
+    if candidate:
+        pg_bin = os.path.realpath(candidate)
+    else:
+        found = shutil.which("postgres") or shutil.which("initdb")
+        if not found:
+            raise FileNotFoundError(
+                "Could not find PostgreSQL binaries; pass --pg-bin, set PG_BIN, or add postgres/initdb to PATH."
+            )
+        pg_bin = os.path.dirname(os.path.realpath(found))
+    for tool in ("initdb", "pg_ctl"):
+        tool_path = os.path.join(pg_bin, tool)
+        if not (os.path.isfile(tool_path) and os.access(tool_path, os.X_OK)):
+            raise FileNotFoundError(f"Required PostgreSQL binary not executable: {tool_path}")
+    return pg_bin
+
+
+def _build_pg_env(cli_pg_lib: str | None) -> dict[str, str]:
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    pg_lib = cli_pg_lib or os.environ.get("PG_LIB")
+    if pg_lib:
+        existing = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{pg_lib}:{existing}" if existing else pg_lib
+    return env
+
+
+def _read_log_tail(path: str, max_bytes: int = 4096) -> str:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes), os.SEEK_SET)
+            return fh.read().decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _connect_pg_with_retry(
+    host: str,
+    port: int,
+    timeout: float = PG_CONNECT_TIMEOUT_S,
+    retry_timeout: float = PG_START_RETRY_TIMEOUT_S,
+) -> pg_oracle.PgWireClient:
+    deadline = time.monotonic() + retry_timeout
+    last_err: Exception | None = None
+    while True:
+        try:
+            return pg_oracle.PgWireClient(
+                host,
+                port,
+                user=pg_oracle.PG_DEFAULT_USER,
+                database=pg_oracle.PG_DEFAULT_DB,
+                timeout=timeout,
+            )
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "57P03" not in msg and "database system is starting up" not in msg.lower():
+                raise
+            last_err = exc
+        except OSError as exc:
+            last_err = exc
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Timed out waiting for PostgreSQL on {host}:{port} after {retry_timeout:.1f}s: {last_err}"
+            ) from last_err
+        time.sleep(PG_START_RETRY_INTERVAL_S)
 
 
 def _probe_arterial_version(arterial_bin: str) -> str:
@@ -615,13 +692,171 @@ def bench_sqlite(
         conn.close()
 
 
-def _exec_pg(client: pg_oracle.PgWireClient, sql: str) -> dict[str, Any]:
+def _exec_pg(
+    client: pg_oracle.PgWireClient,
+    sql: str,
+    label: str = "arterial-sql",
+) -> dict[str, Any]:
     res = client.simple_query(sql)
     if res["sqlstate"] is not None:
         raise RuntimeError(
-            f"arterial-sql error [{res['sqlstate']}] {res.get('error_message')} for SQL: {sql[:120]}"
+            f"{label} error [{res['sqlstate']}] {res.get('error_message')} for SQL: {sql[:120]}"
         )
     return res
+
+
+def _run_pgwire_workloads(
+    client: pg_oracle.PgWireClient,
+    schema_stmts: list[str],
+    seed_stmts: list[str],
+    dims: dict[str, int],
+    iters: int,
+    warmup: int,
+    label: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, int], dict[str, int]]:
+    for stmt in schema_stmts:
+        _exec_pg(client, stmt, label=label)
+    _exec_pg(client, "BEGIN", label=label)
+    for stmt in seed_stmts:
+        _exec_pg(client, stmt, label=label)
+    _exec_pg(client, "COMMIT", label=label)
+
+    seeded_counts = _parse_row_counts(_exec_pg(client, SQL_ROW_COUNTS, label=label)["rows"])
+
+    results: dict[str, dict[str, Any]] = {}
+
+    def _read_sql(sql: str) -> Callable[[int], int]:
+        def _run(_seq: int) -> int:
+            return len(_exec_pg(client, sql, label=label)["rows"])
+        return _run
+
+    def _tx_run(seq: int) -> int:
+        ins_order, ins_items, upd_stock = _build_fulfillment_tx_stmts(seq, dims)
+        _exec_pg(client, "BEGIN", label=label)
+        _exec_pg(client, ins_order, label=label)
+        _exec_pg(client, ins_items, label=label)
+        _exec_pg(client, upd_stock, label=label)
+        _exec_pg(client, "COMMIT", label=label)
+        return 3
+
+    results["revenue_rollup"] = _time_workload(warmup, iters, _read_sql(SQL_REVENUE_ROLLUP))
+    results["customer_ltv_ranking"] = _time_workload(warmup, iters, _read_sql(SQL_CUSTOMER_LTV_RANKING))
+    results["cohort_funnel"] = _time_workload(warmup, iters, _read_sql(SQL_COHORT_FUNNEL))
+    results["unpaid_invoice_reconcile"] = _time_workload(warmup, iters, _read_sql(SQL_UNPAID_INVOICE_RECONCILE))
+    results["double_entry_ledger_check"] = _time_workload(warmup, iters, _read_sql(SQL_DOUBLE_ENTRY_LEDGER_CHECK))
+    results["top_products_per_tenant"] = _time_workload(warmup, iters, _read_sql(SQL_TOP_PRODUCTS_PER_TENANT))
+    results["order_fulfillment_tx"] = _time_workload(warmup, iters, _tx_run)
+    results["point_lookup_tenant_status"] = _time_workload(
+        warmup,
+        iters,
+        lambda seq: len(_exec_pg(client, _build_point_lookup_sql(seq, dims), label=label)["rows"]),
+    )
+
+    final_counts = _parse_row_counts(_exec_pg(client, SQL_ROW_COUNTS, label=label)["rows"])
+    return results, seeded_counts, final_counts
+
+
+def bench_postgres(
+    pg_bin: str,
+    pg_lib: str | None,
+    tmpdir: str,
+    schema_stmts: list[str],
+    seed_stmts: list[str],
+    dims: dict[str, int],
+    iters: int,
+    warmup: int,
+) -> tuple[dict[str, dict[str, Any]], dict[str, int], dict[str, int], str, dict[str, str]]:
+    initdb = os.path.join(pg_bin, "initdb")
+    pg_ctl = os.path.join(pg_bin, "pg_ctl")
+    pgdata = os.path.join(tmpdir, "pgdata")
+    sockdir = os.path.join(tmpdir, "pgsock")
+    logfile = os.path.join(tmpdir, "postgres.log")
+    os.makedirs(sockdir, exist_ok=True)
+    port = pg_oracle._pick_free_port(pg_oracle.PG_DEFAULT_HOST)
+    env = _build_pg_env(pg_lib)
+    started = False
+    client: pg_oracle.PgWireClient | None = None
+    try:
+        init_proc = subprocess.run(
+            [
+                initdb,
+                "-D", pgdata,
+                "-U", pg_oracle.PG_DEFAULT_USER,
+                "--auth=trust",
+                "--encoding=UTF8",
+                "--no-sync",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if init_proc.returncode != 0:
+            raise RuntimeError(
+                f"initdb failed (rc={init_proc.returncode}): {init_proc.stderr.strip() or init_proc.stdout.strip()}"
+            )
+
+        opts = (
+            f"-h {pg_oracle.PG_DEFAULT_HOST} -p {port} -k {sockdir} "
+            "-c ssl=off -c fsync=on -c synchronous_commit=on"
+        )
+        start_proc = subprocess.run(
+            [pg_ctl, "-D", pgdata, "-l", logfile, "-o", opts, "-w", "start"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if start_proc.returncode != 0:
+            log_tail = _read_log_tail(logfile)
+            detail = start_proc.stderr.strip() or start_proc.stdout.strip()
+            if log_tail:
+                detail = f"{detail}\n--- postgres.log ---\n{log_tail}"
+            raise RuntimeError(f"pg_ctl start failed (rc={start_proc.returncode}): {detail}")
+        started = True
+
+        client = _connect_pg_with_retry(pg_oracle.PG_DEFAULT_HOST, port)
+        ver_rows = _exec_pg(client, "SELECT version()", label="postgres")["rows"]
+        pg_version = (ver_rows[0][0] or "unknown") if ver_rows else "unknown"
+        fsync_rows = _exec_pg(client, "SHOW fsync", label="postgres")["rows"]
+        sync_commit_rows = _exec_pg(client, "SHOW synchronous_commit", label="postgres")["rows"]
+        pg_durability = {
+            "fsync": (fsync_rows[0][0] or "unknown") if fsync_rows else "unknown",
+            "synchronous_commit": (sync_commit_rows[0][0] or "unknown") if sync_commit_rows else "unknown",
+        }
+        if pg_durability["fsync"] != "on" or pg_durability["synchronous_commit"] != "on":
+            raise RuntimeError(f"PostgreSQL durability settings mismatch: {pg_durability}")
+
+        results, seeded_counts, final_counts = _run_pgwire_workloads(
+            client, schema_stmts, seed_stmts, dims, iters, warmup, label="postgres"
+        )
+        return results, seeded_counts, final_counts, pg_version, pg_durability
+    finally:
+        if client is not None:
+            client.close()
+        if started or os.path.isfile(os.path.join(pgdata, "postmaster.pid")):
+            stop_ok = False
+            try:
+                stop_proc = subprocess.run(
+                    [pg_ctl, "-D", pgdata, "-m", "fast", "-w", "stop"],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=PG_STOP_TIMEOUT_S,
+                    check=False,
+                )
+                stop_ok = stop_proc.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                stop_ok = False
+            if not stop_ok:
+                subprocess.run(
+                    [pg_ctl, "-D", pgdata, "-m", "immediate", "-w", "stop"],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=PG_STOP_TIMEOUT_S,
+                    check=False,
+                )
 
 
 def bench_arterial(
@@ -638,52 +873,15 @@ def bench_arterial(
     client: pg_oracle.PgWireClient | None = None
     try:
         proc, port = pg_oracle._start_arterial_server(repo, arterial_bin, db_path)
-        client = pg_oracle.PgWireClient(
+        client = _connect_pg_with_retry(
             pg_oracle.PG_DEFAULT_HOST,
             port,
-            user=pg_oracle.PG_DEFAULT_USER,
-            database=pg_oracle.PG_DEFAULT_DB,
-            timeout=60.0,
+            timeout=PG_CONNECT_TIMEOUT_S,
         )
         server_version = client.params.get("server_version", "unknown")
-
-        for stmt in schema_stmts:
-            _exec_pg(client, stmt)
-        _exec_pg(client, "BEGIN")
-        for stmt in seed_stmts:
-            _exec_pg(client, stmt)
-        _exec_pg(client, "COMMIT")
-
-        seeded_counts = _parse_row_counts(_exec_pg(client, SQL_ROW_COUNTS)["rows"])
-
-        results: dict[str, dict[str, Any]] = {}
-
-        def _read_sql(sql: str) -> Callable[[int], int]:
-            def _run(_seq: int) -> int:
-                return len(_exec_pg(client, sql)["rows"])
-            return _run
-
-        def _tx_run(seq: int) -> int:
-            ins_order, ins_items, upd_stock = _build_fulfillment_tx_stmts(seq, dims)
-            _exec_pg(client, "BEGIN")
-            _exec_pg(client, ins_order)
-            _exec_pg(client, ins_items)
-            _exec_pg(client, upd_stock)
-            _exec_pg(client, "COMMIT")
-            return 3
-
-        results["revenue_rollup"] = _time_workload(warmup, iters, _read_sql(SQL_REVENUE_ROLLUP))
-        results["customer_ltv_ranking"] = _time_workload(warmup, iters, _read_sql(SQL_CUSTOMER_LTV_RANKING))
-        results["cohort_funnel"] = _time_workload(warmup, iters, _read_sql(SQL_COHORT_FUNNEL))
-        results["unpaid_invoice_reconcile"] = _time_workload(warmup, iters, _read_sql(SQL_UNPAID_INVOICE_RECONCILE))
-        results["double_entry_ledger_check"] = _time_workload(warmup, iters, _read_sql(SQL_DOUBLE_ENTRY_LEDGER_CHECK))
-        results["top_products_per_tenant"] = _time_workload(warmup, iters, _read_sql(SQL_TOP_PRODUCTS_PER_TENANT))
-        results["order_fulfillment_tx"] = _time_workload(warmup, iters, _tx_run)
-        results["point_lookup_tenant_status"] = _time_workload(
-            warmup, iters, lambda seq: len(_exec_pg(client, _build_point_lookup_sql(seq, dims))["rows"])
+        results, seeded_counts, final_counts = _run_pgwire_workloads(
+            client, schema_stmts, seed_stmts, dims, iters, warmup, label="arterial-sql"
         )
-
-        final_counts = _parse_row_counts(_exec_pg(client, SQL_ROW_COUNTS)["rows"])
         return results, seeded_counts, final_counts, server_version
     finally:
         if client is not None:
@@ -704,42 +902,88 @@ def bench_arterial(
 def _format_markdown(report: dict[str, Any]) -> str:
     meta = report["meta"]
     parity = report["parity"]
+    with_sqlite = bool(meta.get("with_sqlite"))
+    dur = meta["pg_durability"]
     lines: list[str] = [
         f"## E-commerce Scaled Benchmark (scale={meta['scale']}, iters={meta['iters']}, warmup={meta['warmup']})",
         "",
         f"- **arterial-sql**: `{meta['arterial_version']}` (server `{meta['arterial_server_version']}`, pgwire v3)",
-        f"- **sqlite3**: `{meta['sqlite_version']}` ({', '.join(meta['sqlite_pragmas'])})",
+        f"- **postgres**: `{meta['pg_version']}` (TCP loopback pgwire v3, fsync={dur['fsync']}, synchronous_commit={dur['synchronous_commit']})",
+    ]
+    if with_sqlite:
+        lines.append(
+            f"- **sqlite3**: `{meta['sqlite_version']}` ({', '.join(meta['sqlite_pragmas'])})"
+        )
+    lines.extend([
         f"- **parity**: {'PASS' if parity['ok'] else 'FAIL'}",
         "",
         "### Seeded Table Row Counts",
         "",
-        "| Table | Expected | arterial-sql | sqlite3 | Match |",
-        "| --- | ---: | ---: | ---: | :---: |",
-    ]
-    for tbl in TABLE_NAMES:
-        exp = parity["expected_counts"][tbl]
-        art_c = parity["arterial_seeded_counts"][tbl]
-        sq_c = parity["sqlite_seeded_counts"][tbl]
-        ok = "YES" if (exp == art_c == sq_c) else "NO"
-        lines.append(f"| {tbl} | {exp:,} | {art_c:,} | {sq_c:,} | {ok} |")
+    ])
+    if with_sqlite:
+        lines.extend([
+            "| Table | Expected | arterial-sql | postgres | sqlite3 | Match |",
+            "| --- | ---: | ---: | ---: | ---: | :---: |",
+        ])
+        for tbl in TABLE_NAMES:
+            exp = parity["expected_counts"][tbl]
+            art_c = parity["arterial_seeded_counts"][tbl]
+            pg_c = parity["postgres_seeded_counts"][tbl]
+            sq_c = parity["sqlite_seeded_counts"][tbl]
+            ok = "YES" if (exp == art_c == pg_c == sq_c) else "NO"
+            lines.append(f"| {tbl} | {exp:,} | {art_c:,} | {pg_c:,} | {sq_c:,} | {ok} |")
+    else:
+        lines.extend([
+            "| Table | Expected | arterial-sql | postgres | Match |",
+            "| --- | ---: | ---: | ---: | :---: |",
+        ])
+        for tbl in TABLE_NAMES:
+            exp = parity["expected_counts"][tbl]
+            art_c = parity["arterial_seeded_counts"][tbl]
+            pg_c = parity["postgres_seeded_counts"][tbl]
+            ok = "YES" if (exp == art_c == pg_c) else "NO"
+            lines.append(f"| {tbl} | {exp:,} | {art_c:,} | {pg_c:,} | {ok} |")
 
     lines.extend([
         "",
         "### Workload Performance",
         "",
-        "| Workload | art ops/s | art p50 ms | art p95 ms | sq ops/s | sq p50 ms | sq p95 ms | art/sq (ops) | Rows (art/sq) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ])
-    for name in WORKLOAD_ORDER:
-        w = report["workloads"][name]
-        art = w["arterial"]
-        sq = w["sqlite"]
-        ratio = w["ratio_arterial_over_sqlite_ops"]
-        lines.append(
-            f"| {name} | {art['ops_per_sec']:,.1f} | {art['p50_ms']:.3f} | {art['p95_ms']:.3f} "
-            f"| {sq['ops_per_sec']:,.1f} | {sq['p50_ms']:.3f} | {sq['p95_ms']:.3f} "
-            f"| {ratio:.3f}x | {art['rows_returned']}/{sq['rows_returned']} |"
-        )
+    if with_sqlite:
+        lines.extend([
+            "| Workload | art p50 ms | pg p50 ms | sq p50 ms | art p95 ms | pg p95 ms | sq p95 ms | art ops/s | pg ops/s | sq ops/s | art/pg ratio (ops) | art/sq (ops) | Rows (art/pg/sq) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        ])
+        for name in WORKLOAD_ORDER:
+            w = report["workloads"][name]
+            art = w["arterial"]
+            pg = w["postgres"]
+            sq = w["sqlite"]
+            pg_ratio = w["ratio_arterial_over_pg_ops"]
+            sq_ratio = w["ratio_arterial_over_sqlite_ops"]
+            lines.append(
+                f"| {name} | {art['p50_ms']:.3f} | {pg['p50_ms']:.3f} | {sq['p50_ms']:.3f} "
+                f"| {art['p95_ms']:.3f} | {pg['p95_ms']:.3f} | {sq['p95_ms']:.3f} "
+                f"| {art['ops_per_sec']:,.1f} | {pg['ops_per_sec']:,.1f} | {sq['ops_per_sec']:,.1f} "
+                f"| {pg_ratio:.3f}x | {sq_ratio:.3f}x "
+                f"| {art['rows_returned']}/{pg['rows_returned']}/{sq['rows_returned']} |"
+            )
+    else:
+        lines.extend([
+            "| Workload | art p50 ms | pg p50 ms | art p95 ms | pg p95 ms | art ops/s | pg ops/s | art/pg ratio (ops) | Rows (art/pg) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        ])
+        for name in WORKLOAD_ORDER:
+            w = report["workloads"][name]
+            art = w["arterial"]
+            pg = w["postgres"]
+            pg_ratio = w["ratio_arterial_over_pg_ops"]
+            lines.append(
+                f"| {name} | {art['p50_ms']:.3f} | {pg['p50_ms']:.3f} "
+                f"| {art['p95_ms']:.3f} | {pg['p95_ms']:.3f} "
+                f"| {art['ops_per_sec']:,.1f} | {pg['ops_per_sec']:,.1f} "
+                f"| {pg_ratio:.3f}x | {art['rows_returned']}/{pg['rows_returned']} |"
+            )
     if not parity["ok"]:
         lines.extend(["", "### Parity Mismatches", ""])
         for msg in parity["mismatches"]:
@@ -749,12 +993,31 @@ def _format_markdown(report: dict[str, Any]) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Scaled multi-table e-commerce benchmark: arterial-sql (pgwire) vs tuned sqlite3."
+        description=(
+            "Scaled multi-table e-commerce benchmark: arterial-sql vs live PostgreSQL (pgwire), "
+            "with optional tuned sqlite3 (--with-sqlite)."
+        )
     )
     ap.add_argument("--scale", type=int, default=10, help="Dataset scale factor (default: 10)")
     ap.add_argument("--iters", type=int, default=20, help="Measured iterations per workload (default: 20)")
     ap.add_argument("--warmup", type=int, default=3, help="Warmup iterations per workload (default: 3)")
+    ap.add_argument(
+        "--pg-bin",
+        default=None,
+        help="PostgreSQL binary directory containing initdb and pg_ctl (default: $PG_BIN or PATH)",
+    )
+    ap.add_argument(
+        "--pg-lib",
+        default=None,
+        help="Optional directory prepended to LD_LIBRARY_PATH for PostgreSQL (default: $PG_LIB)",
+    )
+    ap.add_argument(
+        "--with-sqlite",
+        action="store_true",
+        help="Also benchmark tuned embedded sqlite3 alongside PostgreSQL",
+    )
     ap.add_argument("--json", action="store_true", help="Emit JSON report instead of Markdown")
+    ap.add_argument("--json-out", default=None, help="Optional path to also write JSON report")
     args = ap.parse_args()
 
     if args.scale < 1 or args.iters < 1 or args.warmup < 0:
@@ -762,16 +1025,32 @@ def main() -> int:
 
     arterial_bin = _resolve_arterial_bin()
     arterial_version = _probe_arterial_version(arterial_bin)
+    pg_bin = _resolve_pg_bin(args.pg_bin)
+    pg_lib = args.pg_lib or os.environ.get("PG_LIB")
     schema_stmts = _load_schema_statements()
     seed_stmts, expected_counts, dims = generate_seed_data(args.scale)
 
-    with tempfile.TemporaryDirectory(prefix="asql_bench_ecom_") as tmpdir:
-        sqlite_db = os.path.join(tmpdir, "ecommerce_sqlite.db")
-        arterial_db = os.path.join(tmpdir, "ecommerce_arterial.db")
+    sqlite_res: dict[str, dict[str, Any]] | None = None
+    sq_seeded: dict[str, int] | None = None
+    sq_final: dict[str, int] | None = None
 
-        sqlite_res, sq_seeded, sq_final = bench_sqlite(
-            sqlite_db, schema_stmts, seed_stmts, dims, args.iters, args.warmup
+    with tempfile.TemporaryDirectory(prefix="asql_bench_ecom_") as tmpdir:
+        pg_res, pg_seeded, pg_final, pg_version, pg_durability = bench_postgres(
+            pg_bin,
+            pg_lib,
+            tmpdir,
+            schema_stmts,
+            seed_stmts,
+            dims,
+            args.iters,
+            args.warmup,
         )
+        if args.with_sqlite:
+            sqlite_db = os.path.join(tmpdir, "ecommerce_sqlite.db")
+            sqlite_res, sq_seeded, sq_final = bench_sqlite(
+                sqlite_db, schema_stmts, seed_stmts, dims, args.iters, args.warmup
+            )
+        arterial_db = os.path.join(tmpdir, "ecommerce_arterial.db")
         arterial_res, art_seeded, art_final, server_version = bench_arterial(
             arterial_bin,
             str(REPO_ROOT),
@@ -784,50 +1063,85 @@ def main() -> int:
         )
 
     mismatches: list[str] = []
-    if sq_seeded != expected_counts or art_seeded != expected_counts:
+    if pg_seeded != expected_counts or art_seeded != expected_counts:
         mismatches.append(
-            f"seeded counts mismatch: expected={expected_counts}, sqlite={sq_seeded}, arterial={art_seeded}"
+            f"seeded counts mismatch: expected={expected_counts}, postgres={pg_seeded}, arterial={art_seeded}"
         )
-    if sq_final != art_final:
-        mismatches.append(f"post-workload counts mismatch: sqlite={sq_final}, arterial={art_final}")
+    if pg_final != art_final:
+        mismatches.append(f"post-workload counts mismatch: postgres={pg_final}, arterial={art_final}")
+    if args.with_sqlite and sq_seeded is not None and sq_final is not None:
+        if sq_seeded != expected_counts:
+            mismatches.append(
+                f"seeded counts mismatch: expected={expected_counts}, sqlite={sq_seeded}"
+            )
+        if sq_final != pg_final or sq_final != art_final:
+            mismatches.append(
+                f"post-workload counts mismatch: sqlite={sq_final}, postgres={pg_final}, arterial={art_final}"
+            )
 
     workloads: dict[str, Any] = {}
     for name in WORKLOAD_ORDER:
         art = arterial_res[name]
-        sq = sqlite_res[name]
-        if art["rows_returned"] != sq["rows_returned"]:
+        pg = pg_res[name]
+        if art["rows_returned"] != pg["rows_returned"]:
             mismatches.append(
-                f"{name}: rows_returned arterial={art['rows_returned']} != sqlite={sq['rows_returned']}"
+                f"{name}: rows_returned arterial={art['rows_returned']} != postgres={pg['rows_returned']}"
             )
-        ratio = (art["ops_per_sec"] / sq["ops_per_sec"]) if sq["ops_per_sec"] > 0 else 0.0
-        workloads[name] = {
+        pg_ratio = (art["ops_per_sec"] / pg["ops_per_sec"]) if pg["ops_per_sec"] > 0 else 0.0
+        entry: dict[str, Any] = {
             "arterial": art,
-            "sqlite": sq,
-            "ratio_arterial_over_sqlite_ops": round(ratio, 4),
+            "postgres": pg,
+            "ratio_arterial_over_pg_ops": round(pg_ratio, 4),
         }
+        if args.with_sqlite and sqlite_res is not None:
+            sq = sqlite_res[name]
+            if art["rows_returned"] != sq["rows_returned"] or pg["rows_returned"] != sq["rows_returned"]:
+                mismatches.append(
+                    f"{name}: rows_returned arterial={art['rows_returned']}, postgres={pg['rows_returned']}, sqlite={sq['rows_returned']}"
+                )
+            sq_ratio = (art["ops_per_sec"] / sq["ops_per_sec"]) if sq["ops_per_sec"] > 0 else 0.0
+            entry["sqlite"] = sq
+            entry["ratio_arterial_over_sqlite_ops"] = round(sq_ratio, 4)
+        workloads[name] = entry
+
+    meta: dict[str, Any] = {
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "scale": args.scale,
+        "iters": args.iters,
+        "warmup": args.warmup,
+        "with_sqlite": args.with_sqlite,
+        "arterial_version": arterial_version,
+        "arterial_server_version": server_version,
+        "pg_version": pg_version,
+        "pg_durability": pg_durability,
+    }
+    parity: dict[str, Any] = {
+        "ok": len(mismatches) == 0,
+        "expected_counts": expected_counts,
+        "arterial_seeded_counts": art_seeded,
+        "postgres_seeded_counts": pg_seeded,
+        "arterial_final_counts": art_final,
+        "postgres_final_counts": pg_final,
+        "mismatches": mismatches,
+    }
+    if args.with_sqlite and sq_seeded is not None and sq_final is not None:
+        meta["sqlite_version"] = sqlite3.sqlite_version
+        meta["sqlite_pragmas"] = list(SQLITE_TUNING_PRAGMAS)
+        parity["sqlite_seeded_counts"] = sq_seeded
+        parity["sqlite_final_counts"] = sq_final
 
     report: dict[str, Any] = {
-        "meta": {
-            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "scale": args.scale,
-            "iters": args.iters,
-            "warmup": args.warmup,
-            "sqlite_version": sqlite3.sqlite_version,
-            "sqlite_pragmas": list(SQLITE_TUNING_PRAGMAS),
-            "arterial_version": arterial_version,
-            "arterial_server_version": server_version,
-        },
-        "parity": {
-            "ok": len(mismatches) == 0,
-            "expected_counts": expected_counts,
-            "arterial_seeded_counts": art_seeded,
-            "sqlite_seeded_counts": sq_seeded,
-            "arterial_final_counts": art_final,
-            "sqlite_final_counts": sq_final,
-            "mismatches": mismatches,
-        },
+        "meta": meta,
+        "parity": parity,
         "workloads": workloads,
     }
+
+    if args.json_out:
+        out_dir = os.path.dirname(os.path.abspath(args.json_out))
+        os.makedirs(out_dir, exist_ok=True)
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2)
+            fh.write("\n")
 
     if args.json:
         print(json.dumps(report, indent=2))

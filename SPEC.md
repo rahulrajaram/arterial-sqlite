@@ -10,10 +10,10 @@
    - **Parity Exit Criteria:** Zero silent divergences (`SILENT_DIVERGENCE=0`), zero crashes (`CRASH=0`), zero unexpected runtime or syntax errors, and full coverage of SQLite 3.53.1 semantics (no remaining `0A000` refusals for SQLite features).
    - **Explicit Non-Equivalence:** Curated local suites (`tests/*.slt`, 94-probe deficit matrix) are **smoke and regression gates only**. Passing them never constitutes SQLite parity completion.
 
-2. **Phase 2 — Performance Outcompetition vs SQLite 3.53.1**
-   - Beat embedded SQLite 3.53.1 across bulk inserts, point lookups, range scans, and hash joins on **both** durability-matched disk modes (`journal_mode=WAL` and `journal_mode=DELETE` with `synchronous=FULL`) and `:memory:`.
-   - Maintain or improve concurrent pgwire v3 throughput (QPS), tail latency (p50/p95/p99), and RSS/VmHWM memory footprint.
-   - Track baselines and deltas in `results.json` (recording exact commit, compiler binary, SQLite version, and durability settings; never compare unlike durability modes silently).
+2. **Phase 2 — Performance Outcompetition vs SQLite 3.53.1 (SQLite Dialect Mode)**
+   - Secondary compatibility/floor target for `ASQL_DIALECT=sqlite`: compare against embedded SQLite 3.53.1 across bulk inserts, point lookups, range scans, and hash joins on matched durability modes (`journal_mode=WAL` / `DELETE` with `synchronous=FULL`) and `:memory:`.
+   - For the default `ASQL_DIALECT=pg` mode, **PostgreSQL 17.12 (over TCP loopback pgwire with matched `fsync=on, synchronous_commit=on`) is the primary performance benchmark** (see §6.5). SQLite is an optional embedded reference (`--with-sqlite`), never the primary yardstick for a networked pgwire server.
+   - Track baselines and deltas in `results.json` (recording exact commit, compiler binary, reference engine version, and durability settings; never compare unlike durability modes silently).
    - Performance work that unblocks development or testing speed (e.g., fixing `O(N²)` regressions) is permitted during Phase 1; dedicated outcompetition tuning follows Phase 1 parity.
 
 ---
@@ -133,12 +133,28 @@ Phase 3 extends `arterial-sql` from SQLite 3.53.1 SQL parity + minimal `pgwire` 
 - **MVCC (WAL-style snapshot isolation first):** Concurrent snapshot readers + single writer serialized on `.wlock`, keeping flat tuple encoding, `ROW_PATCH` (type 7), 256 KiB WAL pre-allocation, and crash recovery intact. Multi-writer Snapshot Isolation with row-level conflict detection follows in a later phase after Wave 1/2 parity.
 - **Optional single-node Serializable isolation (future Phase 3+/4):** CockroachDB-style serializable semantics (`40001` retryable aborts via read/write-set conflict checks or SSI rw-antidependency tracking) can layer cleanly onto snapshot MVCC once Wave 2 lands. Distributed consensus (Raft, HLC, multi-node range sharding) is explicitly out of scope for Phase 3.
 
-### 6.4 Authoritative Oracle & Acceptance Gates
+### 6.4 Authoritative Oracle & Tiered Evaluation Ladder
 
-- **Reference Engine:** PostgreSQL 17.
-- **Two-tier verification:**
-  1. **Hermetic per-slice gates:** Pinned golden transcripts generated from real PostgreSQL 17 execution (with input SHA-256 and PG version metadata) replayed via `tests/pg_oracle.py` and `oracles/gate_pg_oracle.sh`, asserting exact column counts, names, mapped type OIDs, values/NULLs, 5-char SQLSTATE codes, and `ReadyForQuery` transitions.
-  2. **Integration checkpoint:** Live differential runs against PostgreSQL 17 (plus real `psql`/`psycopg3` checks where available — no silent skips counted as pass).
+- **Reference Engine:** PostgreSQL 17.12 (live server over TCP loopback pgwire).
+- **Explicit Non-Equivalence:** Curated local golden suites (`core_golden.json`, `wave2_golden.json`, `wave3_golden.json`, `wave4_golden.json`, `ecommerce_golden.json` — 165 queries total) are **Tier 0 smoke and CI regression gates only**. Passing 165/165 **never** constitutes full PostgreSQL 17 parity.
+- **Three-tier verification:**
+  1. **Tier 0 — Hermetic CI smoke gates:** Pinned golden transcripts generated from real PostgreSQL 17.12 (with input SHA-256 and PG version metadata) replayed via `tests/pg_oracle.py` and `oracles/gate_pg_oracle.sh`, asserting exact column counts, names, mapped type OIDs, values/NULLs, 5-char SQLSTATE codes, and `ReadyForQuery` transitions.
+  2. **Tier 1 — Upstream PostgreSQL 17.12 regression corpus (`src/test/regress/sql/`):** Differential replay via `tests/pg_regress_diff.py` across the official upstream suites (24 core SQL suites, 21,909 lines: `boolean`, `int8`, `float8`, `strings`, `select`, `select_distinct`, `select_distinct_on`, `join`, `aggregates`, `window`, `with`, `subselect`, `union`, `case`, `insert_conflict`, `update`, `delete`, `returning`, `constraints`, `foreign_key`, `transactions`, `json`, `jsonb`, `arrays`), stored externally with a SHA-256 manifest. Every statement is executed side-by-side against live PostgreSQL 17.12 and `arterial-sql` and classified strictly into:
+     - `MATCH` (exact columns, rows/NULLs, or matching SQLSTATE on error)
+     - `SILENT_DIVERGENCE` (both succeed, rows/columns differ — **highest severity**, must drive to 0!)
+     - `ART_ERROR_PG_OK` / `PG_ERROR_ART_OK` (error asymmetry; `PG_ERROR_ART_OK` is a constraint/validation bug!)
+     - `SQLSTATE_DIFF` (both error, different 5-char SQLSTATE)
+     - `UNSUPPORTED_0A000` (loudly refused unimplemented feature)
+     - `SYNTAX_42601` (parser gap)
+     - `CRASH` (server crash/disconnect — must be 0!)
+  3. **Tier 2 — Live client & concurrency verification:** Real `psql` / `psycopg3` checks where available (explicitly reported when skipped — never counted as pass) plus multi-session SSI/MVCC conflict drills (`40001` retryable aborts) and WAL crash recovery (`tests/test_wal_crash_m3.py`).
+- **Parity Exit Criteria (Phase 3 complete):** Zero crashes (`CRASH=0`), zero silent divergences (`SILENT_DIVERGENCE=0`), zero `PG_ERROR_ART_OK` validation gaps on supported DDL/types, and tracked coverage across all 24 upstream `src/test/regress/sql/` suites (with any intentional exclusions documented explicitly, e.g., `CREATE RULE`, custom C operators, `pg_stat_*` internals).
 - **Anti-echo & negative controls:** Golden transcripts must originate from PostgreSQL 17, never frozen `arterial-sql` output. Every oracle change must verify failure on a planted defect (wrong value, wrong SQLSTATE, broken `'E'` tx transition).
-- **Non-regression:** Every slice must keep `oracles/gate_build.sh`, SQLite `sqllogictest` (`ASQL_DIALECT=sqlite`), `tests/test_shell.py`, and crash recovery tests 100% green.
-- **Review cadence:** Small feature-branch PRs (target <= 6 files, <= 120 hunks) reviewed automatically on GitHub before merging to `main`.
+- **Non-regression:** Every batch must keep `oracles/gate_build.sh`, SQLite `sqllogictest` (`ASQL_DIALECT=sqlite`), `tests/test_shell.py`, `tests/test_wal_crash_m3.py`, and `tests/test_pgwire_m4.py` 100% green.
+- **Review cadence:** Consolidated feature-branch PRs (~2,000 lines per PR, staying under reviewer hunk/file caps) reviewed automatically on GitHub before merging to `main`; high-risk storage/WAL/SQL-semantics changes additionally run through independent model pushback before landing.
+
+### 6.5 Phase 3 Performance Target vs PostgreSQL 17.12
+
+- **Primary Benchmark:** Live PostgreSQL 17.12 over TCP loopback pgwire (`fsync=on`, `synchronous_commit=on`) vs `arterial-sql` (`ASQL_DIALECT=pg`, default durable `sync-mode=2`), using identical schema, PRNG-seeded data, and queries (`tests/bench_ecommerce.py` at `scale=10` [~11k rows] and `scale=50` [~57k rows]).
+- **Secondary Reference (Optional):** Tuned embedded SQLite 3.53.1 (`--with-sqlite`) for raw single-node engine floor and Phase 2 compatibility tracking only.
+- **Reporting Hygiene:** Always report median (`p50`), tail (`p95`), and wall-clock mean throughput (`ops/s`) separately, check row-count parity on every workload, and record exact host/disk contention context (never extrapolate a single noisy run without a paired same-minute A/B).
