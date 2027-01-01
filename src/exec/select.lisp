@@ -1219,7 +1219,12 @@ Specs:
                (= (colref-node-gi r) 0) (colref-node-ci r))))
       (t nil))))
 
-(defun %facc-sum-add-val (total v)
+(defun %facc-finalize-val (v)
+  (if (and (consp v) (eq (car v) :pg-dec))
+      (pg-decimal-parts-to-float (cadr v) (cddr v))
+      v))
+
+(defun %facc-sum-add-val (total v &optional pg-p)
   (let ((nv (if (eq v :sql-null) v (sql-to-number v))))
     (cond
       ((eq nv :sql-null) total)
@@ -1229,9 +1234,27 @@ Specs:
          (if (or (< s +sql-int64-min+) (> s +sql-int64-max+))
              (error 'sql-runtime-error :code "22003" :message "integer overflow")
              s)))
+      (pg-p
+       (if (and (consp total) (eq (car total) :pg-dec))
+           (multiple-value-bind (mn sn) (pg-number-decimal-parts nv)
+             (if mn
+                 (multiple-value-bind (nm ns)
+                     (pg-decimal-add-parts (cadr total) (cddr total) mn sn)
+                   (cons :pg-dec (cons nm ns)))
+                 (+ (pg-decimal-parts-to-float (cadr total) (cddr total))
+                    (sql-to-float nv))))
+           (multiple-value-bind (m1 s1) (pg-number-decimal-parts total)
+             (if m1
+                 (multiple-value-bind (m2 s2) (pg-number-decimal-parts nv)
+                   (if m2
+                       (multiple-value-bind (nm ns)
+                           (pg-decimal-add-parts m1 s1 m2 s2)
+                         (cons :pg-dec (cons nm ns)))
+                       (sql-arith :add total nv)))
+                 (sql-arith :add total nv)))))
       (t (sql-arith :add total nv)))))
 
-(defun %facc-spec-update (resv i sp lr rr)
+(defun %facc-spec-update (resv i sp lr rr &optional pg-p)
   "Apply one compiled fast-eval spec SP to accumulator slot I of RESV for pair (LR, RR).
 Kept in a separate function to avoid Arterial c55 dotimes+let+setf(aref) miscompile."
   (let ((kind (first sp)))
@@ -1245,7 +1268,7 @@ Kept in a separate function to avoid Arterial c55 dotimes+let+setf(aref) miscomp
       ((eq kind :sum-col)
        (let ((v (aref (if (second sp) lr rr) (third sp))))
          (unless (eq v :sql-null)
-           (setf (aref resv i) (%facc-sum-add-val (aref resv i) v)))))
+           (setf (aref resv i) (%facc-sum-add-val (aref resv i) v pg-p)))))
       ((eq kind :sum-bin)
        (let* ((op (second sp))
               (x (aref (if (third sp) lr rr) (fourth sp)))
@@ -1258,7 +1281,7 @@ Kept in a separate function to avoid Arterial c55 dotimes+let+setf(aref) miscomp
                               ((eq op :sub) (- x y))
                               (t (sql-int64-or-real (* x y))))
                         (sql-arith op x y))))
-             (setf (aref resv i) (%facc-sum-add-val (aref resv i) v))))))
+             (setf (aref resv i) (%facc-sum-add-val (aref resv i) v pg-p))))))
       ((eq kind :min-col)
        (let ((v (aref (if (second sp) lr rr) (third sp))))
          (unless (eq v :sql-null)
@@ -1294,7 +1317,8 @@ when WHERE is absent."
                (rpos (jagg-plan-key-right plan))
                (ht (make-hash-table :test 'equal :size (max 16 (length rrows))))
                (bkeys nil)
-               (nspecs (length specs)))
+               (nspecs (length specs))
+               (pg-p (postgres-dialect-p)))
           ;; build side: skip sql-value-key for integer keys (99%+ case)
           (dolist (rr rrows)
             (let ((v (aref rr rpos)))
@@ -1342,7 +1366,7 @@ when WHERE is absent."
                                       (unless slow
                                         (setq slow t
                                               total (if any-non-null int-sum :sql-null)))
-                                      (setq total (%facc-sum-add-val total (sql-arith :add x y))))))))))))
+                                      (setq total (%facc-sum-add-val total (sql-arith :add x y) pg-p)))))))))))
                   (dolist (lr lrows)
                     (let ((kv (aref lr lpos)))
                       (unless (eq kv :sql-null)
@@ -1363,8 +1387,8 @@ when WHERE is absent."
                                       (unless slow
                                         (setq slow t
                                               total (if any-non-null int-sum :sql-null)))
-                                      (setq total (%facc-sum-add-val total (sql-arith :add x y)))))))))))))
-              (let ((final-total (cond (slow total)
+                                      (setq total (%facc-sum-add-val total (sql-arith :add x y) pg-p))))))))))))
+              (let ((final-total (cond (slow (%facc-finalize-val total))
                                        (any-non-null int-sum)
                                        (t :sql-null))))
                 (return-from %fused-join-aggregate-fast
@@ -1383,7 +1407,11 @@ when WHERE is absent."
                   (let ((bucket (gethash (if (integerp kv) kv (sql-value-key kv)) ht)))
                     (dolist (rr bucket)
                       (dotimes (i nspecs)
-                        (%facc-spec-update resv i (aref specv i) lr rr)))))))
+                        (%facc-spec-update resv i (aref specv i) lr rr pg-p)))))))
+            (when pg-p
+              (do ((i 0 (1+ i)))
+                  ((>= i nspecs))
+                (setf (aref resv i) (%facc-finalize-val (aref resv i)))))
             (values (jagg-plan-outnames plan) (list resv) t)))))))
 
 (defun %dedup-distinct-on (records distinct-on outnames db params outers groups)

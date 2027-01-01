@@ -79,10 +79,7 @@ class TestPgNumericExact(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.strip().splitlines()[-1], "0.0")
 
-    def test_pg_sum_fused_join_note(self) -> None:
-        # Documents fused-join SUM fast path: %fused-join-aggregate-fast in
-        # src/exec/select.lisp is outside S32's exclusive file ownership;
-        # operators.lisp's facc-update is already wired to exact decimal helpers.
+    def test_pg_sum_fused_join_exact(self) -> None:
         sql = (
             "CREATE TABLE p (id INT);"
             "CREATE TABLE oi (pid INT, amt NUMERIC(12,2));"
@@ -92,7 +89,7 @@ class TestPgNumericExact(unittest.TestCase):
         )
         res = run_sql(sql, dialect="pg")
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn(res.stdout.strip().splitlines()[-1], ("419.07", "419.07000000000005"))
+        self.assertEqual(res.stdout.strip().splitlines()[-1], "419.07")
 
     def test_pg_sum_mixed_int_and_float(self) -> None:
         sql = (
@@ -124,8 +121,7 @@ class TestPgNumericExact(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.strip().splitlines()[-1], "0.30000000000000004")
 
-    def test_pg_window_sum_note(self) -> None:
-        # Documents current window SUM() OVER behavior; windows.lisp is outside S32 scope.
+    def test_pg_window_sum_exact(self) -> None:
         sql = (
             "CREATE TABLE w (id INT, x NUMERIC(12,2));"
             "INSERT INTO w VALUES (1, 0.1), (2, 0.2);"
@@ -134,9 +130,18 @@ class TestPgNumericExact(unittest.TestCase):
         res = run_sql(sql, dialect="pg")
         self.assertEqual(res.returncode, 0, res.stderr)
         lines = res.stdout.strip().splitlines()[-2:]
-        self.assertEqual(lines[0], "1\t0.1")
-        # window-aggregate-over-frame lives in src/exec/windows.lisp (separate slice).
-        self.assertIn(lines[1], ("2\t0.3", "2\t0.30000000000000004"))
+        self.assertEqual(lines, ["1\t0.1", "2\t0.3"])
+
+    def test_sqlite_window_sum_unchanged(self) -> None:
+        sql = (
+            "CREATE TABLE w (id INT, x REAL);"
+            "INSERT INTO w VALUES (1, 0.1), (2, 0.2);"
+            "SELECT id, SUM(x) OVER (ORDER BY id) FROM w ORDER BY id;"
+        )
+        res = run_sql(sql, dialect="sqlite")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.strip().splitlines()[-2:]
+        self.assertEqual(lines, ["1\t0.1", "2\t0.30000000000000004"])
 
 
 if __name__ == "__main__":
