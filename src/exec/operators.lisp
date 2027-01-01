@@ -575,6 +575,12 @@ NULL, BLOB and non-finite floats yield NIL."
      (if (null args) +sql-null+ (first args)))
     ((string= name "any")
      (if (null args) +sql-null+ (first args)))
+    ((string= name "pg_relation_is_publishable") 0)
+    ((string= name "pg_get_constraintdef") "")
+    ((string= name "pg_get_statisticsobjdef") "")
+    ((string= name "pg_get_triggerdef") "")
+    ((string= name "array_upper") +sql-null+)
+    ((string= name "array_element") +sql-null+)
     ((string= name "typeof")
      (let ((v (first args)))
        (cond ((sql-null-p v) "null")
@@ -2087,6 +2093,22 @@ honouring per-element affinity and collation."
     (t (error 'sql-unsupported-error
               :message (format nil "cannot evaluate expression ~S" e)))))
 
+(defun %pg-get-indexdef (db eval-args)
+  (let ((oid-v (first eval-args)))
+    (if (or (null oid-v) (sql-null-p oid-v))
+        +sql-null+
+        (let ((target (sql-to-integer oid-v))
+              (res "INDEX"))
+          (dolist (iname (pg-sorted-index-names db) res)
+            (when (= (pg-class-oid "i" iname) target)
+              (let* ((idx (gethash iname (asql-db-indexes db)))
+                     (tname (asql-index-table idx))
+                     (cols-raw (asql-index-columns idx))
+                     (cols (if (vectorp cols-raw) (vec-to-list cols-raw) cols-raw)))
+                (setq res (format nil "CREATE ~AINDEX ~A ON public.~A USING btree (~{~A~^, ~})"
+                                  (if (asql-index-unique idx) "UNIQUE " "")
+                                  iname tname cols)))))))))
+
 (defun eval-func (e ec)
   (if (func-expr-over e)
       ;; A window call is only ever evaluated from the precomputed per-row table
@@ -2120,7 +2142,11 @@ honouring per-element affinity and collation."
                       (let ((args nil))
                         (dolist (a (func-expr-args e))
                           (push (eval-expr a ec) args))
-                        (scalar-func (func-expr-name e) (nreverse args))))))))))
+                        (let ((fname (func-expr-name e))
+                              (eval-args (nreverse args)))
+                          (if (string-equal fname "pg_get_indexdef")
+                              (%pg-get-indexdef (ectx-db ec) eval-args)
+                              (scalar-func fname eval-args)))))))))))
 
 (defun eval-case (e ec)
   (let ((operand (case-expr-operand e)))
@@ -2790,7 +2816,9 @@ typcategory typlen typbyval typelem typarray).")
 (defparameter *pg-catalog-table-names*
   '("pg_class" "pg_namespace" "pg_type" "pg_am"
     "pg_attribute" "pg_attrdef" "pg_collation" "pg_database" "pg_index" "pg_policy"
-    "pg_statistic_ext" "pg_constraint" "pg_trigger" "pg_inherits" "pg_publication_tables" "pg_settings"
+    "pg_statistic_ext" "pg_constraint" "pg_trigger" "pg_inherits"
+    "pg_publication" "pg_publication_namespace" "pg_publication_rel"
+    "pg_publication_tables" "generate_series" "pg_settings"
     "pg_roles" "pg_user"
     "pg_tables" "pg_views" "pg_indexes")
   "Virtual tables this build serves under the pg_catalog schema.")
@@ -3035,13 +3063,22 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
        (values '("inhrelid" "inhparent" "inhseqno") nil))
       ((string= lc "pg_publication_tables")
        (values '("pubname" "schemaname" "tablename") nil))
+      ((string= lc "pg_publication")
+       (values '("oid" "pubname" "puballtables") nil))
+      ((string= lc "pg_publication_namespace")
+       (values '("pnpubid" "pnnspid") nil))
+      ((string= lc "pg_publication_rel")
+       (values '("prpubid" "prrelid" "prqual" "prattrs") nil))
+      ((string= lc "generate_series")
+       (values '("generate_series") nil))
       ((string= lc "pg_database")
        (values '("oid" "datname" "datdba" "encoding" "datlocprovider"
                  "datcollate" "datctype" "daticulocale" "datacl" "dattablespace")
                (list (vector 13442 "arterial" 10 6 "c"
                              "en_US.UTF-8" "en_US.UTF-8" +sql-null+ +sql-null+ 1663))))
       ((string= lc "pg_index")
-       (values '("indexrelid" "indrelid" "indisunique" "indisprimary" "indkey")
+       (values '("indexrelid" "indrelid" "indisunique" "indisprimary" "indkey"
+                 "indisclustered" "indisvalid" "indisreplident" "indnullsnotdistinct")
                (let ((rows nil))
                  (dolist (iname (pg-sorted-index-names db))
                    (let* ((idx (gethash iname (asql-db-indexes db)))
@@ -3050,7 +3087,8 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
                                    (pg-class-oid "r" tname)
                                    (if (asql-index-unique idx) 1 0)
                                    0
-                                   "1")
+                                   "1"
+                                   0 1 0 0)
                            rows)))
                  (nreverse rows))))
       ((string= lc "pg_settings")

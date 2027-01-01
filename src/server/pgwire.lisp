@@ -1487,7 +1487,8 @@ Returns (values handled-p mode) where MODE is :COPY-IN or NIL."
 
 (defparameter *pg-bool-catalog-cols*
   '("rolsuper" "rolinherit" "rolcreaterole" "rolcreatedb" "rolcanlogin"
-    "rolreplication" "rolbypassrls" "indisunique" "indisprimary"
+    "rolreplication" "rolbypassrls" "indisunique" "indisprimary" "indisvalid"
+    "indisclustered" "indisreplident" "indnullsnotdistinct"
     "attnotnull" "attisdropped" "atthasdef" "relhasindex" "relhasrules"
     "relhastriggers" "relrowsecurity" "relforcerowsecurity" "relispartition"))
 

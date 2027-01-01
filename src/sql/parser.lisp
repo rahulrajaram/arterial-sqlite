@@ -672,6 +672,9 @@ out of the alias position).")
          (expect-kw "time")
          (expect-kw "zone")
          (setq name "timestamp without time zone"))))
+    (when (and (postgres-dialect-p) (accept-punct "["))
+      (expect-punct "]")
+      (setq name (concatenate 'string name "[]")))
     (normalize-type-name name)))
 
 (defun parse-type-name-raw ()
@@ -1162,6 +1165,12 @@ program, exactly like SQLite."
       (if (eq nkind :punct)
           (let ((nv (svref *tvals* npos)))
             (cond
+              ((and (postgres-dialect-p) (equal nv "["))
+               (advance-tok)
+               (let ((idx (parse-expr)))
+                 (expect-punct "]")
+                 (make-func-expr :name "array_element"
+                                 :args (list (make-col-expr :name name) idx))))
               ((eq nv *p-lparen*)
                (if (and (postgres-dialect-p)
                         (string-equal name "array")
@@ -1774,6 +1783,14 @@ token does not start a join.  KIND is :inner, :left, :right, :full or :cross."
          (when (accept-punct *p-dot*)
            (setq schema first
                  name (parse-name "table name")))
+         (when (and (postgres-dialect-p)
+                    (string-equal name "generate_series")
+                    (accept-punct *p-lparen*))
+           (let ((depth 1))
+             (loop while (and (> depth 0) (not (eof-p (peek)))) do
+               (cond ((accept-punct *p-lparen*) (incf depth))
+                     ((accept-punct *p-rparen*) (decf depth))
+                     (t (advance-tok))))))
          (let ((alias (parse-opt-alias)))
            ;; SQLite optional table-scan hint: NOT INDEXED
            (when (and (eq (svref *tkinds* *tpos*) :ident)
