@@ -415,29 +415,107 @@ once built, so only the outer map and 3-element descriptor vectors are copied."
                col-hash)
       (when (> (hash-table-count out) 0) out))))
 
+(defstruct uc-node
+  "Copy-on-write hash-table chain node for ASQL-TABLE-UNIQUE-CACHE.
+Once SHARED-P is true, HT and PARENT are strictly immutable: writers allocate
+a fresh child node (or compact a small suffix into a new node), preserving
+snapshot isolation across detached views and concurrent commits."
+  (ht nil)
+  (parent nil)
+  (size 0 :type fixnum)
+  (depth 0 :type fixnum)
+  (shared-p nil))
+
+(defun uc-node-has-key-p (node key)
+  "True when KEY is present anywhere in UC-NODE's chain."
+  (do ((n node (uc-node-parent n)))
+      ((null n) nil)
+    (let ((ht (uc-node-ht n)))
+      (when (and ht (nth-value 1 (gethash key ht)))
+        (return t)))))
+
+(defun %uc-node-compact (node extra-size)
+  "Return a fresh unshared UC-NODE merging a suffix of NODE's chain without
+mutating any existing node.  Stops before absorbing a much larger ancestor so
+serial small commits never copy the base table's hash table."
+  (let ((to-merge nil)
+        (acc-size (max 0 extra-size))
+        (cur node)
+        (merged 0))
+    (loop while (and cur
+                     (or (< merged 2)
+                         (<= (uc-node-size cur) (max 64 (* 4 acc-size)))))
+          do (push cur to-merge)
+             (incf acc-size (uc-node-size cur))
+             (incf merged)
+             (setq cur (uc-node-parent cur)))
+    (let ((new-ht (make-hash-table :test 'equal :size (max 8 (* 2 acc-size)))))
+      (dolist (n to-merge)
+        (let ((src (uc-node-ht n)))
+          (when src
+            (maphash (lambda (k v) (setf (gethash k new-ht) v)) src))))
+      (make-uc-node :ht new-ht
+                    :parent cur
+                    :size (hash-table-count new-ht)
+                    :depth (if cur (1+ (uc-node-depth cur)) 0)
+                    :shared-p nil))))
+
+(defun uc-node-ensure-mutable (node &optional (extra-size 1))
+  "Return an unshared UC-NODE ready to accept EXTRA-SIZE new keys, allocating
+a CoW child (and compacting when chain depth reaches 8) if NODE is shared."
+  (if (uc-node-shared-p node)
+      (if (>= (1+ (uc-node-depth node)) 8)
+          (%uc-node-compact node extra-size)
+          (make-uc-node :ht (make-hash-table :test 'equal
+                                             :size (max 8 (* 2 extra-size)))
+                        :parent node
+                        :size 0
+                        :depth (1+ (uc-node-depth node))
+                        :shared-p nil))
+      node))
+
+(defun uc-node-add-key (node key)
+  "Insert KEY into mutable (unshared) UC-NODE, maintaining exact SIZE."
+  (let ((ht (uc-node-ht node)))
+    (unless (nth-value 1 (gethash key ht))
+      (setf (gethash key ht) t)
+      (incf (uc-node-size node))))
+  node)
+
 (defun clone-table-for-view (tbl)
   "A fresh table struct sharing TBL's column defs and row vectors but owning
 its row list and mutable caches, so appends and deletes stay private to the clone.
-Re-keys immutable COL-HASH buckets (O(#cols)) and captures ROWS-TAIL in one pass;
-UNIQUE-CACHE is left NIL to avoid eagerly copying every table's hash tables on BEGIN."
-  (let ((old-rows (asql-table-rows tbl)))
+Re-keys immutable COL-HASH buckets (O(#cols)) and captures ROWS-TAIL in one pass.
+UNIQUE-CACHE is shared copy-on-write via UC-NODE (marking the head SHARED-P so
+neither the clone nor the source ever mutates a shared hash table)."
+  (let* ((old-rows (asql-table-rows tbl))
+         (src-uc (asql-table-unique-cache tbl)))
     (multiple-value-bind (new-rows new-tail) (%copy-list-and-tail old-rows)
-      (make-asql-table :name (asql-table-name tbl)
-                       :columns (asql-table-columns tbl)
-                       :rows new-rows
-                       :rows-tail (when new-tail (cons new-rows new-tail))
-                       :col-hash (%clone-col-hash old-rows new-rows (asql-table-col-hash tbl))
-                       :col-names-cache (asql-table-col-names-cache tbl)
-                       :uniques (asql-table-uniques tbl)
-                       :checks (asql-table-checks tbl)
-                       :strict (asql-table-strict tbl)
-                       :without-rowid (asql-table-without-rowid tbl)
-                       :foreign-keys (asql-table-foreign-keys tbl)
-                       :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs tbl))
-                       :serial-seqs-retired (%copy-retired-serial-seqs
-                                             (asql-table-serial-seqs-retired tbl))
-                       :serial-col-gens (%copy-serial-seqs (asql-table-serial-col-gens tbl))
-                       :serial-gen-next (asql-table-serial-gen-next tbl)))))
+      (let ((cloned-uc (when (and src-uc (eq (car src-uc) old-rows))
+                         (cons new-rows
+                               (mapcar (lambda (ent)
+                                         (let ((node (third ent)))
+                                           (when (uc-node-p node)
+                                             (setf (uc-node-shared-p node) t))
+                                           (list (first ent) (second ent) node)))
+                                       (cdr src-uc))))))
+        (make-asql-table :name (asql-table-name tbl)
+                         :columns (asql-table-columns tbl)
+                         :rows new-rows
+                         :rows-tail (when new-tail (cons new-rows new-tail))
+                         :unique-cache cloned-uc
+                         :col-hash (%clone-col-hash old-rows new-rows (asql-table-col-hash tbl))
+                         :col-names-cache (asql-table-col-names-cache tbl)
+                         :uniques (asql-table-uniques tbl)
+                         :checks (asql-table-checks tbl)
+                         :strict (asql-table-strict tbl)
+                         :without-rowid (asql-table-without-rowid tbl)
+                         :foreign-keys (asql-table-foreign-keys tbl)
+                         :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs tbl))
+                         :serial-seqs-retired (%copy-retired-serial-seqs
+                                               (asql-table-serial-seqs-retired tbl))
+                         :serial-col-gens (%copy-serial-seqs (asql-table-serial-col-gens tbl))
+                         :serial-gen-next (asql-table-serial-gen-next tbl))))))
 
 (defun copy-hash-shallow (ht)
   (let ((new (make-hash-table :test 'equal)))
@@ -502,6 +580,8 @@ so views pointing at the shared database keep seeing it."
             (setf (asql-table-columns tbl) (asql-table-columns src)
                   (asql-table-rows tbl) (copy-list (asql-table-rows src))
                   (asql-table-col-hash tbl) nil
+                  (asql-table-rows-tail tbl) nil
+                  (asql-table-unique-cache tbl) nil
                   (asql-table-uniques tbl) (asql-table-uniques src)
                   (asql-table-checks tbl) (asql-table-checks src)
                   (asql-table-strict tbl) (asql-table-strict src)
@@ -1629,14 +1709,15 @@ KEY / UNIQUE constraint of TBL."
   (let ((c (first spec)))
     (if (listp c) c (list c))))
 
-(defun %fk-spec-parent-cols (db spec)
+(defun %fk-spec-parent-cols (db spec &optional child-name)
   "List of parent column names from FK-SPEC (single or composite).
 When the REFERENCES clause omitted parent columns, resolves the parent table's
-PRIMARY KEY column(s) in pk-ordinal order."
+PRIMARY KEY column(s) in pk-ordinal order.  Searches TEMP tables when
+CHILD-NAME is a TEMP table or NIL."
   (let ((pcols (third spec)))
     (if pcols
         (if (listp pcols) pcols (list pcols))
-        (let ((ptbl (find-table db (second spec))))
+        (let ((ptbl (%fk-find-parent-table db child-name (second spec))))
           (when ptbl
             (let ((pk-idxs (pk-column-indices ptbl))
                   (cols (asql-table-columns ptbl)))
@@ -1686,24 +1767,31 @@ non-expression UNIQUE index) on PTBL."
 
 (defun %fk-resolve-parent-cols (db child-name spec)
   "Resolve SPEC's parent table and column indices for single or composite FKs.
-Returns (values PTBL PARENT-COL-NAMES PARENT-COL-INDICES)."
+Returns (values PTBL PARENT-COL-NAMES PARENT-COL-INDICES).  Searches TEMP
+tables when CHILD-NAME is a TEMP table or NIL."
   (let ((cidxs (%fk-spec-child-cols spec))
         (ptable (second spec)))
     (if (null (cdr cidxs))
         (multiple-value-bind (pname pcol) (fk-resolve-parent db child-name spec)
-          (let* ((ptbl (find-table db pname))
+          (let* ((ptbl (%fk-find-parent-table db child-name pname))
                  (pidx (and ptbl (position pcol (table-col-names ptbl) :test #'string=))))
-            (unless pidx (fk-foreign-key-mismatch child-name ptable))
+            (unless pidx (fk-foreign-key-mismatch
+                          (if (asql-table-p child-name) (asql-table-name child-name) child-name)
+                          ptable))
             (values ptbl (list pcol) (list pidx))))
-        (let* ((ptbl (find-table db ptable))
-               (pcols (and ptbl (%fk-spec-parent-cols db spec))))
+        (let* ((ptbl (%fk-find-parent-table db child-name ptable))
+               (pcols (and ptbl (%fk-spec-parent-cols db spec child-name))))
           (unless (and ptbl pcols (= (length pcols) (length cidxs)))
-            (fk-foreign-key-mismatch child-name ptable))
+            (fk-foreign-key-mismatch
+             (if (asql-table-p child-name) (asql-table-name child-name) child-name)
+             ptable))
           (let* ((cnames (table-col-names ptbl))
                  (pidxs (mapcar (lambda (pc) (position pc cnames :test #'string=)) pcols)))
             (unless (and (every #'identity pidxs)
                          (%fk-composite-parent-ok-p db ptbl pidxs))
-              (fk-foreign-key-mismatch child-name ptable))
+              (fk-foreign-key-mismatch
+               (if (asql-table-p child-name) (asql-table-name child-name) child-name)
+               ptable))
             (values ptbl pcols pidxs))))))
 
 (defun %fk-spec-action (ctbl fkspec event)
@@ -1753,7 +1841,8 @@ duplicates if TABLE-FK-LIST already includes composite FKs."
                                 (fk-def-on-delete fk)
                                 (fk-def-deferrable fk)
                                 (fk-def-initially-deferred fk)
-                                (fk-def-on-update fk))
+                                (fk-def-on-update fk)
+                                (or (fk-def-match-type fk) :simple))
                           out))))))))))
 
 (defun %fk-format-child-cols (tbl cidxs)
@@ -1770,15 +1859,16 @@ duplicates if TABLE-FK-LIST already includes composite FKs."
               (ptable (second spec)))
           (if (null (cdr cidxs))
               (let* ((cidx (first cidxs))
-                     (err (fk-parent-target-error db tname spec))
+                     (err (fk-parent-target-error db tbl spec))
                      (v (aref row cidx)))
                 (when err
                   ;; a foreign key mismatch is a schema error, never an ignorable
                   ;; constraint violation and never a 23503 with a NIL key
                   (error 'sql-runtime-error :code "XX000" :message err))
                 (unless (sql-null-p v)
-                  (let* ((pcol (fk-parent-col-name db spec))
-                         (buckets (fk-parent-buckets db ptable pcol)))
+                  (let* ((pcols (fk-parent-col-names db spec tbl))
+                         (pcol (first pcols))
+                         (buckets (fk-parent-buckets db ptable pcol tbl)))
                     (when (or (null buckets)
                               (not (nth-value 1 (gethash (sql-value-key v) buckets))))
                       (return-from row-fk-violation
@@ -1788,18 +1878,28 @@ duplicates if TABLE-FK-LIST already includes composite FKs."
                                       (%fk-format-child-cols tbl cidxs)
                                       ptable pcol)))))))
               (multiple-value-bind (ptbl pcols pidxs)
-                  (%fk-resolve-parent-cols db tname spec)
+                  (%fk-resolve-parent-cols db tbl spec)
                 (let* ((pcolls (%fk-col-collations ptbl pidxs))
                        (ck (%fk-tuple-key row cidxs pcolls)))
-                  (when ck
-                    (unless (some (lambda (pr) (equal ck (%fk-tuple-key pr pidxs pcolls)))
-                                  (asql-table-rows ptbl))
-                      (return-from row-fk-violation
-                        (cons "23503"
-                              (format nil "FOREIGN KEY constraint failed: ~A(~A) references ~A(~{~A~^, ~})"
-                                      tname
-                                      (%fk-format-child-cols tbl cidxs)
-                                      (asql-table-name ptbl) pcols))))))))))))
+                  (cond
+                    ((and (eq (fk-spec-match-type spec) :full)
+                          (null ck)
+                          (%fk-row-has-mixed-null-p row cidxs))
+                     (return-from row-fk-violation
+                       (cons "23503"
+                             (format nil "FOREIGN KEY constraint failed (MATCH FULL): ~A(~A) references ~A(~{~A~^, ~})"
+                                     tname
+                                     (%fk-format-child-cols tbl cidxs)
+                                     (asql-table-name ptbl) pcols))))
+                    (ck
+                     (unless (some (lambda (pr) (equal ck (%fk-tuple-key pr pidxs pcolls)))
+                                   (asql-table-rows ptbl))
+                       (return-from row-fk-violation
+                         (cons "23503"
+                               (format nil "FOREIGN KEY constraint failed: ~A(~A) references ~A(~{~A~^, ~})"
+                                       tname
+                                       (%fk-format-child-cols tbl cidxs)
+                                       (asql-table-name ptbl) pcols)))))))))))))
   nil)
 
 (defun row-violation (tbl row others db params)
@@ -3330,7 +3430,7 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                                       (first tfk)))
                               (asql-table-foreign-keys tbl)))
                 (return-from %exec-update-pk-in-fast nil))
-              (let ((specs (fk-child-specs-referencing db tname)))
+              (let ((specs (fk-child-specs-referencing db tname tbl)))
                 (when (and specs
                            (some (lambda (sp)
                                    (let ((pcols (third (third sp))))
@@ -3396,6 +3496,14 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
               (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count)))))))))
 
 (defun exec-update (db stmt params)
+  (when (stmt-update-where stmt)
+    (window-check-misuse (stmt-update-where stmt) "WHERE"))
+  (dolist (s (stmt-update-sets stmt))
+    (unless (eq (cdr s) :default)
+      (window-check-misuse (cdr s) "UPDATE")))
+  (when (stmt-update-returning stmt)
+    (dolist (it (stmt-update-returning stmt))
+      (window-check-misuse (select-item-expr it) "RETURNING")))
   (let ((tname (stmt-update-table stmt)))
     (multiple-value-bind (kind target) (%lookup-dml-target db tname)
       (when (eq kind :view)
@@ -3514,7 +3622,7 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                  (touches-parent-fk
                    (and (asql-db-foreign-keys db)
                         (or has-gen
-                            (let ((specs (fk-child-specs-referencing db tname)))
+                            (let ((specs (fk-child-specs-referencing db tname tbl)))
                               (when specs
                                 (let ((tnames (mapcar (lambda (s) (colinfo-name (aref cols (car s))))
                                                       resolved)))
@@ -3534,9 +3642,16 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                                   (some (lambda (tfk)
                                           (some (lambda (cn) (member cn tnames :test #'string=))
                                                 (first tfk)))
-                                        (asql-table-foreign-keys tbl))))))))
+                                        (asql-table-foreign-keys tbl)))))))
+                 (self-fk-cascade-p
+                   (and touches-parent-fk
+                        (some (lambda (spec)
+                                (or (eq (%fk-find-parent-table db tbl (second spec)) tbl)
+                                    (and (not (table-temp-p db tbl))
+                                         (string= (second spec) tname))))
+                              (table-fk-list tbl)))))
             (if touches-unique
-                (validate-row-set tbl new-rows changed db params)
+                (validate-row-set tbl new-rows changed db params self-fk-cascade-p)
                 (let ((ncols (length cols))
                       (strict-p (asql-table-strict tbl))
                       (pg-p (postgres-dialect-p))
@@ -3565,14 +3680,19 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                   (when (%table-has-checks-p tbl)
                     (validate-checks tbl changed db params))
                   (when touches-child-fk
-                    (validate-foreign-keys tbl changed db nil :replace new-rows))))
+                    (validate-foreign-keys tbl changed db nil :replace new-rows self-fk-cascade-p))))
             (if touches-parent-fk
                 (let ((snap (snapshot-all-table-rows db))
                       (old (asql-table-rows tbl))
                       (sorted (sort-without-rowid-row-list tbl new-rows)))
                   (setf (asql-table-rows tbl) sorted)
                   (clear-table-row-caches tbl)
-                  (handler-case (fk-enforce-parent-change db tname old new-rows params :update)
+                  (handler-case
+                      (progn
+                        (fk-enforce-parent-change db tname old new-rows params :update nil tbl)
+                        (when self-fk-cascade-p
+                          (let ((post (asql-table-rows tbl)))
+                            (validate-foreign-keys tbl post db nil :replace post))))
                     (error (e) (when snap (restore-table-rows-snapshot snap)) (error e)))
                   (sort-without-rowid-rows tbl))
                 (progn
@@ -3601,14 +3721,31 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
   "Cache mapping asql-table -> #(rows-head pk-col pk->cell prev-ht last-cell) for
 O(1) single-row INTEGER PRIMARY KEY DELETE lookup and unlink.")
 
-(defun %table-has-incoming-fk-p (db parent-table)
-  "T when any table in DB declares a FOREIGN KEY referencing PARENT-TABLE."
-  (maphash (lambda (k v)
-             (declare (ignore k))
-             (dolist (spec (%fk-table-all-specs v))
-               (when (string= (second spec) parent-table)
-                 (return-from %table-has-incoming-fk-p t))))
-           (asql-db-tables db))
+(defun %table-has-incoming-fk-p (db parent-table &optional parent-tbl)
+  "T when any table in DB (including TEMP tables) declares a FOREIGN KEY
+referencing PARENT-TABLE (or specifically PARENT-TBL when supplied).
+Permanent child tables never bind to TEMP parent tables."
+  (let* ((target (or parent-tbl
+                     (find-table-for-query db parent-table)
+                     (find-table db parent-table)))
+         (target-temp-p (and target (table-temp-p db target))))
+    (when (and (not target-temp-p) (asql-db-tables db))
+      (maphash (lambda (k v)
+                 (declare (ignore k))
+                 (dolist (spec (%fk-table-all-specs v))
+                   (when (string= (second spec) parent-table)
+                     (return-from %table-has-incoming-fk-p t))))
+               (asql-db-tables db)))
+    (let ((tt (asql-db-temp-tables db)))
+      (when (and tt (> (hash-table-count tt) 0))
+        (maphash (lambda (k v)
+                   (declare (ignore k))
+                   (dolist (spec (%fk-table-all-specs v))
+                     (when (and (string= (second spec) parent-table)
+                                (or (null target)
+                                    (eq (%fk-find-parent-table db v (second spec)) target)))
+                       (return-from %table-has-incoming-fk-p t))))
+                 tt))))
   nil)
 
 (defun %exec-delete-pk-fast (db stmt params tname tbl alias)
@@ -3636,7 +3773,7 @@ through to general EXEC-DELETE with zero mutation."
               (and ttrg (> (hash-table-count ttrg) 0)))
       (return-from %exec-delete-pk-fast nil)))
   (when (and (asql-db-foreign-keys db)
-             (%table-has-incoming-fk-p db tname))
+             (%table-has-incoming-fk-p db tname tbl))
     (return-from %exec-delete-pk-fast nil))
   ;; Verify table has a single-column ascending INTEGER PRIMARY KEY.
   (let* ((cols (asql-table-columns tbl))
@@ -3823,6 +3960,11 @@ quoted aliases like AS \"T\" stay distinct from unquoted t."
               (check-expr (select-item-expr it)))))))))
 
 (defun exec-delete (db stmt params)
+  (when (stmt-delete-where stmt)
+    (window-check-misuse (stmt-delete-where stmt) "WHERE"))
+  (when (stmt-delete-returning stmt)
+    (dolist (it (stmt-delete-returning stmt))
+      (window-check-misuse (select-item-expr it) "RETURNING")))
   (let ((tname (stmt-delete-table stmt)))
     (multiple-value-bind (kind target) (%lookup-dml-target db tname)
       (%check-delete-hidden-table-ref tname (stmt-delete-alias stmt)
@@ -3864,7 +4006,7 @@ quoted aliases like AS \"T\" stay distinct from unquoted t."
                 (sorted (sort-without-rowid-row-list tbl new-rows)))
             (setf (asql-table-rows tbl) sorted)
             (clear-table-row-caches tbl)
-            (handler-case (fk-enforce-parent-change db tname old new-rows params :delete)
+            (handler-case (fk-enforce-parent-change db tname old new-rows params :delete nil tbl)
               (error (e) (when snap (restore-table-rows-snapshot snap)) (error e)))
             (sort-without-rowid-rows tbl)))
         (when (zerop count)
@@ -3892,31 +4034,59 @@ quoted aliases like AS \"T\" stay distinct from unquoted t."
         (unless (sql-null-p v) (setf (gethash (sql-value-key v) ht) t))))
     ht))
 
-(defun fk-child-specs-referencing (db parent-table)
-  "Every FOREIGN KEY in DB that points at PARENT-TABLE, as
-(CHILD-TABLE CHILD-COLIDX FK-SPEC), where FK-SPEC is the TABLE-FK-LIST entry
-(CHILD-COLIDX-OR-LIST PARENT-TABLE PARENT-COLS ON-DELETE DEFERRABLE
-INITIALLY-DEFERRED [ON-UPDATE]).  Includes composite FKs from
-ASQL-TABLE-FOREIGN-KEYS without duplicates."
-  (let ((out nil))
-    (maphash (lambda (k v)
-               (declare (ignore k))
-               (dolist (spec (%fk-table-all-specs v))
-                 (when (string= (second spec) parent-table)
-                   (push (list v (first spec) spec) out))))
-             (asql-db-tables db))
+(defun fk-child-specs-referencing (db parent-table &optional parent-tbl)
+  "Every FOREIGN KEY in DB (including TEMP tables) that points at PARENT-TABLE
+(or specifically PARENT-TBL when supplied), as (CHILD-TABLE CHILD-COLIDX FK-SPEC),
+where FK-SPEC is the TABLE-FK-LIST entry (CHILD-COLIDX-OR-LIST PARENT-TABLE
+PARENT-COLS ON-DELETE DEFERRABLE INITIALLY-DEFERRED [ON-UPDATE [MATCH-TYPE]]).
+Permanent child tables never bind to TEMP parent tables; TEMP child tables
+resolve TEMP parents before permanent parents."
+  (let* ((target (or parent-tbl
+                     (find-table-for-query db parent-table)
+                     (find-table db parent-table)))
+         (target-temp-p (and target (table-temp-p db target)))
+         (out nil))
+    (when (and (not target-temp-p) (asql-db-tables db))
+      (maphash (lambda (k v)
+                 (declare (ignore k))
+                 (dolist (spec (%fk-table-all-specs v))
+                   (when (string= (second spec) parent-table)
+                     (push (list v (first spec) spec) out))))
+               (asql-db-tables db)))
+    (let ((tt (asql-db-temp-tables db)))
+      (when (and tt (> (hash-table-count tt) 0))
+        (maphash (lambda (k v)
+                   (declare (ignore k))
+                   (dolist (spec (%fk-table-all-specs v))
+                     (when (and (string= (second spec) parent-table)
+                                (or (null target)
+                                    (eq (%fk-find-parent-table db v (second spec)) target)))
+                       (push (list v (first spec) spec) out))))
+                 tt)))
     (nreverse out)))
 
 (defvar *fk-cascade-depth* 0
   "Current recursion depth of ON DELETE CASCADE / SET NULL.")
 
+(defvar *fk-cascade-state* nil
+  "When non-NIL inside FK-ENFORCE-PARENT-CHANGE, a mutable cons
+(DEFERRED-VALIDATIONS . DEFERRED-NO-ACTION) shared across all recursive frames
+and drained once by the outermost frame.")
+
 (defun snapshot-all-table-rows (db)
-  "Shallow copy of every table's row list, to roll a failed cascade back."
+  "Shallow copy of every table's row list (including TEMP tables), to roll a failed cascade back."
   (let ((out nil))
-    (maphash (lambda (k v)
-               (declare (ignore k))
-               (push (cons v (copy-list (asql-table-rows v))) out))
-             (asql-db-tables db))
+    (when (asql-db-tables db)
+      (maphash (lambda (k v)
+                 (declare (ignore k))
+                 (push (cons v (copy-list (asql-table-rows v))) out))
+               (asql-db-tables db)))
+    (let ((tt (asql-db-temp-tables db)))
+      (when (and tt (> (hash-table-count tt) 0))
+        (maphash (lambda (k v)
+                   (declare (ignore k))
+                   (push (cons v (copy-list (asql-table-rows v))) out))
+                 tt)))
     out))
 
 (defun restore-table-rows-snapshot (snap)
@@ -3991,149 +4161,199 @@ changed value, or NIL when 1-to-1 pairing is unavailable."
               (%fk-format-child-cols ctbl cidxs)
               ptable pcols)))
 
-(defun fk-enforce-parent-change (db ptable old-rows new-rows &optional params (event :delete) key-changes)
+(defun fk-enforce-parent-change (db ptable old-rows new-rows &optional params (event :delete) key-changes parent-tbl)
   "Apply the referential actions of PTABLE's child FOREIGN KEYs after a DELETE
 or UPDATE (EVENT is :delete or :update) changed PTABLE's rows from OLD-ROWS to
 NEW-ROWS.  Supports single and composite foreign keys, ON DELETE/UPDATE CASCADE,
 SET NULL, SET DEFAULT, RESTRICT, and NO ACTION (deferred for DEFERRABLE
-INITIALLY DEFERRED keys).  Only runs when PRAGMA foreign_keys is ON and
-PTABLE's NEW-ROWS are already installed in the catalog."
+INITIALLY DEFERRED keys).
+
+Ordering guarantees across multi-FK child tables and recursive cascade trees:
+- Phase 0: RESTRICT fires immediately against pre-action child rows.
+- Phase 1: Snapshot each child table's original rows and plan ALL CASCADE,
+  SET NULL, and SET DEFAULT matches against those unmodified rows (NO ACTION
+  is pushed onto *FK-DEFERRED-NO-ACTION*).
+- Phase 2a: Apply mutations to ALL sibling child tables before recursing.
+- Phase 2b: Recurse on queued delete/update transitions.
+- Phase 3 (outermost frame): Validate post-action constraints on modified tables.
+- Phase 4 (outermost frame): Evaluate all queued NO ACTION checks against
+  post-cascade child rows."
   (when (and db (asql-db-foreign-keys db) old-rows)
     (when (> *fk-cascade-depth* 64)
       (error 'sql-runtime-error :code "54001"
              :message "FOREIGN KEY cascade depth exceeded"))
-    (let ((specs (fk-child-specs-referencing db ptable)))
+    (let* ((outer-p (null *fk-cascade-state*))
+           (*fk-cascade-state* (or *fk-cascade-state* (cons nil nil)))
+           (specs (fk-child-specs-referencing db ptable parent-tbl)))
       (when specs
-        (dolist (spec specs)
-          (let* ((ctbl (first spec))
-                 (fkspec (third spec))
-                 (cidxs (%fk-spec-child-cols fkspec))
-                 (ctname (asql-table-name ctbl))
-                 (action (%fk-spec-action ctbl fkspec event)))
-            (multiple-value-bind (ptbl pcols pidxs)
-                (%fk-resolve-parent-cols db ctname fkspec)
-              (let* ((pcolls (%fk-col-collations ptbl pidxs))
-                     (removed (fk-removed-tuple-keys old-rows new-rows pidxs pcolls))
-                     (umap (when (eq event :update)
-                             (fk-update-key-map old-rows new-rows pidxs key-changes pcolls)))
-                     (affected-ht (if (and (eq event :update) umap
-                                           (member action '(:cascade :restrict :set-null :set-default)))
-                                      umap
-                                      removed)))
-                (when (and (> (hash-table-count affected-ht) 0)
-                           (some (lambda (r)
-                                   (fk-row-removed-tuple-p r cidxs affected-ht pcolls))
-                                 (asql-table-rows ctbl)))
-                  (cond
-                    ((and (eq event :delete) (eq action :cascade))
-                     (let ((before (asql-table-rows ctbl))
-                           (keep nil))
-                       (dolist (r before)
-                         (unless (fk-row-removed-tuple-p r cidxs removed pcolls)
-                           (push r keep)))
-                       (setq keep (nreverse keep))
-                       (setf (asql-table-rows ctbl) keep)
-                       (clear-table-row-caches ctbl)
-                       (db-mark-dirty-structural db t)
-                       (db-mark-table-dirty db ctname)
-                       (let ((*fk-cascade-depth* (1+ *fk-cascade-depth*)))
-                         (fk-enforce-parent-change db ctname before keep params :delete))))
-                    ((and (eq event :update) (eq action :cascade))
-                     (when (null umap)
-                       (error 'sql-runtime-error :code "23503"
-                              :message (%fk-format-violation ctbl cidxs ptable pcols)))
-                     (let ((before (asql-table-rows ctbl))
-                           (newrows nil)
-                           (changed nil)
-                           (cpairs nil))
-                       (dolist (r before)
-                         (let* ((rk (%fk-tuple-key r cidxs pcolls))
-                                (nvals (and rk (gethash rk umap))))
-                           (if nvals
-                               (let ((nr (vec-copy r)))
-                                 (do ((cs cidxs (cdr cs))
-                                      (vs nvals (cdr vs)))
-                                     ((null cs))
-                                   (setf (aref nr (car cs)) (car vs)))
-                                 (compute-generated-columns ctbl nr db params)
-                                 (push nr changed)
-                                 (push nr newrows)
-                                 (push (cons r nr) cpairs))
-                               (push r newrows))))
-                       (setq newrows (nreverse newrows)
-                             changed (nreverse changed)
-                             cpairs (nreverse cpairs))
-                       (setf (asql-table-rows ctbl)
-                             (sort-without-rowid-row-list ctbl newrows))
-                       (clear-table-row-caches ctbl)
-                       (db-mark-dirty-structural db t)
-                       (db-mark-table-dirty db ctname)
-                       (validate-row-set ctbl (asql-table-rows ctbl) changed db params)
-                       (let ((*fk-cascade-depth* (1+ *fk-cascade-depth*)))
-                         (fk-enforce-parent-change db ctname before newrows params :update cpairs))))
-                    ((eq action :set-null)
-                     (let ((before (asql-table-rows ctbl))
-                           (newrows nil)
-                           (changed nil)
-                           (cpairs nil))
-                       (dolist (r before)
-                         (if (fk-row-removed-tuple-p r cidxs affected-ht pcolls)
-                             (let ((nr (vec-copy r)))
-                               (dolist (ci cidxs)
-                                 (setf (aref nr ci) +sql-null+))
-                               (compute-generated-columns ctbl nr db params)
-                               (push nr changed)
-                               (push nr newrows)
-                               (push (cons r nr) cpairs))
-                             (push r newrows)))
-                       (setq newrows (nreverse newrows)
-                             changed (nreverse changed)
-                             cpairs (nreverse cpairs))
-                       (setf (asql-table-rows ctbl)
-                             (sort-without-rowid-row-list ctbl newrows))
-                       (clear-table-row-caches ctbl)
-                       (db-mark-table-dirty db ctname)
-                       ;; NOT NULL / CHECK / UNIQUE / FOREIGN KEY still hold
-                       (validate-row-set ctbl (asql-table-rows ctbl) changed db params)
-                       (let ((*fk-cascade-depth* (1+ *fk-cascade-depth*)))
-                         (fk-enforce-parent-change db ctname before newrows params :update cpairs))))
-                    ((eq action :set-default)
-                     (let ((before (asql-table-rows ctbl))
-                           (dvals (%fk-child-default-vals ctbl cidxs db params))
-                           (newrows nil)
-                           (changed nil)
-                           (cpairs nil))
-                       (dolist (r before)
-                         (if (fk-row-removed-tuple-p r cidxs affected-ht pcolls)
-                             (let ((nr (vec-copy r)))
-                               (do ((cs cidxs (cdr cs))
-                                    (vs dvals (cdr vs)))
-                                   ((null cs))
-                                 (setf (aref nr (car cs)) (car vs)))
-                               (compute-generated-columns ctbl nr db params)
-                               (push nr changed)
-                               (push nr newrows)
-                               (push (cons r nr) cpairs))
-                             (push r newrows)))
-                       (setq newrows (nreverse newrows)
-                             changed (nreverse changed)
-                             cpairs (nreverse cpairs))
-                       (setf (asql-table-rows ctbl)
-                             (sort-without-rowid-row-list ctbl newrows))
-                       (clear-table-row-caches ctbl)
-                       (db-mark-table-dirty db ctname)
-                       ;; NOT NULL / CHECK / UNIQUE / FOREIGN KEY still hold
-                       (validate-row-set ctbl (asql-table-rows ctbl) changed db params)
-                       (let ((*fk-cascade-depth* (1+ *fk-cascade-depth*)))
-                         (fk-enforce-parent-change db ctname before newrows params :update cpairs))))
-                    ((and (not (eq action :restrict))
-                          (or (asql-db-defer-fk-all db)
-                              (and (fifth fkspec) (sixth fkspec))))
-                     ;; a deferred NO ACTION violation is reported at COMMIT
-                     (setf (asql-db-deferred-fk-pending db) t))
-                    (t
-                     (error 'sql-runtime-error :code "23503"
-                            :message (%fk-format-violation ctbl cidxs ptable pcols))))))))))))
+        (let ((ctbl-plans (make-hash-table :test 'eq))
+              (plan-order nil)
+              (resolved-specs nil)
+              (pending-recursions nil))
+          ;; Phase 0: resolve every spec, snapshot each child table's original
+          ;; rows once, and enforce RESTRICT immediately.
+          (dolist (spec specs)
+            (let* ((ctbl (first spec))
+                   (fkspec (third spec))
+                   (cidxs (%fk-spec-child-cols fkspec))
+                   (action (%fk-spec-action ctbl fkspec event)))
+              (multiple-value-bind (ptbl pcols pidxs)
+                  (%fk-resolve-parent-cols db ctbl fkspec)
+                (let* ((pcolls (%fk-col-collations ptbl pidxs))
+                       (removed (fk-removed-tuple-keys old-rows new-rows pidxs pcolls))
+                       (umap (when (eq event :update)
+                               (fk-update-key-map old-rows new-rows pidxs key-changes pcolls)))
+                       (affected-ht (if (and (eq event :update) umap
+                                             (member action '(:cascade :restrict :set-null :set-default)))
+                                        umap
+                                        removed))
+                       (plan (gethash ctbl ctbl-plans)))
+                  (unless plan
+                    (setq plan (list (asql-table-rows ctbl)
+                                     (make-hash-table :test 'eql)
+                                     (make-hash-table :test 'eql)))
+                    (setf (gethash ctbl ctbl-plans) plan)
+                    (push ctbl plan-order))
+                  (let ((orig-rows (first plan)))
+                    (when (and (> (hash-table-count affected-ht) 0)
+                               (some (lambda (r)
+                                       (fk-row-removed-tuple-p r cidxs affected-ht pcolls))
+                                     orig-rows))
+                      (when (eq action :restrict)
+                        (error 'sql-runtime-error :code "23503"
+                               :message (%fk-format-violation ctbl cidxs ptable pcols)))
+                      (push (list ctbl fkspec cidxs action pcols pcolls affected-ht umap plan)
+                            resolved-specs)))))))
+          (setq plan-order (nreverse plan-order)
+                resolved-specs (nreverse resolved-specs))
+          ;; Phase 1: plan all non-RESTRICT matches against each child table's
+          ;; unmodified original rows.
+          (dolist (rs resolved-specs)
+            (let* ((ctbl (first rs))
+                   (fkspec (second rs))
+                   (cidxs (third rs))
+                   (action (fourth rs))
+                   (pcols (fifth rs))
+                   (pcolls (sixth rs))
+                   (affected-ht (seventh rs))
+                   (umap (eighth rs))
+                   (plan (ninth rs))
+                   (orig-rows (first plan))
+                   (deleted-ht (second plan))
+                   (patch-ht (third plan)))
+              (cond
+                ((and (eq event :delete) (eq action :cascade))
+                 (let ((idx 0))
+                   (dolist (r orig-rows)
+                     (when (fk-row-removed-tuple-p r cidxs affected-ht pcolls)
+                       (setf (gethash idx deleted-ht) t))
+                     (incf idx))))
+                ((and (eq event :update) (eq action :cascade))
+                 (when (null umap)
+                   (error 'sql-runtime-error :code "23503"
+                          :message (%fk-format-violation ctbl cidxs ptable pcols)))
+                 (let ((idx 0))
+                   (dolist (r orig-rows)
+                     (let* ((rk (%fk-tuple-key r cidxs pcolls))
+                            (nvals (and rk (gethash rk umap))))
+                       (when nvals
+                         (push (cons cidxs nvals) (gethash idx patch-ht))))
+                     (incf idx))))
+                ((eq action :set-null)
+                 (let ((nvals (make-list (length cidxs) :initial-element +sql-null+))
+                       (idx 0))
+                   (dolist (r orig-rows)
+                     (when (fk-row-removed-tuple-p r cidxs affected-ht pcolls)
+                       (push (cons cidxs nvals) (gethash idx patch-ht)))
+                     (incf idx))))
+                ((eq action :set-default)
+                 (let ((dvals (%fk-child-default-vals ctbl cidxs db params))
+                       (idx 0))
+                   (dolist (r orig-rows)
+                     (when (fk-row-removed-tuple-p r cidxs affected-ht pcolls)
+                       (push (cons cidxs dvals) (gethash idx patch-ht)))
+                     (incf idx))))
+                (t
+                 ;; Defer NO ACTION until the entire cascade finishes.
+                 (push (list ctbl fkspec cidxs ptable pcols pcolls affected-ht)
+                       (cdr *fk-cascade-state*))))))
+          ;; Phase 2a: apply mutations to ALL sibling child tables before recursing.
+          (dolist (ctbl plan-order)
+            (let* ((plan (gethash ctbl ctbl-plans))
+                   (orig-rows (first plan))
+                   (deleted-ht (second plan))
+                   (patch-ht (third plan))
+                   (has-del (> (hash-table-count deleted-ht) 0))
+                   (has-patch (> (hash-table-count patch-ht) 0)))
+              (when (or has-del has-patch)
+                (let ((ctname (asql-table-name ctbl))
+                      (after-del nil)
+                      (newrows nil)
+                      (cpairs nil)
+                      (idx 0))
+                  (dolist (r orig-rows)
+                    (cond
+                      ((gethash idx deleted-ht)
+                       nil)
+                      ((gethash idx patch-ht)
+                       (let ((nr (vec-copy r)))
+                         (dolist (patch (nreverse (gethash idx patch-ht)))
+                           (do ((cs (car patch) (cdr cs))
+                                (vs (cdr patch) (cdr vs)))
+                               ((null cs))
+                             (setf (aref nr (car cs)) (car vs))))
+                         (compute-generated-columns ctbl nr db params)
+                         (push r after-del)
+                         (push nr newrows)
+                         (push (cons r nr) cpairs)))
+                      (t
+                       (push r after-del)
+                       (push r newrows)))
+                    (incf idx))
+                  (setq after-del (nreverse after-del)
+                        newrows (nreverse newrows)
+                        cpairs (nreverse cpairs))
+                  (setf (asql-table-rows ctbl)
+                        (sort-without-rowid-row-list ctbl newrows))
+                  (clear-table-row-caches ctbl)
+                  (when (or has-del cpairs)
+                    (db-mark-dirty-structural db t))
+                  (db-mark-table-dirty db ctname)
+                  (pushnew ctbl (car *fk-cascade-state*) :test #'eq)
+                  (when has-del
+                    (push (list :delete ctname orig-rows after-del nil ctbl)
+                          pending-recursions))
+                  (when cpairs
+                    (push (list :update ctname after-del newrows cpairs ctbl)
+                          pending-recursions))))))
+          ;; Phase 2b: recurse on all queued delete/update transitions.
+          (dolist (rec (nreverse pending-recursions))
+            (let ((*fk-cascade-depth* (1+ *fk-cascade-depth*)))
+              (fk-enforce-parent-change db (second rec) (third rec) (fourth rec)
+                                        params (first rec) (fifth rec) (sixth rec))))))
+      (when outer-p
+        ;; Phase 3: validate surviving rows of every modified child table.
+        (dolist (ctbl (nreverse (car *fk-cascade-state*)))
+          (let ((rows (asql-table-rows ctbl)))
+            (when rows
+              (validate-row-set ctbl rows rows db params))))
+        ;; Phase 4: check all deferred NO ACTION specs against final post-cascade rows.
+        (dolist (na (nreverse (cdr *fk-cascade-state*)))
+          (let* ((ctbl (first na))
+                 (fkspec (second na))
+                 (cidxs (third na))
+                 (ptbl-name (fourth na))
+                 (pcols (fifth na))
+                 (pcolls (sixth na))
+                 (affected-ht (seventh na)))
+            (when (some (lambda (r)
+                          (fk-row-removed-tuple-p r cidxs affected-ht pcolls))
+                        (asql-table-rows ctbl))
+              (if (or (asql-db-defer-fk-all db)
+                      (and (fifth fkspec) (sixth fkspec)))
+                  (setf (asql-db-deferred-fk-pending db) t)
+                  (error 'sql-runtime-error :code "23503"
+                         :message (%fk-format-violation ctbl cidxs ptbl-name pcols)))))))))
   t)
 
 (defun exec-alter-add-column (db stmt)
@@ -4291,9 +4511,9 @@ the last remaining column is refused loudly rather than left dangling."
         (error 'sql-unsupported-error
                :message (format nil "cannot drop column ~S: a CHECK constraint refers to it"
                                 cname))))
-    (dolist (spec (fk-child-specs-referencing db tname))
+    (dolist (spec (fk-child-specs-referencing db tname tbl))
       (let* ((fkspec (third spec))
-             (pcols (%fk-spec-parent-cols db fkspec)))
+             (pcols (%fk-spec-parent-cols db fkspec (first spec))))
         (when (and pcols (member cname pcols :test #'string=))
           (error 'sql-unsupported-error
                  :message (format nil "cannot drop column ~S: FOREIGN KEY ~A(~A) references it"
@@ -5230,10 +5450,11 @@ on duplicate PK so EXEC-STATEMENT-1 resets LAST_CHANGES and signals 23505)."
                                          (consp (cdr uc)) (null (cddr uc)))
                                 (let* ((ent (cadr uc))
                                        (cs (first ent))
-                                       (ht (third ent)))
+                                       (node (third ent)))
                                   (when (and (consp cs) (null (cdr cs))
                                              (= (car cs) pk-col)
-                                             (not (nth-value 1 (gethash pk-val ht))))
+                                             (uc-node-p node)
+                                             (not (uc-node-has-key-p node pk-val)))
                                     (let ((row (make-array ncols)))
                                       (cond
                                         ((= ncols 3)
@@ -5245,7 +5466,9 @@ on duplicate PK so EXEC-STATEMENT-1 resets LAST_CHANGES and signals 23505)."
                                         ((= ncols 4)
                                          (setf (aref row 0) v0 (aref row 1) v1
                                                (aref row 2) v2 (aref row 3) v3)))
-                                      (setf (gethash pk-val ht) t)
+                                      (let ((m (uc-node-ensure-mutable node 1)))
+                                        (uc-node-add-key m pk-val)
+                                        (setf (third ent) m))
                                       (let ((cell (cons row nil))
                                             (rt (asql-table-rows-tail tbl)))
                                         (if (and rt (eq (car rt) old))

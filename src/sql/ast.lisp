@@ -96,7 +96,7 @@
 ;; :cascade or :set-null; DEFERRABLE / INITIALLY-DEFERRED record the SQLite
 ;; DEFERRABLE clause (a deferred FK is checked at COMMIT, not per statement).
 (defstruct fk-def parent cols (on-delete :no-action) (on-update :no-action)
-  deferrable initially-deferred)
+  deferrable initially-deferred (match-type :simple))
 
 (defstruct col-def name type not-null primary-key unique default checks references
   (default-text nil)
@@ -265,6 +265,7 @@
             like-expr-ilike-p
             row-expr make-row-expr row-expr-p row-expr-items
             fk-def-on-update
+            fk-def-match-type
             col-def-pk-desc
             stmt-insert-extra-conflicts
             stmt-insert-default-values
