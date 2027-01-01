@@ -4,6 +4,7 @@
   (export '(fk-spec-child-col-idxs
             fk-spec-on-delete
             fk-spec-on-update
+            fk-spec-match-type
             fk-parent-col-names
             fk-resolve-parent-cols
             fk-action-for-event
@@ -52,6 +53,10 @@
   "ON UPDATE referential action keyword of FK SPEC."
   (or (seventh spec) :no-action))
 
+(defun fk-spec-match-type (spec)
+  "MATCH type keyword of FK SPEC (:simple, :full, or :partial)."
+  (or (eighth spec) :simple))
+
 (defun fk-action-for-event (spec event)
   "Effective referential action keyword of FK SPEC for parent EVENT (:DELETE or :UPDATE)."
   (case event
@@ -67,7 +72,7 @@
 
 (defun table-fk-list (tbl)
   "Every FOREIGN KEY of TBL as
-(CHILD-COLIDX PARENT-TABLE PARENT-COLS ON-DELETE DEFERRABLE INITIALLY-DEFERRED ON-UPDATE).
+(CHILD-COLIDX PARENT-TABLE PARENT-COLS ON-DELETE DEFERRABLE INITIALLY-DEFERRED ON-UPDATE MATCH-TYPE).
 Includes single-column FKs from COLINFO-FKS and composite table-level FKs from
 (ASQL-TABLE-FOREIGN-KEYS TBL) when that slot is present on the table struct.
 For composite FKs, CHILD-COLIDX is a list of column indices."
@@ -81,7 +86,8 @@ For composite FKs, CHILD-COLIDX is a list of column indices."
                       (fk-def-on-delete fk)
                       (fk-def-deferrable fk)
                       (fk-def-initially-deferred fk)
-                      (fk-def-on-update fk))
+                      (fk-def-on-update fk)
+                      (or (fk-def-match-type fk) :simple))
                 out))))
     (when (fboundp 'asql-table-foreign-keys)
       (let ((tfks (funcall 'asql-table-foreign-keys tbl)))
@@ -114,7 +120,8 @@ For composite FKs, CHILD-COLIDX is a list of column indices."
                             (fk-def-on-delete fk)
                             (fk-def-deferrable fk)
                             (fk-def-initially-deferred fk)
-                            (fk-def-on-update fk))
+                            (fk-def-on-update fk)
+                            (or (fk-def-match-type fk) :simple))
                       out)))))))
     (nreverse out)))
 
@@ -220,6 +227,7 @@ non-expression UNIQUE index on PTBL (column order may differ, matching SQLite)."
 key of an existing parent table (single or composite), else the foreign key
 mismatch message."
   (let* ((ptable (second spec))
+         (cname-str (if (asql-table-p child-name) (asql-table-name child-name) child-name))
          (ptbl (%fk-find-parent-table db child-name ptable)))
     (if ptbl
         (let* ((cidxs (fk-spec-child-col-idxs spec))
@@ -234,9 +242,9 @@ mismatch message."
                    (fk-parent-key-ok-p db ptbl positions))
               nil
               (format nil "foreign key mismatch - \"~A\" referencing \"~A\""
-                      child-name (asql-table-name ptbl))))
+                      cname-str (asql-table-name ptbl))))
         (format nil "foreign key mismatch - \"~A\" referencing \"~A\""
-                child-name ptable))))
+                cname-str ptable))))
 
 (defun fk-resolve-parent-cols (db child-name spec)
   "Resolve SPEC's referenced parent key for a foreign key of CHILD-NAME.
@@ -499,17 +507,28 @@ for a referencing child violation."
                                 ptable
                                 (%fk-format-cols pcol-list))))))
 
-(defun validate-foreign-keys (tbl rows db &optional force-deferred self-mode self-rows)
+(defun %fk-row-has-mixed-null-p (row col-idxs)
+  "True when ROW has at least one SQL NULL and at least one non-NULL value across COL-IDXS."
+  (let ((has-null nil)
+        (has-non-null nil))
+    (dolist (ci col-idxs)
+      (if (sql-null-p (aref row ci))
+          (setq has-null t)
+          (setq has-non-null t)))
+    (and has-null has-non-null)))
+
+(defun validate-foreign-keys (tbl rows db &optional force-deferred self-mode self-rows skip-self-fk)
   "Enforce TBL's FOREIGN KEYs (single-column and composite) on ROWS when PRAGMA
-foreign_keys is ON.  A NULL in any child key column always satisfies the
-constraint (MATCH SIMPLE, SQL standard).  A DEFERRABLE INITIALLY DEFERRED
-foreign key is skipped here (recording that a COMMIT-time check is due) unless
-FORCE-DEFERRED is true, as it is for the COMMIT-time sweep run by
-VALIDATE-ALL-FOREIGN-KEYS.
+foreign_keys is ON.  Under MATCH SIMPLE (the default), a NULL in any child key
+column satisfies the constraint.  Under MATCH FULL, mixed NULL/non-NULL composite
+keys fail with SQLSTATE 23503.  A DEFERRABLE INITIALLY DEFERRED foreign key is
+skipped here (recording that a COMMIT-time check is due) unless FORCE-DEFERRED
+is true, as it is for the COMMIT-time sweep run by VALIDATE-ALL-FOREIGN-KEYS.
 When SELF-MODE is :APPEND or :REPLACE, self-referencing FKs validate parent
 keys against SELF-ROWS (combined with existing buckets for :APPEND, or
 replacing them for :REPLACE) so multi-row self-referencing INSERT/UPDATE
-matches SQLite."
+matches SQLite.  When SKIP-SELF-FK is true, self-referencing FKs are deferred
+to the caller's post-cascade validation pass."
   (when (and db (asql-db-foreign-keys db))
     (let ((cols (asql-table-columns tbl))
           (tname (asql-table-name tbl)))
@@ -517,38 +536,51 @@ matches SQLite."
         (if (and (not force-deferred) (%fk-child-deferred-p db spec))
             (setf (asql-db-deferred-fk-pending db) t)
             (multiple-value-bind (ptable pcols)
-                (fk-resolve-parent-cols db tname spec)
+                (fk-resolve-parent-cols db tbl spec)
               (let* ((cidxs (fk-spec-child-col-idxs spec))
-                     (self-p (and self-mode
-                                  (or (eq (%fk-find-parent-table db tbl (second spec)) tbl)
-                                      (and (not (table-temp-p db tbl))
-                                           (string= ptable tname)))))
-                     (buckets (unless (and self-p (eq self-mode :replace))
-                                (fk-parent-buckets db ptable pcols tbl)))
-                     (extra-keys (when self-p
-                                   (let* ((tcnames (table-col-names tbl))
-                                          (pidxs (mapcar (lambda (pn)
-                                                           (position pn tcnames :test #'string=))
-                                                         pcols)))
-                                     (when (every #'identity pidxs)
-                                       (let ((ht (make-hash-table :test 'equal)))
-                                         (dolist (sr self-rows ht)
-                                           (let ((sk (%fk-row-key sr pidxs)))
-                                             (when sk
-                                               (setf (gethash sk ht) t))))))))))
-                (dolist (r rows)
-                  (let ((k (%fk-row-key r cidxs)))
-                    (when k
-                      (unless (or (and buckets (nth-value 1 (gethash k buckets)))
-                                  (and extra-keys (nth-value 1 (gethash k extra-keys))))
-                        (let ((child-names (mapcar (lambda (ci) (colinfo-name (aref cols ci)))
-                                                   cidxs)))
-                          (error 'sql-runtime-error :code "23503"
-                                 :message (format nil "FOREIGN KEY constraint failed: ~A.~A references ~A(~A)"
-                                                  tname
-                                                  (%fk-format-cols child-names)
-                                                  ptable
-                                                  (%fk-format-cols pcols))))))))))))))
+                     (is-self-p (or (eq (%fk-find-parent-table db tbl (second spec)) tbl)
+                                    (and (not (table-temp-p db tbl))
+                                         (string= ptable tname)))))
+                (unless (and skip-self-fk is-self-p)
+                  (let* ((self-p (and self-mode is-self-p))
+                         (match-full-p (and (eq (fk-spec-match-type spec) :full)
+                                            (not (null (cdr cidxs)))))
+                         (buckets (unless (and self-p (eq self-mode :replace))
+                                    (fk-parent-buckets db ptable pcols tbl)))
+                         (extra-keys (when self-p
+                                       (let* ((tcnames (table-col-names tbl))
+                                              (pidxs (mapcar (lambda (pn)
+                                                               (position pn tcnames :test #'string=))
+                                                             pcols)))
+                                         (when (every #'identity pidxs)
+                                           (let ((ht (make-hash-table :test 'equal)))
+                                             (dolist (sr self-rows ht)
+                                               (let ((sk (%fk-row-key sr pidxs)))
+                                                 (when sk
+                                                   (setf (gethash sk ht) t))))))))))
+                    (dolist (r rows)
+                      (let ((k (%fk-row-key r cidxs)))
+                        (cond
+                          ((and match-full-p (null k) (%fk-row-has-mixed-null-p r cidxs))
+                           (let ((child-names (mapcar (lambda (ci) (colinfo-name (aref cols ci)))
+                                                      cidxs)))
+                             (error 'sql-runtime-error :code "23503"
+                                    :message (format nil "FOREIGN KEY constraint failed (MATCH FULL): ~A.~A references ~A(~A)"
+                                                     tname
+                                                     (%fk-format-cols child-names)
+                                                     ptable
+                                                     (%fk-format-cols pcols)))))
+                          (k
+                           (unless (or (and buckets (nth-value 1 (gethash k buckets)))
+                                       (and extra-keys (nth-value 1 (gethash k extra-keys))))
+                             (let ((child-names (mapcar (lambda (ci) (colinfo-name (aref cols ci)))
+                                                        cidxs)))
+                               (error 'sql-runtime-error :code "23503"
+                                      :message (format nil "FOREIGN KEY constraint failed: ~A.~A references ~A(~A)"
+                                                       tname
+                                                       (%fk-format-cols child-names)
+                                                       ptable
+                                                       (%fk-format-cols pcols)))))))))))))))))
   t)
 
 (defun validate-all-foreign-keys (db)
@@ -934,8 +966,8 @@ any key part makes the row distinct, exactly like SQLite."
         (asql-table-unique-cache tbl) nil))
 
 (defun ensure-table-unique-cache (tbl)
-  "Return ((COLS COLLS HT) ...) for TBL's PK/UNIQUE constraints, built lazily
-once and kept in sync across O(1) EXEC-INSERT appends."
+  "Return ((COLS COLLS UC-NODE) ...) for TBL's PK/UNIQUE constraints, built lazily
+once and kept in sync across O(1) EXEC-INSERT appends and CoW detached views."
   (let* ((rows (asql-table-rows tbl))
          (cols (asql-table-columns tbl))
          (uc (asql-table-unique-cache tbl)))
@@ -944,14 +976,19 @@ once and kept in sync across O(1) EXEC-INSERT appends."
         (let ((entries nil))
           (dolist (cs (unique-constraint-columns tbl))
             (let ((colls (mapcar (lambda (ci) (colinfo-collation (aref cols ci))) cs))
-                  (ht (make-hash-table :test 'equal)))
+                  (ht (make-hash-table :test 'equal :size (max 16 (length rows)))))
               (dolist (r rows)
                 (let ((nulls nil))
                   (dolist (ci cs)
                     (when (sql-null-p (aref r ci)) (setq nulls t)))
                   (unless nulls
                     (setf (gethash (unique-key-values r cs colls) ht) t))))
-              (push (list cs colls ht) entries)))
+              (push (list cs colls (make-uc-node :ht ht
+                                                 :parent nil
+                                                 :size (hash-table-count ht)
+                                                 :depth 0
+                                                 :shared-p nil))
+                    entries)))
           (setq entries (nreverse entries))
           (setf (asql-table-unique-cache tbl) (cons rows entries))
           entries))))
@@ -1075,10 +1112,10 @@ every check succeeds.  Leaves TBL untouched on any error."
                  (error 'sql-runtime-error :code "23502"
                         :message (format nil "NOT NULL constraint failed: ~A.~A"
                                          tname (colinfo-name (aref cols i)))))))))))
-    ;; 2. PK / UNIQUE check against cached hash tables (no mutation yet)
+    ;; 2. PK / UNIQUE check against cached CoW UC-NODEs (no mutation yet)
     (let ((entries (ensure-table-unique-cache tbl))
           (pending-keys nil)
-          (single-ht nil)
+          (single-ent nil)
           (single-key nil)
           (single-has-key nil))
       (if (and single-row-p entries (null (cdr entries)) (null (cdr (first (car entries)))))
@@ -1087,18 +1124,18 @@ every check succeeds.  Leaves TBL untouched on any error."
                  (ent (car entries))
                  (cs (first ent))
                  (ci (car cs))
-                 (ht (third ent))
+                 (node (third ent))
                  (v (aref r ci)))
             (unless (sql-null-p v)
               (let ((k (if (integerp v) v (sql-collate-key v (car (second ent))))))
-                (when (nth-value 1 (gethash k ht))
+                (when (uc-node-has-key-p node k)
                   (error 'sql-runtime-error :code "23505"
                          :message (unique-violation-message tbl cs)))
-                (setq single-ht ht single-key k single-has-key t))))
+                (setq single-ent ent single-key k single-has-key t))))
           (dolist (ent entries)
             (let* ((cs (first ent))
                    (colls (second ent))
-                   (ht (third ent))
+                   (node (third ent))
                    (batch-seen (when (not single-row-p) (make-hash-table :test 'equal)))
                    (ekeys nil))
               (dolist (r new-rows)
@@ -1107,13 +1144,14 @@ every check succeeds.  Leaves TBL untouched on any error."
                     (when (sql-null-p (aref r ci)) (setq nulls t)))
                   (unless nulls
                     (let ((k (unique-key-values r cs colls)))
-                      (when (or (nth-value 1 (gethash k ht))
+                      (when (or (uc-node-has-key-p node k)
                                 (and batch-seen (nth-value 1 (gethash k batch-seen))))
                         (error 'sql-runtime-error :code "23505"
                                :message (unique-violation-message tbl cs)))
                       (when batch-seen (setf (gethash k batch-seen) t))
                       (push k ekeys)))))
-              (push (cons ht ekeys) pending-keys))))
+              (when ekeys
+                (push (cons ent ekeys) pending-keys)))))
       ;; 3. Unique/expression indexes (skip with zero list allocation when none apply)
       (multiple-value-bind (has-uniq-ix has-expr-ix)
           (%table-has-unique-or-expr-index-p db tbl)
@@ -1126,12 +1164,17 @@ every check succeeds.  Leaves TBL untouched on any error."
         (validate-checks tbl new-rows db params))
       (when (and db (asql-db-foreign-keys db))
         (validate-foreign-keys tbl new-rows db nil :append new-rows))
-      ;; 5. Commit in-memory mutations atomically in O(1)
+      ;; 5. Commit in-memory mutations atomically in O(1) amortized (CoW-safe)
       (if single-has-key
-          (setf (gethash single-key single-ht) t)
+          (let ((m (uc-node-ensure-mutable (third single-ent) 1)))
+            (uc-node-add-key m single-key)
+            (setf (third single-ent) m))
           (dolist (pe pending-keys)
-            (let ((ht (car pe)))
-              (dolist (k (cdr pe)) (setf (gethash k ht) t)))))
+            (let* ((ent (car pe))
+                   (ekeys (cdr pe))
+                   (m (uc-node-ensure-mutable (third ent) (length ekeys))))
+              (dolist (k ekeys) (uc-node-add-key m k))
+              (setf (third ent) m))))
       (let ((old (asql-table-rows tbl))
             (new-last (if single-row-p new-rows (last new-rows))))
         (if old
@@ -1148,7 +1191,7 @@ every check succeeds.  Leaves TBL untouched on any error."
         (when (asql-table-col-hash tbl)
           (setf (asql-table-col-hash tbl) nil))))))
 
-(defun validate-row-set (tbl all-rows check-rows db params)
+(defun validate-row-set (tbl all-rows check-rows db params &optional skip-self-fk)
   "Validate constraints for a statement whose post-statement rows are ALL-ROWS.
 NOT NULL / CHECK / FOREIGN KEY are evaluated only on CHECK-ROWS (the rows the
 statement actually wrote), so loading N rows stays linear instead of re-checking
@@ -1198,7 +1241,7 @@ compare against EVERY row of ALL-ROWS."
     (validate-unique-indexes tbl all-rows db params)
     (check-expression-indexes tbl all-rows db params)
   (validate-checks tbl check-rows db params)
-  (validate-foreign-keys tbl check-rows db nil :replace all-rows)
+  (validate-foreign-keys tbl check-rows db nil :replace all-rows skip-self-fk)
   t)
 
 (defun validate-rows (tbl rows db params)
