@@ -1211,10 +1211,17 @@ Returns :COPY-IN when entering copy-in mode, NIL otherwise."
         (push (subseq data start end) lines)))
     (nreverse lines)))
 
+(defconstant +pg-copy-max-bytes+ (* 64 1024 1024))
+
 (defun pg-handle-copy-in-data (sess payload)
-  (let ((state (pg-session-copy-in sess))
-        (chunk (utf8-to-string payload)))
-    (setf (getf state :chunks) (cons chunk (getf state :chunks))))
+  (let* ((state (pg-session-copy-in sess))
+         (new-bytes (+ (or (getf state :bytes) 0) (length payload))))
+    (when (> new-bytes +pg-copy-max-bytes+)
+      (setf (pg-session-copy-in sess) nil)
+      (pg-raise "54000" "COPY input exceeds 64 MiB limit"))
+    (let ((chunk (utf8-to-string payload)))
+      (setf (getf state :bytes) new-bytes
+            (getf state :chunks) (cons chunk (getf state :chunks)))))
   (values))
 
 (defun pg-handle-copy-in-done (sess)

@@ -427,8 +427,8 @@ Returns (values STRING NEXT-INDEX)."
                     :message (format nil "unterminated string literal (at offset ~D)" i)))
            (let ((ec (char sql i)))
              (cond
-               ((or (char= ec #\x) (char= ec #\X))
-                ;; Hex escape: \xH or \xHH (1-2 hex digits)
+               ((char= ec #\x)
+                ;; Hex escape: \xH or \xHH (1-2 hex digits; lowercase \x only per PostgreSQL)
                 (incf i)
                 (let ((val 0) (ndig 0))
                   (loop while (and (< i n) (< ndig 2)) do

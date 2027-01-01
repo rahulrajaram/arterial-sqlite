@@ -161,6 +161,7 @@ def _start_server(repo: str, db_path: str):
     env["ASQL_HOST"] = "127.0.0.1"
     env["ASQL_PORT"] = "0"
     env["ASQL_WORKERS"] = "1"
+    env["ASQL_DIALECT"] = "pg"
     proc = subprocess.Popen(
         [arterial_bin, "run", os.path.join(repo, "load.lisp")],
         env=env,
