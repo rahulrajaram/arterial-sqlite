@@ -574,7 +574,18 @@ out of the alias position).")
                              (and (not (kw-entry-reserved-p ke))
                                   (not (kw-entry-no-alias-p ke))))
                          (not (and (eq val *kw-window*)
-                                   (window-clause-start-p))))
+                                   (window-clause-start-p)))
+                         (not (and (postgres-dialect-p)
+                                   (eq val *kw-with*)
+                                   (or (kw-at-p 1 "check")
+                                       (and (or (kw-at-p 1 "cascaded") (kw-at-p 1 "local"))
+                                            (kw-at-p 2 "check")))))
+                         (not (and (postgres-dialect-p)
+                                   (string= val "for")
+                                   (or (kw-at-p 1 "update")
+                                       (kw-at-p 1 "share")
+                                       (and (kw-at-p 1 "no") (kw-at-p 2 "key"))
+                                       (and (kw-at-p 1 "key") (kw-at-p 2 "share"))))))
                 (when (< pos (1- *tlen*)) (incf *tpos*))
                 val))))))
       ((eq kind :qident)
@@ -802,33 +813,46 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
 (defparameter *infix-arrow2-info* (cons :json-arrow2 *concat-prec*))
 (defparameter *infix-shift-info* (cons :shift 55))
 
+(defun %abs-kw-at-p (idx word)
+  (and (< idx *tlen*)
+       (eq (svref *tkinds* idx) :ident)
+       (string= (svref *tvals* idx) word)))
+
 (defun peek-infix-at (idx)
   "If token at IDX starts an infix operator, return (CLASS . PREC)."
   (let ((kw (svref *tkws* idx)))
-    (when kw
-      (if (eq (svref *tkinds* idx) :punct)
-          kw
-          (let ((entry (kw-entry-infix-info kw)))
-            (let ((res (if (eq entry :not)
-                           (let ((idx2 (if (< (1+ idx) *tlen*) (1+ idx) (1- *tlen*))))
-                             (when (eq (svref *tkinds* idx2) :ident)
-                               (let ((ke2 (svref *tkws* idx2)))
-                                 (when ke2 (kw-entry-not-infix-info ke2)))))
-                           entry)))
-              (when (and res
-                         (let ((cls (car res)))
-                           (cond
-                             ((postgres-dialect-p)
-                              (if (eq cls :operator)
-                                  (let ((idx2 (if (< (1+ idx) *tlen*) (1+ idx) (1- *tlen*))))
-                                    (and (eq (svref *tkinds* idx2) :punct)
-                                         (eq (svref *tvals* idx2) *p-lparen*)))
-                                  t))
-                             (t
-                              (and (not (eq cls :ilike))
-                                   (not (eq cls :not-ilike))
-                                   (not (eq cls :operator)))))))
-                res)))))))
+    (if (null kw)
+        (when (and (postgres-dialect-p)
+                   (%abs-kw-at-p idx "similar")
+                   (%abs-kw-at-p (1+ idx) "to"))
+          '(:pg-similar . 40))
+        (if (eq (svref *tkinds* idx) :punct)
+            kw
+            (let ((entry (kw-entry-infix-info kw)))
+              (let ((res (if (eq entry :not)
+                             (let ((idx2 (if (< (1+ idx) *tlen*) (1+ idx) (1- *tlen*))))
+                               (or (when (eq (svref *tkinds* idx2) :ident)
+                                     (let ((ke2 (svref *tkws* idx2)))
+                                       (when ke2 (kw-entry-not-infix-info ke2))))
+                                   (when (and (postgres-dialect-p)
+                                              (%abs-kw-at-p idx2 "similar")
+                                              (%abs-kw-at-p (1+ idx2) "to"))
+                                     '(:pg-not-similar . 40))))
+                             entry)))
+                (when (and res
+                           (let ((cls (car res)))
+                             (cond
+                               ((postgres-dialect-p)
+                                (if (eq cls :operator)
+                                    (let ((idx2 (if (< (1+ idx) *tlen*) (1+ idx) (1- *tlen*))))
+                                      (and (eq (svref *tkinds* idx2) :punct)
+                                           (eq (svref *tvals* idx2) *p-lparen*)))
+                                    t))
+                               (t
+                                (and (not (eq cls :ilike))
+                                     (not (eq cls :not-ilike))
+                                     (not (eq cls :operator)))))))
+                  res)))))))
 
 (defun peek-infix ()
   "If the current token starts an infix operator, return (CLASS . PREC)."
@@ -1021,6 +1045,16 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
       ((and (postgres-dialect-p) (eq class :operator))
        (advance-tok)
        (parse-pg-operator-tail left prec))
+      ((and (postgres-dialect-p)
+            (or (eq class :pg-similar) (eq class :pg-not-similar)))
+       (advance-tok)
+       (when (eq class :pg-not-similar)
+         (expect-kw "similar"))
+       (expect-kw "to")
+       (parse-expr (1+ *cmp-prec*))
+       (when (accept-kw "escape")
+         (parse-expr (1+ *cmp-prec*)))
+       (unsupported "SIMILAR TO is not supported"))
       ((and (postgres-dialect-p)
             (member class '(:jsonb-path-match :jsonb-path-exists :array-overlap)))
        (let ((op-text (svref *tvals* *tpos*)))
@@ -1288,12 +1322,16 @@ unchanged."
                   (let ((name (kw-entry-str ke)))
                     (advance-tok)
                     (parse-func-call name)))
-                 ;; PostgreSQL typed literal with reserved type keyword (e.g. text 'a', int '1')
+                 ;; PostgreSQL typed literal with reserved type keyword (e.g. text 'a', int '1');
+                 ;; KEY is unreserved in PostgreSQL so allow it as a bare identifier expression.
                  ((and (eq tag :reserved) (postgres-dialect-p))
                   (or (pg-try-parse-typed-literal pos)
-                      (if (and *index-key-context* (index-key-follower-p (peek 1)))
-                          (parse-ident-expr)
-                          (syntax-err "expected an expression"))))
+                      (cond
+                        ((string= (kw-entry-str ke) "key")
+                         (parse-ident-expr))
+                        ((and *index-key-context* (index-key-follower-p (peek 1)))
+                         (parse-ident-expr))
+                        (t (syntax-err "expected an expression")))))
                  ;; Inside a CREATE INDEX key list a reserved word may still name a column
                  ;; (`CREATE INDEX i ON t(key)`): allow it when the following token can only
                  ;; continue the key list.
@@ -1392,7 +1430,8 @@ program, exactly like SQLite."
                         '("jsonb" "to_jsonb" "jsonb_build_array" "jsonb_build_object"
                           "jsonb_object" "jsonb_set" "jsonb_set_lax" "jsonb_insert"
                           "jsonb_delete" "jsonb_delete_path" "jsonb_strip_nulls"
-                          "jsonb_concat" "jsonb_extract_path")
+                          "jsonb_concat" "jsonb_extract_path"
+                          "jsonb_agg" "jsonb_object_agg")
                         :test #'string=))))
     ((binary-expr-p e)
      (let ((op (binary-expr-op e)))
@@ -2101,18 +2140,41 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
                  (return-from parse-func-call
                    (make-func-expr :name "instr" :args (list str sub))))
                (setq *tpos* saved-pos))))
-        ;; PostgreSQL SUBSTRING(s FROM a [FOR b]) -> substring(s, a[, b])
+        ;; PostgreSQL SUBSTRING(s FROM a [FOR b]) / SUBSTRING(s SIMILAR p ESCAPE e)
         ((and (string= name "substring")
               (not (punct-p (peek) "*"))
               (not (punct-p (peek) ")")))
          (let ((s (parse-expr)))
-           (if (accept-kw "from")
-               (let* ((start (parse-expr))
-                      (len (when (accept-kw "for") (parse-expr))))
+           (cond
+             ((accept-kw "from")
+              (let* ((start (parse-expr))
+                     (len (when (accept-kw "for") (parse-expr))))
+                (expect-punct *p-rparen*)
+                (return-from parse-func-call
+                  (make-func-expr :name "substring"
+                                  :args (if len (list s start len) (list s start))))))
+             ((accept-kw "similar")
+              (parse-expr)
+              (expect-kw "escape")
+              (parse-expr)
+              (expect-punct *p-rparen*)
+              (unsupported "SUBSTRING(... SIMILAR ...) is not supported"))
+             (t (setq *tpos* saved-pos)))))
+        ;; PostgreSQL OVERLAY(s PLACING rep FROM start [FOR len])
+        ((and (string= name "overlay")
+              (not (punct-p (peek) "*"))
+              (not (punct-p (peek) ")")))
+         (let ((s (parse-expr)))
+           (declare (ignore s))
+           (if (accept-kw "placing")
+               (progn
+                 (parse-expr)
+                 (expect-kw "from")
+                 (parse-expr)
+                 (when (accept-kw "for")
+                   (parse-expr))
                  (expect-punct *p-rparen*)
-                 (return-from parse-func-call
-                   (make-func-expr :name "substring"
-                                   :args (if len (list s start len) (list s start)))))
+                 (unsupported "OVERLAY() is not supported"))
                (setq *tpos* saved-pos))))
         ;; PostgreSQL TRIM([LEADING | TRAILING | BOTH] [chars] FROM str)
         ;;   -> ltrim(str[, chars]) / rtrim(str[, chars]) / trim(str[, chars])
@@ -2162,6 +2224,8 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
          (loop
            (cond
              ((and (postgres-dialect-p) (accept-kw "variadic"))
+              (when saw-variadic
+                (syntax-err "VARIADIC argument must be the last argument"))
               (when saw-named
                 (syntax-err "VARIADIC argument cannot follow named argument"))
               (setq saw-variadic t)
@@ -2184,6 +2248,8 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
                    (name-at-p 0)
                    (or (and (punct-at-p 1 "=") (punct-at-p 2 ">"))
                        (and (punct-at-p 1 ":") (punct-at-p 2 "="))))
+              (when saw-variadic
+                (syntax-err "VARIADIC argument must be the last argument"))
               (setq saw-named t)
               (let ((pname (parse-name "parameter name")))
                 (advance-tok) ; = or :
@@ -3043,6 +3109,8 @@ into a list of (COLUMN . EXPRESSION).  In PostgreSQL dialect mode, bare
                    (setq em (accept-punct ",")))
                  (expect-punct ")")
                  (setq exprs (nreverse exprs))
+                 (when (and has-row (some #'star-expr-p exprs))
+                   (unsupported "ROW(.*) in multi-column UPDATE is not supported"))
                  (when (and (not has-row) (= (length exprs) 1))
                    (unsupported "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"))
                  (unless (= (length cols) (length exprs))
@@ -3103,10 +3171,36 @@ after the leading ON keyword has already been consumed.
 Returns (list TARGET ACTION SETS WHERE)."
   (let ((target nil) (action nil) (sets nil) (where nil))
     (expect-kw "conflict")
+    (when (and (postgres-dialect-p) (accept-kw "on"))
+      (expect-kw "constraint")
+      (parse-name "constraint name")
+      (unsupported "ON CONFLICT ON CONSTRAINT is not supported"))
     (if (accept-punct "(")
-        (progn
-          (setq target (parse-name-list))
-          (expect-punct ")"))
+        (if (postgres-dialect-p)
+            (let ((cols nil)
+                  (complex-p nil))
+              (loop
+                (cond
+                  ((and (name-at-p 0)
+                        (or (punct-at-p 1 *p-comma*) (punct-at-p 1 *p-rparen*)))
+                   (push (parse-name "column name") cols))
+                  (t
+                   (setq complex-p t)
+                   (parse-expr)
+                   (when (accept-kw "collate")
+                     (parse-name "collation name"))
+                   (when (and (name-at-p 0)
+                              (not (punct-at-p 0 *p-comma*))
+                              (not (punct-at-p 0 *p-rparen*)))
+                     (parse-name "operator class"))))
+                (unless (accept-punct *p-comma*) (return)))
+              (expect-punct ")")
+              (when complex-p
+                (unsupported "ON CONFLICT with expression, collation, or operator class is not supported"))
+              (setq target (nreverse cols)))
+            (progn
+              (setq target (parse-name-list))
+              (expect-punct ")")))
         (setq target :any))
     ;; SQLite's optional conflict target `WHERE expr' (a partial index filter)
     ;; has no meaning here: refuse loudly instead of ignoring it.
@@ -3175,6 +3269,13 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
           (progn
             (setq *tpos* pos)
             (syntax-err "expected table name"))))
+    (when (and (postgres-dialect-p)
+               (eq (svref kinds pos) :ident)
+               (eq (svref vals pos) *kw-as*))
+      (setq *tpos* pos)
+      (advance-tok)
+      (parse-name "table alias")
+      (unsupported "table alias in INSERT INTO ... AS is not supported"))
     ;; Fast optional column list: (c1, c2, ...) without closure/funcall.
     (when (and (eq (svref kinds pos) :punct)
                (eq (svref vals pos) *p-lparen*)
@@ -3533,6 +3634,11 @@ Returns an FK-DEF describing the reference."
         ((accept-kw "null") nil)
         ((accept-kw "unique")
          (setq uniq t)
+         (when (and (postgres-dialect-p) (accept-kw "nulls"))
+           (let ((not-p (accept-kw "not")))
+             (expect-kw "distinct")
+             (when not-p
+               (unsupported "UNIQUE NULLS NOT DISTINCT is not supported"))))
          (when (postgres-dialect-p)
            (multiple-value-bind (def init-def saw) (parse-opt-deferrable-clause)
              (declare (ignore def))
@@ -3545,7 +3651,11 @@ Returns an FK-DEF describing the reference."
                  default-text (token-span-full-text start))))
         ((accept-kw "constraint") (parse-name "constraint name"))
         ((accept-kw "autoincrement") (setq autoincrement t))
-        ((accept-kw "check") (push (parse-check-expr) checks))
+        ((accept-kw "check")
+         (push (parse-check-expr) checks)
+         (when (and (postgres-dialect-p) (accept-kw "no"))
+           (expect-kw "inherit")
+           (unsupported "CHECK ... NO INHERIT is not supported")))
         ((accept-kw "references")
          (let* ((ref (parse-references-clause))
                 (pcols (fk-def-cols ref)))
@@ -3556,9 +3666,18 @@ Returns an FK-DEF describing the reference."
            (push ref refs)))
         ((accept-kw "collate") (setq collation (parse-collation-name)))
         ((accept-kw "generated")
-         (accept-kw "always")
-         (expect-kw "as")
-         (multiple-value-setq (gen-expr gen-text) (parse-generated-column-tail)))
+         (cond
+           ((and (postgres-dialect-p) (accept-kw "by"))
+            (expect-kw "default")
+            (expect-kw "as")
+            (expect-kw "identity")
+            (unsupported "GENERATED AS IDENTITY columns are not supported"))
+           (t
+            (accept-kw "always")
+            (expect-kw "as")
+            (if (and (postgres-dialect-p) (accept-kw "identity"))
+                (unsupported "GENERATED AS IDENTITY columns are not supported")
+                (multiple-value-setq (gen-expr gen-text) (parse-generated-column-tail))))))
         ((accept-kw "as")
          (multiple-value-setq (gen-expr gen-text) (parse-generated-column-tail)))
         ((accept-kw "stored") (setq gen-stored t))
@@ -3628,6 +3747,11 @@ MARK-UNIQUES the accumulated list of UNIQUE column-name lists."
              (unsupported "INITIALLY DEFERRED PRIMARY KEY constraints are not supported"))))
        (values cols mark-uniques)))
     ((accept-kw "unique")
+     (when (and (postgres-dialect-p) (accept-kw "nulls"))
+       (let ((not-p (accept-kw "not")))
+         (expect-kw "distinct")
+         (when not-p
+           (unsupported "UNIQUE NULLS NOT DISTINCT is not supported"))))
      (expect-punct "(")
      (let ((cols nil) (go-on t))
        (do ()
@@ -3674,46 +3798,85 @@ after the FOREIGN keyword; return (list child-column-names FK-DEF)."
     (setq name (parse-table-name "table name"))
     (when (and temp (position #\. name))
       (unsupported "schema-qualified temporary table names are not supported"))
+    (when (and (postgres-dialect-p) (accept-kw "partition"))
+      (expect-kw "of")
+      (parse-table-name "parent table name")
+      (unsupported "declarative partitioning (PARTITION OF) is not supported"))
     (when (accept-kw "as")
       ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
       (return-from parse-create-table
         (make-stmt-create-table-as :name name :if-not-exists ine :temp temp
                                    :query (parse-select))))
     (expect-punct "(")
-    (do ((more t))
-        ((not more))
-      (let ((tok (peek)))
-        ;; every table-level constraint may carry a CONSTRAINT name prefix
-        (when (kw-p tok "constraint")
-          (next-tok)
-          (parse-name "constraint name")
-          (setq tok (peek)))
-        (cond
-          ((kw-p tok "primary")
-           (multiple-value-setq (mark-pk mark-uniques)
-             (parse-table-constraint mark-pk mark-uniques)))
-          ((kw-p tok "unique")
-           (multiple-value-setq (mark-pk mark-uniques)
-             (parse-table-constraint mark-pk mark-uniques)))
-          ((kw-p tok "check")
-           (next-tok)
-           (push (parse-check-expr) table-checks))
-          ((kw-p tok "foreign")
-           (next-tok)
-           (push (parse-table-foreign-key) table-fks))
-          (t (push (parse-col-def) cols))))
-      (setq more (accept-punct ",")))
+    (unless (and (postgres-dialect-p) (punct-p (peek) ")"))
+      (do ((more t))
+          ((not more))
+        (let ((tok (peek)))
+          ;; every table-level constraint may carry a CONSTRAINT name prefix
+          (when (kw-p tok "constraint")
+            (next-tok)
+            (parse-name "constraint name")
+            (setq tok (peek)))
+          (cond
+            ((kw-p tok "primary")
+             (multiple-value-setq (mark-pk mark-uniques)
+               (parse-table-constraint mark-pk mark-uniques)))
+            ((kw-p tok "unique")
+             (multiple-value-setq (mark-pk mark-uniques)
+               (parse-table-constraint mark-pk mark-uniques)))
+            ((kw-p tok "check")
+             (next-tok)
+             (push (parse-check-expr) table-checks)
+             (when (and (postgres-dialect-p) (accept-kw "no"))
+               (expect-kw "inherit")
+               (unsupported "CHECK ... NO INHERIT is not supported")))
+            ((kw-p tok "foreign")
+             (next-tok)
+             (push (parse-table-foreign-key) table-fks))
+            ((and (postgres-dialect-p)
+                  (kw-p tok "exclude")
+                  (or (kw-at-p 1 "using") (punct-at-p 1 "(")))
+             (unsupported "EXCLUDE constraints are not supported"))
+            (t (push (parse-col-def) cols))))
+        (setq more (accept-punct ","))))
     (expect-punct ")")
-    ;; PostgreSQL table storage parameters: WITH (param = value, ...)
-    (when (and (postgres-dialect-p) (accept-kw "with"))
-      (expect-punct "(")
-      (unless (punct-p (peek) ")")
-        (loop
-          (parse-name "storage parameter name")
-          (when (accept-punct "=")
-            (parse-expr))
-          (unless (accept-punct ",") (return))))
-      (expect-punct ")"))
+    ;; PostgreSQL table options after column list: WITH (...), INHERITS (...), PARTITION BY ...
+    (when (postgres-dialect-p)
+      (loop
+        (cond
+          ((accept-kw "with")
+           (expect-punct "(")
+           (unless (punct-p (peek) ")")
+             (loop
+               (parse-name "storage parameter name")
+               (when (accept-punct "=")
+                 (parse-expr))
+               (unless (accept-punct ",") (return))))
+           (expect-punct ")"))
+          ((accept-kw "inherits")
+           (expect-punct "(")
+           (parse-table-name "parent table name")
+           (loop while (accept-punct ",") do
+             (parse-table-name "parent table name"))
+           (expect-punct ")")
+           (unsupported "table inheritance (INHERITS) is not supported"))
+          ((accept-kw "partition")
+           (expect-kw "by")
+           (let ((strat (parse-name "partitioning strategy")))
+             (unless (member (string-downcase strat) '("range" "list" "hash") :test #'string=)
+               (syntax-err "unrecognized partitioning strategy ~S" strat)))
+           (expect-punct "(")
+           (when (punct-p (peek) ")")
+             (syntax-err "expected partition key"))
+           (let ((depth 1))
+             (loop while (> depth 0) do
+               (when (eof-now-p)
+                 (syntax-err "expected \")\""))
+               (cond ((accept-punct "(") (incf depth))
+                     ((accept-punct ")") (decf depth))
+                     (t (advance-tok)))))
+           (unsupported "declarative partitioning (PARTITION BY) is not supported"))
+          (t (return)))))
     ;; table options after the column list: STRICT / WITHOUT ROWID, comma
     ;; separated in either order
     (let ((go-on t))
@@ -3805,8 +3968,22 @@ Returns (values EXPRESSION SOURCE-TEXT)."
   (let* ((start *tpos*)
          (e (let ((*index-key-context* t)) (parse-expr)))
          (txt (token-span-full-text start)))
+    (when (postgres-dialect-p)
+      (when (accept-kw "collate")
+        (parse-name "collation name")
+        (unsupported "COLLATE in CREATE INDEX is not supported"))
+      (when (and (name-at-p 0)
+                 (not (kw-at-p 0 "asc"))
+                 (not (kw-at-p 0 "desc"))
+                 (not (kw-at-p 0 "nulls")))
+        (parse-name "operator class")
+        (unsupported "operator class in CREATE INDEX is not supported")))
     (cond ((accept-kw "asc") nil)
           ((accept-kw "desc") nil))
+    (when (and (postgres-dialect-p) (accept-kw "nulls"))
+      (unless (or (accept-kw "first") (accept-kw "last"))
+        (syntax-err "expected FIRST or LAST after NULLS"))
+      (unsupported "NULLS FIRST/LAST in CREATE INDEX is not supported"))
     (values e txt)))
 
 (defun parse-index-key-list ()
@@ -3839,6 +4016,11 @@ Returns (values EXPRESSION SOURCE-TEXT)."
            (query (parse-select))
            (text (token-span-full-text start)))
       (declare (ignore query))
+      (when (and (postgres-dialect-p) (accept-kw "with"))
+        (or (accept-kw "cascaded") (accept-kw "local"))
+        (expect-kw "check")
+        (expect-kw "option")
+        (unsupported "CREATE VIEW ... WITH CHECK OPTION is not supported"))
       (when (or (null text) (= (length text) 0))
         (syntax-err "CREATE VIEW requires a SELECT statement"))
       (make-stmt-create-view :name name :query-text text
@@ -4012,6 +4194,8 @@ CREATE [TEMP] VIRTUAL."
            (unless (and (postgres-dialect-p) (kw-at-p 0 *kw-on*))
              (setq name (parse-name "index name")))
            (expect-kw "on")
+           (when (and (postgres-dialect-p) (accept-kw "only"))
+             (unsupported "CREATE INDEX ON ONLY is not supported"))
            (setq table (parse-table-name "table name"))
            (unless name
              (setq name (format nil "__asql_idx_~A_~D" table *tpos*)))
@@ -4052,17 +4236,43 @@ CREATE [TEMP] VIRTUAL."
          (when or-replace (syntax-err "OR REPLACE is not valid for VIRTUAL TABLE"))
          (when unique (syntax-err "UNIQUE is not valid before VIRTUAL"))
          (parse-create-virtual-table temp))
-        ((and or-replace
-              (postgres-dialect-p)
-              (or (kw-at-p 0 "function") (kw-at-p 0 "procedure")
-                  (kw-at-p 0 "rule") (kw-at-p 0 "aggregate")))
-         (unsupported "CREATE OR REPLACE ~A is not supported"
+        ((and (postgres-dialect-p)
+              (kw-at-p 0 "constraint")
+              (kw-at-p 1 "trigger"))
+         (unsupported "CREATE CONSTRAINT TRIGGER is not supported"))
+        ((and (postgres-dialect-p)
+              (eq (svref *tkinds* *tpos*) :ident)
+              (member (svref *tvals* *tpos*)
+                      '("rule" "sequence" "domain" "role" "user" "schema" "type"
+                        "cast" "policy" "operator" "function" "procedure" "aggregate"
+                        "extension" "collation" "conversion" "publication"
+                        "subscription" "server" "tablespace" "statistics"
+                        "transform" "language" "event" "foreign" "text" "access")
+                      :test #'string=))
+         (unsupported "CREATE ~:[~;OR REPLACE ~]~A is not supported"
+                      or-replace
                       (string-upcase (svref *tvals* *tpos*))))
         (t (syntax-err "expected TABLE, INDEX or VIEW after CREATE"))))))
 
 (defun parse-alter ()
   (expect-kw "alter")
+  (when (and (postgres-dialect-p)
+             (eq (svref *tkinds* *tpos*) :ident)
+             (member (svref *tvals* *tpos*)
+                     '("index" "sequence" "domain" "view" "materialized" "type"
+                       "function" "procedure" "aggregate" "policy" "trigger" "rule"
+                       "schema" "role" "user" "operator" "extension" "collation"
+                       "conversion" "publication" "subscription" "server"
+                       "tablespace" "statistics" "language" "event" "foreign"
+                       "text" "default" "system" "database")
+                     :test #'string=))
+    (unsupported "ALTER ~A is not supported"
+                 (string-upcase (svref *tvals* *tpos*))))
   (expect-kw "table")
+  (when (and (postgres-dialect-p) (kw-at-p 0 "if") (kw-at-p 1 "exists"))
+    (unsupported "ALTER TABLE IF EXISTS is not supported"))
+  (when (and (postgres-dialect-p) (kw-at-p 0 "only") (name-at-p 1))
+    (advance-tok))
   (let ((table (parse-table-name "table name")))
     (cond
       ((accept-kw "add")
@@ -4070,11 +4280,15 @@ CREATE [TEMP] VIRTUAL."
          ((and (postgres-dialect-p)
                (or (and (kw-at-p 0 "constraint") (name-at-p 1)
                         (or (kw-at-p 2 "foreign") (kw-at-p 2 "primary")
-                            (kw-at-p 2 "unique") (kw-at-p 2 "check")))
+                            (kw-at-p 2 "unique") (kw-at-p 2 "check")
+                            (kw-at-p 2 "exclude")))
                    (and (kw-at-p 0 "foreign") (kw-at-p 1 "key"))
                    (and (kw-at-p 0 "primary") (kw-at-p 1 "key"))
-                   (and (kw-at-p 0 "unique") (punct-at-p 1 "("))
-                   (and (kw-at-p 0 "check") (punct-at-p 1 "("))))
+                   (and (kw-at-p 0 "unique")
+                        (or (punct-at-p 1 "(") (kw-at-p 1 "nulls") (kw-at-p 1 "using")))
+                   (and (kw-at-p 0 "check") (punct-at-p 1 "("))
+                   (and (kw-at-p 0 "exclude")
+                        (or (kw-at-p 1 "using") (punct-at-p 1 "(")))))
           (unsupported "ALTER TABLE ... ADD table constraint is not supported"))
          (t
           (accept-kw "column")
@@ -4106,6 +4320,25 @@ CREATE [TEMP] VIRTUAL."
             st))))
       ((and (postgres-dialect-p) (accept-kw "alter"))
        (unsupported "ALTER TABLE ... ALTER COLUMN/CONSTRAINT is not supported"))
+      ((and (postgres-dialect-p)
+            (or (and (or (kw-at-p 0 "attach") (kw-at-p 0 "detach"))
+                     (kw-at-p 1 "partition"))
+                (kw-at-p 0 "enable")
+                (kw-at-p 0 "disable")
+                (and (kw-at-p 0 "set")
+                     (or (punct-at-p 1 "(") (kw-at-p 1 "schema")
+                         (kw-at-p 1 "tablespace") (kw-at-p 1 "logged")
+                         (kw-at-p 1 "unlogged") (kw-at-p 1 "without")
+                         (kw-at-p 1 "with") (kw-at-p 1 "access")))
+                (kw-at-p 0 "validate")
+                (kw-at-p 0 "owner")
+                (kw-at-p 0 "replica")
+                (kw-at-p 0 "cluster")
+                (kw-at-p 0 "inherit")
+                (and (kw-at-p 0 "no") (kw-at-p 1 "inherit"))
+                (and (kw-at-p 0 "reset") (punct-at-p 1 "("))))
+       (unsupported "ALTER TABLE ... ~A is not supported"
+                    (string-upcase (svref *tvals* *tpos*))))
       (t (syntax-err "expected ADD COLUMN or RENAME after ALTER TABLE")))))
 
 (defun parse-drop ()
@@ -4122,6 +4355,9 @@ CREATE [TEMP] VIRTUAL."
          ;; Integration note: once stmt-drop-table supports :names and exec-drop-table
          ;; iterates over all targets, return multi-table AST instead of 0A000.
          (unsupported "DROP TABLE with multiple tables is not supported"))
+       ;; Integration note (PR #28): stmt-drop-table in src/sql/ast.lisp has no
+       ;; cascade slot yet, so RESTRICT/CASCADE is consumed and discarded here
+       ;; (exec-drop-table enforces RESTRICT/ON DELETE rather than cascading DROP).
        (when (postgres-dialect-p)
          (or (accept-kw "restrict") (accept-kw "cascade")))
        (make-stmt-drop-table :name name :if-exists ie)))
@@ -4162,6 +4398,18 @@ CREATE [TEMP] VIRTUAL."
          (parse-table-name "table name")
          (or (accept-kw "restrict") (accept-kw "cascade")))
        (make-stmt-drop-trigger :name name :if-exists ie)))
+    ((and (postgres-dialect-p)
+          (eq (svref *tkinds* *tpos*) :ident)
+          (member (svref *tvals* *tpos*)
+                  '("rule" "sequence" "domain" "role" "user" "schema" "type"
+                    "cast" "policy" "operator" "function" "procedure" "aggregate"
+                    "extension" "collation" "conversion" "publication"
+                    "subscription" "server" "tablespace" "statistics"
+                    "transform" "language" "event" "foreign" "text" "access"
+                    "owned")
+                  :test #'string=))
+     (unsupported "DROP ~A is not supported"
+                  (string-upcase (svref *tvals* *tpos*))))
     (t (syntax-err "expected TABLE, INDEX or VIEW after DROP"))))
 
 ;;;; ---------------------------------------------------------------------------
@@ -4233,6 +4481,9 @@ Returns (values isolation read-only saw-any)."
          (progn (accept-kw "savepoint")
                 (make-stmt-rollback-to :name (parse-name "savepoint name")))
          (make-stmt-rollback)))
+    ((and (postgres-dialect-p) (accept-kw "abort"))
+     (or (accept-kw "work") (accept-kw "transaction"))
+     (make-stmt-rollback))
     ((accept-kw "savepoint")
      (make-stmt-savepoint :name (parse-name "savepoint name")))
     ((accept-kw "release")
@@ -4312,9 +4563,25 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
 
 (defun parse-set ()
   (expect-kw "set")
+  (when (and (postgres-dialect-p) (accept-kw "constraints"))
+    (if (accept-kw "all")
+        nil
+        (loop
+          (parse-table-name "constraint name")
+          (unless (accept-punct ",") (return))))
+    (cond ((accept-kw "deferred") nil)
+          ((accept-kw "immediate") nil)
+          (t (syntax-err "expected DEFERRED or IMMEDIATE after SET CONSTRAINTS")))
+    (unsupported "SET CONSTRAINTS is not supported"))
   ;; optional scope word: SET SESSION x = 1 / SET LOCAL x = 1
   (cond ((accept-kw "session") nil)
         ((accept-kw "local") nil))
+  (when (and (postgres-dialect-p)
+             (or (and (kw-at-p 0 "role")
+                      (not (punct-at-p 1 "="))
+                      (not (kw-at-p 1 "to")))
+                 (kw-at-p 0 "authorization")))
+    (unsupported "SET ROLE/SESSION AUTHORIZATION is not supported"))
   (when (accept-kw "transaction")
     (multiple-value-bind (isolation read-only saw-modes) (parse-tx-modes)
       (unless saw-modes
@@ -4352,6 +4619,10 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
 
 (defun parse-reset ()
   (expect-kw "reset")
+  (when (and (postgres-dialect-p)
+             (kw-at-p 0 "session")
+             (kw-at-p 1 "authorization"))
+    (unsupported "RESET SESSION AUTHORIZATION is not supported"))
   (make-stmt-reset :name (parse-setting-name)))
 
 ;;;; ---------------------------------------------------------------------------
@@ -4476,6 +4747,14 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
          (let ((st (parse-delete)))
            (setf (stmt-delete-ctes st) cte-list)
            st))
+        ((and (postgres-dialect-p)
+              (or (kw-p (peek) "insert")
+                  (kw-p (peek) "update")
+                  (kw-p (peek) "delete")
+                  (kw-p (peek) "merge")))
+         (unsupported (if (kw-p (peek) "merge")
+                          "MERGE statement is not supported"
+                          "data-modifying statements in WITH are not supported")))
         (t
          (make-stmt-with :ctes cte-list :query (parse-select)))))))
 
@@ -4547,6 +4826,13 @@ exactly as it would be on its own."
 (defun parse-reindex ()
   "REINDEX [[schema.]name]."
   (expect-kw "reindex")
+  (when (and (postgres-dialect-p)
+             (eq (svref *tkinds* *tpos*) :ident)
+             (member (svref *tvals* *tpos*)
+                     '("index" "table" "schema" "database" "system")
+                     :test #'string=))
+    (unsupported "REINDEX ~A is not supported"
+                 (string-upcase (svref *tvals* *tpos*))))
   (cond
     ((or (eof-p (peek)) (punct-p (peek) ";"))
      (make-stmt-reindex))
@@ -4682,6 +4968,10 @@ exactly as it would be on its own."
        (parse-pg-table-query))
       ((and (postgres-dialect-p) (kw-at-p 0 "truncate"))
        (parse-truncate))
+      ((and (postgres-dialect-p) (kw-at-p 0 "abort"))
+       (parse-tx))
+      ((and (postgres-dialect-p) (kw-at-p 0 "comment") (kw-at-p 1 "on"))
+       (unsupported "COMMENT ON is not supported"))
       (t
        (let ((ke (svref *tkws* pos)))
          (if (null ke)
