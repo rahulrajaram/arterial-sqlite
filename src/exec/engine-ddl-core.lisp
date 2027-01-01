@@ -1282,6 +1282,15 @@ form otherwise."
     (let ((res (make-octet-vec (length out))))
       (dotimes (i (length out) res) (setf (aref res i) (aref out i))))))
 
+(defun %cat-serial-max-val (type-str)
+  "Maximum valid counter for a persisted PG SERIAL column type string, or NIL."
+  (when (stringp type-str)
+    (let ((u (string-upcase (string-trim '(#\Space #\Tab) type-str))))
+      (cond ((or (string= u "SMALLSERIAL") (string= u "SERIAL2")) 32767)
+            ((or (string= u "BIGSERIAL") (string= u "SERIAL8")) 9223372036854775807)
+            ((or (string= u "SERIAL") (string= u "SERIAL4")) 2147483647)
+            (t nil)))))
+
 (defun %cat-next-section-p (r)
   "T when at least 4 bytes remain for the next trailing section count; NIL on
 exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated tail."
@@ -1515,7 +1524,8 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
                        (val (and (stringp vstr) (> (length vstr) 0)
                                  (handler-case (parse-integer vstr :junk-allowed nil)
                                    (error () nil)))))
-                  (unless (and (stringp cname) (> (length cname) 0) (integerp val))
+                  (unless (and (stringp cname) (> (length cname) 0)
+                               (integerp val) (>= val 1))
                     (error 'io-error
                            :message (format nil "corrupt catalog: invalid serial sequence entry (~S . ~S)"
                                             cname vstr)))
@@ -1528,9 +1538,21 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
                             (let ((seqs (gethash (getf tbl :name) ss-map)))
                               (if (null seqs)
                                   tbl
-                                  (let ((tcopy (copy-list tbl)))
-                                    (setf (getf tcopy :serial-seqs) seqs)
-                                    tcopy))))
+                                  (progn
+                                    (dolist (pair seqs)
+                                      (let* ((cname (car pair))
+                                             (val (cdr pair))
+                                             (col (find-if (lambda (c)
+                                                             (string= (getf c :name) cname))
+                                                           (getf tbl :columns)))
+                                             (maxv (and col (%cat-serial-max-val (getf col :type)))))
+                                        (when (and maxv (> val maxv))
+                                          (error 'io-error
+                                                 :message (format nil "corrupt catalog: serial sequence ~A.~A=~D exceeds max ~D"
+                                                                  (getf tbl :name) cname val maxv)))))
+                                    (let ((tcopy (copy-list tbl)))
+                                      (setf (getf tcopy :serial-seqs) seqs)
+                                      tcopy)))))
                           tables)))))
       (list :tables (nreverse tables) :indexes (nreverse indexes)
             :views (nreverse views) :autoinc (nreverse ainc)
@@ -2796,7 +2818,9 @@ SQLite by refusing non-constant DEFAULT expressions on non-empty tables."
                 (asql-table-rows tbl) newrows
                 (asql-table-col-names-cache tbl) nil)
           (if (asql-db-tx-active db)
-              (%retire-serial-seq tbl cname)
+              (progn
+                (%retire-serial-seq tbl cname)
+                (%bump-serial-col-gen tbl cname))
               (when (asql-table-serial-seqs tbl)
                 (setf (asql-table-serial-seqs tbl)
                       (remove cname (asql-table-serial-seqs tbl) :key #'car :test #'string=))))
@@ -2920,7 +2944,9 @@ referenced by a constraint, generated column, index, trigger, or view."
       (%check-views-survive-drop-column db tbl newcols)
       (setf (asql-table-columns tbl) newcols)
       (if (asql-db-tx-active db)
-          (%retire-serial-seq tbl cname)
+          (progn
+            (%retire-serial-seq tbl cname)
+            (%bump-serial-col-gen tbl cname))
           (when (asql-table-serial-seqs tbl)
             (setf (asql-table-serial-seqs tbl)
                   (remove cname (asql-table-serial-seqs tbl) :key #'car :test #'string=)))))

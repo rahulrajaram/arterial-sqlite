@@ -660,7 +660,93 @@ class TestS64ReopenAndTxPerf(unittest.TestCase):
         (asql.util:io-error () (setq failed t)))
       (unless failed
         (error "expected IO-ERROR for malformed serial sequence integer")))
+    ;; Negative counter "-1" must be rejected loudly with IO-ERROR (58030).
+    (let ((neg-tbl (gethash "cs" (asql.exec::asql-db-tables db))))
+      (setf (asql.exec::asql-table-serial-seqs neg-tbl) (list (cons "id" -1)))
+      (let* ((bad-bytes (asql.storage::catalog-encode (asql.exec::db->catalog db ht ht)))
+             (failed nil))
+        (handler-case
+            (asql.storage::catalog-decode bad-bytes)
+          (asql.util:io-error () (setq failed t)))
+        (unless failed
+          (error "expected IO-ERROR for negative serial sequence counter -1")))
+      ;; Out-of-range counter (> 2147483647 for SERIAL) must be rejected loudly.
+      (setf (asql.exec::asql-table-serial-seqs neg-tbl) (list (cons "id" 2147483648)))
+      (let* ((oor-bytes (asql.storage::catalog-encode (asql.exec::db->catalog db ht ht)))
+             (failed nil))
+        (handler-case
+            (asql.storage::catalog-decode oor-bytes)
+          (asql.util:io-error () (setq failed t)))
+        (unless failed
+          (error "expected IO-ERROR for out-of-range SERIAL counter 2147483648"))))
     (format t "OK~%")))
+"""
+        r = _run_lisp(code, dialect="pg")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("OK", r.stdout)
+
+    def test_astra_r2_concurrent_detached_sessions_unique_serials(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="s64_conc_ser_", dir="/fast/tmp") as td:
+            db_path = os.path.join(td, "conc.db")
+            proc, port = self._start_server(db_path)
+            try:
+                c1 = be._connect_pg_with_retry(pg_oracle.PG_DEFAULT_HOST, port)
+                c2 = be._connect_pg_with_retry(pg_oracle.PG_DEFAULT_HOST, port)
+                try:
+                    _, _, err = _q(c1, "CREATE TABLE cs (id SERIAL PRIMARY KEY, v TEXT);")
+                    self.assertIsNone(err)
+                    _q(c1, "BEGIN;")
+                    _q(c2, "BEGIN;")
+                    _, _, err1 = _q(c1, "INSERT INTO cs (v) VALUES ('from-c1');")
+                    _, _, err2 = _q(c2, "INSERT INTO cs (v) VALUES ('from-c2');")
+                    self.assertIsNone(err1)
+                    self.assertIsNone(err2)
+                    _, _, err1 = _q(c1, "COMMIT;")
+                    _, _, err2 = _q(c2, "COMMIT;")
+                    self.assertIsNone(err1)
+                    self.assertIsNone(err2)
+                    _, rows, err = _q(c1, "SELECT id, v FROM cs ORDER BY id;")
+                    self.assertIsNone(err)
+                    self.assertEqual(rows, [["1", "from-c1"], ["2", "from-c2"]])
+                finally:
+                    c1.close()
+                    c2.close()
+            finally:
+                self._stop_server(proc)
+
+    def test_astra_r2_nested_drop_add_same_serial_col_across_savepoint(self) -> None:
+        code = """
+(let ((db (asql.exec:open-db ":memory:")))
+  ;; col1 consumes 1, DROP+ADD col2, SAVEPOINT, col2 consumes 2, DROP+ADD col3,
+  ;; ROLLBACK TO -> col2 must resume at 3 (not 2 or 1).
+  (asql.exec:execute-sql db "CREATE TABLE gen (pk INT PRIMARY KEY, id SERIAL, v TEXT);")
+  (asql.exec:execute-sql db "INSERT INTO gen (pk, v) VALUES (1, 'c1');")
+  (asql.exec:execute-sql db "BEGIN;")
+  (asql.exec:execute-sql db "ALTER TABLE gen DROP COLUMN id;")
+  (asql.exec:execute-sql db "ALTER TABLE gen ADD COLUMN id INTEGER;")
+  ;; Simulate col2 as a fresh SERIAL generation by setting its counter to 2 inside savepoint.
+  (let ((tbl (asql.exec::find-table db "gen")))
+    (setf (asql.exec::asql-table-serial-seqs tbl) (list (cons "id" 0))))
+  (asql.exec:execute-sql db "SAVEPOINT sp;")
+  (let ((tbl (asql.exec::find-table db "gen")))
+    ;; Consume 1 and 2 on col2 (at colidx 2 after DROP+ADD moved id to the end).
+    (asql.exec::%pg-next-serial-val tbl 2)
+    (asql.exec::%pg-next-serial-val tbl 2))
+  (asql.exec:execute-sql db "ALTER TABLE gen DROP COLUMN id;")
+  (asql.exec:execute-sql db "ALTER TABLE gen ADD COLUMN id INTEGER;")
+  ;; Simulate col3 consuming 99 on next generation (must NOT leak back into col2!).
+  (let ((tbl (asql.exec::find-table db "gen")))
+    (setf (asql.exec::asql-table-serial-seqs tbl) (list (cons "id" 99))))
+  (asql.exec:execute-sql db "ROLLBACK TO sp;")
+  (let* ((tbl (asql.exec::find-table db "gen"))
+         (got (asql.exec::%pg-next-serial-val tbl 2)))
+    (unless (= got 3)
+      (error "expected col2 to resume at 3 after nested DROP+ADD+ROLLBACK TO, got ~S (seqs=~S retired=~S gens=~S)"
+             got
+             (asql.exec::asql-table-serial-seqs tbl)
+             (asql.exec::asql-table-serial-seqs-retired tbl)
+             (asql.exec::asql-table-serial-col-gens tbl))))
+  (format t "OK~%"))
 """
         r = _run_lisp(code, dialect="pg")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
