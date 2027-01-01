@@ -730,14 +730,12 @@ CELLS is a (table-name . row-cons) entry.  Returns an EQ hash table cell -> inde
 (defun %persist-try-dirty-rows-fast (db pager layout roots dirty-tables dirty-indexes)
   "O(K) fast path for in-place UPDATE commits tracked by %EXEC-UPDATE-PK-FAST.
 Avoids calling SORTED-HASH-KEYS and walking every row of a dirty table when
-dirty-rows holds the exact mutated (table-name . row-cons) pairs and no secondary
-indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
-  (declare (ignore roots))
+dirty-rows holds the exact mutated (table-name . row-cons) pairs and no affected
+secondary index needs rebuilding.  Returns T when handled, NIL to fall back."
   (let ((dirty-rows (asql-db-dirty-rows db)))
     (when (or (not (consp dirty-rows))
               (asql.storage::pg-meta-dirty pager)
-              (> (hash-table-count dirty-indexes) 0)
-              (> (hash-table-count (asql-db-indexes db)) 0))
+              (> (hash-table-count dirty-indexes) 0))
       (return-from %persist-try-dirty-rows-fast nil))
     (let ((dt-count (hash-table-count dirty-tables)))
       (when (zerop dt-count)
@@ -771,7 +769,22 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                                   (eql (hs-n-pages snap) n-pages)
                                   (eql (hs-free-head snap) free-head))))
                 (return-from %persist-try-dirty-rows-fast nil))
-              (let* ((cnt (hs-count snap))
+              ;; Collect column positions of any persisted plain indexes on SINGLE-TNAME.
+              (let ((idx-pos-list nil)
+                    (ih (asql-db-indexes db)))
+                (when (and ih (> (hash-table-count ih) 0))
+                  (maphash (lambda (iname ix)
+                             (when (string= (asql-index-table ix) single-tname)
+                               (when (or (null (gethash iname roots))
+                                         (asql-index-key-exprs ix)
+                                         (asql-index-predicate ix))
+                                 (return-from %persist-try-dirty-rows-fast nil))
+                               (let ((positions (index-positions ix tbl)))
+                                 (when (or (null positions) (member nil positions))
+                                   (return-from %persist-try-dirty-rows-fast nil))
+                                 (push positions idx-pos-list))))
+                           ih))
+                (let* ((cnt (hs-count snap))
                      (rvecs (hs-row-vecs snap))
                      (rlens (hs-row-lens snap))
                      (rpids (hs-row-pids snap))
@@ -800,6 +813,9 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                           (old-r (aref rvecs idx)))
                       (when (eq new-row old-r)
                         (return-from %persist-try-dirty-rows-fast nil))
+                      (dolist (positions idx-pos-list)
+                        (unless (%index-columns-unchanged-p positions old-r new-row)
+                          (return-from %persist-try-dirty-rows-fast nil)))
                       (let ((new-len (%fast-row-encoded-length new-row)))
                         (when (> new-len (aref rlens idx))
                           (return-from %persist-try-dirty-rows-fast nil))
@@ -899,6 +915,9 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                     (let ((r (car cell))
                           (old-r (aref rvecs idx)))
                       (unless (eq r old-r)
+                        (dolist (positions idx-pos-list)
+                          (unless (%index-columns-unchanged-p positions old-r r)
+                            (return-from %persist-try-dirty-rows-fast nil)))
                         (let ((nlen (%fast-row-encoded-length r))
                               (old-len (aref rlens idx)))
                           (when (> nlen old-len)
@@ -1004,8 +1023,10 @@ indexes exist.  Returns T when handled, NIL to fall back to full-scan in-place."
                          (setq ok t))
                     (unless ok
                       (%clear-heap-snaps pager)))
-                  (return-from %persist-try-dirty-rows-fast ok))))))
-          ;; Multi-table fallback path.
+                  (return-from %persist-try-dirty-rows-fast ok)))))))
+          ;; Multi-table fallback path (only when no secondary indexes exist).
+          (when (> (hash-table-count (asql-db-indexes db)) 0)
+            (return-from %persist-try-dirty-rows-fast nil))
           (let ((patches nil)
                 (first-tname nil)
                 (covered-tables nil)
