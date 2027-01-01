@@ -144,7 +144,7 @@ no columns, matching SQLite."
     (if pcols
         (if (listp pcols)
             pcols
-            (if (vectorp pcols) (coerce pcols 'list) (list pcols)))
+            (if (and (vectorp pcols) (not (stringp pcols))) (coerce pcols 'list) (list pcols)))
         (let ((ptbl (find-table db (second spec))))
           (when ptbl (%fk-parent-pk-cols ptbl))))))
 
@@ -278,7 +278,7 @@ omitted (MATCH SIMPLE)."
   (let ((ptbl (find-table db parent-table)))
     (when ptbl
       (let ((pcols (cond ((listp parent-col) parent-col)
-                         ((vectorp parent-col) (coerce parent-col 'list))
+                         ((and (vectorp parent-col) (not (stringp parent-col))) (coerce parent-col 'list))
                          (t (list parent-col))))
             (cnames (table-col-names ptbl)))
         (cond
@@ -475,7 +475,7 @@ for a referencing child violation."
                              ((vectorp cidxs) (coerce cidxs 'list))
                              (t (list cidxs))))
              (pcol-list (cond ((listp pcols) pcols)
-                              ((vectorp pcols) (coerce pcols 'list))
+                              ((and (vectorp pcols) (not (stringp pcols))) (coerce pcols 'list))
                               (t (list pcols))))
              (cnames (mapcar (lambda (ci) (colinfo-name (aref cols ci))) idx-list)))
         (error 'sql-runtime-error :code "23503"

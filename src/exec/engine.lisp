@@ -79,7 +79,7 @@
   (btree-roots nil)                             ; hash: index name -> B+tree root page on disk
   (persist-valid nil)                           ; T => LAYOUT/BTREE-ROOTS mirror the durable image
   (settings nil)                                ; hash: session GUC name -> value (SET/SHOW/RESET)
-  (foreign-keys nil)                            ; PRAGMA foreign_keys: enforce FOREIGN KEYs?
+  (foreign-keys (postgres-dialect-p))           ; PRAGMA foreign_keys: enforce FOREIGN KEYs? (ON by default in PG)
   (deferred-fk-pending nil)                     ; an FK check was deferred to COMMIT
   (defer-fk-all nil)                            ; PRAGMA defer_foreign_keys: defer every FK
   (query-only nil)                              ; PRAGMA query_only: reject mutating statements
