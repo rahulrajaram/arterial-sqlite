@@ -1409,7 +1409,10 @@ private main copy on ROLLBACK."
                         (merged-seqs (if live
                                          (%merge-serial-seqs (asql-table-columns src)
                                                              (asql-table-serial-seqs src)
-                                                             (asql-table-serial-seqs live))
+                                                             (asql-table-serial-seqs live)
+                                                             (asql-table-serial-seqs-retired live)
+                                                             (asql-table-serial-seqs-retired src)
+                                                             src live)
                                          (%copy-serial-seqs (asql-table-serial-seqs src)))))
                    (setf (gethash k new-temps)
                          (make-asql-table :name (asql-table-name src)
@@ -1420,7 +1423,15 @@ private main copy on ROLLBACK."
                                           :strict (asql-table-strict src)
                                           :without-rowid (asql-table-without-rowid src)
                                           :foreign-keys (asql-table-foreign-keys src)
-                                          :serial-seqs merged-seqs))))
+                                          :serial-seqs merged-seqs
+                                          :serial-seqs-retired (%copy-retired-serial-seqs
+                                                                (asql-table-serial-seqs-retired src))
+                                          :serial-col-gens (%copy-serial-seqs
+                                                            (asql-table-serial-col-gens src))
+                                          :serial-gen-next (if live
+                                                               (max (asql-table-serial-gen-next src)
+                                                                    (asql-table-serial-gen-next live))
+                                                               (asql-table-serial-gen-next src))))))
                snap-temps))
     (setf (asql-db-temp-tables db) new-temps))
   (setf (asql-db-temp-indexes db) (copy-hash-shallow (snapshot-temp-indexes snap))

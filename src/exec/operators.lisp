@@ -3707,7 +3707,7 @@ valid 4-hex-digit \\uXXXX escape as PG json input validation does."
       (%pg-json-fail))
     (setf (jparse-pos p) (+ i len))))
 
-(defun %pg-jsonb-key< (a b)
+(defun %pg-op-jsonb-key< (a b)
   "PostgreSQL jsonb object key ordering: UTF-8 byte length, then unsigned UTF-8 bytes."
   (let* ((ba (string-to-utf8 a))
          (bb (string-to-utf8 b))
@@ -3720,8 +3720,8 @@ valid 4-hex-digit \\uXXXX escape as PG json input validation does."
        (dotimes (i la nil)
          (let ((xa (aref ba i))
                (xb (aref bb i)))
-           (when (< xa xb) (return-from %pg-jsonb-key< t))
-           (when (> xa xb) (return-from %pg-jsonb-key< nil))))))))
+           (when (< xa xb) (return-from %pg-op-jsonb-key< t))
+           (when (> xa xb) (return-from %pg-op-jsonb-key< nil))))))))
 
 (defun %pg-jsonb-dedup-sort-items (rev-items)
   "Deduplicate REV-ITEMS (newest-first alist) with last-key-wins and sort by PG jsonb key order."
@@ -3731,7 +3731,7 @@ valid 4-hex-digit \\uXXXX escape as PG json input validation does."
       (unless (gethash (car kv) seen)
         (setf (gethash (car kv) seen) t)
         (push kv unique)))
-    (sort unique #'%pg-jsonb-key< :key #'car)))
+    (sort unique #'%pg-op-jsonb-key< :key #'car)))
 
 (defun %pg-json-parse-value (p depth jsonb-p strict-unicode)
   (when (> depth 500) (%pg-json-fail))
@@ -3806,7 +3806,7 @@ valid 4-hex-digit \\uXXXX escape as PG json input validation does."
       (unless (= (jparse-pos p) (jparse-len p)) (%pg-json-fail))
       node)))
 
-(defun %pg-jsonb-write-node (node out)
+(defun %pg-op-jsonb-write-node (node out)
   (case (jnode-kind node)
     (:null (write-string "null" out))
     (:true (write-string "true" out))
@@ -3824,7 +3824,7 @@ valid 4-hex-digit \\uXXXX escape as PG json input validation does."
              (let ((firstp t))
                (dolist (it items)
                  (if firstp (setq firstp nil) (write-string ", " out))
-                 (%pg-jsonb-write-node it out)))
+                 (%pg-op-jsonb-write-node it out)))
              (write-char #\] out)))))
     (:object
      (let ((items (jnode-items node)))
@@ -3837,12 +3837,12 @@ valid 4-hex-digit \\uXXXX escape as PG json input validation does."
                  (if firstp (setq firstp nil) (write-string ", " out))
                  (%json-write-string (car kv) out)
                  (write-string ": " out)
-                 (%pg-jsonb-write-node (cdr kv) out)))
+                 (%pg-op-jsonb-write-node (cdr kv) out)))
              (write-char #\} out)))))))
 
-(defun %pg-jsonb-render (node)
+(defun %pg-op-jsonb-render (node)
   (with-output-to-string (out)
-    (%pg-jsonb-write-node node out)))
+    (%pg-op-jsonb-write-node node out)))
 
 (defun %pg-jsonb-num-canonical (num-str)
   "Canonicalize normalized decimal NUM-STR for PG numeric equality (1 == 1.0, -0 == 0)."
@@ -3869,7 +3869,7 @@ valid 4-hex-digit \\uXXXX escape as PG json input validation does."
                               (%pg-jsonb-num-canonical (jnode-val b))))
            (t nil)))))
 
-(defun %pg-jsonb-contains-p (a b)
+(defun %pg-op-jsonb-contains-p (a b)
   "PostgreSQL jsonb @> containment semantics."
   (let ((ka (jnode-kind a))
         (kb (jnode-kind b)))
@@ -3878,13 +3878,13 @@ valid 4-hex-digit \\uXXXX escape as PG json input validation does."
        (let ((aitems (jnode-items a)))
          (dolist (kv (jnode-items b) t)
            (let ((hit (assoc (car kv) aitems :test #'string=)))
-             (unless (and hit (%pg-jsonb-contains-p (cdr hit) (cdr kv)))
-               (return-from %pg-jsonb-contains-p nil))))))
+             (unless (and hit (%pg-op-jsonb-contains-p (cdr hit) (cdr kv)))
+               (return-from %pg-op-jsonb-contains-p nil))))))
       ((and (eq ka :array) (eq kb :array))
        (let ((aitems (jnode-items a)))
          (dolist (eb (jnode-items b) t)
-           (unless (some (lambda (ea) (%pg-jsonb-contains-p ea eb)) aitems)
-             (return-from %pg-jsonb-contains-p nil)))))
+           (unless (some (lambda (ea) (%pg-op-jsonb-contains-p ea eb)) aitems)
+             (return-from %pg-op-jsonb-contains-p nil)))))
       ((and (eq ka :array) (member kb '(:null :true :false :string :raw-num)))
        (some (lambda (ea) (%pg-jsonb-scalar-eq-p ea b)) (jnode-items a)))
       ((and (member ka '(:null :true :false :string :raw-num))
@@ -4139,7 +4139,7 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
              :message (format nil "cannot cast non-text value to ~A" tname)))
     (let ((node (%pg-json-parse-doc v jsonb-p)))
       (if jsonb-p
-          (%pg-jsonb-render node)
+          (%pg-op-jsonb-render node)
           v))))
 
 (defun %pg-jsonb-decimal-round-int (num-str)
@@ -4253,11 +4253,11 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
         ((null node) +sql-null+)
         (jsonb-p
          (if (not unwrap-p)
-             (%pg-jsonb-render node)
+             (%pg-op-jsonb-render node)
              (case (jnode-kind node)
                (:null +sql-null+)
                (:string (jnode-val node))
-               (t (%pg-jsonb-render node)))))
+               (t (%pg-op-jsonb-render node)))))
         (t
          (if (not unwrap-p)
              (subseq l (jnode-start node) (jnode-end node))
@@ -4295,12 +4295,12 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
                     (cdr (assoc r (jnode-items root) :test #'string=)))))))
     (cond
       ((null node) +sql-null+)
-      ((not unwrap-p) (%pg-jsonb-render node))
+      ((not unwrap-p) (%pg-op-jsonb-render node))
       (t
        (case (jnode-kind node)
          (:null +sql-null+)
          (:string (jnode-val node))
-         (t (%pg-jsonb-render node)))))))
+         (t (%pg-op-jsonb-render node)))))))
 
 (defun %pg-jsonb-eval-contains (le l re r ec)
   (when (and (%pg-json-untyped-str-lit-p le) (%pg-json-untyped-str-lit-p re))
@@ -4319,7 +4319,7 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
   (unless (and (stringp l) (stringp r))
     (error 'sql-runtime-error :code "42883"
            :message "operator does not exist for @>/<@"))
-  (if (%pg-jsonb-contains-p (%pg-json-parse-doc l t) (%pg-json-parse-doc r t))
+  (if (%pg-op-jsonb-contains-p (%pg-json-parse-doc l t) (%pg-json-parse-doc r t))
       1
       0))
 
@@ -4469,7 +4469,7 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
     (unless (member (jnode-kind node) '(:object :array))
       (error 'sql-runtime-error :code "22023"
              :message "cannot delete path in scalar"))
-    (%pg-jsonb-render (%pg-jsonb-delete-at-steps node steps 1))))
+    (%pg-op-jsonb-render (%pg-jsonb-delete-at-steps node steps 1))))
 
 (defun %pg-jsonb-eval-concat (le l re r ec)
   (let ((lk (%pg-json-ast-kind le ec))
@@ -4502,7 +4502,7 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
                  (make-jnode :kind :array :items (cons ln (jnode-items rn))))
                 (t
                  (make-jnode :kind :array :items (list ln rn))))))
-    (%pg-jsonb-render res)))
+    (%pg-op-jsonb-render res)))
 
 (defun %pg-jsonb-eval-sub (l re r ec)
   (let ((rk (%pg-json-ast-kind re ec))
@@ -4531,7 +4531,7 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
              (error 'sql-runtime-error :code "22023"
                     :message "cannot delete from scalar"))
            (let ((kset (remove-if #'sql-null-p keys)))
-             (%pg-jsonb-render
+             (%pg-op-jsonb-render
               (if (eq kind :object)
                   (make-jnode :kind :object
                               :items (remove-if (lambda (kv) (member (car kv) kset :test #'string=))
@@ -4548,12 +4548,12 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
                    (len (length items))
                    (idx (if (< r 0) (+ len r) r)))
               (if (or (< idx 0) (>= idx len))
-                  (%pg-jsonb-render node)
+                  (%pg-op-jsonb-render node)
                   (let ((out nil) (i 0))
                     (dolist (it items)
                       (unless (= i idx) (push it out))
                       (incf i))
-                    (%pg-jsonb-render (make-jnode :kind :array :items (nreverse out)))))))
+                    (%pg-op-jsonb-render (make-jnode :kind :array :items (nreverse out)))))))
            ((eq kind :object)
             (error 'sql-runtime-error :code "22023"
                    :message "cannot delete from object using integer index"))
@@ -4563,11 +4563,11 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
         ((stringp r)
          (cond
            ((eq kind :object)
-            (%pg-jsonb-render
+            (%pg-op-jsonb-render
              (make-jnode :kind :object
                          :items (remove r (jnode-items node) :key #'car :test #'string=))))
            ((eq kind :array)
-            (%pg-jsonb-render
+            (%pg-op-jsonb-render
              (make-jnode :kind :array
                          :items (remove-if (lambda (el)
                                              (and (eq (jnode-kind el) :string)
