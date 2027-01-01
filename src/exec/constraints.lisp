@@ -570,6 +570,85 @@ the implicit commit of an autocommit statement."
 (defparameter *strict-types* '("INT" "INTEGER" "REAL" "TEXT" "BLOB" "ANY")
   "The only column datatypes a STRICT table may declare.")
 
+(defparameter *pg-strict-types*
+  '("INT" "INTEGER" "INT2" "INT4" "INT8" "BIGINT" "SMALLINT"
+    "SERIAL" "BIGSERIAL" "SMALLSERIAL"
+    "BOOLEAN" "BOOL"
+    "NUMERIC" "DECIMAL" "REAL" "FLOAT" "FLOAT4" "FLOAT8" "DOUBLE PRECISION"
+    "TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER"
+    "BLOB" "BYTEA"
+    "DATE" "TIME" "TIMESTAMP" "TIMESTAMPTZ"
+    "UUID" "JSON" "JSONB"
+    "ANY")
+  "Column datatypes accepted in PostgreSQL dialect mode (in addition to SQLite STRICT types).")
+
+(defun %pg-base-type-name (tp)
+  "Normalized uppercase base type name for TP, stripping trailing (length/precision)."
+  (if (not (stringp tp))
+      ""
+      (let* ((trimmed (pg-trim-ws tp))
+             (paren (position #\( trimmed))
+             (base (if paren (pg-trim-ws (subseq trimmed 0 paren)) trimmed)))
+        (string-upcase base))))
+
+(defun pg-allowed-type-p (raw)
+  "T when RAW is a recognized column datatype under ASQL_DIALECT=pg."
+  (let ((base (%pg-base-type-name raw)))
+    (and (> (length base) 0)
+         (not (null (member base *pg-strict-types* :test #'string=))))))
+
+(defun pg-check-column-value (tname c v)
+  "Enforce PostgreSQL strict column typing for column C of table TNAME on value V.
+Bypasses SQLite manifest affinity coercion and raises SQLSTATE 22P02 on incompatible values."
+  (when (sql-null-p v)
+    (return-from pg-check-column-value v))
+  (let ((base (%pg-base-type-name (colinfo-type c))))
+    (when (zerop (length base))
+      (return-from pg-check-column-value v))
+    (cond
+      ((member base '("INT" "INTEGER" "INT2" "INT4" "INT8"
+                      "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
+               :test #'string=)
+       (cond ((integerp v) (sql-clamp-int64 v))
+             ((floatp v)
+              (if (and (= v v) (<= (abs v) 9007199254740992d0)
+                       (= v (float (truncate v) 1.0d0)))
+                  (truncate v)
+                  (error 'sql-runtime-error :code "22P02"
+                         :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
+                                          base tname (colinfo-name c) v))))
+             ((stringp v) (pg-parse-integer v))
+             (t (error 'sql-runtime-error :code "22P02"
+                       :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
+                                        base tname (colinfo-name c) v)))))
+      ((member base '("REAL" "FLOAT" "FLOAT4" "FLOAT8"
+                      "DOUBLE PRECISION" "NUMERIC" "DECIMAL")
+               :test #'string=)
+       (cond ((floatp v) v)
+             ((integerp v) (float v 1.0d0))
+             ((stringp v) (pg-parse-float v))
+             (t (error 'sql-runtime-error :code "22P02"
+                       :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
+                                        base tname (colinfo-name c) v)))))
+      ((member base '("BOOLEAN" "BOOL") :test #'string=)
+       (cond ((integerp v)
+              (if (or (= v 0) (= v 1))
+                  v
+                  (error 'sql-runtime-error :code "22P02"
+                         :message (format nil "invalid input syntax for type boolean in column ~A.~A: \"~A\""
+                                          tname (colinfo-name c) v))))
+             ((stringp v) (pg-parse-boolean v))
+             (t (error 'sql-runtime-error :code "22P02"
+                       :message (format nil "invalid input syntax for type boolean in column ~A.~A: \"~A\""
+                                        tname (colinfo-name c) v)))))
+      ((member base '("BLOB" "BYTEA") :test #'string=)
+       (cond ((sql-blob-p v) v)
+             ((stringp v) (string-to-utf8 v))
+             (t (error 'sql-runtime-error :code "22P02"
+                       :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
+                                        base tname (colinfo-name c) v)))))
+      (t v))))
+
 (defparameter *non-deterministic-funcs*
   '("random" "randomblob" "changes" "last_insert_rowid" "total_changes"
     "sqlite_version" "sqlite_source_id" "fts5_locale")
@@ -640,6 +719,13 @@ else NIL (the TEXT -> number affinity conversion of a STRICT table)."
 
 (defun strict-check-value (tname c v)
   "Enforce column C's STRICT storage class on V; returns the stored value."
+  (when (postgres-dialect-p)
+    (let ((tp (colinfo-type c)))
+      (unless (pg-allowed-type-p tp)
+        (error 'sql-runtime-error :code "42000"
+               :message (format nil "unknown datatype for ~A.~A: ~A"
+                                tname (colinfo-name c) (or tp ""))))
+      (return-from strict-check-value (pg-check-column-value tname c v))))
   (let* ((tp (colinfo-type c))
          (u (and (stringp tp) (string-upcase (string-trim '(#\Space #\Tab) tp))))
          (decl (if (and u (member u *strict-types* :test #'string=))
@@ -917,35 +1003,50 @@ every check succeeds.  Leaves TBL untouched on any error."
          (ncols (length cols))
          (tname (asql-table-name tbl))
          (single-row-p (null (cdr new-rows))))
-    ;; 1. STRICT / column affinity / NOT NULL on new rows
-    (if (asql-table-strict tbl)
-        (dolist (r new-rows)
-          (dotimes (i ncols)
-            (let ((c (aref cols i)))
-              (setf (aref r i) (strict-check-value tname c (aref r i)))
-              (when (and (colinfo-not-null c) (sql-null-p (aref r i)))
-                (error 'sql-runtime-error :code "23502"
-                       :message (format nil "NOT NULL constraint failed: ~A.~A"
-                                        tname (colinfo-name c)))))))
-        (let* ((meta (%cached-table-col-meta cols))
-               (affs (svref meta 0))
-               (any-nn (svref meta 1)))
-          (dolist (r new-rows)
-            (dotimes (i ncols)
-              (let ((aff (aref affs i))
-                    (ov (aref r i)))
-                (unless (or (eq aff :blob)
-                            (and (integerp ov) (or (eq aff :integer) (eq aff :numeric)))
-                            (and (stringp ov) (eq aff :text))
-                            (and (floatp ov) (eq aff :real)))
-                  (let ((nv (sql-apply-affinity ov aff)))
-                    (unless (eq nv ov)
-                      (setf (aref r i) nv)
-                      (setq ov nv))))
-                (when (and any-nn (colinfo-not-null (aref cols i)) (sql-null-p ov))
-                  (error 'sql-runtime-error :code "23502"
-                         :message (format nil "NOT NULL constraint failed: ~A.~A"
-                                          tname (colinfo-name (aref cols i))))))))))
+    ;; 1. STRICT / PG strict typing / column affinity / NOT NULL on new rows
+    (cond
+      ((asql-table-strict tbl)
+       (dolist (r new-rows)
+         (dotimes (i ncols)
+           (let ((c (aref cols i)))
+             (setf (aref r i) (strict-check-value tname c (aref r i)))
+             (when (and (colinfo-not-null c) (sql-null-p (aref r i)))
+               (error 'sql-runtime-error :code "23502"
+                      :message (format nil "NOT NULL constraint failed: ~A.~A"
+                                       tname (colinfo-name c))))))))
+      ((postgres-dialect-p)
+       (let ((any-nn (svref (%cached-table-col-meta cols) 1)))
+         (dolist (r new-rows)
+           (dotimes (i ncols)
+             (let* ((c (aref cols i))
+                    (ov (aref r i))
+                    (nv (pg-check-column-value tname c ov)))
+               (unless (eq nv ov)
+                 (setf (aref r i) nv))
+               (when (and any-nn (colinfo-not-null c) (sql-null-p nv))
+                 (error 'sql-runtime-error :code "23502"
+                        :message (format nil "NOT NULL constraint failed: ~A.~A"
+                                         tname (colinfo-name c)))))))))
+      (t
+       (let* ((meta (%cached-table-col-meta cols))
+              (affs (svref meta 0))
+              (any-nn (svref meta 1)))
+         (dolist (r new-rows)
+           (dotimes (i ncols)
+             (let ((aff (aref affs i))
+                   (ov (aref r i)))
+               (unless (or (eq aff :blob)
+                           (and (integerp ov) (or (eq aff :integer) (eq aff :numeric)))
+                           (and (stringp ov) (eq aff :text))
+                           (and (floatp ov) (eq aff :real)))
+                 (let ((nv (sql-apply-affinity ov aff)))
+                   (unless (eq nv ov)
+                     (setf (aref r i) nv)
+                     (setq ov nv))))
+               (when (and any-nn (colinfo-not-null (aref cols i)) (sql-null-p ov))
+                 (error 'sql-runtime-error :code "23502"
+                        :message (format nil "NOT NULL constraint failed: ~A.~A"
+                                         tname (colinfo-name (aref cols i)))))))))))
     ;; 2. PK / UNIQUE check against cached hash tables (no mutation yet)
     (let ((entries (ensure-table-unique-cache tbl))
           (pending-keys nil)
@@ -1028,20 +1129,27 @@ compare against EVERY row of ALL-ROWS."
   (let* ((cols (asql-table-columns tbl))
          (ncols (length cols))
          (strict-p (asql-table-strict tbl))
-         (affs (unless strict-p
+         (pg-p (postgres-dialect-p))
+         (affs (unless (or strict-p pg-p)
                  (let ((v (make-array ncols)))
                    (dotimes (i ncols v)
                      (setf (aref v i) (sql-type-affinity (colinfo-type (aref cols i)))))))))
     (dolist (r check-rows)
       (dotimes (i ncols)
         (let ((c (aref cols i)))
-          (if strict-p
-              (setf (aref r i) (strict-check-value (asql-table-name tbl) c (aref r i)))
-              (let ((aff (aref affs i)))
-                (unless (eq aff :blob)
-                  (let* ((ov (aref r i))
-                         (nv (sql-apply-affinity ov aff)))
-                    (unless (eq nv ov) (setf (aref r i) nv))))))
+          (cond
+            (strict-p
+             (setf (aref r i) (strict-check-value (asql-table-name tbl) c (aref r i))))
+            (pg-p
+             (let* ((ov (aref r i))
+                    (nv (pg-check-column-value (asql-table-name tbl) c ov)))
+               (unless (eq nv ov) (setf (aref r i) nv))))
+            (t
+             (let ((aff (aref affs i)))
+               (unless (eq aff :blob)
+                 (let* ((ov (aref r i))
+                        (nv (sql-apply-affinity ov aff)))
+                   (unless (eq nv ov) (setf (aref r i) nv)))))))
           (when (and (colinfo-not-null c) (sql-null-p (aref r i)))
             (error 'sql-runtime-error :code "23502"
                    :message (format nil "NOT NULL constraint failed: ~A.~A"
