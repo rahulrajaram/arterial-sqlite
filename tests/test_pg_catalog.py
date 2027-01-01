@@ -206,6 +206,8 @@ class TestPgCatalog(unittest.TestCase):
         rows = run_single_query(
             "SELECT current_database(), pg_backend_pid() > 0, pg_is_in_recovery(), "
             "pg_table_is_visible(16384), format_type(23, -1), format_type(1043, -1), "
+            "format_type(1043, 64), format_type(700, -1), format_type(701, -1), "
+            "format_type(1083, -1), format_type(1042, 8), "
             "pg_get_userbyid(10), pg_get_userbyid(999)"
         )
         self.assertEqual(len(rows), 1, rows)
@@ -216,8 +218,13 @@ class TestPgCatalog(unittest.TestCase):
         self.assertEqual(r[3], "1")
         self.assertEqual(r[4], "integer")
         self.assertEqual(r[5], "character varying")
-        self.assertEqual(r[6], "postgres")
-        self.assertEqual(r[7], "unknown (OID=999)")
+        self.assertEqual(r[6], "character varying(64)")
+        self.assertEqual(r[7], "real")
+        self.assertEqual(r[8], "double precision")
+        self.assertEqual(r[9], "time without time zone")
+        self.assertEqual(r[10], "character(8)")
+        self.assertEqual(r[11], "postgres")
+        self.assertEqual(r[12], "unknown (OID=999)")
 
 
 if __name__ == "__main__":
