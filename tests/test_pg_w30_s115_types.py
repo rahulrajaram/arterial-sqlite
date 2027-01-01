@@ -187,7 +187,29 @@ class TestW30S115CompositeTypes(unittest.TestCase):
       (assert-true (equal (exec-result-rows sel) '((1)))
                    (format nil "expected ((1)) got ~S" (exec-result-rows sel))))
 
-    ;; 10. Transaction ROLLBACK & SAVEPOINT
+    ;; 10. Audit P1 #3: unqualified dep resolved at CREATE TYPE time
+    (exec-create-type-composite db "public_base" '(("v" . "int")))
+    (exec-create-type-composite db "pg_temp.tmp_uses_pub" '(("b" . "public_base")))
+    ;; Later creating pg_temp.public_base must NOT hijack tmp_uses_pub's dependency
+    (exec-create-type-composite db "pg_temp.public_base" '(("v" . "text")))
+    (exec-drop-type db "pg_temp.public_base")
+    (assert-true (not (null (find-composite-type db "pg_temp.tmp_uses_pub")))
+                 "dropping shadowing temp type must not cascade to public-bound dep")
+    (assert-sqlstate
+     (lambda () (exec-drop-type db "public.public_base"))
+     "2BP01" "public dep still blocks dropping public.public_base")
+    (exec-drop-type db "public.public_base" :cascade t)
+    (assert-true (null (find-composite-type db "pg_temp.tmp_uses_pub"))
+                 "cascade drop public.public_base drops temp dep")
+
+    ;; 11. Audit P1 #4: unknown scalar field type -> 42704 (atomic)
+    (assert-sqlstate
+     (lambda () (exec-create-type-composite db "bad_field_ty" '(("x" . "no_such_type"))))
+     "42704" "unknown scalar field type")
+    (assert-true (null (find-composite-type db "bad_field_ty"))
+                 "bad_field_ty not stored")
+
+    ;; 12. Transaction ROLLBACK & SAVEPOINT
     (exec-sql db "BEGIN")
     (exec-create-type-composite db "tx_t" '(("k" . "int")))
     (assert-true (not (null (find-composite-type db "tx_t"))) "tx_t visible in tx")

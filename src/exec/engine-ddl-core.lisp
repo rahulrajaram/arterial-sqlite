@@ -2469,42 +2469,48 @@ containing only resolved permanent target names when mixed."
           (funcall fn)))))
 
 (defun %type-tx-begin (db)
-  (unless (gethash db *db-type-tx-state*)
-    (setf (gethash db *db-type-tx-state*)
-          (cons (%type-catalog-snapshot db) nil))))
+  (db-ensure-type-tx-state db))
 
 (defun %type-tx-commit (db)
-  (remhash db *db-type-tx-state*))
+  (with-type-catalog-lock
+    (remhash db *db-type-tx-state*)))
 
 (defun %type-tx-rollback (db)
-  (multiple-value-bind (state present-p) (gethash db *db-type-tx-state*)
+  (multiple-value-bind (state present-p)
+      (with-type-catalog-lock
+        (multiple-value-bind (s p) (gethash db *db-type-tx-state*)
+          (when p (remhash db *db-type-tx-state*))
+          (values s p)))
     (when present-p
-      (%type-catalog-restore db (car state))
-      (remhash db *db-type-tx-state*))))
+      (%type-catalog-restore db (car state)))))
 
 (defun %type-tx-savepoint (db name)
   (let* ((key (string-downcase name))
-         (state (or (gethash db *db-type-tx-state*)
-                    (setf (gethash db *db-type-tx-state*)
-                          (cons (%type-catalog-snapshot db) nil)))))
-    (push (cons key (%type-catalog-snapshot db)) (cdr state))))
+         (state (db-ensure-type-tx-state db))
+         (snap (%type-catalog-snapshot db)))
+    (with-type-catalog-lock
+      (push (cons key snap) (cdr state)))))
 
 (defun %type-tx-release (db name)
-  (let* ((key (string-downcase name))
-         (state (gethash db *db-type-tx-state*)))
-    (when state
-      (let ((tail (member key (cdr state) :key #'car :test #'string=)))
-        (when tail
-          (setf (cdr state) (cdr tail)))))))
+  (let ((key (string-downcase name)))
+    (with-type-catalog-lock
+      (let ((state (gethash db *db-type-tx-state*)))
+        (when state
+          (let ((tail (member key (cdr state) :key #'car :test #'string=)))
+            (when tail
+              (setf (cdr state) (cdr tail)))))))))
 
 (defun %type-tx-rollback-to (db name)
   (let* ((key (string-downcase name))
-         (state (gethash db *db-type-tx-state*)))
-    (when state
-      (let ((tail (member key (cdr state) :key #'car :test #'string=)))
-        (when tail
-          (%type-catalog-restore db (cdar tail))
-          (setf (cdr state) tail))))))
+         (snap (with-type-catalog-lock
+                 (let ((state (gethash db *db-type-tx-state*)))
+                   (when state
+                     (let ((tail (member key (cdr state) :key #'car :test #'string=)))
+                       (when tail
+                         (setf (cdr state) tail)
+                         (cons t (cdar tail)))))))))
+    (when snap
+      (%type-catalog-restore db (cdr snap)))))
 
 (defun exec-statement-1 (db stmt params)
   (let* ((*current-exec-db* db)
