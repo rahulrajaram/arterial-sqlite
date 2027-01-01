@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live differential complex-workload harness comparing arterial-sql vs PostgreSQL 17.12.
 
-Covers 8 multi-feature composite scenarios combining 4-8 interacting PG features
+Covers 12 multi-feature composite scenarios combining 4-8 interacting PG features
 each over TCP loopback pgwire v3:
   1. Multi-CTE WITH RECURSIVE + LIMIT + ORDER BY + window RANK/LAG/FILTER + RANGE
   2. LATERAL + generate_series + GROUP BY + HAVING + DISTINCT ON + correlated scalar subquery
@@ -11,12 +11,16 @@ each over TCP loopback pgwire v3:
   6. Schema migrations & constraints (ALTER ADD CONSTRAINT, RENAME SERIAL, DROP COLUMN/TABLE, MATCH FULL, FK cascades)
   7. Transaction/savepoint chaos (BEGIN, SAVEPOINT, 25P02, ROLLBACK TO, TEMP shadow, SERIAL non-tx, concurrent isolation)
   8. Temporal/numeric/regex stress (INTERVAL, TIME(3) TZ, pg_input_is_valid, regexp 255 cap, numeric, float8 math/Ryu)
+  9. Joins, USING & set-ops (multi-way outer/CROSS joins, USING SELECT * order, coerced USING+GROUP BY, setops ALL/parens, 3VL EXISTS/NOT IN)
+ 10. JSON/TZ/text matrix (SET LOCAL TIME ZONE, timestamptz/to_json/to_jsonb/row_to_json, json(b)_each, json(b)_array_elements, jsonb_object_agg, array_to_json 22P02, json_extract_path 42883, to_json text)
+ 11. Window temporal frames & aggregates (time/timetz/interval +-infinity/date/timestamp/timestamptz RANGE, GROUPS, EXCLUDE TIES/GROUP/CURRENT ROW, FILTER, floor/ceil VAR_SAMP/STDDEV_POP)
+ 12. DDL, views, TEMP & SERIAL chaos (CREATE OR REPLACE [TEMP] VIEW, RENAME unused/used SERIAL + TRUNCATE RESTART + ROLLBACK, TEMP/perm view in isolated TX 0A000, DROP CASCADE/RESTRICT, 2-session DROP+ADD + SERIAL, pg_temp.t)
 
 Modes:
   python3 tests/test_pg_complex_workloads.py --report [--json-out PATH]
       Prints scenario pass/fail breakdown and root-cause failure cluster report; exits 0.
   python3 -m unittest tests.test_pg_complex_workloads
-      Runs all 8 scenarios against live PG 17.12 and arterial-sql, asserting zero crashes
+      Runs all 12 scenarios against live PG 17.12 and arterial-sql, asserting zero crashes
       and zero regressions on the known-passing subset while tracking known XFAIL gaps.
 """
 from __future__ import annotations
@@ -692,13 +696,403 @@ SCENARIOS: tuple[Scenario, ...] = (
             ),
         ),
     ),
+    Scenario(
+        scenario_id="S9_joins_using_setops",
+        title="Multi-way outer/CROSS joins, USING SELECT * order, coerced USING+GROUP BY, setops ALL/parens, 3VL EXISTS/NOT IN",
+        steps=(
+            Step(
+                "s9_01_create_a",
+                "CREATE TABLE s9_a (id INT, grp SMALLINT, tag TEXT, amt INT)",
+            ),
+            Step(
+                "s9_02_create_b",
+                "CREATE TABLE s9_b (id INT, grp BIGINT, tag TEXT, score INT)",
+            ),
+            Step(
+                "s9_03_create_c",
+                "CREATE TABLE s9_c (id INT, kind TEXT, flag BOOLEAN)",
+            ),
+            Step(
+                "s9_04_seed_a",
+                "INSERT INTO s9_a VALUES (1, 10, 'alpha', 100), (2, 20, 'beta', 200), (3, NULL, 'gamma', 300), (5, 10, 'eps', NULL)",
+            ),
+            Step(
+                "s9_05_seed_b",
+                "INSERT INTO s9_b VALUES (1, 10, 'b1', 50), (2, 30, 'b2', 60), (4, 20, 'b4', 70), (6, NULL, 'b6', 80)",
+            ),
+            Step(
+                "s9_06_seed_c",
+                "INSERT INTO s9_c VALUES (1, 'k1', true), (4, 'k4', false), (7, NULL, NULL)",
+            ),
+            Step(
+                "s9_07_multi_outer_cross_join",
+                "SELECT a.id AS a_id, b.id AS b_id, c.id AS c_id, d.mul, t.lbl, "
+                "COALESCE(a.amt, 0) + COALESCE(b.score, 0) AS tot "
+                "FROM s9_a a "
+                "FULL OUTER JOIN s9_b b ON a.id = b.id "
+                "LEFT JOIN s9_c c ON COALESCE(a.id, b.id) = c.id AND c.flag IS NOT FALSE "
+                "RIGHT JOIN (VALUES (1), (2)) AS d(mul) ON COALESCE(a.id, b.id) <= 2 AND d.mul = 1 "
+                "CROSS JOIN (VALUES ('x')) AS t(lbl) "
+                "ORDER BY d.mul, a.id NULLS LAST, b.id NULLS LAST, c.id NULLS LAST",
+            ),
+            Step(
+                "s9_08_using_select_star_order",
+                "SELECT * FROM s9_a FULL OUTER JOIN s9_b USING (id) ORDER BY id NULLS LAST",
+            ),
+            Step(
+                "s9_09_coerced_using_groupby",
+                "SELECT grp, COUNT(*) AS rows_n, COUNT(a.id) AS a_n, COUNT(b.id) AS b_n, "
+                "SUM(COALESCE(a.amt, 0)) AS sum_amt, SUM(COALESCE(b.score, 0)) AS sum_score "
+                "FROM s9_a a FULL JOIN s9_b b USING (grp) "
+                "GROUP BY grp ORDER BY grp NULLS LAST",
+            ),
+            Step(
+                "s9_10_setops_union_intersect_except",
+                "((SELECT id FROM s9_a WHERE id IS NOT NULL UNION ALL SELECT id FROM s9_b WHERE id <= 4) "
+                "INTERSECT ALL "
+                "(SELECT id FROM s9_b UNION SELECT 1)) "
+                "EXCEPT "
+                "(SELECT id FROM s9_c WHERE flag IS FALSE) "
+                "ORDER BY id",
+            ),
+            Step(
+                "s9_11_setops_except_all_nulls",
+                "(SELECT grp::int AS g FROM s9_a UNION ALL SELECT grp::int FROM s9_b) "
+                "EXCEPT ALL "
+                "(SELECT 10 UNION ALL SELECT 20) "
+                "ORDER BY g NULLS LAST",
+            ),
+            Step(
+                "s9_12_exists_not_in_3vl",
+                "SELECT a.id, "
+                "EXISTS (SELECT 1 FROM s9_c c WHERE c.id = a.id AND c.flag) AS has_true_c, "
+                "NOT EXISTS (SELECT 1 FROM s9_c c WHERE c.id = a.id) AS no_c, "
+                "(a.id NOT IN (SELECT c.id FROM s9_c c)) AS not_in_ids, "
+                "(a.id NOT IN (SELECT CASE WHEN c.id = 7 THEN NULL ELSE c.id END FROM s9_c c)) AS not_in_with_null "
+                "FROM s9_a a ORDER BY a.id",
+            ),
+            Step(
+                "s9_13_is_unknown_3vl",
+                "SELECT a.id, "
+                "((a.id NOT IN (SELECT CASE WHEN c.id = 7 THEN NULL ELSE c.id END FROM s9_c c)) IS UNKNOWN) AS not_in_unknown "
+                "FROM s9_a a ORDER BY a.id",
+            ),
+        ),
+    ),
+    Scenario(
+        scenario_id="S10_json_tz_text_matrix",
+        title="SET LOCAL TIME ZONE + timestamptz/to_json/row_to_json + json(b)_each/array_elements + jsonb_object_agg + array_to_json 22P02 + json_extract_path 42883",
+        steps=(
+            Step(
+                "s10_01_create",
+                "CREATE TABLE tz_events (id INT PRIMARY KEY, label TEXT, ts TIMESTAMPTZ, arr INT[], meta JSONB)",
+            ),
+            Step(
+                "s10_02_seed",
+                "INSERT INTO tz_events VALUES "
+                "(1, 'boot', '2026-06-15 12:30:00+00', '[2:3]={10,20}'::int[], '{\"k1\":1,\"k2\":\"v2\",\"arr\":[100,200]}'), "
+                "(2, 'sync', '2026-12-20 23:45:00+00', '{{1,2},{3,4}}'::int[][], '{\"k1\":2,\"k3\":null,\"arr\":[\"x\"]}')",
+            ),
+            Step(
+                "s10_03_begin_tz",
+                "BEGIN",
+            ),
+            Step(
+                "s10_04_set_local_tz",
+                "SET LOCAL TIME ZONE 'America/New_York'",
+            ),
+            Step(
+                "s10_05_tz_to_json_in_tx",
+                "SELECT id, ts::text AS ts_ny, to_json(ts) AS tj_ts, to_jsonb(ts) AS tjb_ts, "
+                "to_json('{1,2}'::text) AS tj_arr_text "
+                "FROM tz_events ORDER BY id",
+            ),
+            Step(
+                "s10_06_commit_tz",
+                "COMMIT",
+            ),
+            Step(
+                "s10_07_tz_reverted_and_to_json_text",
+                "SELECT id, ts::text AS ts_sess, to_json('{1,2}'::text) AS tj_text, to_jsonb('{1,2}'::text) AS tjb_text "
+                "FROM tz_events ORDER BY id",
+            ),
+            Step(
+                "s10_08_row_to_json_subquery",
+                "SELECT t.id, row_to_json(t) AS rj FROM (SELECT id, label, ts FROM tz_events ORDER BY id) t",
+            ),
+            Step(
+                "s10_09_json_jsonb_each",
+                "SELECT e.id, jb.key, jb.value, j.key AS jkey, j.value AS jval "
+                "FROM tz_events e, "
+                "jsonb_each(e.meta) AS jb(key, value), "
+                "json_each(e.meta::json) AS j(key, value) "
+                "WHERE jb.key = j.key ORDER BY e.id, jb.key",
+            ),
+            Step(
+                "s10_10_json_jsonb_array_elements",
+                "SELECT e.id, ae.elem AS j_elem, aeb.elem AS jb_elem, ae.ord "
+                "FROM tz_events e, "
+                "json_array_elements((e.meta->'arr')::json) WITH ORDINALITY AS ae(elem, ord), "
+                "jsonb_array_elements(e.meta->'arr') WITH ORDINALITY AS aeb(elem, ord2) "
+                "WHERE ae.ord = aeb.ord2 ORDER BY e.id, ae.ord",
+            ),
+            Step(
+                "s10_11_array_to_json_bounds_2d",
+                "SELECT id, array_to_json(arr) AS aj, "
+                "array_to_json('[2:3]={10,20}'::int[]) AS bounded_j, "
+                "array_to_json('{{1,2},{3,4}}'::int[][]) AS mat_j "
+                "FROM tz_events ORDER BY id",
+            ),
+            Step(
+                "s10_12_jsonb_object_agg_with_array_to_json",
+                "SELECT jsonb_object_agg(label, array_to_json(arr) ORDER BY id) AS agg_arrs FROM tz_events",
+            ),
+            Step(
+                "s10_13_array_dim_mismatch_22p02",
+                "SELECT array_to_json('[1:3]={10,20}'::int[])",
+            ),
+            Step(
+                "s10_14_json_extract_path_1arg_42883",
+                "SELECT json_extract_path('{\"a\":1}'::json)",
+            ),
+        ),
+    ),
+    Scenario(
+        scenario_id="S11_window_temporal_frames",
+        title="Temporal window RANGE (time/timetz/interval +-inf/date/ts/tstz) + GROUPS + EXCLUDE + FILTER + floor/ceil VAR_SAMP/STDDEV_POP",
+        steps=(
+            Step(
+                "s11_01_create",
+                "CREATE TABLE win_ts (id INT PRIMARY KEY, grp TEXT, d DATE, tm TIME, ttz TIMETZ, ts TIMESTAMP, tstz TIMESTAMPTZ, iv INTERVAL, val NUMERIC(10,2), active BOOLEAN)",
+            ),
+            Step(
+                "s11_02_seed",
+                "INSERT INTO win_ts VALUES "
+                "(1, 'A', '2026-01-01', '08:00:00', '08:00:00+00', '2026-01-01 08:00:00', '2026-01-01 08:00:00+00', '1 hour', 10.25, true), "
+                "(2, 'A', '2026-01-01', '08:00:00', '09:00:00+01', '2026-01-01 08:00:00', '2026-01-01 08:00:00+00', '2 hours', 10.25, true), "
+                "(3, 'A', '2026-01-02', '09:30:00', '10:30:00+02', '2026-01-02 09:30:00', '2026-01-02 07:30:00+00', 'infinity', 20.75, false), "
+                "(4, 'A', '2026-01-04', '12:00:00', '12:00:00-04', '2026-01-04 16:00:00', '2026-01-04 16:00:00+00', '-infinity', 35.50, true), "
+                "(5, 'B', '2026-01-01', '10:00:00', '10:00:00+00', '2026-01-01 10:00:00', '2026-01-01 10:00:00+00', '30 mins', 5.40, true), "
+                "(6, 'B', '2026-01-03', '11:00:00', '11:00:00+00', '2026-01-03 11:00:00', '2026-01-03 11:00:00+00', '1 day', 15.60, true)",
+            ),
+            Step(
+                "s11_03_range_date_time_timetz",
+                "SELECT id, "
+                "SUM(val) OVER (PARTITION BY grp ORDER BY d RANGE BETWEEN '1 day'::interval PRECEDING AND '1 day'::interval FOLLOWING) AS d_win, "
+                "SUM(val) OVER (PARTITION BY grp ORDER BY tm RANGE BETWEEN '1 hour'::interval PRECEDING AND '2 hours'::interval FOLLOWING) AS tm_win, "
+                "COUNT(*) OVER (PARTITION BY grp ORDER BY ttz RANGE BETWEEN '1 hour'::interval PRECEDING AND '1 hour'::interval FOLLOWING) AS ttz_win "
+                "FROM win_ts ORDER BY id",
+            ),
+            Step(
+                "s11_04_range_ts_tstz_finite_iv",
+                "SELECT id, "
+                "SUM(val) FILTER (WHERE active) OVER (PARTITION BY grp ORDER BY ts RANGE BETWEEN '2 hours'::interval PRECEDING AND '1 day'::interval FOLLOWING) AS ts_win, "
+                "SUM(val) OVER (PARTITION BY grp ORDER BY tstz RANGE BETWEEN '1 hour'::interval PRECEDING AND '2 days'::interval FOLLOWING) AS tstz_win, "
+                "COUNT(*) OVER (ORDER BY iv RANGE BETWEEN '1 hour'::interval PRECEDING AND '1 day'::interval FOLLOWING) AS iv_win "
+                "FROM win_ts WHERE id IN (1, 2, 5, 6) ORDER BY id",
+            ),
+            Step(
+                "s11_05_interval_infinity_range_order",
+                "SELECT id, iv::text AS iv_txt, "
+                "COUNT(*) OVER (ORDER BY iv RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum_iv "
+                "FROM win_ts ORDER BY iv, id",
+            ),
+            Step(
+                "s11_06_interval_infinity_range_offset",
+                "SELECT id, "
+                "COUNT(*) OVER (ORDER BY iv RANGE BETWEEN '1 hour'::interval PRECEDING AND '1 hour'::interval FOLLOWING) AS iv_inf_win "
+                "FROM win_ts ORDER BY id",
+            ),
+            Step(
+                "s11_07_groups_exclude_ties_group_curr",
+                "SELECT id, grp, d, val, "
+                "SUM(val) OVER (PARTITION BY grp ORDER BY d GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) AS g_excl_ties, "
+                "COUNT(*) FILTER (WHERE active) OVER (PARTITION BY grp ORDER BY d GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP) AS g_excl_group, "
+                "SUM(val) OVER (PARTITION BY grp ORDER BY d GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) AS g_excl_curr "
+                "FROM win_ts ORDER BY id",
+            ),
+            Step(
+                "s11_08_range_rows_exclude_filter",
+                "SELECT id, grp, val, "
+                "COUNT(*) OVER (PARTITION BY grp ORDER BY val RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING EXCLUDE TIES) AS r_excl_ties, "
+                "SUM(val) FILTER (WHERE active) OVER (PARTITION BY grp ORDER BY val ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS rows_excl_curr "
+                "FROM win_ts ORDER BY id",
+            ),
+            Step(
+                "s11_09_floor_ceil_varsamp_stddevpop",
+                "SELECT id, grp, val, "
+                "floor(VAR_SAMP(val) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)) AS fl_varsamp, "
+                "ceil(STDDEV_POP(val) OVER (PARTITION BY grp)) AS cl_stddevpop, "
+                "floor(VAR_SAMP(val) FILTER (WHERE active) OVER (PARTITION BY grp)) AS fl_varsamp_filt, "
+                "ceil(STDDEV_POP(val) FILTER (WHERE val > 10) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING)) AS cl_stddev_filt "
+                "FROM win_ts ORDER BY id",
+            ),
+            Step(
+                "s11_10_range_neg_offset_22023",
+                "SELECT id, SUM(val) OVER (ORDER BY ts RANGE BETWEEN '-1 hour'::interval PRECEDING AND '1 hour'::interval FOLLOWING) AS bad FROM win_ts",
+            ),
+        ),
+    ),
+    Scenario(
+        scenario_id="S12_ddl_trigger_serial_chaos",
+        title="CREATE OR REPLACE [TEMP] VIEW, RENAME unused/used SERIAL + TRUNCATE RESTART + ROLLBACK, TEMP/perm view isolated TX 0A000, DROP CASCADE/RESTRICT, 2-session DROP+ADD+SERIAL, pg_temp.t",
+        steps=(
+            Step(
+                "s12_01_create_unused_serial",
+                "CREATE TABLE s12_unused (s SERIAL PRIMARY KEY, name TEXT)",
+            ),
+            Step(
+                "s12_02_create_used_serial",
+                "CREATE TABLE s12_used (s SERIAL, name TEXT)",
+            ),
+            Step(
+                "s12_03_seed_used",
+                "INSERT INTO s12_used (name) VALUES ('u1'), ('u2')",
+            ),
+            Step(
+                "s12_04_rename_unused_serial",
+                "ALTER TABLE s12_unused RENAME COLUMN s TO id",
+            ),
+            Step(
+                "s12_05_rename_used_serial",
+                "ALTER TABLE s12_used RENAME COLUMN s TO id",
+            ),
+            Step(
+                "s12_06_begin_trunc_restart",
+                "BEGIN",
+            ),
+            Step(
+                "s12_07_trunc_restart_used",
+                "TRUNCATE TABLE s12_used RESTART IDENTITY",
+            ),
+            Step(
+                "s12_08_insert_in_trunc_tx",
+                "INSERT INTO s12_used (name) VALUES ('in_tx') RETURNING id, name",
+            ),
+            Step(
+                "s12_09_rollback_trunc",
+                "ROLLBACK",
+            ),
+            Step(
+                "s12_10_verify_used_after_rb",
+                "INSERT INTO s12_used (name) VALUES ('u3') RETURNING id, name",
+            ),
+            Step(
+                "s12_11_create_temp_tbl",
+                "CREATE TEMP TABLE t_src (id INT, note TEXT)",
+            ),
+            Step(
+                "s12_12_insert_temp_unqualified",
+                "INSERT INTO t_src VALUES (1, 'tmp1'), (2, 'tmp2')",
+            ),
+            Step(
+                "s12_13_pg_temp_qualified_read",
+                "SELECT id, note FROM pg_temp.t_src ORDER BY id",
+            ),
+            Step(
+                "s12_14_create_replace_temp_view",
+                "CREATE OR REPLACE TEMP VIEW v_tmp AS SELECT id, note FROM t_src",
+            ),
+            Step(
+                "s12_15_replace_temp_view",
+                "CREATE OR REPLACE TEMP VIEW v_tmp AS SELECT id, note, UPPER(note) AS unote FROM t_src",
+            ),
+            Step(
+                "s12_16_perm_view_over_unused",
+                "CREATE OR REPLACE VIEW v_perm_unused AS SELECT id, name FROM s12_unused",
+            ),
+            Step(
+                "s12_17_drop_unused_cascade",
+                "DROP TABLE s12_unused CASCADE",
+            ),
+            Step(
+                "s12_18_create_perm_log",
+                "CREATE TABLE s12_perm_log (id INT, note TEXT)",
+            ),
+            Step(
+                "s12_19_create_perm_view_log",
+                "CREATE VIEW v_perm_log AS SELECT id, note FROM s12_perm_log",
+            ),
+            Step(
+                "s12_20_create_restrict_tbl",
+                "CREATE TABLE s12_restr (id INT)",
+            ),
+            Step(
+                "s12_21_create_restrict_view",
+                "CREATE VIEW v_restr AS SELECT id FROM s12_restr",
+            ),
+            Step(
+                "s12_22_drop_restrict_2bp01",
+                "DROP TABLE s12_restr RESTRICT",
+            ),
+            Step(
+                "s12_23_begin_isolated_temp_view",
+                "BEGIN",
+            ),
+            Step(
+                "s12_24_select_temp_view_in_tx",
+                "SELECT id, note, unote FROM v_tmp ORDER BY id",
+            ),
+            Step(
+                "s12_25_insert_perm_view_from_temp_in_tx",
+                "INSERT INTO v_perm_log SELECT id, unote FROM v_tmp",
+            ),
+            Step(
+                "s12_26_rollback_isolated_temp_tx",
+                "ROLLBACK",
+            ),
+            Step(
+                "s12_27_main_conc_serial_begin",
+                "BEGIN",
+                session="main",
+            ),
+            Step(
+                "s12_28_main_conc_serial_insert",
+                "INSERT INTO s12_used (name) VALUES ('main_rb') RETURNING id, name",
+                session="main",
+            ),
+            Step(
+                "s12_29_peer_conc_serial_insert",
+                "INSERT INTO s12_used (name) VALUES ('peer_conc') RETURNING id, name",
+                session="peer",
+            ),
+            Step(
+                "s12_30_main_conc_serial_rollback",
+                "ROLLBACK",
+                session="main",
+            ),
+            Step(
+                "s12_31_main_drop_add_begin",
+                "BEGIN",
+                session="main",
+            ),
+            Step(
+                "s12_32_main_drop_col_id",
+                "ALTER TABLE s12_used DROP COLUMN id",
+                session="main",
+            ),
+            Step(
+                "s12_33_main_add_col_serial",
+                "ALTER TABLE s12_used ADD COLUMN id SERIAL",
+                session="main",
+            ),
+            Step(
+                "s12_34_main_commit_drop_add",
+                "COMMIT",
+                session="main",
+            ),
+            Step(
+                "s12_35_peer_verify_after_drop_add",
+                "SELECT id, name FROM s12_used ORDER BY name",
+                session="peer",
+            ),
+        ),
+    ),
 )
 
 # Populated after verifying the baseline gap profile against live PG 17.12 and arterial-sql.
 # Maps step_id -> short expected gap reason.
 EXPECTED_GAPS: dict[str, str] = {
-    # S1: lazy recursive CTE LIMIT
-    "s1_05_lazy_recursive_limit": "XX000: undefined ASQL.EXEC::COL-REF-P in lazy recursive CTE",
     # S2: LATERAL in FROM
     "s2_03_lateral_gs_having_corr": "0A000: LATERAL in FROM not supported",
     "s2_04_distinct_on_lateral": "0A000: LATERAL in FROM not supported",
@@ -708,8 +1102,7 @@ EXPECTED_GAPS: dict[str, str] = {
     "s3_05b_jsonpath_ops": "0A000: operator @? not supported",
     "s3_07_populate_record": "0A000: jsonb_populate_record TVF in FROM not supported",
     "s3_09_object_agg_null_key_22004": "42883 vs 22023: jsonb_object_agg not implemented",
-    # S4: array slices, array_remove lower bound, array_agg, LATERAL unnest
-    "s4_03a_subscript_and_funcs": "SILENT_DIV: array_remove drops custom lower bound [2:4]",
+    # S4: array slices, array_agg, LATERAL unnest
     "s4_03b_array_slice": "0A000: array slices not supported",
     "s4_04a_array_agg_filter": "42883: array_agg not implemented",
     "s4_04b_array_agg_lateral_unnest": "0A000: LATERAL in FROM not supported",
@@ -740,6 +1133,27 @@ EXPECTED_GAPS: dict[str, str] = {
     "s8_02_pg_input_is_valid": "SILENT_DIV: pg_input_is_valid ignores typmod/date validation",
     "s8_05_numeric_precision_rounding": "SILENT_DIV: NUMERIC(5,2)/ROUND half-away-from-zero/high-precision",
     "s8_09_temporal_table_query": "SILENT_DIV: SUM(interval)/MAX(timetz)/AVG(numeric)::NUMERIC(8,3)",
+    # S9: INTERSECT ALL, EXCEPT ALL, IS UNKNOWN
+    "s9_10_setops_union_intersect_except": "0A000: INTERSECT ALL not supported",
+    "s9_11_setops_except_all_nulls": "0A000: EXCEPT ALL not supported",
+    "s9_13_is_unknown_3vl": "42703: IS UNKNOWN parsed as column reference",
+    # S10: SET LOCAL TIME ZONE + to_json(timestamptz), row_to_json(alias), json(b)_each, json(b)_array_elements, jsonb_object_agg
+    "s10_05_tz_to_json_in_tx": "SILENT_DIV: SET LOCAL TIME ZONE ignored and to_json(timestamptz) lacks ISO T",
+    "s10_08_row_to_json_subquery": "42703: row_to_json(table_alias) fails with no such column",
+    "s10_09_json_jsonb_each": "0A000: table-valued function jsonb_each() in FROM not supported",
+    "s10_10_json_jsonb_array_elements": "0A000: table-valued function json_array_elements() in FROM not supported",
+    "s10_12_jsonb_object_agg_with_array_to_json": "42883: jsonb_object_agg not implemented",
+    # S11: temporal RANGE interval offsets, INTERVAL ORDER BY / formatting
+    "s11_03_range_date_time_timetz": "22013: window RANGE with interval offset on date/time/timetz rejected",
+    "s11_04_range_ts_tstz_finite_iv": "22013: window RANGE with interval offset on timestamp/timestamptz/interval rejected",
+    "s11_05_interval_infinity_range_order": "SILENT_DIV: INTERVAL ORDER BY sorts text lexicographically and unnormalized iv::text",
+    "s11_06_interval_infinity_range_offset": "22013: window RANGE with interval offset on +-infinity interval rejected",
+    # S12: pg_temp.t lookup, DROP RESTRICT, isolated TX perm-view TEMP insert, ADD COLUMN SERIAL, aborted-TX DROP leak
+    "s12_13_pg_temp_qualified_read": "42P01: pg_temp.<table> schema qualification not resolved",
+    "s12_22_drop_restrict_2bp01": "PG_ERR_ART_OK: DROP TABLE ... RESTRICT ignores dependent view (expected 2BP01)",
+    "s12_25_insert_perm_view_from_temp_in_tx": "0A000: INSERT through view involving TEMP object blocked in isolated TX",
+    "s12_33_main_add_col_serial": "23502: ALTER TABLE ADD COLUMN SERIAL fails on non-empty table",
+    "s12_35_peer_verify_after_drop_add": "42703: DROP COLUMN inside TX aborted by s12_33 leaked past COMMIT rollback",
 }
 
 
@@ -1154,6 +1568,18 @@ class TestPgComplexWorkloads(unittest.TestCase):
 
     def test_s8_temporal_numeric_regex(self) -> None:
         self._assert_scenario("S8_temporal_numeric_regex")
+
+    def test_s9_joins_using_setops(self) -> None:
+        self._assert_scenario("S9_joins_using_setops")
+
+    def test_s10_json_tz_text_matrix(self) -> None:
+        self._assert_scenario("S10_json_tz_text_matrix")
+
+    def test_s11_window_temporal_frames(self) -> None:
+        self._assert_scenario("S11_window_temporal_frames")
+
+    def test_s12_ddl_trigger_serial_chaos(self) -> None:
+        self._assert_scenario("S12_ddl_trigger_serial_chaos")
 
 
 def _build_parser() -> argparse.ArgumentParser:
