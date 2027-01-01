@@ -298,6 +298,21 @@ class TestSerialRenameRollback(unittest.TestCase):
                 _q(c, "ROLLBACK")
                 _q(c, "INSERT INTO t10 (b) VALUES (3)")
                 self.assertEqual(_q(c, "SELECT a, b FROM t10 ORDER BY b"), [["1", "1"], ["3", "3"]])
+
+                # Case K (Astra round 2 P1 #1): RENAME unused SERIAL + TRUNCATE RESTART IDENTITY + INSERT + ROLLBACK
+                _q(c, "CREATE TABLE t11 (a SERIAL, b INT)")
+                _q(c, "BEGIN")
+                _q(c, "ALTER TABLE t11 RENAME COLUMN a TO c")
+                _q(c, "TRUNCATE TABLE t11 RESTART IDENTITY")
+                _q(c, "INSERT INTO t11 (b) VALUES (1)")
+                _q(c, "INSERT INTO t11 (b) VALUES (2)")
+                self.assertEqual(
+                    _q(c, "SELECT c, b FROM t11 ORDER BY b"),
+                    [["1", "1"], ["2", "2"]],
+                )
+                _q(c, "ROLLBACK")
+                _q(c, "INSERT INTO t11 (b) VALUES (3)")
+                self.assertEqual(_q(c, "SELECT a, b FROM t11 ORDER BY b"), [["1", "3"]])
             finally:
                 _stop_pgwire(proc, c)
 

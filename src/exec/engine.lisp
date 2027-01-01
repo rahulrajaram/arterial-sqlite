@@ -33,7 +33,7 @@
   (foreign-keys nil)                         ; composite table-level FKs: ((child-col-names fk-def) ...)
   (max-rowid 0)                              ; high-water implicit rowid for non-PK tables
   (serial-seqs nil)                          ; PG SERIAL/BIGSERIAL/SMALLSERIAL counters: ((col-name . last-val) ...)
-  (serial-seqs-retired nil)                  ; tx-scoped retired counters: (((col-name . gen) . last-val) ...)
+  (serial-seqs-retired nil)                  ; tx-scoped retired counters: (((col-name gen epoch) . last-val) ...)
   (serial-col-gens nil)                      ; tx-scoped column generations: ((col-name . gen) ...)
   (serial-col-aliases nil)                   ; tx-scoped rename lineage: ((cur-col (anc-col anc-gen anc-epoch) ...) ...)
   (serial-col-epochs nil)                    ; monotonic per-column-instance epochs: ((col-name . epoch) ...)
@@ -327,7 +327,10 @@ Always sets DIRTY-STRUCTURAL-P without clearing tracked deletes so
 (defvar *serial-col-epoch-counter* 0
   "Monotonic counter assigning a unique epoch to each column instance so
 concurrent DROP+ADD / TRUNCATE RESTART IDENTITY cannot conflate unrelated
-columns across sessions.")
+columns across sessions.  Safe without a lock in Arterial because pgwire and
+uring-server run all connections and SO_REUSEPORT listeners on a single-threaded
+event loop (no threads); a multi-threaded host must guard increments atomically
+or with a mutex.")
 
 (defun %serial-col-epoch (tbl cname)
   "Current column-instance epoch integer for CNAME on TBL (default 0)."

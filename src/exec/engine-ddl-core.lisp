@@ -455,7 +455,11 @@ only be appended at the end.  Signals SQLSTATE 42P16 on violation."
                     (let ((cn (colinfo-name col)))
                       (unless (assoc cn old-seqs :test #'string=)
                         (%bump-serial-col-gen tbl cn)
-                        (%bump-serial-col-epoch tbl cn)))))
+                        (%bump-serial-col-epoch tbl cn))))
+                  ;; Clear any pre-truncate rename lineage even for columns that
+                  ;; had no active counter yet, so post-truncate inserts cannot
+                  ;; leak back to the original column name on ROLLBACK.
+                  (setf (asql-table-serial-col-aliases tbl) nil))
                 (progn
                   (setf (asql-table-serial-seqs tbl) nil
                         (asql-table-serial-seqs-retired tbl) nil
