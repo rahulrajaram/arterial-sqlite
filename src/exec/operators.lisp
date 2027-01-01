@@ -996,6 +996,450 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
   (and (stringp ty)
        (member (string-upcase (pg-trim-ws ty)) '("BOOL" "BOOLEAN") :test #'string=)))
 
+(defun %pg-array-type-name-p (ty)
+  "True when TY is a PostgreSQL array type name ending in `[]'."
+  (and (stringp ty)
+       (let ((s (pg-trim-ws ty)))
+         (and (>= (length s) 2)
+              (string= (subseq s (- (length s) 2)) "[]")))))
+
+(defun %pg-array-elem-type (ty)
+  "Strip one trailing `[]' from PG array type name TY, or NIL."
+  (when (%pg-array-type-name-p ty)
+    (let ((s (pg-trim-ws ty)))
+      (pg-trim-ws (subseq s 0 (- (length s) 2))))))
+
+(defun %pg-array-declared-type (e ec)
+  "Return the declared PG array type string for AST node E if provably array-typed, else NIL."
+  (cond
+    ((and (cast-expr-p e) (%pg-array-type-name-p (cast-expr-type e)))
+     (pg-trim-ws (cast-expr-type e)))
+    ((and (binary-expr-p e)
+          (eq (binary-expr-op e) :concat))
+     (or (%pg-array-declared-type (binary-expr-left e) ec)
+         (%pg-array-declared-type (binary-expr-right e) ec)))
+    ((and (func-expr-p e)
+          (let ((fn (string-downcase (func-expr-name e))))
+            (or (string= fn "__asql_pg_array_lit")
+                (and (string= fn "array")
+                     (= (length (func-expr-args e)) 1)
+                     (subquery-expr-p (first (func-expr-args e)))))))
+     "anyarray")
+    ((and ec (col-expr-p e) (ectx-db ec))
+     (multiple-value-bind (ci ok)
+         (%resolve-colinfo-scoped (ectx-db ec) (col-expr-table e) (col-expr-name e) nil ec)
+       (when (and ok ci (%pg-array-type-name-p (colinfo-type ci)))
+         (pg-trim-ws (colinfo-type ci)))))
+    ((and ec (colref-node-p e) (ectx-db ec) (ectx-frame ec))
+     (let* ((gs (rowframe-groups (ectx-frame ec)))
+            (gi (colref-node-gi e))
+            (g (if (= gi 0) (car gs) (nth gi gs))))
+       (when g
+         (let ((tbl (%cvec-owner-table (ectx-db ec) (colgroup-alias g) (colgroup-names g)))
+               (ci (colref-node-ci e)))
+           (when tbl
+             (let ((tcols (asql-table-columns tbl)))
+               (when (and (< ci (length tcols))
+                          (%pg-array-type-name-p (colinfo-type (aref tcols ci))))
+                 (pg-trim-ws (colinfo-type (aref tcols ci))))))))))
+    (t nil)))
+
+(defun %pg-array-ast-p (e ec)
+  (not (null (%pg-array-declared-type e ec))))
+
+(defun %pg-array-like-any-all-rhs-p (rhs-e rhs-v ec)
+  "True when RHS of `op ANY/ALL (rhs)' counts as array-like for PG 42809 diagnostics."
+  (or (%pg-array-ast-p rhs-e ec)
+      (and (lit-expr-p rhs-e) (stringp (lit-expr-value rhs-e)))
+      (and (lit-expr-p rhs-e) (eq (lit-expr-value rhs-e) :null))
+      (and (stringp rhs-v) (not (sql-null-p rhs-v)))))
+
+(defun %pg-format-array-elem (v &optional bool-p)
+  "Format a single SQL scalar value V as a PostgreSQL array literal element."
+  (cond
+    ((sql-null-p v) "NULL")
+    (bool-p (if (sql-truthy-p v) "t" "f"))
+    (t
+     (let ((s (sql-to-text v)))
+       (if (or (= (length s) 0)
+               (string-equal s "NULL")
+               (let ((need nil))
+                 (dotimes (i (length s) need)
+                   (let ((ch (char s i)))
+                     (when (or (char= ch #\,) (char= ch #\{) (char= ch #\})
+                               (char= ch #\") (char= ch #\\) (sql-ws-p ch))
+                       (setq need t)
+                       (return t))))))
+           (with-output-to-string (out)
+             (write-char #\" out)
+             (dotimes (i (length s))
+               (let ((ch (char s i)))
+                 (when (or (char= ch #\\) (char= ch #\"))
+                   (write-char #\\ out))
+                 (write-char ch out)))
+             (write-char #\" out))
+           s)))))
+
+(defun %pg-format-array-values (vals)
+  "Join preformatted PG array element strings inside `{...}'."
+  (with-output-to-string (out)
+    (write-char #\{ out)
+    (let ((first t))
+      (dolist (el vals)
+        (unless first (write-char #\, out))
+        (setq first nil)
+        (write-string el out)))
+    (write-char #\} out)))
+
+(defun %pg-strip-array-bounds (s)
+  "If S starts with `[...]=' (PG explicit array bounds), return the substring after `='."
+  (if (and (> (length s) 0) (char= (char s 0) #\[))
+      (let ((eqpos (position #\= s)))
+        (if eqpos
+            (let ((ok t))
+              (dotimes (i eqpos)
+                (let ((c (char s i)))
+                  (unless (or (digit-char-p c) (char= c #\[) (char= c #\])
+                              (char= c #\:) (char= c #\-))
+                    (setq ok nil)
+                    (return))))
+              (if ok (pg-trim-ws (subseq s (1+ eqpos))) s))
+            s))
+      s))
+
+(defun %pg-parse-array-1d-strict (inner orig)
+  "Strictly parse the inside INNER of a flat 1D PG array literal ORIG.
+Rejects empty elements (`{foo,,bar}', `{1,}'), stray quotes (`{a\"b\"}', `{\"a\"b}',
+`{\"a\"\"b\"}'), and unescaped braces (`{}}', `{ }}') with SQLSTATE 22P02."
+  (let ((n (length inner))
+        (i 0)
+        (elements nil))
+    (labels ((fail ()
+               (error 'sql-runtime-error :code "22P02"
+                      :message (format nil "malformed array literal: \"~A\"" orig))))
+      (loop
+        (loop while (and (< i n) (sql-ws-p (char inner i))) do (incf i))
+        (when (>= i n) (fail))
+        (cond
+          ((char= (char inner i) #\")
+           (incf i)
+           (let ((acc nil)
+                 (closed nil))
+             (loop while (< i n) do
+               (let ((ch (char inner i)))
+                 (cond
+                   ((and (char= ch #\\) (< (1+ i) n))
+                    (push (char inner (1+ i)) acc)
+                    (incf i 2))
+                   ((char= ch #\\) (fail))
+                   ((char= ch #\")
+                    (incf i)
+                    (setq closed t)
+                    (return))
+                   (t
+                    (push ch acc)
+                    (incf i)))))
+             (unless closed (fail))
+             (push (chars-to-string (nreverse acc)) elements))
+           (loop while (and (< i n) (sql-ws-p (char inner i))) do (incf i))
+           (cond
+             ((>= i n) (return))
+             ((char= (char inner i) #\,) (incf i))
+             (t (fail))))
+          (t
+           (let ((acc nil)
+                 (saw-escape nil))
+             (loop while (and (< i n) (char/= (char inner i) #\,)) do
+               (let ((ch (char inner i)))
+                 (cond
+                   ((and (char= ch #\\) (< (1+ i) n))
+                    (setq saw-escape t)
+                    (push (char inner (1+ i)) acc)
+                    (incf i 2))
+                   ((char= ch #\\) (fail))
+                   ((or (char= ch #\") (char= ch #\{) (char= ch #\}))
+                    (fail))
+                   (t
+                    (push ch acc)
+                    (incf i)))))
+             (let ((raw (pg-trim-ws (chars-to-string (nreverse acc)))))
+               (when (= (length raw) 0) (fail))
+               (push (if (and (not saw-escape) (string-equal raw "NULL"))
+                         +sql-null+
+                         raw)
+                     elements)))
+           (cond
+             ((>= i n) (return))
+             ((char= (char inner i) #\,) (incf i))
+             (t (fail)))))))
+    (nreverse elements)))
+
+(defun %pg-parse-array-literal (s)
+  "Parse a 1D PostgreSQL array literal string S into a list of strings / +sql-null+.
+Raises SQLSTATE 22P02 if S is not a valid `{...}' literal."
+  (let* ((trimmed (pg-trim-ws s))
+         (body (%pg-strip-array-bounds trimmed))
+         (n (length body)))
+    (unless (and (>= n 2)
+                 (char= (char body 0) #\{)
+                 (char= (char body (1- n)) #\}))
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "malformed array literal: \"~A\"" s)))
+    (let ((inner (pg-trim-ws (subseq body 1 (1- n)))))
+      (if (= (length inner) 0)
+          nil
+          (%pg-parse-array-1d-strict inner s)))))
+
+(defun %pg-int-array-type-p (ty)
+  (and (stringp ty)
+       (member (string-upcase (pg-trim-ws ty))
+               '("INT" "INTEGER" "INT2" "INT4" "INT8" "BIGINT" "SMALLINT"
+                 "SERIAL" "BIGSERIAL" "SMALLSERIAL")
+               :test #'string=)))
+
+(defun %pg-float-array-type-p (ty)
+  (and (stringp ty)
+       (member (string-upcase (pg-trim-ws ty))
+               '("REAL" "FLOAT" "FLOAT4" "FLOAT8" "DOUBLE PRECISION" "NUMERIC" "DECIMAL")
+               :test #'string=)))
+
+(defun %pg-format-array-float (x)
+  "Format float X as PG array text: integral values omit trailing `.0'."
+  (if (and (= x x)
+           (/= (- x x) 0.0d0))
+      (sql-to-text x)
+      (if (and (= x x)
+               (<= (abs x) 9007199254740992.0d0)
+               (= x (float (truncate x) 1.0d0)))
+          (write-to-string (truncate x))
+          (sql-to-text x))))
+
+(defun %pg-coerce-array-elem-for-cast (el elem-type)
+  "Validate and format a single element EL for a 1D PG array cast to ELEM-TYPE[]."
+  (when (sql-null-p el)
+    (return-from %pg-coerce-array-elem-for-cast "NULL"))
+  (let ((u (string-upcase (pg-trim-ws elem-type))))
+    (cond
+      ((%pg-int-array-type-p u)
+       (sql-to-text (pg-parse-integer el u)))
+      ((%pg-float-array-type-p u)
+       (%pg-format-array-float (pg-parse-float el u)))
+      ((member u '("BOOL" "BOOLEAN") :test #'string=)
+       (if (zerop (pg-parse-boolean el)) "f" "t"))
+      ((%pg-text-cast-type-p u)
+       (%pg-format-array-elem el))
+      (t nil))))
+
+(defun %pg-cast-array-1d (v ty)
+  "Handle 1D PG array literal CAST(v AS elem[]) for supported builtin element types.
+Returns (VALUES result T) if handled, or (VALUES NIL NIL) to fall back to sql-cast."
+  (when (sql-null-p v)
+    (return-from %pg-cast-array-1d (values +sql-null+ t)))
+  (unless (stringp v)
+    (return-from %pg-cast-array-1d (values nil nil)))
+  (let* ((elem-type (%pg-array-elem-type ty))
+         (u (and elem-type (string-upcase (pg-trim-ws elem-type)))))
+    (unless (and u
+                 (or (%pg-int-array-type-p u)
+                     (%pg-float-array-type-p u)
+                     (member u '("BOOL" "BOOLEAN") :test #'string=)
+                     (%pg-text-cast-type-p u)))
+      (return-from %pg-cast-array-1d (values nil nil)))
+    (let* ((trimmed (pg-trim-ws v))
+           (body (%pg-strip-array-bounds trimmed))
+           (n (length body)))
+      ;; Leave multi-dimensional arrays (nested `{') to fallback sql-cast.
+      (when (and (>= n 2)
+                 (char= (char body 0) #\{)
+                 (char= (char body (1- n)) #\})
+                 (position #\{ body :start 1))
+        (return-from %pg-cast-array-1d (values nil nil)))
+      ;; Leave explicit non-default lower-bound syntax (e.g. `[2:4]={...}') to fallback
+      ;; only when the caller expects bounds? Wait: PG rejects invalid literals, accepts 1D bounds.
+      (when (and (> n 0) (char= (char trimmed 0) #\[))
+        (return-from %pg-cast-array-1d (values nil nil)))
+      (let ((elems (%pg-parse-array-literal v))
+            (out nil))
+        (dolist (el elems)
+          (let ((fmt (%pg-coerce-array-elem-for-cast el u)))
+            (unless fmt
+              (return-from %pg-cast-array-1d (values nil nil)))
+            (push fmt out)))
+        (values (%pg-format-array-values (nreverse out)) t)))))
+
+(defun %pg-array-compare-op (op l r elem-type)
+  "Compare two 1D PG array literal strings L and R using PG element-wise ordering.
+Returns 0 or 1, or NIL if either side is not a flat 1D `{...}' literal."
+  (unless (and (stringp l) (stringp r))
+    (return-from %pg-array-compare-op nil))
+  (let* ((lt (%pg-strip-array-bounds (pg-trim-ws l)))
+         (rt (%pg-strip-array-bounds (pg-trim-ws r)))
+         (ln (length lt))
+         (rn (length rt)))
+    (unless (and (>= ln 2) (>= rn 2)
+                 (char= (char lt 0) #\{) (char= (char lt (1- ln)) #\})
+                 (char= (char rt 0) #\{) (char= (char rt (1- rn)) #\})
+                 (not (position #\{ lt :start 1))
+                 (not (position #\{ rt :start 1)))
+      (return-from %pg-array-compare-op nil))
+    (let* ((l-elems (%pg-parse-array-literal lt))
+           (r-elems (%pg-parse-array-literal rt))
+           (num-p (or (%pg-int-array-type-p elem-type)
+                      (%pg-float-array-type-p elem-type)))
+           (int-p (%pg-int-array-type-p elem-type))
+           (cmp 0))
+      (loop for ls = l-elems then (cdr ls)
+            for rs = r-elems then (cdr rs) do
+        (cond
+          ((and (null ls) (null rs)) (setq cmp 0) (return))
+          ((null ls) (setq cmp -1) (return))
+          ((null rs) (setq cmp 1) (return))
+          (t
+           (let ((le (car ls))
+                 (re (car rs)))
+             (cond
+               ((and (sql-null-p le) (sql-null-p re)) nil)
+               ((sql-null-p le) (setq cmp 1) (return))
+               ((sql-null-p re) (setq cmp -1) (return))
+               (t
+                (let* ((lv (if num-p
+                               (if int-p (pg-parse-integer le) (pg-parse-float le))
+                               le))
+                       (rv (if num-p
+                               (if int-p (pg-parse-integer re) (pg-parse-float re))
+                               re))
+                       (c (sql-value-compare lv rv nil)))
+                  (when (/= c 0)
+                    (setq cmp c)
+                    (return)))))))))
+      (if (case op
+            (:eq (= cmp 0))
+            (:ne (/= cmp 0))
+            (:lt (< cmp 0))
+            (:le (<= cmp 0))
+            (:gt (> cmp 0))
+            (:ge (>= cmp 0)))
+          1
+          0))))
+
+(defun %pg-eval-array-lit (args ec &optional allow-empty-p)
+  "Evaluate PostgreSQL `ARRAY[e1, e2, ...]' constructor AST node."
+  (when (and (null args) (not allow-empty-p))
+    (error 'sql-runtime-error :code "42P18"
+           :message "cannot determine type of empty array"))
+  (let ((out nil))
+    (dolist (a args)
+      (if (and (func-expr-p a)
+               (string-equal (func-expr-name a) "__asql_pg_array_lit"))
+          (push (%pg-eval-array-lit (func-expr-args a) ec t) out)
+          (push (%pg-format-array-elem (eval-expr a ec) (%pg-bool-ast-p a ec)) out)))
+    (%pg-format-array-values (nreverse out))))
+
+(defun %pg-eval-array-concat (le l re r ec)
+  "Concatenate PostgreSQL 1D arrays/scalars for `||', preserving PG NULL rules:
+NULL array is ignored when concatenated with an array; NULL scalar is appended."
+  (let* ((l-arr-p (%pg-array-ast-p le ec))
+         (r-arr-p (%pg-array-ast-p re ec))
+         (l-elems (cond
+                    ((not l-arr-p) (list (%pg-format-array-elem l (%pg-bool-ast-p le ec))))
+                    ((sql-null-p l) nil)
+                    (t (mapcar (lambda (x) (%pg-format-array-elem x))
+                               (%pg-parse-array-literal l)))))
+         (r-elems (cond
+                    ((not r-arr-p) (list (%pg-format-array-elem r (%pg-bool-ast-p re ec))))
+                    ((sql-null-p r) nil)
+                    (t (mapcar (lambda (x) (%pg-format-array-elem x))
+                               (%pg-parse-array-literal r))))))
+    (%pg-format-array-values (append l-elems r-elems))))
+
+(defun %pg-eval-array-subquery (subq ec)
+  "Evaluate PostgreSQL `ARRAY(SELECT ...)' constructor."
+  (let* ((q (subquery-expr-query subq))
+         (items (stmt-select-columns q))
+         (nested-array-p (and (= (length items) 1)
+                              (select-item-p (first items))
+                              (%pg-array-ast-p (select-item-expr (first items)) ec))))
+    (multiple-value-bind (cols rows)
+        (exec-select q (ectx-db ec) (ectx-params ec) ec)
+      (unless (= (length cols) 1)
+        (error 'sql-runtime-error :code "42601"
+               :message "subquery must return only one column"))
+      (let ((out nil))
+        (dolist (r rows)
+          (let ((v (aref r 0)))
+            (if (and nested-array-p (not (sql-null-p v)) (stringp v))
+                (push v out)
+                (push (%pg-format-array-elem v) out))))
+        (%pg-format-array-values (nreverse out))))))
+
+(defun %pg-coerce-scalar-for-any-all (lhs-v raw-el)
+  "Coerce string array element RAW-EL to match numeric LHS-V when comparing in op ANY/ALL."
+  (cond
+    ((sql-null-p raw-el) raw-el)
+    ((and (integerp lhs-v) (stringp raw-el))
+     (pg-parse-integer raw-el "integer"))
+    ((and (floatp lhs-v) (stringp raw-el))
+     (pg-parse-float raw-el))
+    (t raw-el)))
+
+(defun %pg-eval-any-all (args ec nonbool-p)
+  "Evaluate PostgreSQL `lhs <op> ANY|SOME|ALL (array-expr)'."
+  (let* ((op-name (string-upcase (lit-expr-value (first args))))
+         (op (intern op-name "KEYWORD"))
+         (quant (if (string= (lit-expr-value (second args)) "all") :all :any))
+         (lhs-e (third args))
+         (rhs-e (fourth args))
+         (lhs-v (eval-expr lhs-e ec))
+         (rhs-v (eval-expr rhs-e ec)))
+    (when nonbool-p
+      (if (%pg-array-like-any-all-rhs-p rhs-e rhs-v ec)
+          (error 'sql-runtime-error :code "42809"
+                 :message "op ANY/ALL (array) requires operator to yield boolean")
+          (error 'sql-runtime-error :code "42809"
+                 :message "op ANY/ALL (array) requires array on right side")))
+    (when (sql-null-p rhs-v)
+      (return-from %pg-eval-any-all +sql-null+))
+    (unless (stringp rhs-v)
+      (error 'sql-runtime-error :code "42809"
+             :message "op ANY/ALL (array) requires array on right side"))
+    (let ((elems (%pg-parse-array-literal rhs-v)))
+      (when (null elems)
+        (return-from %pg-eval-any-all (if (eq quant :all) 1 0)))
+      (let ((has-null nil)
+            (regex-p (member op '(:pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci)))
+            (like-p (member op '(:like :not-like :ilike :not-ilike)))
+            (coll (compare-collation (ectx-db ec) lhs-e rhs-e nil ec)))
+        (dolist (raw-el elems)
+          (let ((cmp (cond
+                       ((or (sql-null-p lhs-v) (sql-null-p raw-el)) +sql-null+)
+                       (regex-p
+                        (case op
+                          (:pg-regex (sql-regex lhs-v raw-el nil nil))
+                          (:pg-regex-ci (sql-regex lhs-v raw-el t nil))
+                          (:pg-not-regex (sql-regex lhs-v raw-el nil t))
+                          (:pg-not-regex-ci (sql-regex lhs-v raw-el t t))))
+                       (like-p
+                        (let* ((ci (member op '(:ilike :not-ilike)))
+                               (notp (member op '(:not-like :not-ilike)))
+                               (m (if (sql-like-match-p (sql-to-text lhs-v)
+                                                        (sql-to-text raw-el)
+                                                        nil ci)
+                                      1 0)))
+                          (if notp (- 1 m) m)))
+                       (t
+                        (let ((rv (%pg-coerce-scalar-for-any-all lhs-v raw-el)))
+                          (sql-compare-op op lhs-v rv coll))))))
+            (cond
+              ((sql-null-p cmp) (setq has-null t))
+              ((and (eq quant :all) (eql cmp 0))
+               (return-from %pg-eval-any-all 0))
+              ((and (eq quant :any) (eql cmp 1))
+               (return-from %pg-eval-any-all 1)))))
+        (cond
+          (has-null +sql-null+)
+          ((eq quant :all) 1)
+          (t 0))))))
+
 (defun %pg-bool-ast-p (e &optional ec)
   "True when SQL AST expression E (raw or compiled) is provably boolean-valued."
   (or (and (lit-expr-p e) (lit-expr-bool-p e))
@@ -1033,7 +1477,9 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
                      :pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci)))
       (and (func-expr-p e)
            (member (string-downcase (func-expr-name e))
-                   '("bool_and" "every" "bool_or") :test #'string=))))
+                   '("bool_and" "every" "bool_or"
+                     "__asql_pg_any_all" "__asql_pg_any_all_nonbool")
+                   :test #'string=))))
 
 (defun scalar-func (name args)
   (setq name (string-downcase name))
@@ -2595,7 +3041,16 @@ honouring per-element affinity and collation."
            ((and (integerp rv) (lit-expr-p le) (stringp lv)
                  (> (length lv) 0) (every #'digit-char-p lv))
             (setq lv (parse-integer lv)))))
-       (sql-compare-op (cmp-node-op e) lv rv (cmp-node-coll e))))
+       (let ((arr-cmp (and (postgres-dialect-p)
+                           (let ((lt (%pg-array-declared-type le ec))
+                                 (rt (%pg-array-declared-type re ec)))
+                             (when (or lt rt)
+                               (%pg-array-compare-op (cmp-node-op e) lv rv
+                                                     (%pg-array-elem-type
+                                                      (if (and lt (string/= lt "anyarray")) lt rt))))))))
+         (if arr-cmp
+             arr-cmp
+             (sql-compare-op (cmp-node-op e) lv rv (cmp-node-coll e))))))
     ((between-node-p e)
      (let* ((v (eval-expr (between-node-arg e) ec))
             (lo (eval-expr (between-node-low e) ec))
@@ -2709,7 +3164,13 @@ honouring per-element affinity and collation."
          (t
           (let ((l (eval-expr (binary-expr-left e) ec))
                 (r (eval-expr (binary-expr-right e) ec)))
-            (cond ((eq op :concat) (sql-concat l r))
+            (cond ((eq op :concat)
+                   (if (and (postgres-dialect-p)
+                            (or (%pg-array-ast-p (binary-expr-left e) ec)
+                                (%pg-array-ast-p (binary-expr-right e) ec)))
+                       (%pg-eval-array-concat (binary-expr-left e) l
+                                              (binary-expr-right e) r ec)
+                       (sql-concat l r)))
                   ((eq op :json-arrow) (fn-json-arrow l r nil))
                   ((eq op :json-arrow2) (fn-json-arrow l r t))
                   ((eq op :pg-regex) (sql-regex l r nil nil))
@@ -2757,8 +3218,17 @@ honouring per-element affinity and collation."
                              ((and (integerp rv) (lit-expr-p le) (stringp lv)
                                    (> (length lv) 0) (every #'digit-char-p lv))
                               (setq lv (parse-integer lv)))))
-                         (sql-compare-op op lv rv
-                                         (compare-collation db le re nil ec))))))
+                         (let ((arr-cmp (and (postgres-dialect-p)
+                                             (let ((lt (%pg-array-declared-type le ec))
+                                                   (rt (%pg-array-declared-type re ec)))
+                                               (when (or lt rt)
+                                                 (%pg-array-compare-op op lv rv
+                                                                       (%pg-array-elem-type
+                                                                        (if (and lt (string/= lt "anyarray")) lt rt))))))))
+                           (if arr-cmp
+                               arr-cmp
+                               (sql-compare-op op lv rv
+                                               (compare-collation db le re nil ec))))))))
                   (t (error 'sql-runtime-error
                             :message (format nil "unknown operator ~S" op)))))))))
     ((func-expr-p e)
@@ -2769,18 +3239,28 @@ honouring per-element affinity and collation."
     ((cast-expr-p e)
      (let* ((inner (cast-expr-arg e))
             (ty (cast-expr-type e))
-            (v (eval-expr inner ec)))
-       (if (and (postgres-dialect-p)
-                (not (sql-null-p v))
-                (%pg-text-cast-type-p ty)
-                (%pg-bool-ast-p inner ec))
-           (cond ((stringp v)
-                  (cond ((or (string= v "t") (string= v "true")) "true")
-                        ((or (string= v "f") (string= v "false")) "false")
-                        (t (if (sql-truthy-p v) "true" "false"))))
-                 ((sql-truthy-p v) "true")
-                 (t "false"))
-           (sql-cast v ty))))
+            (v (if (and (postgres-dialect-p)
+                        (%pg-array-type-name-p ty)
+                        (func-expr-p inner)
+                        (string-equal (func-expr-name inner) "__asql_pg_array_lit")
+                        (null (func-expr-args inner)))
+                   "{}"
+                   (eval-expr inner ec))))
+       (cond
+         ((and (postgres-dialect-p)
+               (not (sql-null-p v))
+               (%pg-text-cast-type-p ty)
+               (%pg-bool-ast-p inner ec))
+          (cond ((stringp v)
+                 (cond ((or (string= v "t") (string= v "true")) "true")
+                       ((or (string= v "f") (string= v "false")) "false")
+                       (t (if (sql-truthy-p v) "true" "false"))))
+                ((sql-truthy-p v) "true")
+                (t "false")))
+         ((and (postgres-dialect-p) (%pg-array-type-name-p ty))
+          (multiple-value-bind (res handled) (%pg-cast-array-1d v ty)
+            (if handled res (sql-cast v ty))))
+         (t (sql-cast v ty)))))
     ((between-expr-p e)
      (let* ((db (ectx-db ec))
             (ae (between-expr-arg e))
@@ -2925,6 +3405,19 @@ honouring per-element affinity and collation."
                                   iname tname cols)))))))))
 
 (defun eval-func (e ec)
+  (let ((raw-name (string-downcase (func-expr-name e))))
+    (cond
+      ((and (postgres-dialect-p) (string= raw-name "__asql_pg_array_lit"))
+       (return-from eval-func (%pg-eval-array-lit (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "__asql_pg_any_all"))
+       (return-from eval-func (%pg-eval-any-all (func-expr-args e) ec nil)))
+      ((and (postgres-dialect-p) (string= raw-name "__asql_pg_any_all_nonbool"))
+       (return-from eval-func (%pg-eval-any-all (func-expr-args e) ec t)))
+      ((and (postgres-dialect-p)
+            (string= raw-name "array")
+            (= (length (func-expr-args e)) 1)
+            (subquery-expr-p (first (func-expr-args e))))
+       (return-from eval-func (%pg-eval-array-subquery (first (func-expr-args e)) ec)))))
   (if (func-expr-over e)
       ;; A window call is only ever evaluated from the precomputed per-row table
       ;; the window engine attaches to the projection context.  Anywhere else
