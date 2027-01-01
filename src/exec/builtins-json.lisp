@@ -37,8 +37,14 @@
 (defstruct jparse
   src pos len)
 
+(defvar *json-pg-strict-unicode* nil
+  "When non-NIL, reject \\u0000 (22P05) and lone surrogates (22P02) per PG JSON extraction.")
+
 (defun jp-fail ()
-  (error 'sql-runtime-error :message "malformed JSON"))
+  (if (postgres-dialect-p)
+      (error 'sql-runtime-error :code "22P02"
+             :message "invalid input syntax for type json")
+      (error 'sql-runtime-error :message "malformed JSON")))
 
 (defun jp-path-fail (path)
   (error 'sql-runtime-error
@@ -126,6 +132,11 @@ Advances past the closing quote and returns the decoded TEXT."
                 (multiple-value-bind (code i2) (jp-hex4 s i n)
                   (setq i i2)
                   (cond
+                    ((= code 0)
+                     (when *json-pg-strict-unicode*
+                       (error 'sql-runtime-error :code "22P05"
+                              :message "unsupported Unicode escape sequence"))
+                     (push (char-from-codepoint code) acc))
                     ((<= #xd800 code #xdbff)
                      (multiple-value-bind (low i3) (jp-peek-u s i n)
                        (if (and low (<= #xdc00 low #xdfff))
@@ -136,10 +147,14 @@ Advances past the closing quote and returns the decoded TEXT."
                                        (ash (- code #xd800) 10)
                                        (- low #xdc00)))
                                    acc))
-                           ;; lone high surrogate: substitute, leave the rest
-                           (push (char-from-codepoint #xfffd) acc))))
+                           ;; lone high surrogate: PG rejects in strict unicode mode; SQLite substitutes U+FFFD
+                           (if *json-pg-strict-unicode*
+                               (jp-fail)
+                               (push (char-from-codepoint #xfffd) acc)))))
                     ((<= #xdc00 code #xdfff)
-                     (push (char-from-codepoint #xfffd) acc))
+                     (if *json-pg-strict-unicode*
+                         (jp-fail)
+                         (push (char-from-codepoint #xfffd) acc)))
                     (t (push (char-from-codepoint code) acc)))))
                (t (jp-fail)))))
           ((< (char-code c) #x20) (jp-fail))
@@ -244,7 +259,13 @@ true overflow (e.g. 1e999, 1e309) signals SQL-UNSUPPORTED-ERROR (0A000)."
     (setf (jparse-pos p) k)
     (let ((text (subseq s i k)))
       (if isfloat
-          (make-jnode :kind :real :val (jp-text-to-double text) :start i :end k)
+          (if (postgres-dialect-p)
+              (handler-case
+                  (make-jnode :kind :real :val (jp-text-to-double text) :start i :end k)
+                (sql-unsupported-error ()
+                  ;; PG json validates syntax and preserves oversized exponents as text
+                  (make-jnode :kind :raw-num :val text :start i :end k)))
+              (make-jnode :kind :real :val (jp-text-to-double text) :start i :end k))
           (let ((v (handler-case (parse-integer text)
                      (error () (jp-fail)))))
             ;; integers that do not fit an SQLite 64-bit INTEGER become REAL
@@ -560,6 +581,7 @@ arguments propagate to NULL before any parsing."
       (:false (write-string "false" out))
       (:int (format out "~D" (jnode-val node)))
       (:real (write-string (format-sql-float (jnode-val node)) out))
+      (:raw-num (write-string (jnode-val node) out))
       (:string (%json-write-string (jnode-val node) out))
       (:array
        (let ((items (jnode-items node)))
@@ -630,6 +652,7 @@ arguments propagate to NULL before any parsing."
     (:string "text")
     (:int "integer")
     (:real "real")
+    (:raw-num "real")
     (:true "true")
     (:false "false")
     (:null "null")
@@ -753,7 +776,269 @@ Does NOT recurse into container children (flag 0x08 does)."
     (dolist (a args) (push (%sql->jnode a) items))
     (%json-render (make-jnode :kind :array :items (nreverse items)))))
 
+(defun %json-pg-array-fail (orig)
+  (error 'sql-runtime-error :code "22P02"
+         :message (format nil "malformed array literal: \"~A\"" orig)))
+
+(defun %json-pg-parse-int-token (s start end orig)
+  (when (>= start end) (%json-pg-array-fail orig))
+  (let ((i start))
+    (when (or (char= (char s i) #\-) (char= (char s i) #\+))
+      (incf i))
+    (when (>= i end) (%json-pg-array-fail orig))
+    (loop for k from i below end do
+      (unless (digit-char-p (char s k))
+        (%json-pg-array-fail orig)))
+    (handler-case (parse-integer s :start start :end end)
+      (error () (%json-pg-array-fail orig)))))
+
+(defun %json-pg-parse-array-dims (s orig)
+  "Consume optional `[lb:ub]' / `[ub]' dimension prefixes followed by `='.
+Returns (values expected-dims start-pos)."
+  (let ((n (length s))
+        (i 0)
+        (dims nil))
+    (loop while (and (< i n) (char= (char s i) #\[)) do
+      (let ((close (position #\] s :start (1+ i))))
+        (unless close (%json-pg-array-fail orig))
+        (let* ((colon (position #\: s :start (1+ i) :end close))
+               (lb (if colon (%json-pg-parse-int-token s (1+ i) colon orig) 1))
+               (ub (if colon
+                       (%json-pg-parse-int-token s (1+ colon) close orig)
+                       (%json-pg-parse-int-token s (1+ i) close orig))))
+          (when (< ub lb)
+            (error 'sql-runtime-error :code "2202E"
+                   :message "upper bound cannot be less than lower bound"))
+          (push (1+ (- ub lb)) dims)
+          (setq i (1+ close)))))
+    (when dims
+      (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+      (unless (and (< i n) (char= (char s i) #\=))
+        (%json-pg-array-fail orig))
+      (incf i)
+      (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i)))
+    (values (nreverse dims) i)))
+
+(defun %json-pg-parse-array-scalar (s pos n orig)
+  "Parse one scalar element inside a PG array literal starting at POS.
+Returns (values val next-pos)."
+  (when (>= pos n) (%json-pg-array-fail orig))
+  (if (char= (char s pos) #\")
+      (let ((i (1+ pos))
+            (acc nil)
+            (closed nil))
+        (loop while (< i n) do
+          (let ((ch (char s i)))
+            (cond
+              ((and (char= ch #\\) (< (1+ i) n))
+               (push (char s (1+ i)) acc)
+               (incf i 2))
+              ((char= ch #\\) (%json-pg-array-fail orig))
+              ((char= ch #\")
+               (incf i)
+               (setq closed t)
+               (return))
+              (t
+               (push ch acc)
+               (incf i)))))
+        (unless closed (%json-pg-array-fail orig))
+        (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+        (unless (and (< i n) (or (char= (char s i) #\,) (char= (char s i) #\})))
+          (%json-pg-array-fail orig))
+        (values (dt-chars-to-text (nreverse acc)) i))
+      (let ((i pos)
+            (acc nil)
+            (saw-escape nil))
+        (loop while (and (< i n)
+                         (let ((ch (char s i)))
+                           (and (char/= ch #\,) (char/= ch #\}))))
+              do
+                (let ((ch (char s i)))
+                  (cond
+                    ((and (char= ch #\\) (< (1+ i) n))
+                     (setq saw-escape t)
+                     (push (char s (1+ i)) acc)
+                     (incf i 2))
+                    ((char= ch #\\) (%json-pg-array-fail orig))
+                    ((or (char= ch #\") (char= ch #\{))
+                     (%json-pg-array-fail orig))
+                    (t
+                     (push ch acc)
+                     (incf i)))))
+        (let ((raw (pg-trim-ws (dt-chars-to-text (nreverse acc)))))
+          (when (= (length raw) 0) (%json-pg-array-fail orig))
+          (values (if (and (not saw-escape) (string-equal raw "NULL"))
+                      +sql-null+
+                      raw)
+                  i)))))
+
+(defun %json-pg-parse-array-brace (s pos n orig depth)
+  "Parse `{...}' at POS. Returns (values tree next-pos) where tree is
+(:empty), (:scalars list), or (:nested list-of-trees)."
+  (when (> depth 64) (%json-pg-array-fail orig))
+  (unless (and (< pos n) (char= (char s pos) #\{))
+    (%json-pg-array-fail orig))
+  (let ((i (1+ pos)))
+    (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+    (when (and (< i n) (char= (char s i) #\}))
+      (return-from %json-pg-parse-array-brace (values (list :empty) (1+ i))))
+    (when (>= i n) (%json-pg-array-fail orig))
+    (if (char= (char s i) #\{)
+        (let ((children nil))
+          (loop
+            (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+            (multiple-value-bind (child next)
+                (%json-pg-parse-array-brace s i n orig (1+ depth))
+              (push child children)
+              (setq i next))
+            (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+            (cond
+              ((>= i n) (%json-pg-array-fail orig))
+              ((char= (char s i) #\,) (incf i))
+              ((char= (char s i) #\})
+               (return-from %json-pg-parse-array-brace
+                 (values (list :nested (nreverse children)) (1+ i))))
+              (t (%json-pg-array-fail orig)))))
+        (let ((elems nil))
+          (loop
+            (loop while (and (< i n) (sql-ws-p (char s i))) do (incf i))
+            (multiple-value-bind (val next)
+                (%json-pg-parse-array-scalar s i n orig)
+              (push val elems)
+              (setq i next))
+            (cond
+              ((>= i n) (%json-pg-array-fail orig))
+              ((char= (char s i) #\,) (incf i))
+              ((char= (char s i) #\})
+               (return-from %json-pg-parse-array-brace
+                 (values (list :scalars (nreverse elems)) (1+ i))))
+              (t (%json-pg-array-fail orig))))))))
+
+(defun %json-pg-array-shape (tree orig)
+  "Validate uniform rectangular shape of parsed array TREE.
+Returns (values ndim dims flat-items). Empty trees collapse to (values 0 nil nil)."
+  (case (first tree)
+    (:empty (values 0 nil nil))
+    (:scalars
+     (let ((items (second tree)))
+       (values 1 (list (length items)) items)))
+    (:nested
+     (let* ((children (second tree))
+            (first-shape (multiple-value-list (%json-pg-array-shape (first children) orig)))
+            (c-ndim (first first-shape))
+            (c-dims (second first-shape)))
+       (if (= c-ndim 0)
+           (progn
+             (dolist (ch (rest children))
+               (multiple-value-bind (nd ds fl) (%json-pg-array-shape ch orig)
+                 (declare (ignore ds fl))
+                 (when (/= nd 0) (%json-pg-array-fail orig))))
+             (values 0 nil nil))
+           (let ((flat nil))
+             (dolist (ch children)
+               (multiple-value-bind (nd ds fl) (%json-pg-array-shape ch orig)
+                 (unless (and (= nd c-ndim) (equal ds c-dims))
+                   (%json-pg-array-fail orig))
+                 (dolist (x fl) (push x flat))))
+             (values (1+ c-ndim) (cons (length children) c-dims) (nreverse flat))))))
+    (t (%json-pg-array-fail orig))))
+
+(defun %json-parse-pg-text-array (val)
+  "Parse PostgreSQL text[] literal VAL. Returns (values ndim dims flat-items)."
+  (unless (stringp val)
+    (error 'sql-runtime-error :code "42883"
+           :message "function json_object expects text[] arguments"))
+  (let* ((orig val)
+         (trimmed (pg-trim-ws orig))
+         (n (length trimmed)))
+    (multiple-value-bind (expected-dims start) (%json-pg-parse-array-dims trimmed orig)
+      (multiple-value-bind (tree next)
+          (%json-pg-parse-array-brace trimmed start n orig 0)
+        (unless (= next n) (%json-pg-array-fail orig))
+        (multiple-value-bind (ndim dims flat) (%json-pg-array-shape tree orig)
+          (when (and expected-dims (not (equal expected-dims dims)))
+            (%json-pg-array-fail orig))
+          (values ndim dims flat))))))
+
+(defun %json-pg-render-object-pairs (pairs)
+  "Render (key . val) PAIRS using PostgreSQL json_object formatting:
+{\"k\" : \"v\", \"k2\" : null}. Rejects NULL keys with SQLSTATE 22004."
+  (with-output-to-string (out)
+    (write-char #\{ out)
+    (let ((firstp t))
+      (dolist (kv pairs)
+        (let ((k (car kv))
+              (v (cdr kv)))
+          (when (sql-null-p k)
+            (error 'sql-runtime-error :code "22004"
+                   :message "null value not allowed for object key"))
+          (unless firstp (write-string ", " out))
+          (setq firstp nil)
+          (%json-write-string k out)
+          (write-string " : " out)
+          (if (sql-null-p v)
+              (write-string "null" out)
+              (%json-write-string v out)))))
+    (write-char #\} out)))
+
+(defun %fn-json-object-pg (args)
+  (let ((n (length args)))
+    (cond
+      ((= n 0) "{}")
+      ((= n 1)
+       (when (sql-null-p (first args))
+         (return-from %fn-json-object-pg +sql-null+))
+       (multiple-value-bind (ndim dims flat) (%json-parse-pg-text-array (first args))
+         (cond
+           ((= ndim 0) "{}")
+           ((= ndim 1)
+            (when (oddp (length flat))
+              (error 'sql-runtime-error :code "2202E"
+                     :message "array must have even number of elements"))
+            (let ((pairs nil)
+                  (cur flat))
+              (loop while cur do
+                (push (cons (first cur) (second cur)) pairs)
+                (setq cur (cddr cur)))
+              (%json-pg-render-object-pairs (nreverse pairs))))
+           ((= ndim 2)
+            (unless (= (second dims) 2)
+              (error 'sql-runtime-error :code "2202E"
+                     :message "array must have two columns"))
+            (let ((pairs nil)
+                  (cur flat))
+              (loop while cur do
+                (push (cons (first cur) (second cur)) pairs)
+                (setq cur (cddr cur)))
+              (%json-pg-render-object-pairs (nreverse pairs))))
+           (t
+            (error 'sql-runtime-error :code "2202E"
+                   :message "wrong number of array subscripts")))))
+      ((= n 2)
+       (when (or (sql-null-p (first args)) (sql-null-p (second args)))
+         (return-from %fn-json-object-pg +sql-null+))
+       (multiple-value-bind (ndim1 dims1 flat1) (%json-parse-pg-text-array (first args))
+         (declare (ignore dims1))
+         (multiple-value-bind (ndim2 dims2 flat2) (%json-parse-pg-text-array (second args))
+           (declare (ignore dims2))
+           (cond
+             ((and (= ndim1 0) (= ndim2 0)) "{}")
+             ((or (> ndim1 1) (> ndim2 1) (/= ndim1 ndim2))
+              (error 'sql-runtime-error :code "2202E"
+                     :message "wrong number of array subscripts"))
+             ((/= (length flat1) (length flat2))
+              (error 'sql-runtime-error :code "2202E"
+                     :message "mismatched array dimensions"))
+             (t
+              (%json-pg-render-object-pairs
+               (mapcar #'cons flat1 flat2)))))))
+      (t
+       (error 'sql-runtime-error :code "42883"
+              :message "function json_object does not exist for given argument count")))))
+
 (defun fn-json-object (args)
+  (when (postgres-dialect-p)
+    (return-from fn-json-object (%fn-json-object-pg args)))
   (when (oddp (length args))
     (error 'sql-runtime-error :code "42725"
            :message "json_object() requires an even number of arguments"))
@@ -781,7 +1066,11 @@ Does NOT recurse into container children (flag 0x08 does)."
 
 (defun fn-json-array-length (args)
   (let ((n (length args)))
-    (unless (or (= n 1) (= n 2)) (wrong-arg-count "json_array_length"))
+    (if (postgres-dialect-p)
+        (unless (= n 1)
+          (error 'sql-runtime-error :code "42883"
+                 :message "function json_array_length does not exist for given argument count"))
+        (unless (or (= n 1) (= n 2)) (wrong-arg-count "json_array_length")))
     (if (builtin-null-arg-p args)
         +sql-null+
         (let* ((root (%json-decode-doc-arg (first args)))
@@ -970,8 +1259,51 @@ Does NOT recurse into container children (flag 0x08 does)."
       (%json-render (%json-merge-patch (%json-decode-doc-arg (first args))
                                        (%json-decode-doc-arg (second args))))))
 
+(defun %fn-json-arrow-pg (doc path unwrap-p)
+  "PostgreSQL -> (UNWRAP-P = NIL: JSON text) and ->> (UNWRAP-P = T: text value).
+Unlike SQLite, never interprets '$...' as JSONPath, uses last-key-wins on
+duplicate object keys, restricts int subscripts to arrays and text keys to
+objects, preserves raw numeric/boolean text for ->>, and rejects \\u0000 / lone
+surrogates."
+  (when (or (sql-null-p doc) (sql-null-p path))
+    (return-from %fn-json-arrow-pg +sql-null+))
+  (unless (or (stringp doc) (sql-blob-p doc))
+    (error 'sql-runtime-error :code "42883"
+           :message "operator does not exist for non-json left operand"))
+  (unless (or (integerp path) (stringp path))
+    (error 'sql-runtime-error :code "42883"
+           :message "operator does not exist: json -> non-text/integer"))
+  (let ((*json-pg-strict-unicode* t))
+    (multiple-value-bind (root src) (%json-decode-doc-arg doc)
+      (let ((node
+              (cond
+                ((integerp path)
+                 (when (eq (jnode-kind root) :array)
+                   (let* ((items (jnode-items root))
+                          (idx (if (< path 0) (+ (length items) path) path)))
+                     (when (and (>= idx 0) (< idx (length items)))
+                       (nth idx items)))))
+                (t
+                 (when (eq (jnode-kind root) :object)
+                   (let ((hit nil))
+                     (dolist (kv (jnode-items root) hit)
+                       (when (string= (car kv) path)
+                         (setq hit (cdr kv))))))))))
+        (cond
+          ((null node) +sql-null+)
+          ((not unwrap-p) (jp-node->json-text node src))
+          (t
+           (case (jnode-kind node)
+             (:null +sql-null+)
+             (:string (jnode-val node))
+             (:true "true")
+             (:false "false")
+             (t (jp-node->json-text node src)))))))))
+
 (defun fn-json-arrow (doc path unwrap-p)
   "SQLite -> (UNWRAP-P = NIL: JSON text) and ->> (UNWRAP-P = T: typed SQL value)."
+  (when (postgres-dialect-p)
+    (return-from fn-json-arrow (%fn-json-arrow-pg doc path unwrap-p)))
   (when (or (sql-null-p doc) (sql-null-p path))
     (return-from fn-json-arrow +sql-null+))
   (multiple-value-bind (root src) (%json-decode-doc-arg doc)
