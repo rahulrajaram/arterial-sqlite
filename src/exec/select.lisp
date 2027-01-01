@@ -1810,6 +1810,416 @@ row seen per key tuple (call after ORDER BY when ORDER BY is present)."
           (setf (gethash key seen) t)
           (push rec acc))))))
 
+(defun %sort-records-fast (records outnames proj order-by db params outers groups)
+  "Fast ORDER BY for projected OROW RECORDS when every sort term is either a
+1-based integer output position or an unqualified column name uniquely matching
+OUTNAMES.  Reads keys directly via AREF without per-row ROWFRAME/ECTX allocation.
+Falls back to SORT-RECORDS otherwise."
+  (when (or (null records) (null (cdr records)))
+    (return-from %sort-records-fast records))
+  (let* ((nk (length order-by))
+         (kcis (make-array nk))
+         (kdirs (make-array nk))
+         (knulls (make-array nk))
+         (kcolls (make-array nk))
+         (ncols (length outnames))
+         (idx 0))
+    (dolist (oi order-by)
+      (let* ((e (order-item-expr oi))
+             (pos (cond
+                    ((and (lit-expr-p e) (integerp (lit-expr-value e)))
+                     (let ((n (lit-expr-value e)))
+                       (when (or (< n 1) (> n ncols))
+                         (error 'sql-runtime-error :code "42601"
+                                :message (format nil "ORDER BY term out of range: ~D" n)))
+                       (1- n)))
+                    ((and (col-expr-p e) (null (col-expr-table e)))
+                     (let ((nm (col-expr-name e))
+                           (hit nil)
+                           (matches 0))
+                       (do ((j 0 (1+ j)))
+                           ((>= j ncols))
+                         (when (string= (aref outnames j) nm)
+                           (setq hit j)
+                           (incf matches)))
+                       (when (= matches 1) hit)))
+                    (t nil))))
+        (unless pos
+          (return-from %sort-records-fast
+            (sort-records records outnames order-by db params outers groups)))
+        (let* ((pe (car (nth pos proj)))
+               (coll (expr-collation-name pe db groups)))
+          (setf (aref kcis idx) pos
+                (aref kdirs idx) (order-item-dir oi)
+                (aref knulls idx) (order-item-nulls oi)
+                (aref kcolls idx) coll)
+          (incf idx))))
+    (cond
+      ((= nk 1)
+       (let ((c0 (aref kcis 0))
+             (d0 (aref kdirs 0))
+             (n0 (aref knulls 0))
+             (co0 (aref kcolls 0)))
+         (stable-sort records
+                      (lambda (ra rb)
+                        (let ((va (aref (orow-values ra) c0))
+                              (vb (aref (orow-values rb) c0)))
+                          (if (and (integerp va) (integerp vb))
+                              (if (eq d0 :desc) (> va vb) (< va vb))
+                              (< (order-compare-values va vb d0 n0 co0) 0)))))))
+      ((= nk 2)
+       (let ((c0 (aref kcis 0)) (d0 (aref kdirs 0)) (n0 (aref knulls 0)) (co0 (aref kcolls 0))
+             (c1 (aref kcis 1)) (d1 (aref kdirs 1)) (n1 (aref knulls 1)) (co1 (aref kcolls 1)))
+         (stable-sort records
+                      (lambda (ra rb)
+                        (let* ((xa (orow-values ra))
+                               (xb (orow-values rb))
+                               (a0 (aref xa c0))
+                               (b0 (aref xb c0))
+                               (cmp0 (if (and (integerp a0) (integerp b0))
+                                         (cond ((< a0 b0) (if (eq d0 :desc) 1 -1))
+                                               ((> a0 b0) (if (eq d0 :desc) -1 1))
+                                               (t 0))
+                                         (order-compare-values a0 b0 d0 n0 co0))))
+                          (if (/= cmp0 0)
+                              (< cmp0 0)
+                              (let ((a1 (aref xa c1))
+                                    (b1 (aref xb c1)))
+                                (if (and (integerp a1) (integerp b1))
+                                    (if (eq d1 :desc) (> a1 b1) (< a1 b1))
+                                    (< (order-compare-values a1 b1 d1 n1 co1) 0)))))))))
+      ((= nk 3)
+       (let ((c0 (aref kcis 0)) (d0 (aref kdirs 0)) (n0 (aref knulls 0)) (co0 (aref kcolls 0))
+             (c1 (aref kcis 1)) (d1 (aref kdirs 1)) (n1 (aref knulls 1)) (co1 (aref kcolls 1))
+             (c2 (aref kcis 2)) (d2 (aref kdirs 2)) (n2 (aref knulls 2)) (co2 (aref kcolls 2)))
+         (stable-sort records
+                      (lambda (ra rb)
+                        (let* ((xa (orow-values ra))
+                               (xb (orow-values rb))
+                               (a0 (aref xa c0))
+                               (b0 (aref xb c0))
+                               (cmp0 (if (and (integerp a0) (integerp b0))
+                                         (cond ((< a0 b0) (if (eq d0 :desc) 1 -1))
+                                               ((> a0 b0) (if (eq d0 :desc) -1 1))
+                                               (t 0))
+                                         (order-compare-values a0 b0 d0 n0 co0))))
+                          (if (/= cmp0 0)
+                              (< cmp0 0)
+                              (let* ((a1 (aref xa c1))
+                                     (b1 (aref xb c1))
+                                     (cmp1 (if (and (integerp a1) (integerp b1))
+                                               (cond ((< a1 b1) (if (eq d1 :desc) 1 -1))
+                                                     ((> a1 b1) (if (eq d1 :desc) -1 1))
+                                                     (t 0))
+                                               (order-compare-values a1 b1 d1 n1 co1))))
+                                (if (/= cmp1 0)
+                                    (< cmp1 0)
+                                    (let ((a2 (aref xa c2))
+                                          (b2 (aref xb c2)))
+                                      (if (and (integerp a2) (integerp b2))
+                                          (if (eq d2 :desc) (> a2 b2) (< a2 b2))
+                                          (< (order-compare-values a2 b2 d2 n2 co2) 0)))))))))))
+      (t
+       (stable-sort records
+                    (lambda (ra rb)
+                      (let ((xa (orow-values ra))
+                            (xb (orow-values rb)))
+                        (do ((j 0 (1+ j)))
+                            ((>= j nk) nil)
+                          (let* ((ci (aref kcis j))
+                                 (va (aref xa ci))
+                                 (vb (aref xb ci))
+                                 (dj (aref kdirs j))
+                                 (cmp (if (and (integerp va) (integerp vb))
+                                          (cond ((< va vb) (if (eq dj :desc) 1 -1))
+                                                ((> va vb) (if (eq dj :desc) -1 1))
+                                                (t 0))
+                                          (order-compare-values va vb dj
+                                                                (aref knulls j)
+                                                                (aref kcolls j)))))
+                            (when (/= cmp 0)
+                              (return (< cmp 0))))))))))))
+
+(defstruct fused-gb-group rep accs)
+(defstruct fused-agg-slot (cnt 0) (total +sql-null+) (overflow nil) (approx nil)
+                          (dec-ok nil) (dec-init nil) (dec-m 0) (dec-s 0)
+                          (best +sql-null+))
+
+(defun %fused-gb-key-part (v)
+  (cond ((integerp v) v)
+        ((stringp v) v)
+        (t (sql-value-key v))))
+
+(defun %fused-gb-update-slot (st kind flat-ci r pg-p)
+  "Update one FUSED-AGG-SLOT in place from combined row vector R."
+  (cond
+    ((eq kind :count-star)
+     (setf (fused-agg-slot-cnt st) (1+ (fused-agg-slot-cnt st))))
+    ((eq kind :count)
+     (unless (sql-null-p (aref r flat-ci))
+       (setf (fused-agg-slot-cnt st) (1+ (fused-agg-slot-cnt st)))))
+    ((or (eq kind :min) (eq kind :max))
+     (let ((v (aref r flat-ci)))
+       (unless (sql-null-p v)
+         (let ((best (fused-agg-slot-best st)))
+           (if (sql-null-p best)
+               (setf (fused-agg-slot-best st) v)
+               (let ((c (sql-value-compare v best "BINARY")))
+                 (when (if (eq kind :min) (< c 0) (> c 0))
+                   (setf (fused-agg-slot-best st) v))))))))
+    (t ; :sum / :avg / :total
+     (let ((v (aref r flat-ci)))
+       (unless (sql-null-p v)
+         (let ((nv (if (or (integerp v) (floatp v)) v (sql-to-number v)))
+               (total (fused-agg-slot-total st)))
+           (cond
+             ((integerp nv)
+              (when (and pg-p (fused-agg-slot-dec-ok st) (fused-agg-slot-dec-init st))
+                (multiple-value-bind (nm ns)
+                    (%pg-dec-add-fast (fused-agg-slot-dec-m st)
+                                      (fused-agg-slot-dec-s st) nv 0)
+                  (setf (fused-agg-slot-dec-m st) nm
+                        (fused-agg-slot-dec-s st) ns)))
+              (cond
+                ((sql-null-p total)
+                 (setf (fused-agg-slot-total st) nv))
+                ((and (not (fused-agg-slot-overflow st))
+                      (not (fused-agg-slot-approx st))
+                      (integerp total))
+                 (let ((s (+ total nv)))
+                   (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
+                       (setf (fused-agg-slot-total st) s)
+                       (setf (fused-agg-slot-overflow st) t
+                             (fused-agg-slot-total st) (float s 1.0d0)))))
+                (t
+                 (setf (fused-agg-slot-total st) (+ (sql-to-float total) (float nv 1.0d0))))))
+             (t
+              (when (and pg-p (fused-agg-slot-dec-ok st))
+                (unless (fused-agg-slot-dec-init st)
+                  (setf (fused-agg-slot-dec-init st) t)
+                  (cond
+                    ((sql-null-p total)
+                     (setf (fused-agg-slot-dec-m st) 0
+                           (fused-agg-slot-dec-s st) 0))
+                    ((and (integerp total) (not (fused-agg-slot-approx st)))
+                     (setf (fused-agg-slot-dec-m st) total
+                           (fused-agg-slot-dec-s st) 0))
+                    (t
+                     (setf (fused-agg-slot-dec-ok st) nil))))
+                (when (fused-agg-slot-dec-ok st)
+                  (if (and (floatp nv) (zerop nv))
+                      nil
+                      (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast nv)
+                        (if mn
+                            (multiple-value-bind (nm ns)
+                                (%pg-dec-add-fast (fused-agg-slot-dec-m st)
+                                                  (fused-agg-slot-dec-s st) mn sn)
+                              (setf (fused-agg-slot-dec-m st) nm
+                                    (fused-agg-slot-dec-s st) ns))
+                            (setf (fused-agg-slot-dec-ok st) nil))))))
+              (setf (fused-agg-slot-approx st) t)
+              (setf (fused-agg-slot-total st)
+                    (if (sql-null-p total)
+                        (sql-to-float nv)
+                        (+ (sql-to-float total) (sql-to-float nv)))))))
+         (setf (fused-agg-slot-cnt st) (1+ (fused-agg-slot-cnt st))))))))
+
+(defun %fused-gb-finalize-slot (st kind)
+  (let ((cnt (fused-agg-slot-cnt st)))
+    (cond
+      ((or (eq kind :count-star) (eq kind :count)) cnt)
+      ((or (eq kind :min) (eq kind :max)) (fused-agg-slot-best st))
+      ((eq kind :total)
+       (cond ((= cnt 0) 0.0d0)
+             ((and (fused-agg-slot-dec-ok st)
+                   (fused-agg-slot-approx st)
+                   (fused-agg-slot-dec-init st))
+              (%pg-dec-to-float-fast (fused-agg-slot-dec-m st)
+                                     (fused-agg-slot-dec-s st)))
+             (t (sql-to-float (fused-agg-slot-total st)))))
+      ((eq kind :avg)
+       (if (= cnt 0)
+           +sql-null+
+           (/ (if (and (fused-agg-slot-dec-ok st)
+                       (fused-agg-slot-approx st)
+                       (fused-agg-slot-dec-init st))
+                  (%pg-dec-to-float-fast (fused-agg-slot-dec-m st)
+                                         (fused-agg-slot-dec-s st))
+                  (sql-to-float (fused-agg-slot-total st)))
+              (float cnt 1.0d0))))
+      (t
+       (when (and (fused-agg-slot-overflow st) (not (fused-agg-slot-approx st)))
+         (error 'sql-runtime-error :code "22003" :message "integer overflow"))
+       (if (and (fused-agg-slot-approx st)
+                (fused-agg-slot-dec-ok st)
+                (fused-agg-slot-dec-init st)
+                (> cnt 0))
+           (%pg-dec-to-float-fast (fused-agg-slot-dec-m st)
+                                  (fused-agg-slot-dec-s st))
+           (fused-agg-slot-total st))))))
+
+(defun %fused-gb-new-group (rep nagg kinds pg-p)
+  (let ((accs (make-array nagg)))
+    (do ((i 0 (1+ i)))
+        ((>= i nagg))
+      (let ((k (aref kinds i)))
+        (setf (aref accs i)
+              (make-fused-agg-slot
+               :dec-ok (and pg-p (or (eq k :sum) (eq k :avg) (eq k :total)))))))
+    (make-fused-gb-group :rep rep :accs accs)))
+
+(defun %fused-gb-update-group (grp r nagg kinds acis pg-p)
+  (let ((accs (fused-gb-group-accs grp)))
+    (do ((i 0 (1+ i)))
+        ((>= i nagg))
+      (%fused-gb-update-slot (aref accs i) (aref kinds i) (aref acis i) r pg-p))))
+
+(defun %try-fused-group-by (rows groups proj ncols group-by agg-nodes pg-p db)
+  "Single-pass fused GROUP BY + simple aggregates (COUNT(*), COUNT(col), SUM(col),
+AVG(col), TOTAL(col), MIN(col), MAX(col)) with zero GBUCKET-ROWS lists, zero
+per-bucket AMAP hash tables, and zero ROW->FRAME allocations.
+Returns (values OUT-ROWS T) when applicable, or (values NIL NIL) to fall back."
+  (when (null group-by)
+    (return-from %try-fused-group-by (values nil nil)))
+  (let* ((offs (combined-group-offsets groups))
+         (ngby (length group-by))
+         (gcis (make-array ngby))
+         (gi 0))
+    ;; Validate GROUP BY expressions: all must compile to BINARY colref-nodes.
+    (dolist (e group-by)
+      (unless (string-equal (expr-collation-name e db groups) "BINARY")
+        (return-from %try-fused-group-by (values nil nil)))
+      (let ((ce (compile-query-expr e groups db)))
+        (unless (colref-node-p ce)
+          (return-from %try-fused-group-by (values nil nil)))
+        (setf (aref gcis gi) (+ (aref offs (colref-node-gi ce)) (colref-node-ci ce)))
+        (incf gi)))
+    ;; Validate aggregate nodes: simple COUNT(*)/COUNT/SUM/AVG/TOTAL/MIN/MAX over colref-node.
+    (let* ((nagg (length agg-nodes))
+           (kinds (make-array nagg))
+           (acis (make-array nagg))
+           (agg-map (make-hash-table :test 'eq))
+           (ai 0))
+      (dolist (node agg-nodes)
+        (when (or (func-expr-distinct node)
+                  (func-expr-filter node)
+                  (func-expr-order-by node))
+          (return-from %try-fused-group-by (values nil nil)))
+        (let* ((nm (string-downcase (func-expr-name node)))
+               (star (func-expr-star node))
+               (args (func-expr-args node))
+               (kind (cond
+                       ((and (string= nm "count") star) :count-star)
+                       ((and (string= nm "count") (= (length args) 1)) :count)
+                       ((and (string= nm "sum") (= (length args) 1)) :sum)
+                       ((and (string= nm "avg") (= (length args) 1)) :avg)
+                       ((and (string= nm "total") (= (length args) 1)) :total)
+                       ((and (string= nm "min") (= (length args) 1)) :min)
+                       ((and (string= nm "max") (= (length args) 1)) :max)
+                       (t nil))))
+          (unless kind
+            (return-from %try-fused-group-by (values nil nil)))
+          (let ((flat-ci 0))
+            (unless (eq kind :count-star)
+              (let ((arg (first args)))
+                (when (and (or (eq kind :min) (eq kind :max))
+                           (not (string-equal (expr-collation-name arg db groups) "BINARY")))
+                  (return-from %try-fused-group-by (values nil nil)))
+                (let ((carg (compile-query-expr arg groups db)))
+                  (unless (colref-node-p carg)
+                    (return-from %try-fused-group-by (values nil nil)))
+                  (setq flat-ci (+ (aref offs (colref-node-gi carg)) (colref-node-ci carg))))))
+            (setf (aref kinds ai) kind
+                  (aref acis ai) flat-ci
+                  (gethash node agg-map) ai)
+            (incf ai))))
+      ;; Validate projection items: each must be a plain agg-node or a colref-node.
+      (let ((proj-is-agg (make-array ncols))
+            (proj-idx (make-array ncols))
+            (pidx 0))
+        (dolist (p proj)
+          (let* ((e (car p))
+                 (aidx (gethash e agg-map)))
+            (cond
+              (aidx
+               (setf (aref proj-is-agg pidx) t
+                     (aref proj-idx pidx) aidx))
+              (t
+               (let ((ce (compile-query-expr e groups db)))
+                 (unless (colref-node-p ce)
+                   (return-from %try-fused-group-by (values nil nil)))
+                 (setf (aref proj-is-agg pidx) nil
+                       (aref proj-idx pidx)
+                       (+ (aref offs (colref-node-gi ce)) (colref-node-ci ce))))))
+            (incf pidx)))
+        ;; Single-pass hash grouping + in-place aggregation.
+        (let ((tbl (make-hash-table :test 'equal :size (max 16 (truncate (length rows) 2))))
+              (all nil))
+          (cond
+            ((= ngby 1)
+             (let ((g0 (aref gcis 0)))
+               (dolist (r rows)
+                 (let* ((key (%fused-gb-key-part (aref r g0)))
+                        (grp (gethash key tbl)))
+                   (unless grp
+                     (setq grp (%fused-gb-new-group r nagg kinds pg-p))
+                     (setf (gethash key tbl) grp)
+                     (push grp all))
+                   (%fused-gb-update-group grp r nagg kinds acis pg-p)))))
+            ((= ngby 2)
+             (let ((g0 (aref gcis 0))
+                   (g1 (aref gcis 1)))
+               (dolist (r rows)
+                 (let* ((key (cons (%fused-gb-key-part (aref r g0))
+                                   (%fused-gb-key-part (aref r g1))))
+                        (grp (gethash key tbl)))
+                   (unless grp
+                     (setq grp (%fused-gb-new-group r nagg kinds pg-p))
+                     (setf (gethash key tbl) grp)
+                     (push grp all))
+                   (%fused-gb-update-group grp r nagg kinds acis pg-p)))))
+            ((= ngby 3)
+             (let ((g0 (aref gcis 0))
+                   (g1 (aref gcis 1))
+                   (g2 (aref gcis 2)))
+               (dolist (r rows)
+                 (let* ((key (list (%fused-gb-key-part (aref r g0))
+                                   (%fused-gb-key-part (aref r g1))
+                                   (%fused-gb-key-part (aref r g2))))
+                        (grp (gethash key tbl)))
+                   (unless grp
+                     (setq grp (%fused-gb-new-group r nagg kinds pg-p))
+                     (setf (gethash key tbl) grp)
+                     (push grp all))
+                   (%fused-gb-update-group grp r nagg kinds acis pg-p)))))
+            (t
+             (dolist (r rows)
+               (let ((key nil))
+                 (do ((k (1- ngby) (1- k)))
+                     ((< k 0))
+                   (push (%fused-gb-key-part (aref r (aref gcis k))) key))
+                 (let ((grp (gethash key tbl)))
+                   (unless grp
+                     (setq grp (%fused-gb-new-group r nagg kinds pg-p))
+                     (setf (gethash key tbl) grp)
+                     (push grp all))
+                   (%fused-gb-update-group grp r nagg kinds acis pg-p))))))
+          ;; Emit projected row vectors directly in first-appearance order.
+          (let ((out nil))
+            (dolist (grp all)
+              (let ((rep (fused-gb-group-rep grp))
+                    (accs (fused-gb-group-accs grp))
+                    (vals (make-array ncols)))
+                (do ((j 0 (1+ j)))
+                    ((>= j ncols))
+                  (let ((idx (aref proj-idx j)))
+                    (setf (aref vals j)
+                          (if (aref proj-is-agg j)
+                              (%fused-gb-finalize-slot (aref accs idx) (aref kinds idx))
+                              (aref rep idx)))))
+                (push vals out)))
+            (values out t)))))))
+
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
@@ -1992,13 +2402,28 @@ Returns (values COLUMN-NAMES ROWS)."
                   ;; window calls are computed over exactly that set, and only then are the
                   ;; projection expressions evaluated with the window values attached.
                   (if is-agg
-                      (let* ((frame (make-reusable-frame groups))
-                             (cg0 (when single-group-p (car (rowframe-groups frame))))
-                             (rec-ec (make-ectx :frame frame :outers outers
-                                                :db db :params params))
-                             (pg-p (postgres-dialect-p))
-                             (agg-specs (%compile-agg-specs agg-nodes groups db))
-                             (buckets nil))
+                      (let ((pg-p (postgres-dialect-p)))
+                        ;; Single-pass fused GROUP BY + simple aggregates fast path
+                        (when (and group-by
+                                   (null having)
+                                   (null win-nodes)
+                                   (null (stmt-select-distinct stmt))
+                                   (null (stmt-select-distinct-on stmt))
+                                   (null (stmt-select-order-by stmt)))
+                          (multiple-value-bind (frows fhit)
+                              (%try-fused-group-by rows groups proj ncols group-by agg-nodes pg-p db)
+                            (when fhit
+                              (setq frows (apply-limit-offset frows
+                                                              (stmt-select-limit stmt)
+                                                              (stmt-select-offset stmt)
+                                                              db params outers))
+                              (return-from exec-select-simple (values outnames frows)))))
+                        (let* ((frame (make-reusable-frame groups))
+                               (cg0 (when single-group-p (car (rowframe-groups frame))))
+                               (rec-ec (make-ectx :frame frame :outers outers
+                                                  :db db :params params))
+                               (agg-specs (%compile-agg-specs agg-nodes groups db))
+                               (buckets nil))
                         (if group-by
                             (let* ((tbl (make-hash-table :test 'equal))
                                    (cgby (mapcar (lambda (e) (compile-query-expr e groups db)) group-by))
@@ -2101,12 +2526,24 @@ Returns (values COLUMN-NAMES ROWS)."
                                         (or (null having) (sql-truthy-p (eval-expr having ec))))
                                 (push ec passing))))
                           (setq passing (nreverse passing))
-                          (setq records
-                                (project-records-with-windows
-                                 passing
-                                 (compute-window-columns win-nodes passing db params)
-                                 proj ncols))))
-                      (let ((ecs nil))
+                          (let ((cproj (when win-nodes
+                                         (let ((v (make-array ncols))
+                                               (pidx 0))
+                                           (dolist (p proj v)
+                                             (setf (aref v pidx) (compile-query-expr (car p) groups db))
+                                             (incf pidx))))))
+                            (setq records
+                                  (project-records-with-windows
+                                   passing
+                                   (compute-window-columns win-nodes passing db params groups)
+                                   proj ncols cproj))))))
+                      (let ((ecs nil)
+                            (cproj (when win-nodes
+                                     (let ((v (make-array ncols))
+                                           (pidx 0))
+                                       (dolist (p proj v)
+                                         (setf (aref v pidx) (compile-query-expr (car p) groups db))
+                                         (incf pidx))))))
                         (dolist (r rows)
                           (push (make-ectx :frame (row->frame groups r) :outers outers
                                            :db db :params params)
@@ -2115,16 +2552,16 @@ Returns (values COLUMN-NAMES ROWS)."
                         (setq records
                               (project-records-with-windows
                                ecs
-                               (compute-window-columns win-nodes ecs db params)
-                               proj ncols))))
+                               (compute-window-columns win-nodes ecs db params groups)
+                               proj ncols cproj))))
                   ;; ---- DISTINCT / DISTINCT ON / ORDER BY -----------------
                   (let ((distinct-on (stmt-select-distinct-on stmt))
                         (order-by (stmt-select-order-by stmt)))
                     (cond
                       (distinct-on
                        (when order-by
-                         (setq records (sort-records records outnames
-                                                     order-by db params outers groups)))
+                         (setq records (%sort-records-fast records outnames proj
+                                                           order-by db params outers groups)))
                        (setq records (%dedup-distinct-on records distinct-on outnames
                                                          db params outers groups)))
                       (t
@@ -2144,8 +2581,8 @@ Returns (values COLUMN-NAMES ROWS)."
                                  (push rec acc))))
                            (setq records (nreverse acc))))
                        (when order-by
-                         (setq records (sort-records records outnames
-                                                     order-by db params outers groups))))))
+                         (setq records (%sort-records-fast records outnames proj
+                                                           order-by db params outers groups))))))
                   ;; ---- LIMIT / OFFSET ----------------------------------------------------
                   (setq records (apply-limit-offset records
                                                     (stmt-select-limit stmt)

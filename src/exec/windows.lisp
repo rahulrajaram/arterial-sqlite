@@ -320,37 +320,61 @@ GROUPS require a non-negative integer."
   "True when the two window ORDER BY key vectors are peers.  Peer equality is
 direction- and NULLS-order-agnostic and uses SQL value equivalence (NULL equals
 NULL, 1 equals 1.0)."
-  (and (= (length ka) (length kb))
-       (every (lambda (a b)
-                (cond ((and (sql-null-p a) (sql-null-p b)) t)
-                      ((or (sql-null-p a) (sql-null-p b)) nil)
-                      (t (= 0 (sql-value-compare a b)))))
-              ka kb)))
+  (do ((ia ka (cdr ia))
+       (ib kb (cdr ib)))
+      ((or (null ia) (null ib)) (and (null ia) (null ib)))
+    (let ((a (car ia))
+          (b (car ib)))
+      (cond ((and (sql-null-p a) (sql-null-p b)) nil)
+            ((or (sql-null-p a) (sql-null-p b)) (return-from window-same-key-p nil))
+            ((and (integerp a) (integerp b))
+             (unless (= a b) (return-from window-same-key-p nil)))
+            ((/= 0 (sql-value-compare a b))
+             (return-from window-same-key-p nil))))))
 
-(defun window-partition-groups (ecv partition)
+(defun window-partition-groups (ecv partition &optional cpartition)
   "Row-index lists, one per partition, in first-appearance order."
-  (let ((n (length ecv)))
-    (if (null partition)
+  (let ((n (length ecv))
+        (parts (or cpartition partition)))
+    (if (null parts)
         (let ((all nil))
           (dotimes (i n) (push i all))
           (list (nreverse all)))
         (let ((tbl (make-hash-table :test 'equal))
               (keys nil)
-              (single-p (null (cdr partition)))
-              (p0 (car partition)))
+              (single-p (null (cdr parts)))
+              (p0 (car parts)))
           (if single-p
-              (dotimes (i n)
-                (let* ((ec (aref ecv i))
-                       (v (eval-expr p0 ec))
-                       (key (if (integerp v) v (sql-value-key v))))
-                  (if (nth-value 1 (gethash key tbl))
-                      (push i (gethash key tbl))
-                      (progn (setf (gethash key tbl) (list i))
-                             (push key keys)))))
-              (dotimes (i n)
+              (let ((fast-colref (and (colref-node-p p0)
+                                      (> n 0)
+                                      (= (colref-node-gi p0) 0)
+                                      (let ((gs (rowframe-groups (ectx-frame (aref ecv 0)))))
+                                        (and gs (null (cdr gs)))))))
+                (if fast-colref
+                    (let ((ci (colref-node-ci p0)))
+                      (do ((i 0 (1+ i)))
+                          ((>= i n))
+                        (let* ((vals (colgroup-values (car (rowframe-groups (ectx-frame (aref ecv i))))))
+                               (v (aref vals ci))
+                               (key (if (integerp v) v (sql-value-key v))))
+                          (if (nth-value 1 (gethash key tbl))
+                              (push i (gethash key tbl))
+                              (progn (setf (gethash key tbl) (list i))
+                                     (push key keys))))))
+                    (do ((i 0 (1+ i)))
+                        ((>= i n))
+                      (let* ((ec (aref ecv i))
+                             (v (eval-expr p0 ec))
+                             (key (if (integerp v) v (sql-value-key v))))
+                        (if (nth-value 1 (gethash key tbl))
+                            (push i (gethash key tbl))
+                            (progn (setf (gethash key tbl) (list i))
+                                   (push key keys)))))))
+              (do ((i 0 (1+ i)))
+                  ((>= i n))
                 (let* ((ec (aref ecv i))
                        (key (mapcar (lambda (e) (sql-value-key (eval-expr e ec)))
-                                    partition)))
+                                    parts)))
                   (if (nth-value 1 (gethash key tbl))
                       (push i (gethash key tbl))
                       (progn (setf (gethash key tbl) (list i))
@@ -612,25 +636,38 @@ partition of N rows.  START > END denotes the empty frame."
           e (min (1- n) e))
     (values s e)))
 
-(defun window-arg-vectors (node ecv)
+(defun window-arg-vectors (node ecv &optional cargs)
   "One vector per argument expression of NODE, holding that expression's value
 for every input row (indexed by row index)."
   (let ((n (length ecv))
+        (exprs (or cargs (func-expr-args node)))
         (out nil))
-    (dolist (a (func-expr-args node) (nreverse out))
+    (dolist (a exprs (nreverse out))
       (let ((v (make-array n :initial-element +sql-null+)))
         (unless (star-expr-p a)
-          (dotimes (i n)
-            (setf (aref v i) (eval-expr a (aref ecv i)))))
+          (if (and (colref-node-p a)
+                   (> n 0)
+                   (= (colref-node-gi a) 0)
+                   (let ((gs (rowframe-groups (ectx-frame (aref ecv 0)))))
+                     (and gs (null (cdr gs)))))
+              (let ((ci (colref-node-ci a)))
+                (do ((i 0 (1+ i)))
+                    ((>= i n))
+                  (setf (aref v i)
+                        (aref (colgroup-values (car (rowframe-groups (ectx-frame (aref ecv i))))) ci))))
+              (do ((i 0 (1+ i)))
+                  ((>= i n))
+                (setf (aref v i) (eval-expr a (aref ecv i))))))
         (push v out)))))
 
-(defun window-filter-vector (node ecv)
+(defun window-filter-vector (node ecv &optional cfilter)
   "1/0 vector of the aggregate's FILTER (WHERE ...) predicate per row, or NIL."
-  (let ((fil (func-expr-filter node)))
+  (let ((fil (or cfilter (func-expr-filter node))))
     (when fil
       (let* ((n (length ecv))
              (v (make-array n :initial-element 0)))
-        (dotimes (i n)
+        (do ((i 0 (1+ i)))
+            ((>= i n))
           (setf (aref v i) (if (sql-truthy-p (eval-expr fil (aref ecv i))) 1 0)))
         v))))
 
@@ -673,6 +710,47 @@ PS..PE), or NIL when no matching row remains."
            (incf seen)
            (when (= seen nth-k) (return q))))))))
 
+(defparameter *asql-pow10-int*
+  #(1 10 100 1000 10000 100000 1000000 10000000 100000000
+    1000000000 10000000000 100000000000 1000000000000
+    10000000000000 100000000000000 1000000000000000
+    10000000000000000 100000000000000000 1000000000000000000)
+  "Exact powers of 10 from 10^0 through 10^18 for fast decimal scaling.")
+
+(defparameter *asql-pow10-double*
+  #(1.0d0 1.0d1 1.0d2 1.0d3 1.0d4 1.0d5 1.0d6 1.0d7 1.0d8 1.0d9
+    1.0d10 1.0d11 1.0d12 1.0d13 1.0d14 1.0d15 1.0d16 1.0d17 1.0d18
+    1.0d19 1.0d20 1.0d21 1.0d22)
+  "Exact IEEE-754 binary64 powers of 10 from 10^0 through 10^22.")
+
+(defun %pg-dec-add-fast (m1 s1 m2 s2)
+  "Fast exact replacement for PG-DECIMAL-ADD-PARTS avoiding EXPT for delta <= 18."
+  (cond
+    ((= s1 s2) (values (+ m1 m2) s1))
+    ((< s1 s2)
+     (let ((d (- s2 s1)))
+       (if (<= d 18)
+           (values (+ (* m1 (aref *asql-pow10-int* d)) m2) s2)
+           (pg-decimal-add-parts m1 s1 m2 s2))))
+    (t
+     (let ((d (- s1 s2)))
+       (if (<= d 18)
+           (values (+ m1 (* m2 (aref *asql-pow10-int* d))) s1)
+           (pg-decimal-add-parts m1 s1 m2 s2))))))
+
+(defun %pg-dec-to-float-fast (mantissa scale)
+  "Fast bit-identical replacement for PG-DECIMAL-PARTS-TO-FLOAT.
+When |mantissa| <= 2^53 and 0 <= scale <= 22, both operands are exact in
+IEEE-754 binary64 so single-rounded float division matches rational rounding
+without allocating a ratio or computing GCD."
+  (cond
+    ((zerop mantissa) 0.0d0)
+    ((and (>= scale 0) (<= scale 22) (<= (abs mantissa) 9007199254740992))
+     (if (= scale 0)
+         (float mantissa 1.0d0)
+         (/ (float mantissa 1.0d0) (aref *asql-pow10-double* scale))))
+    (t (pg-decimal-parts-to-float mantissa scale))))
+
 (defun window-aggregate-over-frame (node perm s e p ps pe fexcl argvecs filtvec)
   "Evaluate aggregate NODE over the frame positions S..E of the sorted
 partition PERM (applying exclusion mode FEXCL around row P, peer group PS..PE),
@@ -687,7 +765,9 @@ an empty or all-NULL frame = NULL)."
          (total +sql-null+)
          (overflow nil)
          (approx nil)
+         (pg-p (postgres-dialect-p))
          (dec-ok (postgres-dialect-p))
+         (dec-init nil)
          (dec-m 0)
          (dec-s 0)
          (best +sql-null+)
@@ -728,16 +808,13 @@ an empty or all-NULL frame = NULL)."
             (t                          ; sum / avg / total
              (let ((v (aref a0 ri)))
                (unless (sql-null-p v)
-                 (let ((n (sql-to-number v)))
-                   (when dec-ok
-                     (multiple-value-bind (mn sn) (pg-number-decimal-parts n)
-                       (if mn
-                           (multiple-value-bind (nm ns)
-                               (pg-decimal-add-parts dec-m dec-s mn sn)
-                             (setq dec-m nm dec-s ns))
-                           (setq dec-ok nil))))
+                 (let ((n (if (or (integerp v) (floatp v)) v (sql-to-number v))))
                    (cond
                      ((integerp n)
+                      (when (and pg-p dec-ok dec-init)
+                        (multiple-value-bind (nm ns)
+                            (%pg-dec-add-fast dec-m dec-s n 0)
+                          (setq dec-m nm dec-s ns)))
                       (cond
                         ((sql-null-p total)
                          (setq total n))
@@ -750,6 +827,25 @@ an empty or all-NULL frame = NULL)."
                         (t
                          (setq total (+ (sql-to-float total) (float n 1.0d0))))))
                      (t
+                      (when (and pg-p dec-ok)
+                        (unless dec-init
+                          (setq dec-init t)
+                          (cond
+                            ((sql-null-p total)
+                             (setq dec-m 0 dec-s 0))
+                            ((and (integerp total) (not approx))
+                             (setq dec-m total dec-s 0))
+                            (t
+                             (setq dec-ok nil))))
+                        (when dec-ok
+                          (if (and (floatp n) (zerop n))
+                              nil
+                              (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast n)
+                                (if mn
+                                    (multiple-value-bind (nm ns)
+                                        (%pg-dec-add-fast dec-m dec-s mn sn)
+                                      (setq dec-m nm dec-s ns))
+                                    (setq dec-ok nil))))))
                       (setq approx t)
                       (setq total (if (sql-null-p total)
                                       (sql-to-float n)
@@ -764,21 +860,21 @@ an empty or all-NULL frame = NULL)."
            (apply #'concatenate 'string (nreverse parts))))
       ((string= nm "total")
        (cond ((= cnt 0) 0.0d0)
-             ((and dec-ok approx) (pg-decimal-parts-to-float dec-m dec-s))
+             ((and dec-ok approx dec-init) (%pg-dec-to-float-fast dec-m dec-s))
              (t (sql-to-float total))))
       ((string= nm "avg")
        (if (= cnt 0)
            +sql-null+
-           (/ (if (and dec-ok approx)
-                  (pg-decimal-parts-to-float dec-m dec-s)
+           (/ (if (and dec-ok approx dec-init)
+                  (%pg-dec-to-float-fast dec-m dec-s)
                   (sql-to-float total))
               (float cnt 1.0d0))))
       (t
        (when (and overflow (not approx))
          (error 'sql-runtime-error :code "22003"
                 :message "integer overflow"))
-       (if (and approx dec-ok (> cnt 0))
-           (pg-decimal-parts-to-float dec-m dec-s)
+       (if (and approx dec-ok dec-init (> cnt 0))
+           (%pg-dec-to-float-fast dec-m dec-s)
            total)))))
 
 (defun window-lag-offset (node ecv i)
@@ -856,18 +952,172 @@ an empty or all-NULL frame = NULL)."
                                     (aref pstart p) (aref pend p) fexcl
                                     argvecs filtvec)))))
 
-(defun compute-one-window (node ecv db params)
+(defun window-running-agg-partition (node nm star perm pstart pend peer-mode
+                                     argvecs filtvec out)
+  "O(P) running-prefix aggregate for UNBOUNDED PRECEDING TO CURRENT ROW frames
+(no frame exclusion, excluding group_concat).  When PEER-MODE is true (RANGE /
+default frame with ORDER BY), emits each peer group's final running value to all
+rows in that peer group; otherwise (ROWS frame) emits after each row."
+  (let* ((n (length perm))
+         (a0 (first argvecs))
+         (cnt 0)
+         (total +sql-null+)
+         (overflow nil)
+         (approx nil)
+         (pg-p (postgres-dialect-p))
+         (dec-ok pg-p)
+         (dec-init nil)
+         (dec-m 0)
+         (dec-s 0)
+         (best +sql-null+)
+         (is-count (string= nm "count"))
+         (is-min (string= nm "min"))
+         (is-max (string= nm "max"))
+         (is-total (string= nm "total"))
+         (is-avg (string= nm "avg")))
+    (labels ((emit ()
+               (cond
+                 (is-count cnt)
+                 ((or is-min is-max) best)
+                 (is-total
+                  (cond ((= cnt 0) 0.0d0)
+                        ((and dec-ok approx dec-init)
+                         (%pg-dec-to-float-fast dec-m dec-s))
+                        (t (sql-to-float total))))
+                 (is-avg
+                  (if (= cnt 0)
+                      +sql-null+
+                      (/ (if (and dec-ok approx dec-init)
+                             (%pg-dec-to-float-fast dec-m dec-s)
+                             (sql-to-float total))
+                         (float cnt 1.0d0))))
+                 (t
+                  (when (and overflow (not approx))
+                    (error 'sql-runtime-error :code "22003"
+                           :message "integer overflow"))
+                  (if (and approx dec-ok dec-init (> cnt 0))
+                      (%pg-dec-to-float-fast dec-m dec-s)
+                      total))))
+             (step-row (ri)
+               (unless (and filtvec (= 0 (aref filtvec ri)))
+                 (cond
+                   (is-count
+                    (if star
+                        (incf cnt)
+                        (unless (sql-null-p (aref a0 ri)) (incf cnt))))
+                   (is-min
+                    (let ((v (aref a0 ri)))
+                      (unless (sql-null-p v)
+                        (if (sql-null-p best)
+                            (setq best v)
+                            (when (< (sql-value-compare v best) 0) (setq best v))))))
+                   (is-max
+                    (let ((v (aref a0 ri)))
+                      (unless (sql-null-p v)
+                        (if (sql-null-p best)
+                            (setq best v)
+                            (when (> (sql-value-compare v best) 0) (setq best v))))))
+                   (t
+                    (let ((v (aref a0 ri)))
+                      (unless (sql-null-p v)
+                        (let ((nv (if (or (integerp v) (floatp v)) v (sql-to-number v))))
+                          (cond
+                            ((integerp nv)
+                             (when (and pg-p dec-ok dec-init)
+                               (multiple-value-bind (nm1 ns1)
+                                   (%pg-dec-add-fast dec-m dec-s nv 0)
+                                 (setq dec-m nm1 dec-s ns1)))
+                             (cond
+                               ((sql-null-p total)
+                                (setq total nv))
+                               ((and (not overflow) (not approx) (integerp total))
+                                (let ((s (+ total nv)))
+                                  (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
+                                      (setq total s)
+                                      (setq overflow t
+                                            total (float s 1.0d0)))))
+                               (t
+                                (setq total (+ (sql-to-float total) (float nv 1.0d0))))))
+                            (t
+                             (when (and pg-p dec-ok)
+                               (unless dec-init
+                                 (setq dec-init t)
+                                 (cond
+                                   ((sql-null-p total)
+                                    (setq dec-m 0 dec-s 0))
+                                   ((and (integerp total) (not approx))
+                                    (setq dec-m total dec-s 0))
+                                   (t
+                                    (setq dec-ok nil))))
+                               (when dec-ok
+                                 (if (and (floatp nv) (zerop nv))
+                                     nil
+                                     (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast nv)
+                                       (if mn
+                                           (multiple-value-bind (nm1 ns1)
+                                               (%pg-dec-add-fast dec-m dec-s mn sn)
+                                             (setq dec-m nm1 dec-s ns1))
+                                           (setq dec-ok nil))))))
+                             (setq approx t)
+                             (setq total (if (sql-null-p total)
+                                             (sql-to-float nv)
+                                             (+ (sql-to-float total) (sql-to-float nv)))))))
+                        (incf cnt))))))))
+      (if peer-mode
+          (let ((p 0))
+            (do () ((>= p n))
+              (let ((ps (aref pstart p))
+                    (pe (aref pend p)))
+                (do ((q ps (1+ q))) ((> q pe))
+                  (step-row (aref perm q)))
+                (let ((val (emit)))
+                  (do ((q ps (1+ q))) ((> q pe))
+                    (setf (aref out (aref perm q)) val)))
+                (setq p (1+ pe)))))
+          (do ((p 0 (1+ p))) ((>= p n))
+            (step-row (aref perm p))
+            (setf (aref out (aref perm p)) (emit)))))))
+
+(defun compute-one-window (node ecv db params &optional groups)
   "The per-row values of window call NODE, as a vector indexed by row index."
   (let* ((kind (window-validate-node node))
          (spec (func-expr-over node))
          (partition (window-spec-partition spec))
+         (cpartition (when (and groups partition)
+                       (mapcar (lambda (e) (compile-query-expr e groups db)) partition)))
          (order-items (window-spec-order-by spec))
+         (corder-exprs (when (and groups order-items)
+                         (mapcar (lambda (oi) (compile-query-expr (order-item-expr oi) groups db))
+                                 order-items)))
          (fkind (window-spec-frame-kind spec))
          (fexcl (window-spec-frame-exclude spec))
+         (no-excl (or (null fexcl) (eq fexcl :no-others)))
          (sb (window-spec-start spec))
          (eb (window-spec-end spec))
          (skind (and sb (window-bound-kind sb)))
          (ekind (and eb (window-bound-kind eb)))
+         (agg-name (when (eq kind :agg) (string-downcase (func-expr-name node))))
+         (whole-part-agg-p
+           (and (eq kind :agg)
+                no-excl
+                (or (and (null fkind) (null order-items))
+                    (and (eq skind :unbounded-preceding)
+                         (eq ekind :unbounded-following)))))
+         (running-rows-agg-p
+           (and (eq kind :agg)
+                no-excl
+                (not (string= agg-name "group_concat"))
+                (eq fkind :rows)
+                (eq skind :unbounded-preceding)
+                (eq ekind :current-row)))
+         (running-range-agg-p
+           (and (eq kind :agg)
+                no-excl
+                (not (string= agg-name "group_concat"))
+                (or (and (null fkind) order-items)
+                    (and (eq fkind :range)
+                         (eq skind :unbounded-preceding)
+                         (eq ekind :current-row)))))
          (nrows (length ecv))
          (range-off-p (and (eq fkind :range)
                            (or (member skind '(:preceding :following))
@@ -881,22 +1131,34 @@ an empty or all-NULL frame = NULL)."
                    0))
          (out (make-array nrows :initial-element +sql-null+))
          (okeys (when order-items
-                  (let ((v (make-array nrows)))
-                    (dotimes (i nrows)
-                      (setf (aref v i)
-                            (window-order-keys (aref ecv i) order-items)))
+                  (let ((v (make-array nrows))
+                        (oexprs (or corder-exprs
+                                    (mapcar #'order-item-expr order-items))))
+                    (do ((i 0 (1+ i)))
+                        ((>= i nrows))
+                      (let ((ec (aref ecv i)))
+                        (setf (aref v i)
+                              (mapcar (lambda (e) (eval-expr e ec)) oexprs))))
                     v)))
          (argkind (member kind '(:agg :lag :lead :first-value :last-value :nth-value :ntile)))
-         (argvecs (when argkind (window-arg-vectors node ecv)))
-         (filtvec (when (eq kind :agg) (window-filter-vector node ecv)))
+         (cargs (when (and groups argkind)
+                  (mapcar (lambda (a) (if (star-expr-p a) a (compile-query-expr a groups db)))
+                          (func-expr-args node))))
+         (argvecs (when argkind (window-arg-vectors node ecv cargs)))
+         (cfilter (when (and groups (eq kind :agg) (func-expr-filter node))
+                    (compile-query-expr (func-expr-filter node) groups db)))
+         (filtvec (when (eq kind :agg) (window-filter-vector node ecv cfilter)))
          (offvec (when (and (or (eq kind :lag) (eq kind :lead))
                             (second (func-expr-args node)))
                    (let ((v (make-array nrows)))
-                     (dotimes (i nrows)
+                     (do ((i 0 (1+ i)))
+                         ((>= i nrows))
                        (setf (aref v i) (window-lag-offset node ecv i)))
                      v)))
-         (need-peers (not (member kind '(:row-number :ntile :lag :lead)))))
-    (dolist (grp (window-partition-groups ecv partition))
+         (need-peers (and (not (member kind '(:row-number :ntile :lag :lead)))
+                          (not whole-part-agg-p)
+                          (not running-rows-agg-p))))
+    (dolist (grp (window-partition-groups ecv partition cpartition))
       (let ((perm (window-sort-partition grp okeys order-items)))
         (multiple-value-bind (pstart pend dense)
             (if need-peers
@@ -911,21 +1173,33 @@ an empty or all-NULL frame = NULL)."
                     (window-range-numeric-slice perm okeys)
                     (values 0 -1))
               (let ((n (length perm)))
-                (if (eq kind :row-number)
-                    (do ((p 0 (1+ p)))
-                        ((>= p n))
-                      (setf (aref out (aref perm p)) (1+ p)))
-                    (do ((p 0 (1+ p)))
-                        ((>= p n))
-                      (setf (aref out (aref perm p))
-                            (window-value-at node kind p n perm pstart pend dense
-                                             gstart gend okeys desc-p num-lo num-hi
-                                             ekind fkind skind soff eoff
-                                             (and order-items t) fexcl
-                                             argvecs filtvec offvec ecv))))))))))
+                (cond
+                  ((eq kind :row-number)
+                   (do ((p 0 (1+ p)))
+                       ((>= p n))
+                     (setf (aref out (aref perm p)) (1+ p))))
+                  (whole-part-agg-p
+                   (let ((val (window-aggregate-over-frame
+                               node perm 0 (1- n) 0 0 (1- n) nil argvecs filtvec)))
+                     (do ((p 0 (1+ p)))
+                         ((>= p n))
+                       (setf (aref out (aref perm p)) val))))
+                  ((or running-rows-agg-p running-range-agg-p)
+                   (window-running-agg-partition
+                    node agg-name (func-expr-star node) perm pstart pend
+                    running-range-agg-p argvecs filtvec out))
+                  (t
+                   (do ((p 0 (1+ p)))
+                       ((>= p n))
+                     (setf (aref out (aref perm p))
+                           (window-value-at node kind p n perm pstart pend dense
+                                            gstart gend okeys desc-p num-lo num-hi
+                                            ekind fkind skind soff eoff
+                                            (and order-items t) fexcl
+                                            argvecs filtvec offvec ecv)))))))))))
     out))
 
-(defun compute-window-columns (nodes row-ecs db params)
+(defun compute-window-columns (nodes row-ecs db params &optional groups)
   "Evaluate every window call in NODES over ROW-ECS.
 Returns a list of (NODE . VALS-VECTOR) pairs (zero per-row hash-table allocations);
 NIL when NODES is empty."
@@ -933,7 +1207,7 @@ NIL when NODES is empty."
     (let ((ecv (coerce row-ecs 'vector))
           (cols nil))
       (dolist (node nodes (nreverse cols))
-        (push (cons node (compute-one-window node ecv db params)) cols)))))
+        (push (cons node (compute-one-window node ecv db params groups)) cols)))))
 
 (defun provisional-project-values (proj ec ncols)
   "Projection values used only to resolve select aliases inside HAVING.  A
@@ -961,28 +1235,44 @@ contributes NULL instead of raising a spurious misuse error."
                          :agg (ectx-agg ec))
               recs)))))
 
-(defun project-records-with-windows (ecs win-cols proj ncols)
+(defun project-records-with-windows (ecs win-cols proj ncols &optional cproj)
   "Project ECS using precomputed WIN-COLS ((NODE . VALS-VEC) ...) while
-reusing a single EQ hash table across all rows instead of allocating one per row."
+reusing a single EQ hash table across all rows instead of allocating one per row.
+When CPROJ (a vector of compiled projection expressions) is supplied, evaluates
+from CPROJ instead of raw PROJ AST nodes."
   (if (null win-cols)
       (project-records ecs proj ncols)
       (let ((win-ht (make-hash-table :test 'eq))
             (recs nil)
             (ri 0))
-        (dolist (ec ecs (nreverse recs))
-          (dolist (pair win-cols)
-            (setf (gethash (car pair) win-ht) (aref (cdr pair) ri)))
-          (setf (ectx-win ec) win-ht)
-          (let ((vals (make-array ncols))
-                (i 0))
-            (dolist (p proj)
-              (setf (aref vals i) (eval-expr (car p) ec))
-              (incf i))
-            (push (make-orow :values vals :base-frame (ectx-frame ec)
-                             :agg (ectx-agg ec))
-                  recs))
-          (setf (ectx-win ec) nil)
-          (incf ri)))))
+        (if cproj
+            (dolist (ec ecs (nreverse recs))
+              (dolist (pair win-cols)
+                (setf (gethash (car pair) win-ht) (aref (cdr pair) ri)))
+              (setf (ectx-win ec) win-ht)
+              (let ((vals (make-array ncols)))
+                (do ((i 0 (1+ i)))
+                    ((>= i ncols))
+                  (setf (aref vals i) (eval-expr (aref cproj i) ec)))
+                (push (make-orow :values vals :base-frame (ectx-frame ec)
+                                 :agg (ectx-agg ec))
+                      recs))
+              (setf (ectx-win ec) nil)
+              (incf ri))
+            (dolist (ec ecs (nreverse recs))
+              (dolist (pair win-cols)
+                (setf (gethash (car pair) win-ht) (aref (cdr pair) ri)))
+              (setf (ectx-win ec) win-ht)
+              (let ((vals (make-array ncols))
+                    (i 0))
+                (dolist (p proj)
+                  (setf (aref vals i) (eval-expr (car p) ec))
+                  (incf i))
+                (push (make-orow :values vals :base-frame (ectx-frame ec)
+                                 :agg (ectx-agg ec))
+                      recs))
+              (setf (ectx-win ec) nil)
+              (incf ri))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Bounded Top-K per-partition ROW_NUMBER() pushdown
