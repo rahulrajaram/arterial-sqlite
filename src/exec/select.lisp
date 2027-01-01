@@ -100,13 +100,77 @@ every row must carry the same number of terms."
         (push vals rows)))
     (values (list-to-vec (values-column-names ncols)) (nreverse rows))))
 
+(defun %setop-op-name (op)
+  "Human-readable SQL name for set operation keyword OP."
+  (case op
+    (:intersect-all "INTERSECT ALL")
+    (:except-all "EXCEPT ALL")
+    (t (setop-name op))))
+
+(defun %setop-count-rows (rows)
+  "Return a hash table mapping row-value-key (NULLs equal) to multiplicity in ROWS."
+  (let ((counts (make-hash-table :test 'equal)))
+    (dolist (r rows counts)
+      (incf (gethash (row-value-key r) counts 0)))))
+
+(defun %setop-combine-bag (op lrows rrows)
+  "Combine left and right row lists under OP, adding exact bag/multiset semantics
+with NULLs-equal for :INTERSECT-ALL (min(cL, cR)) and :EXCEPT-ALL (max(0, cL - cR))."
+  (cond
+    ((eq op :intersect-all)
+     (let ((rcounts (%setop-count-rows rrows))
+           (acc nil))
+       (dolist (r lrows (nreverse acc))
+         (let* ((k (row-value-key r))
+                (rem (gethash k rcounts 0)))
+           (when (> rem 0)
+             (setf (gethash k rcounts) (1- rem))
+             (push r acc))))))
+    ((eq op :except-all)
+     (let ((rcounts (%setop-count-rows rrows))
+           (acc nil))
+       (dolist (r lrows (nreverse acc))
+         (let* ((k (row-value-key r))
+                (rem (gethash k rcounts 0)))
+           (if (> rem 0)
+               (setf (gethash k rcounts) (1- rem))
+               (push r acc))))))
+    (t (setop-combine op lrows rrows))))
+
+(defun %exec-setop-select (stmt db params outer-ectx)
+  "Execute a compound SELECT including INTERSECT ALL and EXCEPT ALL bag semantics."
+  (let ((op (stmt-setop-op stmt)))
+    (if (not (or (eq op :intersect-all) (eq op :except-all)))
+        (exec-setop stmt db params outer-ectx)
+        (let ((outers (if outer-ectx
+                          (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
+                          nil)))
+          (multiple-value-bind (lcols lrows)
+              (exec-select (stmt-setop-left stmt) db params outer-ectx)
+            (multiple-value-bind (rcols rrows)
+                (exec-select (stmt-setop-right stmt) db params outer-ectx)
+              (unless (= (length lcols) (length rcols))
+                (error 'sql-runtime-error :code "42601"
+                       :message (format nil "SELECTs to the left and right of ~A do not have the same number of result columns"
+                                        (%setop-op-name op))))
+              (let ((rows (%setop-combine-bag op lrows rrows))
+                    (outnames (coerce lcols 'vector)))
+                (when (stmt-setop-order-by stmt)
+                  (setq rows (sort-value-rows rows outnames (stmt-setop-order-by stmt)
+                                              db params outers)))
+                (setq rows (apply-limit-offset rows
+                                               (stmt-setop-limit stmt)
+                                               (stmt-setop-offset stmt)
+                                               db params outers))
+                (values outnames rows))))))))
+
 (defun exec-select (stmt db params outer-ectx)
   "Execute a SELECT query, simple, compound (set operations) or WITH, or a
 standalone VALUES query.  Returns (values COLUMN-NAMES ROWS)."
   (cond
     ((stmt-values-p stmt) (exec-values stmt db params outer-ectx))
     ((stmt-with-p stmt) (exec-with stmt db params outer-ectx))
-    ((stmt-setop-p stmt) (exec-setop stmt db params outer-ectx))
+    ((stmt-setop-p stmt) (%exec-setop-select stmt db params outer-ectx))
     (t (exec-select-simple stmt db params outer-ectx))))
 
 ;;;; --- WITH RECURSIVE -------------------------------------------------------
@@ -534,6 +598,25 @@ references inside WITH RECURSIVE resolve cleanly."
         (nreverse ordered))
       ctes))
 
+(defun exec-dml-with-ctes (stmt db params)
+  "Execute a data-modifying CTE body (INSERT / UPDATE / DELETE, with optional
+RETURNING) and return (values COLUMN-NAMES ROWS) as vectors suitable for
+binding into *CTE-ENV*.  When the DML has no RETURNING clause, executes it for
+its side effects and returns empty (values #() nil)."
+  (let ((res (cond
+               ((stmt-insert-p stmt) (exec-insert db stmt params))
+               ((stmt-update-p stmt) (exec-update db stmt params))
+               ((stmt-delete-p stmt) (exec-delete db stmt params))
+               (t (error 'sql-unsupported-error
+                         :message (format nil "unsupported data-modifying CTE statement: ~S"
+                                          (type-of stmt)))))))
+    (if (exec-result-p res)
+        (let ((cols (exec-result-columns res))
+              (rows (exec-result-rows res)))
+          (values (if (vectorp cols) cols (coerce cols 'vector))
+                  (mapcar (lambda (r) (if (vectorp r) r (coerce r 'vector))) rows)))
+        (values (vector) nil))))
+
 (defun exec-cte-def (def db params env &optional row-limit)
   "Evaluate one CTE definition DEF.  A CTE of a WITH RECURSIVE clause whose
 body is an anchor UNION [ALL] recursive-term chain is evaluated as a fixpoint:
@@ -549,6 +632,9 @@ Returns (values COLUMN-NAMES ROWS)."
          (ops (second split))
          (last-arm (and arms (car (last arms)))))
     (cond
+      ;; data-modifying CTE body (INSERT/UPDATE/DELETE [RETURNING])
+      ((or (stmt-insert-p body) (stmt-update-p body) (stmt-delete-p body))
+       (let ((*cte-env* env)) (exec-dml-with-ctes body db params)))
       ;; no compound body, or the final arm never reads the CTE name: evaluate
       ;; the whole body as a plain query with the CTE name unbound, so a
       ;; self-reference falls through to a base table of that name or errors
@@ -581,7 +667,7 @@ Returns (values COLUMN-NAMES ROWS)."
                      (unless (= (length c) (length cols))
                        (error 'sql-runtime-error :code "42601"
                               :message "SELECTs to the left and right of UNION do not have the same number of result columns"))
-                     (setq anchor (setop-combine (nth (1- idx) ops) anchor rs))))))
+                     (setq anchor (%setop-combine-bag (nth (1- idx) ops) anchor rs))))))
            (incf idx))
          ;; the CTE's declared column names (if any) are what a self-reference
          ;; sees: install them before the recursive term ever runs
@@ -7184,7 +7270,100 @@ Returns the number of emitted rows; stops once REMAINING-CAP rows are emitted."
             (incf emitted)))))
     emitted))
 
-(defun %pg-compile-row-to-json-proj (expr groups db)
+(defun %pg-find-from-node-by-alias (from alias)
+  "Locate the FROM AST node whose effective alias matches ALIAS, or NIL."
+  (cond
+    ((null from) nil)
+    ((join-ref-p from)
+     (or (%pg-find-from-node-by-alias (join-ref-left from) alias)
+         (%pg-find-from-node-by-alias (join-ref-right from) alias)))
+    ((subquery-ref-p from)
+     (when (and (subquery-ref-alias from)
+                (string-equal (subquery-ref-alias from) alias))
+       from))
+    ((table-ref-p from)
+     (let ((eff (or (table-ref-alias from) (table-ref-name from))))
+       (when (and eff (string-equal eff alias))
+         from)))
+    (t nil)))
+
+(defun %pg-ast-expr-timestamp-p (expr from db)
+  "True when SELECT-list AST expression EXPR in a query with FROM/DB is provably
+a PostgreSQL TIMESTAMP or TIMESTAMPTZ."
+  (cond
+    ((null expr) nil)
+    ((cast-expr-p expr)
+     (and (fboundp '%pg-timestamp-type-name-p)
+          (%pg-timestamp-type-name-p (cast-expr-type expr))))
+    ((func-expr-p expr)
+     (let ((fn (string-downcase (func-expr-name expr))))
+       (cond
+         ((member fn '("now" "current_timestamp" "clock_timestamp"
+                       "statement_timestamp" "transaction_timestamp")
+                  :test #'string=)
+          t)
+         ((member fn '("coalesce" "nullif" "ifnull") :test #'string=)
+          (some (lambda (a) (%pg-ast-expr-timestamp-p a from db))
+                (func-expr-args expr)))
+         (t nil))))
+    ((col-expr-p expr)
+     (let ((tbl-alias (col-expr-table expr))
+           (cname (col-expr-name expr)))
+       (if tbl-alias
+           (%pg-from-col-timestamp-p (%pg-find-from-node-by-alias from tbl-alias)
+                                     cname db)
+           (%pg-from-col-timestamp-p from cname db))))
+    (t nil)))
+
+(defun %pg-from-col-timestamp-p (from cname db)
+  "True when output column CNAME from FROM subtree is provably a PostgreSQL
+TIMESTAMP or TIMESTAMPTZ."
+  (cond
+    ((or (null from) (null cname)) nil)
+    ((join-ref-p from)
+     (or (%pg-from-col-timestamp-p (join-ref-left from) cname db)
+         (%pg-from-col-timestamp-p (join-ref-right from) cname db)))
+    ((table-ref-p from)
+     (let* ((schema (asql.sql::table-ref-schema from))
+            (tname (table-ref-name from))
+            (tbl (when (and db (db-schema-visible-p db schema))
+                   (find-table db (db-qual-name schema tname)))))
+       (when (and tbl (fboundp '%pg-timestamp-type-name-p))
+         (let ((ci (find cname (asql-table-columns tbl)
+                         :key #'colinfo-name :test #'string-equal)))
+           (and ci (%pg-timestamp-type-name-p (colinfo-type ci)))))))
+    ((subquery-ref-p from)
+     (multiple-value-bind (subq col-aliases wrapped-p)
+         (%pg-unwrap-col-alias-subquery (subquery-ref-query from))
+       (let ((target-name cname))
+         ;; Map alias back to underlying subquery column position when wrapped.
+         (when (and wrapped-p col-aliases (stmt-select-p subq))
+           (let ((pos (position cname col-aliases :test #'string-equal)))
+             (when (and pos (< pos (length (stmt-select-columns subq))))
+               (let ((it (nth pos (stmt-select-columns subq))))
+                 (return-from %pg-from-col-timestamp-p
+                   (%pg-ast-expr-timestamp-p (select-item-expr it)
+                                             (stmt-select-from subq) db))))))
+         (when (stmt-select-p subq)
+           (dolist (it (stmt-select-columns subq) nil)
+             (let ((ex (select-item-expr it))
+                   (al (select-item-alias it)))
+               (cond
+                 ((and al (string-equal al target-name))
+                  (return (%pg-ast-expr-timestamp-p ex (stmt-select-from subq) db)))
+                 ((and (null al) (col-expr-p ex)
+                       (string-equal (col-expr-name ex) target-name))
+                  (return (%pg-ast-expr-timestamp-p ex (stmt-select-from subq) db)))
+                 ((star-expr-p ex)
+                  (let* ((st (star-expr-table ex))
+                         (src (if st
+                                  (%pg-find-from-node-by-alias (stmt-select-from subq) st)
+                                  (stmt-select-from subq))))
+                    (when (%pg-from-col-timestamp-p src target-name db)
+                      (return t)))))))))))
+    (t nil)))
+
+(defun %pg-compile-row-to-json-proj (expr groups db &optional from)
   "When EXPR is `row_to_json(alias [, pretty])' where ALIAS is a table/subquery
 alias in GROUPS (not a column name), return a closure (lambda (ec) ...) that
 renders that group's row as a compact JSON object.  Otherwise return NIL."
@@ -7206,12 +7385,14 @@ renders that group's row as a compact JSON object.  Otherwise return NIL."
             (let* ((cnames (cdr grp))
                    (ncols (length cnames))
                    (col-specs (make-array ncols))
+                   (from-node (when from (%pg-find-from-node-by-alias from alias)))
                    (pretty-expr (when (= nargs 2) (compile-query-expr (second args) groups db))))
               (dotimes (i ncols)
                 (let* ((cn (aref cnames i))
                        (ce (make-col-expr :table (car grp) :name cn))
-                       (cce (compile-query-expr ce groups db)))
-                  (setf (aref col-specs i) (cons cn cce))))
+                       (cce (compile-query-expr ce groups db))
+                       (ts-p (when from-node (%pg-from-col-timestamp-p from-node cn db))))
+                  (setf (aref col-specs i) (list cn cce ts-p))))
               (lambda (ec)
                 (let ((pretty-val (when pretty-expr (eval-expr pretty-expr ec))))
                   (if (and pretty-expr (sql-null-p pretty-val))
@@ -7220,13 +7401,15 @@ renders that group's row as a compact JSON object.  Otherwise return NIL."
                             (pairs nil))
                         (dotimes (i ncols)
                           (let* ((spec (aref col-specs i))
-                                 (cn (car spec))
-                                 (cce (cdr spec))
+                                 (cn (first spec))
+                                 (cce (second spec))
+                                 (ts-p (third spec))
                                  (val (eval-expr cce ec))
                                  (jn (cond
                                        ((sql-null-p val) (make-jnode :kind :null))
-                                       ((and (fboundp '%pg-timestamp-ast-p)
-                                             (%pg-timestamp-ast-p cce ec))
+                                       ((or ts-p
+                                            (and (fboundp '%pg-timestamp-ast-p)
+                                                 (%pg-timestamp-ast-p cce ec)))
                                         (make-jnode :kind :string
                                                     :val (%pg-format-timestamp-iso (sql-to-text val))))
                                        (t (%pg-json-sql->jnode val)))))
@@ -7373,7 +7556,8 @@ Returns (values COLUMN-NAMES ROWS)."
                       (let ((pidx 0))
                         (dolist (p proj)
                           (setf (aref cproj pidx)
-                                (or (%pg-compile-row-to-json-proj (car p) groups db)
+                                (or (%pg-compile-row-to-json-proj (car p) groups db
+                                                                  (stmt-select-from stmt))
                                     (compile-query-expr (car p) groups db)))
                           (incf pidx))))
                   (when (and (postgres-dialect-p) (null outer-ectx) (null rows))
