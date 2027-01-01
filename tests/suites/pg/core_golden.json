@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "pg_version": "PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+  "input_sha256": "f68e3bdc3a100d012f26922366ff36fe8b88f580989011c9e53e5c565f9c0918",
+  "steps": [
+    {
+      "sql": "CREATE TABLE t_core (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "INSERT INTO t_core (id, name, score) VALUES (1, 'alpha', 10), (2, 'beta', NULL), (3, 'gamma', 30)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 3"
+    },
+    {
+      "sql": "SELECT id, name, score FROM t_core ORDER BY id",
+      "columns": [
+        "id",
+        "name",
+        "score"
+      ],
+      "rows": [
+        [
+          "1",
+          "alpha",
+          "10"
+        ],
+        [
+          "2",
+          "beta",
+          null
+        ],
+        [
+          "3",
+          "gamma",
+          "30"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 3"
+    },
+    {
+      "sql": "SELECT id, name FROM t_core WHERE score IS NULL",
+      "columns": [
+        "id",
+        "name"
+      ],
+      "rows": [
+        [
+          "2",
+          "beta"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT CAST('42' AS INTEGER) AS n, CAST(123 AS TEXT) AS s, NULL AS empty",
+      "columns": [
+        "n",
+        "s",
+        "empty"
+      ],
+      "rows": [
+        [
+          "42",
+          "123",
+          null
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT 1 / 0",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "22012",
+      "tx_status": "I",
+      "error_message": "division by zero"
+    },
+    {
+      "sql": "SELECT * FROM no_such_table_oracle",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "42P01",
+      "tx_status": "I",
+      "error_message": "relation \"no_such_table_oracle\" does not exist"
+    },
+    {
+      "sql": "BEGIN",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "T",
+      "command_tag": "BEGIN"
+    },
+    {
+      "sql": "INSERT INTO t_core (id, name, score) VALUES (4, 'delta', 40)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "T",
+      "command_tag": "INSERT 0 1"
+    },
+    {
+      "sql": "SELECT 1 / 0",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "22012",
+      "tx_status": "E",
+      "error_message": "division by zero"
+    },
+    {
+      "sql": "SELECT 1",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "25P02",
+      "tx_status": "E",
+      "error_message": "current transaction is aborted, commands ignored until end of transaction block"
+    },
+    {
+      "sql": "ROLLBACK",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "ROLLBACK"
+    },
+    {
+      "sql": "SELECT COUNT(*) AS cnt FROM t_core",
+      "columns": [
+        "cnt"
+      ],
+      "rows": [
+        [
+          "3"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    }
+  ]
+}
