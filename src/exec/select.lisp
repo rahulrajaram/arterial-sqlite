@@ -2040,13 +2040,14 @@ Falls back to SORT-RECORDS otherwise."
       ((eq kind :avg)
        (if (= cnt 0)
            +sql-null+
-           (/ (if (and (fused-agg-slot-dec-ok st)
-                       (fused-agg-slot-approx st)
-                       (fused-agg-slot-dec-init st))
-                  (%pg-dec-to-float-fast (fused-agg-slot-dec-m st)
-                                         (fused-agg-slot-dec-s st))
-                  (sql-to-float (fused-agg-slot-total st)))
-              (float cnt 1.0d0))))
+           (pg-maybe-int
+            (/ (if (and (fused-agg-slot-dec-ok st)
+                        (fused-agg-slot-approx st)
+                        (fused-agg-slot-dec-init st))
+                   (%pg-dec-to-float-fast (fused-agg-slot-dec-m st)
+                                          (fused-agg-slot-dec-s st))
+                   (sql-to-float (fused-agg-slot-total st)))
+               (float cnt 1.0d0)))))
       (t
        (when (and (fused-agg-slot-overflow st) (not (fused-agg-slot-approx st)))
          (error 'sql-runtime-error :code "22003" :message "integer overflow"))
@@ -2515,6 +2516,14 @@ Returns (values COLUMN-NAMES ROWS)."
                                    (bframe (row->frame groups (gbucket-rep b)))
                                    (ec (make-ectx :frame bframe :outers outers :db db :params params
                                                   :agg amap)))
+                              ;; Normalize exact-integer float results from avg() in PG mode.
+                              (when pg-p
+                                (dolist (sp agg-specs)
+                                  (when (string= (agg-spec-name sp) "avg")
+                                    (let* ((nd (agg-spec-node sp))
+                                           (v (gethash nd amap)))
+                                      (when (floatp v)
+                                        (setf (gethash nd amap) (pg-maybe-int v)))))))
                               (when (if having-aliases
                                         (let* ((vals (provisional-project-values proj ec ncols))
                                                (alias-frame (make-rowframe

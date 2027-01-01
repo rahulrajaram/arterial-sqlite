@@ -53,6 +53,11 @@
     "stddev_pop" "stddev_samp" "stddev"
     "any_value"
     "bit_and" "bit_or" "bit_xor"
+    "mode"
+    "regr_count" "regr_sxx" "regr_syy" "regr_sxy"
+    "regr_avgx" "regr_avgy"
+    "regr_r2" "regr_slope" "regr_intercept"
+    "covar_pop" "covar_samp" "corr"
     "median" "percentile" "percentile_cont" "percentile_disc"))
 
 (defun aggregate-name-p (name)
