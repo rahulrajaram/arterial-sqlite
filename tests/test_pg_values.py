@@ -74,10 +74,11 @@ class TestPgStrictValues(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.strip(), "\\N\t\\N\t\\N")
 
-        # Default (unset ASQL_DIALECT) must match SQLite.
+        # Default (unset ASQL_DIALECT) now uses PostgreSQL semantics (S13 / A1).
         res_default = run_sql("SELECT 1/0, 1.0/0.0, 1%0;", dialect=None)
-        self.assertEqual(res_default.returncode, 0, res_default.stderr)
-        self.assertEqual(res_default.stdout.strip(), "\\N\t\\N\t\\N")
+        self.assertNotEqual(res_default.returncode, 0, f"expected error for default dialect, got stdout={res_default.stdout!r}")
+        self.assertIn("22012", res_default.stderr, res_default.stderr)
+        self.assertIn("division by zero", res_default.stderr.lower(), res_default.stderr)
 
     def test_pg_like_is_case_sensitive(self) -> None:
         res = run_sql(

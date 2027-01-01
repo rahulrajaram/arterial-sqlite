@@ -442,7 +442,7 @@ A corrupt log signals ASQL.UTIL:WAL-CORRUPT-ERROR, which MAIN maps to exit 2."
                               (progn
                                 (format *error-output* "ERROR: unknown ASQL_DIALECT ~S (expected sqlite or pg)~%" dialect-env)
                                 (exit-process 2)))
-                          :sqlite))
+                          :postgres))
              (*sql-dialect* dialect)
              (mode (or (get-env "ASQL_MODE") "eval")))
         (cond
