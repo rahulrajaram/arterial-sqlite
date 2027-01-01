@@ -580,6 +580,29 @@ Falls back to CL REM if either operand is non-finite or unparseable."
                         "-Infinity"))))))
       (t "NaN"))))
 
+(defun sql-float-arith (op x y)
+  "Perform floating-point OP (:add :sub :mul :div) on double-floats X and Y.
+In PG mode, map floating-point overflow / non-finite results to SQLSTATE 22003."
+  (if (postgres-dialect-p)
+      (handler-case
+          (let ((res (case op
+                       (:add (+ x y))
+                       (:sub (- x y))
+                       (:mul (* x y))
+                       (:div (/ x y)))))
+            (when (or (/= res res) (/= (- res res) 0.0d0))
+              (error 'sql-runtime-error :code "22003"
+                     :message "value out of range: overflow"))
+            res)
+        (floating-point-overflow ()
+          (error 'sql-runtime-error :code "22003"
+                 :message "value out of range: overflow")))
+      (case op
+        (:add (+ x y))
+        (:sub (- x y))
+        (:mul (* x y))
+        (:div (/ x y)))))
+
 (defun sql-arith (op a b)
   (if (or (sql-null-p a) (sql-null-p b))
       +sql-null+
@@ -592,15 +615,15 @@ Falls back to CL REM if either operand is non-finite or unparseable."
               ((eq op :add)
                (if (and (integerp x) (integerp y))
                    (sql-int64-result (+ x y))
-                   (+ (sql-to-float x) (sql-to-float y))))
+                   (sql-float-arith :add (sql-to-float x) (sql-to-float y))))
               ((eq op :sub)
                (if (and (integerp x) (integerp y))
                    (sql-int64-result (- x y))
-                   (- (sql-to-float x) (sql-to-float y))))
+                   (sql-float-arith :sub (sql-to-float x) (sql-to-float y))))
               ((eq op :mul)
                (if (and (integerp x) (integerp y))
                    (sql-int64-result (* x y))
-                   (* (sql-to-float x) (sql-to-float y))))
+                   (sql-float-arith :mul (sql-to-float x) (sql-to-float y))))
               ((eq op :div)
                (if (and (integerp x) (integerp y))
                    (if (zerop y)
@@ -613,7 +636,7 @@ Falls back to CL REM if either operand is non-finite or unparseable."
                          (if (postgres-dialect-p)
                              (error 'sql-runtime-error :code "22012" :message "division by zero")
                              +sql-null+)
-                         (/ (sql-to-float x) fy)))))
+                         (sql-float-arith :div (sql-to-float x) fy)))))
               ((eq op :mod)
                (if (and (integerp x) (integerp y))
                    (if (zerop y)
@@ -819,15 +842,67 @@ ESC is NIL or a character."
                :message (format nil "value \"~A\" is out of range for type bigint" s)))
       val)))
 
-(defun pg-parse-float (s)
-  "Strict PostgreSQL float/numeric parser. Accepts NaN, [+-]Inf, [+-]Infinity; raises sql-runtime-error 22P02 on invalid syntax."
+(defun pg-float-text-nonzero-p (s)
+  "Return T when validated numeric string S has a nonzero mantissa digit."
+  (let ((n (length s))
+        (i 0))
+    (do () ((>= i n) nil)
+      (let ((c (char s i)))
+        (cond ((or (char= c #\e) (char= c #\E)) (return nil))
+              ((and (char>= c #\1) (char<= c #\9)) (return t)))
+        (incf i)))))
+
+(defun pg-coerce-float4 (v &optional raw-label)
+  "Round finite float/number V to IEEE-754 binary32 precision (stored as double-float).
+Raises SQLSTATE 22003 on float4 overflow or non-zero underflow to zero."
+  (when (pg-special-float-kind v)
+    (return-from pg-coerce-float4 v))
+  (let ((d (if (floatp v) v (float v 1.0d0)))
+        (label (or raw-label v)))
+    (when (= d 0.0d0)
+      (return-from pg-coerce-float4 d))
+    (handler-case
+        (let* ((f (float d 1.0f0))
+               (back (float f 1.0d0)))
+          (when (or (/= back back) (/= (- back back) 0.0d0) (= back 0.0d0))
+            (error 'sql-runtime-error :code "22003"
+                   :message (format nil "\"~A\" is out of range for type real" label)))
+          back)
+      (error ()
+        (error 'sql-runtime-error :code "22003"
+               :message (format nil "\"~A\" is out of range for type real" label))))))
+
+(defun pg-int-type-name (ty)
+  "Canonical PostgreSQL error type name for integer type string TY."
+  (cond ((member ty '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=) "smallint")
+        ((member ty '("INT4" "INT" "INTEGER" "SERIAL") :test #'string=) "integer")
+        (t "bigint")))
+
+(defun pg-int-cast-result (n ty)
+  "Validate integer N against the PostgreSQL range for integer type TY.
+Raises SQLSTATE 22003 with the matching PG type name on overflow."
+  (cond ((member ty '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=)
+         (if (and (>= n -32768) (<= n 32767))
+             n
+             (error 'sql-runtime-error :code "22003"
+                    :message "smallint out of range")))
+        ((member ty '("INT4" "INT" "INTEGER" "SERIAL") :test #'string=)
+         (if (and (>= n -2147483648) (<= n 2147483647))
+             n
+             (error 'sql-runtime-error :code "22003"
+                    :message "integer out of range")))
+        (t (sql-int64-result n))))
+
+(defun pg-parse-float (s &optional (type-name "double precision"))
+  "Strict PostgreSQL float/numeric parser. Accepts NaN, [+-]Inf, [+-]Infinity.
+Raises sql-runtime-error 22P02 on invalid syntax and 22003 on overflow/underflow."
   (let* ((trimmed (pg-trim-ws s))
          (n (length trimmed))
          (i 0)
          (digits 0))
     (when (= n 0)
       (error 'sql-runtime-error :code "22P02"
-             :message (format nil "invalid input syntax for type double precision: \"~A\"" s)))
+             :message (format nil "invalid input syntax for type ~A: \"~A\"" type-name s)))
     (let ((low (string-downcase trimmed)))
       (cond ((or (string= low "nan") (string= low "+nan") (string= low "-nan"))
              (return-from pg-parse-float "NaN"))
@@ -848,7 +923,7 @@ ESC is NIL or a character."
         (incf digits)))
     (when (= digits 0)
       (error 'sql-runtime-error :code "22P02"
-             :message (format nil "invalid input syntax for type double precision: \"~A\"" s)))
+             :message (format nil "invalid input syntax for type ~A: \"~A\"" type-name s)))
     (when (and (< i n) (let ((c (char trimmed i))) (or (char= c #\e) (char= c #\E))))
       (incf i)
       (when (and (< i n) (or (char= (char trimmed i) #\+) (char= (char trimmed i) #\-)))
@@ -859,15 +934,22 @@ ESC is NIL or a character."
           (incf edigits))
         (when (= edigits 0)
           (error 'sql-runtime-error :code "22P02"
-                 :message (format nil "invalid input syntax for type double precision: \"~A\"" s)))))
+                 :message (format nil "invalid input syntax for type ~A: \"~A\"" type-name s)))))
     (when (/= i n)
       (error 'sql-runtime-error :code "22P02"
-             :message (format nil "invalid input syntax for type double precision: \"~A\"" s)))
+             :message (format nil "invalid input syntax for type ~A: \"~A\"" type-name s)))
     (let ((*read-default-float-format* 'double-float))
-      (handler-case (float (read-from-string trimmed) 1.0d0)
+      (handler-case
+          (let ((val (float (read-from-string trimmed) 1.0d0)))
+            (when (or (/= val val)
+                      (/= (- val val) 0.0d0)
+                      (and (= val 0.0d0) (pg-float-text-nonzero-p trimmed)))
+              (error 'sql-runtime-error :code "22003"
+                     :message (format nil "\"~A\" is out of range for type ~A" s type-name)))
+            val)
         (error ()
-          (error 'sql-runtime-error :code "22P02"
-                 :message (format nil "invalid input syntax for type double precision: \"~A\"" s)))))))
+          (error 'sql-runtime-error :code "22003"
+                 :message (format nil "\"~A\" is out of range for type ~A" s type-name)))))))
 
 (defun pg-parse-boolean (s)
   "Strict PostgreSQL boolean parser. Returns 1 or 0, or raises sql-runtime-error 22P02."
@@ -951,25 +1033,33 @@ ESC is NIL or a character."
     (cond ((member ty '("INTEGER" "INT" "INT2" "INT4" "INT8"
                         "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
                    :test #'string=)
-           (cond ((integerp v) (sql-int64-result v))
+           (cond ((integerp v) (pg-int-cast-result v ty))
                  ((floatp v)
-                  (when (or (>= v 9223372036854775808.0d0)
+                  (when (or (/= v v)
+                            (/= (- v v) 0.0d0)
+                            (>= v 9223372036854775808.0d0)
                             (< v -9223372036854775808.0d0))
                     (error 'sql-runtime-error :code "22003"
-                           :message "bigint out of range"))
-                  (sql-int64-result
-                   (if (>= v 0.0d0)
-                       (truncate (+ v 0.5d0))
-                       (- (truncate (+ (- v) 0.5d0))))))
+                           :message (format nil "~A out of range" (pg-int-type-name ty))))
+                  ;; PostgreSQL uses IEEE round-to-nearest-even (CL ROUND).
+                  (pg-int-cast-result (round v) ty))
                  ((pg-special-float-kind v)
                   (error 'sql-runtime-error :code "22003"
-                         :message "bigint out of range"))
-                 ((stringp v) (pg-parse-integer v))
-                 ((sql-blob-p v) (pg-parse-integer (utf8-to-string v)))
+                         :message (format nil "~A out of range" (pg-int-type-name ty))))
+                 ((stringp v) (pg-int-cast-result (pg-parse-integer v) ty))
+                 ((sql-blob-p v) (pg-int-cast-result (pg-parse-integer (utf8-to-string v)) ty))
                  (t (error 'sql-runtime-error :code "22P02"
                            :message (format nil "invalid input syntax for type ~A: \"~A\"" ty v)))))
-          ((member ty '("REAL" "FLOAT" "FLOAT4" "FLOAT8"
-                        "DOUBLE PRECISION" "NUMERIC" "DECIMAL")
+          ((member ty '("REAL" "FLOAT4") :test #'string=)
+           (cond ((floatp v) (pg-coerce-float4 v))
+                 ((integerp v) (pg-coerce-float4 (float v 1.0d0) v))
+                 ((stringp v) (pg-coerce-float4 (pg-parse-float v "real") v))
+                 ((sql-blob-p v)
+                  (let ((s (utf8-to-string v)))
+                    (pg-coerce-float4 (pg-parse-float s "real") s)))
+                 (t (error 'sql-runtime-error :code "22P02"
+                           :message (format nil "invalid input syntax for type real: \"~A\"" v)))))
+          ((member ty '("FLOAT" "FLOAT8" "DOUBLE PRECISION" "NUMERIC" "DECIMAL")
                    :test #'string=)
            (cond ((floatp v) v)
                  ((integerp v) (float v 1.0d0))
