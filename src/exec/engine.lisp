@@ -4524,58 +4524,117 @@ on duplicate PK so EXEC-STATEMENT-1 resets LAST_CHANGES and signals 23505)."
     "regr_r2" "regr_slope" "regr_intercept"
     "covar_pop" "covar_samp" "corr"))
 
-(defun %pg-top-level-float-agg-mask (stmt ncols)
+(defun %pg-collect-base-tables (from db cte-names)
+  "Collect (ALIAS . TABLE) pairs for base tables reachable in FROM, skipping
+CTEs, views, subqueries, and catalog virtual tables."
+  (cond
+    ((null from) nil)
+    ((table-ref-p from)
+     (let* ((name (table-ref-name from))
+            (schema (asql.sql::table-ref-schema from))
+            (alias (or (table-ref-alias from) name)))
+       (when (and (not (and (pg-real-schema-name-p schema)
+                            (member name cte-names :test #'string=)))
+                  (fboundp 'relation-resolve))
+         (multiple-value-bind (kind obj) (relation-resolve db schema name)
+           (when (eq kind :table)
+             (list (cons alias obj)))))))
+    ((join-ref-p from)
+     (nconc (%pg-collect-base-tables (join-ref-left from) db cte-names)
+            (%pg-collect-base-tables (join-ref-right from) db cte-names)))
+    (t nil)))
+
+(defun %pg-sum-float-arg-p (e base-tables)
+  "True when E is a SUM(...) call whose argument is provably a floating-point
+type (not NUMERIC/DECIMAL or INTEGER), based on explicit float CAST or base
+table column declaration."
+  (let ((args (func-expr-args e)))
+    (when (and (consp args) (null (cdr args)))
+      (let ((arg (first args)))
+        (cond
+          ((cast-expr-p arg)
+           (eq (sql-type-affinity (cast-expr-type arg)) :real))
+          ((and (col-expr-p arg) base-tables)
+           (let ((ctbl (col-expr-table arg))
+                 (cname (col-expr-name arg))
+                 (found-type nil)
+                 (count 0))
+             (dolist (entry base-tables)
+               (when (or (null ctbl) (string= (car entry) ctbl))
+                 (let ((tcols (asql-table-columns (cdr entry))))
+                   (dotimes (i (length tcols))
+                     (let ((ci (aref tcols i)))
+                       (when (string= (colinfo-name ci) cname)
+                         (incf count)
+                         (when (= count 1)
+                           (setq found-type (colinfo-type ci)))
+                         (return)))))))
+             (and (= count 1)
+                  found-type
+                  (eq (sql-type-affinity found-type) :real))))
+          (t nil))))))
+
+(defun %pg-top-level-float-agg-mask (stmt ncols &optional db)
   "Return a boolean vector marking columns whose SELECT item is a direct
-un-windowed PG float-returning aggregate, or NIL if none apply.
+un-windowed PG float-returning aggregate (or SUM of a declared float column or
+float CAST), or NIL if none apply.
 Unwraps WITH and set-operation (leftmost arm) wrappers, and maps unambiguous
 prefix/suffix items around wildcard SELECT items."
   (when (postgres-dialect-p)
-    (loop while (or (stmt-with-p stmt) (stmt-setop-p stmt)) do
-      (setq stmt (if (stmt-with-p stmt)
-                     (stmt-with-query stmt)
-                     (stmt-setop-left stmt))))
-    (when (stmt-select-p stmt)
-      (let* ((items (stmt-select-columns stmt))
-             (nitems (length items))
-             (mask nil))
-        (flet ((float-agg-item-p (it)
-                 (let ((e (select-item-expr it)))
-                   (and (func-expr-p e)
-                        (null (func-expr-over e))
-                        (member (string-downcase (func-expr-name e))
-                                *pg-top-level-float-agg-names*
-                                :test #'string=)))))
-          (cond
-            ((= nitems ncols)
-             (let ((idx 0))
-               (dolist (it items mask)
-                 (when (float-agg-item-p it)
-                   (unless mask (setq mask (make-array ncols :initial-element nil)))
-                   (setf (aref mask idx) t))
-                 (incf idx))))
-            (t
-             (let ((first-star nil)
-                   (last-star nil)
-                   (idx 0))
-               (dolist (it items)
-                 (when (star-expr-p (select-item-expr it))
-                   (unless first-star (setq first-star idx))
-                   (setq last-star idx))
-                 (incf idx))
-               (when first-star
-                 (let ((shift (- ncols nitems)))
-                   (setq idx 0)
-                   (dolist (it items mask)
-                     (cond
-                       ((and (< idx first-star) (< idx ncols))
-                        (when (float-agg-item-p it)
-                          (unless mask (setq mask (make-array ncols :initial-element nil)))
-                          (setf (aref mask idx) t)))
-                       ((and (> idx last-star) (>= (+ idx shift) first-star) (< (+ idx shift) ncols))
-                        (when (float-agg-item-p it)
-                          (unless mask (setq mask (make-array ncols :initial-element nil)))
-                          (setf (aref mask (+ idx shift)) t))))
-                     (incf idx))))))))))))
+    (let ((cte-names nil))
+      (loop while (or (stmt-with-p stmt) (stmt-setop-p stmt)) do
+        (cond
+          ((stmt-with-p stmt)
+           (dolist (c (asql.sql::stmt-with-ctes stmt))
+             (push (asql.sql::cte-def-name c) cte-names))
+           (setq stmt (stmt-with-query stmt)))
+          (t
+           (setq stmt (stmt-setop-left stmt)))))
+      (when (stmt-select-p stmt)
+        (let* ((items (stmt-select-columns stmt))
+               (nitems (length items))
+               (base-tables (when db
+                              (%pg-collect-base-tables (stmt-select-from stmt) db cte-names)))
+               (mask nil))
+          (flet ((float-agg-item-p (it)
+                   (let ((e (select-item-expr it)))
+                     (and (func-expr-p e)
+                          (null (func-expr-over e))
+                          (let ((nm (string-downcase (func-expr-name e))))
+                            (or (member nm *pg-top-level-float-agg-names* :test #'string=)
+                                (and (string= nm "sum")
+                                     (%pg-sum-float-arg-p e base-tables))))))))
+            (cond
+              ((= nitems ncols)
+               (let ((idx 0))
+                 (dolist (it items mask)
+                   (when (float-agg-item-p it)
+                     (unless mask (setq mask (make-array ncols :initial-element nil)))
+                     (setf (aref mask idx) t))
+                   (incf idx))))
+              (t
+               (let ((first-star nil)
+                     (last-star nil)
+                     (idx 0))
+                 (dolist (it items)
+                   (when (star-expr-p (select-item-expr it))
+                     (unless first-star (setq first-star idx))
+                     (setq last-star idx))
+                   (incf idx))
+                 (when first-star
+                   (let ((shift (- ncols nitems)))
+                     (setq idx 0)
+                     (dolist (it items mask)
+                       (cond
+                         ((and (< idx first-star) (< idx ncols))
+                          (when (float-agg-item-p it)
+                            (unless mask (setq mask (make-array ncols :initial-element nil)))
+                            (setf (aref mask idx) t)))
+                         ((and (> idx last-star) (>= (+ idx shift) first-star) (< (+ idx shift) ncols))
+                          (when (float-agg-item-p it)
+                            (unless mask (setq mask (make-array ncols :initial-element nil)))
+                            (setf (aref mask (+ idx shift)) t))))
+                       (incf idx)))))))))))))
 
 (defun %exec-select-fast (db stmt params)
   "Direct SELECT fast path when no ATTACHed databases are active.
@@ -4590,7 +4649,7 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                   (t (coerce params 'vector)))))
     (multiple-value-bind (cols rows) (exec-select stmt db pv nil)
       (let* ((ncols (length cols))
-             (norm-mask (%pg-top-level-float-agg-mask stmt ncols))
+             (norm-mask (%pg-top-level-float-agg-mask stmt ncols db))
              (rlist nil)
              (nrows 0))
         (when norm-mask
