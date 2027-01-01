@@ -3757,6 +3757,10 @@ SQLite."
         (setf (asql-table-columns tbl) newcols
               (asql-table-rows tbl) newrows
               (asql-table-col-names-cache tbl) nil)
+        (when (asql-table-serial-seqs tbl)
+          (setf (asql-table-serial-seqs tbl)
+                (remove (colinfo-name (aref newcols ncols))
+                        (asql-table-serial-seqs tbl) :key #'car :test #'string=)))
         (clear-table-row-caches tbl)))
     (db-mark-table-dirty db name)
     (db-mark-schema-dirty db)
@@ -3849,8 +3853,9 @@ the last remaining column is refused loudly rather than left dangling."
           (incf j)))
       (setf (asql-table-columns tbl) newcols)
       (when (asql-table-serial-seqs tbl)
-        (setf (asql-table-serial-seqs tbl)
-              (remove cname (asql-table-serial-seqs tbl) :key #'car :test #'string=))))
+        (unless (asql-db-tx-active db)
+          (setf (asql-table-serial-seqs tbl)
+                (remove cname (asql-table-serial-seqs tbl) :key #'car :test #'string=)))))
     (let ((newrows nil))
       (dolist (r (asql-table-rows tbl))
         (let ((nr (make-array (1- n))))
@@ -4205,6 +4210,17 @@ refused COMMIT publishes nothing at all."
   (setting-set db "transaction_read_only"
                (or (setting-get db "default_transaction_read_only")
                    "off"))
+  ;; Preserve consumed PG SERIAL sequence values on the shared catalog across rollback.
+  (let ((shared (asql-db-shared db)))
+    (when shared
+      (maphash (lambda (tname ltbl)
+                 (let ((stbl (gethash tname (asql-db-tables shared))))
+                   (when (and stbl (asql-table-serial-seqs ltbl))
+                     (setf (asql-table-serial-seqs stbl)
+                           (%merge-serial-seqs (asql-table-columns stbl)
+                                               (asql-table-serial-seqs stbl)
+                                               (asql-table-serial-seqs ltbl))))))
+               (asql-db-tables db))))
   ;; throw the private working copy away: the session sees committed rows again
   (attach-db-view db)
   (make-exec-result :command-p t :tag "ROLLBACK"))

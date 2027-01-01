@@ -446,6 +446,50 @@ class TestPgReturningDefault(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(rows, [["1", "a"], ["2", "b"], ["3", "c"]])
 
+            # Renaming a SERIAL column must rekey its sequence counter.
+            for stmt in (
+                "CREATE TEMP TABLE s61_ser_rn (id SERIAL PRIMARY KEY, v text);",
+                "INSERT INTO s61_ser_rn (v) VALUES ('x'), ('y');",
+                "ALTER TABLE s61_ser_rn RENAME COLUMN id TO seq_id;",
+                "INSERT INTO s61_ser_rn (v) VALUES ('z');",
+            ):
+                _, _, err = _q(c, stmt)
+                self.assertIsNone(err, stmt)
+            _, rows, err = _q(c, "SELECT seq_id, v FROM s61_ser_rn ORDER BY seq_id;")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["1", "x"], ["2", "y"], ["3", "z"]])
+
+            # Non-TEMP table ROLLBACK over pgwire shared session preserves sequence progress.
+            for stmt in (
+                "CREATE TABLE s61_ser_main (id SERIAL PRIMARY KEY, v text);",
+                "INSERT INTO s61_ser_main (v) VALUES ('m1');",
+                "BEGIN;",
+                "INSERT INTO s61_ser_main (v) VALUES ('m_rb');",
+                "ROLLBACK;",
+                "INSERT INTO s61_ser_main (v) VALUES ('m3');",
+            ):
+                _, _, err = _q(c, stmt)
+                self.assertIsNone(err, stmt)
+            _, rows, err = _q(c, "SELECT id, v FROM s61_ser_main ORDER BY id;")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["1", "m1"], ["3", "m3"]])
+
+            # Dropping a SERIAL column inside a rolled-back tx keeps the consumed sequence value.
+            for stmt in (
+                "CREATE TEMP TABLE s61_ser_drb (id SERIAL, v text);",
+                "INSERT INTO s61_ser_drb (v) VALUES ('d1');",
+                "BEGIN;",
+                "INSERT INTO s61_ser_drb (v) VALUES ('d2');",
+                "ALTER TABLE s61_ser_drb DROP COLUMN id;",
+                "ROLLBACK;",
+                "INSERT INTO s61_ser_drb (v) VALUES ('d3');",
+            ):
+                _, _, err = _q(c, stmt)
+                self.assertIsNone(err, stmt)
+            _, rows, err = _q(c, "SELECT id, v FROM s61_ser_drb ORDER BY id;")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["1", "d1"], ["3", "d3"]])
+
     def test_insert_explicit_col_skips_ordinary_default_eval(self) -> None:
         with self._pg() as c:
             _, _, err = _q(

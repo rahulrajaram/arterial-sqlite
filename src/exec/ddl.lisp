@@ -778,7 +778,14 @@ names it, and in every index whose column list names it."
                                    (and gt (%rewrite-col-in-sql-expr gt old new tname)))
                  :generated-stored-p (colinfo-generated-stored-p c)))))
       (setf (asql-table-columns tbl) newcols
-            (asql-table-col-names-cache tbl) nil))
+            (asql-table-col-names-cache tbl) nil)
+      (when (asql-table-serial-seqs tbl)
+        (setf (asql-table-serial-seqs tbl)
+              (mapcar (lambda (p)
+                        (if (string= (car p) old)
+                            (cons new (cdr p))
+                            (cons (car p) (cdr p))))
+                      (asql-table-serial-seqs tbl)))))
     (triggers-rename-column db tname old new)
     ;; table-level CHECK expressions mentioning OLD follow the new name too
     (let ((tchecks (asql-table-checks tbl)))
