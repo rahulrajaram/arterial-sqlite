@@ -2383,7 +2383,10 @@ Returns (values COLUMN-NAMES ROWS)."
                                                              db params outers))
                           (values outnames out-rows)))))
                 ;; ---- Aggregate and/or windowed path ------------------------
-                (let ((records nil))
+                (let ((records nil)
+                      (win-cols nil)
+                      (win-row-idx nil)
+                      (win-ob-p (and win-nodes (order-by-has-window-p (stmt-select-order-by stmt)))))
                   (when cwhere
                     (let* ((frame (make-reusable-frame groups))
                            (cg0 (when single-group-p (car (rowframe-groups frame))))
@@ -2532,11 +2535,9 @@ Returns (values COLUMN-NAMES ROWS)."
                                            (dolist (p proj v)
                                              (setf (aref v pidx) (compile-query-expr (car p) groups db))
                                              (incf pidx))))))
-                            (setq records
-                                  (project-records-with-windows
-                                   passing
-                                   (compute-window-columns win-nodes passing db params groups)
-                                   proj ncols cproj))))))
+                            (setq win-cols (compute-window-columns win-nodes passing db params groups))
+                            (multiple-value-setq (records win-row-idx)
+                              (project-records-with-windows passing win-cols proj ncols cproj win-ob-p))))))
                       (let ((ecs nil)
                             (cproj (when win-nodes
                                      (let ((v (make-array ncols))
@@ -2549,19 +2550,21 @@ Returns (values COLUMN-NAMES ROWS)."
                                            :db db :params params)
                                 ecs))
                         (setq ecs (nreverse ecs))
-                        (setq records
-                              (project-records-with-windows
-                               ecs
-                               (compute-window-columns win-nodes ecs db params groups)
-                               proj ncols cproj))))
+                        (setq win-cols (compute-window-columns win-nodes ecs db params groups))
+                        (multiple-value-setq (records win-row-idx)
+                          (project-records-with-windows ecs win-cols proj ncols cproj win-ob-p))))
                   ;; ---- DISTINCT / DISTINCT ON / ORDER BY -----------------
                   (let ((distinct-on (stmt-select-distinct-on stmt))
                         (order-by (stmt-select-order-by stmt)))
                     (cond
                       (distinct-on
                        (when order-by
-                         (setq records (%sort-records-fast records outnames proj
-                                                           order-by db params outers groups)))
+                         (setq records
+                               (if win-row-idx
+                                   (sort-records-with-windows records win-cols win-row-idx
+                                                              outnames order-by db params outers groups)
+                                   (%sort-records-fast records outnames proj
+                                                       order-by db params outers groups))))
                        (setq records (%dedup-distinct-on records distinct-on outnames
                                                          db params outers groups)))
                       (t
@@ -2581,8 +2584,12 @@ Returns (values COLUMN-NAMES ROWS)."
                                  (push rec acc))))
                            (setq records (nreverse acc))))
                        (when order-by
-                         (setq records (%sort-records-fast records outnames proj
-                                                           order-by db params outers groups))))))
+                         (setq records
+                               (if win-row-idx
+                                   (sort-records-with-windows records win-cols win-row-idx
+                                                              outnames order-by db params outers groups)
+                                   (%sort-records-fast records outnames proj
+                                                       order-by db params outers groups)))))))
                   ;; ---- LIMIT / OFFSET ----------------------------------------------------
                   (setq records (apply-limit-offset records
                                                     (stmt-select-limit stmt)
