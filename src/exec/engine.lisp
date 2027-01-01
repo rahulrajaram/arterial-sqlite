@@ -3612,7 +3612,7 @@ the last remaining column is refused loudly rather than left dangling."
 SHARED's latest committed catalog.  SHARED is restored (without replacing its
 hash tables, so other sessions keep sharing it) when any statement fails, so a
 refused COMMIT publishes nothing at all."
-  (let ((log (nreverse (asql-db-txlog db))))
+  (let ((log (reverse (asql-db-txlog db))))
     (when log
       (let ((snap (take-snapshot shared)))
         (handler-case
@@ -4417,7 +4417,10 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                  (asql-db-query-only db)
                  (or (stmt-mutating-p stmt)
                      (and (stmt-pragma-p stmt)
-                          (string-equal (asql.sql::stmt-pragma-name stmt) "query_only")
+                          (let* ((raw-pn (asql.sql::stmt-pragma-name stmt))
+                                 (dot (and (stringp raw-pn) (position #\. raw-pn :from-end t)))
+                                 (pn (if dot (subseq raw-pn (1+ dot)) raw-pn)))
+                            (and (stringp pn) (string-equal pn "query_only")))
                           (let ((v (asql.sql::stmt-pragma-value stmt)))
                             (and v (not (%ro-setting-on-p
                                          (if (stringp v) v (format nil "~A" v)))))))))
@@ -4823,8 +4826,10 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
     (cond
       ((string-equal name "all")
        (clrhash (db-settings db))
-       (unless (asql-db-tx-active db)
-         (setf (asql-db-query-only db) nil)))
+       (if (asql-db-tx-active db)
+           (when (asql-db-query-only db)
+             (setting-set db "transaction_read_only" "on"))
+           (setf (asql-db-query-only db) nil)))
       ((string-equal name "default_transaction_isolation")
        (setting-reset db "default_transaction_isolation")
        (unless (asql-db-tx-active db)
@@ -4847,6 +4852,11 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
          (setf (asql-db-query-only db) nil)))
       ((string-equal name "transaction_read_only")
        (let ((ro (or (setting-get db "default_transaction_read_only") "off")))
+         (when (and (asql-db-tx-active db)
+                    (asql-db-query-only db)
+                    (not (string= ro "on")))
+           (error 'sql-runtime-error :code "25006"
+                  :message "read-only transaction"))
          (setting-set db "transaction_read_only" ro)
          (setf (asql-db-query-only db) (string= ro "on"))))
       (t
