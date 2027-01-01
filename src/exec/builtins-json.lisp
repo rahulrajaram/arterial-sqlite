@@ -789,6 +789,11 @@ Does NOT recurse into container children (flag 0x08 does)."
                          (jp-eval-path root (jp-parse-path (sql-to-text (second args)))))))
           (cond ((null node) +sql-null+)
                 ((eq (jnode-kind node) :array) (length (jnode-items node)))
+                ((postgres-dialect-p)
+                 (error 'sql-runtime-error :code "22023"
+                        :message (if (eq (jnode-kind node) :object)
+                                     "cannot get array length of a non-array"
+                                     "cannot get array length of a scalar")))
                 (t 0))))))
 
 (defun %json-pretty-indent (v)

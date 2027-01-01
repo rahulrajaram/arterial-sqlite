@@ -453,6 +453,64 @@ Returns (values STRING NEXT-INDEX)."
                     (error 'sql-syntax-error
                            :message (format nil "invalid hexadecimal escape sequence (at offset ~D)" i)))
                   (vector-push-extend (code-char val) buf)))
+               ((or (char= ec #\u) (char= ec #\U))
+                ;; Unicode escape: \uXXXX (4 hex digits) or \UXXXXXXXX (8 hex digits)
+                (labels ((read-hex-cp (ndig)
+                           (let ((val 0) (got 0))
+                             (loop while (and (< i n) (< got ndig)) do
+                               (let* ((ch (char sql i))
+                                      (code (char-code ch))
+                                      (d (cond
+                                           ((and (>= code (char-code #\0)) (<= code (char-code #\9)))
+                                            (- code (char-code #\0)))
+                                           ((and (>= code (char-code #\a)) (<= code (char-code #\f)))
+                                            (+ 10 (- code (char-code #\a))))
+                                           ((and (>= code (char-code #\A)) (<= code (char-code #\F)))
+                                            (+ 10 (- code (char-code #\A))))
+                                           (t nil))))
+                                 (if d
+                                     (progn
+                                       (setq val (+ (* val 16) d))
+                                       (incf got)
+                                       (incf i))
+                                     (return))))
+                             (when (< got ndig)
+                               (error 'sql-syntax-error :code "22025"
+                                      :message "invalid Unicode escape"))
+                             val)))
+                  (incf i)
+                  (let ((cp (read-hex-cp (if (char= ec #\u) 4 8))))
+                    (cond
+                      ((= cp 0)
+                       (error 'sql-syntax-error :code "22021"
+                              :message "invalid Unicode escape value"))
+                      ((> cp #x10FFFF)
+                       (error 'sql-syntax-error :code "42601"
+                              :message "invalid Unicode escape value"))
+                      ((and (>= cp #xD800) (<= cp #xDBFF))
+                       ;; High surrogate must be followed immediately by a low surrogate.
+                       (if (and (< (+ i 1) n)
+                                (char= (char sql i) #\\)
+                                (let ((ec2 (char sql (1+ i))))
+                                  (or (char= ec2 #\u) (char= ec2 #\U))))
+                           (let ((ec2 (char sql (1+ i))))
+                             (incf i 2)
+                             (let ((lo (read-hex-cp (if (char= ec2 #\u) 4 8))))
+                               (unless (and (>= lo #xDC00) (<= lo #xDFFF))
+                                 (error 'sql-syntax-error :code "42601"
+                                        :message "invalid Unicode surrogate pair"))
+                               (vector-push-extend
+                                (code-char (+ #x10000
+                                              (ash (- cp #xD800) 10)
+                                              (- lo #xDC00)))
+                                buf)))
+                           (error 'sql-syntax-error :code "42601"
+                                  :message "invalid Unicode surrogate pair")))
+                      ((and (>= cp #xDC00) (<= cp #xDFFF))
+                       (error 'sql-syntax-error :code "42601"
+                              :message "invalid Unicode surrogate pair"))
+                      (t
+                       (vector-push-extend (code-char cp) buf))))))
                ((and (char>= ec #\0) (char<= ec #\7))
                 ;; Octal escape: \OOO (1-3 octal digits)
                 (let ((val 0) (ndig 0))
