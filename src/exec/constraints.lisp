@@ -143,24 +143,48 @@ order if ordinals are unset)."
       (setq entries (stable-sort entries #'< :key #'car)))
     (mapcar #'cdr entries)))
 
+(defun %fk-child-temp-p (db child)
+  "True only when CHILD unambiguously identifies a TEMP table in DB.
+Accepts an ASQL-TABLE struct (checked by identity), an explicit temp./pg_temp.
+qualified name, or an unqualified name that exists only in TEMP.  NIL and
+permanent tables return NIL so a permanent child never binds to a shadowing
+TEMP parent."
+  (cond
+    ((asql-table-p child)
+     (table-temp-p db child))
+    ((stringp child)
+     (let* ((dot (position #\. child))
+            (ws '(#\Space #\Tab #\Newline #\Return))
+            (schema (and dot (string-downcase (string-trim ws (subseq child 0 dot)))))
+            (base (string-trim ws (if dot (subseq child (1+ dot)) child))))
+       (cond
+         ((or (equal schema "temp") (equal schema "pg_temp"))
+          (not (null (gethash base (db-temp-tables db)))))
+         (dot
+          ;; Explicitly schema-qualified permanent/attached table (e.g. main.t, public.t).
+          nil)
+         (t
+          ;; Unqualified string: permanent takes precedence so a shadowing TEMP
+          ;; table never causes a permanent child to bind to a TEMP parent.
+          (and (null (find-table db base))
+               (not (null (gethash base (db-temp-tables db)))))))))
+    (t nil)))
+
 (defun %fk-find-parent-table (db child ptable)
   "Resolve parent table PTABLE for an FK owned by CHILD (an ASQL-TABLE,
 table name string, or NIL).  TEMP tables are searched before main/attached
-tables when CHILD is a TEMP table or NIL; permanent child tables never bind
-to a TEMP parent table."
+tables only when CHILD identifies a TEMP table; permanent child tables and
+NIL/omitted CHILD never bind to a TEMP parent table."
   (when db
-    (let ((ctbl (cond ((asql-table-p child) child)
-                      ((stringp child) (find-table-for-query db child))
-                      (t nil))))
-      (if (or (null ctbl) (table-temp-p db ctbl))
-          (find-table-for-query db ptable)
-          (find-table db ptable)))))
+    (if (%fk-child-temp-p db child)
+        (find-table-for-query db ptable)
+        (find-table db ptable))))
 
 (defun fk-parent-col-names (db spec &optional child-name)
   "List of parent column names of FOREIGN KEY SPEC; resolves to the parent's
 PRIMARY KEY (single or composite, in PK-ORDINAL order) when REFERENCES named
-no columns, matching SQLite.  Searches TEMP tables when CHILD-NAME is a TEMP
-table or NIL."
+no columns, matching SQLite.  Searches TEMP tables only when CHILD-NAME
+identifies a TEMP table."
   (let ((pcols (third spec)))
     (if pcols
         (if (listp pcols)
@@ -169,11 +193,12 @@ table or NIL."
         (let ((ptbl (%fk-find-parent-table db child-name (second spec))))
           (when ptbl (%fk-parent-pk-cols ptbl))))))
 
-(defun fk-parent-col-name (db spec)
+(defun fk-parent-col-name (db spec &optional child-name)
   "Single parent column of FOREIGN KEY SPEC; the parent's single-column PRIMARY
 KEY when the REFERENCES clause named no column, matching SQLite.  Returns NIL
-when the parent key is composite or cannot be resolved."
-  (let ((names (fk-parent-col-names db spec)))
+when the parent key is composite or cannot be resolved.  Searches TEMP tables
+only when CHILD-NAME identifies a TEMP table."
+  (let ((names (fk-parent-col-names db spec child-name)))
     (when (and names (null (cdr names)))
       (first names))))
 
@@ -296,7 +321,8 @@ it evaluates to FALSE: NULL (unknown) passes, as SQL and SQLite require."
   "Value buckets of PARENT-TABLE's PARENT-COL (a column name string for a
 single-column FK, or a list/vector of column names for a composite FK), or NIL
 when it cannot be resolved.  Parent rows with a NULL in any key column are
-omitted (MATCH SIMPLE).  Resolves TEMP tables when CHILD is a TEMP table or NIL."
+omitted (MATCH SIMPLE).  Resolves TEMP tables only when CHILD identifies a
+TEMP table; when CHILD is NIL or omitted, searches permanent tables only."
   (let ((ptbl (%fk-find-parent-table db child parent-table)))
     (when ptbl
       (let ((pcols (cond ((listp parent-col) parent-col)

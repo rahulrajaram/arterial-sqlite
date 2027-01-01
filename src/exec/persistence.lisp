@@ -162,7 +162,19 @@
   row-slots
   row-lens
   cell-idx
-  (has-tombstones nil))
+  (has-tombstones nil)
+  (serial-seqs nil))
+
+(defun %serial-seqs-same-p (a b)
+  "True when two SERIAL sequence alists contain identical (COL . VAL) entries."
+  (cond
+    ((equal a b) t)
+    ((or (null a) (null b)) nil)
+    ((not (= (length a) (length b))) nil)
+    (t (every (lambda (pair)
+                (let ((match (assoc (car pair) b :test #'string=)))
+                  (and match (eql (cdr pair) (cdr match)))))
+              a))))
 
 (defvar *persist-heap-cache* (make-hash-table :test 'eq))
 (defvar *persist-stage-buf-pool* nil)
@@ -267,7 +279,8 @@ whenever no prior page mapping exists)."
             (setf (gethash name heap-pages) pair
                   (gethash name rowids) ids)
             (when snap
-              (setf (hs-layout snap) pair)
+              (setf (hs-layout snap) pair
+                    (hs-serial-seqs snap) (%copy-serial-seqs (asql-table-serial-seqs tbl)))
               (push (cons name snap) built-snaps))))))
     ;; 2. persistent B+tree indexes
     (dolist (iname (sorted-hash-keys (asql-db-indexes db)))
@@ -1742,13 +1755,27 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
                                (push (cons iname cur-root) changed-roots)))))))))
                ;; 3. Defer spine metadata updates until after commit-tx (Astra #1/#2/#4).
                ;; 4. Persist catalog/meta ONLY when needed; otherwise stage dirty frames directly.
-               (let* ((catalog-changed (or changed-layouts
-                                           changed-roots
-                                           (some (lambda (plan)
-                                                   (let ((tbl (gethash (first plan) tables)))
-                                                     (and tbl (asql-table-serial-seqs tbl))))
-                                                 plans)))
-                      (meta-changed (or (not (eql (asql.storage::pg-n-pages pager) n-pages))
+               (let ((serial-changed-p nil)
+                     (serial-changed-snaps nil))
+                 (maphash
+                  (lambda (tname dv)
+                    (declare (ignore dv))
+                    (let ((tbl (gethash tname tables))
+                          (snap (gethash tname heap-tab)))
+                      (when tbl
+                        (let ((cur-seqs (asql-table-serial-seqs tbl)))
+                          (if snap
+                              (unless (%serial-seqs-same-p cur-seqs (hs-serial-seqs snap))
+                                (setq serial-changed-p t)
+                                (push (cons snap (%copy-serial-seqs cur-seqs))
+                                      serial-changed-snaps))
+                              (when cur-seqs
+                                (setq serial-changed-p t)))))))
+                  dirty-tables)
+                 (let* ((catalog-changed (or changed-layouts
+                                             changed-roots
+                                             serial-changed-p))
+                        (meta-changed (or (not (eql (asql.storage::pg-n-pages pager) n-pages))
                                         (not (eql (asql.storage::pg-free-head pager) free-head))))
                       (new-heaps (when catalog-changed
                                    (let ((ht (make-hash-table :test 'equal)))
@@ -1796,7 +1823,9 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
                        (setf (hs-rows-head snap) rows))))
                  (when catalog-changed
                    (setf (asql-db-layout db) new-heaps
-                         (asql-db-btree-roots db) new-roots))
+                         (asql-db-btree-roots db) new-roots)
+                   (dolist (sc serial-changed-snaps)
+                     (setf (hs-serial-seqs (car sc)) (cdr sc))))
                  (when (or catalog-changed meta-changed)
                    (let ((new-cat (asql.storage::pg-catalog-root pager))
                          (new-np (asql.storage::pg-n-pages pager))
@@ -1820,7 +1849,7 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
                              (old-buf (cdr rec)))
                          (when (or (null ctab)
                                    (not (eq old-buf (gethash rpid ctab))))
-                           (%push-stage-buf old-buf))))))))
+                           (%push-stage-buf old-buf)))))))))
           (unless ok
             (%clear-heap-snaps pager)))
         ok))))
@@ -1879,7 +1908,8 @@ only the modified heap page(s) directly without rebuilding the table or catalog.
                            (setf (gethash name new-heaps) pair
                                  (gethash name rowids) ids)
                            (when snap
-                             (setf (hs-layout snap) pair)
+                             (setf (hs-layout snap) pair
+                                   (hs-serial-seqs snap) (%copy-serial-seqs (asql-table-serial-seqs tbl)))
                              (push (cons name snap) built-snaps)))))
                      (setf (gethash name new-heaps) old))))
              ;; 2. indexes: rebuild those over a rebuilt table, reuse every other root
@@ -1920,9 +1950,13 @@ only the modified heap page(s) directly without rebuilding the table or catalog.
                    (let ((snap (gethash name tab)))
                      (cond
                        ((gethash name rebuild) (remhash name tab))
-                       (snap (setf (hs-catalog-root snap) cat-root
-                                   (hs-n-pages snap) n-pages
-                                   (hs-free-head snap) free-head)))))))
+                       (snap
+                        (let ((tbl (gethash name (asql-db-tables db))))
+                          (setf (hs-catalog-root snap) cat-root
+                                (hs-n-pages snap) n-pages
+                                (hs-free-head snap) free-head
+                                (hs-serial-seqs snap)
+                                (when tbl (%copy-serial-seqs (asql-table-serial-seqs tbl)))))))))))
              (%store-heap-snaps pager built-snaps)
              (db-clear-dirty db)
              (setq ok t))
