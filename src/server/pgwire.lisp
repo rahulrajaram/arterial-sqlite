@@ -430,9 +430,11 @@
                         (return))))))
               (push (or found +oid-text+) out)))))))
 
-(defun pg-value-octets (v)
-  "Text-format encoding of one SQL value."
-  (cond ((stringp v) (string-to-utf8 v))
+(defun pg-value-octets (v &optional oid)
+  "Text-format encoding of one SQL value, guided by optional OID."
+  (cond ((and (eql oid +oid-bool+) (or (integerp v) (floatp v)))
+         (string-to-utf8 (if (zerop v) "f" "t")))
+        ((stringp v) (string-to-utf8 v))
         ((integerp v) (string-to-utf8 (format nil "~D" v)))
         ((floatp v) (string-to-utf8 (format-sql-float v)))
         ((sql-blob-p v) (string-to-utf8 (concatenate 'string "\\x" (bytes-to-hex v))))
@@ -529,7 +531,7 @@
                  (oid (and col-oids (nth i col-oids)))
                  (bytes (if (= fmt 1)
                             (pg-value-binary-octets v oid)
-                            (pg-value-octets v))))
+                            (pg-value-octets v oid))))
             (pg-buf-u32 b (length bytes))
             (pg-buf-bytes b bytes)))
       (incf i))
@@ -592,13 +594,13 @@
           ((and res (result-columns res)) "SELECT")
           (t "OK"))))
 
-(defun pg-emit-result (sess res)
+(defun pg-emit-result (sess res &optional hint-oids)
   "Emit RowDescription/DataRow/CommandComplete for one execution result."
   (when res
     (let ((cols (result-columns res))
           (rows (result-rows res)))
       (when cols
-        (let ((col-oids (pg-infer-column-oids cols rows)))
+        (let ((col-oids (pg-infer-column-oids cols rows hint-oids)))
           (pg-out-row-description sess cols col-oids)
           (dolist (r rows) (pg-out-data-row sess r col-oids))))
       (pg-out-command-complete sess (pg-result-tag-for res))))
@@ -1328,7 +1330,10 @@ Returns (values handled-p mode) where MODE is :COPY-IN or NIL."
                            (when (eq mode :copy-in)
                              (setq copy-in t))
                            (let ((res (execute-sql db stmt-sql nil)))
-                             (when res (pg-emit-result sess res)))))
+                             (when res
+                               (pg-emit-result sess res
+                                               (and (result-columns res)
+                                                    (pg-sql-column-oids stmt-sql)))))))
                    (asql-error (e)
                      (pg-out-error sess (asql-error-code e) (asql-error-message e))
                      (setq aborted t))
@@ -1463,25 +1468,54 @@ Returns (values handled-p mode) where MODE is :COPY-IN or NIL."
               (nreverse names)))))
     (error () nil)))
 
-(defun pg-stmt-column-oids (stmt)
-  "Best-effort column type OID hints for a prepared statement (SELECT only)."
+(defun pg-bool-type-name-p (ty)
+  "True when CAST target type name TY denotes PostgreSQL boolean."
+  (and (stringp ty)
+       (let ((s (string-downcase ty)))
+         (or (string= s "boolean") (string= s "bool")))))
+
+(defun pg-bool-expr-p (e)
+  "True when SQL AST expression E is provably boolean-valued."
+  (or (asql.sql:like-expr-p e)
+      (asql.sql:is-null-expr-p e)
+      (asql.sql:is-distinct-expr-p e)
+      (asql.sql:between-expr-p e)
+      (asql.sql:in-expr-p e)
+      (asql.sql:exists-expr-p e)
+      (and (asql.sql:binary-expr-p e)
+           (member (asql.sql:binary-expr-op e)
+                   '(:eq :ne :lt :le :gt :ge :and :or)))
+      (and (asql.sql:unary-expr-p e)
+           (eq (asql.sql:unary-expr-op e) :not))
+      (and (asql.sql:cast-expr-p e)
+           (pg-bool-type-name-p (asql.sql:cast-expr-type e)))))
+
+(defun pg-sql-column-oids (sql &optional param-oids)
+  "Best-effort column type OID hints for SQL text (single SELECT only)."
   (handler-case
-      (let ((stmts (asql.sql:parse-sql-all (pg-stmt-sql stmt)))
-            (param-oids (pg-stmt-param-oids stmt)))
+      (let ((stmts (asql.sql:parse-sql-all sql)))
         (when (and stmts (null (cdr stmts)) (asql.sql:stmt-select-p (first stmts)))
           (let ((oids nil))
             (dolist (it (asql.sql:stmt-select-columns (first stmts)))
               (let ((e (asql.sql:select-item-expr it)))
+                (when (asql.sql:star-expr-p e)
+                  (return-from pg-sql-column-oids nil))
                 (cond ((asql.sql:param-expr-p e)
                        (let* ((idx (asql.sql:param-expr-index e))
                               (oid (and (integerp idx) (> idx 0) param-oids
                                         (nth (1- idx) param-oids))))
                          (push (if (and (integerp oid) (> oid 0)) oid nil) oids)))
+                      ((pg-bool-expr-p e)
+                       (push +oid-bool+ oids))
                       ((asql.sql:lit-expr-p e)
                        (push (pg-infer-value-oid (asql.sql:lit-expr-value e)) oids))
                       (t (push nil oids)))))
             (nreverse oids))))
     (error () nil)))
+
+(defun pg-stmt-column-oids (stmt)
+  "Best-effort column type OID hints for a prepared statement (SELECT only)."
+  (pg-sql-column-oids (pg-stmt-sql stmt) (pg-stmt-param-oids stmt)))
 
 (defun pg-portal-ensure-col-oids (portal cols rows)
   (or (pg-portal-col-oids portal)
