@@ -488,9 +488,13 @@ region is blanked instead of removed and reads as the end of the log."
   (read-marks nil)                      ; active reader pins as ((lsn . :read-mark) ...)
   records)                              ; frames found by the open-time scan
 
-(defun %wal-record-txid (w tx-id)
-  "Advance W's high-water txid mark when TX-ID is higher."
-  (when (and w (integerp tx-id) (> tx-id (wal-max-txid w)))
+(defun %wal-record-txid (w tx-id &optional rtype)
+  "Advance W's high-water txid mark when TX-ID is higher (ignoring :checkpoint,
+whose txid header slot carries an LSN rather than a transaction id)."
+  (when (and w
+             (not (eq rtype :checkpoint))
+             (integerp tx-id)
+             (> tx-id (wal-max-txid w)))
     (setf (wal-max-txid w) tx-id))
   tx-id)
 
@@ -621,13 +625,16 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
           (dolist (r recs)
             (when (>= (walrec-lsn r) hi)
               (setq hi (1+ (walrec-lsn r))))
-            (%wal-record-txid w (walrec-txid r)))
+            (%wal-record-txid w (walrec-txid r) (walrec-rtype r)))
           (setf (wal-lsn w) hi))))
     w))
 
 (defun wal-reset (w)
   "Retire every record: truncate the log file to zero bytes on fd backends,
-falling back to zeroing when shrinking is unavailable."
+falling back to zeroing when shrinking is unavailable. Defers when any MVCC
+read-mark is active so pinned snapshot frames are never destroyed."
+  (when (wal-min-read-mark w)
+    (return-from wal-reset nil))
   (when (and w (wal-file w))
     (if (and (asql.storage::os-fd-p (wal-file w))
              (ignore-errors (wal-truncate-file (wal-file w) 0)))

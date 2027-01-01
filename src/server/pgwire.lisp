@@ -711,9 +711,21 @@
 (defun pg-text-param->value (s &optional oid)
   "Coerce a text-format parameter into a typed SQL value.
 When the client explicitly declared OID 25 (text), preserve S as a string.
+When a numeric or boolean OID is declared, validate strictly (raising 22P02).
 Otherwise integer/float looking values become numbers so `col = $1' compares
 numerically; everything else stays TEXT."
   (cond ((eql oid +oid-text+) s)
+        ((or (eql oid +oid-int2+) (eql oid +oid-int4+) (eql oid +oid-int8+))
+         (if (pg-integer-text-p s)
+             (handler-case (parse-integer s)
+               (error () (pg-raise "22P02" (format nil "invalid input syntax for type integer: \"~A\"" s))))
+             (pg-raise "22P02" (format nil "invalid input syntax for type integer: \"~A\"" s))))
+        ((or (eql oid +oid-float4+) (eql oid +oid-float8+))
+         (if (or (pg-integer-text-p s) (pg-float-text-p s))
+             (let ((*read-default-float-format* 'double-float))
+               (handler-case (float (read-from-string s) 1.0d0)
+                 (error () (pg-raise "22P02" (format nil "invalid input syntax for type double precision: \"~A\"" s)))))
+             (pg-raise "22P02" (format nil "invalid input syntax for type double precision: \"~A\"" s))))
         ((pg-integer-text-p s)
          (handler-case (parse-integer s) (error () s)))
         ((pg-float-text-p s)
@@ -942,14 +954,16 @@ numerically; everything else stays TEXT."
       (multiple-value-bind (sql pos2) (pg-read-cstr payload pos)
         (let ((oids nil)
               (p pos2))
-          (when (<= (+ p 2) plen)
-            (let ((noids (u16be-ref payload p)))
-              (incf p 2)
-              (dotimes (i noids)
-                (when (<= (+ p 4) plen)
-                  (push (u32be-ref payload p) oids)
-                  (incf p 4)))
-              (setq oids (nreverse oids))))
+          (when (< plen (+ p 2))
+            (pg-raise "08P01" "truncated Parse message (missing parameter OID count)"))
+          (let ((noids (u16be-ref payload p)))
+            (incf p 2)
+            (when (< plen (+ p (* noids 4)))
+              (pg-raise "08P01" "truncated Parse message (missing parameter OIDs)"))
+            (dotimes (i noids)
+              (push (u32be-ref payload p) oids)
+              (incf p 4))
+            (setq oids (nreverse oids)))
           (let ((stmt (make-pg-stmt :name name
                                     :sql sql
                                     :param-count (max (pg-count-params sql) (length oids))
@@ -1009,18 +1023,20 @@ numerically; everything else stays TEXT."
                        (result-formats nil)
                        (portal nil))
                   ;; remaining: int16 nresult-formats + formats (0=text, 1=binary)
-                  (when (<= (+ pos 2) plen)
-                    (let* ((nrf (u16be-ref payload pos))
-                           (rf nil))
-                      (incf pos 2)
-                      (dotimes (i nrf)
-                        (when (<= (+ pos 2) plen)
-                          (push (u16be-ref payload pos) rf)
-                          (incf pos 2)))
-                      (setq result-formats (nreverse rf))
-                      (when (pg-unknown-result-format-p result-formats)
-                        (error 'sql-unsupported-error
-                               :message "unsupported result format code"))))
+                  (when (< plen (+ pos 2))
+                    (pg-raise "08P01" "truncated Bind message (missing result format count)"))
+                  (let* ((nrf (u16be-ref payload pos))
+                         (rf nil))
+                    (incf pos 2)
+                    (when (< plen (+ pos (* nrf 2)))
+                      (pg-raise "08P01" "truncated Bind message (missing result format codes)"))
+                    (dotimes (i nrf)
+                      (push (u16be-ref payload pos) rf)
+                      (incf pos 2))
+                    (setq result-formats (nreverse rf))
+                    (when (pg-unknown-result-format-p result-formats)
+                      (error 'sql-unsupported-error
+                             :message "unsupported result format code")))
                   (setq portal (make-pg-portal :name portal-name
                                                :stmt stmt
                                                :params params
@@ -1082,12 +1098,17 @@ numerically; everything else stays TEXT."
   "Execute a portal once, caching its result for Describe/Execute."
   (unless (pg-portal-executed-p portal)
     (let* ((stmt (pg-portal-stmt portal))
-           (sql (pg-stmt-sql stmt))
-           (res (if (pg-sql-has-code-p sql)
-                    (execute-sql-params (pg-session-db sess) sql (pg-portal-params portal))
-                    :empty-query)))
-      (setf (pg-portal-result portal) res
-            (pg-portal-executed-p portal) t)))
+           (sql (pg-stmt-sql stmt)))
+      (when (and (pg-db-tx-active-p sess)
+                 (pg-session-failed-tx sess)
+                 (not (pg-tx-end-stmt-p sql)))
+        (pg-raise "25P02"
+                  "current transaction is aborted, commands ignored until end of transaction block"))
+      (let ((res (if (pg-sql-has-code-p sql)
+                     (execute-sql-params (pg-session-db sess) sql (pg-portal-params portal))
+                     :empty-query)))
+        (setf (pg-portal-result portal) res
+              (pg-portal-executed-p portal) t))))
   portal)
 
 (defun pg-handle-describe (sess payload)

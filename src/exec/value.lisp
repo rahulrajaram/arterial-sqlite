@@ -494,12 +494,12 @@ strips trailing ASCII spaces, every other value keeps SQL-VALUE-KEY identity."
     (when (and (>= cb 65) (<= cb 90)) (setq cb (+ cb 32)))
     (= ca cb)))
 
-(defun sql-like-match-p (text pattern esc)
-  "LIKE matcher: case-sensitive in PG mode, ASCII case-insensitive in SQLite mode.
+(defun sql-like-match-p (text pattern esc &optional force-ci)
+  "LIKE matcher: case-sensitive in PG mode (unless FORCE-CI for ILIKE), ASCII case-insensitive in SQLite mode.
 ESC is NIL or a character."
   (let ((slen (length text))
         (plen (length pattern))
-        (cs (postgres-dialect-p)))
+        (cs (and (not force-ci) (postgres-dialect-p))))
     (labels ((ch-eq (a b)
                (if cs (char= a b) (sql-char-ci-equal a b)))
              (rec (si pj)
@@ -525,6 +525,20 @@ ESC is NIL or a character."
                                 (ch-eq (char text si) pc)
                                 (rec (1+ si) (1+ pj))))))))))
       (rec 0 0))))
+
+(defun sql-like-ci (text pattern esc)
+  "NULL-propagating always-case-insensitive LIKE (for PostgreSQL ILIKE). Returns 1/0/NULL."
+  (if (or (sql-null-p text) (sql-null-p pattern))
+      +sql-null+
+      (let* ((ttext (sql-to-text text))
+             (tpat (sql-to-text pattern))
+             (esc-ch (cond ((or (null esc) (sql-null-p esc)) nil)
+                           (t (let ((es (sql-to-text esc)))
+                                (when (/= (length es) 1)
+                                  (error 'sql-runtime-error
+                                         :message "ESCAPE expression must be a single character"))
+                                (char es 0))))))
+        (if (sql-like-match-p ttext tpat esc-ch t) 1 0))))
 
 (defun sql-like (text pattern esc)
   "NULL-propagating LIKE. Returns 1/0/NULL."
@@ -698,7 +712,10 @@ ESC is NIL or a character."
                         "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
                    :test #'string=)
            (cond ((integerp v) (sql-clamp-int64 v))
-                 ((floatp v) (round v))
+                 ((floatp v)
+                  (if (>= v 0.0d0)
+                      (truncate (+ v 0.5d0))
+                      (- (truncate (+ (- v) 0.5d0)))))
                  ((stringp v) (pg-parse-integer v))
                  ((sql-blob-p v) (pg-parse-integer (utf8-to-string v)))
                  (t (error 'sql-runtime-error :code "22P02"
@@ -718,8 +735,17 @@ ESC is NIL or a character."
                  ((stringp v) (pg-parse-boolean v))
                  (t (error 'sql-runtime-error :code "22P02"
                            :message (format nil "invalid input syntax for type boolean: \"~A\"" v)))))
-          ((member ty '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER"
-                        "TIMESTAMPTZ" "TIMESTAMP" "DATE" "TIME")
+          ((member ty '("TIMESTAMPTZ" "TIMESTAMP" "DATE" "TIME")
+                   :test #'string=)
+           (let* ((s (pg-trim-ws (sql-to-text v)))
+                  (ok (and (> (length s) 0)
+                           (digit-char-p (char s 0))
+                           (or (position #\- s) (position #\: s)))))
+             (unless ok
+               (error 'sql-runtime-error :code "22P02"
+                      :message (format nil "invalid input syntax for type ~A: \"~A\"" ty s)))
+             s))
+          ((member ty '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER")
                    :test #'string=)
            (sql-to-text v))
           ((member ty '("BLOB" "BYTEA") :test #'string=)

@@ -578,6 +578,7 @@ the implicit commit of an autocommit statement."
     "TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER"
     "BLOB" "BYTEA"
     "DATE" "TIME" "TIMESTAMP" "TIMESTAMPTZ"
+    "TIMESTAMP WITH TIME ZONE" "TIMESTAMP WITHOUT TIME ZONE"
     "UUID" "JSON" "JSONB"
     "ANY")
   "Column datatypes accepted in PostgreSQL dialect mode (in addition to SQLite STRICT types).")

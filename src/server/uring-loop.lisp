@@ -169,7 +169,10 @@ the flag must go.  Best effort: a failure here only costs latency."
     "Close ST's client fd, drop its session and return the slot to the pool."
     (let ((c (uslot-conn st))
           (fd (uslot-fd st)))
-      (when c (handler-case (finish-session-db c) (error () nil)))
+      (when c
+        (when (conn-sess c)
+          (ignore-errors (asql.pgwire::pg-unregister-session (conn-sess c))))
+        (handler-case (finish-session-db c) (error () nil)))
       (when (integerp fd)
         (ignore-errors (remhash fd (uloop-conns ls)))
         (ignore-errors (remhash fd (uloop-fdmap ls)))
