@@ -392,7 +392,156 @@ class TestW25S84ViewsDML(unittest.TestCase):
                                                    :cascade t :restart-identity t) nil)
   (execute-sql db "INSERT INTO tp (v) VALUES ('d')")
   (assert (equal (exec-result-rows (execute-sql db "SELECT id, v FROM tp"))
-                 '((1 "d")))))
+                 '((1 "d"))))
+  ;; Verify DELETE ... USING ... RETURNING * matches live PG 17.12 (expands both tables).
+  (execute-sql db "CREATE TABLE rs1 (id INT PRIMARY KEY, v INT)")
+  (execute-sql db "CREATE TABLE rs2 (id INT, flag INT)")
+  (execute-sql db "INSERT INTO rs1 VALUES (1, 10), (2, 20)")
+  (execute-sql db "INSERT INTO rs2 VALUES (1, 7), (1, 8)")
+  (let ((res (exec-statement db (asql.sql::make-stmt-delete
+                                 :table "rs1"
+                                 :using (asql.sql::make-table-ref :name "rs2")
+                                 :where (asql.sql::make-binary-expr
+                                         :op :eq
+                                         :left (asql.sql::make-col-expr :table "rs1" :name "id")
+                                         :right (asql.sql::make-col-expr :table "rs2" :name "id"))
+                                 :returning (list (asql.sql::make-select-item
+                                                   :expr (asql.sql::make-star-expr :table nil))))
+                             nil)))
+    (assert (equal (exec-result-tag res) "DELETE 1"))
+    (assert (equal (exec-result-columns res) '("id" "v" "id" "flag")))
+    (assert (equal (exec-result-rows res) '((1 10 1 7))))))
+(format t "OK~%")
+"""
+        self._assert_lisp_ok(code)
+
+    def test_4_astra_audit_regressions(self) -> None:
+        code = """
+(defun %make-sess (shared)
+  (%make-asql-db
+   :tables (asql-db-tables shared)
+   :indexes (asql-db-indexes shared)
+   :views (asql-db-views shared)
+   :triggers (asql-db-triggers shared)
+   :autoinc (asql-db-autoinc shared)
+   :fts-tables (asql-db-fts-tables shared)
+   :dirty-tables (make-hash-table :test 'equal)
+   :dirty-indexes (make-hash-table :test 'equal)
+   :layout (make-hash-table :test 'equal)
+   :btree-roots (make-hash-table :test 'equal)
+   :temp-tables (make-hash-table :test 'equal)
+   :temp-indexes (make-hash-table :test 'equal)
+   :temp-views (make-hash-table :test 'equal)
+   :temp-autoinc (make-hash-table :test 'equal)
+   :temp-triggers (make-hash-table :test 'equal)
+   :shared shared))
+
+(defun %expect-err-code (expected-code fn)
+  (let ((got nil))
+    (handler-case (funcall fn)
+      (sql-runtime-error (e) (setq got (asql-error-code e))))
+    (assert (equal got expected-code))))
+
+;; 1. P0: Mixed TRUNCATE temp_t, perm_t when temp_t shadows permanent temp_t
+;;    must truncate ONLY perm_t on shared, leaving permanent temp_t untouched.
+(let* ((shared (open-db ":memory:"))
+       (sess (%make-sess shared)))
+  (execute-sql shared "CREATE TABLE shadow_t (id INT PRIMARY KEY)")
+  (execute-sql shared "INSERT INTO shadow_t VALUES (1), (2)")
+  (execute-sql shared "CREATE TABLE perm_t (id INT PRIMARY KEY)")
+  (execute-sql shared "INSERT INTO perm_t VALUES (10), (20)")
+  (execute-sql sess "BEGIN")
+  (execute-sql sess "CREATE TEMP TABLE shadow_t (id INT PRIMARY KEY)")
+  (execute-sql sess "INSERT INTO shadow_t VALUES (99)")
+  (exec-statement sess (asql.sql::make-stmt-truncate :tables '("shadow_t" "perm_t")) nil)
+  (assert (null (exec-result-rows (execute-sql sess "SELECT * FROM shadow_t"))))
+  (assert (null (exec-result-rows (execute-sql sess "SELECT * FROM perm_t"))))
+  (execute-sql sess "COMMIT")
+  (assert (equal (exec-result-rows (execute-sql shared "SELECT id FROM shadow_t ORDER BY id"))
+                 '((1) (2))))
+  (assert (null (exec-result-rows (execute-sql shared "SELECT id FROM perm_t")))))
+
+;; 2. P0: DELETE FROM perm USING temp_src (and UPDATE FROM / WHERE subquery)
+;;    referencing a shadowing TEMP table in an isolated tx must fail loudly
+;;    with 0A000 and leave both session and shared untouched.
+(let* ((shared (open-db ":memory:"))
+       (sess (%make-sess shared)))
+  (execute-sql shared "CREATE TABLE perm (id INT PRIMARY KEY, v INT)")
+  (execute-sql shared "INSERT INTO perm VALUES (1, 10), (2, 20), (3, 30)")
+  (execute-sql shared "CREATE TABLE src (id INT)")
+  (execute-sql shared "INSERT INTO src VALUES (1), (2), (3)")
+  (execute-sql sess "BEGIN")
+  (execute-sql sess "CREATE TEMP TABLE src (id INT)")
+  (execute-sql sess "INSERT INTO src VALUES (2)")
+  (%expect-err-code "0A000"
+    (lambda ()
+      (exec-statement sess (asql.sql::make-stmt-delete
+                            :table "perm"
+                            :using (asql.sql::make-table-ref :name "src")
+                            :where (asql.sql::make-binary-expr
+                                    :op :eq
+                                    :left (asql.sql::make-col-expr :table "perm" :name "id")
+                                    :right (asql.sql::make-col-expr :table "src" :name "id")))
+                      nil)))
+  (%expect-err-code "0A000"
+    (lambda ()
+      (exec-statement sess (asql.sql::make-stmt-update
+                            :table "perm"
+                            :sets (list (cons "v" (asql.sql::make-lit-expr :value 99)))
+                            :from (asql.sql::make-table-ref :name "src")
+                            :where (asql.sql::make-binary-expr
+                                    :op :eq
+                                    :left (asql.sql::make-col-expr :table "perm" :name "id")
+                                    :right (asql.sql::make-col-expr :table "src" :name "id")))
+                      nil)))
+  ;; WHERE IN subquery referencing temp src also fails loudly with 0A000.
+  (%expect-err-code "0A000"
+    (lambda ()
+      (execute-sql sess "DELETE FROM perm WHERE id IN (SELECT id FROM src)")))
+  ;; Both session and shared perm must still have all 3 untouched rows.
+  (assert (equal (exec-result-rows (execute-sql sess "SELECT id, v FROM perm ORDER BY id"))
+                 '((1 10) (2 20) (3 30))))
+  (execute-sql sess "COMMIT")
+  (assert (equal (exec-result-rows (execute-sql shared "SELECT id, v FROM perm ORDER BY id"))
+                 '((1 10) (2 20) (3 30)))))
+
+;; 3. P1: Renaming a TEMP table rewrites dependent TEMP trigger targets and
+;;    TEMP FK parent references atomically (without touching permanent shadow).
+(let ((db (open-db ":memory:")))
+  (execute-sql db "PRAGMA foreign_keys = ON")
+  (execute-sql db "CREATE TABLE par (id INT PRIMARY KEY)")
+  (execute-sql db "INSERT INTO par VALUES (1)")
+  (execute-sql db "CREATE TABLE log_perm (v INT)")
+  (execute-sql db "CREATE TRIGGER trg_perm AFTER INSERT ON par BEGIN INSERT INTO log_perm VALUES (NEW.id); END")
+  (execute-sql db "CREATE TEMP TABLE par (id INT PRIMARY KEY)")
+  (execute-sql db "INSERT INTO par VALUES (10)")
+  (execute-sql db "CREATE TEMP TABLE ch (id INT PRIMARY KEY, pid INT REFERENCES par(id))")
+  (execute-sql db "CREATE TEMP TABLE log_tmp (v INT)")
+  (execute-sql db "CREATE TEMP TRIGGER trg_tmp AFTER INSERT ON par BEGIN INSERT INTO log_tmp VALUES (NEW.id); END")
+  (execute-sql db "BEGIN")
+  (execute-sql db "ALTER TABLE par RENAME TO par2")
+  ;; TEMP trigger must now target par2 and fire on INSERT INTO par2.
+  (let ((tr (gethash "trg_tmp" (asql-db-temp-triggers db))))
+    (assert tr)
+    (assert (equal (asql-trigger-table tr) "par2")))
+  (execute-sql db "INSERT INTO par2 VALUES (20)")
+  (assert (equal (exec-result-rows (execute-sql db "SELECT v FROM log_tmp")) '((20))))
+  ;; Permanent trigger must still target par and remain untouched.
+  (let ((ptr (gethash "trg_perm" (asql-db-triggers db))))
+    (assert ptr)
+    (assert (equal (asql-trigger-table ptr) "par")))
+  ;; TEMP FK on ch must now reference par2 (accept 20, reject 999).
+  (execute-sql db "INSERT INTO ch VALUES (1, 20)")
+  (%expect-err-code "23503"
+    (lambda () (execute-sql db "INSERT INTO ch VALUES (2, 999)")))
+  ;; ROLLBACK must restore pre-rename FK parent and trigger target cleanly.
+  (execute-sql db "ROLLBACK")
+  (assert (gethash "par" (db-temp-tables db)))
+  (assert (null (gethash "par2" (db-temp-tables db))))
+  (assert (equal (asql-trigger-table (gethash "trg_tmp" (asql-db-temp-triggers db))) "par"))
+  (let* ((ch (gethash "ch" (db-temp-tables db)))
+         (fk (first (colinfo-fks (aref (asql-table-columns ch) 1)))))
+    (assert (equal (asql.sql::fk-def-parent fk) "par"))))
 (format t "OK~%")
 """
         self._assert_lisp_ok(code)

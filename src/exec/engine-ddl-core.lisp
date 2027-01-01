@@ -1914,14 +1914,127 @@ during tx-replay-into-shared regardless of later shadowing)."
        (and tbls (every (lambda (tn) (%stmt-target-temp-p db tn)) tbls))))
     (t nil)))
 
+(defun %table-ref-temp-p (db ref &optional ctes)
+  "T when TABLE-REF node REF resolves to a session-local TEMP table or TEMP view."
+  (when (asql.sql::table-ref-p ref)
+    (let* ((schema (asql.sql::table-ref-schema ref))
+           (name (asql.sql::table-ref-name ref))
+           (ns (and schema (string-downcase schema))))
+      (cond
+        ((and ns (or (string= ns "temp") (string= ns "pg_temp"))) t)
+        ((and ns (or (string= ns "main") (string= ns "public"))) nil)
+        ((and ns (attached-schema db ns)) nil)
+        ((and name (member (string-downcase name) ctes :test #'string=)) nil)
+        ((and name (%stmt-target-temp-p db name)) t)
+        ((and name (let ((v (db-lookup-view db schema name)))
+                     (and v (asql-view-temp v))))
+         t)
+        (t nil)))))
+
+(defun %from-touches-temp-p (db from ctes)
+  "T when FROM-clause AST node FROM references any session-local TEMP table or view."
+  (when from
+    (cond
+      ((consp from) (some (lambda (f) (%from-touches-temp-p db f ctes)) from))
+      ((asql.sql::table-ref-p from) (%table-ref-temp-p db from ctes))
+      ((asql.sql::subquery-ref-p from)
+       (%query-touches-temp-p db (asql.sql::subquery-ref-query from) ctes))
+      ((asql.sql::join-ref-p from)
+       (or (%from-touches-temp-p db (asql.sql::join-ref-left from) ctes)
+           (%from-touches-temp-p db (asql.sql::join-ref-right from) ctes)
+           (%expr-touches-temp-p db (asql.sql::join-ref-on from) ctes)))
+      (t nil))))
+
+(defun %expr-touches-temp-p (db expr ctes)
+  "T when expression AST node EXPR contains a subquery referencing a TEMP table or view."
+  (when expr
+    (let ((found nil))
+      (labels ((scan (e)
+                 (when (and e (not found))
+                   (cond
+                     ((asql.sql::subquery-expr-p e)
+                      (when (%query-touches-temp-p db (asql.sql::subquery-expr-query e) ctes)
+                        (setq found t)))
+                     ((asql.sql::exists-expr-p e)
+                      (when (%query-touches-temp-p db (asql.sql::exists-expr-query e) ctes)
+                        (setq found t)))
+                     ((asql.sql::in-expr-p e)
+                      (scan (asql.sql::in-expr-arg e))
+                      (dolist (it (asql.sql::in-expr-items e)) (scan it))
+                      (when (and (asql.sql::in-expr-query e)
+                                 (%query-touches-temp-p db (asql.sql::in-expr-query e) ctes))
+                        (setq found t)))
+                     ((asql.sql::quantified-expr-p e)
+                      (scan (asql.sql::quantified-expr-left e))
+                      (when (and (asql.sql::quantified-expr-query e)
+                                 (%query-touches-temp-p db (asql.sql::quantified-expr-query e) ctes))
+                        (setq found t)))
+                     (t (dolist (c (asql.sql::expr-subexprs e)) (scan c)))))))
+        (scan expr))
+      found)))
+
+(defun %query-touches-temp-p (db query ctes)
+  "T when SELECT / SETOP / WITH query AST node QUERY references a TEMP table or view."
+  (when query
+    (cond
+      ((stmt-select-p query)
+       (or (%from-touches-temp-p db (stmt-select-from query) ctes)
+           (some (lambda (si) (%expr-touches-temp-p db (select-item-expr si) ctes))
+                 (stmt-select-columns query))
+           (%expr-touches-temp-p db (stmt-select-where query) ctes)
+           (some (lambda (e) (%expr-touches-temp-p db e ctes))
+                 (stmt-select-group-by query))
+           (%expr-touches-temp-p db (stmt-select-having query) ctes)
+           (some (lambda (oi) (%expr-touches-temp-p db (order-item-expr oi) ctes))
+                 (stmt-select-order-by query))))
+      ((stmt-setop-p query)
+       (or (%query-touches-temp-p db (stmt-setop-left query) ctes)
+           (%query-touches-temp-p db (stmt-setop-right query) ctes)))
+      ((stmt-with-p query)
+       (let ((inner ctes))
+         (or (some (lambda (c)
+                     (let* ((nm (string-downcase (asql.sql::cte-def-name c)))
+                            (qscope (if (asql.sql::cte-def-recursive c)
+                                        (cons nm inner)
+                                        inner))
+                            (hit (%query-touches-temp-p db (asql.sql::cte-def-query c) qscope)))
+                       (push nm inner)
+                       hit))
+                   (stmt-with-ctes query))
+             (%query-touches-temp-p db (stmt-with-query query) inner))))
+      (t nil))))
+
+(defun %tx-rewrite-truncate-perm (db stmt)
+  "For STMT-TRUNCATE in an isolated tx, return NIL if all targets are temp,
+the original STMT if all targets are permanent, or a rewritten STMT-TRUNCATE
+containing only resolved permanent target names when mixed."
+  (let ((tbls (asql.sql::stmt-truncate-tables stmt))
+        (has-temp nil)
+        (perm-keys nil))
+    (dolist (raw tbls)
+      (if (%stmt-target-temp-p db raw)
+          (setq has-temp t)
+          (push (db-catalog-key db raw) perm-keys)))
+    (cond
+      ((null perm-keys) nil)
+      ((not has-temp) stmt)
+      (t (asql.sql::make-stmt-truncate
+          :tables (nreverse perm-keys)
+          :restart-identity (asql.sql::stmt-truncate-restart-identity stmt)
+          :cascade (asql.sql::stmt-truncate-cascade stmt))))))
+
 (defun tx-log-record (db stmt params)
   (when (and (db-isolated-p db) (asql-db-tx-active db)
              (tx-replayable-p stmt)
              (not (stmt-touches-temp-p db stmt)))
-    (let ((serials (and (consp *tx-serial-allocs*)
-                        (cdr *tx-serial-allocs*)
-                        (nreverse (cdr *tx-serial-allocs*)))))
-      (push (list stmt params serials) (asql-db-txlog db))))
+    (let ((rec-stmt (if (asql.sql::stmt-truncate-p stmt)
+                        (%tx-rewrite-truncate-perm db stmt)
+                        stmt)))
+      (when rec-stmt
+        (let ((serials (and (consp *tx-serial-allocs*)
+                            (cdr *tx-serial-allocs*)
+                            (nreverse (cdr *tx-serial-allocs*)))))
+          (push (list rec-stmt params serials) (asql-db-txlog db))))))
   (values))
 
 (defun %parse-dml-count (tag)
@@ -2794,9 +2907,16 @@ return (values INNER-QUERY COL-ALIASES T); otherwise (values Q NIL NIL)."
 
 (defvar *orig-exec-alter-rename-table* (symbol-function 'exec-alter-rename-table))
 
+(defun %copy-fk-def-with-parent (fk new-parent)
+  (let ((nf (asql.sql::copy-fk-def fk)))
+    (setf (asql.sql::fk-def-parent nf) new-parent)
+    nf))
+
 (defun exec-alter-rename-table (db stmt)
   "Handle ALTER TABLE tbl RENAME TO new-name on TEMP tables without leaking
-them into the permanent catalog hash; delegate permanent tables to ddl.lisp."
+them into the permanent catalog hash; atomically rewrites TEMP indexes,
+TEMP triggers, TEMP FK parent references, and TEMP autoinc entries.
+Delegates permanent tables to ddl.lisp."
   (let* ((old (stmt-alter-rename-table-table stmt))
          (new (stmt-alter-rename-table-new-name stmt))
          (tbl (find-table-for-query db old)))
@@ -2807,32 +2927,112 @@ them into the permanent catalog hash; delegate permanent tables to ddl.lisp."
             (error 'sql-runtime-error :code "42P07"
                    :message (format nil "there is already another table or index with this name: ~A"
                                     new)))
-          (remhash old (db-temp-tables db))
-          (setf (asql-table-name tbl) new)
-          (setf (gethash new (db-temp-tables db)) tbl)
-          (let ((inames nil)
-                (ti (db-temp-indexes db)))
-            (maphash (lambda (k v)
-                       (when (string= (asql-index-table v) old) (push k inames)))
+          ;; Stage all rewritten structures before mutating any temp hash so a
+          ;; failure mid-rewrite leaves the temp catalog unchanged.
+          (let ((idx-updates nil)
+                (trg-updates nil)
+                (fk-updates nil)
+                (ti (db-temp-indexes db))
+                (tt (db-temp-tables db))
+                (ttrg (asql-db-temp-triggers db)))
+            (maphash (lambda (k ix)
+                       (when (string= (asql-index-table ix) old)
+                         (push (cons k
+                                     (make-asql-index
+                                      :name (asql-index-name ix)
+                                      :table new
+                                      :columns (asql-index-columns ix)
+                                      :unique (asql-index-unique ix)
+                                      :predicate (let ((p (asql-index-predicate ix)))
+                                                   (and p (rename-table-in-expr p old new)))
+                                      :predicate-text (asql-index-predicate-text ix)
+                                      :entries (asql-index-entries ix)
+                                      :seq (asql-index-seq ix)
+                                      :key-exprs (let ((ks (asql-index-key-exprs ix)))
+                                                   (and ks
+                                                        (mapcar (lambda (e)
+                                                                  (rename-table-in-expr e old new))
+                                                                ks)))
+                                      :key-texts (asql-index-key-texts ix)))
+                               idx-updates)))
                      ti)
-            (dolist (k inames)
-              (let ((ix (gethash k ti)))
-                (setf (gethash k ti)
-                      (make-asql-index :name (asql-index-name ix)
-                                       :table new
-                                       :columns (asql-index-columns ix)
-                                       :unique (asql-index-unique ix)
-                                       :predicate (let ((p (asql-index-predicate ix)))
-                                                    (and p (rename-table-in-expr p old new)))
-                                       :predicate-text (asql-index-predicate-text ix)
-                                       :entries (asql-index-entries ix)
-                                       :seq (asql-index-seq ix)
-                                       :key-exprs (let ((ks (asql-index-key-exprs ix)))
-                                                    (and ks
-                                                         (mapcar (lambda (e)
-                                                                   (rename-table-in-expr e old new))
-                                                                 ks)))
-                                       :key-texts (asql-index-key-texts ix))))))
+            (when ttrg
+              (maphash (lambda (k v)
+                         (let* ((rw (if (fboundp 'rewrite-trigger-struct)
+                                        (funcall 'rewrite-trigger-struct v (list (cons old new)))
+                                        v))
+                                (needs-target (string= (asql-trigger-table rw) old)))
+                           (cond
+                             (needs-target
+                              (push (cons k
+                                          (make-asql-trigger
+                                           :name (asql-trigger-name rw) :table new
+                                           :timing (asql-trigger-timing rw)
+                                           :event (asql-trigger-event rw)
+                                           :of-columns (asql-trigger-of-columns rw)
+                                           :when (asql-trigger-when rw)
+                                           :body-stmts (asql-trigger-body-stmts rw)
+                                           :body-text (asql-trigger-body-text rw)
+                                           :temp (asql-trigger-temp rw)
+                                           :seq (asql-trigger-seq rw)))
+                                    trg-updates))
+                             ((not (eq rw v))
+                              (push (cons k rw) trg-updates)))))
+                       ttrg))
+            (maphash (lambda (k ctbl)
+                       (declare (ignore k))
+                       (let* ((cols (asql-table-columns ctbl))
+                              (n (length cols))
+                              (cols-changed nil)
+                              (new-cols nil)
+                              (comp (asql-table-foreign-keys ctbl))
+                              (comp-changed nil)
+                              (new-comp nil))
+                         (dotimes (i n)
+                           (let* ((c (aref cols i))
+                                  (fks (colinfo-fks c)))
+                             (when (some (lambda (fk) (string= (asql.sql::fk-def-parent fk) old)) fks)
+                               (unless cols-changed
+                                 (setq cols-changed t
+                                       new-cols (vec-copy cols)))
+                               (let ((nc (copy-colinfo c)))
+                                 (setf (colinfo-fks nc)
+                                       (mapcar (lambda (fk)
+                                                 (if (string= (asql.sql::fk-def-parent fk) old)
+                                                     (%copy-fk-def-with-parent fk new)
+                                                     fk))
+                                               fks))
+                                 (setf (aref new-cols i) nc)))))
+                         (when (some (lambda (entry)
+                                       (string= (asql.sql::fk-def-parent (second entry)) old))
+                                     comp)
+                           (setq comp-changed t
+                                 new-comp (mapcar (lambda (entry)
+                                                    (let ((fk (second entry)))
+                                                      (if (string= (asql.sql::fk-def-parent fk) old)
+                                                          (list (first entry) (%copy-fk-def-with-parent fk new))
+                                                          entry)))
+                                                  comp)))
+                         (when (or cols-changed comp-changed)
+                           (push (list ctbl cols-changed new-cols comp-changed new-comp)
+                                 fk-updates))))
+                     tt)
+            ;; Commit all staged updates atomically.
+            (remhash old tt)
+            (setf (asql-table-name tbl) new)
+            (setf (gethash new tt) tbl)
+            (multiple-value-bind (av present) (gethash old (db-temp-autoinc db))
+              (when present
+                (remhash old (db-temp-autoinc db))
+                (setf (gethash new (db-temp-autoinc db)) av)))
+            (dolist (u idx-updates)
+              (setf (gethash (car u) ti) (cdr u)))
+            (dolist (u trg-updates)
+              (setf (gethash (car u) ttrg) (cdr u)))
+            (dolist (u fk-updates)
+              (destructuring-bind (ctbl cc nc fcc nfc) u
+                (when cc (setf (asql-table-columns ctbl) nc))
+                (when fcc (setf (asql-table-foreign-keys ctbl) nfc)))))
           (make-exec-result :command-p t :tag "ALTER TABLE"))
         (funcall *orig-exec-alter-rename-table* db stmt))))
 
