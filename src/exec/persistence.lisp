@@ -1587,6 +1587,7 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
             (wal (asql-db-wal db))
             (changed-layouts nil)
             (changed-roots nil)
+            (pending-ix-entries nil)
             (ok nil)
             (recyclable nil))
         (unwind-protect
@@ -1731,17 +1732,10 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
                                  (setq cur-root
                                        (asql.storage::btree-insert pager cur-root key rowid))
                                  (when (asql-index-entries ix)
-                                   (push (cons key rowid) (asql-index-entries ix)))))
+                                   (push (list ix key rowid) pending-ix-entries))))
                              (unless (eql cur-root old-root)
                                (push (cons iname cur-root) changed-roots)))))))))
-               ;; 3. Refresh spine metadata for tables whose row list head changed.
-               (dolist (plan plans)
-                 (let ((snap (second plan))
-                       (rows (seventh plan))
-                       (same-spine (eighth plan)))
-                   (unless same-spine
-                     (setf (hs-rows-head snap) rows
-                           (hs-cell-idx snap) nil))))
+               ;; 3. Defer spine metadata updates until after commit-tx (Astra #1/#2/#4).
                ;; 4. Persist catalog/meta ONLY when needed; otherwise stage dirty frames directly.
                (let* ((catalog-changed (or changed-layouts changed-roots))
                       (meta-changed (or (not (eql (asql.storage::pg-n-pages pager) n-pages))
@@ -1773,16 +1767,23 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
                        (when meta-changed
                          (asql.storage::%pager-write-meta pager))))
                  (commit-tx tm)
-                 (when (null wal)
-                   (asql.storage::pager-fsync-file pager))
-                 (when recyclable
-                   (let ((ctab (asql.storage::pg-committed-staging pager)))
-                     (dolist (rec recyclable)
-                       (let ((rpid (car rec))
-                             (old-buf (cdr rec)))
-                         (when (or (null ctab)
-                                   (not (eq old-buf (gethash rpid ctab))))
-                           (%push-stage-buf old-buf))))))
+                 ;; Publish all in-memory state immediately after commit-tx (before
+                 ;; non-WAL fsync or staging buffer recycling) so a post-commit error
+                 ;; cannot leave layout/roots/index-entries/dirty flags stale.
+                 (dolist (entry pending-ix-entries)
+                   (let ((ix (first entry)))
+                     (when (asql-index-entries ix)
+                       (push (cons (second entry) (third entry))
+                             (asql-index-entries ix)))))
+                 (dolist (plan plans)
+                   (let ((snap (second plan))
+                         (appends (sixth plan))
+                         (rows (seventh plan))
+                         (same-spine (eighth plan)))
+                     (when (or appends (not same-spine))
+                       (setf (hs-cell-idx snap) nil))
+                     (unless same-spine
+                       (setf (hs-rows-head snap) rows))))
                  (when catalog-changed
                    (setf (asql-db-layout db) new-heaps
                          (asql-db-btree-roots db) new-roots))
@@ -1799,7 +1800,17 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
                               heap-tab)))
                  (setf (asql-db-persist-valid db) t)
                  (db-clear-dirty db)
-                 (setq ok t)))
+                 (setq ok t)
+                 (when (null wal)
+                   (asql.storage::pager-fsync-file pager))
+                 (when recyclable
+                   (let ((ctab (asql.storage::pg-committed-staging pager)))
+                     (dolist (rec recyclable)
+                       (let ((rpid (car rec))
+                             (old-buf (cdr rec)))
+                         (when (or (null ctab)
+                                   (not (eq old-buf (gethash rpid ctab))))
+                           (%push-stage-buf old-buf))))))))
           (unless ok
             (%clear-heap-snaps pager)))
         ok))))
