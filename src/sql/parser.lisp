@@ -1260,7 +1260,9 @@ program, exactly like SQLite."
               ((eq nv *p-lparen*)
                (if (and (postgres-dialect-p)
                         (string-equal name "array")
-                        (or (kw-at-p 1 *kw-select*) (kw-at-p 1 *kw-with*)))
+                        (or (kw-at-p 1 *kw-select*)
+                            (kw-at-p 1 *kw-with*)
+                            (kw-at-p 1 *kw-values*)))
                    (progn
                      (advance-tok)
                      (let ((q (parse-select)))
@@ -2399,10 +2401,12 @@ source text."
                          ((col-expr-p expr) (col-expr-name expr))
                          ((and (postgres-dialect-p) (func-expr-p expr))
                           (let ((fn (string-downcase (func-expr-name expr))))
-                            (if (and (>= (length fn) 10)
-                                     (string= (subseq fn 0 10) "__asql_pg_"))
-                                "?column?"
-                                fn)))
+                            (cond
+                              ((string= fn "__asql_pg_array_lit") "array")
+                              ((and (>= (length fn) 10)
+                                    (string= (subseq fn 0 10) "__asql_pg_"))
+                               "?column?")
+                              (t fn))))
                          (t (token-span-text start))))))
     (make-select-item :expr expr :alias name)))
 

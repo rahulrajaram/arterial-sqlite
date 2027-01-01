@@ -182,6 +182,24 @@ class TestPgArraysAndReturning(unittest.TestCase):
             _, _, err = _q(c, "SELECT ARRAY(SELECT 1, 2)")
             self.assertEqual(err, "42601")
 
+            # P1-10: non-SELECT subquery ASTs inside ARRAY(...)
+            cols, rows, err = _q(c, "SELECT ARRAY(SELECT 1 UNION ALL SELECT 2)")
+            self.assertIsNone(err)
+            self.assertEqual(cols, ["array"])
+            self.assertEqual(rows, [["{1,2}"]])
+
+            cols, rows, err = _q(
+                c, "SELECT ARRAY(WITH q AS (SELECT 1 AS x) SELECT x FROM q)"
+            )
+            self.assertIsNone(err)
+            self.assertEqual(cols, ["array"])
+            self.assertEqual(rows, [["{1}"]])
+
+            cols, rows, err = _q(c, "SELECT ARRAY(VALUES (1), (2))")
+            self.assertIsNone(err)
+            self.assertEqual(cols, ["array"])
+            self.assertEqual(rows, [["{1,2}"]])
+
     def test_array_concat(self) -> None:
         cases = [
             ("SELECT ARRAY[1,2] || 3", [["{1,2,3}"]]),
@@ -195,6 +213,16 @@ class TestPgArraysAndReturning(unittest.TestCase):
             ("SELECT ARRAY[1,2] || NULL::int[]", [["{1,2}"]]),
             ("SELECT ARRAY[1,2] || '{}'::int[]", [["{1,2}"]]),
             ("SELECT '{}'::int[] || 1", [["{1}"]]),
+            # P1-08: NULL/unknown literal rules for array concat
+            ("SELECT ARRAY[1] || NULL", [["{1}"]]),
+            ("SELECT NULL || ARRAY[1]", [["{1}"]]),
+            ("SELECT NULL::int[] || NULL::int[]", [[None]]),
+            ("SELECT ARRAY[1] || '{2,3}'", [["{1,2,3}"]]),
+            ("SELECT '{2,3}' || ARRAY[1]", [["{2,3,1}"]]),
+        ]
+        errors = [
+            ("SELECT ARRAY[1] || '2'", "22P02"),
+            ("SELECT '2' || ARRAY[1]", "22P02"),
         ]
         with self._pg() as c:
             for sql, expected in cases:
@@ -202,6 +230,10 @@ class TestPgArraysAndReturning(unittest.TestCase):
                     _, rows, err = _q(c, sql)
                     self.assertIsNone(err)
                     self.assertEqual(rows, expected)
+            for sql, expected_err in errors:
+                with self.subTest(sql=sql):
+                    _, _, err = _q(c, sql)
+                    self.assertEqual(err, expected_err)
 
     def test_array_1d_casts_and_malformed_literals(self) -> None:
         valid = [
@@ -210,6 +242,30 @@ class TestPgArraysAndReturning(unittest.TestCase):
             ("SELECT ARRAY[1,2,3]::text[]::int[]::float8[]", [["{1,2,3}"]]),
             ("SELECT '{null,n\\ull,\"null\"}'::text[]", [['{NULL,"null","null"}']]),
             ("SELECT '{ ab\\c , \"ab\\\"c\" }'::text[]", [['{abc,"ab\\"c"}']]),
+            # P1-12: non-finite float8[] formatting and comparison
+            ("SELECT '{Infinity,-Infinity,NaN}'::float8[]", [["{Infinity,-Infinity,NaN}"]]),
+            (
+                "SELECT '{Infinity,-Infinity,NaN}'::float8[] = '{Infinity,-Infinity,NaN}'::float8[]",
+                [["t"]],
+            ),
+            ("SELECT '{NaN}'::float8[] > '{Infinity}'::float8[]", [["t"]]),
+            # P1-09: exact numeric[] formatting and comparison beyond IEEE-754 double precision
+            ("SELECT '{1.20}'::numeric[]", [["{1.20}"]]),
+            (
+                "SELECT '{9007199254740993}'::numeric[] = '{9007199254740992}'::numeric[]",
+                [["f"]],
+            ),
+            ("SELECT '{1.00}'::numeric[] = '{1.0}'::numeric[]", [["t"]]),
+            ("SELECT '{1e20}'::numeric[] = '{100000000000000000000}'::numeric[]", [["t"]]),
+            # P1-11: explicit [lb:ub]= bounds preserved and compared
+            ("SELECT '[0:1]={1,2}'::int[]", [["[0:1]={1,2}"]]),
+            ("SELECT '[1:2]={1,2}'::int[]", [["{1,2}"]]),
+            ("SELECT '[0:1]={1,2}'::int[] = '{1,2}'::int[]", [["f"]]),
+            ("SELECT '[0:1]={1,2}'::int[] = '[0:1]={1,2}'::int[]", [["t"]]),
+            ("SELECT '[0:1]={1,2}'::int[] = '[1:2]={1,2}'::int[]", [["f"]]),
+            ("SELECT '[1:2]={1,2}'::int[] = '{1,2}'::int[]", [["t"]]),
+            ("SELECT '[0:1]={1,2}'::int[] < '{1,2}'::int[]", [["t"]]),
+            ("SELECT '[2:3]={1,2}'::int[] > '{1,2}'::int[]", [["t"]]),
         ]
         invalid = [
             "SELECT '{\"a\"b}'::text[]",
@@ -222,6 +278,11 @@ class TestPgArraysAndReturning(unittest.TestCase):
             "SELECT '{1,}'::text[]",
             "SELECT '{1,abc}'::int[]",
         ]
+        bound_errors = [
+            ("SELECT '[1:0]={}'::int[]", "2202E"),
+            ("SELECT '[2147483646:2147483647]={1,2}'::int[]", "54000"),
+            ("SELECT '[21474836488:21474836489]={1,2}'::int[]", "54000"),
+        ]
         with self._pg() as c:
             for sql, expected in valid:
                 with self.subTest(sql=sql):
@@ -232,6 +293,10 @@ class TestPgArraysAndReturning(unittest.TestCase):
                 with self.subTest(sql=sql):
                     _, _, err = _q(c, sql)
                     self.assertEqual(err, "22P02")
+            for sql, expected_err in bound_errors:
+                with self.subTest(sql=sql):
+                    _, _, err = _q(c, sql)
+                    self.assertEqual(err, expected_err)
 
     def test_scalar_op_any_all_array(self) -> None:
         cases = [
@@ -270,6 +335,12 @@ class TestPgArraysAndReturning(unittest.TestCase):
             ("SELECT 'a' ~ ALL ('{a,ab}')", [["f"]]),
             ("SELECT 'a' !~ ALL ('{b,c}')", [["t"]]),
             ("SELECT 'a' ~* ANY ('{B,A}')", [["t"]]),
+            # P1-07: bigint, float8, and bool ANY/ALL scalar coercion
+            ("SELECT 2147483648::bigint = ANY ('{2147483648}'::bigint[])", [["t"]]),
+            ("SELECT 1 = ANY ('{1.5,1}'::float8[])", [["t"]]),
+            ("SELECT true = ANY (ARRAY[true,false])", [["t"]]),
+            ("SELECT false = ANY (ARRAY[true,false])", [["t"]]),
+            ("SELECT true = ANY ('{t,f}'::bool[])", [["t"]]),
         ]
         errors = [
             ("SELECT 33 * ANY ('{1,2,3}')", "42809"),
@@ -280,6 +351,10 @@ class TestPgArraysAndReturning(unittest.TestCase):
             ("SELECT 33 * ANY (NULL)", "42809"),
             ("SELECT 33 * ANY ('not_an_array')", "42809"),
             ("SELECT 33 = ANY ('not_an_array')", "22P02"),
+            # P1-06: typed non-array scalar expressions raise 42809
+            ("SELECT 1 = ANY ('{1}'::text)", "42809"),
+            ("SELECT 1 = ANY (NULL::int)", "42809"),
+            ("SELECT 'a' = ANY ('{a}'::text)", "42809"),
         ]
         with self._pg() as c:
             for sql, expected in cases:
@@ -321,6 +396,27 @@ class TestPgArraysAndReturning(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(rows, [["t"]])
 
+            # P1-05: inferred element types on ARRAY[...] constructors
+            _, rows, err = _q(c, "SELECT ARRAY[2] < ARRAY[10]")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["t"]])
+
+            _, rows, err = _q(c, "SELECT ARRAY[10] > ARRAY[2]")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["t"]])
+
+            _, rows, err = _q(c, "SELECT ARRAY[2]::text[] < ARRAY[10]::text[]")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["f"]])
+
+            _, rows, err = _q(c, "SELECT ARRAY[1,2] < ARRAY[1,10]")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["t"]])
+
+            _, rows, err = _q(c, "SELECT ARRAY[2] = ARRAY[2.0]")
+            self.assertIsNone(err)
+            self.assertEqual(rows, [["t"]])
+
             # Unknown array element type fails with 42704 and relation is not created.
             _, _, err = _q(c, "CREATE TEMP TABLE t1 (f1 int8_tbl[])")
             self.assertEqual(err, "42704")
@@ -345,6 +441,12 @@ class TestPgArraysAndReturning(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(cols, ["f3", "f2", "f1", "least"])
             self.assertEqual(rows, [["42", "more", "3", "3"]])
+
+            # P2-06: RETURNING ARRAY[1] defaults to column name `array'
+            cols, rows, err = _q(c, "INSERT INTO foo VALUES (4, 'arr', 9) RETURNING ARRAY[1]")
+            self.assertIsNone(err)
+            self.assertEqual(cols, ["array"])
+            self.assertEqual(rows, [["{1}"]])
 
         with self._sq() as c:
             _, rows, err = _q(c, "SELECT '{1,2}' || '3'")
