@@ -437,7 +437,9 @@ unqualified column names still raise 42702)."
                           (residual (cadr plan))
                           (rows (cond
                                   ((or (null lrows) (null rrows)) nil)
-                                  ((and keys (not (nocase-join-p on nil db)))
+                                  ((and keys
+                                        (not (nocase-join-p on nil db))
+                                        (not (%mixed-affinity-join-p on nil lgroups rgroups db)))
                                    (hash-join-rows lrows rrows keys residual groups outers db params
                                                    :inner lwidth rwidth))
                                   (t
@@ -446,6 +448,106 @@ unqualified column names still raise 42702)."
                      (make-rsource :groups groups :rows rows)))))
       (load-leaves ref)
       (values (build-node ref) remaining))))
+
+(defun %mixed-affinity-join-p (on using lgroups rgroups db)
+  "True in SQLite mode when an equi-join ON / USING clause compares columns
+whose declared affinities require SQLite comparison coercion (e.g. INTEGER vs
+BLOB/TEXT or TEXT vs NONE), which a raw hash-join key cannot honor."
+  (when (postgres-dialect-p)
+    (return-from %mixed-affinity-join-p nil))
+  (let ((groups (append lgroups rgroups)))
+    (flet ((pair-needs-coercion-p (laff raff)
+             (multiple-value-bind (al ar) (sql-comparison-affinities laff raff)
+               (or al ar))))
+      (or (and on
+               (let ((found nil))
+                 (dolist (c (conjuncts on))
+                   (when (and (binary-expr-p c) (eq (binary-expr-op c) :eq))
+                     (let ((le (binary-expr-left c))
+                           (re (binary-expr-right c)))
+                       (when (and (col-expr-p le) (col-expr-p re))
+                         (let ((laff (db-column-affinity db (col-expr-name le) (col-expr-table le) groups))
+                               (raff (db-column-affinity db (col-expr-name re) (col-expr-table re) groups)))
+                           (when (pair-needs-coercion-p laff raff)
+                             (setq found t)))))))
+                 found))
+          (and using
+               (some (lambda (nm)
+                       (let ((la nil) (ra nil) (lfound nil) (rfound nil))
+                         (dolist (g lgroups)
+                           (when (find nm (cdr g) :test #'string=)
+                             (setq la (db-column-affinity db nm (car g) lgroups)
+                                   lfound t)
+                             (return)))
+                         (dolist (g rgroups)
+                           (when (find nm (cdr g) :test #'string=)
+                             (setq ra (db-column-affinity db nm (car g) rgroups)
+                                   rfound t)
+                             (return)))
+                         (and lfound rfound (pair-needs-coercion-p la ra))))
+                     using))))))
+
+(defun %sqlite-expr-has-bare-col-p (expr group-by)
+  "True when EXPR references a column outside aggregate calls that is not
+equivalent to any GROUP BY expression."
+  (let ((found nil))
+    (labels ((walk (e)
+               (cond
+                 ((or (null e) found) nil)
+                 ((aggregate-func-node-p e) nil)
+                 ((col-expr-p e)
+                  (unless (some (lambda (g) (%expr-equiv-p e g)) group-by)
+                    (setq found t)))
+                 (t
+                  (dolist (child (expr-subexprs e))
+                    (walk child))))))
+      (walk expr))
+    found))
+
+(defun %sqlite-minmax-bare-col-spec (agg-specs proj having group-by pg-p)
+  "In SQLite mode, when there is a single distinct-free MIN/MAX aggregate and
+the SELECT list or HAVING clause references a bare ungrouped column, return
+that AGG-SPEC so bucket representative rows come from the winning MIN/MAX row."
+  (when (not pg-p)
+    (let ((cand nil)
+          (cnt 0))
+      (dolist (sp agg-specs)
+        (when (and (null (agg-spec-canon-node sp))
+                   (or (eq (agg-spec-kind sp) :min)
+                       (eq (agg-spec-kind sp) :max)))
+          (incf cnt)
+          (setq cand sp)))
+      (when (and (= cnt 1)
+                 (not (agg-spec-distinct cand))
+                 (null (func-expr-order-by (agg-spec-node cand)))
+                 (or (some (lambda (p) (%sqlite-expr-has-bare-col-p (car p) group-by)) proj)
+                     (and having (%sqlite-expr-has-bare-col-p having group-by))))
+        cand))))
+
+(defun %sqlite-minmax-winning-row (mm-spec rows groups frame cg0 single-group-p rec-ec default-rep)
+  "In SQLite mode, return the row from ROWS containing the winning MIN or MAX
+value for MM-SPEC (for bare ungrouped columns).  Falls back to DEFAULT-REP when
+all rows are NULL or filtered out."
+  (let ((kind (agg-spec-kind mm-spec))
+        (carg (agg-spec-carg mm-spec))
+        (cfil (agg-spec-cfilter mm-spec))
+        (coll (agg-spec-coll mm-spec))
+        (best +sql-null+)
+        (best-row nil))
+    (dolist (r rows)
+      (when groups
+        (if single-group-p
+            (setf (colgroup-values cg0) r)
+            (fill-reusable-frame frame r)))
+      (when (or (null cfil) (sql-truthy-p (eval-expr cfil rec-ec)))
+        (let ((v (eval-expr carg rec-ec)))
+          (unless (sql-null-p v)
+            (if (null best-row)
+                (setq best v best-row r)
+                (let ((c (sql-value-compare v best coll)))
+                  (when (if (eq kind :min) (< c 0) (> c 0))
+                    (setq best v best-row r))))))))
+    (or best-row default-rep)))
 
 (defun %has-cross-join-p (ref)
   (and (join-ref-p ref)
@@ -601,7 +703,9 @@ multi-way joins like SQLite's 17-table select5.test queries."
                    (residual (cadr plan))
                    (rows (cond
                            ((or (null lrows) (null rrows)) nil)
-                           ((and keys (not (nocase-join-p on-expr nil db)))
+                           ((and keys
+                                 (not (nocase-join-p on-expr nil db))
+                                 (not (%mixed-affinity-join-p on-expr nil lgroups rgroups db)))
                             (hash-join-rows lrows rrows keys residual groups outers db params
                                             :inner lwidth rwidth))
                            (on-expr
@@ -3633,12 +3737,18 @@ Returns (values COLUMN-NAMES ROWS)."
                                                            (setq found t)))
                                                        having)
                                                       (when found t))))))
+                              (mm-spec (%sqlite-minmax-bare-col-spec agg-specs proj having group-by pg-p))
                               (passing nil))
                           (dolist (b buckets)
                             (let* ((amap (%compute-bucket-aggs agg-specs (gbucket-rows b) groups
                                                                db params outers
                                                                frame cg0 single-group-p rec-ec pg-p))
-                                   (bframe (row->frame groups (gbucket-rep b)))
+                                   (rep (if mm-spec
+                                            (%sqlite-minmax-winning-row mm-spec (gbucket-rows b)
+                                                                        groups frame cg0 single-group-p
+                                                                        rec-ec (gbucket-rep b))
+                                            (gbucket-rep b)))
+                                   (bframe (row->frame groups rep))
                                    (ec (make-ectx :frame bframe :outers outers :db db :params params
                                                   :agg amap)))
                               (when (if having-aliases

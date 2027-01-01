@@ -451,6 +451,72 @@
 
 ;;; --- PostgreSQL 17.12 scalar helpers (gated on postgres-dialect-p) ---------
 
+(defun %extra-pg-exp (args)
+  (require-exact-args "exp" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-exp +sql-null+))
+    (let ((sk (pg-special-float-kind v)))
+      (when sk
+        (return-from %extra-pg-exp
+          (case sk
+            (:nan "NaN")
+            (:pos-inf "Infinity")
+            (:neg-inf 0.0d0)))))
+    (let ((num (math-coerced-number v)))
+      (when (null num)
+        (error 'sql-runtime-error :code "22P02"
+               :message (format nil "invalid input syntax for type double precision: ~S" v)))
+      (let ((d (float num 1.0d0)))
+        (handler-case
+            (let ((r (float (exp d) 1.0d0)))
+              (cond
+                ((not (finite-double-p r))
+                 (error 'sql-runtime-error :code "22003"
+                        :message "value out of range: overflow"))
+                ((and (/= d 0.0d0) (= r 0.0d0))
+                 (error 'sql-runtime-error :code "22003"
+                        :message "value out of range: underflow"))
+                (t r)))
+          (floating-point-overflow ()
+            (error 'sql-runtime-error :code "22003"
+                   :message "value out of range: overflow"))
+          (floating-point-underflow ()
+            (error 'sql-runtime-error :code "22003"
+                   :message "value out of range: underflow"))
+          (sql-runtime-error (e)
+            (error e))
+          (error ()
+            (error 'sql-runtime-error :code "22003"
+                   :message (if (< d 0.0d0)
+                                "value out of range: underflow"
+                                "value out of range: overflow"))))))))
+
+(defun %extra-pg-ln (args)
+  (require-exact-args "ln" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v) (return-from %extra-pg-ln +sql-null+))
+    (let ((sk (pg-special-float-kind v)))
+      (when sk
+        (return-from %extra-pg-ln
+          (case sk
+            (:nan "NaN")
+            (:pos-inf "Infinity")
+            (:neg-inf (error 'sql-runtime-error :code "2201E"
+                             :message "cannot take logarithm of a negative number"))))))
+    (let ((num (math-coerced-number v)))
+      (when (null num)
+        (error 'sql-runtime-error :code "22P02"
+               :message (format nil "invalid input syntax for type double precision: ~S" v)))
+      (let ((d (float num 1.0d0)))
+        (cond
+          ((= d 0.0d0)
+           (error 'sql-runtime-error :code "2201E"
+                  :message "cannot take logarithm of zero"))
+          ((< d 0.0d0)
+           (error 'sql-runtime-error :code "2201E"
+                  :message "cannot take logarithm of a negative number"))
+          (t (float (log d) 1.0d0)))))))
+
 (defun %extra-pg-cbrt (args)
   (require-exact-args "cbrt" args 1)
   (let ((v (first args)))
@@ -553,9 +619,16 @@ handled, (values NIL NIL) otherwise."
     ((string= name "acosh") (values (%extra-math-1 name args #'acosh) t))
     ((string= name "atanh") (values (%extra-math-1 name args #'atanh) t))
     ;; Exp / log / pow / constants / rounding
-    ((string= name "exp")   (values (%extra-math-1 name args #'exp) t))
+    ((string= name "exp")
+     (values (if (postgres-dialect-p)
+                 (%extra-pg-exp args)
+                 (%extra-math-1 name args #'exp))
+             t))
     ((string= name "ln")
-     (values (%extra-math-1 name args (lambda (x) (if (<= x 0.0d0) (error "domain") (log x)))) t))
+     (values (if (postgres-dialect-p)
+                 (%extra-pg-ln args)
+                 (%extra-math-1 name args (lambda (x) (if (<= x 0.0d0) (error "domain") (log x)))))
+             t))
     ((string= name "log2")
      (values (%extra-math-1 name args (lambda (x) (if (<= x 0.0d0) (error "domain") (log x 2.0d0)))) t))
     ((string= name "log10")
