@@ -1,0 +1,341 @@
+{
+  "schema_version": 1,
+  "pg_version": "PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+  "input_sha256": "3e4aa27c8d8335c01a4aa29e937092bbc96ba62419a21a51654524afedf55941",
+  "steps": [
+    {
+      "sql": "SELECT CAST(2.5 AS INTEGER)",
+      "columns": [
+        "int4"
+      ],
+      "rows": [
+        [
+          "3"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT CAST(-2.5 AS INTEGER)",
+      "columns": [
+        "int4"
+      ],
+      "rows": [
+        [
+          "-3"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT CAST('99999999999999999999' AS BIGINT)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "22003",
+      "tx_status": "I",
+      "error_message": "value \"99999999999999999999\" is out of range for type bigint"
+    },
+    {
+      "sql": "SELECT CAST('abc' AS INTEGER)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "22P02",
+      "tx_status": "I",
+      "error_message": "invalid input syntax for type integer: \"abc\""
+    },
+    {
+      "sql": "SELECT CAST('not-a-date' AS DATE)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "22007",
+      "tx_status": "I",
+      "error_message": "invalid input syntax for type date: \"not-a-date\""
+    },
+    {
+      "sql": "SELECT 1.5 % 0.4",
+      "columns": [
+        "?column?"
+      ],
+      "rows": [
+        [
+          "0.3"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT 1 / 0",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "22012",
+      "tx_status": "I",
+      "error_message": "division by zero"
+    },
+    {
+      "sql": "SELECT 'Abc' LIKE 'abc'",
+      "columns": [
+        "?column?"
+      ],
+      "rows": [
+        [
+          "f"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT 'Abc' ILIKE 'abc'",
+      "columns": [
+        "?column?"
+      ],
+      "rows": [
+        [
+          "t"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT format_type(1043, NULL)",
+      "columns": [
+        "format_type"
+      ],
+      "rows": [
+        [
+          "character varying"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT format_type(1043, 64)",
+      "columns": [
+        "format_type"
+      ],
+      "rows": [
+        [
+          "character varying(60)"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT format_type(1043, 4)",
+      "columns": [
+        "format_type"
+      ],
+      "rows": [
+        [
+          "character varying"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT format_type(1042, 12)",
+      "columns": [
+        "format_type"
+      ],
+      "rows": [
+        [
+          "character(8)"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT format_type(1083, -1)",
+      "columns": [
+        "format_type"
+      ],
+      "rows": [
+        [
+          "time without time zone"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT format_type(700, -1)",
+      "columns": [
+        "format_type"
+      ],
+      "rows": [
+        [
+          "real"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT format_type(701, -1)",
+      "columns": [
+        "format_type"
+      ],
+      "rows": [
+        [
+          "double precision"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT btrim('  hi  ')",
+      "columns": [
+        "btrim"
+      ],
+      "rows": [
+        [
+          "hi"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT lpad('7', 3, '0')",
+      "columns": [
+        "lpad"
+      ],
+      "rows": [
+        [
+          "007"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT rpad('7', 3, '0')",
+      "columns": [
+        "rpad"
+      ],
+      "rows": [
+        [
+          "700"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT left('abcdef', 2)",
+      "columns": [
+        "left"
+      ],
+      "rows": [
+        [
+          "ab"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT right('abcdef', 2)",
+      "columns": [
+        "right"
+      ],
+      "rows": [
+        [
+          "ef"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT split_part('a,b,c', ',', 2)",
+      "columns": [
+        "split_part"
+      ],
+      "rows": [
+        [
+          "b"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT repeat('ab', 3)",
+      "columns": [
+        "repeat"
+      ],
+      "rows": [
+        [
+          "ababab"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT reverse('abc')",
+      "columns": [
+        "reverse"
+      ],
+      "rows": [
+        [
+          "cba"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "CREATE TABLE empty_rel (id INT)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "SELECT relpages FROM pg_catalog.pg_class WHERE relname = 'empty_rel'",
+      "columns": [
+        "relpages"
+      ],
+      "rows": [
+        [
+          "0"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    }
+  ]
+}
