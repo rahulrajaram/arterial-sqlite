@@ -135,7 +135,11 @@ consecutive arms.  Returns NIL when STMT is not such a chain."
 (defun from-references-name-p (ref name)
   "True when the FROM item REF mentions the table NAME anywhere inside it."
   (cond
-    ((table-ref-p ref) (and (string-equal (table-ref-name ref) name) t))
+    ((table-ref-p ref)
+     (let ((schema (asql.sql::table-ref-schema ref)))
+       (and (or (null schema) (string= schema ""))
+            (string-equal (table-ref-name ref) name)
+            t)))
     ((subquery-ref-p ref) (stmt-references-name-p (subquery-ref-query ref) name))
     ((join-ref-p ref)
      (or (from-references-name-p (join-ref-left ref) name)
@@ -412,7 +416,7 @@ unqualified column names still raise 42702)."
     ;; 1. Materialize all leaf sources in join order to collect full group schema.
     (labels ((load-leaves (n)
                (if (table-ref-p n)
-                   (let ((rs (build-from n db params outers)))
+                   (let ((rs (%select-build-from n db params outers)))
                      (push (cons n rs) leaf-rsrcs)
                      (setq all-groups (append all-groups (rsource-groups rs))))
                    (progn
@@ -653,7 +657,7 @@ multi-way joins like SQLite's 17-table select5.test queries."
          (empty-p nil))
     ;; 1. Build and locally filter every leaf table independently.
     (dolist (lr leaf-refs)
-      (let* ((rs (build-from lr db params outers))
+      (let* ((rs (%select-build-from lr db params outers))
              (groups (rsource-groups rs))
              (local-preds nil))
         (dolist (p preds)
@@ -802,7 +806,8 @@ p2-exec-perf scan path stays untouched."
     (let ((schema (asql.sql::table-ref-schema ref))
           (name (table-ref-name ref)))
       (when (and (pg-real-schema-name-p schema)
-                 (not (cte-lookup name)))
+                 (not (and (or (null schema) (string= schema ""))
+                           (cte-lookup name))))
         (let* ((alias (or (table-ref-alias ref) name))
                (key (db-catalog-key db name))
                (ht (db-fts-tables db))
@@ -2077,6 +2082,26 @@ Falls back to SORT-RECORDS otherwise."
                             (when (/= cmp 0)
                               (return (< cmp 0))))))))))))
 
+(defun %fast-pg-dec2-parts (x)
+  "Fast exact decimal parts (values mantissa scale) for finite double-float X
+whose value is exactly m/100 for integer |m| <= 9e13; NIL otherwise."
+  (when (and (floatp x) (= x x) (= (- x x) 0.0d0)
+             (<= (abs x) 90071992547409.0d0))
+    (if (zerop x)
+        (values 0 0)
+        (let* ((m (round (* x 100.0d0))))
+          (when (= x (/ (float m 1.0d0) 100.0d0))
+            (values m 2))))))
+
+(defun %pg-number-decimal-parts-inline (x)
+  "Fast decimal-parts extraction avoiding format/cache on 2-decimal money floats."
+  (if (integerp x)
+      (values x 0)
+      (multiple-value-bind (m s) (%fast-pg-dec2-parts x)
+        (if m
+            (values m s)
+            (%pg-number-decimal-parts-fast x)))))
+
 (defstruct fused-gb-group rep accs)
 (defstruct fused-agg-slot (cnt 0) (total +sql-null+) (overflow nil) (approx nil)
                           (dec-ok nil) (dec-init nil) (dec-m 0) (dec-s 0)
@@ -2165,7 +2190,7 @@ Falls back to SORT-RECORDS otherwise."
                      (when (fused-agg-slot-dec-ok st)
                        (if (and (floatp nv) (zerop nv))
                            nil
-                           (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast nv)
+                           (multiple-value-bind (mn sn) (%pg-number-decimal-parts-inline nv)
                              (if mn
                                  (multiple-value-bind (nm ns)
                                      (%pg-dec-add-fast (fused-agg-slot-dec-m st)
@@ -2703,7 +2728,7 @@ Otherwise returns (values :flat flat-ci gi ci). Returns NIL values if missing/am
                         (setf (fgbc-slot-dec-ok st) nil))))
                    (when (and (fgbc-slot-dec-ok st)
                               (not (and (floatp n) (zerop n))))
-                     (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast n)
+                     (multiple-value-bind (mn sn) (%pg-number-decimal-parts-inline n)
                        (if mn
                            (multiple-value-bind (nm ns)
                                (%pg-dec-add-fast (fgbc-slot-dec-m st)
@@ -2981,6 +3006,27 @@ Otherwise returns (values :flat flat-ci gi ci). Returns NIL values if missing/am
            (t
             (lambda (st lr rr)
               (%fgbc-update-slot st kind (%fgbc-eval-val vspec lr rr) pg-p coll))))))
+      ((and (eq kind :count) (null pfn) (consp vspec) (eq (first vspec) :col))
+       (let ((ci (third vspec)))
+         (if (eq (second vspec) :right)
+             (lambda (st lr rr)
+               (declare (ignore lr))
+               (unless (eq (aref rr ci) :sql-null)
+                 (setf (fgbc-slot-cnt st) (1+ (fgbc-slot-cnt st)))))
+             (lambda (st lr rr)
+               (declare (ignore rr))
+               (unless (eq (aref lr ci) :sql-null)
+                 (setf (fgbc-slot-cnt st) (1+ (fgbc-slot-cnt st))))))))
+      ((and (or (eq kind :sum) (eq kind :avg) (eq kind :total))
+            (null pfn) (consp vspec) (eq (first vspec) :col))
+       (let ((ci (third vspec)))
+         (if (eq (second vspec) :right)
+             (lambda (st lr rr)
+               (declare (ignore lr))
+               (%fgbc-update-slot st kind (aref rr ci) pg-p coll))
+             (lambda (st lr rr)
+               (declare (ignore rr))
+               (%fgbc-update-slot st kind (aref lr ci) pg-p coll)))))
       ((null pfn)
        (lambda (st lr rr)
          (%fgbc-update-slot st kind (%fgbc-eval-val vspec lr rr) pg-p coll)))
@@ -5248,6 +5294,97 @@ Returns (values OUTNAMES ROWS T) on match, or (values NIL NIL NIL) to fall back.
                                                                       db params outers))
                                         (values outnames out t)))))))))))))))))))))
 
+(defun %table-ref-schema-qualified-p (ref)
+  (and (table-ref-p ref)
+       (let ((s (asql.sql::table-ref-schema ref)))
+         (and s (not (string= s ""))))))
+
+(defun %from-collect-schema-cte-names (ref)
+  "Collect (values qualified-cte-names unqualified-cte-names) referenced directly in REF."
+  (let ((q nil) (u nil))
+    (labels ((walk (r)
+               (cond
+                 ((null r) nil)
+                 ((table-ref-p r)
+                  (let ((nm (table-ref-name r)))
+                    (when (cte-lookup nm)
+                      (if (%table-ref-schema-qualified-p r)
+                          (pushnew nm q :test #'string=)
+                          (pushnew nm u :test #'string=)))))
+                 ((join-ref-p r)
+                  (walk (join-ref-left r))
+                  (walk (join-ref-right r)))
+                 ((subquery-ref-p r)
+                  nil))))
+      (walk ref))
+    (values q u)))
+
+(defun %rewrite-mixed-schema-cte-join (ref db)
+  "When a JOIN-REF mixes qualified `public.t` and unqualified `t` for a CTE `t`,
+replace `public.t` with `main.t` when `t` resolves as a real main relation."
+  (cond
+    ((table-ref-p ref)
+     (let ((schema (asql.sql::table-ref-schema ref))
+           (name (table-ref-name ref)))
+       (if (and schema (string-equal schema "public") (cte-lookup name))
+           (multiple-value-bind (kind obj) (relation-resolve db schema name)
+             (declare (ignore obj))
+             (if kind
+                 (asql.sql::make-table-ref :schema "main"
+                                           :name name
+                                           :alias (or (table-ref-alias ref) name))
+                 (error 'sql-runtime-error :code "42P01"
+                        :message (format nil "no such table: ~A" name))))
+           ref)))
+    ((join-ref-p ref)
+     (asql.sql::make-join-ref :type (join-ref-type ref)
+                              :left (%rewrite-mixed-schema-cte-join (join-ref-left ref) db)
+                              :right (%rewrite-mixed-schema-cte-join (join-ref-right ref) db)
+                              :on (join-ref-on ref)
+                              :using (join-ref-using ref)
+                              :natural (join-ref-natural ref)))
+    (t ref)))
+
+(defun %select-index-source (db ref where params)
+  "Call INDEX-SOURCE without letting CTEs shadow schema-qualified table refs."
+  (if (and *cte-env* (%table-ref-schema-qualified-p ref))
+      (let ((*cte-env* nil))
+        (index-source db ref where params))
+      (index-source db ref where params)))
+
+(defun %select-build-from (ref db params outers)
+  "Call BUILD-FROM without ever resolving a schema-qualified table reference to a CTE."
+  (cond
+    ((null *cte-env*)
+     (build-from ref db params outers))
+    ((table-ref-p ref)
+     (if (%table-ref-schema-qualified-p ref)
+         (let ((*cte-env* nil))
+           (build-from ref db params outers))
+         (build-from ref db params outers)))
+    ((join-ref-p ref)
+     (multiple-value-bind (q u) (%from-collect-schema-cte-names ref)
+       (cond
+         ((null q)
+          (build-from ref db params outers))
+         ((not (some (lambda (nm) (member nm u :test #'string=)) q))
+          (if (labels ((has-subq-p (r)
+                         (cond ((subquery-ref-p r) t)
+                               ((join-ref-p r)
+                                (or (has-subq-p (join-ref-left r))
+                                    (has-subq-p (join-ref-right r))))
+                               (t nil))))
+                (has-subq-p ref))
+              (build-from (%rewrite-mixed-schema-cte-join ref db) db params outers)
+              (let ((*cte-env* (remove-if (lambda (entry)
+                                            (member (car entry) q :test #'string=))
+                                          *cte-env*)))
+                (build-from ref db params outers))))
+         (t
+          (build-from (%rewrite-mixed-schema-cte-join ref db) db params outers)))))
+    (t
+     (build-from ref db params outers))))
+
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
@@ -5295,7 +5432,7 @@ Returns (values COLUMN-NAMES ROWS)."
                                               (string-equal (table-ref-name from) "dbstat")))
                                  (%vtab-row-source from db where params outers)))
                              (unless (or use-rowid (%temp-shadowed-table-ref-p db from))
-                               (index-source db from where params))
+                               (%select-index-source db from where params))
                              (unless use-rowid
                                (try-window-topk-rsource stmt db params))
                              (if (and where (%has-cross-join-p from))
@@ -5305,7 +5442,7 @@ Returns (values COLUMN-NAMES ROWS)."
                                          (%build-inner-join-with-preds from (conjuncts where) db params outers)
                                        (setq remaining-where (when rem (make-and-list rem)))
                                        jrs)
-                                     (build-from from db params outers))))
+                                     (%select-build-from from db params outers))))
                          (make-rsource :groups nil :rows (list (make-array 0)))))
                  (groups (rsource-groups rs))
                  (width (rsource-width rs))
@@ -5318,12 +5455,14 @@ Returns (values COLUMN-NAMES ROWS)."
                  (outnames (coerce (mapcar #'cdr proj) 'vector))
                  (ncols (length proj))
                  (having (stmt-select-having stmt))
+                 (win-nodes (validate-window-usage stmt))
                  (group-by (expand-group-by (stmt-select-group-by stmt) stmt))
                  (agg-nodes (collect-agg-nodes stmt))
                  (is-agg (or group-by agg-nodes))
                  (cwhere (when remaining-where (compile-query-expr remaining-where groups db)))
-                 (single-group-p (and groups (null (cdr groups))))
-                 (win-nodes (validate-window-usage stmt)))
+                 (single-group-p (and groups (null (cdr groups)))))
+            (dolist (e group-by)
+              (window-check-misuse e "GROUP BY"))
             (if (and (null is-agg) (null win-nodes))
                 ;; ---- Fused non-aggregate, non-window fast path -------------
                 ;; Reuses one mutable ROWFRAME/ECTX across all scanned rows,
