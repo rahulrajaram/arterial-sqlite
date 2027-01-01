@@ -31,8 +31,446 @@ Returns (VALUES base-type array-p)."
                 s (pg-trim-ws (subseq s 0 lb))))))
     (values s arr-p)))
 
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL Composite Type Catalog (Wave 30 S115)
+;;;; ---------------------------------------------------------------------------
+
+(defstruct asql-type
+  name
+  (schema "public")
+  (temp nil)
+  (fields nil)          ; list of (field-name . declared-type-str)
+  (deps nil)            ; resolved composite deps: list of (target-local-lc . target-temp-p)
+  (kind :composite))
+
+(defun %make-weak-db-table ()
+  ;; Non-SBCL fallback uses a plain :test 'eq hash table without weak keys;
+  ;; entries persist until explicitly dropped/cleared via tx cleanup.
+  #+sbcl (make-hash-table :test 'eq :weakness :key)
+  #-sbcl (make-hash-table :test 'eq))
+
+(defvar *db-type-catalog-lock*
+  #+sbcl (sb-thread:make-mutex :name "asql-type-catalog-lock")
+  #-sbcl nil
+  "Serializes lazy initialization and snapshot/restore on global type weak tables.")
+
+(defmacro with-type-catalog-lock (&body body)
+  #+sbcl `(sb-thread:with-mutex (*db-type-catalog-lock*) ,@body)
+  #-sbcl `(progn ,@body))
+
+(defvar *db-composite-types* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(lower-name -> ASQL-TYPE) for main/public.")
+
+(defvar *db-temp-composite-types* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(lower-name -> ASQL-TYPE) for pg_temp/temp.")
+
+(defvar *db-type-tx-state* (%make-weak-db-table)
+  "Weak map ASQL-DB -> (tx-snapshot . savepoint-alist) for atomic ROLLBACK/SAVEPOINT.")
+
+(defun db-main-types (db &optional (create-p t))
+  "Return the main/public composite type hash table for DB."
+  (with-type-catalog-lock
+    (or (gethash db *db-composite-types*)
+        (when create-p
+          (setf (gethash db *db-composite-types*)
+                (make-hash-table :test 'equal))))))
+
+(defun db-temp-types (db &optional (create-p t))
+  "Return the pg_temp/temp composite type hash table for DB."
+  (with-type-catalog-lock
+    (or (gethash db *db-temp-composite-types*)
+        (when create-p
+          (setf (gethash db *db-temp-composite-types*)
+                (make-hash-table :test 'equal))))))
+
+(defun %copy-type-ht (ht)
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal :size (hash-table-count ht))))
+      (maphash (lambda (k v) (setf (gethash k copy) v)) ht)
+      copy)))
+
+(defun %type-catalog-snapshot (db)
+  "Return a lightweight snapshot of DB's composite type catalogs, or NIL if empty."
+  (with-type-catalog-lock
+    (let ((m (%copy-type-ht (gethash db *db-composite-types*)))
+          (tp (%copy-type-ht (gethash db *db-temp-composite-types*))))
+      (when (or m tp)
+        (cons m tp)))))
+
+(defun %type-catalog-restore-locked (db snap)
+  "Restore DB's composite type catalogs from SNAP (caller holds *DB-TYPE-CATALOG-LOCK*)."
+  (let ((m (and snap (car snap)))
+        (tp (and snap (cdr snap))))
+    (if m
+        (setf (gethash db *db-composite-types*) (%copy-type-ht m))
+        (remhash db *db-composite-types*))
+    (if tp
+        (setf (gethash db *db-temp-composite-types*) (%copy-type-ht tp))
+        (remhash db *db-temp-composite-types*))))
+
+(defun %type-catalog-restore (db snap)
+  "Restore DB's composite type catalogs from SNAP (NIL clears both catalogs)."
+  (with-type-catalog-lock
+    (%type-catalog-restore-locked db snap)))
+
+(defun db-ensure-type-tx-state (db)
+  "Return DB's (tx-snapshot . savepoint-alist), initializing under lock if absent."
+  (with-type-catalog-lock
+    (or (gethash db *db-type-tx-state*)
+        (setf (gethash db *db-type-tx-state*)
+              (let ((m (%copy-type-ht (gethash db *db-composite-types*)))
+                    (tp (%copy-type-ht (gethash db *db-temp-composite-types*))))
+                (cons (when (or m tp) (cons m tp)) nil))))))
+
+(defun %pg-parse-type-name (name)
+  "Parse optional schema qualifier on TYPE NAME.
+Returns (VALUES schema-kind local-lc raw-schema)."
+  (let* ((s (pg-trim-ws name))
+         (dot (position #\. s)))
+    (if (null dot)
+        (values :unqualified (string-downcase s) nil)
+        (let ((schema (string-downcase (pg-trim-ws (subseq s 0 dot))))
+              (unqual (string-downcase (pg-trim-ws (subseq s (1+ dot))))))
+          (cond
+            ((or (string= schema "pg_temp") (string= schema "temp"))
+             (values :temp unqual schema))
+            ((or (string= schema "public") (string= schema "main"))
+             (values :main unqual schema))
+            ((string= schema "pg_catalog")
+             (values :pg-catalog unqual schema))
+            (t
+             (values :unknown unqual schema)))))))
+
+(defun find-composite-type (db name)
+  "Look up composite type NAME in DB respecting PostgreSQL search order
+(pg_temp shadows public for unqualified names)."
+  (multiple-value-bind (skind local-lc) (%pg-parse-type-name name)
+    (let ((mht (db-main-types db nil))
+          (tht (db-temp-types db nil)))
+      (case skind
+        (:unqualified
+         (or (and tht (gethash local-lc tht))
+             (and mht (gethash local-lc mht))))
+        (:temp (and tht (gethash local-lc tht)))
+        (:main (and mht (gethash local-lc mht)))
+        (otherwise nil)))))
+
+(defun resolve-composite-type-fields (db type-name)
+  "Resolve TYPE-NAME to `(:composite ((col . type) ...))' for JSON/record helpers,
+or NIL when TYPE-NAME is not a registered composite type."
+  (let ((ty (find-composite-type db type-name)))
+    (when ty
+      (list :composite (asql-type-fields ty)))))
+
+(defun %pg-type-ref-matches-p (raw target-lc target-temp-p owner-temp-p)
+  "True when declared type RAW (possibly with trailing `[]') refers to
+the composite type (TARGET-LC . TARGET-TEMP-P) from an owner in OWNER-TEMP-P."
+  (when (stringp raw)
+    (multiple-value-bind (elem arr-p) (%pg-strip-all-array-suffixes raw)
+      (declare (ignore arr-p))
+      (multiple-value-bind (skind local-lc) (%pg-parse-type-name elem)
+        (when (string= local-lc target-lc)
+          (case skind
+            (:temp target-temp-p)
+            (:main (not target-temp-p))
+            (:unqualified (eq owner-temp-p target-temp-p))
+            (otherwise nil)))))))
+
+(defun %pg-resolve-composite-dep-spec (db elem)
+  "Resolve ELEM using PG search path to `(target-local-lc . target-temp-p)' if
+it names an existing registered composite type, or NIL otherwise."
+  (multiple-value-bind (skind local-lc) (%pg-parse-type-name elem)
+    (let ((mht (db-main-types db nil))
+          (tht (db-temp-types db nil)))
+      (case skind
+        (:unqualified
+         (cond ((and tht (gethash local-lc tht)) (cons local-lc t))
+               ((and mht (gethash local-lc mht)) (cons local-lc nil))
+               (t nil)))
+        (:temp (when (and tht (gethash local-lc tht)) (cons local-lc t)))
+        (:main (when (and mht (gethash local-lc mht)) (cons local-lc nil)))
+        (otherwise nil)))))
+
+(defun %pg-type-has-cycle-p (db target-lc target-temp-p initial-deps)
+  "True when starting from INITIAL-DEPS (list of `(local-lc . temp-p)') can
+reach `(TARGET-LC . TARGET-TEMP-P)' transitively through registered types."
+  (let ((visited (make-hash-table :test 'equal))
+        (queue (copy-list initial-deps))
+        (mht (db-main-types db nil))
+        (tht (db-temp-types db nil)))
+    (loop while queue do
+      (let* ((spec (pop queue))
+             (lc (car spec))
+             (tp (cdr spec)))
+        (when (and (string= lc target-lc) (eq tp target-temp-p))
+          (return-from %pg-type-has-cycle-p t))
+        (unless (gethash spec visited)
+          (setf (gethash spec visited) t)
+          (let* ((ht (if tp tht mht))
+                 (ty (and ht (gethash lc ht))))
+            (when ty
+              (dolist (next (asql-type-deps ty))
+                (unless (gethash next visited)
+                  (push next queue))))))))
+    nil))
+
+(defun %pg-collect-type-dependents (db target-specs)
+  "Given TARGET-SPECS (list of `(local-lc . temp-p)'), compute transitive
+dependent composite types and dependent table columns.
+Returns (VALUES dep-type-specs dep-table-refs), where each element of
+DEP-TABLE-REFS is `(table-key temp-p table-obj drop-col-names)'."
+  (let ((dropped (make-hash-table :test 'equal))
+        (dep-types nil)
+        (queue (copy-list target-specs))
+        (mht (db-main-types db nil))
+        (tht (db-temp-types db nil)))
+    (dolist (spec target-specs)
+      (setf (gethash spec dropped) t))
+    (flet ((scan-type-ht (ht owner-temp-p cur)
+             (when ht
+               (maphash
+                (lambda (k ty)
+                  (let ((spec (cons k owner-temp-p)))
+                    (unless (gethash spec dropped)
+                      (when (member cur (asql-type-deps ty) :test #'equal)
+                        (setf (gethash spec dropped) t)
+                        (push spec dep-types)
+                        (push spec queue)))))
+                ht))))
+      (loop while queue do
+        (let ((cur (pop queue)))
+          (scan-type-ht mht nil cur)
+          (scan-type-ht tht t cur))))
+    (let ((dep-tables nil))
+      (flet ((scan-tbl-ht (ht owner-temp-p)
+               (when ht
+                 (maphash
+                  (lambda (tkey tbl)
+                    (let ((drop-cols nil)
+                          (cols (asql-table-columns tbl)))
+                      (dotimes (i (length cols))
+                        (let* ((ci (aref cols i))
+                               (ct (colinfo-type ci)))
+                          (when (and (colinfo-type-given ci)
+                                     (stringp ct)
+                                     (some (lambda (spec)
+                                             (%pg-type-ref-matches-p
+                                              ct (car spec) (cdr spec) owner-temp-p))
+                                           (loop for s being the hash-keys of dropped
+                                                 collect s)))
+                            (push (colinfo-name ci) drop-cols))))
+                      (when drop-cols
+                        (push (list tkey owner-temp-p tbl (nreverse drop-cols))
+                              dep-tables))))
+                  ht))))
+        (scan-tbl-ht (asql-db-tables db) nil)
+        (scan-tbl-ht (asql-db-temp-tables db) t))
+      (values (nreverse dep-types) (nreverse dep-tables)))))
+
+(defun %pg-strip-table-cols (tbl drop-col-names)
+  "Remove columns named in DROP-COL-NAMES from TBL in place (rebuilding rows)."
+  (let* ((cols (asql-table-columns tbl))
+         (n (length cols))
+         (keep-idxs nil)
+         (keep-cols nil))
+    (dotimes (i n)
+      (let ((ci (aref cols i)))
+        (unless (member (colinfo-name ci) drop-col-names :test #'string=)
+          (push i keep-idxs)
+          (push ci keep-cols))))
+    (setq keep-idxs (nreverse keep-idxs)
+          keep-cols (nreverse keep-cols))
+    (let ((new-cols (coerce keep-cols 'vector))
+          (m (length keep-idxs)))
+      (setf (asql-table-columns tbl) new-cols
+            (asql-table-col-names-cache tbl) nil
+            (asql-table-col-hash tbl) nil
+            (asql-table-unique-cache tbl) nil
+            (asql-table-rows tbl)
+            (mapcar (lambda (row)
+                      (let ((nr (make-array m)))
+                        (loop for j from 0 below m
+                              for idx in keep-idxs
+                              do (setf (aref nr j) (aref row idx)))
+                        nr))
+                    (asql-table-rows tbl))))))
+
+(defun exec-create-type-composite (db name fields &key temp if-not-exists)
+  "Create a PostgreSQL composite type `CREATE [TEMP] TYPE [IF NOT EXISTS] name AS (col type, ...)'.
+FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE TYPE is only supported in PostgreSQL dialect"))
+  (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name name)
+    (when (eq skind :pg-catalog)
+      (error 'sql-runtime-error :code "42501"
+             :message (format nil "permission denied to create \"pg_catalog.~A\"" local-lc)))
+    (when (eq skind :unknown)
+      (error 'sql-runtime-error :code "3F000"
+             :message (format nil "schema \"~A\" does not exist" raw-schema)))
+    (when (and temp (eq skind :main))
+      (error 'sql-runtime-error :code "42601"
+             :message "cannot create temporary type in non-temporary schema"))
+    (let* ((temp-p (or (eq skind :temp) (not (null temp))))
+           (schema-name (if temp-p "pg_temp" "public"))
+           (target-ht (if temp-p (db-temp-types db) (db-main-types db)))
+           (tbl-ht (if temp-p (asql-db-temp-tables db) (asql-db-tables db)))
+           (view-ht (if temp-p (asql-db-temp-views db) (asql-db-views db)))
+           (existing (or (gethash local-lc target-ht)
+                         (and tbl-ht (gethash local-lc tbl-ht))
+                         (and view-ht (gethash local-lc view-ht)))))
+      (when existing
+        (if if-not-exists
+            (return-from exec-create-type-composite
+              (make-exec-result :command-p t :tag "CREATE TYPE"))
+            (error 'sql-runtime-error :code "42710"
+                   :message (format nil "type \"~A\" already exists" local-lc))))
+      ;; Validate all fields before mutating catalog (atomic on error).
+      (let ((seen (make-hash-table :test 'equal))
+            (clean-fields nil)
+            (resolved-deps nil)
+            (dep-seen (make-hash-table :test 'equal)))
+        (dolist (fld fields)
+          (let* ((cn (string-downcase (pg-trim-ws (car fld))))
+                 (ct (pg-trim-ws (cdr fld))))
+            (when (nth-value 1 (gethash cn seen))
+              (error 'sql-runtime-error :code "42701"
+                     :message (format nil "column name \"~A\" specified more than once" cn)))
+            (setf (gethash cn seen) t)
+            (multiple-value-bind (elem arr-p) (%pg-strip-all-array-suffixes ct)
+              (let ((dep-spec (%pg-resolve-composite-dep-spec db elem)))
+                (when (and (not arr-p)
+                           (if dep-spec
+                               (and (string= (car dep-spec) local-lc)
+                                    (eq (cdr dep-spec) temp-p))
+                               (%pg-type-ref-matches-p elem local-lc temp-p temp-p)))
+                  (error 'sql-runtime-error :code "42P16"
+                         :message (format nil "composite type ~A cannot be made a member of itself"
+                                          local-lc)))
+                (unless (%pg-valid-array-elem-type-p db elem)
+                  (error 'sql-runtime-error :code "42704"
+                         :message (format nil "type \"~A\" does not exist"
+                                          (string-downcase ct))))
+                (when dep-spec
+                  (unless (gethash dep-spec dep-seen)
+                    (setf (gethash dep-spec dep-seen) t)
+                    (push dep-spec resolved-deps)))))
+            (push (cons cn ct) clean-fields)))
+        (setq resolved-deps (nreverse resolved-deps))
+        (when (%pg-type-has-cycle-p db local-lc temp-p resolved-deps)
+          (error 'sql-runtime-error :code "42P16"
+                 :message (format nil "composite type ~A cannot be made a member of itself"
+                                  local-lc)))
+        (setf (gethash local-lc target-ht)
+              (make-asql-type :name local-lc
+                              :schema schema-name
+                              :temp temp-p
+                              :fields (nreverse clean-fields)
+                              :deps resolved-deps
+                              :kind :composite))
+        (unless temp-p
+          (db-mark-schema-dirty db))
+        (make-exec-result :command-p t :tag "CREATE TYPE")))))
+
+(defun exec-drop-types-multi (db names &key if-exists cascade)
+  "Drop one or more PostgreSQL composite types atomically:
+`DROP TYPE [IF EXISTS] name1, name2, ... [CASCADE | RESTRICT]'."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DROP TYPE is only supported in PostgreSQL dialect"))
+  (let ((targets nil)
+        (seen (make-hash-table :test 'equal)))
+    ;; Phase 1: validate every target name before mutating anything.
+    (dolist (name names)
+      (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name name)
+        (cond
+          ((eq skind :unknown)
+           (if if-exists
+               nil
+               (error 'sql-runtime-error :code "3F000"
+                      :message (format nil "schema \"~A\" does not exist" raw-schema))))
+          ((eq skind :pg-catalog)
+           (if if-exists
+               nil
+               (error 'sql-runtime-error :code "42704"
+                      :message (format nil "type \"pg_catalog.~A\" does not exist" local-lc))))
+          (t
+           (let* ((mht (db-main-types db nil))
+                  (tht (db-temp-types db nil))
+                  (found-temp-p
+                    (case skind
+                      (:unqualified
+                       (cond ((and tht (gethash local-lc tht)) :temp)
+                             ((and mht (gethash local-lc mht)) :main)
+                             (t nil)))
+                      (:temp (when (and tht (gethash local-lc tht)) :temp))
+                      (:main (when (and mht (gethash local-lc mht)) :main)))))
+             (if (null found-temp-p)
+                 (unless if-exists
+                   (error 'sql-runtime-error :code "42704"
+                          :message (format nil "type \"~A\" does not exist" local-lc)))
+                 (let ((spec (cons local-lc (eq found-temp-p :temp))))
+                   (unless (gethash spec seen)
+                     (setf (gethash spec seen) t)
+                     (push spec targets)))))))))
+    (setq targets (nreverse targets))
+    (when targets
+      ;; Phase 2: check dependents across types and table columns.
+      (multiple-value-bind (dep-types dep-table-refs)
+          (%pg-collect-type-dependents db targets)
+        (when (and (not cascade) (or dep-types dep-table-refs))
+          (error 'sql-runtime-error :code "2BP01"
+                 :message (format nil "cannot drop type ~A because other objects depend on it"
+                                  (caar targets))))
+        ;; Phase 3: apply drops atomically (restore catalogs & tables on error).
+        (let ((mht (db-main-types db nil))
+              (tht (db-temp-types db nil))
+              (type-snap (%type-catalog-snapshot db))
+              (tbl-snaps (mapcar (lambda (tref)
+                                   (let ((tbl (third tref)))
+                                     (list tbl
+                                           (asql-table-columns tbl)
+                                           (asql-table-col-names-cache tbl)
+                                           (asql-table-col-hash tbl)
+                                           (asql-table-unique-cache tbl)
+                                           (copy-list (asql-table-rows tbl)))))
+                                 dep-table-refs))
+              (committed nil)
+              (main-dirty nil))
+          (unwind-protect
+               (progn
+                 (dolist (spec (append targets dep-types))
+                   (if (cdr spec)
+                       (when tht (remhash (car spec) tht))
+                       (when mht
+                         (remhash (car spec) mht)
+                         (setq main-dirty t))))
+                 (dolist (tref dep-table-refs)
+                   (destructuring-bind (tkey owner-temp-p tbl drop-cols) tref
+                     (declare (ignore tkey))
+                     (%pg-strip-table-cols tbl drop-cols)
+                     (unless owner-temp-p
+                       (setq main-dirty t))))
+                 (when main-dirty
+                   (db-mark-schema-dirty db))
+                 (setq committed t))
+            (unless committed
+              (%type-catalog-restore db type-snap)
+              (dolist (ts tbl-snaps)
+                (destructuring-bind (tbl cols cache chash ucache rows) ts
+                  (setf (asql-table-columns tbl) cols
+                        (asql-table-col-names-cache tbl) cache
+                        (asql-table-col-hash tbl) chash
+                        (asql-table-unique-cache tbl) ucache
+                        (asql-table-rows tbl) rows))))))))
+    (make-exec-result :command-p t :tag "DROP TYPE")))
+
+(defun exec-drop-type (db name &key if-exists cascade)
+  "Drop a single PostgreSQL composite type: `DROP TYPE [IF EXISTS] name [CASCADE | RESTRICT]'."
+  (exec-drop-types-multi db (list name) :if-exists if-exists :cascade cascade))
+
 (defun %pg-valid-array-elem-type-p (db elem)
-  "True when ELEM names a known builtin type or existing relation (including TEMP)."
+  "True when ELEM names a known builtin type, composite type, or existing relation (including TEMP)."
   (let* ((dot (position #\. elem))
          (schema (and dot (string-downcase (pg-trim-ws (subseq elem 0 dot)))))
          (unqual (if dot (pg-trim-ws (subseq elem (1+ dot))) elem))
@@ -41,15 +479,18 @@ Returns (VALUES base-type array-p)."
       ((null dot)
        (or (pg-allowed-type-p elem)
            (member (%pg-base-type-name elem) *pg-extra-array-elem-types* :test #'string=)
+           (not (null (find-composite-type db elem)))
            (not (null (gethash unqual-lc (db-temp-tables db))))
            (not (null (find-table db unqual-lc)))))
       ((string= schema "pg_catalog")
        (or (pg-allowed-type-p unqual)
            (member (%pg-base-type-name unqual) *pg-extra-array-elem-types* :test #'string=)))
       ((or (string= schema "pg_temp") (string= schema "temp"))
-       (not (null (gethash unqual-lc (db-temp-tables db)))))
+       (or (not (null (find-composite-type db elem)))
+           (not (null (gethash unqual-lc (db-temp-tables db))))))
       ((or (string= schema "public") (string= schema "main"))
-       (not (null (find-table db unqual-lc))))
+       (or (not (null (find-composite-type db elem)))
+           (not (null (find-table db unqual-lc)))))
       (t
        (not (null (find-table db (concatenate 'string schema "." unqual-lc))))))))
 
