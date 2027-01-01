@@ -1,0 +1,893 @@
+{
+  "schema_version": 1,
+  "pg_version": "PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+  "input_sha256": "9aa66b55371a9972541a24cf1b1cc56596522023dcf7bb363c6c5c27164eb1d1",
+  "steps": [
+    {
+      "sql": "CREATE TABLE w4_dept (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, active BOOLEAN NOT NULL DEFAULT TRUE)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "INSERT INTO w4_dept (id, code, active) VALUES (1, 'eng', TRUE), (2, 'ops', TRUE), (3, 'arc', FALSE)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 3"
+    },
+    {
+      "sql": "CREATE TABLE w4_item (id INTEGER PRIMARY KEY, dept_id INTEGER REFERENCES w4_dept(id), tag TEXT NOT NULL, price INTEGER CHECK (price >= 0), flag BOOLEAN)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "INSERT INTO w4_item (id, dept_id, tag, price, flag) VALUES (1, 1, 'alpha', 100, TRUE), (2, 1, 'beta', 200, TRUE), (3, 2, 'beta', 150, FALSE), (4, 2, 'gamma', 50, TRUE), (5, 1, 'delta', 0, NULL)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 5"
+    },
+    {
+      "sql": "SELECT POSITION('world' IN 'hello world') AS pos_hit, POSITION('xyz' IN 'hello world') AS pos_miss",
+      "columns": [
+        "pos_hit",
+        "pos_miss"
+      ],
+      "rows": [
+        [
+          "7",
+          "0"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT SUBSTRING('postgresql' FROM 1 FOR 4) AS s1, SUBSTRING('postgresql' FROM 5) AS s2",
+      "columns": [
+        "s1",
+        "s2"
+      ],
+      "rows": [
+        [
+          "post",
+          "gresql"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT TRIM(LEADING 'x' FROM 'xxhelloxx') AS t_lead, TRIM(TRAILING 'x' FROM 'xxhelloxx') AS t_trail, TRIM(BOTH 'x' FROM 'xxhelloxx') AS t_both",
+      "columns": [
+        "t_lead",
+        "t_trail",
+        "t_both"
+      ],
+      "rows": [
+        [
+          "helloxx",
+          "xxhello",
+          "hello"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT TRIM('  padded  ') AS t_ws",
+      "columns": [
+        "t_ws"
+      ],
+      "rows": [
+        [
+          "padded"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT LPAD('42', 5, '0') AS lp, RPAD('42', 5, '_') AS rp",
+      "columns": [
+        "lp",
+        "rp"
+      ],
+      "rows": [
+        [
+          "00042",
+          "42___"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT REPLACE('foo-bar-foo', 'foo', 'baz') AS rep",
+      "columns": [
+        "rep"
+      ],
+      "rows": [
+        [
+          "baz-bar-baz"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT SPLIT_PART('a:b:c:d', ':', 3) AS sp, SPLIT_PART('a:b', ':', 5) AS sp_oob",
+      "columns": [
+        "sp",
+        "sp_oob"
+      ],
+      "rows": [
+        [
+          "c",
+          ""
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT REPEAT('ha', 3) AS rpt, REVERSE('abcd') AS rev",
+      "columns": [
+        "rpt",
+        "rev"
+      ],
+      "rows": [
+        [
+          "hahaha",
+          "dcba"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT CONCAT('a', '-', NULL, 'b', 1) AS cat, CONCAT_WS(',', 'a', NULL, 'b', 'c') AS cat_ws",
+      "columns": [
+        "cat",
+        "cat_ws"
+      ],
+      "rows": [
+        [
+          "a-b1",
+          "a,b,c"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT LEFT('arterial', 4) AS lf, RIGHT('arterial', 4) AS rt",
+      "columns": [
+        "lf",
+        "rt"
+      ],
+      "rows": [
+        [
+          "arte",
+          "rial"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT UPPER('Hello') AS up, LOWER('HeLLo') AS lo, LENGTH('hello') AS ln",
+      "columns": [
+        "up",
+        "lo",
+        "ln"
+      ],
+      "rows": [
+        [
+          "HELLO",
+          "hello",
+          "5"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT CHAR_LENGTH('hello') AS cln",
+      "columns": [
+        "cln"
+      ],
+      "rows": [
+        [
+          "5"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT ABS(-42) AS a_int, ABS(0) AS a_zero, SIGN(-7) AS s_neg, SIGN(0) AS s_zero, SIGN(7) AS s_pos",
+      "columns": [
+        "a_int",
+        "a_zero",
+        "s_neg",
+        "s_zero",
+        "s_pos"
+      ],
+      "rows": [
+        [
+          "42",
+          "0",
+          "-1",
+          "0",
+          "1"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT CEIL(2.3) AS c1, CEILING(-2.3) AS c2, FLOOR(2.7) AS f1, FLOOR(-2.7) AS f2",
+      "columns": [
+        "c1",
+        "c2",
+        "f1",
+        "f2"
+      ],
+      "rows": [
+        [
+          "3",
+          "-2",
+          "2",
+          "-3"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT ROUND(2.6) AS r1, ROUND(2.567, 2) AS r2, TRUNC(2.9) AS t1",
+      "columns": [
+        "r1",
+        "r2",
+        "t1"
+      ],
+      "rows": [
+        [
+          "3",
+          "2.57",
+          "2"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT TRUNC(2.567, 2) AS t2",
+      "columns": [
+        "t2"
+      ],
+      "rows": [
+        [
+          "2.56"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT POWER(2, 10) AS p1, SQRT(81) AS sq1, MOD(17, 5) AS m1, MOD(-17, 5) AS m_neg",
+      "columns": [
+        "p1",
+        "sq1",
+        "m1",
+        "m_neg"
+      ],
+      "rows": [
+        [
+          "1024",
+          "9",
+          "2",
+          "-2"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT DIV(17, 5) AS d1, DIV(-17, 5) AS d_neg",
+      "columns": [
+        "d1",
+        "d_neg"
+      ],
+      "rows": [
+        [
+          "3",
+          "-3"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT tag FROM w4_item WHERE dept_id = 1 UNION SELECT tag FROM w4_item WHERE dept_id = 2 ORDER BY tag",
+      "columns": [
+        "tag"
+      ],
+      "rows": [
+        [
+          "alpha"
+        ],
+        [
+          "beta"
+        ],
+        [
+          "delta"
+        ],
+        [
+          "gamma"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 4"
+    },
+    {
+      "sql": "SELECT tag FROM w4_item WHERE dept_id = 1 UNION ALL SELECT tag FROM w4_item WHERE dept_id = 2 ORDER BY tag LIMIT 4",
+      "columns": [
+        "tag"
+      ],
+      "rows": [
+        [
+          "alpha"
+        ],
+        [
+          "beta"
+        ],
+        [
+          "beta"
+        ],
+        [
+          "delta"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 4"
+    },
+    {
+      "sql": "SELECT tag FROM w4_item WHERE dept_id = 1 INTERSECT SELECT tag FROM w4_item WHERE dept_id = 2 ORDER BY tag",
+      "columns": [
+        "tag"
+      ],
+      "rows": [
+        [
+          "beta"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT tag FROM w4_item WHERE dept_id = 1 EXCEPT SELECT tag FROM w4_item WHERE dept_id = 2 ORDER BY tag",
+      "columns": [
+        "tag"
+      ],
+      "rows": [
+        [
+          "alpha"
+        ],
+        [
+          "delta"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 2"
+    },
+    {
+      "sql": "SELECT id, tag FROM w4_item WHERE dept_id IN (SELECT id FROM w4_dept WHERE active = TRUE) ORDER BY id",
+      "columns": [
+        "id",
+        "tag"
+      ],
+      "rows": [
+        [
+          "1",
+          "alpha"
+        ],
+        [
+          "2",
+          "beta"
+        ],
+        [
+          "3",
+          "beta"
+        ],
+        [
+          "4",
+          "gamma"
+        ],
+        [
+          "5",
+          "delta"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 5"
+    },
+    {
+      "sql": "SELECT id, tag FROM w4_item WHERE id NOT IN (SELECT id FROM w4_item WHERE price < 100) ORDER BY id",
+      "columns": [
+        "id",
+        "tag"
+      ],
+      "rows": [
+        [
+          "1",
+          "alpha"
+        ],
+        [
+          "2",
+          "beta"
+        ],
+        [
+          "3",
+          "beta"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 3"
+    },
+    {
+      "sql": "SELECT id, tag FROM w4_item WHERE price = ANY (SELECT price FROM w4_item WHERE dept_id = 2) ORDER BY id",
+      "columns": [
+        "id",
+        "tag"
+      ],
+      "rows": [
+        [
+          "3",
+          "beta"
+        ],
+        [
+          "4",
+          "gamma"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 2"
+    },
+    {
+      "sql": "SELECT id, tag FROM w4_item WHERE price >= ALL (SELECT price FROM w4_item WHERE dept_id = 2) ORDER BY id",
+      "columns": [
+        "id",
+        "tag"
+      ],
+      "rows": [
+        [
+          "2",
+          "beta"
+        ],
+        [
+          "3",
+          "beta"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 2"
+    },
+    {
+      "sql": "SELECT id, tag, (SELECT code FROM w4_dept d WHERE d.id = i.dept_id) AS dept_code FROM w4_item i ORDER BY id",
+      "columns": [
+        "id",
+        "tag",
+        "dept_code"
+      ],
+      "rows": [
+        [
+          "1",
+          "alpha",
+          "eng"
+        ],
+        [
+          "2",
+          "beta",
+          "eng"
+        ],
+        [
+          "3",
+          "beta",
+          "ops"
+        ],
+        [
+          "4",
+          "gamma",
+          "ops"
+        ],
+        [
+          "5",
+          "delta",
+          "eng"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 5"
+    },
+    {
+      "sql": "SELECT sub.tag, sub.doubled FROM (SELECT tag, price * 2 AS doubled FROM w4_item WHERE price > 0) AS sub ORDER BY sub.doubled DESC, sub.tag",
+      "columns": [
+        "tag",
+        "doubled"
+      ],
+      "rows": [
+        [
+          "beta",
+          "400"
+        ],
+        [
+          "beta",
+          "300"
+        ],
+        [
+          "alpha",
+          "200"
+        ],
+        [
+          "gamma",
+          "100"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 4"
+    },
+    {
+      "sql": "SELECT STRING_AGG(tag, ',') AS all_tags FROM (SELECT tag FROM w4_item ORDER BY id) AS ordered_items",
+      "columns": [
+        "all_tags"
+      ],
+      "rows": [
+        [
+          "alpha,beta,beta,gamma,delta"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT dept_id, STRING_AGG(tag, ',' ORDER BY tag) AS tags FROM w4_item GROUP BY dept_id ORDER BY dept_id",
+      "columns": [
+        "dept_id",
+        "tags"
+      ],
+      "rows": [
+        [
+          "1",
+          "alpha,beta,delta"
+        ],
+        [
+          "2",
+          "beta,gamma"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 2"
+    },
+    {
+      "sql": "SELECT dept_id, BOOL_AND(flag) AS all_t FROM w4_item GROUP BY dept_id ORDER BY dept_id",
+      "columns": [
+        "dept_id",
+        "all_t"
+      ],
+      "rows": [
+        [
+          "1",
+          "t"
+        ],
+        [
+          "2",
+          "f"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 2"
+    },
+    {
+      "sql": "SELECT dept_id, BOOL_OR(flag) AS any_t FROM w4_item GROUP BY dept_id ORDER BY dept_id",
+      "columns": [
+        "dept_id",
+        "any_t"
+      ],
+      "rows": [
+        [
+          "1",
+          "t"
+        ],
+        [
+          "2",
+          "t"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 2"
+    },
+    {
+      "sql": "SELECT COUNT(DISTINCT tag) AS distinct_tags, COUNT(DISTINCT dept_id) AS distinct_depts FROM w4_item",
+      "columns": [
+        "distinct_tags",
+        "distinct_depts"
+      ],
+      "rows": [
+        [
+          "4",
+          "2"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT COUNT(*) AS total_cnt, COUNT(*) FILTER (WHERE price >= 100) AS high_cnt, SUM(price) FILTER (WHERE dept_id = 1) AS eng_sum FROM w4_item",
+      "columns": [
+        "total_cnt",
+        "high_cnt",
+        "eng_sum"
+      ],
+      "rows": [
+        [
+          "5",
+          "3",
+          "300"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT CAST('42' AS INT) AS c_int, CAST(42 AS TEXT) AS c_txt, CAST('12.50' AS NUMERIC) AS c_num, CAST('true' AS BOOLEAN) AS c_bool",
+      "columns": [
+        "c_int",
+        "c_txt",
+        "c_num",
+        "c_bool"
+      ],
+      "rows": [
+        [
+          "42",
+          "42",
+          "12.50",
+          "t"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT CAST(0 AS BOOLEAN) AS f_num, CAST(1 AS BOOLEAN) AS t_num, CAST('false' AS BOOLEAN) AS f_txt",
+      "columns": [
+        "f_num",
+        "t_num",
+        "f_txt"
+      ],
+      "rows": [
+        [
+          "f",
+          "t",
+          "f"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT '7'::int AS s_int, 7::text AS s_txt, 't'::boolean AS s_bool, '3.14'::numeric AS s_num",
+      "columns": [
+        "s_int",
+        "s_txt",
+        "s_bool",
+        "s_num"
+      ],
+      "rows": [
+        [
+          "7",
+          "7",
+          "t",
+          "3.14"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT ('100'::int + 23)::text AS expr_cast",
+      "columns": [
+        "expr_cast"
+      ],
+      "rows": [
+        [
+          "123"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT CAST(TRUE AS TEXT) AS b_true_txt, CAST(FALSE AS TEXT) AS b_false_txt",
+      "columns": [
+        "b_true_txt",
+        "b_false_txt"
+      ],
+      "rows": [
+        [
+          "true",
+          "false"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT id, tag FROM w4_item WHERE dept_id IN (SELECT id FROM w4_dept WHERE active = FALSE) ORDER BY id",
+      "columns": [
+        "id",
+        "tag"
+      ],
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 0"
+    },
+    {
+      "sql": "SELECT tag FROM w4_item WHERE price = 999 UNION SELECT tag FROM w4_item WHERE price = 888",
+      "columns": [
+        "tag"
+      ],
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 0"
+    },
+    {
+      "sql": "SELECT NULLIF(1, 1) AS n1, NULLIF(1, 2) AS n2, COALESCE(NULL, 'fallback') AS co",
+      "columns": [
+        "n1",
+        "n2",
+        "co"
+      ],
+      "rows": [
+        [
+          null,
+          "1",
+          "fallback"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "ALTER TABLE w4_item ADD COLUMN note TEXT",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "ALTER TABLE"
+    },
+    {
+      "sql": "SELECT id, note FROM w4_item WHERE id = 1",
+      "columns": [
+        "id",
+        "note"
+      ],
+      "rows": [
+        [
+          "1",
+          null
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "CREATE INDEX idx_w4_item_tag ON w4_item (tag)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "INSERT INTO w4_dept (id, code, active) VALUES (4, 'eng', TRUE)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23505",
+      "tx_status": "I",
+      "error_message": "duplicate key value violates unique constraint \"w4_dept_code_key\""
+    },
+    {
+      "sql": "INSERT INTO w4_item (id, dept_id, tag, price, flag) VALUES (10, 1, 'bad', -5, TRUE)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23514",
+      "tx_status": "I",
+      "error_message": "new row for relation \"w4_item\" violates check constraint \"w4_item_price_check\""
+    },
+    {
+      "sql": "INSERT INTO w4_item (id, dept_id, tag, price, flag) VALUES (11, 999, 'orphan', 10, TRUE)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23503",
+      "tx_status": "I",
+      "error_message": "insert or update on table \"w4_item\" violates foreign key constraint \"w4_item_dept_id_fkey\""
+    },
+    {
+      "sql": "CREATE TABLE w4_tmp (id INTEGER PRIMARY KEY)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "DROP TABLE IF EXISTS w4_tmp",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "DROP TABLE"
+    },
+    {
+      "sql": "DROP TABLE IF EXISTS w4_tmp",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "DROP TABLE"
+    }
+  ]
+}
