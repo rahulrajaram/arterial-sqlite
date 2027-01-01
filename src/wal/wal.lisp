@@ -111,7 +111,12 @@ parent delivers SIGKILL.  Never returns."
                      *wal-checkpoint-bytes-override*
                      *wal-checkpoint-bytes*)))
         (and (integerp lim) (> lim 0)
-             (>= (wal-pos w) lim)))))
+             (let* ((pos (max 0 (wal-pos w)))
+                    (lcp (wal-last-checkpoint-pos w)))
+               (when (or (< lcp 0) (> lcp pos))
+                 (setf lcp 0
+                       (wal-last-checkpoint-pos w) 0))
+               (>= (- pos lcp) lim))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; POSIX primitives (borrowed from the storage layer's OS wrapper)
@@ -481,6 +486,7 @@ region is blanked instead of removed and reads as the end of the log."
   file                                  ; os-file handle
   (lsn 0)                               ; next LSN to hand out
   (pos 0)                               ; append offset (end of the valid log)
+  (last-checkpoint-pos 0)               ; WAL-POS at the most recent completed checkpoint
   (size 0)                              ; physical length of the log file
   (unsynced 0)                          ; octets appended since the last fsync
   (sync-mode 2)                         ; 2 = FULL (default), 1 = NORMAL (skip per-commit fdatasync)
@@ -613,6 +619,7 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
       (multiple-value-bind (recs valid-end) (wal-scan-bytes bytes)
         (setf (wal-records w) recs
               (wal-pos w) valid-end
+              (wal-last-checkpoint-pos w) 0
               (wal-size w) (length bytes))
         ;; a torn tail is dead space: blank it so it can never be misread;
         ;; skip the redundant zero-write + fsync for an already-zero prealloc tail
@@ -642,6 +649,7 @@ read-mark is active so pinned snapshot frames are never destroyed."
         (wal-zero-region (wal-file w) 0 (wal-size w)))
     (ignore-errors (wal-fsync-file (wal-file w)))
     (setf (wal-pos w) 0
+          (wal-last-checkpoint-pos w) 0
           (wal-lsn w) 0
           (wal-unsynced w) 0
           (wal-records w) nil))
@@ -934,6 +942,7 @@ it before writing any page into the data file."
       (when w
         ;; everything before this record is durable in the data file
         (wal-append w :checkpoint lsn)
+        (setf (wal-last-checkpoint-pos w) (wal-pos w))
         (let ((retire (if *wal-retire-bytes-override*
                           *wal-retire-bytes-override*
                           *wal-retire-bytes*)))

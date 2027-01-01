@@ -2376,13 +2376,23 @@ COL-ALIASES after executing INNER with its original column scope intact."
 ;;;; ---------------------------------------------------------------------------
 
 (defun parse-assignment-list ()
-  "Parse `col = expr [, col = expr ...]' into a list of (COLUMN . EXPRESSION)."
+  "Parse `col = expr [, col = expr ...]' into a list of (COLUMN . EXPRESSION).
+In PostgreSQL dialect mode, bare `col = DEFAULT' is parsed as :DEFAULT."
   (do ((more t) (out nil))
       ((not more) (nreverse out))
     (let ((col (parse-name "column name")))
       (when (accept-punct ".") (setq col (parse-name "column name")))
       (expect-punct "=")
-      (push (cons col (parse-expr)) out))
+      (if (and (postgres-dialect-p) (accept-ckw *kw-default*))
+          (let ((nxt (peek)))
+            (when (and (not (eq (token-kind nxt) :eof))
+                       (not (eq (token-kind nxt) :ident))
+                       (not (or (punct-p nxt ",")
+                                (punct-p nxt ")")
+                                (punct-p nxt ";"))))
+              (syntax-err "DEFAULT is not allowed in this context"))
+            (push (cons col :default) out))
+          (push (cons col (parse-expr)) out)))
     (setq more (accept-punct ","))))
 
 (defun parse-returning-item ()
@@ -2544,6 +2554,15 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
                              (let ((nv (svref vals (1+ pos))))
                                (or (eq nv *p-comma*) (eq nv *p-rparen*))))
                         (push (make-lit-expr :value ev) row)
+                        (incf pos))
+                       ;; PG-mode bare DEFAULT keyword followed directly by ',' or ')'.
+                       ((and (postgres-dialect-p)
+                             (eq ek :ident)
+                             (eq ev *kw-default*)
+                             (eq (svref kinds (1+ pos)) :punct)
+                             (let ((nv (svref vals (1+ pos))))
+                               (or (eq nv *p-comma*) (eq nv *p-rparen*))))
+                        (push :default row)
                         (incf pos))
                        (t
                         (setq *tpos* pos)
@@ -2795,6 +2814,11 @@ Returns an FK-DEF describing the reference."
       (unless (and pk (string-equal type "INTEGER"))
         (error 'sql-runtime-error :code "42601"
                :message "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY")))
+    (when (and (postgres-dialect-p) type-given (stringp type)
+               (member (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) type))
+                       '("serial" "bigserial" "smallserial" "serial2" "serial4" "serial8")
+                       :test #'string=))
+      (setq notnull t))
     (when (and gen-expr (null gen-text))
       (setq gen-text ""))
     (make-col-def :name name :type type :not-null (or notnull pk)

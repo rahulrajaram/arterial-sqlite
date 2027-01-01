@@ -31,7 +31,8 @@
   (strict nil)                               ; STRICT table option
   (without-rowid nil)                        ; WITHOUT ROWID table option
   (foreign-keys nil)                         ; composite table-level FKs: ((child-col-names fk-def) ...)
-  (max-rowid 0))                             ; high-water implicit rowid for non-PK tables
+  (max-rowid 0)                              ; high-water implicit rowid for non-PK tables
+  (serial-seqs nil))                         ; PG SERIAL/BIGSERIAL/SMALLSERIAL counters: ((col-name . last-val) ...)
 (defstruct asql-index name table columns unique entries ; entries: (key-values . rowid) mirror
   (predicate nil) (predicate-text nil)
   (seq 0)                                    ; creation order (PRAGMA index_list ordering)
@@ -290,6 +291,23 @@ Overflows cleanly to :OVERFLOW when > *DIRTY-ROWS-MAX* entries are tracked."
 ;;; (TX-REPLAY-INTO-SHARED) before re-attaching the view -- so concurrent
 ;;; transactions touching disjoint rows never lose each other's updates.
 
+(defun %copy-serial-seqs (seqs)
+  "Shallow-copy a table's PG SERIAL sequence alist ((col-name . last-val) ...)."
+  (mapcar (lambda (p) (cons (car p) (cdr p))) seqs))
+
+(defun %merge-serial-seqs (cols snap-seqs live-seqs)
+  "Merge SNAP-SEQS and LIVE-SEQS keeping the highest value per column name for
+columns present in COLS (PostgreSQL sequences do not roll back)."
+  (let ((out (%copy-serial-seqs snap-seqs)))
+    (dolist (lp live-seqs out)
+      (let ((cname (car lp))
+            (lval (cdr lp)))
+        (when (find-if (lambda (c) (string= (colinfo-name c) cname)) cols)
+          (let ((cell (assoc cname out :test #'string=)))
+            (if cell
+                (when (> lval (cdr cell)) (setf (cdr cell) lval))
+                (push (cons cname lval) out))))))))
+
 (defun clone-table-for-view (tbl)
   "A fresh table struct sharing TBL's column defs and row vectors but owning
 its row list, so appends and deletes stay private to the clone."
@@ -300,7 +318,8 @@ its row list, so appends and deletes stay private to the clone."
                    :checks (asql-table-checks tbl)
                    :strict (asql-table-strict tbl)
                    :without-rowid (asql-table-without-rowid tbl)
-                   :foreign-keys (asql-table-foreign-keys tbl)))
+                   :foreign-keys (asql-table-foreign-keys tbl)
+                   :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs tbl))))
 
 (defun copy-hash-shallow (ht)
   (let ((new (make-hash-table :test 'equal)))
@@ -359,25 +378,32 @@ so views pointing at the shared database keep seeing it."
         (dead nil))
     (dolist (p (snapshot-tables snap))
       (push (car p) want)
-      (let ((tbl (gethash (car p) tables)))
+      (let ((tbl (gethash (car p) tables))
+            (src (cdr p)))
         (if tbl
-            (setf (asql-table-columns tbl) (asql-table-columns (cdr p))
-                  (asql-table-rows tbl) (copy-list (asql-table-rows (cdr p)))
+            (setf (asql-table-columns tbl) (asql-table-columns src)
+                  (asql-table-rows tbl) (copy-list (asql-table-rows src))
                   (asql-table-col-hash tbl) nil
-                  (asql-table-uniques tbl) (asql-table-uniques (cdr p))
-                  (asql-table-checks tbl) (asql-table-checks (cdr p))
-                  (asql-table-strict tbl) (asql-table-strict (cdr p))
-                  (asql-table-without-rowid tbl) (asql-table-without-rowid (cdr p))
-                  (asql-table-foreign-keys tbl) (asql-table-foreign-keys (cdr p)))
+                  (asql-table-uniques tbl) (asql-table-uniques src)
+                  (asql-table-checks tbl) (asql-table-checks src)
+                  (asql-table-strict tbl) (asql-table-strict src)
+                  (asql-table-without-rowid tbl) (asql-table-without-rowid src)
+                  (asql-table-foreign-keys tbl) (asql-table-foreign-keys src)
+                  (asql-table-serial-seqs tbl)
+                  (%merge-serial-seqs (asql-table-columns src)
+                                      (asql-table-serial-seqs src)
+                                      (asql-table-serial-seqs tbl)))
             (setf (gethash (car p) tables)
-                  (make-asql-table :name (asql-table-name (cdr p))
-                                   :columns (asql-table-columns (cdr p))
-                                   :rows (copy-list (asql-table-rows (cdr p)))
-                                   :uniques (asql-table-uniques (cdr p))
-                                   :checks (asql-table-checks (cdr p))
-                                   :strict (asql-table-strict (cdr p))
-                                   :without-rowid (asql-table-without-rowid (cdr p))
-                                   :foreign-keys (asql-table-foreign-keys (cdr p)))))))
+                  (make-asql-table :name (asql-table-name src)
+                                   :columns (asql-table-columns src)
+                                   :rows (copy-list (asql-table-rows src))
+                                   :uniques (asql-table-uniques src)
+                                   :checks (asql-table-checks src)
+                                   :strict (asql-table-strict src)
+                                   :without-rowid (asql-table-without-rowid src)
+                                   :foreign-keys (asql-table-foreign-keys src)
+                                   :serial-seqs (%copy-serial-seqs
+                                                 (asql-table-serial-seqs src)))))))
     (maphash (lambda (k v) (declare (ignore v))
                (unless (member k want :test #'equal) (push k dead)))
              tables)
@@ -1123,7 +1149,8 @@ applying declared view column aliases when ASQL-VIEW-COLUMNS is non-nil."
                               :checks (asql-table-checks v)
                               :strict (asql-table-strict v)
                               :without-rowid (asql-table-without-rowid v)
-                              :foreign-keys (asql-table-foreign-keys v)))
+                              :foreign-keys (asql-table-foreign-keys v)
+                              :serial-seqs (%copy-serial-seqs (asql-table-serial-seqs v))))
                      out))
              (asql-db-tables db))
     out))
@@ -1141,7 +1168,9 @@ applying declared view column aliases when ASQL-VIEW-COLUMNS is non-nil."
                                         :checks (asql-table-checks v)
                                         :strict (asql-table-strict v)
                                         :without-rowid (asql-table-without-rowid v)
-                                        :foreign-keys (asql-table-foreign-keys v))))
+                                        :foreign-keys (asql-table-foreign-keys v)
+                                        :serial-seqs (%copy-serial-seqs
+                                                      (asql-table-serial-seqs v)))))
                src))
     out))
 
@@ -1183,25 +1212,57 @@ applying declared view column aliases when ASQL-VIEW-COLUMNS is non-nil."
                  :temp-triggers (copy-hash-shallow (asql-db-temp-triggers db))))
 
 (defun restore-snapshot (db snap)
-  (let ((new (make-hash-table :test 'equal)))
+  (let ((old-tables (asql-db-tables db))
+        (new (make-hash-table :test 'equal)))
     (dolist (p (snapshot-tables snap))
-      (setf (gethash (car p) new)
-            (make-asql-table :name (asql-table-name (cdr p))
-                             :columns (asql-table-columns (cdr p))
-                             :rows (copy-list (asql-table-rows (cdr p)))
-                             :uniques (asql-table-uniques (cdr p))
-                             :checks (asql-table-checks (cdr p))
-                             :strict (asql-table-strict (cdr p))
-                             :without-rowid (asql-table-without-rowid (cdr p))
-                             :foreign-keys (asql-table-foreign-keys (cdr p)))))
+      (let* ((k (car p))
+             (src (cdr p))
+             (live (and old-tables (gethash k old-tables)))
+             (merged-seqs (if live
+                              (%merge-serial-seqs (asql-table-columns src)
+                                                  (asql-table-serial-seqs src)
+                                                  (asql-table-serial-seqs live))
+                              (%copy-serial-seqs (asql-table-serial-seqs src)))))
+        (setf (gethash k new)
+              (make-asql-table :name (asql-table-name src)
+                               :columns (asql-table-columns src)
+                               :rows (copy-list (asql-table-rows src))
+                               :uniques (asql-table-uniques src)
+                               :checks (asql-table-checks src)
+                               :strict (asql-table-strict src)
+                               :without-rowid (asql-table-without-rowid src)
+                               :foreign-keys (asql-table-foreign-keys src)
+                               :serial-seqs merged-seqs))))
     (setf (asql-db-tables db) new)
     (setf (asql-db-indexes db) (copy-db-indexes-of (snapshot-indexes snap)))
     (when (snapshot-views snap)
       (setf (asql-db-views db) (copy-hash-shallow (snapshot-views snap))))
     (when (snapshot-autoinc snap)
       (setf (asql-db-autoinc db) (copy-hash-shallow (snapshot-autoinc snap))))
-    (setf (asql-db-temp-tables db) (copy-hash-shallow (snapshot-temp-tables snap))
-          (asql-db-temp-indexes db) (copy-hash-shallow (snapshot-temp-indexes snap))
+    (let ((old-temps (asql-db-temp-tables db))
+          (new-temps (make-hash-table :test 'equal))
+          (snap-temps (snapshot-temp-tables snap)))
+      (when snap-temps
+        (maphash (lambda (k src)
+                   (let* ((live (and old-temps (gethash k old-temps)))
+                          (merged-seqs (if live
+                                           (%merge-serial-seqs (asql-table-columns src)
+                                                               (asql-table-serial-seqs src)
+                                                               (asql-table-serial-seqs live))
+                                           (%copy-serial-seqs (asql-table-serial-seqs src)))))
+                     (setf (gethash k new-temps)
+                           (make-asql-table :name (asql-table-name src)
+                                            :columns (asql-table-columns src)
+                                            :rows (copy-list (asql-table-rows src))
+                                            :uniques (asql-table-uniques src)
+                                            :checks (asql-table-checks src)
+                                            :strict (asql-table-strict src)
+                                            :without-rowid (asql-table-without-rowid src)
+                                            :foreign-keys (asql-table-foreign-keys src)
+                                            :serial-seqs merged-seqs))))
+                 snap-temps))
+      (setf (asql-db-temp-tables db) new-temps))
+    (setf (asql-db-temp-indexes db) (copy-hash-shallow (snapshot-temp-indexes snap))
           (asql-db-temp-views db) (copy-hash-shallow (snapshot-temp-views snap))
           (asql-db-temp-autoinc db) (copy-hash-shallow (snapshot-temp-autoinc snap))))
   (when (snapshot-fts-tables snap)
@@ -1616,6 +1677,114 @@ alist of (EXPRESSION . OUTPUT-NAME)."
           (mapcar (lambda (r) (returning-eval plan alias cnames r db params))
                   rows)))
 
+(defun %validate-returning-expr-subqueries (expr frames db)
+  "Validate embedded subqueries inside RETURNING expression EXPR via PREPARE-QUERY
+so nonexistent tables/columns signal 42P01/42703 even when 0 rows are affected."
+  (when (and expr (fboundp 'prepare-query))
+    (cond
+      ((asql.sql::in-expr-p expr)
+       (%validate-returning-expr-subqueries (asql.sql::in-expr-arg expr) frames db)
+       (dolist (it (asql.sql::in-expr-items expr))
+         (%validate-returning-expr-subqueries it frames db))
+       (let ((q (asql.sql::in-expr-query expr)))
+         (when q (prepare-query q db nil frames))))
+      ((asql.sql::exists-expr-p expr)
+       (prepare-query (asql.sql::exists-expr-query expr) db nil frames))
+      ((asql.sql::subquery-expr-p expr)
+       (prepare-query (asql.sql::subquery-expr-query expr) db nil frames))
+      ((asql.sql::quantified-expr-p expr)
+       (%validate-returning-expr-subqueries (asql.sql::quantified-expr-left expr) frames db)
+       (prepare-query (asql.sql::quantified-expr-query expr) db nil frames))
+      ((asql.sql::expr-node-p expr)
+       (dolist (sub (asql.sql::expr-subexprs expr))
+         (%validate-returning-expr-subqueries sub frames db))))))
+
+(defun validate-returning-subqueries (items alias cnames db &optional extra-groups)
+  "In PostgreSQL mode, validate all subqueries in RETURNING ITEMS against DB
+even when the DML statement affects 0 rows."
+  (when (and (postgres-dialect-p) items db)
+    (let ((frames (list (cons (cons alias cnames) extra-groups))))
+      (dolist (it items)
+        (%validate-returning-expr-subqueries (select-item-expr it) frames db)))))
+
+(defun %pg-serial-col-p (col)
+  "T when COL is a PostgreSQL SERIAL/BIGSERIAL/SMALLSERIAL pseudo-type column."
+  (and (postgres-dialect-p)
+       (colinfo-type-given col)
+       (let ((ty (colinfo-type col)))
+         (and (stringp ty)
+              (member (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) ty))
+                      '("serial" "bigserial" "smallserial" "serial2" "serial4" "serial8")
+                      :test #'string=)
+              t))))
+
+(defun %pg-serial-max-val (col)
+  "Maximum sequence value for PG SERIAL/BIGSERIAL/SMALLSERIAL column COL."
+  (let ((ty (colinfo-type col)))
+    (if (stringp ty)
+        (let ((norm (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) ty))))
+          (cond
+            ((or (string= norm "smallserial") (string= norm "serial2")) 32767)
+            ((or (string= norm "bigserial") (string= norm "serial8")) 9223372036854775807)
+            (t 2147483647)))
+        2147483647)))
+
+(defun %pg-next-serial-val (tbl colidx)
+  "Advance and return the next sequence value for PG SERIAL column COLIDX of TBL,
+raising SQLSTATE 2200H when the column's sequence reaches its maximum value."
+  (let* ((col (aref (asql-table-columns tbl) colidx))
+         (cname (colinfo-name col))
+         (max-val (%pg-serial-max-val col))
+         (cell (assoc cname (asql-table-serial-seqs tbl) :test #'string=))
+         (next (if cell (1+ (cdr cell)) 1)))
+    (when (> next max-val)
+      (error 'sql-runtime-error :code "2200H"
+             :message (format nil "nextval: reached maximum value of sequence \"~A_~A_seq\" (~D)"
+                              (asql-table-name tbl) cname max-val)))
+    (if cell
+        (setf (cdr cell) next)
+        (push (cons cname next) (asql-table-serial-seqs tbl)))
+    next))
+
+(defun %eval-col-default (tbl colidx db params)
+  "Evaluate the DEFAULT value for column COLIDX of TBL: explicit DEFAULT expr,
+or next PG SERIAL sequence value, or SQL NULL."
+  (let* ((col (aref (asql-table-columns tbl) colidx))
+         (d (colinfo-default col)))
+    (cond
+      (d (eval-expr d (make-ectx :frame (make-rowframe :groups nil)
+                                 :db db :params params)))
+      ((%pg-serial-col-p col) (%pg-next-serial-val tbl colidx))
+      (t +sql-null+))))
+
+(defun %make-insert-default-row (tbl db params &optional explicit-idxs explicit-exprs)
+  "Build a proposed row vector for TBL with DEFAULT expressions evaluated.
+A column's DEFAULT expression (or PG SERIAL sequence) is evaluated only when
+EXPLICIT-IDXS does not supply a non-:DEFAULT expression for that column (or
+EXPLICIT-EXPRS is :EXPLICIT)."
+  (let* ((cols (asql-table-columns tbl))
+         (n (length cols))
+         (row (make-array n :initial-element +sql-null+))
+         (ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
+    (dotimes (i n row)
+      (let ((skip nil))
+        (when explicit-idxs
+          (if (eq explicit-exprs :explicit)
+              (when (member i explicit-idxs) (setq skip t))
+              (do ((is explicit-idxs (cdr is))
+                   (es explicit-exprs (cdr es)))
+                  ((or (null is) (null es)))
+                (when (and (= (car is) i) (not (eq (car es) :default)))
+                  (setq skip t)
+                  (return)))))
+        (unless skip
+          (let* ((c (aref cols i))
+                 (d (colinfo-default c)))
+            (cond
+              (d (setf (aref row i) (eval-expr d ec)))
+              ((%pg-serial-col-p c)
+               (setf (aref row i) (%pg-next-serial-val tbl i))))))))))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; INSERT
 ;;;; ---------------------------------------------------------------------------
@@ -1740,7 +1909,7 @@ installs a fresh column vector, so entries invalidate automatically.")
         (setf (aref affs i) (sql-type-affinity (colinfo-type c)))
         (when (colinfo-not-null c) (setq any-nn t))
         (when (colinfo-checks c) (setq has-chk t))
-        (when (or (colinfo-default c) (colinfo-generated-expr c)) (setq has-dg t))))
+        (when (or (colinfo-default c) (colinfo-generated-expr c) (%pg-serial-col-p c)) (setq has-dg t))))
     (let ((meta (vector affs any-nn has-chk has-dg)))
       (when (>= (hash-table-count *table-col-meta-cache*) 4096)
         (clrhash *table-col-meta-cache*))
@@ -1754,10 +1923,15 @@ installs a fresh column vector, so entries invalidate automatically.")
 (defun insert-candidate-rows (db stmt tbl idxs params)
   "Evaluate the VALUES / SELECT / DEFAULT VALUES source of STMT into the list of
 proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritten)."
+  (when (stmt-insert-returning stmt)
+    (validate-returning-subqueries (stmt-insert-returning stmt)
+                                   (stmt-insert-table stmt)
+                                   (table-col-name-vec tbl)
+                                   db))
   (let ((rows nil))
     (cond
       ((stmt-insert-default-values stmt)
-       (let ((row (make-default-row tbl db params)))
+       (let ((row (%make-insert-default-row tbl db params)))
          (compute-generated-columns tbl row db params)
          (return-from insert-candidate-rows (list row))))
       ((stmt-insert-rows stmt)
@@ -1804,15 +1978,23 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                (error 'sql-runtime-error :code "42601"
                       :message (format nil "INSERT has ~D values for ~D columns"
                                        (length rexprs) (length idxs))))
-             (let ((vals (eval-row-values rexprs ec))
-                   (row (if has-def-gen
-                            (make-default-row tbl db params)
-                            (make-array (length (asql-table-columns tbl))
-                                        :initial-element +sql-null+))))
+             (let* ((has-default-kw (some (lambda (x) (eq x :default)) rexprs))
+                    (vals (if has-default-kw
+                              (mapcar (lambda (e)
+                                        (if (eq e :default)
+                                            :default
+                                            (eval-expr e ec)))
+                                      rexprs)
+                              (eval-row-values rexprs ec)))
+                    (row (if has-def-gen
+                             (%make-insert-default-row tbl db params idxs rexprs)
+                             (make-array (length (asql-table-columns tbl))
+                                         :initial-element +sql-null+))))
                (do ((is idxs (cdr is))
                     (vs vals (cdr vs)))
                    ((null is))
-                 (setf (aref row (car is)) (car vs)))
+                 (unless (eq (car vs) :default)
+                   (setf (aref row (car is)) (car vs))))
                (when has-def-gen
                  (compute-generated-columns tbl row db params))
                (push row rows))))))
@@ -1828,7 +2010,7 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
              (error 'sql-runtime-error :code "42601"
                     :message (format nil "INSERT has ~D values for ~D columns"
                                      (length r) (length idxs))))
-           (let ((row (make-default-row tbl db params)))
+           (let ((row (%make-insert-default-row tbl db params idxs :explicit)))
              (do ((is idxs (cdr is))
                   (i 0 (1+ i)))
                  ((null is))
@@ -2018,7 +2200,10 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
                (tkey (asql-table-name tbl))
                (setcols (set-column-names tbl eff-sets)))
           (dolist (s eff-sets)
-            (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
+            (setf (aref nr (car s))
+                  (if (eq (cdr s) :default)
+                      (%eval-col-default tbl (car s) db params)
+                      (eval-expr (cdr s) ec))))
           (compute-generated-columns tbl nr db params)
           (signal-violation (row-violation tbl nr others db params))
           (unless (eq (fire-trigger-phase db tkey :before :update setcols params
@@ -2271,6 +2456,8 @@ Callable from EXEC-INSERT when target is a view."
            (allgroups (when fsrc (append groups fgroups)))
            (ret-rows nil)
            (snap (snapshot-trigger-state db)))
+      (when returning
+        (validate-returning-subqueries returning alias cnamev db fgroups))
       (handler-case
           (dolist (r vrows)
             (let ((match nil))
@@ -2288,7 +2475,10 @@ Callable from EXEC-INSERT when target is a view."
               (when match
                 (let ((nr (vec-copy r)))
                   (dolist (s resolved)
-                    (setf (aref nr (car s)) (eval-expr (cdr s) match)))
+                    (setf (aref nr (car s))
+                          (if (eq (cdr s) :default)
+                              +sql-null+
+                              (eval-expr (cdr s) match))))
                   (when (funcall 'exec-instead-of-triggers
                                  db vname :update params r nr setcols)
                     (when rplan
@@ -2321,6 +2511,8 @@ Callable from EXEC-INSERT when target is a view."
            (rplan (when returning (returning-plan returning alias cnamev)))
            (ret-rows nil)
            (snap (snapshot-trigger-state db)))
+      (when returning
+        (validate-returning-subqueries returning alias cnamev db))
       (handler-case
           (dolist (r vrows)
             (let* ((frame (row->frame groups r))
@@ -2852,8 +3044,13 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
                (new-rows nil)
                (changed nil)
                (count 0))
+          (when (and returning (null from))
+            (validate-returning-subqueries returning alias cnamev db))
           (when (trigger-fire-enabled-p db (asql-table-name tbl) :update
                                         (set-column-names tbl resolved))
+            (when (and (postgres-dialect-p) returning from)
+              (let ((src (build-from from db params nil)))
+                (validate-returning-subqueries returning alias cnamev db (rsource-groups src))))
             (return-from exec-update (exec-update-triggered db stmt params)))
         (if from
             ;; UPDATE ... FROM: nested loop of every target row against the FROM
@@ -2863,6 +3060,8 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
                    (fgroups (rsource-groups src))
                    (frows (rsource-rows src))
                    (allgroups (append groups fgroups)))
+              (when returning
+                (validate-returning-subqueries returning alias cnamev db fgroups))
               (dolist (r (asql-table-rows tbl))
                 (let ((match nil))
                   (dolist (fr frows)
@@ -2874,7 +3073,10 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
                   (if match
                       (let ((nr (vec-copy r)))
                         (dolist (s resolved)
-                          (setf (aref nr (car s)) (eval-expr (cdr s) match)))
+                          (setf (aref nr (car s))
+                                (if (eq (cdr s) :default)
+                                    (%eval-col-default tbl (car s) db params)
+                                    (eval-expr (cdr s) match))))
                         (compute-generated-columns tbl nr db params)
                         (incf count)
                         (push nr changed)
@@ -2886,7 +3088,10 @@ and sets *EXEC-UPDATE-PK-FAST-HIT* on hit, or NIL with zero mutation."
                 (if (or (null where) (sql-truthy-p (eval-expr where ec)))
                     (let ((nr (vec-copy r)))
                       (dolist (s resolved)
-                        (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
+                        (setf (aref nr (car s))
+                              (if (eq (cdr s) :default)
+                                  (%eval-col-default tbl (car s) db params)
+                                  (eval-expr (cdr s) ec))))
                       (compute-generated-columns tbl nr db params)
                       (incf count)
                       (push nr changed)
@@ -3175,6 +3380,8 @@ quoted aliases like AS \"T\" stay distinct from unquoted t."
              (new-rows nil)
              (gone nil)
              (count 0))
+        (when returning
+          (validate-returning-subqueries returning alias cnamev db))
         (when (trigger-fire-enabled-p db (asql-table-name tbl) :delete)
           (return-from exec-delete (exec-delete-triggered db stmt params)))
         (dolist (r (asql-table-rows tbl))
@@ -3550,6 +3757,10 @@ SQLite."
         (setf (asql-table-columns tbl) newcols
               (asql-table-rows tbl) newrows
               (asql-table-col-names-cache tbl) nil)
+        (when (asql-table-serial-seqs tbl)
+          (setf (asql-table-serial-seqs tbl)
+                (remove (colinfo-name (aref newcols ncols))
+                        (asql-table-serial-seqs tbl) :key #'car :test #'string=)))
         (clear-table-row-caches tbl)))
     (db-mark-table-dirty db name)
     (db-mark-schema-dirty db)
@@ -3640,7 +3851,11 @@ the last remaining column is refused loudly rather than left dangling."
         (unless (= i pos)
           (setf (aref newcols j) (aref cols i))
           (incf j)))
-      (setf (asql-table-columns tbl) newcols))
+      (setf (asql-table-columns tbl) newcols)
+      (when (asql-table-serial-seqs tbl)
+        (unless (asql-db-tx-active db)
+          (setf (asql-table-serial-seqs tbl)
+                (remove cname (asql-table-serial-seqs tbl) :key #'car :test #'string=)))))
     (let ((newrows nil))
       (dolist (r (asql-table-rows tbl))
         (let ((nr (make-array (1- n))))
@@ -3995,6 +4210,17 @@ refused COMMIT publishes nothing at all."
   (setting-set db "transaction_read_only"
                (or (setting-get db "default_transaction_read_only")
                    "off"))
+  ;; Preserve consumed PG SERIAL sequence values on the shared catalog across rollback.
+  (let ((shared (asql-db-shared db)))
+    (when shared
+      (maphash (lambda (tname ltbl)
+                 (let ((stbl (gethash tname (asql-db-tables shared))))
+                   (when (and stbl (asql-table-serial-seqs ltbl))
+                     (setf (asql-table-serial-seqs stbl)
+                           (%merge-serial-seqs (asql-table-columns stbl)
+                                               (asql-table-serial-seqs stbl)
+                                               (asql-table-serial-seqs ltbl))))))
+               (asql-db-tables db))))
   ;; throw the private working copy away: the session sees committed rows again
   (attach-db-view db)
   (make-exec-result :command-p t :tag "ROLLBACK"))

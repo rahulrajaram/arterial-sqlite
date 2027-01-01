@@ -1469,6 +1469,8 @@ handled, NIL to fall back cleanly to the full incremental rebuild."
     (when (zerop dt-count)
       (return-from %persist-try-incr-append-fast nil)))
   (let ((dirty-rows (asql-db-dirty-rows db)))
+    ;; Fail closed on :overflow: a prior DELETE may have been folded into :overflow,
+    ;; and shifting rows sharing secondary-index keys would corrupt heap slots and indexes.
     (when (eq dirty-rows :overflow)
       (return-from %persist-try-incr-append-fast nil))
     (let* ((cat-root (asql.storage::pg-catalog-root pager))
