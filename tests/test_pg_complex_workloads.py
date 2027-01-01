@@ -1101,16 +1101,11 @@ EXPECTED_GAPS: dict[str, str] = {
     "s5_06_update_from_subscript": "0A000: subscripted column assignment in UPDATE not supported",
     "s5_07a_delete_using_wcte": "0A000: data-modifying statements in WITH not supported",
     "s5_10_select_view": "SILENT_DIV: cascade from unexecuted s5_05 wCTE update",
-    # S6: cascading SELECT affected by s6_11/s6_13 FK mismatch after s6_08 RENAME COLUMN
-    "s6_14_verify_cascades": "SILENT_DIV: cascade from s6_11/s6_13 FK mismatch after s6_08 RENAME COLUMN",
     # S9: INTERSECT ALL, EXCEPT ALL
     "s9_10_setops_union_intersect_except": "0A000: INTERSECT ALL not supported",
     "s9_11_setops_except_all_nulls": "0A000: EXCEPT ALL not supported",
-    # S10: row_to_json(alias), json(b)_each
-    "s10_08_row_to_json_subquery": "42703: row_to_json(table_alias) fails with no such column",
+    # S10: json(b)_each
     "s10_09_json_jsonb_each": "0A000: table-valued function jsonb_each() in FROM not supported",
-    # S11: INTERVAL ORDER BY / formatting
-    "s11_05_interval_infinity_range_order": "SILENT_DIV: INTERVAL ORDER BY sorts text lexicographically and unnormalized iv::text",
     # S12: isolated TX perm-view TEMP insert
     "s12_25_insert_perm_view_from_temp_in_tx": "0A000: INSERT through view involving TEMP object blocked in isolated TX",
 }
