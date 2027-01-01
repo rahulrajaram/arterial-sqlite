@@ -1,0 +1,1344 @@
+{
+  "schema_version": 1,
+  "pg_version": "PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+  "input_sha256": "30ea3180c5db1a5d0f4307051dc11f06334e23a1aa8ffcbab5a19f43c98c2402",
+  "steps": [
+    {
+      "sql": "CREATE TABLE tenants ( id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, plan TEXT NOT NULL CHECK (plan IN ('starter', 'growth', 'enterprise')), is_active BOOLEAN NOT NULL DEFAULT TRUE, created_at TEXT NOT NULL )",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "CREATE TABLE users ( id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL REFERENCES tenants (id), email TEXT NOT NULL UNIQUE, full_name TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'billing')), is_active BOOLEAN NOT NULL DEFAULT TRUE, created_at TEXT NOT NULL )",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "CREATE TABLE products ( id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL REFERENCES tenants (id), sku TEXT NOT NULL UNIQUE, name TEXT NOT NULL, category TEXT NOT NULL, unit_price NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0), stock_qty INTEGER NOT NULL CHECK (stock_qty >= 0), is_active BOOLEAN NOT NULL DEFAULT TRUE, created_at TEXT NOT NULL )",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "CREATE TABLE orders ( id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL REFERENCES tenants (id), user_id INTEGER NOT NULL REFERENCES users (id), order_number TEXT NOT NULL UNIQUE, status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'fulfilled', 'cancelled', 'refunded')), subtotal NUMERIC(12, 2) NOT NULL CHECK (subtotal >= 0), tax_amount NUMERIC(12, 2) NOT NULL CHECK (tax_amount >= 0), total_amount NUMERIC(12, 2) NOT NULL CHECK (total_amount >= 0), notes TEXT, created_at TEXT NOT NULL )",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "CREATE TABLE order_items ( id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders (id), product_id INTEGER NOT NULL REFERENCES products (id), quantity INTEGER NOT NULL CHECK (quantity > 0), unit_price NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0), line_total NUMERIC(12, 2) NOT NULL CHECK (line_total >= 0), UNIQUE (order_id, product_id) )",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "CREATE TABLE invoices ( id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL REFERENCES tenants (id), order_id INTEGER NOT NULL REFERENCES orders (id), invoice_number TEXT NOT NULL UNIQUE, status TEXT NOT NULL CHECK (status IN ('draft', 'open', 'partial', 'paid', 'void')), amount_due NUMERIC(12, 2) NOT NULL CHECK (amount_due >= 0), issued_at TEXT NOT NULL, due_at TEXT NOT NULL )",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "CREATE TABLE payments ( id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL REFERENCES tenants (id), invoice_id INTEGER NOT NULL REFERENCES invoices (id), idempotency_key TEXT NOT NULL UNIQUE, method TEXT NOT NULL CHECK (method IN ('card', 'ach', 'wire', 'credit')), status TEXT NOT NULL CHECK (status IN ('pending', 'succeeded', 'failed', 'refunded')), amount NUMERIC(12, 2) NOT NULL CHECK (amount >= 0), created_at TEXT NOT NULL )",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "CREATE TABLE ledger_entries ( id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL REFERENCES tenants (id), entry_group TEXT NOT NULL, account_code TEXT NOT NULL, delta NUMERIC(12, 2) NOT NULL, reference_type TEXT NOT NULL, reference_id INTEGER NOT NULL, memo TEXT, created_at TEXT NOT NULL )",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "CREATE TABLE audit_events ( id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL REFERENCES tenants (id), actor_user_id INTEGER REFERENCES users (id), entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL, action TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL )",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE TABLE"
+    },
+    {
+      "sql": "CREATE INDEX idx_users_tenant_role ON users (tenant_id, role)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "CREATE INDEX idx_products_tenant_category ON products (tenant_id, category)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "CREATE INDEX idx_orders_tenant_status ON orders (tenant_id, status)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "CREATE INDEX idx_orders_user_created ON orders (user_id, created_at)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "CREATE INDEX idx_orders_created_at ON orders (created_at)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "CREATE INDEX idx_order_items_order_product ON order_items (order_id, product_id)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "CREATE INDEX idx_invoices_tenant_status ON invoices (tenant_id, status)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "CREATE INDEX idx_payments_invoice_status ON payments (invoice_id, status)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "CREATE INDEX idx_ledger_tenant_account ON ledger_entries (tenant_id, account_code)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "CREATE INDEX idx_ledger_group ON ledger_entries (entry_group)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "CREATE INDEX idx_audit_tenant_created ON audit_events (tenant_id, created_at)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "CREATE INDEX"
+    },
+    {
+      "sql": "INSERT INTO tenants (id, slug, name, plan, is_active, created_at) VALUES (1, 'acme', 'Acme Corp', 'enterprise', TRUE, '2025-01-05T09:00:00Z'), (2, 'globex', 'Globex Inc', 'growth', TRUE, '2025-02-10T10:30:00Z'), (3, 'initech', 'Initech LLC', 'growth', TRUE, '2025-03-14T11:15:00Z'), (4, 'umbrella', 'Umbrella Labs', 'starter', TRUE, '2025-05-01T08:00:00Z'), (5, 'soylent', 'Soylent Systems', 'starter', FALSE, '2025-06-20T14:45:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 5"
+    },
+    {
+      "sql": "INSERT INTO users (id, tenant_id, email, full_name, role, is_active, created_at) VALUES (1, 1, 'user1@acme.example', 'User 1 Acme', 'owner', TRUE, '2025-02-02T09:00:00Z'), (2, 1, 'user2@acme.example', 'User 2 Acme', 'billing', TRUE, '2025-03-03T09:00:00Z'), (3, 1, 'user3@acme.example', 'User 3 Acme', 'billing', FALSE, '2025-04-04T09:00:00Z'), (4, 1, 'user4@acme.example', 'User 4 Acme', 'member', TRUE, '2025-05-05T09:00:00Z'), (5, 1, 'user5@acme.example', 'User 5 Acme', 'admin', TRUE, '2025-06-06T09:00:00Z'), (6, 1, 'user6@acme.example', 'User 6 Acme', 'admin', TRUE, '2025-07-07T09:00:00Z'), (7, 1, 'user7@acme.example', 'User 7 Acme', 'admin', TRUE, '2025-08-08T09:00:00Z'), (8, 1, 'user8@acme.example', 'User 8 Acme', 'member', TRUE, '2025-09-09T09:00:00Z'), (9, 1, 'user9@acme.example', 'User 9 Acme', 'billing', TRUE, '2025-10-10T09:00:00Z'), (10, 1, 'user10@acme.example', 'User 10 Acme', 'member', TRUE, '2025-11-11T09:00:00Z'), (11, 1, 'user11@acme.example', 'User 11 Acme', 'billing', TRUE, '2025-12-12T09:00:00Z'), (12, 1, 'user12@acme.example', 'User 12 Acme', 'admin', TRUE, '2025-01-13T09:00:00Z'), (13, 1, 'user13@acme.example', 'User 13 Acme', 'admin', TRUE, '2025-02-14T09:00:00Z'), (14, 1, 'user14@acme.example', 'User 14 Acme', 'billing', FALSE, '2025-03-15T09:00:00Z'), (15, 2, 'user15@globex.example', 'User 15 Globex', 'owner', TRUE, '2025-04-16T09:00:00Z'), (16, 2, 'user16@globex.example', 'User 16 Globex', 'billing', TRUE, '2025-05-17T09:00:00Z'), (17, 2, 'user17@globex.example', 'User 17 Globex', 'member', TRUE, '2025-06-18T09:00:00Z'), (18, 2, 'user18@globex.example', 'User 18 Globex', 'admin', TRUE, '2025-07-19T09:00:00Z'), (19, 2, 'user19@globex.example', 'User 19 Globex', 'member', TRUE, '2025-08-20T09:00:00Z'), (20, 2, 'user20@globex.example', 'User 20 Globex', 'admin', FALSE, '2025-09-21T09:00:00Z'), (21, 2, 'user21@globex.example', 'User 21 Globex', 'member', TRUE, '2025-10-22T09:00:00Z'), (22, 2, 'user22@globex.example', 'User 22 Globex', 'admin', TRUE, '2025-11-23T09:00:00Z'), (23, 2, 'user23@globex.example', 'User 23 Globex', 'billing', TRUE, '2025-12-24T09:00:00Z'), (24, 2, 'user24@globex.example', 'User 24 Globex', 'admin', TRUE, '2025-01-25T09:00:00Z'), (25, 3, 'user25@initech.example', 'User 25 Initech', 'owner', FALSE, '2025-02-26T09:00:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO users (id, tenant_id, email, full_name, role, is_active, created_at) VALUES (26, 3, 'user26@initech.example', 'User 26 Initech', 'billing', TRUE, '2025-03-27T09:00:00Z'), (27, 3, 'user27@initech.example', 'User 27 Initech', 'admin', TRUE, '2025-04-01T09:00:00Z'), (28, 3, 'user28@initech.example', 'User 28 Initech', 'admin', FALSE, '2025-05-02T09:00:00Z'), (29, 3, 'user29@initech.example', 'User 29 Initech', 'member', TRUE, '2025-06-03T09:00:00Z'), (30, 3, 'user30@initech.example', 'User 30 Initech', 'billing', TRUE, '2025-07-04T09:00:00Z'), (31, 3, 'user31@initech.example', 'User 31 Initech', 'admin', TRUE, '2025-08-05T09:00:00Z'), (32, 4, 'user32@umbrella.example', 'User 32 Umbrella', 'owner', TRUE, '2025-09-06T09:00:00Z'), (33, 4, 'user33@umbrella.example', 'User 33 Umbrella', 'billing', TRUE, '2025-10-07T09:00:00Z'), (34, 4, 'user34@umbrella.example', 'User 34 Umbrella', 'admin', TRUE, '2025-11-08T09:00:00Z'), (35, 4, 'user35@umbrella.example', 'User 35 Umbrella', 'member', TRUE, '2025-12-09T09:00:00Z'), (36, 4, 'user36@umbrella.example', 'User 36 Umbrella', 'member', TRUE, '2025-01-10T09:00:00Z'), (37, 5, 'user37@soylent.example', 'User 37 Soylent', 'owner', TRUE, '2025-02-11T09:00:00Z'), (38, 5, 'user38@soylent.example', 'User 38 Soylent', 'billing', FALSE, '2025-03-12T09:00:00Z'), (39, 5, 'user39@soylent.example', 'User 39 Soylent', 'billing', TRUE, '2025-04-13T09:00:00Z'), (40, 5, 'user40@soylent.example', 'User 40 Soylent', 'admin', TRUE, '2025-05-14T09:00:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 15"
+    },
+    {
+      "sql": "INSERT INTO products (id, tenant_id, sku, name, category, unit_price, stock_qty, is_active, created_at) VALUES (1, 1, 'SKU-T1-01', 'Compute Tier 1 (acme)', 'compute', 499.00, 400, TRUE, '2025-07-02T10:00:00Z'), (2, 1, 'SKU-T1-02', 'Storage Tier 2 (acme)', 'storage', 19.00, 122, FALSE, '2025-07-03T10:00:00Z'), (3, 1, 'SKU-T1-03', 'Addon Tier 3 (acme)', 'addon', 99.50, 254, TRUE, '2025-07-04T10:00:00Z'), (4, 1, 'SKU-T1-04', 'Support Tier 4 (acme)', 'support', 149.00, 272, TRUE, '2025-07-05T10:00:00Z'), (5, 1, 'SKU-T1-05', 'Compute Tier 5 (acme)', 'compute', 799.00, 234, FALSE, '2025-07-06T10:00:00Z'), (6, 1, 'SKU-T1-06', 'Storage Tier 6 (acme)', 'storage', 99.50, 416, TRUE, '2025-07-07T10:00:00Z'), (7, 2, 'SKU-T2-01', 'Compute Tier 1 (globex)', 'compute', 19.00, 141, TRUE, '2025-07-08T10:00:00Z'), (8, 2, 'SKU-T2-02', 'Storage Tier 2 (globex)', 'storage', 149.00, 259, TRUE, '2025-07-09T10:00:00Z'), (9, 2, 'SKU-T2-03', 'Addon Tier 3 (globex)', 'addon', 499.00, 468, TRUE, '2025-07-10T10:00:00Z'), (10, 2, 'SKU-T2-04', 'Support Tier 4 (globex)', 'support', 19.00, 466, TRUE, '2025-07-11T10:00:00Z'), (11, 2, 'SKU-T2-05', 'Compute Tier 5 (globex)', 'compute', 299.00, 475, TRUE, '2025-07-12T10:00:00Z'), (12, 2, 'SKU-T2-06', 'Storage Tier 6 (globex)', 'storage', 499.00, 386, TRUE, '2025-07-13T10:00:00Z'), (13, 3, 'SKU-T3-01', 'Compute Tier 1 (initech)', 'compute', 799.00, 264, TRUE, '2025-07-14T10:00:00Z'), (14, 3, 'SKU-T3-02', 'Storage Tier 2 (initech)', 'storage', 99.50, 187, TRUE, '2025-07-15T10:00:00Z'), (15, 3, 'SKU-T3-03', 'Addon Tier 3 (initech)', 'addon', 99.50, 224, TRUE, '2025-07-16T10:00:00Z'), (16, 3, 'SKU-T3-04', 'Support Tier 4 (initech)', 'support', 19.00, 423, TRUE, '2025-07-17T10:00:00Z'), (17, 3, 'SKU-T3-05', 'Compute Tier 5 (initech)', 'compute', 149.00, 101, TRUE, '2025-07-18T10:00:00Z'), (18, 3, 'SKU-T3-06', 'Storage Tier 6 (initech)', 'storage', 299.00, 288, TRUE, '2025-07-19T10:00:00Z'), (19, 4, 'SKU-T4-01', 'Compute Tier 1 (umbrella)', 'compute', 499.00, 397, TRUE, '2025-07-20T10:00:00Z'), (20, 4, 'SKU-T4-02', 'Storage Tier 2 (umbrella)', 'storage', 49.00, 433, TRUE, '2025-07-21T10:00:00Z'), (21, 4, 'SKU-T4-03', 'Addon Tier 3 (umbrella)', 'addon', 149.00, 370, FALSE, '2025-07-22T10:00:00Z'), (22, 4, 'SKU-T4-04', 'Support Tier 4 (umbrella)', 'support', 499.00, 328, TRUE, '2025-07-23T10:00:00Z'), (23, 4, 'SKU-T4-05', 'Compute Tier 5 (umbrella)', 'compute', 149.00, 404, TRUE, '2025-07-24T10:00:00Z'), (24, 4, 'SKU-T4-06', 'Storage Tier 6 (umbrella)', 'storage', 99.50, 53, TRUE, '2025-07-25T10:00:00Z'), (25, 5, 'SKU-T5-01', 'Compute Tier 1 (soylent)', 'compute', 19.00, 329, TRUE, '2025-07-26T10:00:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO products (id, tenant_id, sku, name, category, unit_price, stock_qty, is_active, created_at) VALUES (26, 5, 'SKU-T5-02', 'Storage Tier 2 (soylent)', 'storage', 499.00, 248, TRUE, '2025-07-27T10:00:00Z'), (27, 5, 'SKU-T5-03', 'Addon Tier 3 (soylent)', 'addon', 49.00, 51, TRUE, '2025-07-28T10:00:00Z'), (28, 5, 'SKU-T5-04', 'Support Tier 4 (soylent)', 'support', 99.50, 377, TRUE, '2025-07-01T10:00:00Z'), (29, 5, 'SKU-T5-05', 'Compute Tier 5 (soylent)', 'compute', 49.00, 100, FALSE, '2025-07-02T10:00:00Z'), (30, 5, 'SKU-T5-06', 'Storage Tier 6 (soylent)', 'storage', 19.00, 174, TRUE, '2025-07-03T10:00:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 5"
+    },
+    {
+      "sql": "INSERT INTO orders (id, tenant_id, user_id, order_number, status, subtotal, tax_amount, total_amount, notes, created_at) VALUES (1, 2, 20, 'ORD-0001', 'paid', 1296.00, 103.68, 1399.68, 'Priority note for order 1', '2026-02-02T02:15:00Z'), (2, 1, 9, 'ORD-0002', 'refunded', 1261.50, 100.92, 1362.42, NULL, '2026-03-03T03:15:00Z'), (3, 1, 1, 'ORD-0003', 'refunded', 2095.50, 167.64, 2263.14, NULL, '2026-04-04T04:15:00Z'), (4, 3, 25, 'ORD-0004', 'paid', 3890.00, 311.20, 4201.20, 'Priority note for order 4', '2026-05-05T05:15:00Z'), (5, 4, 34, 'ORD-0005', 'fulfilled', 2691.00, 215.28, 2906.28, NULL, '2026-06-06T06:15:00Z'), (6, 4, 33, 'ORD-0006', 'cancelled', 149.00, 11.92, 160.92, NULL, '2026-07-07T07:15:00Z'), (7, 1, 14, 'ORD-0007', 'pending', 1655.00, 132.40, 1787.40, NULL, '2026-08-08T08:15:00Z'), (8, 5, 40, 'ORD-0008', 'fulfilled', 95.00, 7.60, 102.60, NULL, '2026-09-09T09:15:00Z'), (9, 1, 2, 'ORD-0009', 'fulfilled', 596.00, 47.68, 643.68, NULL, '2026-10-10T10:15:00Z'), (10, 5, 40, 'ORD-0010', 'paid', 2620.00, 209.60, 2829.60, 'Priority note for order 10', '2026-11-11T11:15:00Z'), (11, 3, 29, 'ORD-0011', 'paid', 799.00, 63.92, 862.92, NULL, '2026-12-12T12:15:00Z'), (12, 1, 4, 'ORD-0012', 'cancelled', 2640.00, 211.20, 2851.20, NULL, '2026-01-13T13:15:00Z'), (13, 2, 24, 'ORD-0013', 'paid', 1497.00, 119.76, 1616.76, NULL, '2026-02-14T14:15:00Z'), (14, 2, 22, 'ORD-0014', 'refunded', 2034.00, 162.72, 2196.72, NULL, '2026-03-15T15:15:00Z'), (15, 5, 37, 'ORD-0015', 'paid', 261.00, 20.88, 281.88, NULL, '2026-04-16T16:15:00Z'), (16, 1, 14, 'ORD-0016', 'fulfilled', 1242.50, 99.40, 1341.90, NULL, '2026-05-17T17:15:00Z'), (17, 4, 32, 'ORD-0017', 'paid', 298.50, 23.88, 322.38, NULL, '2026-06-18T18:15:00Z'), (18, 3, 25, 'ORD-0018', 'fulfilled', 2741.00, 219.28, 2960.28, NULL, '2026-07-19T19:15:00Z'), (19, 3, 28, 'ORD-0019', 'paid', 746.00, 59.68, 805.68, 'Priority note for order 19', '2026-08-20T20:15:00Z'), (20, 1, 11, 'ORD-0020', 'fulfilled', 298.00, 23.84, 321.84, 'Priority note for order 20', '2026-09-21T01:15:00Z'), (21, 2, 19, 'ORD-0021', 'fulfilled', 2626.00, 210.08, 2836.08, NULL, '2026-10-22T02:15:00Z'), (22, 2, 19, 'ORD-0022', 'pending', 2630.00, 210.40, 2840.40, NULL, '2026-11-23T03:15:00Z'), (23, 3, 25, 'ORD-0023', 'refunded', 1699.50, 135.96, 1835.46, NULL, '2026-12-24T04:15:00Z'), (24, 2, 17, 'ORD-0024', 'fulfilled', 596.00, 47.68, 643.68, 'Priority note for order 24', '2026-01-25T05:15:00Z'), (25, 1, 12, 'ORD-0025', 'fulfilled', 4740.00, 379.20, 5119.20, NULL, '2026-02-26T06:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO orders (id, tenant_id, user_id, order_number, status, subtotal, tax_amount, total_amount, notes, created_at) VALUES (26, 2, 21, 'ORD-0026', 'fulfilled', 1552.00, 124.16, 1676.16, NULL, '2026-03-27T07:15:00Z'), (27, 2, 19, 'ORD-0027', 'pending', 57.00, 4.56, 61.56, NULL, '2026-04-01T08:15:00Z'), (28, 1, 9, 'ORD-0028', 'pending', 948.00, 75.84, 1023.84, NULL, '2026-05-02T09:15:00Z'), (29, 3, 27, 'ORD-0029', 'paid', 38.00, 3.04, 41.04, NULL, '2026-06-03T10:15:00Z'), (30, 3, 30, 'ORD-0030', 'pending', 1101.00, 88.08, 1189.08, NULL, '2026-07-04T11:15:00Z'), (31, 4, 33, 'ORD-0031', 'fulfilled', 2694.00, 215.52, 2909.52, 'Priority note for order 31', '2026-08-05T12:15:00Z'), (32, 3, 30, 'ORD-0032', 'fulfilled', 875.00, 70.00, 945.00, NULL, '2026-09-06T13:15:00Z'), (33, 2, 22, 'ORD-0033', 'pending', 152.00, 12.16, 164.16, NULL, '2026-10-07T14:15:00Z'), (34, 1, 3, 'ORD-0034', 'cancelled', 336.50, 26.92, 363.42, NULL, '2026-11-08T15:15:00Z'), (35, 1, 9, 'ORD-0035', 'fulfilled', 1280.50, 102.44, 1382.94, 'Priority note for order 35', '2026-12-09T16:15:00Z'), (36, 1, 4, 'ORD-0036', 'paid', 598.50, 47.88, 646.38, 'Priority note for order 36', '2026-01-10T17:15:00Z'), (37, 1, 8, 'ORD-0037', 'pending', 895.50, 71.64, 967.14, 'Priority note for order 37', '2026-02-11T18:15:00Z'), (38, 3, 29, 'ORD-0038', 'pending', 4909.00, 392.72, 5301.72, 'Priority note for order 38', '2026-03-12T19:15:00Z'), (39, 1, 2, 'ORD-0039', 'pending', 3712.50, 297.00, 4009.50, 'Priority note for order 39', '2026-04-13T20:15:00Z'), (40, 1, 9, 'ORD-0040', 'fulfilled', 3551.00, 284.08, 3835.08, NULL, '2026-05-14T01:15:00Z'), (41, 2, 17, 'ORD-0041', 'refunded', 2571.00, 205.68, 2776.68, 'Priority note for order 41', '2026-06-15T02:15:00Z'), (42, 1, 13, 'ORD-0042', 'paid', 398.00, 31.84, 429.84, 'Priority note for order 42', '2026-07-16T03:15:00Z'), (43, 1, 13, 'ORD-0043', 'pending', 6864.00, 549.12, 7413.12, NULL, '2026-08-17T04:15:00Z'), (44, 2, 15, 'ORD-0044', 'pending', 4532.00, 362.56, 4894.56, 'Priority note for order 44', '2026-09-18T05:15:00Z'), (45, 2, 20, 'ORD-0045', 'paid', 2514.00, 201.12, 2715.12, NULL, '2026-10-19T06:15:00Z'), (46, 4, 33, 'ORD-0046', 'pending', 1090.00, 87.20, 1177.20, NULL, '2026-11-20T07:15:00Z'), (47, 2, 16, 'ORD-0047', 'pending', 915.00, 73.20, 988.20, 'Priority note for order 47', '2026-12-21T08:15:00Z'), (48, 2, 19, 'ORD-0048', 'fulfilled', 1680.00, 134.40, 1814.40, 'Priority note for order 48', '2026-01-22T09:15:00Z'), (49, 3, 25, 'ORD-0049', 'paid', 1891.50, 151.32, 2042.82, NULL, '2026-02-23T10:15:00Z'), (50, 1, 14, 'ORD-0050', 'fulfilled', 2596.00, 207.68, 2803.68, NULL, '2026-03-24T11:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO orders (id, tenant_id, user_id, order_number, status, subtotal, tax_amount, total_amount, notes, created_at) VALUES (51, 1, 6, 'ORD-0051', 'refunded', 3750.50, 300.04, 4050.54, 'Priority note for order 51', '2026-04-25T12:15:00Z'), (52, 5, 39, 'ORD-0052', 'paid', 1091.50, 87.32, 1178.82, NULL, '2026-05-26T13:15:00Z'), (53, 4, 36, 'ORD-0053', 'cancelled', 646.00, 51.68, 697.68, NULL, '2026-06-27T14:15:00Z'), (54, 1, 4, 'ORD-0054', 'fulfilled', 5748.00, 459.84, 6207.84, NULL, '2026-07-01T15:15:00Z'), (55, 2, 18, 'ORD-0055', 'paid', 1497.00, 119.76, 1616.76, NULL, '2026-08-02T16:15:00Z'), (56, 1, 12, 'ORD-0056', 'fulfilled', 2015.00, 161.20, 2176.20, 'Priority note for order 56', '2026-09-03T17:15:00Z'), (57, 2, 21, 'ORD-0057', 'paid', 2571.00, 205.68, 2776.68, 'Priority note for order 57', '2026-10-04T18:15:00Z'), (58, 1, 4, 'ORD-0058', 'cancelled', 3993.00, 319.44, 4312.44, NULL, '2026-11-05T19:15:00Z'), (59, 1, 7, 'ORD-0059', 'paid', 1353.50, 108.28, 1461.78, 'Priority note for order 59', '2026-12-06T20:15:00Z'), (60, 4, 34, 'ORD-0060', 'fulfilled', 745.00, 59.60, 804.60, NULL, '2026-01-07T01:15:00Z'), (61, 1, 9, 'ORD-0061', 'paid', 2394.00, 191.52, 2585.52, NULL, '2026-02-08T02:15:00Z'), (62, 1, 8, 'ORD-0062', 'paid', 1972.00, 157.76, 2129.76, NULL, '2026-03-09T03:15:00Z'), (63, 4, 36, 'ORD-0063', 'fulfilled', 1296.00, 103.68, 1399.68, NULL, '2026-04-10T04:15:00Z'), (64, 1, 7, 'ORD-0064', 'fulfilled', 19.00, 1.52, 20.52, 'Priority note for order 64', '2026-05-11T05:15:00Z'), (65, 1, 8, 'ORD-0065', 'cancelled', 4391.00, 351.28, 4742.28, NULL, '2026-06-12T06:15:00Z'), (66, 2, 16, 'ORD-0066', 'paid', 3249.00, 259.92, 3508.92, NULL, '2026-07-13T07:15:00Z'), (67, 1, 8, 'ORD-0067', 'pending', 5192.00, 415.36, 5607.36, 'Priority note for order 67', '2026-08-14T08:15:00Z'), (68, 1, 2, 'ORD-0068', 'refunded', 398.00, 31.84, 429.84, 'Priority note for order 68', '2026-09-15T09:15:00Z'), (69, 1, 2, 'ORD-0069', 'fulfilled', 4194.00, 335.52, 4529.52, NULL, '2026-10-16T10:15:00Z'), (70, 1, 14, 'ORD-0070', 'cancelled', 2893.00, 231.44, 3124.44, NULL, '2026-11-17T11:15:00Z'), (71, 4, 36, 'ORD-0071', 'paid', 5735.00, 458.80, 6193.80, NULL, '2026-12-18T12:15:00Z'), (72, 1, 1, 'ORD-0072', 'fulfilled', 2941.00, 235.28, 3176.28, NULL, '2026-01-19T13:15:00Z'), (73, 4, 32, 'ORD-0073', 'paid', 792.00, 63.36, 855.36, NULL, '2026-02-20T14:15:00Z'), (74, 2, 21, 'ORD-0074', 'fulfilled', 1895.00, 151.60, 2046.60, 'Priority note for order 74', '2026-03-21T15:15:00Z'), (75, 1, 11, 'ORD-0075', 'paid', 199.00, 15.92, 214.92, NULL, '2026-04-22T16:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO orders (id, tenant_id, user_id, order_number, status, subtotal, tax_amount, total_amount, notes, created_at) VALUES (76, 1, 9, 'ORD-0076', 'pending', 5660.00, 452.80, 6112.80, NULL, '2026-05-23T17:15:00Z'), (77, 1, 6, 'ORD-0077', 'fulfilled', 2095.50, 167.64, 2263.14, NULL, '2026-06-24T18:15:00Z'), (78, 3, 27, 'ORD-0078', 'refunded', 2343.00, 187.44, 2530.44, 'Priority note for order 78', '2026-07-25T19:15:00Z'), (79, 2, 21, 'ORD-0079', 'cancelled', 149.00, 11.92, 160.92, NULL, '2026-08-26T20:15:00Z'), (80, 1, 7, 'ORD-0080', 'paid', 1391.00, 111.28, 1502.28, NULL, '2026-09-27T01:15:00Z'), (81, 4, 32, 'ORD-0081', 'fulfilled', 98.00, 7.84, 105.84, NULL, '2026-10-01T02:15:00Z'), (82, 5, 37, 'ORD-0082', 'paid', 1990.00, 159.20, 2149.20, NULL, '2026-11-02T03:15:00Z'), (83, 1, 4, 'ORD-0083', 'cancelled', 1996.00, 159.68, 2155.68, NULL, '2026-12-03T04:15:00Z'), (84, 1, 14, 'ORD-0084', 'cancelled', 4510.00, 360.80, 4870.80, NULL, '2026-01-04T05:15:00Z'), (85, 4, 34, 'ORD-0085', 'paid', 2739.50, 219.16, 2958.66, NULL, '2026-02-05T06:15:00Z'), (86, 1, 11, 'ORD-0086', 'pending', 596.00, 47.68, 643.68, NULL, '2026-03-06T07:15:00Z'), (87, 3, 31, 'ORD-0087', 'paid', 2496.50, 199.72, 2696.22, NULL, '2026-04-07T08:15:00Z'), (88, 3, 25, 'ORD-0088', 'fulfilled', 348.00, 27.84, 375.84, NULL, '2026-05-08T09:15:00Z'), (89, 2, 20, 'ORD-0089', 'paid', 4865.00, 389.20, 5254.20, 'Priority note for order 89', '2026-06-09T10:15:00Z'), (90, 3, 29, 'ORD-0090', 'fulfilled', 598.00, 47.84, 645.84, NULL, '2026-07-10T11:15:00Z'), (91, 5, 37, 'ORD-0091', 'cancelled', 502.50, 40.20, 542.70, NULL, '2026-08-11T12:15:00Z'), (92, 1, 8, 'ORD-0092', 'cancelled', 2397.00, 191.76, 2588.76, NULL, '2026-09-12T13:15:00Z'), (93, 1, 7, 'ORD-0093', 'pending', 4094.50, 327.56, 4422.06, NULL, '2026-10-13T14:15:00Z'), (94, 1, 3, 'ORD-0094', 'fulfilled', 516.50, 41.32, 557.82, NULL, '2026-11-14T15:15:00Z'), (95, 1, 7, 'ORD-0095', 'refunded', 499.00, 39.92, 538.92, NULL, '2026-12-15T16:15:00Z'), (96, 2, 16, 'ORD-0096', 'paid', 2495.00, 199.60, 2694.60, NULL, '2026-01-16T17:15:00Z'), (97, 1, 13, 'ORD-0097', 'pending', 1894.00, 151.52, 2045.52, NULL, '2026-02-17T18:15:00Z'), (98, 4, 33, 'ORD-0098', 'pending', 499.00, 39.92, 538.92, NULL, '2026-03-18T19:15:00Z'), (99, 1, 12, 'ORD-0099', 'pending', 3196.00, 255.68, 3451.68, NULL, '2026-04-19T20:15:00Z'), (100, 1, 5, 'ORD-0100', 'fulfilled', 447.00, 35.76, 482.76, NULL, '2026-05-20T01:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO orders (id, tenant_id, user_id, order_number, status, subtotal, tax_amount, total_amount, notes, created_at) VALUES (101, 1, 11, 'ORD-0101', 'cancelled', 799.00, 63.92, 862.92, NULL, '2026-06-21T02:15:00Z'), (102, 5, 40, 'ORD-0102', 'pending', 2241.00, 179.28, 2420.28, NULL, '2026-07-22T03:15:00Z'), (103, 1, 13, 'ORD-0103', 'fulfilled', 1852.50, 148.20, 2000.70, NULL, '2026-08-23T04:15:00Z'), (104, 1, 10, 'ORD-0104', 'paid', 199.00, 15.92, 214.92, 'Priority note for order 104', '2026-09-24T05:15:00Z'), (105, 3, 26, 'ORD-0105', 'paid', 1333.00, 106.64, 1439.64, NULL, '2026-10-25T06:15:00Z'), (106, 1, 10, 'ORD-0106', 'pending', 6134.50, 490.76, 6625.26, NULL, '2026-11-26T07:15:00Z'), (107, 2, 19, 'ORD-0107', 'refunded', 1494.00, 119.52, 1613.52, NULL, '2026-12-27T08:15:00Z'), (108, 4, 33, 'ORD-0108', 'fulfilled', 199.00, 15.92, 214.92, 'Priority note for order 108', '2026-01-01T09:15:00Z'), (109, 1, 7, 'ORD-0109', 'paid', 499.00, 39.92, 538.92, NULL, '2026-02-02T10:15:00Z'), (110, 2, 21, 'ORD-0110', 'fulfilled', 1055.00, 84.40, 1139.40, NULL, '2026-03-03T11:15:00Z'), (111, 2, 17, 'ORD-0111', 'pending', 1335.00, 106.80, 1441.80, 'Priority note for order 111', '2026-04-04T12:15:00Z'), (112, 1, 4, 'ORD-0112', 'paid', 799.00, 63.92, 862.92, NULL, '2026-05-05T13:15:00Z'), (113, 2, 17, 'ORD-0113', 'fulfilled', 4314.00, 345.12, 4659.12, NULL, '2026-06-06T14:15:00Z'), (114, 1, 12, 'ORD-0114', 'fulfilled', 3139.00, 251.12, 3390.12, 'Priority note for order 114', '2026-07-07T15:15:00Z'), (115, 2, 23, 'ORD-0115', 'fulfilled', 2053.00, 164.24, 2217.24, NULL, '2026-08-08T16:15:00Z'), (116, 5, 37, 'ORD-0116', 'paid', 1644.00, 131.52, 1775.52, NULL, '2026-09-09T17:15:00Z'), (117, 3, 26, 'ORD-0117', 'paid', 592.50, 47.40, 639.90, 'Priority note for order 117', '2026-10-10T18:15:00Z'), (118, 1, 11, 'ORD-0118', 'pending', 175.50, 14.04, 189.54, NULL, '2026-11-11T19:15:00Z'), (119, 4, 35, 'ORD-0119', 'cancelled', 497.50, 39.80, 537.30, 'Priority note for order 119', '2026-12-12T20:15:00Z'), (120, 1, 6, 'ORD-0120', 'refunded', 436.00, 34.88, 470.88, NULL, '2026-01-13T01:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 20"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (1, 1, 8, 2, 149.00, 298.00), (2, 1, 12, 2, 499.00, 998.00), (3, 2, 4, 5, 149.00, 745.00), (4, 2, 2, 1, 19.00, 19.00), (5, 2, 6, 5, 99.50, 497.50), (6, 3, 5, 1, 799.00, 799.00), (7, 3, 1, 2, 499.00, 998.00), (8, 3, 3, 3, 99.50, 298.50), (9, 4, 13, 3, 799.00, 2397.00), (10, 4, 18, 3, 299.00, 897.00), (11, 4, 17, 4, 149.00, 596.00), (12, 5, 22, 5, 499.00, 2495.00), (13, 5, 20, 4, 49.00, 196.00), (14, 6, 21, 1, 149.00, 149.00), (15, 7, 5, 2, 799.00, 1598.00), (16, 7, 2, 3, 19.00, 57.00), (17, 8, 25, 5, 19.00, 95.00), (18, 9, 4, 4, 149.00, 596.00), (19, 10, 30, 4, 19.00, 76.00), (20, 10, 27, 1, 49.00, 49.00), (21, 10, 26, 5, 499.00, 2495.00), (22, 11, 13, 1, 799.00, 799.00), (23, 12, 3, 4, 99.50, 398.00), (24, 12, 1, 3, 499.00, 1497.00), (25, 12, 4, 5, 149.00, 745.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (26, 13, 9, 3, 499.00, 1497.00), (27, 14, 10, 2, 19.00, 38.00), (28, 14, 12, 4, 499.00, 1996.00), (29, 15, 30, 2, 19.00, 38.00), (30, 15, 27, 3, 49.00, 147.00), (31, 15, 25, 4, 19.00, 76.00), (32, 16, 4, 5, 149.00, 745.00), (33, 16, 3, 5, 99.50, 497.50), (34, 17, 24, 3, 99.50, 298.50), (35, 18, 15, 4, 99.50, 398.00), (36, 18, 13, 2, 799.00, 1598.00), (37, 18, 17, 5, 149.00, 745.00), (38, 19, 14, 4, 99.50, 398.00), (39, 19, 15, 2, 99.50, 199.00), (40, 19, 17, 1, 149.00, 149.00), (41, 20, 4, 2, 149.00, 298.00), (42, 21, 10, 3, 19.00, 57.00), (43, 21, 12, 2, 499.00, 998.00), (44, 21, 7, 4, 19.00, 76.00), (45, 21, 11, 5, 299.00, 1495.00), (46, 22, 8, 4, 149.00, 596.00), (47, 22, 9, 4, 499.00, 1996.00), (48, 22, 10, 2, 19.00, 38.00), (49, 23, 17, 3, 149.00, 447.00), (50, 23, 18, 3, 299.00, 897.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (51, 23, 14, 3, 99.50, 298.50), (52, 23, 16, 3, 19.00, 57.00), (53, 24, 8, 4, 149.00, 596.00), (54, 25, 5, 5, 799.00, 3995.00), (55, 25, 4, 5, 149.00, 745.00), (56, 26, 7, 3, 19.00, 57.00), (57, 26, 11, 5, 299.00, 1495.00), (58, 27, 7, 3, 19.00, 57.00), (59, 28, 4, 1, 149.00, 149.00), (60, 28, 5, 1, 799.00, 799.00), (61, 29, 16, 2, 19.00, 38.00), (62, 30, 18, 1, 299.00, 299.00), (63, 30, 17, 5, 149.00, 745.00), (64, 30, 16, 3, 19.00, 57.00), (65, 31, 19, 5, 499.00, 2495.00), (66, 31, 24, 2, 99.50, 199.00), (67, 32, 16, 4, 19.00, 76.00), (68, 32, 13, 1, 799.00, 799.00), (69, 33, 10, 3, 19.00, 57.00), (70, 33, 7, 5, 19.00, 95.00), (71, 34, 2, 2, 19.00, 38.00), (72, 34, 3, 3, 99.50, 298.50), (73, 35, 3, 5, 99.50, 497.50), (74, 35, 4, 5, 149.00, 745.00), (75, 35, 2, 2, 19.00, 38.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (76, 36, 6, 1, 99.50, 99.50), (77, 36, 1, 1, 499.00, 499.00), (78, 37, 3, 5, 99.50, 497.50), (79, 37, 6, 4, 99.50, 398.00), (80, 38, 13, 4, 799.00, 3196.00), (81, 38, 15, 2, 99.50, 199.00), (82, 38, 18, 5, 299.00, 1495.00), (83, 38, 16, 1, 19.00, 19.00), (84, 39, 3, 5, 99.50, 497.50), (85, 39, 5, 4, 799.00, 3196.00), (86, 39, 2, 1, 19.00, 19.00), (87, 40, 2, 3, 19.00, 57.00), (88, 40, 5, 4, 799.00, 3196.00), (89, 40, 4, 2, 149.00, 298.00), (90, 41, 12, 5, 499.00, 2495.00), (91, 41, 10, 4, 19.00, 76.00), (92, 42, 3, 4, 99.50, 398.00), (93, 43, 4, 2, 149.00, 298.00), (94, 43, 5, 5, 799.00, 3995.00), (95, 43, 1, 5, 499.00, 2495.00), (96, 43, 2, 4, 19.00, 76.00), (97, 44, 10, 5, 19.00, 95.00), (98, 44, 9, 5, 499.00, 2495.00), (99, 44, 8, 3, 149.00, 447.00), (100, 44, 11, 5, 299.00, 1495.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (101, 45, 9, 4, 499.00, 1996.00), (102, 45, 10, 1, 19.00, 19.00), (103, 45, 12, 1, 499.00, 499.00), (104, 46, 23, 2, 149.00, 298.00), (105, 46, 21, 4, 149.00, 596.00), (106, 46, 20, 4, 49.00, 196.00), (107, 47, 8, 2, 149.00, 298.00), (108, 47, 7, 1, 19.00, 19.00), (109, 47, 11, 2, 299.00, 598.00), (110, 48, 10, 1, 19.00, 19.00), (111, 48, 8, 5, 149.00, 745.00), (112, 48, 11, 3, 299.00, 897.00), (113, 48, 7, 1, 19.00, 19.00), (114, 49, 15, 1, 99.50, 99.50), (115, 49, 18, 4, 299.00, 1196.00), (116, 49, 17, 4, 149.00, 596.00), (117, 50, 5, 3, 799.00, 2397.00), (118, 50, 3, 2, 99.50, 199.00), (119, 51, 5, 4, 799.00, 3196.00), (120, 51, 2, 3, 19.00, 57.00), (121, 51, 6, 5, 99.50, 497.50), (122, 52, 28, 5, 99.50, 497.50), (123, 52, 25, 1, 19.00, 19.00), (124, 52, 26, 1, 499.00, 499.00), (125, 52, 30, 4, 19.00, 76.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (126, 53, 24, 2, 99.50, 199.00), (127, 53, 21, 3, 149.00, 447.00), (128, 54, 5, 4, 799.00, 3196.00), (129, 54, 1, 5, 499.00, 2495.00), (130, 54, 2, 3, 19.00, 57.00), (131, 55, 12, 1, 499.00, 499.00), (132, 55, 9, 2, 499.00, 998.00), (133, 56, 2, 1, 19.00, 19.00), (134, 56, 1, 4, 499.00, 1996.00), (135, 57, 10, 1, 19.00, 19.00), (136, 57, 9, 5, 499.00, 2495.00), (137, 57, 7, 3, 19.00, 57.00), (138, 58, 1, 1, 499.00, 499.00), (139, 58, 4, 2, 149.00, 298.00), (140, 58, 5, 4, 799.00, 3196.00), (141, 59, 5, 1, 799.00, 799.00), (142, 59, 2, 3, 19.00, 57.00), (143, 59, 6, 5, 99.50, 497.50), (144, 60, 23, 5, 149.00, 745.00), (145, 61, 1, 4, 499.00, 1996.00), (146, 61, 3, 4, 99.50, 398.00), (147, 62, 5, 2, 799.00, 1598.00), (148, 62, 2, 4, 19.00, 76.00), (149, 62, 4, 2, 149.00, 298.00), (150, 63, 19, 2, 499.00, 998.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (151, 63, 21, 2, 149.00, 298.00), (152, 64, 2, 1, 19.00, 19.00), (153, 65, 5, 2, 799.00, 1598.00), (154, 65, 4, 2, 149.00, 298.00), (155, 65, 1, 5, 499.00, 2495.00), (156, 66, 9, 4, 499.00, 1996.00), (157, 66, 10, 3, 19.00, 57.00), (158, 66, 11, 4, 299.00, 1196.00), (159, 67, 5, 4, 799.00, 3196.00), (160, 67, 1, 4, 499.00, 1996.00), (161, 68, 6, 3, 99.50, 298.50), (162, 68, 3, 1, 99.50, 99.50), (163, 69, 5, 5, 799.00, 3995.00), (164, 69, 3, 2, 99.50, 199.00), (165, 70, 5, 2, 799.00, 1598.00), (166, 70, 1, 1, 499.00, 499.00), (167, 70, 3, 4, 99.50, 398.00), (168, 70, 6, 4, 99.50, 398.00), (169, 71, 21, 1, 149.00, 149.00), (170, 71, 19, 5, 499.00, 2495.00), (171, 71, 22, 5, 499.00, 2495.00), (172, 71, 23, 4, 149.00, 596.00), (173, 72, 3, 4, 99.50, 398.00), (174, 72, 4, 1, 149.00, 149.00), (175, 72, 1, 4, 499.00, 1996.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (176, 72, 6, 4, 99.50, 398.00), (177, 73, 20, 4, 49.00, 196.00), (178, 73, 23, 4, 149.00, 596.00), (179, 74, 11, 3, 299.00, 897.00), (180, 74, 12, 2, 499.00, 998.00), (181, 75, 6, 2, 99.50, 199.00), (182, 76, 2, 1, 19.00, 19.00), (183, 76, 5, 5, 799.00, 3995.00), (184, 76, 1, 3, 499.00, 1497.00), (185, 76, 4, 1, 149.00, 149.00), (186, 77, 1, 4, 499.00, 1996.00), (187, 77, 3, 1, 99.50, 99.50), (188, 78, 17, 5, 149.00, 745.00), (189, 78, 13, 2, 799.00, 1598.00), (190, 79, 8, 1, 149.00, 149.00), (191, 80, 1, 2, 499.00, 998.00), (192, 80, 2, 5, 19.00, 95.00), (193, 80, 4, 2, 149.00, 298.00), (194, 81, 20, 2, 49.00, 98.00), (195, 82, 26, 3, 499.00, 1497.00), (196, 82, 28, 2, 99.50, 199.00), (197, 82, 29, 2, 49.00, 98.00), (198, 82, 27, 4, 49.00, 196.00), (199, 83, 1, 4, 499.00, 1996.00), (200, 84, 3, 4, 99.50, 398.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (201, 84, 2, 1, 19.00, 19.00), (202, 84, 1, 5, 499.00, 2495.00), (203, 84, 5, 2, 799.00, 1598.00), (204, 85, 19, 3, 499.00, 1497.00), (205, 85, 23, 5, 149.00, 745.00), (206, 85, 24, 5, 99.50, 497.50), (207, 86, 4, 4, 149.00, 596.00), (208, 87, 13, 3, 799.00, 2397.00), (209, 87, 15, 1, 99.50, 99.50), (210, 88, 15, 2, 99.50, 199.00), (211, 88, 17, 1, 149.00, 149.00), (212, 89, 9, 5, 499.00, 2495.00), (213, 89, 8, 2, 149.00, 298.00), (214, 89, 12, 4, 499.00, 1996.00), (215, 89, 7, 4, 19.00, 76.00), (216, 90, 18, 2, 299.00, 598.00), (217, 91, 30, 3, 19.00, 57.00), (218, 91, 27, 3, 49.00, 147.00), (219, 91, 28, 3, 99.50, 298.50), (220, 92, 5, 3, 799.00, 2397.00), (221, 93, 5, 5, 799.00, 3995.00), (222, 93, 3, 1, 99.50, 99.50), (223, 94, 2, 1, 19.00, 19.00), (224, 94, 3, 5, 99.50, 497.50), (225, 95, 1, 1, 499.00, 499.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (226, 96, 9, 4, 499.00, 1996.00), (227, 96, 12, 1, 499.00, 499.00), (228, 97, 1, 1, 499.00, 499.00), (229, 97, 4, 4, 149.00, 596.00), (230, 97, 5, 1, 799.00, 799.00), (231, 98, 19, 1, 499.00, 499.00), (232, 99, 5, 4, 799.00, 3196.00), (233, 100, 4, 3, 149.00, 447.00), (234, 101, 5, 1, 799.00, 799.00), (235, 102, 29, 5, 49.00, 245.00), (236, 102, 26, 4, 499.00, 1996.00), (237, 103, 1, 3, 499.00, 1497.00), (238, 103, 6, 3, 99.50, 298.50), (239, 103, 2, 3, 19.00, 57.00), (240, 104, 6, 2, 99.50, 199.00), (241, 105, 14, 4, 99.50, 398.00), (242, 105, 16, 2, 19.00, 38.00), (243, 105, 18, 3, 299.00, 897.00), (244, 106, 3, 5, 99.50, 497.50), (245, 106, 1, 5, 499.00, 2495.00), (246, 106, 4, 5, 149.00, 745.00), (247, 106, 5, 3, 799.00, 2397.00), (248, 107, 8, 2, 149.00, 298.00), (249, 107, 11, 4, 299.00, 1196.00), (250, 108, 24, 2, 99.50, 199.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (251, 109, 1, 1, 499.00, 499.00), (252, 110, 9, 2, 499.00, 998.00), (253, 110, 10, 3, 19.00, 57.00), (254, 111, 11, 1, 299.00, 299.00), (255, 111, 9, 1, 499.00, 499.00), (256, 111, 10, 2, 19.00, 38.00), (257, 111, 12, 1, 499.00, 499.00), (258, 112, 5, 1, 799.00, 799.00), (259, 113, 9, 2, 499.00, 998.00), (260, 113, 10, 4, 19.00, 76.00), (261, 113, 12, 5, 499.00, 2495.00), (262, 113, 8, 5, 149.00, 745.00), (263, 114, 5, 2, 799.00, 1598.00), (264, 114, 3, 5, 99.50, 497.50), (265, 114, 4, 5, 149.00, 745.00), (266, 114, 6, 3, 99.50, 298.50), (267, 115, 9, 4, 499.00, 1996.00), (268, 115, 10, 3, 19.00, 57.00), (269, 116, 29, 2, 49.00, 98.00), (270, 116, 27, 1, 49.00, 49.00), (271, 116, 26, 3, 499.00, 1497.00), (272, 117, 16, 5, 19.00, 95.00), (273, 117, 15, 5, 99.50, 497.50), (274, 118, 2, 4, 19.00, 76.00), (275, 118, 3, 1, 99.50, 99.50)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (276, 119, 24, 5, 99.50, 497.50), (277, 120, 2, 2, 19.00, 38.00), (278, 120, 3, 2, 99.50, 199.00), (279, 120, 6, 2, 99.50, 199.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 4"
+    },
+    {
+      "sql": "INSERT INTO invoices (id, tenant_id, order_id, invoice_number, status, amount_due, issued_at, due_at) VALUES (1, 2, 1, 'INV-0001', 'paid', 1399.68, '2026-02-02T02:15:00Z', '2026-02-02T02:59:00Z'), (2, 1, 2, 'INV-0002', 'void', 1362.42, '2026-03-03T03:15:00Z', '2026-03-03T03:59:00Z'), (3, 1, 3, 'INV-0003', 'void', 2263.14, '2026-04-04T04:15:00Z', '2026-04-04T04:59:00Z'), (4, 3, 4, 'INV-0004', 'paid', 4201.20, '2026-05-05T05:15:00Z', '2026-05-05T05:59:00Z'), (5, 4, 5, 'INV-0005', 'paid', 2906.28, '2026-06-06T06:15:00Z', '2026-06-06T06:59:00Z'), (6, 1, 7, 'INV-0006', 'draft', 1787.40, '2026-08-08T08:15:00Z', '2026-08-08T08:59:00Z'), (7, 5, 8, 'INV-0007', 'paid', 102.60, '2026-09-09T09:15:00Z', '2026-09-09T09:59:00Z'), (8, 1, 9, 'INV-0008', 'paid', 643.68, '2026-10-10T10:15:00Z', '2026-10-10T10:59:00Z'), (9, 5, 10, 'INV-0009', 'paid', 2829.60, '2026-11-11T11:15:00Z', '2026-11-11T11:59:00Z'), (10, 3, 11, 'INV-0010', 'paid', 862.92, '2026-12-12T12:15:00Z', '2026-12-12T12:59:00Z'), (11, 2, 13, 'INV-0011', 'paid', 1616.76, '2026-02-14T14:15:00Z', '2026-02-14T14:59:00Z'), (12, 2, 14, 'INV-0012', 'void', 2196.72, '2026-03-15T15:15:00Z', '2026-03-15T15:59:00Z'), (13, 5, 15, 'INV-0013', 'paid', 281.88, '2026-04-16T16:15:00Z', '2026-04-16T16:59:00Z'), (14, 1, 16, 'INV-0014', 'paid', 1341.90, '2026-05-17T17:15:00Z', '2026-05-17T17:59:00Z'), (15, 4, 17, 'INV-0015', 'paid', 322.38, '2026-06-18T18:15:00Z', '2026-06-18T18:59:00Z'), (16, 3, 18, 'INV-0016', 'paid', 2960.28, '2026-07-19T19:15:00Z', '2026-07-19T19:59:00Z'), (17, 3, 19, 'INV-0017', 'paid', 805.68, '2026-08-20T20:15:00Z', '2026-08-20T20:59:00Z'), (18, 1, 20, 'INV-0018', 'paid', 321.84, '2026-09-21T01:15:00Z', '2026-09-21T01:59:00Z'), (19, 2, 21, 'INV-0019', 'paid', 2836.08, '2026-10-22T02:15:00Z', '2026-10-22T02:59:00Z'), (20, 2, 22, 'INV-0020', 'partial', 2840.40, '2026-11-23T03:15:00Z', '2026-11-23T03:59:00Z'), (21, 3, 23, 'INV-0021', 'void', 1835.46, '2026-12-24T04:15:00Z', '2026-12-24T04:59:00Z'), (22, 2, 24, 'INV-0022', 'paid', 643.68, '2026-01-25T05:15:00Z', '2026-01-25T05:59:00Z'), (23, 1, 25, 'INV-0023', 'paid', 5119.20, '2026-02-26T06:15:00Z', '2026-02-26T06:59:00Z'), (24, 2, 26, 'INV-0024', 'paid', 1676.16, '2026-03-27T07:15:00Z', '2026-03-27T07:59:00Z'), (25, 2, 27, 'INV-0025', 'open', 61.56, '2026-04-01T08:15:00Z', '2026-04-01T08:59:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO invoices (id, tenant_id, order_id, invoice_number, status, amount_due, issued_at, due_at) VALUES (26, 1, 28, 'INV-0026', 'draft', 1023.84, '2026-05-02T09:15:00Z', '2026-05-02T09:59:00Z'), (27, 3, 29, 'INV-0027', 'paid', 41.04, '2026-06-03T10:15:00Z', '2026-06-03T10:59:00Z'), (28, 3, 30, 'INV-0028', 'draft', 1189.08, '2026-07-04T11:15:00Z', '2026-07-04T11:59:00Z'), (29, 4, 31, 'INV-0029', 'paid', 2909.52, '2026-08-05T12:15:00Z', '2026-08-05T12:59:00Z'), (30, 3, 32, 'INV-0030', 'paid', 945.00, '2026-09-06T13:15:00Z', '2026-09-06T13:59:00Z'), (31, 2, 33, 'INV-0031', 'partial', 164.16, '2026-10-07T14:15:00Z', '2026-10-07T14:59:00Z'), (32, 1, 35, 'INV-0032', 'paid', 1382.94, '2026-12-09T16:15:00Z', '2026-12-09T16:59:00Z'), (33, 1, 36, 'INV-0033', 'paid', 646.38, '2026-01-10T17:15:00Z', '2026-01-10T17:59:00Z'), (34, 1, 37, 'INV-0034', 'open', 967.14, '2026-02-11T18:15:00Z', '2026-02-11T18:59:00Z'), (35, 3, 38, 'INV-0035', 'open', 5301.72, '2026-03-12T19:15:00Z', '2026-03-12T19:59:00Z'), (36, 1, 39, 'INV-0036', 'open', 4009.50, '2026-04-13T20:15:00Z', '2026-04-13T20:59:00Z'), (37, 1, 40, 'INV-0037', 'paid', 3835.08, '2026-05-14T01:15:00Z', '2026-05-14T01:59:00Z'), (38, 2, 41, 'INV-0038', 'void', 2776.68, '2026-06-15T02:15:00Z', '2026-06-15T02:59:00Z'), (39, 1, 42, 'INV-0039', 'paid', 429.84, '2026-07-16T03:15:00Z', '2026-07-16T03:59:00Z'), (40, 1, 43, 'INV-0040', 'partial', 7413.12, '2026-08-17T04:15:00Z', '2026-08-17T04:59:00Z'), (41, 2, 44, 'INV-0041', 'partial', 4894.56, '2026-09-18T05:15:00Z', '2026-09-18T05:59:00Z'), (42, 2, 45, 'INV-0042', 'paid', 2715.12, '2026-10-19T06:15:00Z', '2026-10-19T06:59:00Z'), (43, 4, 46, 'INV-0043', 'partial', 1177.20, '2026-11-20T07:15:00Z', '2026-11-20T07:59:00Z'), (44, 2, 47, 'INV-0044', 'draft', 988.20, '2026-12-21T08:15:00Z', '2026-12-21T08:59:00Z'), (45, 2, 48, 'INV-0045', 'paid', 1814.40, '2026-01-22T09:15:00Z', '2026-01-22T09:59:00Z'), (46, 3, 49, 'INV-0046', 'paid', 2042.82, '2026-02-23T10:15:00Z', '2026-02-23T10:59:00Z'), (47, 1, 50, 'INV-0047', 'paid', 2803.68, '2026-03-24T11:15:00Z', '2026-03-24T11:59:00Z'), (48, 1, 51, 'INV-0048', 'void', 4050.54, '2026-04-25T12:15:00Z', '2026-04-25T12:59:00Z'), (49, 5, 52, 'INV-0049', 'paid', 1178.82, '2026-05-26T13:15:00Z', '2026-05-26T13:59:00Z'), (50, 1, 54, 'INV-0050', 'paid', 6207.84, '2026-07-01T15:15:00Z', '2026-07-01T15:59:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO invoices (id, tenant_id, order_id, invoice_number, status, amount_due, issued_at, due_at) VALUES (51, 2, 55, 'INV-0051', 'paid', 1616.76, '2026-08-02T16:15:00Z', '2026-08-02T16:59:00Z'), (52, 1, 56, 'INV-0052', 'paid', 2176.20, '2026-09-03T17:15:00Z', '2026-09-03T17:59:00Z'), (53, 2, 57, 'INV-0053', 'paid', 2776.68, '2026-10-04T18:15:00Z', '2026-10-04T18:59:00Z'), (54, 1, 59, 'INV-0054', 'paid', 1461.78, '2026-12-06T20:15:00Z', '2026-12-06T20:59:00Z'), (55, 4, 60, 'INV-0055', 'paid', 804.60, '2026-01-07T01:15:00Z', '2026-01-07T01:59:00Z'), (56, 1, 61, 'INV-0056', 'paid', 2585.52, '2026-02-08T02:15:00Z', '2026-02-08T02:59:00Z'), (57, 1, 62, 'INV-0057', 'paid', 2129.76, '2026-03-09T03:15:00Z', '2026-03-09T03:59:00Z'), (58, 4, 63, 'INV-0058', 'paid', 1399.68, '2026-04-10T04:15:00Z', '2026-04-10T04:59:00Z'), (59, 1, 64, 'INV-0059', 'paid', 20.52, '2026-05-11T05:15:00Z', '2026-05-11T05:59:00Z'), (60, 2, 66, 'INV-0060', 'paid', 3508.92, '2026-07-13T07:15:00Z', '2026-07-13T07:59:00Z'), (61, 1, 67, 'INV-0061', 'open', 5607.36, '2026-08-14T08:15:00Z', '2026-08-14T08:59:00Z'), (62, 1, 68, 'INV-0062', 'void', 429.84, '2026-09-15T09:15:00Z', '2026-09-15T09:59:00Z'), (63, 1, 69, 'INV-0063', 'paid', 4529.52, '2026-10-16T10:15:00Z', '2026-10-16T10:59:00Z'), (64, 4, 71, 'INV-0064', 'paid', 6193.80, '2026-12-18T12:15:00Z', '2026-12-18T12:59:00Z'), (65, 1, 72, 'INV-0065', 'paid', 3176.28, '2026-01-19T13:15:00Z', '2026-01-19T13:59:00Z'), (66, 4, 73, 'INV-0066', 'paid', 855.36, '2026-02-20T14:15:00Z', '2026-02-20T14:59:00Z'), (67, 2, 74, 'INV-0067', 'paid', 2046.60, '2026-03-21T15:15:00Z', '2026-03-21T15:59:00Z'), (68, 1, 75, 'INV-0068', 'paid', 214.92, '2026-04-22T16:15:00Z', '2026-04-22T16:59:00Z'), (69, 1, 76, 'INV-0069', 'partial', 6112.80, '2026-05-23T17:15:00Z', '2026-05-23T17:59:00Z'), (70, 1, 77, 'INV-0070', 'paid', 2263.14, '2026-06-24T18:15:00Z', '2026-06-24T18:59:00Z'), (71, 3, 78, 'INV-0071', 'void', 2530.44, '2026-07-25T19:15:00Z', '2026-07-25T19:59:00Z'), (72, 1, 80, 'INV-0072', 'paid', 1502.28, '2026-09-27T01:15:00Z', '2026-09-27T01:59:00Z'), (73, 4, 81, 'INV-0073', 'paid', 105.84, '2026-10-01T02:15:00Z', '2026-10-01T02:59:00Z'), (74, 5, 82, 'INV-0074', 'paid', 2149.20, '2026-11-02T03:15:00Z', '2026-11-02T03:59:00Z'), (75, 4, 85, 'INV-0075', 'paid', 2958.66, '2026-02-05T06:15:00Z', '2026-02-05T06:59:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO invoices (id, tenant_id, order_id, invoice_number, status, amount_due, issued_at, due_at) VALUES (76, 1, 86, 'INV-0076', 'partial', 643.68, '2026-03-06T07:15:00Z', '2026-03-06T07:59:00Z'), (77, 3, 87, 'INV-0077', 'paid', 2696.22, '2026-04-07T08:15:00Z', '2026-04-07T08:59:00Z'), (78, 3, 88, 'INV-0078', 'paid', 375.84, '2026-05-08T09:15:00Z', '2026-05-08T09:59:00Z'), (79, 2, 89, 'INV-0079', 'paid', 5254.20, '2026-06-09T10:15:00Z', '2026-06-09T10:59:00Z'), (80, 3, 90, 'INV-0080', 'paid', 645.84, '2026-07-10T11:15:00Z', '2026-07-10T11:59:00Z'), (81, 1, 93, 'INV-0081', 'open', 4422.06, '2026-10-13T14:15:00Z', '2026-10-13T14:59:00Z'), (82, 1, 94, 'INV-0082', 'paid', 557.82, '2026-11-14T15:15:00Z', '2026-11-14T15:59:00Z'), (83, 1, 95, 'INV-0083', 'void', 538.92, '2026-12-15T16:15:00Z', '2026-12-15T16:59:00Z'), (84, 2, 96, 'INV-0084', 'paid', 2694.60, '2026-01-16T17:15:00Z', '2026-01-16T17:59:00Z'), (85, 1, 97, 'INV-0085', 'partial', 2045.52, '2026-02-17T18:15:00Z', '2026-02-17T18:59:00Z'), (86, 4, 98, 'INV-0086', 'partial', 538.92, '2026-03-18T19:15:00Z', '2026-03-18T19:59:00Z'), (87, 1, 99, 'INV-0087', 'partial', 3451.68, '2026-04-19T20:15:00Z', '2026-04-19T20:59:00Z'), (88, 1, 100, 'INV-0088', 'paid', 482.76, '2026-05-20T01:15:00Z', '2026-05-20T01:59:00Z'), (89, 5, 102, 'INV-0089', 'partial', 2420.28, '2026-07-22T03:15:00Z', '2026-07-22T03:59:00Z'), (90, 1, 103, 'INV-0090', 'paid', 2000.70, '2026-08-23T04:15:00Z', '2026-08-23T04:59:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 15"
+    },
+    {
+      "sql": "INSERT INTO payments (id, tenant_id, invoice_id, idempotency_key, method, status, amount, created_at) VALUES (1, 2, 1, 'idem-inv-0001-1', 'wire', 'succeeded', 1399.68, '2026-02-02T02:15:00Z'), (2, 1, 2, 'idem-inv-0002-r', 'card', 'refunded', 1362.42, '2026-03-03T03:15:00Z'), (3, 1, 3, 'idem-inv-0003-r', 'card', 'refunded', 2263.14, '2026-04-04T04:15:00Z'), (4, 3, 4, 'idem-inv-0004-1', 'credit', 'succeeded', 4201.20, '2026-05-05T05:15:00Z'), (5, 4, 5, 'idem-inv-0005-1', 'ach', 'succeeded', 2906.28, '2026-06-06T06:15:00Z'), (6, 5, 7, 'idem-inv-0007-1', 'credit', 'succeeded', 102.60, '2026-09-09T09:15:00Z'), (7, 1, 8, 'idem-inv-0008-1', 'ach', 'succeeded', 643.68, '2026-10-10T10:15:00Z'), (8, 5, 9, 'idem-inv-0009-1', 'card', 'succeeded', 2829.60, '2026-11-11T11:15:00Z'), (9, 3, 10, 'idem-inv-0010-1', 'wire', 'succeeded', 862.92, '2026-12-12T12:15:00Z'), (10, 2, 11, 'idem-inv-0011-1', 'ach', 'succeeded', 1616.76, '2026-02-14T14:15:00Z'), (11, 2, 12, 'idem-inv-0012-r', 'card', 'refunded', 2196.72, '2026-03-15T15:15:00Z'), (12, 5, 13, 'idem-inv-0013-1', 'card', 'succeeded', 281.88, '2026-04-16T16:15:00Z'), (13, 1, 14, 'idem-inv-0014-1', 'wire', 'succeeded', 1341.90, '2026-05-17T17:15:00Z'), (14, 4, 15, 'idem-inv-0015-1', 'ach', 'succeeded', 322.38, '2026-06-18T18:15:00Z'), (15, 3, 16, 'idem-inv-0016-1', 'wire', 'succeeded', 2960.28, '2026-07-19T19:15:00Z'), (16, 3, 17, 'idem-inv-0017-1', 'wire', 'succeeded', 805.68, '2026-08-20T20:15:00Z'), (17, 1, 18, 'idem-inv-0018-1', 'ach', 'succeeded', 321.84, '2026-09-21T01:15:00Z'), (18, 2, 19, 'idem-inv-0019-1', 'card', 'succeeded', 2836.08, '2026-10-22T02:15:00Z'), (19, 2, 20, 'idem-inv-0020-p', 'card', 'succeeded', 1420.20, '2026-11-23T03:15:00Z'), (20, 3, 21, 'idem-inv-0021-r', 'card', 'refunded', 1835.46, '2026-12-24T04:15:00Z'), (21, 2, 22, 'idem-inv-0022-1', 'wire', 'succeeded', 643.68, '2026-01-25T05:15:00Z'), (22, 1, 23, 'idem-inv-0023-1', 'ach', 'succeeded', 5119.20, '2026-02-26T06:15:00Z'), (23, 2, 24, 'idem-inv-0024-1', 'ach', 'succeeded', 1676.16, '2026-03-27T07:15:00Z'), (24, 3, 27, 'idem-inv-0027-1', 'credit', 'succeeded', 41.04, '2026-06-03T10:15:00Z'), (25, 4, 29, 'idem-inv-0029-1', 'card', 'succeeded', 2909.52, '2026-08-05T12:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO payments (id, tenant_id, invoice_id, idempotency_key, method, status, amount, created_at) VALUES (26, 3, 30, 'idem-inv-0030-1', 'card', 'succeeded', 945.00, '2026-09-06T13:15:00Z'), (27, 2, 31, 'idem-inv-0031-p', 'card', 'succeeded', 82.08, '2026-10-07T14:15:00Z'), (28, 1, 32, 'idem-inv-0032-1', 'credit', 'succeeded', 1382.94, '2026-12-09T16:15:00Z'), (29, 1, 33, 'idem-inv-0033-1', 'wire', 'succeeded', 646.38, '2026-01-10T17:15:00Z'), (30, 1, 34, 'idem-inv-0034-f', 'card', 'failed', 967.14, '2026-02-11T18:15:00Z'), (31, 1, 36, 'idem-inv-0036-f', 'card', 'failed', 4009.50, '2026-04-13T20:15:00Z'), (32, 1, 37, 'idem-inv-0037-1', 'ach', 'succeeded', 3835.08, '2026-05-14T01:15:00Z'), (33, 2, 38, 'idem-inv-0038-r', 'card', 'refunded', 2776.68, '2026-06-15T02:15:00Z'), (34, 1, 39, 'idem-inv-0039-1', 'card', 'succeeded', 429.84, '2026-07-16T03:15:00Z'), (35, 1, 40, 'idem-inv-0040-p', 'card', 'succeeded', 3706.56, '2026-08-17T04:15:00Z'), (36, 2, 41, 'idem-inv-0041-p', 'card', 'succeeded', 2447.28, '2026-09-18T05:15:00Z'), (37, 2, 42, 'idem-inv-0042-1', 'credit', 'succeeded', 2715.12, '2026-10-19T06:15:00Z'), (38, 4, 43, 'idem-inv-0043-p', 'card', 'succeeded', 588.60, '2026-11-20T07:15:00Z'), (39, 2, 45, 'idem-inv-0045-1', 'card', 'succeeded', 1814.40, '2026-01-22T09:15:00Z'), (40, 3, 46, 'idem-inv-0046-1', 'card', 'succeeded', 2042.82, '2026-02-23T10:15:00Z'), (41, 1, 47, 'idem-inv-0047-1', 'ach', 'succeeded', 2803.68, '2026-03-24T11:15:00Z'), (42, 1, 48, 'idem-inv-0048-r', 'card', 'refunded', 4050.54, '2026-04-25T12:15:00Z'), (43, 5, 49, 'idem-inv-0049-1', 'wire', 'succeeded', 1178.82, '2026-05-26T13:15:00Z'), (44, 1, 50, 'idem-inv-0050-1', 'wire', 'succeeded', 6207.84, '2026-07-01T15:15:00Z'), (45, 2, 51, 'idem-inv-0051-1', 'card', 'succeeded', 1616.76, '2026-08-02T16:15:00Z'), (46, 1, 52, 'idem-inv-0052-1', 'credit', 'succeeded', 2176.20, '2026-09-03T17:15:00Z'), (47, 2, 53, 'idem-inv-0053-1', 'wire', 'succeeded', 2776.68, '2026-10-04T18:15:00Z'), (48, 1, 54, 'idem-inv-0054-1', 'card', 'succeeded', 1461.78, '2026-12-06T20:15:00Z'), (49, 4, 55, 'idem-inv-0055-1', 'credit', 'succeeded', 804.60, '2026-01-07T01:15:00Z'), (50, 1, 56, 'idem-inv-0056-1', 'wire', 'succeeded', 2585.52, '2026-02-08T02:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO payments (id, tenant_id, invoice_id, idempotency_key, method, status, amount, created_at) VALUES (51, 1, 57, 'idem-inv-0057-1', 'credit', 'succeeded', 2129.76, '2026-03-09T03:15:00Z'), (52, 4, 58, 'idem-inv-0058-1', 'credit', 'succeeded', 1399.68, '2026-04-10T04:15:00Z'), (53, 1, 59, 'idem-inv-0059-1', 'wire', 'succeeded', 20.52, '2026-05-11T05:15:00Z'), (54, 2, 60, 'idem-inv-0060-1', 'wire', 'succeeded', 3508.92, '2026-07-13T07:15:00Z'), (55, 1, 62, 'idem-inv-0062-r', 'card', 'refunded', 429.84, '2026-09-15T09:15:00Z'), (56, 1, 63, 'idem-inv-0063-1', 'ach', 'succeeded', 4529.52, '2026-10-16T10:15:00Z'), (57, 4, 64, 'idem-inv-0064-1', 'card', 'succeeded', 6193.80, '2026-12-18T12:15:00Z'), (58, 1, 65, 'idem-inv-0065-1', 'ach', 'succeeded', 3176.28, '2026-01-19T13:15:00Z'), (59, 4, 66, 'idem-inv-0066-1', 'card', 'succeeded', 855.36, '2026-02-20T14:15:00Z'), (60, 2, 67, 'idem-inv-0067-1', 'card', 'succeeded', 2046.60, '2026-03-21T15:15:00Z'), (61, 1, 68, 'idem-inv-0068-1', 'ach', 'succeeded', 214.92, '2026-04-22T16:15:00Z'), (62, 1, 69, 'idem-inv-0069-p', 'card', 'succeeded', 3056.40, '2026-05-23T17:15:00Z'), (63, 1, 70, 'idem-inv-0070-1', 'credit', 'succeeded', 2263.14, '2026-06-24T18:15:00Z'), (64, 3, 71, 'idem-inv-0071-r', 'card', 'refunded', 2530.44, '2026-07-25T19:15:00Z'), (65, 1, 72, 'idem-inv-0072-1', 'wire', 'succeeded', 1502.28, '2026-09-27T01:15:00Z'), (66, 4, 73, 'idem-inv-0073-1', 'card', 'succeeded', 105.84, '2026-10-01T02:15:00Z'), (67, 5, 74, 'idem-inv-0074-1', 'wire', 'succeeded', 2149.20, '2026-11-02T03:15:00Z'), (68, 4, 75, 'idem-inv-0075-1', 'card', 'succeeded', 2958.66, '2026-02-05T06:15:00Z'), (69, 1, 76, 'idem-inv-0076-p', 'card', 'succeeded', 321.84, '2026-03-06T07:15:00Z'), (70, 3, 77, 'idem-inv-0077-1', 'ach', 'succeeded', 2696.22, '2026-04-07T08:15:00Z'), (71, 3, 78, 'idem-inv-0078-1', 'credit', 'succeeded', 375.84, '2026-05-08T09:15:00Z'), (72, 2, 79, 'idem-inv-0079-1', 'ach', 'succeeded', 5254.20, '2026-06-09T10:15:00Z'), (73, 3, 80, 'idem-inv-0080-1', 'card', 'succeeded', 645.84, '2026-07-10T11:15:00Z'), (74, 1, 82, 'idem-inv-0082-1', 'credit', 'succeeded', 557.82, '2026-11-14T15:15:00Z'), (75, 1, 83, 'idem-inv-0083-r', 'card', 'refunded', 538.92, '2026-12-15T16:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO payments (id, tenant_id, invoice_id, idempotency_key, method, status, amount, created_at) VALUES (76, 2, 84, 'idem-inv-0084-1', 'credit', 'succeeded', 2694.60, '2026-01-16T17:15:00Z'), (77, 1, 85, 'idem-inv-0085-p', 'card', 'succeeded', 1022.76, '2026-02-17T18:15:00Z'), (78, 4, 86, 'idem-inv-0086-p', 'card', 'succeeded', 269.46, '2026-03-18T19:15:00Z'), (79, 1, 87, 'idem-inv-0087-p', 'card', 'succeeded', 1725.84, '2026-04-19T20:15:00Z'), (80, 1, 88, 'idem-inv-0088-1', 'card', 'succeeded', 482.76, '2026-05-20T01:15:00Z'), (81, 5, 89, 'idem-inv-0089-p', 'card', 'succeeded', 1210.14, '2026-07-22T03:15:00Z'), (82, 1, 90, 'idem-inv-0090-1', 'credit', 'succeeded', 2000.70, '2026-08-23T04:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 7"
+    },
+    {
+      "sql": "INSERT INTO ledger_entries (id, tenant_id, entry_group, account_code, delta, reference_type, reference_id, memo, created_at) VALUES (1, 2, 'pay-0001', 'cash', 1399.68, 'payment', 1, 'payment settled', '2026-02-02T02:15:00Z'), (2, 2, 'pay-0001', 'ar', -1399.68, 'payment', 1, 'ar cleared', '2026-02-02T02:15:00Z'), (3, 1, 'ref-0002', 'refunds', 1362.42, 'payment', 2, 'refund issued', '2026-03-03T03:15:00Z'), (4, 1, 'ref-0002', 'cash', -1362.42, 'payment', 2, 'cash refunded', '2026-03-03T03:15:00Z'), (5, 1, 'ref-0003', 'refunds', 2263.14, 'payment', 3, 'refund issued', '2026-04-04T04:15:00Z'), (6, 1, 'ref-0003', 'cash', -2263.14, 'payment', 3, 'cash refunded', '2026-04-04T04:15:00Z'), (7, 3, 'pay-0004', 'cash', 4201.20, 'payment', 4, 'payment settled', '2026-05-05T05:15:00Z'), (8, 3, 'pay-0004', 'ar', -4201.20, 'payment', 4, 'ar cleared', '2026-05-05T05:15:00Z'), (9, 4, 'pay-0005', 'cash', 2906.28, 'payment', 5, 'payment settled', '2026-06-06T06:15:00Z'), (10, 4, 'pay-0005', 'ar', -2906.28, 'payment', 5, 'ar cleared', '2026-06-06T06:15:00Z'), (11, 5, 'pay-0006', 'cash', 102.60, 'payment', 6, 'payment settled', '2026-09-09T09:15:00Z'), (12, 5, 'pay-0006', 'ar', -102.60, 'payment', 6, 'ar cleared', '2026-09-09T09:15:00Z'), (13, 1, 'pay-0007', 'cash', 643.68, 'payment', 7, 'payment settled', '2026-10-10T10:15:00Z'), (14, 1, 'pay-0007', 'ar', -643.68, 'payment', 7, 'ar cleared', '2026-10-10T10:15:00Z'), (15, 5, 'pay-0008', 'cash', 2829.60, 'payment', 8, 'payment settled', '2026-11-11T11:15:00Z'), (16, 5, 'pay-0008', 'ar', -2829.60, 'payment', 8, 'ar cleared', '2026-11-11T11:15:00Z'), (17, 3, 'pay-0009', 'cash', 862.92, 'payment', 9, 'payment settled', '2026-12-12T12:15:00Z'), (18, 3, 'pay-0009', 'ar', -862.92, 'payment', 9, 'ar cleared', '2026-12-12T12:15:00Z'), (19, 2, 'pay-0010', 'cash', 1616.76, 'payment', 10, 'payment settled', '2026-02-14T14:15:00Z'), (20, 2, 'pay-0010', 'ar', -1616.76, 'payment', 10, 'ar cleared', '2026-02-14T14:15:00Z'), (21, 2, 'ref-0011', 'refunds', 2196.72, 'payment', 11, 'refund issued', '2026-03-15T15:15:00Z'), (22, 2, 'ref-0011', 'cash', -2196.72, 'payment', 11, 'cash refunded', '2026-03-15T15:15:00Z'), (23, 5, 'pay-0012', 'cash', 281.88, 'payment', 12, 'payment settled', '2026-04-16T16:15:00Z'), (24, 5, 'pay-0012', 'ar', -281.88, 'payment', 12, 'ar cleared', '2026-04-16T16:15:00Z'), (25, 1, 'pay-0013', 'cash', 1341.90, 'payment', 13, 'payment settled', '2026-05-17T17:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO ledger_entries (id, tenant_id, entry_group, account_code, delta, reference_type, reference_id, memo, created_at) VALUES (26, 1, 'pay-0013', 'ar', -1341.90, 'payment', 13, 'ar cleared', '2026-05-17T17:15:00Z'), (27, 4, 'pay-0014', 'cash', 322.38, 'payment', 14, 'payment settled', '2026-06-18T18:15:00Z'), (28, 4, 'pay-0014', 'ar', -322.38, 'payment', 14, 'ar cleared', '2026-06-18T18:15:00Z'), (29, 3, 'pay-0015', 'cash', 2960.28, 'payment', 15, 'payment settled', '2026-07-19T19:15:00Z'), (30, 3, 'pay-0015', 'ar', -2960.28, 'payment', 15, 'ar cleared', '2026-07-19T19:15:00Z'), (31, 3, 'pay-0016', 'cash', 805.68, 'payment', 16, 'payment settled', '2026-08-20T20:15:00Z'), (32, 3, 'pay-0016', 'ar', -805.68, 'payment', 16, 'ar cleared', '2026-08-20T20:15:00Z'), (33, 1, 'pay-0017', 'cash', 321.84, 'payment', 17, 'payment settled', '2026-09-21T01:15:00Z'), (34, 1, 'pay-0017', 'ar', -321.84, 'payment', 17, 'ar cleared', '2026-09-21T01:15:00Z'), (35, 2, 'pay-0018', 'cash', 2836.08, 'payment', 18, 'payment settled', '2026-10-22T02:15:00Z'), (36, 2, 'pay-0018', 'ar', -2836.08, 'payment', 18, 'ar cleared', '2026-10-22T02:15:00Z'), (37, 2, 'pay-0019', 'cash', 1420.20, 'payment', 19, 'partial payment', '2026-11-23T03:15:00Z'), (38, 2, 'pay-0019', 'ar', -1420.20, 'payment', 19, 'partial ar credit', '2026-11-23T03:15:00Z'), (39, 3, 'ref-0020', 'refunds', 1835.46, 'payment', 20, 'refund issued', '2026-12-24T04:15:00Z'), (40, 3, 'ref-0020', 'cash', -1835.46, 'payment', 20, 'cash refunded', '2026-12-24T04:15:00Z'), (41, 2, 'pay-0021', 'cash', 643.68, 'payment', 21, 'payment settled', '2026-01-25T05:15:00Z'), (42, 2, 'pay-0021', 'ar', -643.68, 'payment', 21, 'ar cleared', '2026-01-25T05:15:00Z'), (43, 1, 'pay-0022', 'cash', 5119.20, 'payment', 22, 'payment settled', '2026-02-26T06:15:00Z'), (44, 1, 'pay-0022', 'ar', -5119.20, 'payment', 22, 'ar cleared', '2026-02-26T06:15:00Z'), (45, 2, 'pay-0023', 'cash', 1676.16, 'payment', 23, 'payment settled', '2026-03-27T07:15:00Z'), (46, 2, 'pay-0023', 'ar', -1676.16, 'payment', 23, 'ar cleared', '2026-03-27T07:15:00Z'), (47, 3, 'pay-0024', 'cash', 41.04, 'payment', 24, 'payment settled', '2026-06-03T10:15:00Z'), (48, 3, 'pay-0024', 'ar', -41.04, 'payment', 24, 'ar cleared', '2026-06-03T10:15:00Z'), (49, 4, 'pay-0025', 'cash', 2909.52, 'payment', 25, 'payment settled', '2026-08-05T12:15:00Z'), (50, 4, 'pay-0025', 'ar', -2909.52, 'payment', 25, 'ar cleared', '2026-08-05T12:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO ledger_entries (id, tenant_id, entry_group, account_code, delta, reference_type, reference_id, memo, created_at) VALUES (51, 3, 'pay-0026', 'cash', 945.00, 'payment', 26, 'payment settled', '2026-09-06T13:15:00Z'), (52, 3, 'pay-0026', 'ar', -945.00, 'payment', 26, 'ar cleared', '2026-09-06T13:15:00Z'), (53, 2, 'pay-0027', 'cash', 82.08, 'payment', 27, 'partial payment', '2026-10-07T14:15:00Z'), (54, 2, 'pay-0027', 'ar', -82.08, 'payment', 27, 'partial ar credit', '2026-10-07T14:15:00Z'), (55, 1, 'pay-0028', 'cash', 1382.94, 'payment', 28, 'payment settled', '2026-12-09T16:15:00Z'), (56, 1, 'pay-0028', 'ar', -1382.94, 'payment', 28, 'ar cleared', '2026-12-09T16:15:00Z'), (57, 1, 'pay-0029', 'cash', 646.38, 'payment', 29, 'payment settled', '2026-01-10T17:15:00Z'), (58, 1, 'pay-0029', 'ar', -646.38, 'payment', 29, 'ar cleared', '2026-01-10T17:15:00Z'), (59, 1, 'pay-0032', 'cash', 3835.08, 'payment', 32, 'payment settled', '2026-05-14T01:15:00Z'), (60, 1, 'pay-0032', 'ar', -3835.08, 'payment', 32, 'ar cleared', '2026-05-14T01:15:00Z'), (61, 2, 'ref-0033', 'refunds', 2776.68, 'payment', 33, 'refund issued', '2026-06-15T02:15:00Z'), (62, 2, 'ref-0033', 'cash', -2776.68, 'payment', 33, 'cash refunded', '2026-06-15T02:15:00Z'), (63, 1, 'pay-0034', 'cash', 429.84, 'payment', 34, 'payment settled', '2026-07-16T03:15:00Z'), (64, 1, 'pay-0034', 'ar', -429.84, 'payment', 34, 'ar cleared', '2026-07-16T03:15:00Z'), (65, 1, 'pay-0035', 'cash', 3706.56, 'payment', 35, 'partial payment', '2026-08-17T04:15:00Z'), (66, 1, 'pay-0035', 'ar', -3706.56, 'payment', 35, 'partial ar credit', '2026-08-17T04:15:00Z'), (67, 2, 'pay-0036', 'cash', 2447.28, 'payment', 36, 'partial payment', '2026-09-18T05:15:00Z'), (68, 2, 'pay-0036', 'ar', -2447.28, 'payment', 36, 'partial ar credit', '2026-09-18T05:15:00Z'), (69, 2, 'pay-0037', 'cash', 2715.12, 'payment', 37, 'payment settled', '2026-10-19T06:15:00Z'), (70, 2, 'pay-0037', 'ar', -2715.12, 'payment', 37, 'ar cleared', '2026-10-19T06:15:00Z'), (71, 4, 'pay-0038', 'cash', 588.60, 'payment', 38, 'partial payment', '2026-11-20T07:15:00Z'), (72, 4, 'pay-0038', 'ar', -588.60, 'payment', 38, 'partial ar credit', '2026-11-20T07:15:00Z'), (73, 2, 'pay-0039', 'cash', 1814.40, 'payment', 39, 'payment settled', '2026-01-22T09:15:00Z'), (74, 2, 'pay-0039', 'ar', -1814.40, 'payment', 39, 'ar cleared', '2026-01-22T09:15:00Z'), (75, 3, 'pay-0040', 'cash', 2042.82, 'payment', 40, 'payment settled', '2026-02-23T10:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO ledger_entries (id, tenant_id, entry_group, account_code, delta, reference_type, reference_id, memo, created_at) VALUES (76, 3, 'pay-0040', 'ar', -2042.82, 'payment', 40, 'ar cleared', '2026-02-23T10:15:00Z'), (77, 1, 'pay-0041', 'cash', 2803.68, 'payment', 41, 'payment settled', '2026-03-24T11:15:00Z'), (78, 1, 'pay-0041', 'ar', -2803.68, 'payment', 41, 'ar cleared', '2026-03-24T11:15:00Z'), (79, 1, 'ref-0042', 'refunds', 4050.54, 'payment', 42, 'refund issued', '2026-04-25T12:15:00Z'), (80, 1, 'ref-0042', 'cash', -4050.54, 'payment', 42, 'cash refunded', '2026-04-25T12:15:00Z'), (81, 5, 'pay-0043', 'cash', 1178.82, 'payment', 43, 'payment settled', '2026-05-26T13:15:00Z'), (82, 5, 'pay-0043', 'ar', -1178.82, 'payment', 43, 'ar cleared', '2026-05-26T13:15:00Z'), (83, 1, 'pay-0044', 'cash', 6207.84, 'payment', 44, 'payment settled', '2026-07-01T15:15:00Z'), (84, 1, 'pay-0044', 'ar', -6207.84, 'payment', 44, 'ar cleared', '2026-07-01T15:15:00Z'), (85, 2, 'pay-0045', 'cash', 1616.76, 'payment', 45, 'payment settled', '2026-08-02T16:15:00Z'), (86, 2, 'pay-0045', 'ar', -1616.76, 'payment', 45, 'ar cleared', '2026-08-02T16:15:00Z'), (87, 1, 'pay-0046', 'cash', 2176.20, 'payment', 46, 'payment settled', '2026-09-03T17:15:00Z'), (88, 1, 'pay-0046', 'ar', -2176.20, 'payment', 46, 'ar cleared', '2026-09-03T17:15:00Z'), (89, 2, 'pay-0047', 'cash', 2776.68, 'payment', 47, 'payment settled', '2026-10-04T18:15:00Z'), (90, 2, 'pay-0047', 'ar', -2776.68, 'payment', 47, 'ar cleared', '2026-10-04T18:15:00Z'), (91, 1, 'pay-0048', 'cash', 1461.78, 'payment', 48, 'payment settled', '2026-12-06T20:15:00Z'), (92, 1, 'pay-0048', 'ar', -1461.78, 'payment', 48, 'ar cleared', '2026-12-06T20:15:00Z'), (93, 4, 'pay-0049', 'cash', 804.60, 'payment', 49, 'payment settled', '2026-01-07T01:15:00Z'), (94, 4, 'pay-0049', 'ar', -804.60, 'payment', 49, 'ar cleared', '2026-01-07T01:15:00Z'), (95, 1, 'pay-0050', 'cash', 2585.52, 'payment', 50, 'payment settled', '2026-02-08T02:15:00Z'), (96, 1, 'pay-0050', 'ar', -2585.52, 'payment', 50, 'ar cleared', '2026-02-08T02:15:00Z'), (97, 1, 'pay-0051', 'cash', 2129.76, 'payment', 51, 'payment settled', '2026-03-09T03:15:00Z'), (98, 1, 'pay-0051', 'ar', -2129.76, 'payment', 51, 'ar cleared', '2026-03-09T03:15:00Z'), (99, 4, 'pay-0052', 'cash', 1399.68, 'payment', 52, 'payment settled', '2026-04-10T04:15:00Z'), (100, 4, 'pay-0052', 'ar', -1399.68, 'payment', 52, 'ar cleared', '2026-04-10T04:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO ledger_entries (id, tenant_id, entry_group, account_code, delta, reference_type, reference_id, memo, created_at) VALUES (101, 1, 'pay-0053', 'cash', 20.52, 'payment', 53, 'payment settled', '2026-05-11T05:15:00Z'), (102, 1, 'pay-0053', 'ar', -20.52, 'payment', 53, 'ar cleared', '2026-05-11T05:15:00Z'), (103, 2, 'pay-0054', 'cash', 3508.92, 'payment', 54, 'payment settled', '2026-07-13T07:15:00Z'), (104, 2, 'pay-0054', 'ar', -3508.92, 'payment', 54, 'ar cleared', '2026-07-13T07:15:00Z'), (105, 1, 'ref-0055', 'refunds', 429.84, 'payment', 55, 'refund issued', '2026-09-15T09:15:00Z'), (106, 1, 'ref-0055', 'cash', -429.84, 'payment', 55, 'cash refunded', '2026-09-15T09:15:00Z'), (107, 1, 'pay-0056', 'cash', 4529.52, 'payment', 56, 'payment settled', '2026-10-16T10:15:00Z'), (108, 1, 'pay-0056', 'ar', -4529.52, 'payment', 56, 'ar cleared', '2026-10-16T10:15:00Z'), (109, 4, 'pay-0057', 'cash', 6193.80, 'payment', 57, 'payment settled', '2026-12-18T12:15:00Z'), (110, 4, 'pay-0057', 'ar', -6193.80, 'payment', 57, 'ar cleared', '2026-12-18T12:15:00Z'), (111, 1, 'pay-0058', 'cash', 3176.28, 'payment', 58, 'payment settled', '2026-01-19T13:15:00Z'), (112, 1, 'pay-0058', 'ar', -3176.28, 'payment', 58, 'ar cleared', '2026-01-19T13:15:00Z'), (113, 4, 'pay-0059', 'cash', 855.36, 'payment', 59, 'payment settled', '2026-02-20T14:15:00Z'), (114, 4, 'pay-0059', 'ar', -855.36, 'payment', 59, 'ar cleared', '2026-02-20T14:15:00Z'), (115, 2, 'pay-0060', 'cash', 2046.60, 'payment', 60, 'payment settled', '2026-03-21T15:15:00Z'), (116, 2, 'pay-0060', 'ar', -2046.60, 'payment', 60, 'ar cleared', '2026-03-21T15:15:00Z'), (117, 1, 'pay-0061', 'cash', 214.92, 'payment', 61, 'payment settled', '2026-04-22T16:15:00Z'), (118, 1, 'pay-0061', 'ar', -214.92, 'payment', 61, 'ar cleared', '2026-04-22T16:15:00Z'), (119, 1, 'pay-0062', 'cash', 3056.40, 'payment', 62, 'partial payment', '2026-05-23T17:15:00Z'), (120, 1, 'pay-0062', 'ar', -3056.40, 'payment', 62, 'partial ar credit', '2026-05-23T17:15:00Z'), (121, 1, 'pay-0063', 'cash', 2263.14, 'payment', 63, 'payment settled', '2026-06-24T18:15:00Z'), (122, 1, 'pay-0063', 'ar', -2263.14, 'payment', 63, 'ar cleared', '2026-06-24T18:15:00Z'), (123, 3, 'ref-0064', 'refunds', 2530.44, 'payment', 64, 'refund issued', '2026-07-25T19:15:00Z'), (124, 3, 'ref-0064', 'cash', -2530.44, 'payment', 64, 'cash refunded', '2026-07-25T19:15:00Z'), (125, 1, 'pay-0065', 'cash', 1502.28, 'payment', 65, 'payment settled', '2026-09-27T01:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO ledger_entries (id, tenant_id, entry_group, account_code, delta, reference_type, reference_id, memo, created_at) VALUES (126, 1, 'pay-0065', 'ar', -1502.28, 'payment', 65, 'ar cleared', '2026-09-27T01:15:00Z'), (127, 4, 'pay-0066', 'cash', 105.84, 'payment', 66, 'payment settled', '2026-10-01T02:15:00Z'), (128, 4, 'pay-0066', 'ar', -105.84, 'payment', 66, 'ar cleared', '2026-10-01T02:15:00Z'), (129, 5, 'pay-0067', 'cash', 2149.20, 'payment', 67, 'payment settled', '2026-11-02T03:15:00Z'), (130, 5, 'pay-0067', 'ar', -2149.20, 'payment', 67, 'ar cleared', '2026-11-02T03:15:00Z'), (131, 4, 'pay-0068', 'cash', 2958.66, 'payment', 68, 'payment settled', '2026-02-05T06:15:00Z'), (132, 4, 'pay-0068', 'ar', -2958.66, 'payment', 68, 'ar cleared', '2026-02-05T06:15:00Z'), (133, 1, 'pay-0069', 'cash', 321.84, 'payment', 69, 'partial payment', '2026-03-06T07:15:00Z'), (134, 1, 'pay-0069', 'ar', -321.84, 'payment', 69, 'partial ar credit', '2026-03-06T07:15:00Z'), (135, 3, 'pay-0070', 'cash', 2696.22, 'payment', 70, 'payment settled', '2026-04-07T08:15:00Z'), (136, 3, 'pay-0070', 'ar', -2696.22, 'payment', 70, 'ar cleared', '2026-04-07T08:15:00Z'), (137, 3, 'pay-0071', 'cash', 375.84, 'payment', 71, 'payment settled', '2026-05-08T09:15:00Z'), (138, 3, 'pay-0071', 'ar', -375.84, 'payment', 71, 'ar cleared', '2026-05-08T09:15:00Z'), (139, 2, 'pay-0072', 'cash', 5254.20, 'payment', 72, 'payment settled', '2026-06-09T10:15:00Z'), (140, 2, 'pay-0072', 'ar', -5254.20, 'payment', 72, 'ar cleared', '2026-06-09T10:15:00Z'), (141, 3, 'pay-0073', 'cash', 645.84, 'payment', 73, 'payment settled', '2026-07-10T11:15:00Z'), (142, 3, 'pay-0073', 'ar', -645.84, 'payment', 73, 'ar cleared', '2026-07-10T11:15:00Z'), (143, 1, 'pay-0074', 'cash', 557.82, 'payment', 74, 'payment settled', '2026-11-14T15:15:00Z'), (144, 1, 'pay-0074', 'ar', -557.82, 'payment', 74, 'ar cleared', '2026-11-14T15:15:00Z'), (145, 1, 'ref-0075', 'refunds', 538.92, 'payment', 75, 'refund issued', '2026-12-15T16:15:00Z'), (146, 1, 'ref-0075', 'cash', -538.92, 'payment', 75, 'cash refunded', '2026-12-15T16:15:00Z'), (147, 2, 'pay-0076', 'cash', 2694.60, 'payment', 76, 'payment settled', '2026-01-16T17:15:00Z'), (148, 2, 'pay-0076', 'ar', -2694.60, 'payment', 76, 'ar cleared', '2026-01-16T17:15:00Z'), (149, 1, 'pay-0077', 'cash', 1022.76, 'payment', 77, 'partial payment', '2026-02-17T18:15:00Z'), (150, 1, 'pay-0077', 'ar', -1022.76, 'payment', 77, 'partial ar credit', '2026-02-17T18:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO ledger_entries (id, tenant_id, entry_group, account_code, delta, reference_type, reference_id, memo, created_at) VALUES (151, 4, 'pay-0078', 'cash', 269.46, 'payment', 78, 'partial payment', '2026-03-18T19:15:00Z'), (152, 4, 'pay-0078', 'ar', -269.46, 'payment', 78, 'partial ar credit', '2026-03-18T19:15:00Z'), (153, 1, 'pay-0079', 'cash', 1725.84, 'payment', 79, 'partial payment', '2026-04-19T20:15:00Z'), (154, 1, 'pay-0079', 'ar', -1725.84, 'payment', 79, 'partial ar credit', '2026-04-19T20:15:00Z'), (155, 1, 'pay-0080', 'cash', 482.76, 'payment', 80, 'payment settled', '2026-05-20T01:15:00Z'), (156, 1, 'pay-0080', 'ar', -482.76, 'payment', 80, 'ar cleared', '2026-05-20T01:15:00Z'), (157, 5, 'pay-0081', 'cash', 1210.14, 'payment', 81, 'partial payment', '2026-07-22T03:15:00Z'), (158, 5, 'pay-0081', 'ar', -1210.14, 'payment', 81, 'partial ar credit', '2026-07-22T03:15:00Z'), (159, 1, 'pay-0082', 'cash', 2000.70, 'payment', 82, 'payment settled', '2026-08-23T04:15:00Z'), (160, 1, 'pay-0082', 'ar', -2000.70, 'payment', 82, 'ar cleared', '2026-08-23T04:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 10"
+    },
+    {
+      "sql": "INSERT INTO audit_events (id, tenant_id, actor_user_id, entity_type, entity_id, action, detail, created_at) VALUES (1, 2, 20, 'invoice', 1, 'issued', 'invoice INV-0001 (paid)', '2026-02-02T02:15:00Z'), (2, 1, 9, 'invoice', 2, 'issued', 'invoice INV-0002 (void)', '2026-03-03T03:15:00Z'), (3, 1, 1, 'invoice', 3, 'issued', 'invoice INV-0003 (void)', '2026-04-04T04:15:00Z'), (4, 3, 25, 'invoice', 4, 'issued', NULL, '2026-05-05T05:15:00Z'), (5, 4, 34, 'invoice', 5, 'issued', 'invoice INV-0005 (paid)', '2026-06-06T06:15:00Z'), (6, 1, 14, 'invoice', 6, 'issued', 'invoice INV-0006 (draft)', '2026-08-08T08:15:00Z'), (7, 5, NULL, 'invoice', 7, 'issued', 'invoice INV-0007 (paid)', '2026-09-09T09:15:00Z'), (8, 1, 2, 'invoice', 8, 'issued', NULL, '2026-10-10T10:15:00Z'), (9, 5, 40, 'invoice', 9, 'issued', 'invoice INV-0009 (paid)', '2026-11-11T11:15:00Z'), (10, 3, 29, 'invoice', 10, 'issued', 'invoice INV-0010 (paid)', '2026-12-12T12:15:00Z'), (11, 2, 24, 'invoice', 11, 'issued', 'invoice INV-0011 (paid)', '2026-02-14T14:15:00Z'), (12, 2, 22, 'invoice', 12, 'issued', NULL, '2026-03-15T15:15:00Z'), (13, 5, 37, 'invoice', 13, 'issued', 'invoice INV-0013 (paid)', '2026-04-16T16:15:00Z'), (14, 1, NULL, 'invoice', 14, 'issued', 'invoice INV-0014 (paid)', '2026-05-17T17:15:00Z'), (15, 4, 32, 'invoice', 15, 'issued', 'invoice INV-0015 (paid)', '2026-06-18T18:15:00Z'), (16, 3, 25, 'invoice', 16, 'issued', NULL, '2026-07-19T19:15:00Z'), (17, 3, 28, 'invoice', 17, 'issued', 'invoice INV-0017 (paid)', '2026-08-20T20:15:00Z'), (18, 1, 11, 'invoice', 18, 'issued', 'invoice INV-0018 (paid)', '2026-09-21T01:15:00Z'), (19, 2, 19, 'invoice', 19, 'issued', 'invoice INV-0019 (paid)', '2026-10-22T02:15:00Z'), (20, 2, 19, 'invoice', 20, 'issued', NULL, '2026-11-23T03:15:00Z'), (21, 3, NULL, 'invoice', 21, 'issued', 'invoice INV-0021 (void)', '2026-12-24T04:15:00Z'), (22, 2, 17, 'invoice', 22, 'issued', 'invoice INV-0022 (paid)', '2026-01-25T05:15:00Z'), (23, 1, 12, 'invoice', 23, 'issued', 'invoice INV-0023 (paid)', '2026-02-26T06:15:00Z'), (24, 2, 21, 'invoice', 24, 'issued', NULL, '2026-03-27T07:15:00Z'), (25, 2, 19, 'invoice', 25, 'issued', 'invoice INV-0025 (open)', '2026-04-01T08:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO audit_events (id, tenant_id, actor_user_id, entity_type, entity_id, action, detail, created_at) VALUES (26, 1, 9, 'invoice', 26, 'issued', 'invoice INV-0026 (draft)', '2026-05-02T09:15:00Z'), (27, 3, 27, 'invoice', 27, 'issued', 'invoice INV-0027 (paid)', '2026-06-03T10:15:00Z'), (28, 3, NULL, 'invoice', 28, 'issued', NULL, '2026-07-04T11:15:00Z'), (29, 4, 33, 'invoice', 29, 'issued', 'invoice INV-0029 (paid)', '2026-08-05T12:15:00Z'), (30, 3, 30, 'invoice', 30, 'issued', 'invoice INV-0030 (paid)', '2026-09-06T13:15:00Z'), (31, 2, 22, 'invoice', 31, 'issued', 'invoice INV-0031 (partial)', '2026-10-07T14:15:00Z'), (32, 1, 9, 'invoice', 32, 'issued', NULL, '2026-12-09T16:15:00Z'), (33, 1, 4, 'invoice', 33, 'issued', 'invoice INV-0033 (paid)', '2026-01-10T17:15:00Z'), (34, 1, 8, 'invoice', 34, 'issued', 'invoice INV-0034 (open)', '2026-02-11T18:15:00Z'), (35, 3, NULL, 'invoice', 35, 'issued', 'invoice INV-0035 (open)', '2026-03-12T19:15:00Z'), (36, 1, 2, 'invoice', 36, 'issued', NULL, '2026-04-13T20:15:00Z'), (37, 1, 9, 'invoice', 37, 'issued', 'invoice INV-0037 (paid)', '2026-05-14T01:15:00Z'), (38, 2, 17, 'invoice', 38, 'issued', 'invoice INV-0038 (void)', '2026-06-15T02:15:00Z'), (39, 1, 13, 'invoice', 39, 'issued', 'invoice INV-0039 (paid)', '2026-07-16T03:15:00Z'), (40, 1, 13, 'invoice', 40, 'issued', NULL, '2026-08-17T04:15:00Z'), (41, 2, 15, 'invoice', 41, 'issued', 'invoice INV-0041 (partial)', '2026-09-18T05:15:00Z'), (42, 2, NULL, 'invoice', 42, 'issued', 'invoice INV-0042 (paid)', '2026-10-19T06:15:00Z'), (43, 4, 33, 'invoice', 43, 'issued', 'invoice INV-0043 (partial)', '2026-11-20T07:15:00Z'), (44, 2, 16, 'invoice', 44, 'issued', NULL, '2026-12-21T08:15:00Z'), (45, 2, 19, 'invoice', 45, 'issued', 'invoice INV-0045 (paid)', '2026-01-22T09:15:00Z'), (46, 3, 25, 'invoice', 46, 'issued', 'invoice INV-0046 (paid)', '2026-02-23T10:15:00Z'), (47, 1, 14, 'invoice', 47, 'issued', 'invoice INV-0047 (paid)', '2026-03-24T11:15:00Z'), (48, 1, 6, 'invoice', 48, 'issued', NULL, '2026-04-25T12:15:00Z'), (49, 5, NULL, 'invoice', 49, 'issued', 'invoice INV-0049 (paid)', '2026-05-26T13:15:00Z'), (50, 1, 4, 'invoice', 50, 'issued', 'invoice INV-0050 (paid)', '2026-07-01T15:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO audit_events (id, tenant_id, actor_user_id, entity_type, entity_id, action, detail, created_at) VALUES (51, 2, 18, 'invoice', 51, 'issued', 'invoice INV-0051 (paid)', '2026-08-02T16:15:00Z'), (52, 1, 12, 'invoice', 52, 'issued', NULL, '2026-09-03T17:15:00Z'), (53, 2, 21, 'invoice', 53, 'issued', 'invoice INV-0053 (paid)', '2026-10-04T18:15:00Z'), (54, 1, 7, 'invoice', 54, 'issued', 'invoice INV-0054 (paid)', '2026-12-06T20:15:00Z'), (55, 4, 34, 'invoice', 55, 'issued', 'invoice INV-0055 (paid)', '2026-01-07T01:15:00Z'), (56, 1, NULL, 'invoice', 56, 'issued', NULL, '2026-02-08T02:15:00Z'), (57, 1, 8, 'invoice', 57, 'issued', 'invoice INV-0057 (paid)', '2026-03-09T03:15:00Z'), (58, 4, 36, 'invoice', 58, 'issued', 'invoice INV-0058 (paid)', '2026-04-10T04:15:00Z'), (59, 1, 7, 'invoice', 59, 'issued', 'invoice INV-0059 (paid)', '2026-05-11T05:15:00Z'), (60, 2, 16, 'invoice', 60, 'issued', NULL, '2026-07-13T07:15:00Z'), (61, 1, 8, 'invoice', 61, 'issued', 'invoice INV-0061 (open)', '2026-08-14T08:15:00Z'), (62, 1, 2, 'invoice', 62, 'issued', 'invoice INV-0062 (void)', '2026-09-15T09:15:00Z'), (63, 1, NULL, 'invoice', 63, 'issued', 'invoice INV-0063 (paid)', '2026-10-16T10:15:00Z'), (64, 4, 36, 'invoice', 64, 'issued', NULL, '2026-12-18T12:15:00Z'), (65, 1, 1, 'invoice', 65, 'issued', 'invoice INV-0065 (paid)', '2026-01-19T13:15:00Z'), (66, 4, 32, 'invoice', 66, 'issued', 'invoice INV-0066 (paid)', '2026-02-20T14:15:00Z'), (67, 2, 21, 'invoice', 67, 'issued', 'invoice INV-0067 (paid)', '2026-03-21T15:15:00Z'), (68, 1, 11, 'invoice', 68, 'issued', NULL, '2026-04-22T16:15:00Z'), (69, 1, 9, 'invoice', 69, 'issued', 'invoice INV-0069 (partial)', '2026-05-23T17:15:00Z'), (70, 1, NULL, 'invoice', 70, 'issued', 'invoice INV-0070 (paid)', '2026-06-24T18:15:00Z'), (71, 3, 27, 'invoice', 71, 'issued', 'invoice INV-0071 (void)', '2026-07-25T19:15:00Z'), (72, 1, 7, 'invoice', 72, 'issued', NULL, '2026-09-27T01:15:00Z'), (73, 4, 32, 'invoice', 73, 'issued', 'invoice INV-0073 (paid)', '2026-10-01T02:15:00Z'), (74, 5, 37, 'invoice', 74, 'issued', 'invoice INV-0074 (paid)', '2026-11-02T03:15:00Z'), (75, 4, 34, 'invoice', 75, 'issued', 'invoice INV-0075 (paid)', '2026-02-05T06:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO audit_events (id, tenant_id, actor_user_id, entity_type, entity_id, action, detail, created_at) VALUES (76, 1, 11, 'invoice', 76, 'issued', NULL, '2026-03-06T07:15:00Z'), (77, 3, NULL, 'invoice', 77, 'issued', 'invoice INV-0077 (paid)', '2026-04-07T08:15:00Z'), (78, 3, 25, 'invoice', 78, 'issued', 'invoice INV-0078 (paid)', '2026-05-08T09:15:00Z'), (79, 2, 20, 'invoice', 79, 'issued', 'invoice INV-0079 (paid)', '2026-06-09T10:15:00Z'), (80, 3, 29, 'invoice', 80, 'issued', NULL, '2026-07-10T11:15:00Z'), (81, 1, 7, 'invoice', 81, 'issued', 'invoice INV-0081 (open)', '2026-10-13T14:15:00Z'), (82, 1, 3, 'invoice', 82, 'issued', 'invoice INV-0082 (paid)', '2026-11-14T15:15:00Z'), (83, 1, 7, 'invoice', 83, 'issued', 'invoice INV-0083 (void)', '2026-12-15T16:15:00Z'), (84, 2, NULL, 'invoice', 84, 'issued', NULL, '2026-01-16T17:15:00Z'), (85, 1, 13, 'invoice', 85, 'issued', 'invoice INV-0085 (partial)', '2026-02-17T18:15:00Z'), (86, 4, 33, 'invoice', 86, 'issued', 'invoice INV-0086 (partial)', '2026-03-18T19:15:00Z'), (87, 1, 12, 'invoice', 87, 'issued', 'invoice INV-0087 (partial)', '2026-04-19T20:15:00Z'), (88, 1, 5, 'invoice', 88, 'issued', NULL, '2026-05-20T01:15:00Z'), (89, 5, 40, 'invoice', 89, 'issued', 'invoice INV-0089 (partial)', '2026-07-22T03:15:00Z'), (90, 1, 13, 'invoice', 90, 'issued', 'invoice INV-0090 (paid)', '2026-08-23T04:15:00Z'), (91, 2, 20, 'order', 1, 'status_set', 'paid', '2026-02-02T02:15:00Z'), (92, 1, 9, 'order', 2, 'status_set', 'refunded', '2026-03-03T03:15:00Z'), (93, 1, 1, 'order', 3, 'status_set', 'refunded', '2026-04-04T04:15:00Z'), (94, 3, 25, 'order', 4, 'status_set', 'paid', '2026-05-05T05:15:00Z'), (95, 4, 34, 'order', 5, 'status_set', 'fulfilled', '2026-06-06T06:15:00Z'), (96, 4, 33, 'order', 6, 'status_set', 'cancelled', '2026-07-07T07:15:00Z'), (97, 1, 14, 'order', 7, 'status_set', 'pending', '2026-08-08T08:15:00Z'), (98, 5, 40, 'order', 8, 'status_set', 'fulfilled', '2026-09-09T09:15:00Z'), (99, 1, 2, 'order', 9, 'status_set', 'fulfilled', '2026-10-10T10:15:00Z'), (100, 5, 40, 'order', 10, 'status_set', 'paid', '2026-11-11T11:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO audit_events (id, tenant_id, actor_user_id, entity_type, entity_id, action, detail, created_at) VALUES (101, 3, 29, 'order', 11, 'status_set', 'paid', '2026-12-12T12:15:00Z'), (102, 1, 4, 'order', 12, 'status_set', 'cancelled', '2026-01-13T13:15:00Z'), (103, 2, 24, 'order', 13, 'status_set', 'paid', '2026-02-14T14:15:00Z'), (104, 2, 22, 'order', 14, 'status_set', 'refunded', '2026-03-15T15:15:00Z'), (105, 5, 37, 'order', 15, 'status_set', 'paid', '2026-04-16T16:15:00Z'), (106, 1, 14, 'order', 16, 'status_set', 'fulfilled', '2026-05-17T17:15:00Z'), (107, 4, 32, 'order', 17, 'status_set', 'paid', '2026-06-18T18:15:00Z'), (108, 3, 25, 'order', 18, 'status_set', 'fulfilled', '2026-07-19T19:15:00Z'), (109, 3, 28, 'order', 19, 'status_set', 'paid', '2026-08-20T20:15:00Z'), (110, 1, 11, 'order', 20, 'status_set', 'fulfilled', '2026-09-21T01:15:00Z'), (111, 2, 19, 'order', 21, 'status_set', 'fulfilled', '2026-10-22T02:15:00Z'), (112, 2, 19, 'order', 22, 'status_set', 'pending', '2026-11-23T03:15:00Z'), (113, 3, 25, 'order', 23, 'status_set', 'refunded', '2026-12-24T04:15:00Z'), (114, 2, 17, 'order', 24, 'status_set', 'fulfilled', '2026-01-25T05:15:00Z'), (115, 1, 12, 'order', 25, 'status_set', 'fulfilled', '2026-02-26T06:15:00Z'), (116, 2, 21, 'order', 26, 'status_set', 'fulfilled', '2026-03-27T07:15:00Z'), (117, 2, 19, 'order', 27, 'status_set', 'pending', '2026-04-01T08:15:00Z'), (118, 1, 9, 'order', 28, 'status_set', 'pending', '2026-05-02T09:15:00Z'), (119, 3, 27, 'order', 29, 'status_set', 'paid', '2026-06-03T10:15:00Z'), (120, 3, 30, 'order', 30, 'status_set', 'pending', '2026-07-04T11:15:00Z'), (121, 4, 33, 'order', 31, 'status_set', 'fulfilled', '2026-08-05T12:15:00Z'), (122, 3, 30, 'order', 32, 'status_set', 'fulfilled', '2026-09-06T13:15:00Z'), (123, 2, 22, 'order', 33, 'status_set', 'pending', '2026-10-07T14:15:00Z'), (124, 1, 3, 'order', 34, 'status_set', 'cancelled', '2026-11-08T15:15:00Z'), (125, 1, 9, 'order', 35, 'status_set', 'fulfilled', '2026-12-09T16:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "INSERT INTO audit_events (id, tenant_id, actor_user_id, entity_type, entity_id, action, detail, created_at) VALUES (126, 1, 4, 'order', 36, 'status_set', 'paid', '2026-01-10T17:15:00Z'), (127, 1, 8, 'order', 37, 'status_set', 'pending', '2026-02-11T18:15:00Z'), (128, 3, 29, 'order', 38, 'status_set', 'pending', '2026-03-12T19:15:00Z'), (129, 1, 2, 'order', 39, 'status_set', 'pending', '2026-04-13T20:15:00Z'), (130, 1, 9, 'order', 40, 'status_set', 'fulfilled', '2026-05-14T01:15:00Z'), (131, 2, 17, 'order', 41, 'status_set', 'refunded', '2026-06-15T02:15:00Z'), (132, 1, 13, 'order', 42, 'status_set', 'paid', '2026-07-16T03:15:00Z'), (133, 1, 13, 'order', 43, 'status_set', 'pending', '2026-08-17T04:15:00Z'), (134, 2, 15, 'order', 44, 'status_set', 'pending', '2026-09-18T05:15:00Z'), (135, 2, 20, 'order', 45, 'status_set', 'paid', '2026-10-19T06:15:00Z'), (136, 4, 33, 'order', 46, 'status_set', 'pending', '2026-11-20T07:15:00Z'), (137, 2, 16, 'order', 47, 'status_set', 'pending', '2026-12-21T08:15:00Z'), (138, 2, 19, 'order', 48, 'status_set', 'fulfilled', '2026-01-22T09:15:00Z'), (139, 3, 25, 'order', 49, 'status_set', 'paid', '2026-02-23T10:15:00Z'), (140, 1, 14, 'order', 50, 'status_set', 'fulfilled', '2026-03-24T11:15:00Z'), (141, 1, 6, 'order', 51, 'status_set', 'refunded', '2026-04-25T12:15:00Z'), (142, 5, 39, 'order', 52, 'status_set', 'paid', '2026-05-26T13:15:00Z'), (143, 4, 36, 'order', 53, 'status_set', 'cancelled', '2026-06-27T14:15:00Z'), (144, 1, 4, 'order', 54, 'status_set', 'fulfilled', '2026-07-01T15:15:00Z'), (145, 2, 18, 'order', 55, 'status_set', 'paid', '2026-08-02T16:15:00Z'), (146, 1, 12, 'order', 56, 'status_set', 'fulfilled', '2026-09-03T17:15:00Z'), (147, 2, 21, 'order', 57, 'status_set', 'paid', '2026-10-04T18:15:00Z'), (148, 1, 4, 'order', 58, 'status_set', 'cancelled', '2026-11-05T19:15:00Z'), (149, 1, 7, 'order', 59, 'status_set', 'paid', '2026-12-06T20:15:00Z'), (150, 4, 34, 'order', 60, 'status_set', 'fulfilled', '2026-01-07T01:15:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 25"
+    },
+    {
+      "sql": "SELECT 'tenants' AS tbl, COUNT(*) AS cnt FROM tenants UNION ALL SELECT 'users', COUNT(*) FROM users UNION ALL SELECT 'products', COUNT(*) FROM products UNION ALL SELECT 'orders', COUNT(*) FROM orders UNION ALL SELECT 'order_items', COUNT(*) FROM order_items UNION ALL SELECT 'invoices', COUNT(*) FROM invoices UNION ALL SELECT 'payments', COUNT(*) FROM payments UNION ALL SELECT 'ledger_entries', COUNT(*) FROM ledger_entries UNION ALL SELECT 'audit_events', COUNT(*) FROM audit_events ORDER BY tbl",
+      "columns": [
+        "tbl",
+        "cnt"
+      ],
+      "rows": [
+        [
+          "audit_events",
+          "150"
+        ],
+        [
+          "invoices",
+          "90"
+        ],
+        [
+          "ledger_entries",
+          "160"
+        ],
+        [
+          "order_items",
+          "279"
+        ],
+        [
+          "orders",
+          "120"
+        ],
+        [
+          "payments",
+          "82"
+        ],
+        [
+          "products",
+          "30"
+        ],
+        [
+          "tenants",
+          "5"
+        ],
+        [
+          "users",
+          "40"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 9"
+    },
+    {
+      "sql": "SELECT t.slug, o.status, COUNT(DISTINCT o.id) AS order_cnt, SUM(o.total_amount) AS gross_revenue, COALESCE(SUM(i.amount_due), 0.00) AS invoiced_total FROM tenants t INNER JOIN orders o ON o.tenant_id = t.id LEFT JOIN invoices i ON i.order_id = o.id GROUP BY t.slug, o.status HAVING COUNT(DISTINCT o.id) >= 3 ORDER BY t.slug, o.status",
+      "columns": [
+        "slug",
+        "status",
+        "order_cnt",
+        "gross_revenue",
+        "invoiced_total"
+      ],
+      "rows": [
+        [
+          "acme",
+          "cancelled",
+          "9",
+          "25871.94",
+          "0.00"
+        ],
+        [
+          "acme",
+          "fulfilled",
+          "17",
+          "40253.22",
+          "36863.10"
+        ],
+        [
+          "acme",
+          "paid",
+          "10",
+          "10587.24",
+          "8970.48"
+        ],
+        [
+          "acme",
+          "pending",
+          "13",
+          "44298.90",
+          "37484.10"
+        ],
+        [
+          "acme",
+          "refunded",
+          "6",
+          "9115.74",
+          "8644.86"
+        ],
+        [
+          "globex",
+          "fulfilled",
+          "8",
+          "17032.68",
+          "9016.92"
+        ],
+        [
+          "globex",
+          "paid",
+          "8",
+          "21582.72",
+          "21582.72"
+        ],
+        [
+          "globex",
+          "pending",
+          "6",
+          "10390.68",
+          "8948.88"
+        ],
+        [
+          "globex",
+          "refunded",
+          "3",
+          "6586.92",
+          "4973.40"
+        ],
+        [
+          "initech",
+          "fulfilled",
+          "4",
+          "4926.96",
+          "4926.96"
+        ],
+        [
+          "initech",
+          "paid",
+          "8",
+          "12729.42",
+          "10649.88"
+        ],
+        [
+          "soylent",
+          "paid",
+          "5",
+          "8215.02",
+          "6439.50"
+        ],
+        [
+          "umbrella",
+          "cancelled",
+          "3",
+          "1395.90",
+          "0.00"
+        ],
+        [
+          "umbrella",
+          "fulfilled",
+          "6",
+          "8340.84",
+          "8125.92"
+        ],
+        [
+          "umbrella",
+          "paid",
+          "4",
+          "10330.20",
+          "10330.20"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 15"
+    },
+    {
+      "sql": "WITH user_spend AS (  SELECT o.tenant_id, o.user_id, u.email, COUNT(*) AS order_cnt,   SUM(o.total_amount) AS spend   FROM orders o   INNER JOIN users u ON u.id = o.user_id   WHERE o.status IN ('paid', 'fulfilled')   GROUP BY o.tenant_id, o.user_id, u.email) SELECT tenant_id, email, order_cnt, spend, RANK() OVER (PARTITION BY tenant_id ORDER BY spend DESC, user_id ASC) AS spend_rank, ROW_NUMBER() OVER (ORDER BY spend DESC, user_id ASC) AS global_rn, SUM(spend) OVER (PARTITION BY tenant_id) AS tenant_paid_total FROM user_spend ORDER BY tenant_id, spend_rank, email LIMIT 15",
+      "columns": [
+        "tenant_id",
+        "email",
+        "order_cnt",
+        "spend",
+        "spend_rank",
+        "global_rn",
+        "tenant_paid_total"
+      ],
+      "rows": [
+        [
+          "1",
+          "user12@acme.example",
+          "3",
+          "10685.52",
+          "1",
+          "1",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user9@acme.example",
+          "3",
+          "7803.54",
+          "2",
+          "4",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user4@acme.example",
+          "3",
+          "7717.14",
+          "3",
+          "5",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user2@acme.example",
+          "2",
+          "5173.20",
+          "4",
+          "11",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user14@acme.example",
+          "2",
+          "4145.58",
+          "5",
+          "14",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user7@acme.example",
+          "4",
+          "3523.50",
+          "6",
+          "15",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user1@acme.example",
+          "1",
+          "3176.28",
+          "7",
+          "16",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user13@acme.example",
+          "2",
+          "2430.54",
+          "8",
+          "20",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user6@acme.example",
+          "1",
+          "2263.14",
+          "9",
+          "21",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user8@acme.example",
+          "1",
+          "2129.76",
+          "10",
+          "23",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user3@acme.example",
+          "1",
+          "557.82",
+          "11",
+          "32",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user11@acme.example",
+          "2",
+          "536.76",
+          "12",
+          "33",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user5@acme.example",
+          "1",
+          "482.76",
+          "13",
+          "34",
+          "50840.46"
+        ],
+        [
+          "1",
+          "user10@acme.example",
+          "1",
+          "214.92",
+          "14",
+          "35",
+          "50840.46"
+        ],
+        [
+          "2",
+          "user20@globex.example",
+          "3",
+          "9369.00",
+          "1",
+          "3",
+          "38615.40"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 15"
+    },
+    {
+      "sql": "SELECT t.plan, COUNT(*) AS total_orders, COUNT(*) FILTER (WHERE o.status = 'pending') AS pending_cnt, COUNT(*) FILTER (WHERE o.status IN ('paid', 'fulfilled')) AS converted_cnt, COUNT(*) FILTER (WHERE o.status = 'cancelled') AS cancelled_cnt, SUM(CASE WHEN o.notes IS NULL THEN 0 ELSE 1 END) AS noted_cnt, COALESCE(SUM(CASE WHEN o.status = 'refunded' THEN o.total_amount ELSE 0.00 END), 0.00) AS refunded_amt FROM orders o INNER JOIN tenants t ON t.id = o.tenant_id GROUP BY t.plan ORDER BY t.plan",
+      "columns": [
+        "plan",
+        "total_orders",
+        "pending_cnt",
+        "converted_cnt",
+        "cancelled_cnt",
+        "noted_cnt",
+        "refunded_amt"
+      ],
+      "rows": [
+        [
+          "enterprise",
+          "55",
+          "13",
+          "27",
+          "9",
+          "14",
+          "9115.74"
+        ],
+        [
+          "growth",
+          "42",
+          "8",
+          "28",
+          "1",
+          "15",
+          "10952.82"
+        ],
+        [
+          "starter",
+          "23",
+          "3",
+          "16",
+          "4",
+          "4",
+          "0.00"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 3"
+    },
+    {
+      "sql": "SELECT i.invoice_number, i.status, i.amount_due, COALESCE(SUM(CASE WHEN p.status = 'succeeded' THEN p.amount ELSE 0.00 END), 0.00) AS paid_amount, i.amount_due - COALESCE(SUM(CASE WHEN p.status = 'succeeded' THEN p.amount ELSE 0.00 END), 0.00) AS balance FROM invoices i LEFT JOIN payments p ON p.invoice_id = i.id WHERE i.status IN ('open', 'partial') GROUP BY i.id, i.invoice_number, i.status, i.amount_due HAVING i.amount_due - COALESCE(SUM(CASE WHEN p.status = 'succeeded' THEN p.amount ELSE 0.00 END), 0.00) > 0 ORDER BY balance DESC, i.invoice_number LIMIT 15",
+      "columns": [
+        "invoice_number",
+        "status",
+        "amount_due",
+        "paid_amount",
+        "balance"
+      ],
+      "rows": [
+        [
+          "INV-0061",
+          "open",
+          "5607.36",
+          "0.00",
+          "5607.36"
+        ],
+        [
+          "INV-0035",
+          "open",
+          "5301.72",
+          "0.00",
+          "5301.72"
+        ],
+        [
+          "INV-0081",
+          "open",
+          "4422.06",
+          "0.00",
+          "4422.06"
+        ],
+        [
+          "INV-0036",
+          "open",
+          "4009.50",
+          "0.00",
+          "4009.50"
+        ],
+        [
+          "INV-0040",
+          "partial",
+          "7413.12",
+          "3706.56",
+          "3706.56"
+        ],
+        [
+          "INV-0069",
+          "partial",
+          "6112.80",
+          "3056.40",
+          "3056.40"
+        ],
+        [
+          "INV-0041",
+          "partial",
+          "4894.56",
+          "2447.28",
+          "2447.28"
+        ],
+        [
+          "INV-0087",
+          "partial",
+          "3451.68",
+          "1725.84",
+          "1725.84"
+        ],
+        [
+          "INV-0020",
+          "partial",
+          "2840.40",
+          "1420.20",
+          "1420.20"
+        ],
+        [
+          "INV-0089",
+          "partial",
+          "2420.28",
+          "1210.14",
+          "1210.14"
+        ],
+        [
+          "INV-0085",
+          "partial",
+          "2045.52",
+          "1022.76",
+          "1022.76"
+        ],
+        [
+          "INV-0034",
+          "open",
+          "967.14",
+          "0.00",
+          "967.14"
+        ],
+        [
+          "INV-0043",
+          "partial",
+          "1177.20",
+          "588.60",
+          "588.60"
+        ],
+        [
+          "INV-0076",
+          "partial",
+          "643.68",
+          "321.84",
+          "321.84"
+        ],
+        [
+          "INV-0086",
+          "partial",
+          "538.92",
+          "269.46",
+          "269.46"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 15"
+    },
+    {
+      "sql": "SELECT COUNT(*) AS paid_order_cnt FROM orders o WHERE EXISTS (  SELECT 1 FROM invoices i   INNER JOIN payments p ON p.invoice_id = i.id   WHERE i.order_id = o.id AND p.status = 'succeeded')",
+      "columns": [
+        "paid_order_cnt"
+      ],
+      "rows": [
+        [
+          "71"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT COUNT(*) AS uninvoiced_cnt FROM orders o WHERE NOT EXISTS (  SELECT 1 FROM invoices i WHERE i.order_id = o.id)",
+      "columns": [
+        "uninvoiced_cnt"
+      ],
+      "rows": [
+        [
+          "30"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "SELECT t.slug, COUNT(l.id) AS entry_cnt, SUM(l.delta) AS net_balance FROM tenants t LEFT JOIN ledger_entries l ON l.tenant_id = t.id GROUP BY t.slug ORDER BY t.slug",
+      "columns": [
+        "slug",
+        "entry_cnt",
+        "net_balance"
+      ],
+      "rows": [
+        [
+          "acme",
+          "66",
+          "0.00"
+        ],
+        [
+          "globex",
+          "36",
+          "0.00"
+        ],
+        [
+          "initech",
+          "24",
+          "0.00"
+        ],
+        [
+          "soylent",
+          "12",
+          "0.00"
+        ],
+        [
+          "umbrella",
+          "22",
+          "0.00"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 5"
+    },
+    {
+      "sql": "SELECT p.tenant_id, p.sku, p.category, p.unit_price, COALESCE((SELECT SUM(oi.line_total) FROM order_items oi WHERE oi.product_id = p.id), 0.00) AS product_rev FROM products p WHERE (  SELECT COUNT(*) FROM products p2   WHERE p2.tenant_id = p.tenant_id AND p2.unit_price > p.unit_price) < 2 ORDER BY p.tenant_id, p.unit_price DESC, p.sku",
+      "columns": [
+        "tenant_id",
+        "sku",
+        "category",
+        "unit_price",
+        "product_rev"
+      ],
+      "rows": [
+        [
+          "1",
+          "SKU-T1-05",
+          "compute",
+          "799.00",
+          "63920.00"
+        ],
+        [
+          "1",
+          "SKU-T1-01",
+          "compute",
+          "499.00",
+          "33932.00"
+        ],
+        [
+          "2",
+          "SKU-T2-03",
+          "addon",
+          "499.00",
+          "22455.00"
+        ],
+        [
+          "2",
+          "SKU-T2-06",
+          "storage",
+          "499.00",
+          "13972.00"
+        ],
+        [
+          "3",
+          "SKU-T3-01",
+          "compute",
+          "799.00",
+          "12784.00"
+        ],
+        [
+          "3",
+          "SKU-T3-06",
+          "storage",
+          "299.00",
+          "6279.00"
+        ],
+        [
+          "4",
+          "SKU-T4-01",
+          "compute",
+          "499.00",
+          "7984.00"
+        ],
+        [
+          "4",
+          "SKU-T4-04",
+          "support",
+          "499.00",
+          "4990.00"
+        ],
+        [
+          "5",
+          "SKU-T5-02",
+          "storage",
+          "499.00",
+          "7984.00"
+        ],
+        [
+          "5",
+          "SKU-T5-04",
+          "support",
+          "99.50",
+          "995.00"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 10"
+    },
+    {
+      "sql": "INSERT INTO orders (id, tenant_id, user_id, order_number, status, subtotal, tax_amount, total_amount, notes, created_at) VALUES (9001, 1, 1, 'ORD-9001', 'pending', 199.00, 15.92, 214.92, 'fulfillment flow test', '2026-12-31T12:00:00Z') RETURNING id, order_number, status, total_amount",
+      "columns": [
+        "id",
+        "order_number",
+        "status",
+        "total_amount"
+      ],
+      "rows": [
+        [
+          "9001",
+          "ORD-9001",
+          "pending",
+          "214.92"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 1"
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (9001, 9001, 1, 2, 99.50, 199.00) RETURNING id, order_id, quantity, line_total",
+      "columns": [
+        "id",
+        "order_id",
+        "quantity",
+        "line_total"
+      ],
+      "rows": [
+        [
+          "9001",
+          "9001",
+          "2",
+          "199.00"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 1"
+    },
+    {
+      "sql": "UPDATE products SET stock_qty = stock_qty - 2 WHERE id = 1 RETURNING id, sku, stock_qty",
+      "columns": [
+        "id",
+        "sku",
+        "stock_qty"
+      ],
+      "rows": [
+        [
+          "1",
+          "SKU-T1-01",
+          "398"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "UPDATE 1"
+    },
+    {
+      "sql": "INSERT INTO invoices (id, tenant_id, order_id, invoice_number, status, amount_due, issued_at, due_at) VALUES (9001, 1, 9001, 'INV-9001', 'open', 214.92, '2026-12-31T12:00:00Z', '2027-01-30T12:00:00Z') RETURNING id, invoice_number, status",
+      "columns": [
+        "id",
+        "invoice_number",
+        "status"
+      ],
+      "rows": [
+        [
+          "9001",
+          "INV-9001",
+          "open"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 1"
+    },
+    {
+      "sql": "INSERT INTO payments (id, tenant_id, invoice_id, idempotency_key, method, status, amount, created_at) VALUES (9001, 1, 9001, 'idem-9001', 'card', 'pending', 214.92, '2026-12-31T12:01:00Z') RETURNING id, idempotency_key, status",
+      "columns": [
+        "id",
+        "idempotency_key",
+        "status"
+      ],
+      "rows": [
+        [
+          "9001",
+          "idem-9001",
+          "pending"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 1"
+    },
+    {
+      "sql": "INSERT INTO payments (id, tenant_id, invoice_id, idempotency_key, method, status, amount, created_at) VALUES (9002, 1, 9001, 'idem-9001', 'card', 'succeeded', 214.92, '2026-12-31T12:02:00Z') ON CONFLICT (idempotency_key) DO NOTHING",
+      "columns": null,
+      "rows": [],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 0"
+    },
+    {
+      "sql": "INSERT INTO payments (id, tenant_id, invoice_id, idempotency_key, method, status, amount, created_at) VALUES (9003, 1, 9001, 'idem-9001', 'card', 'succeeded', 214.92, '2026-12-31T12:03:00Z') ON CONFLICT (idempotency_key) DO UPDATE SET status = EXCLUDED.status, amount = EXCLUDED.amount RETURNING id, idempotency_key, status, amount",
+      "columns": [
+        "id",
+        "idempotency_key",
+        "status",
+        "amount"
+      ],
+      "rows": [
+        [
+          "9001",
+          "idem-9001",
+          "succeeded",
+          "214.92"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "INSERT 0 1"
+    },
+    {
+      "sql": "SELECT id, idempotency_key, status, amount FROM payments WHERE invoice_id = 9001 ORDER BY id",
+      "columns": [
+        "id",
+        "idempotency_key",
+        "status",
+        "amount"
+      ],
+      "rows": [
+        [
+          "9001",
+          "idem-9001",
+          "succeeded",
+          "214.92"
+        ]
+      ],
+      "sqlstate": null,
+      "tx_status": "I",
+      "command_tag": "SELECT 1"
+    },
+    {
+      "sql": "INSERT INTO products (id, tenant_id, sku, name, category, unit_price, stock_qty, is_active, created_at) VALUES (9901, 1, 'SKU-T1-01', 'Duplicate SKU', 'compute', 10.00, 5, TRUE, '2026-12-31T12:10:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23505",
+      "tx_status": "I",
+      "error_message": "duplicate key value violates unique constraint \"products_sku_key\""
+    },
+    {
+      "sql": "INSERT INTO users (id, tenant_id, email, full_name, role, is_active, created_at) VALUES (9901, 1, 'user1@acme.example', 'Duplicate User', 'member', TRUE, '2026-12-31T12:10:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23505",
+      "tx_status": "I",
+      "error_message": "duplicate key value violates unique constraint \"users_email_key\""
+    },
+    {
+      "sql": "INSERT INTO products (id, tenant_id, sku, name, category, unit_price, stock_qty, is_active, created_at) VALUES (9902, 1, 'SKU-NEG-01', 'Negative Price', 'compute', -5.00, 5, TRUE, '2026-12-31T12:10:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23514",
+      "tx_status": "I",
+      "error_message": "new row for relation \"products\" violates check constraint \"products_unit_price_check\""
+    },
+    {
+      "sql": "INSERT INTO order_items (id, order_id, product_id, quantity, unit_price, line_total) VALUES (9902, 9001, 2, 0, 10.00, 0.00)",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23514",
+      "tx_status": "I",
+      "error_message": "new row for relation \"order_items\" violates check constraint \"order_items_quantity_check\""
+    },
+    {
+      "sql": "INSERT INTO tenants (id, slug, name, plan, is_active, created_at) VALUES (9901, 'null-name', NULL, 'starter', TRUE, '2026-12-31T12:10:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23502",
+      "tx_status": "I",
+      "error_message": "null value in column \"name\" of relation \"tenants\" violates not-null constraint"
+    },
+    {
+      "sql": "INSERT INTO orders (id, tenant_id, user_id, order_number, status, subtotal, tax_amount, total_amount, notes, created_at) VALUES (9902, 1, 1, 'ORD-BAD-1', 'bogus', 10.00, 0.80, 10.80, NULL, '2026-12-31T12:10:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23514",
+      "tx_status": "I",
+      "error_message": "new row for relation \"orders\" violates check constraint \"orders_status_check\""
+    },
+    {
+      "sql": "INSERT INTO orders (id, tenant_id, user_id, order_number, status, subtotal, tax_amount, total_amount, notes, created_at) VALUES (9903, 1, 999999, 'ORD-FK-1', 'pending', 10.00, 0.80, 10.80, NULL, '2026-12-31T12:10:00Z')",
+      "columns": null,
+      "rows": [],
+      "sqlstate": "23503",
+      "tx_status": "I",
+      "error_message": "insert or update on table \"orders\" violates foreign key constraint \"orders_user_id_fkey\""
+    }
+  ]
+}
