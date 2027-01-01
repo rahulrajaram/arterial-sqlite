@@ -15,6 +15,7 @@
 
 (defparameter +pg-protocol-v3+ #x00030000)      ; 196608 = 3.0
 (defparameter +pg-ssl-request+ #x04d2162f)       ; 80877103
+(defparameter +pg-gssenc-request+ #x04d21630)    ; 80877104
 (defparameter +pg-max-frame+ (* 16 1024 1024))   ; 16 MiB hard cap
 
 ;; Message type bytes (ASCII codes, listed as literals for portability).
@@ -42,6 +43,7 @@
 (defparameter +r-close-complete+ 51)         ; '3'
 (defparameter +r-parameter-description+ 116) ; 't'
 (defparameter +r-no-data+ 110)               ; 'n'
+(defparameter +r-portal-suspended+ 115)      ; 's'
 
 (defparameter +oid-text+ 25)
 
@@ -52,13 +54,15 @@
 (defstruct pg-stmt
   name
   sql
-  (param-count 0))
+  (param-count 0)
+  (param-oids nil))
 
 (defstruct pg-portal
   name
   stmt
   (params #())
   (result nil)
+  (row-offset 0)
   (executed-p nil)
   (described-p nil))
 
@@ -75,6 +79,11 @@
   (closed-p nil)
   (statements nil)
   (portals nil)
+  ;; startup parameters
+  (user "postgres")
+  (database "arterial")
+  (application-name "")
+  (options "")
   ;; extended-protocol error recovery: ignore everything until Sync
   (ignore-until-sync nil)
   ;; transaction error state (ReadyForQuery 'E')
@@ -294,6 +303,9 @@
 (defun pg-out-no-data (sess)
   (pg-out-frame sess +r-no-data+ (make-octet-vec 0)))
 
+(defun pg-out-portal-suspended (sess)
+  (pg-out-frame sess +r-portal-suspended+ (make-octet-vec 0)))
+
 (defun pg-out-parse-complete (sess)
   (pg-out-frame sess +r-parse-complete+ (make-octet-vec 0)))
 
@@ -303,10 +315,11 @@
 (defun pg-out-close-complete (sess)
   (pg-out-frame sess +r-close-complete+ (make-octet-vec 0)))
 
-(defun pg-out-parameter-description (sess nparams)
+(defun pg-out-parameter-description (sess nparams &optional oids)
   (let ((b (pg-new-buf)))
     (pg-buf-u16 b nparams)
-    (dotimes (i nparams) (pg-buf-u32 b 0))  ; unspecified parameter types
+    (dotimes (i nparams)
+      (pg-buf-u32 b (or (and oids (nth i oids)) 0)))
     (pg-out-frame sess +r-parameter-description+ (pg-buf->octets b))))
 
 (defun pg-result-tag-for (res)
@@ -476,20 +489,22 @@
                        (t (return-from pg-float-text-p nil))))))
     (and (> digits 0) (or dotp expp))))
 
-(defun pg-text-param->value (s)
+(defun pg-text-param->value (s &optional oid)
   "Coerce a text-format parameter into a typed SQL value.
-Integer/float looking values become numbers so `col = $1' compares numerically;
-everything else stays TEXT."
-  (cond ((pg-integer-text-p s)
+When the client explicitly declared OID 25 (text), preserve S as a string.
+Otherwise integer/float looking values become numbers so `col = $1' compares
+numerically; everything else stays TEXT."
+  (cond ((eql oid +oid-text+) s)
+        ((pg-integer-text-p s)
          (handler-case (parse-integer s) (error () s)))
         ((pg-float-text-p s)
          (let ((*read-default-float-format* 'double-float))
            (handler-case (float (read-from-string s) 1.0d0) (error () s))))
         (t s)))
 
-(defun pg-decode-param (raw fmt)
+(defun pg-decode-param (raw fmt &optional oid)
   (cond ((or (null fmt) (zerop fmt))
-         (pg-text-param->value (utf8-to-string raw)))
+         (pg-text-param->value (utf8-to-string raw) oid))
         (t (error 'sql-unsupported-error
                   :message "binary parameter format is not supported"))))
 
@@ -503,6 +518,29 @@ everything else stays TEXT."
 ;;;; Startup handling
 ;;;; ---------------------------------------------------------------------------
 
+(defun pg-parse-startup-params (sess payload)
+  "Parse NUL-separated key/value pairs from StartupMessage body (after version)."
+  (let ((pos 0)
+        (limit (length payload)))
+    (loop while (< pos limit)
+          do (when (zerop (aref payload pos)) (return))
+             (multiple-value-bind (key p1) (pg-read-cstr payload pos)
+               (setq pos p1)
+               (when (>= pos limit) (return))
+               (multiple-value-bind (val p2) (pg-read-cstr payload pos)
+                 (setq pos p2)
+                 (cond ((string= key "user")
+                        (when (> (length val) 0)
+                          (setf (pg-session-user sess) val)))
+                       ((string= key "database")
+                        (when (> (length val) 0)
+                          (setf (pg-session-database sess) val)))
+                       ((string= key "application_name")
+                        (setf (pg-session-application-name sess) val))
+                       ((string= key "options")
+                        (setf (pg-session-options sess) val)))))))
+  (values))
+
 (defun pg-out-startup-params (sess)
   (flet ((status (k v)
            (let ((b (pg-new-buf)))
@@ -510,10 +548,17 @@ everything else stays TEXT."
              (pg-buf-cstr b v)
              (pg-out-frame sess +r-parameter-status+ (pg-buf->octets b)))))
     (status "server_version" "15.0")
+    (status "server_encoding" "UTF8")
     (status "client_encoding" "UTF8")
-    (status "standard_conforming_strings" "on")
     (status "DateStyle" "ISO, MDY")
-    (status "integer_datetimes" "on"))
+    (status "TimeZone" "UTC")
+    (status "integer_datetimes" "on")
+    (status "standard_conforming_strings" "on")
+    (status "is_superuser" "on")
+    (status "session_authorization" (or (pg-session-user sess) "postgres"))
+    (status "intervalstyle" "postgres")
+    (status "default_transaction_read_only" "off")
+    (status "application_name" (or (pg-session-application-name sess) "")))
   (values))
 
 (defun pg-out-startup-response (sess)
@@ -549,11 +594,13 @@ everything else stays TEXT."
         (t
          (let ((code (u32be-ref buf 4)))
            (cond
-             ((= code +pg-ssl-request+)
+             ((or (= code +pg-ssl-request+)
+                  (= code +pg-gssenc-request+))
               (pg-out-bytes sess (make-octet-vec 1 78))   ; single byte 'N'
               (pg-session-consume-input sess plen)
               t)
              ((= code +pg-protocol-v3+)
+              (pg-parse-startup-params sess (pg-sub-octets buf 8 plen))
               (pg-out-startup-response sess)
               (pg-session-consume-input sess plen)
               t)
@@ -600,14 +647,25 @@ everything else stays TEXT."
 ;;;; ---------------------------------------------------------------------------
 
 (defun pg-handle-parse (sess payload)
-  (multiple-value-bind (name pos) (pg-read-cstr payload 0)
-    (multiple-value-bind (sql pos2) (pg-read-cstr payload pos)
-      (declare (ignore pos2))
-      (let ((stmt (make-pg-stmt :name name
-                                :sql sql
-                                :param-count (pg-count-params sql))))
-        (setf (gethash name (pg-session-statements sess)) stmt)
-        (pg-out-parse-complete sess))))
+  (let ((plen (length payload)))
+    (multiple-value-bind (name pos) (pg-read-cstr payload 0)
+      (multiple-value-bind (sql pos2) (pg-read-cstr payload pos)
+        (let ((oids nil)
+              (p pos2))
+          (when (<= (+ p 2) plen)
+            (let ((noids (u16be-ref payload p)))
+              (incf p 2)
+              (dotimes (i noids)
+                (when (<= (+ p 4) plen)
+                  (push (u32be-ref payload p) oids)
+                  (incf p 4)))
+              (setq oids (nreverse oids))))
+          (let ((stmt (make-pg-stmt :name name
+                                    :sql sql
+                                    :param-count (max (pg-count-params sql) (length oids))
+                                    :param-oids oids)))
+            (setf (gethash name (pg-session-statements sess)) stmt)
+            (pg-out-parse-complete sess))))))
   (values))
 
 (defun pg-unknown-result-format-p (fmts)
@@ -653,9 +711,10 @@ everything else stays TEXT."
                       ((> (+ pos vlen) plen)
                        (pg-raise "08P01" "truncated Bind parameter value"))
                       (t
-                       (let ((raw (pg-sub-octets payload pos (+ pos vlen))))
+                       (let ((raw (pg-sub-octets payload pos (+ pos vlen)))
+                             (oid (nth i (pg-stmt-param-oids stmt))))
                          (incf pos vlen)
-                         (push (pg-decode-param raw (pg-format-for fmts i)) vals))))))
+                         (push (pg-decode-param raw (pg-format-for fmts i) oid) vals))))))
                 (let* ((params (coerce (nreverse vals) 'vector))
                        (portal nil))
                   ;; remaining: int16 nresult-formats + formats (validated)
@@ -723,7 +782,8 @@ everything else stays TEXT."
            (unless stmt
              (pg-raise "26000"
                        (format nil "prepared statement \"~A\" does not exist" name)))
-           (pg-out-parameter-description sess (pg-stmt-param-count stmt))
+           (pg-out-parameter-description sess (pg-stmt-param-count stmt)
+                                         (pg-stmt-param-oids stmt))
            (let ((cols (pg-stmt-column-names stmt)))
              (if cols
                  (pg-out-row-description sess cols)
@@ -745,14 +805,18 @@ everything else stays TEXT."
 
 (defun pg-handle-execute (sess payload)
   (multiple-value-bind (name pos) (pg-read-cstr payload 0)
-    (declare (ignore pos))
-    (let ((portal (gethash name (pg-session-portals sess))))
+    (let* ((max-rows (if (<= (+ pos 4) (length payload))
+                         (let ((raw (u32be-ref payload pos)))
+                           (if (>= raw #x80000000) 0 raw))
+                         0))
+           (portal (gethash name (pg-session-portals sess))))
       (unless portal
         (pg-raise "34000" (format nil "portal \"~A\" does not exist" name)))
       (pg-execute-portal sess portal)
       (let* ((res (pg-portal-result portal))
              (cols (and (not (eq res :empty-query)) res (result-columns res)))
-             (rows (and (not (eq res :empty-query)) res (result-rows res))))
+             (rows (and (not (eq res :empty-query)) res (result-rows res)))
+             (offset (pg-portal-row-offset portal)))
         (cond
           ((eq res :empty-query)
            (pg-out-empty-query sess))
@@ -760,8 +824,25 @@ everything else stays TEXT."
            (when (and cols (not (pg-portal-described-p portal)))
              (pg-out-row-description sess cols)
              (setf (pg-portal-described-p portal) t))
-           (dolist (r rows) (pg-out-data-row sess r))
-           (pg-out-command-complete sess (pg-result-tag-for res)))))))
+           (let* ((remaining (if (and rows (> offset 0))
+                                 (nthcdr offset rows)
+                                 rows))
+                  (emitted 0)
+                  (suspended nil))
+             (if (> max-rows 0)
+                 (loop for r in remaining
+                       do (when (>= emitted max-rows)
+                            (setq suspended t)
+                            (return))
+                          (pg-out-data-row sess r)
+                          (incf emitted))
+                 (dolist (r remaining)
+                   (pg-out-data-row sess r)
+                   (incf emitted)))
+             (setf (pg-portal-row-offset portal) (+ offset emitted))
+             (if suspended
+                 (pg-out-portal-suspended sess)
+                 (pg-out-command-complete sess (pg-result-tag-for res)))))))))
   (values))
 
 (defun pg-handle-close (sess payload)
