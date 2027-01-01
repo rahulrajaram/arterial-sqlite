@@ -9,7 +9,7 @@
 ;;;; Expressions
 ;;;; ---------------------------------------------------------------------------
 
-(defstruct lit-expr value)
+(defstruct lit-expr value (bool-p nil))
 (defstruct col-expr table name)
 (defstruct star-expr table)
 (defstruct unary-expr op arg)
@@ -18,7 +18,8 @@
 ;; call: only rows for which it is SQL-truthy take part in the accumulation.
 ;; OVER holds the WINDOW-SPEC of a window function call (NIL for a plain
 ;; scalar/aggregate call).
-(defstruct func-expr name args distinct star filter over)
+;; ORDER-BY holds optional in-aggregate `ORDER BY ...' order-item list (PG mode).
+(defstruct func-expr name args distinct star filter over (order-by nil))
 
 ;; One bound of a window frame.  KIND is one of :unbounded-preceding,
 ;; :preceding, :current-row, :following or :unbounded-following; EXPR is the
@@ -48,6 +49,9 @@
 (defstruct is-null-expr arg not-p)
 (defstruct is-distinct-expr left right not-p)
 (defstruct exists-expr query not-p)
+;; `left <op> ALL|ANY|SOME (query)': PostgreSQL quantified subquery comparison.
+;; OP is :eq/:ne/:lt/:le/:gt/:ge; QUANTIFIER is :all or :any.
+(defstruct quantified-expr op quantifier left query)
 (defstruct subquery-expr query)
 (defstruct param-expr index)
 ;; `(e1, e2, ...)': row-value (tuple) expression with 2 or more elements.
@@ -268,6 +272,11 @@
             stmt-update-ctes
             stmt-delete-ctes
             stmt-create-view-columns
+            lit-expr-bool-p
+            func-expr-order-by
+            quantified-expr make-quantified-expr quantified-expr-p
+            quantified-expr-op quantified-expr-quantifier
+            quantified-expr-left quantified-expr-query
             stmt-analyze make-stmt-analyze stmt-analyze-p
             stmt-analyze-schema stmt-analyze-name)
           '#:asql.sql))
@@ -311,7 +320,8 @@
   (or (lit-expr-p x) (col-expr-p x) (star-expr-p x) (unary-expr-p x)
       (binary-expr-p x) (func-expr-p x) (case-expr-p x) (cast-expr-p x)
       (between-expr-p x) (in-expr-p x) (like-expr-p x) (is-null-expr-p x)
-      (is-distinct-expr-p x) (exists-expr-p x) (subquery-expr-p x)
+      (is-distinct-expr-p x) (exists-expr-p x) (quantified-expr-p x)
+      (subquery-expr-p x)
       (param-expr-p x) (collate-expr-p x) (raise-expr-p x)
       (match-expr-p x) (row-expr-p x)))
 
@@ -345,10 +355,13 @@ BY term and every window ORDER BY term (frame offsets are kept as bounds)."
     ((binary-expr-p e) (list (binary-expr-left e) (binary-expr-right e)))
     ((func-expr-p e)
      (let ((f (func-expr-filter e))
-           (w (func-expr-over e)))
+           (w (func-expr-over e))
+           (ob (func-expr-order-by e)))
        (append (func-expr-args e)
                (if f (list f) nil)
-               (if w (window-spec-subexprs w) nil))))
+               (if w (window-spec-subexprs w) nil)
+               (if ob (mapcar #'order-item-expr ob) nil))))
+    ((quantified-expr-p e) (list (quantified-expr-left e)))
     ((case-expr-p e)
      (let ((out (if (case-expr-operand e) (list (case-expr-operand e)) nil)))
        (dolist (p (case-expr-whens e))

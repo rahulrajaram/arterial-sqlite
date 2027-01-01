@@ -835,29 +835,24 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
          (advance-tok)
          (cond
            ((and (postgres-dialect-p)
-                 (eq op :eq)
-                 (or (kw-at-p 0 "any") (kw-at-p 0 "some"))
+                 (or (kw-at-p 0 "any") (kw-at-p 0 "some") (ckw-at-p 0 *kw-all*))
                  (punct-at-p 1 *p-lparen*)
                  (or (kw-at-p 2 *kw-select*)
                      (kw-at-p 2 *kw-with*)
                      (kw-at-p 2 *kw-values*)))
-            (advance-tok) ; any / some
-            (advance-tok) ; (
-            (let ((q (parse-select)))
-              (expect-punct *p-rparen*)
-              (make-in-expr :arg left :items nil :query q :not-p nil)))
-           ((and (postgres-dialect-p)
-                 (eq op :ne)
-                 (ckw-at-p 0 *kw-all*)
-                 (punct-at-p 1 *p-lparen*)
-                 (or (kw-at-p 2 *kw-select*)
-                     (kw-at-p 2 *kw-with*)
-                     (kw-at-p 2 *kw-values*)))
-            (advance-tok) ; all
-            (advance-tok) ; (
-            (let ((q (parse-select)))
-              (expect-punct *p-rparen*)
-              (make-in-expr :arg left :items nil :query q :not-p t)))
+            (let ((quant (if (ckw-at-p 0 *kw-all*) :all :any)))
+              (advance-tok) ; all / any / some
+              (advance-tok) ; (
+              (let ((q (parse-select)))
+                (expect-punct *p-rparen*)
+                (cond
+                  ((and (eq op :eq) (eq quant :any))
+                   (make-in-expr :arg left :items nil :query q :not-p nil))
+                  ((and (eq op :ne) (eq quant :all))
+                   (make-in-expr :arg left :items nil :query q :not-p t))
+                  (t
+                   (make-quantified-expr :op op :quantifier quant
+                                         :left left :query q))))))
            (t
             (make-binary-expr :op op :left left :right (parse-expr prec))))))
       ((eq class :or) (advance-tok)
@@ -922,7 +917,7 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
       ((eq class :not-ilike) (advance-tok) (expect-kw "ilike") (parse-like-tail left t nil t))
       ((eq class :glob) (advance-tok) (parse-like-tail left nil t))
       ((eq class :not-glob) (advance-tok) (expect-kw "glob") (parse-like-tail left t t))
-      ((eq class :cast-op) (advance-tok) (make-cast-expr :arg left :type (parse-type-name)))
+      ((eq class :cast-op) (advance-tok) (pg-make-cast-expr left (parse-type-name)))
       ((and (postgres-dialect-p)
             (or (eq class :pg-regex)
                 (eq class :pg-regex-ci)
@@ -1059,8 +1054,8 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
                (cond
                  ((null tag) (parse-ident-expr))
                  ((eq tag :null) (advance-tok) (make-lit-expr :value :null))
-                 ((eq tag :true) (advance-tok) (make-lit-expr :value 1))
-                 ((eq tag :false) (advance-tok) (make-lit-expr :value 0))
+                 ((eq tag :true) (advance-tok) (make-lit-expr :value 1 :bool-p t))
+                 ((eq tag :false) (advance-tok) (make-lit-expr :value 0 :bool-p t))
                  ((eq tag :not)
                   (advance-tok) (make-unary-expr :op :not :arg (parse-expr *not-prec*)))
                  ((eq tag :exists)
@@ -1584,7 +1579,7 @@ conflicts) and inline every named window reference in COLUMNS' expressions."
                     (setq *tpos* saved-pos))))
              (t
               (setq *tpos* saved-pos))))))))
-  (let ((distinct nil) (star nil) (args nil))
+  (let ((distinct nil) (star nil) (args nil) (order-by nil))
     (cond
       ((punct-p (peek) "*") (next-tok) (setq star t))
       ((punct-p (peek) ")") nil)
@@ -1592,12 +1587,17 @@ conflicts) and inline every named window reference in COLUMNS' expressions."
        (cond
          ((accept-kw "distinct") (setq distinct t))
          ((accept-kw "all") nil))
-       (setq args (parse-expr-list))))
+       (setq args (parse-expr-list))
+       (when (and (postgres-dialect-p) (accept-kw *kw-order*))
+         (expect-kw *kw-by*)
+         (unless (filter-applicable-p name args star)
+           (syntax-err "ORDER BY inside function call is not valid on ~A()" name))
+         (setq order-by (parse-order-list)))))
     (expect-punct ")")
     (let* ((filter (parse-filter-clause name args star))
            (over (parse-over-clause)))
       (make-func-expr :name name :args args :distinct distinct :star star
-                      :filter filter :over over))))
+                      :filter filter :over over :order-by order-by))))
 
 (defun parse-case ()
   (expect-kw "case")
@@ -1613,6 +1613,24 @@ conflicts) and inline every named window reference in COLUMNS' expressions."
     (when (null whens) (syntax-err "CASE requires at least one WHEN branch"))
     (make-case-expr :operand operand :whens (nreverse whens) :else else)))
 
+(defun pg-text-type-name-p (ty)
+  "True when TY denotes a PostgreSQL character/text type."
+  (let ((u (string-upcase (string-trim-ws ty))))
+    (and (member u '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER")
+                 :test #'string=)
+         t)))
+
+(defun pg-make-cast-expr (e ty)
+  "Build a cast-expr, preserving PG 'true'/'false' text for boolean literals."
+  (if (and (postgres-dialect-p)
+           (lit-expr-p e)
+           (lit-expr-bool-p e)
+           (pg-text-type-name-p ty))
+      (make-cast-expr
+       :arg (make-lit-expr :value (if (zerop (lit-expr-value e)) "false" "true"))
+       :type ty)
+      (make-cast-expr :arg e :type ty)))
+
 (defun parse-cast ()
   (expect-kw "cast")
   (expect-punct *p-lparen*)
@@ -1627,7 +1645,7 @@ conflicts) and inline every named window reference in COLUMNS' expressions."
                (or (string= raw-name "numeric")
                    (string= raw-name "decimal")))
           (make-binary-expr :op :add :left e :right (make-lit-expr :value 0))
-          (make-cast-expr :arg e :type ty)))))
+          (pg-make-cast-expr e ty)))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; SELECT
