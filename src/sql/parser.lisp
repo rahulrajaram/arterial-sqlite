@@ -1790,7 +1790,9 @@ token does not start a join.  KIND is :inner, :left, :right, :full or :cross."
              (loop while (and (> depth 0) (not (eof-p (peek)))) do
                (cond ((accept-punct *p-lparen*) (incf depth))
                      ((accept-punct *p-rparen*) (decf depth))
-                     (t (advance-tok))))))
+                     (t (advance-tok))))
+             (when (> depth 0)
+               (syntax-err "unterminated generate_series argument list"))))
          (let ((alias (parse-opt-alias)))
            ;; SQLite optional table-scan hint: NOT INDEXED
            (when (and (eq (svref *tkinds* *tpos*) :ident)
@@ -2699,6 +2701,41 @@ CREATE [TEMP] VIRTUAL."
 ;;;; Transactions
 ;;;; ---------------------------------------------------------------------------
 
+(defun parse-tx-isolation-level ()
+  "Parse a SQL transaction isolation level name into a lower-case string."
+  (cond
+    ((accept-kw "serializable") "serializable")
+    ((accept-kw "repeatable")
+     (expect-kw "read")
+     "repeatable read")
+    ((accept-kw "read")
+     (cond
+       ((accept-kw "committed") "read committed")
+       ((accept-kw "uncommitted") "read uncommitted")
+       (t (syntax-err "expected COMMITTED or UNCOMMITTED after READ"))))
+    (t (syntax-err "expected SERIALIZABLE, REPEATABLE READ, READ COMMITTED, or READ UNCOMMITTED"))))
+
+(defun parse-tx-modes ()
+  "Parse optional PostgreSQL transaction modes (ISOLATION LEVEL ..., READ ONLY/WRITE).
+Returns (values isolation read-only saw-any)."
+  (let ((isolation nil)
+        (read-only nil)
+        (saw-any nil))
+    (loop
+      (cond
+        ((accept-kw "isolation")
+         (expect-kw "level")
+         (setq isolation (parse-tx-isolation-level)
+               saw-any t))
+        ((accept-kw "read")
+         (cond
+           ((accept-kw "only") (setq read-only :read-only saw-any t))
+           ((accept-kw "write") (setq read-only :read-write saw-any t))
+           (t (syntax-err "expected ONLY or WRITE after READ"))))
+        (t (return)))
+      (accept-punct ","))
+    (values isolation read-only saw-any)))
+
 (defun parse-tx ()
   (cond
     ((accept-kw "begin")
@@ -2707,13 +2744,19 @@ CREATE [TEMP] VIRTUAL."
          ((accept-kw "deferred") (setq mode :deferred))
          ((accept-kw "immediate") (setq mode :immediate))
          ((accept-kw "exclusive") (setq mode :exclusive)))
-       (let ((saw-tx (accept-kw "transaction")))
+       (let ((saw-tx (or (accept-kw "transaction")
+                         (accept-kw "work"))))
          (when (and (null mode) saw-tx)
            (cond
              ((accept-kw "deferred") (setq mode :deferred))
              ((accept-kw "immediate") (setq mode :immediate))
              ((accept-kw "exclusive") (setq mode :exclusive)))))
-       (make-stmt-begin :mode (or mode :deferred))))
+       (multiple-value-bind (isolation read-only saw-modes) (parse-tx-modes)
+         (if saw-modes
+             (make-stmt-begin :mode (list :lock (or mode :deferred)
+                                          :isolation isolation
+                                          :read-only read-only))
+             (make-stmt-begin :mode (or mode :deferred))))))
     ((accept-kw "commit")
      (accept-kw "transaction")
      (make-stmt-commit))
@@ -2793,6 +2836,17 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
   ;; optional scope word: SET SESSION x = 1 / SET LOCAL x = 1
   (cond ((accept-kw "session") nil)
         ((accept-kw "local") nil))
+  (when (accept-kw "transaction")
+    (multiple-value-bind (isolation read-only saw-modes) (parse-tx-modes)
+      (unless saw-modes
+        (syntax-err "expected transaction mode after SET TRANSACTION"))
+      (when (and isolation read-only)
+        (syntax-err "combining ISOLATION LEVEL and READ ONLY/WRITE in one SET TRANSACTION is not supported"))
+      (return-from parse-set
+        (if isolation
+            (make-stmt-set :name "transaction_isolation" :value isolation)
+            (make-stmt-set :name "transaction_read_only"
+                           :value (if (eq read-only :read-only) "on" "off"))))))
   (let ((name (parse-setting-name)))
     (cond ((accept-punct "=") nil)
           ((accept-kw "to") nil)

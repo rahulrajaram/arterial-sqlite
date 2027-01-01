@@ -449,11 +449,18 @@ representation so that X == mantissa / 10^scale, or NIL when non-finite/unparsea
       (when (> digits 0)
         (values (if neg (- val) val) scale)))))
 
-(defun pg-exact-float-mod (fx fy)
-  "Compute exact decimal remainder of double-floats FX and FY (PG numeric mod).
+(defun pg-number-decimal-parts (x)
+  "Return (VALUES mantissa scale) for exact integer or finite double-float X."
+  (if (integerp x)
+      (values x 0)
+      (pg-float-decimal-parts x)))
+
+(defun pg-exact-float-mod (x y)
+  "Compute exact decimal remainder of numbers X and Y (PG numeric mod).
+Preserves full precision for integers > 2^53 mixed with double-floats.
 Falls back to CL REM if either operand is non-finite or unparseable."
-  (multiple-value-bind (mx sx) (pg-float-decimal-parts fx)
-    (multiple-value-bind (my sy) (pg-float-decimal-parts fy)
+  (multiple-value-bind (mx sx) (pg-number-decimal-parts x)
+    (multiple-value-bind (my sy) (pg-number-decimal-parts y)
       (if (and mx my (not (zerop my)))
           (let* ((max-scale (max sx sy))
                  (ix (* mx (expt 10 (- max-scale sx))))
@@ -462,7 +469,7 @@ Falls back to CL REM if either operand is non-finite or unparseable."
             (if (zerop r)
                 0.0d0
                 (float (/ r (expt 10 max-scale)) 1.0d0)))
-          (rem fx fy)))))
+          (rem (sql-to-float x) (sql-to-float y))))))
 
 (defun sql-arith (op a b)
   (if (or (sql-null-p a) (sql-null-p b))
@@ -503,11 +510,9 @@ Falls back to CL REM if either operand is non-finite or unparseable."
                        +sql-null+)
                    (sql-int64-or-real (rem x y)))
                (if (postgres-dialect-p)
-                   (let ((fx (sql-to-float x))
-                         (fy (sql-to-float y)))
-                     (if (= fy 0.0d0)
-                         (error 'sql-runtime-error :code "22012" :message "division by zero")
-                         (pg-exact-float-mod fx fy)))
+                   (if (if (floatp y) (= y 0.0d0) (zerop y))
+                       (error 'sql-runtime-error :code "22012" :message "division by zero")
+                       (pg-exact-float-mod x y))
                    (let ((ix (sql-to-integer x))
                          (iy (sql-to-integer y)))
                      (if (zerop iy)

@@ -467,6 +467,74 @@ NULL, BLOB and non-finite floats yield NIL."
 ;;;; Scalar functions
 ;;;; ---------------------------------------------------------------------------
 
+(defun chars-to-string (chars)
+  "Convert a list of characters to a simple string (Arterial-safe)."
+  (let* ((n (length chars))
+         (res (make-string n)))
+    (do ((l chars (cdr l))
+         (k 0 (1+ k)))
+        ((null l) res)
+      (setf (char res k) (car l)))))
+
+(defun pg-parse-array-elements (inner)
+  "Parse the inside of a PostgreSQL 1D array literal {...}.
+Returns a list where each item is either a string or +sql-null+.
+Handles double-quoted elements (with commas, \\\" and \\\\ escapes),
+unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
+  (let ((n (length inner))
+        (i 0)
+        (elements nil))
+    (when (= n 0)
+      (return-from pg-parse-array-elements nil))
+    (loop
+      (loop while (and (< i n) (sql-ws-p (char inner i))) do (incf i))
+      (cond
+        ((>= i n)
+         (push "" elements)
+         (return))
+        ((char= (char inner i) #\")
+         (incf i)
+         (let ((acc nil))
+           (loop while (< i n) do
+             (let ((ch (char inner i)))
+               (cond
+                 ((and (char= ch #\\) (< (1+ i) n))
+                  (push (char inner (1+ i)) acc)
+                  (incf i 2))
+                 ((char= ch #\")
+                  (incf i)
+                  (return))
+                 (t
+                  (push ch acc)
+                  (incf i)))))
+           (push (chars-to-string (nreverse acc)) elements))
+         (loop while (and (< i n) (not (char= (char inner i) #\,))) do (incf i))
+         (if (< i n)
+             (incf i)
+             (return)))
+        (t
+         (let ((acc nil)
+               (saw-escape nil))
+           (loop while (and (< i n) (not (char= (char inner i) #\,))) do
+             (let ((ch (char inner i)))
+               (cond
+                 ((and (char= ch #\\) (< (1+ i) n))
+                  (setq saw-escape t)
+                  (push (char inner (1+ i)) acc)
+                  (incf i 2))
+                 (t
+                  (push ch acc)
+                  (incf i)))))
+           (let ((raw (pg-trim-ws (chars-to-string (nreverse acc)))))
+             (push (if (and (not saw-escape) (string-equal raw "NULL"))
+                       +sql-null+
+                       raw)
+                   elements)))
+         (if (< i n)
+             (incf i)
+             (return)))))
+    (nreverse elements)))
+
 (defun scalar-func (name args)
   (setq name (string-downcase name))
   (cond
@@ -511,6 +579,19 @@ NULL, BLOB and non-finite floats yield NIL."
        (dolist (a (rest args) best)
          (let ((c (sql-value-compare a best)))
            (when (if ismin (< c 0) (> c 0)) (setq best a))))))
+    ((or (string= name "greatest") (string= name "least"))
+     (when (null args)
+       (error 'sql-runtime-error
+              :message (format nil "wrong number of arguments to ~A()" name)))
+     (let ((best +sql-null+)
+           (isleast (string= name "least")))
+       (dolist (a args best)
+         (unless (sql-null-p a)
+           (if (sql-null-p best)
+               (setq best a)
+               (let ((c (sql-value-compare a best)))
+                 (when (if isleast (< c 0) (> c 0))
+                   (setq best a))))))))
     ((string= name "round")
      (let ((v (first args)))
        (if (sql-null-p v)
@@ -570,23 +651,24 @@ NULL, BLOB and non-finite floats yield NIL."
        (if (or (null v) (sql-null-p v)) +sql-null+ 0)))
     ((string= name "array_to_string")
      (let ((v (first args))
-           (delim (if (second args) (sql-to-text (second args)) ""))
-           (null-str (if (and (third args) (not (sql-null-p (third args))))
-                         (sql-to-text (third args))
-                         nil)))
-       (if (or (null v) (sql-null-p v))
+           (delim-arg (second args))
+           (null-arg (third args)))
+       (if (or (null v) (sql-null-p v)
+               (null delim-arg) (sql-null-p delim-arg))
            +sql-null+
-           (let ((s (sql-to-text v)))
+           (let ((delim (sql-to-text delim-arg))
+                 (null-str (if (and null-arg (not (sql-null-p null-arg)))
+                               (sql-to-text null-arg)
+                               nil))
+                 (s (sql-to-text v)))
              (if (and (>= (length s) 2)
                       (char= (char s 0) #\{)
                       (char= (char s (1- (length s))) #\}))
                  (let* ((inner (subseq s 1 (1- (length s))))
-                        (parts (if (= (length inner) 0)
-                                   nil
-                                   (split-string-char inner #\,)))
+                        (parts (pg-parse-array-elements inner))
                         (out nil))
                    (dolist (p parts)
-                     (cond ((string= p "NULL")
+                     (cond ((sql-null-p p)
                             (when null-str (push null-str out)))
                            (t (push p out))))
                    (let ((vals (nreverse out))
