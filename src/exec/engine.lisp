@@ -1487,12 +1487,17 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
             (setf (asql-db-fts-tables db) (make-hash-table :test 'equal))))))
 
 (defun find-table-for-query (db name)
-  "Resolve NAME for SQL: a TEMP table shadows a main/attached table."
-  (let ((name (if (and (stringp name) (>= (length name) 5)
-                       (string-equal (subseq name 0 5) "temp."))
-                  (subseq name 5) name)))
-    (or (gethash name (db-temp-tables db))
-        (find-table db name))))
+  "Resolve NAME for SQL: a TEMP table shadows a main/attached table.
+An explicit temp./pg_temp. prefix resolves only from the session's TEMP catalog."
+  (when (stringp name)
+    (let ((len (length name)))
+      (cond
+        ((and (>= len 5) (string-equal (subseq name 0 5) "temp."))
+         (gethash (subseq name 5) (db-temp-tables db)))
+        ((and (>= len 8) (string-equal (subseq name 0 8) "pg_temp."))
+         (gethash (subseq name 8) (db-temp-tables db)))
+        (t (or (gethash name (db-temp-tables db))
+               (find-table db name)))))))
 
 (defun require-table-for-query (db name)
   (or (find-table-for-query db name)
@@ -1506,7 +1511,8 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
   "Return the view (main or temp) named NAME under SCHEMA, or NIL."
   (let ((s (and schema (string-downcase schema))))
     (cond
-      ((and s (string= s "temp")) (gethash name (db-temp-views db)))
+      ((and s (or (string= s "temp") (string= s "pg_temp")))
+       (gethash name (db-temp-views db)))
       ((and s (string= s "main")) (gethash name (db-main-views db)))
       ((and s (string/= s "public") (db-normal-schema-name schema)) nil)
       (t (or (gethash name (db-temp-views db))
@@ -1515,8 +1521,7 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
 (defun resolve-relation (db schema name)
   "Return (values KIND OBJECT) where KIND is :view, :table or NIL."
   (let* ((s (and schema (string-downcase schema)))
-         (temp-schema (and s (string= s "temp")))
-         (base (if temp-schema name name)))
+         (temp-schema (and s (or (string= s "temp") (string= s "pg_temp")))))
     (cond
       ((find-table-for-query db (if temp-schema (concatenate 'string "temp." name) name))
        (values :table (find-table-for-query db (if temp-schema (concatenate 'string "temp." name) name))))
