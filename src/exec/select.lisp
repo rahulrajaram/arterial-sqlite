@@ -182,11 +182,76 @@ Signals SQL-RUNTIME-ERROR when the counts disagree."
                                     (length nv))))
           nv))))
 
-(defun exec-cte-def (def db params env)
+(defun %cte-safe-pass-through-p (stmt cte-name)
+  "True when STMT is a plain single-table SELECT reading only CTE-NAME with no
+WHERE, GROUP BY, HAVING, DISTINCT, ORDER BY, window, join, aggregate, or
+subquery — so a parent LIMIT can soundly stop CTE fixpoint evaluation early."
+  (and (stmt-select-p stmt)
+       (null (stmt-select-distinct stmt))
+       (null (stmt-select-distinct-on stmt))
+       (null (stmt-select-where stmt))
+       (null (stmt-select-group-by stmt))
+       (null (stmt-select-having stmt))
+       (null (stmt-select-order-by stmt))
+       (null (stmt-select-windows stmt))
+       (let ((from (stmt-select-from stmt)))
+         (and (table-ref-p from)
+              (let ((schema (asql.sql::table-ref-schema from)))
+                (and (or (null schema) (string= schema ""))
+                     (string-equal (table-ref-name from) cte-name)))))
+       (every (lambda (item)
+                (and (select-item-p item)
+                     (let ((e (select-item-expr item)))
+                       (or (star-expr-p e)
+                           (col-ref-p e)
+                           (lit-expr-p e)))))
+              (stmt-select-columns stmt))))
+
+(defun %cte-eval-nonneg-int (expr db params outer-ectx)
+  "Evaluate a LIMIT/OFFSET expression when it is a literal integer (or simple
+parameter) returning a non-negative integer, else NIL."
+  (declare (ignore db outer-ectx))
+  (cond
+    ((null expr) 0)
+    ((and (lit-expr-p expr) (integerp (lit-expr-value expr)) (>= (lit-expr-value expr) 0))
+     (lit-expr-value expr))
+    ((and (param-expr-p expr) params)
+     (let ((idx (param-expr-index expr)))
+       (when (and idx (> idx 0) (<= idx (length params)))
+         (let ((v (aref params (1- idx))))
+           (when (and (integerp v) (>= v 0)) v)))))
+    (t nil)))
+
+(defun %cte-outer-row-limit (stmt cte-name db params outer-ectx)
+  "Return the exact max row count needed from CTE-NAME for STMT, or NIL if
+unbounded or unsafe to short-circuit."
+  (when (and (%cte-safe-pass-through-p stmt cte-name)
+             (stmt-select-limit stmt))
+    (let ((lim (%cte-eval-nonneg-int (stmt-select-limit stmt) db params outer-ectx))
+          (off (%cte-eval-nonneg-int (stmt-select-offset stmt) db params outer-ectx)))
+      (when (and lim off)
+        (+ lim off)))))
+
+(defun %cte-nested-with-limit (stmt limit db params outer-ectx)
+  "If STMT is a WITH whose body passes through its last CTE without filtering,
+return the tighter of LIMIT and STMT's own outer limit (if any)."
+  (when (and limit (stmt-with-p stmt))
+    (let* ((ctes (stmt-with-ctes stmt))
+           (last-cte (car (last ctes))))
+      (when (and last-cte
+                 (= (length ctes) 1)
+                 (%cte-safe-pass-through-p (stmt-with-query stmt) (cte-def-name last-cte)))
+        (let ((own (%cte-outer-row-limit (stmt-with-query stmt) (cte-def-name last-cte)
+                                         db params outer-ectx)))
+          (if own (min limit own) limit))))))
+
+(defun exec-cte-def (def db params env &optional row-limit)
   "Evaluate one CTE definition DEF.  A CTE of a WITH RECURSIVE clause whose
 body is an anchor UNION [ALL] recursive-term chain is evaluated as a fixpoint:
 the anchor arms run once into the working and result tables, then the recursive
-arm is re-evaluated against the current working table until it yields no rows.
+arm is re-evaluated against the current working table until it yields no rows
+(or ROW-LIMIT rows have been accumulated when supplied by a safe pass-through
+outer LIMIT).
 Returns (values COLUMN-NAMES ROWS)."
   (let* ((body (cte-def-query def))
          (name (cte-def-name def))
@@ -227,77 +292,115 @@ Returns (values COLUMN-NAMES ROWS)."
          ;; sees: install them before the recursive term ever runs
          (setq cols (cte-declared-columns def cols))
          ;; ---- fixpoint loop ------------------------------------------------
-         (let ((rec-op (car (last ops)))
-               (working (copy-list anchor))
-               (result (copy-list anchor))
-               (seen (make-hash-table :test 'equal))
-               (iter 0))
-           (when (eq rec-op :union)
-             (let ((dedup nil))
-               (dolist (r anchor)
-                 (let ((k (row-value-key r)))
-                   (unless (nth-value 1 (gethash k seen))
-                     (setf (gethash k seen) t)
-                     (push r dedup))))
-               (setq dedup (nreverse dedup)
-                     working (copy-list dedup)
-                     result dedup)))
-           (do ()
-               ((null working) (values cols result))
-             (incf iter)
-             (when (> iter *recursive-cte-max-iterations*)
-               (error 'sql-runtime-error :code "54001"
-                      :message (format nil "recursive query ~A exceeded the maximum of ~D iterations"
-                                       name *recursive-cte-max-iterations*)))
-             (let ((newrows nil))
-               ;; the CTE name is bound to the CURRENT working table before the
-               ;; recursive arm runs: it shadows any base table of the same name
-               ;; (and disables the index / fused pushdowns gated on CTE-LOOKUP)
-               (let ((*cte-env* (acons name (cons (vec-copy cols)
-                                                  (mapcar #'vec-copy working))
-                                       env)))
-                 (multiple-value-bind (rcols rrows) (exec-select last-arm db params nil)
-                   (unless (= (length rcols) (length cols))
-                     (error 'sql-runtime-error :code "42601"
-                            :message "SELECTs to the left and right of UNION do not have the same number of result columns"))
-                   (if (eq rec-op :union)
-                       (progn
-                         (dolist (r rrows)
-                           (let ((k (row-value-key r)))
-                             (unless (nth-value 1 (gethash k seen))
-                               (setf (gethash k seen) t)
-                               (push r newrows))))
-                         (setq newrows (nreverse newrows)))
-                       (setq newrows (copy-list rrows)))))
-               (when (> (+ (length result) (length newrows)) *recursive-cte-max-rows*)
+         (let* ((rec-op (car (last ops)))
+                (working (copy-list anchor))
+                (result-head nil)
+                (result-tail nil)
+                (result-len 0)
+                (seen (make-hash-table :test 'equal))
+                (iter 0))
+           (labels ((append-rows (rows)
+                      (dolist (r rows)
+                        (let ((cell (list r)))
+                          (if result-tail
+                              (setf (cdr result-tail) cell
+                                    result-tail cell)
+                              (setf result-head cell
+                                    result-tail cell))
+                          (incf result-len)))))
+             (if (eq rec-op :union)
+                 (let ((dedup nil))
+                   (dolist (r anchor)
+                     (let ((k (row-value-key r)))
+                       (unless (nth-value 1 (gethash k seen))
+                         (setf (gethash k seen) t)
+                         (push r dedup))))
+                   (setq dedup (nreverse dedup)
+                         working (copy-list dedup))
+                   (append-rows dedup))
+                 (append-rows anchor))
+             (do ()
+                 ((or (null working)
+                      (and row-limit (>= result-len row-limit)))
+                  (values cols (if row-limit
+                                   (subseq result-head 0 (min result-len row-limit))
+                                   result-head)))
+               (incf iter)
+               (when (> iter *recursive-cte-max-iterations*)
                  (error 'sql-runtime-error :code "54001"
-                        :message (format nil "recursive query ~A produced more than ~D rows"
-                                         name *recursive-cte-max-rows*)))
-               (setq result (append result newrows)
-                     working newrows)))))))))
+                        :message (format nil "recursive query ~A exceeded the maximum of ~D iterations"
+                                         name *recursive-cte-max-iterations*)))
+               (let ((newrows nil)
+                     (rem (and row-limit (max 0 (- row-limit result-len)))))
+                 ;; the CTE name is bound to the CURRENT working table before the
+                 ;; recursive arm runs: it shadows any base table of the same name
+                 ;; (and disables the index / fused pushdowns gated on CTE-LOOKUP)
+                 (let ((*cte-env* (acons name (cons (vec-copy cols)
+                                                    (mapcar #'vec-copy working))
+                                         env)))
+                   (multiple-value-bind (rcols rrows)
+                       (let ((sub-lim (and rem (stmt-with-p last-arm)
+                                           (%cte-nested-with-limit last-arm rem db params nil))))
+                         (if sub-lim
+                             (exec-with last-arm db params nil sub-lim)
+                             (exec-select last-arm db params nil)))
+                     (unless (= (length rcols) (length cols))
+                       (error 'sql-runtime-error :code "42601"
+                              :message "SELECTs to the left and right of UNION do not have the same number of result columns"))
+                     (if (eq rec-op :union)
+                         (progn
+                           (dolist (r rrows)
+                             (let ((k (row-value-key r)))
+                               (unless (nth-value 1 (gethash k seen))
+                                 (setf (gethash k seen) t)
+                                 (push r newrows))))
+                           (setq newrows (nreverse newrows)))
+                         (setq newrows (copy-list rrows)))))
+                 (when (and (null row-limit)
+                            (> (+ result-len (length newrows)) *recursive-cte-max-rows*))
+                   (error 'sql-runtime-error :code "54001"
+                          :message (format nil "recursive query ~A produced more than ~D rows"
+                                           name *recursive-cte-max-rows*)))
+                 (append-rows newrows)
+                 (setq working newrows))))))))))
 
-(defun exec-with (stmt db params outer-ectx)
+(defun exec-with (stmt db params outer-ectx &optional row-limit-override)
   "Execute a WITH query: materialise each CTE in order (so a later CTE sees the
 earlier ones), then run the main query with all of them in scope.  Nothing is
 written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
-  (let ((env *cte-env*))
-    (dolist (c (stmt-with-ctes stmt))
-      (let ((*cte-env* env))
-        (multiple-value-bind (cols rows) (exec-cte-def c db params env)
-          (let ((names (cte-def-columns c)))
-            (when names
-              (let ((nv (list-to-vec names)))
-                (unless (= (length nv) (length cols))
-                  (error 'sql-runtime-error :code "42601"
-                         :message (format nil "table ~A has ~D values for ~D columns"
-                                          (cte-def-name c) (length cols)
-                                          (length nv))))
-                (setq cols nv))))
-          (setq env (acons (cte-def-name c)
-                           (cons (vec-copy cols) (mapcar #'vec-copy rows))
-                           env)))))
+  (let* ((env *cte-env*)
+         (ctes (stmt-with-ctes stmt))
+         (query (stmt-with-query stmt))
+         (tail-ctes ctes))
+    (loop while tail-ctes do
+      (let* ((c (car tail-ctes))
+             (rest (cdr tail-ctes))
+             (cname (cte-def-name c))
+             (lim (and (cte-def-recursive c)
+                       (not (some (lambda (other) (stmt-references-name-p (cte-def-query other) cname))
+                                  rest))
+                       (or (and (null rest) row-limit-override
+                                (%cte-safe-pass-through-p query cname)
+                                (let ((own (%cte-outer-row-limit query cname db params outer-ectx)))
+                                  (if own (min row-limit-override own) row-limit-override)))
+                           (%cte-outer-row-limit query cname db params outer-ectx)))))
+        (let ((*cte-env* env))
+          (multiple-value-bind (cols rows) (exec-cte-def c db params env lim)
+            (let ((names (cte-def-columns c)))
+              (when names
+                (let ((nv (list-to-vec names)))
+                  (unless (= (length nv) (length cols))
+                    (error 'sql-runtime-error :code "42601"
+                           :message (format nil "table ~A has ~D values for ~D columns"
+                                            cname (length cols)
+                                            (length nv))))
+                  (setq cols nv))))
+            (setq env (acons cname
+                             (cons (vec-copy cols) (mapcar #'vec-copy rows))
+                             env))))
+        (setq tail-ctes rest)))
     (let ((*cte-env* env))
-      (exec-select (stmt-with-query stmt) db params outer-ectx))))
+      (exec-select query db params outer-ectx))))
 
 (defun %collect-expr-group-indices (expr groups)
   "Return the list of integer indices into GROUPS referenced by EXPR, or

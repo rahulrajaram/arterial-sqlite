@@ -310,7 +310,6 @@ class TestPgW25S85Parser(unittest.TestCase):
                 "ALTER TABLE t1 ADD FOREIGN KEY (a) REFERENCES t2",
                 "ALTER TABLE t1 ALTER COLUMN a TYPE bigint",
                 "CREATE TRIGGER tr1 AFTER DELETE ON t1 FOR EACH STATEMENT EXECUTE PROCEDURE f()",
-                "DELETE FROM t1 USING t2 WHERE t1.a = t2.a",
                 "SELECT * FROM jsonb_each('{\"a\":1}'::jsonb) q",
                 "CREATE INDEX jidx ON t1 USING gin (j)",
                 "SELECT (jsonb_each('{}'::jsonb)).key",
@@ -318,6 +317,10 @@ class TestPgW25S85Parser(unittest.TestCase):
             for sql in expect_0a000:
                 res = ac.simple_query(sql)
                 self.assertEqual(res["sqlstate"], "0A000", f"expected 0A000 for {sql!r}: got {res}")
+
+            # DELETE ... USING is now wired end-to-end to S84's executor (missing table -> 42P01).
+            res_du = ac.simple_query("DELETE FROM t1 USING t2 WHERE t1.a = t2.a")
+            self.assertEqual(res_du["sqlstate"], "42P01", res_du)
 
             expect_42601 = [
                 "SELECT a[1:2:3] FROM (VALUES ('{1,2,3}'::int[])) t(a)",

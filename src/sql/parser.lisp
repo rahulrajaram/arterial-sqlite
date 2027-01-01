@@ -666,8 +666,7 @@ out of the alias position).")
         ((and (string= name "double") (accept-kw "precision"))
          (setq name "double precision"))
         ((and (string= name "character") (accept-kw "varying"))
-         (setq name "character varying"))
-        (t (setq name (%parse-pg-tz-suffix name)))))
+         (setq name "character varying"))))
     ;; optional length/precision: VARCHAR(20), DECIMAL(10, 2)
     (when (accept-punct "(")
       (do ((more t))
@@ -3339,15 +3338,13 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
   (let ((table (parse-table-name "table name"))
         (alias nil) (where nil) (returning nil))
     (setq alias (parse-opt-alias))
-    (when (and (postgres-dialect-p) (accept-kw *kw-using*))
-      (parse-from-clause)
-      (when (accept-kw "where") (parse-expr))
-      (when (accept-kw "returning") (parse-returning-list))
-      (unsupported "DELETE ... USING is not supported"))
-    (when (accept-kw "where") (setq where (parse-expr)))
-    (when (accept-kw "returning") (setq returning (parse-returning-list)))
-    (make-stmt-delete :table table :alias alias :where where
-                      :returning returning)))
+    (let ((using nil))
+      (when (and (postgres-dialect-p) (accept-kw *kw-using*))
+        (setq using (parse-from-clause)))
+      (when (accept-kw "where") (setq where (parse-expr)))
+      (when (accept-kw "returning") (setq returning (parse-returning-list)))
+      (make-stmt-delete :table table :alias alias :where where
+                        :using using :returning returning))))
 
 (defun parse-values-rows ()
   "Parse the parenthesised row list of a VALUES clause: `(e, ...), (e, ...)'."
@@ -3844,11 +3841,10 @@ Returns (values EXPRESSION SOURCE-TEXT)."
       (declare (ignore query))
       (when (or (null text) (= (length text) 0))
         (syntax-err "CREATE VIEW requires a SELECT statement"))
-      ;; Integration note (S84): once ast.lisp adds (or-replace nil) to
-      ;; stmt-create-view, pass `:or-replace or-replace` here.
       (make-stmt-create-view :name name :query-text text
                              :temp temp :if-not-exists ine
-                             :columns columns))))
+                             :columns columns
+                             :or-replace or-replace))))
 
 (defun parse-create-trigger (temp start-idx)
   "Parse `TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER|INSTEAD OF]
@@ -4593,7 +4589,7 @@ exactly as it would be on its own."
     (t (syntax-err "expected an object name after ANALYZE"))))
 
 (defparameter *unsupported-statement-words*
-  '("truncate" "grant" "revoke" "merge" "call" "prepare"
+  '("grant" "revoke" "merge" "call" "prepare"
     "execute" "deallocate" "copy" "do" "listen" "notify"))
 
 (defparameter *statement-char-table*
@@ -4625,6 +4621,30 @@ exactly as it would be on its own."
     (dolist (w *unsupported-statement-words*)
       (push (cons w :unsupported) pairs))
     (%build-char-bucket-table pairs)))
+
+(defun parse-truncate ()
+  "Parse `TRUNCATE [TABLE] [ONLY] tbl [, ...] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]'."
+  (expect-kw "truncate")
+  (accept-kw "table")
+  (let ((tables nil)
+        (restart-id nil)
+        (cascade nil))
+    (loop
+      (accept-kw "only")
+      (push (parse-table-name) tables)
+      (unless (accept-punct *p-comma*) (return)))
+    (when (accept-kw "restart")
+      (expect-kw "identity")
+      (setq restart-id t))
+    (when (accept-kw "continue")
+      (expect-kw "identity")
+      (setq restart-id nil))
+    (cond
+      ((accept-kw "cascade") (setq cascade t))
+      ((accept-kw "restrict") (setq cascade nil)))
+    (make-stmt-truncate :tables (nreverse tables)
+                        :restart-identity restart-id
+                        :cascade cascade)))
 
 (defun parse-pg-table-query ()
   "Parse PostgreSQL `TABLE [ONLY] [schema.]name [*]' as `SELECT * FROM [schema.]name'."
@@ -4660,6 +4680,8 @@ exactly as it would be on its own."
        (syntax-err "expected a SQL statement"))
       ((and (postgres-dialect-p) (kw-at-p 0 "table"))
        (parse-pg-table-query))
+      ((and (postgres-dialect-p) (kw-at-p 0 "truncate"))
+       (parse-truncate))
       (t
        (let ((ke (svref *tkws* pos)))
          (if (null ke)
