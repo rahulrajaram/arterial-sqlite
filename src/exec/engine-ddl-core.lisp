@@ -302,22 +302,87 @@ collation (NOCASE / RTRIM / BINARY).  Returns :NULL if any key part is NULL."
         (unless temp (db-mark-schema-dirty db))
         (make-exec-result :command-p t :tag "CREATE TABLE")))))
 
+(defun %prepare-view-col-names (db view)
+  "Return the output column name list for VIEW, or NIL if preparation cannot resolve it."
+  (multiple-value-bind (cols err)
+      (handler-case (values (prepare-view-cols db view) nil)
+        (sql-runtime-error (e)
+          (if (member (asql-error-code e) '("42601" "42P17") :test #'string=)
+              (error e)
+              (values nil e)))
+        (error (e) (values nil e)))
+    (declare (ignore err))
+    (cond ((vectorp cols) (vec-to-list cols))
+          ((listp cols) cols)
+          (t nil))))
+
+(defun %validate-view-replace-columns (db name existing-view new-view)
+  "Enforce PostgreSQL CREATE OR REPLACE VIEW column-list rules:
+existing columns cannot be dropped, renamed, or reordered; new columns may
+only be appended at the end.  Signals SQLSTATE 42P16 on violation."
+  (let ((old-cols (or (%prepare-view-col-names db existing-view)
+                      (asql-view-columns existing-view)))
+        (new-cols (let ((cols (handler-case (prepare-view-cols db new-view)
+                                (sql-runtime-error (e)
+                                  (if (postgres-dialect-p)
+                                      (error e)
+                                      (if (member (asql-error-code e) '("42601" "42P17")
+                                                  :test #'string=)
+                                          (error e)
+                                          (asql-view-columns new-view))))
+                                (error (e)
+                                  (if (postgres-dialect-p)
+                                      (error e)
+                                      (asql-view-columns new-view))))))
+                    (cond ((vectorp cols) (vec-to-list cols))
+                          ((listp cols) cols)
+                          (t nil)))))
+    (declare (ignore name))
+    (when (and old-cols new-cols)
+      (when (< (length new-cols) (length old-cols))
+        (error 'sql-runtime-error :code "42P16"
+               :message "cannot drop columns from view"))
+      (loop for oc in old-cols
+            for nc in new-cols
+            unless (string= oc nc)
+              do (error 'sql-runtime-error :code "42P16"
+                        :message (format nil "cannot change name of view column \"~A\" to \"~A\""
+                                         oc nc))))))
+
 (defun exec-create-view (db stmt)
   (let* ((name (stmt-create-view-name stmt))
          (temp (stmt-create-view-temp stmt))
          (text (stmt-create-view-query-text stmt))
          (cols (asql.sql::stmt-create-view-columns stmt))
-         (existing (if temp
-                       (or (gethash name (db-temp-views db))
-                           (gethash name (db-temp-tables db)))
-                       (or (gethash name (db-main-views db))
-                           (gethash name (db-tables-for db name))))))
-    (when existing
-      (if (stmt-create-view-if-not-exists stmt)
+         (or-replace (asql.sql::stmt-create-view-or-replace stmt))
+         (if-not-exists (stmt-create-view-if-not-exists stmt))
+         (existing-view (if temp
+                            (gethash name (db-temp-views db))
+                            (gethash name (db-main-views db))))
+         (existing-table (if temp
+                             (gethash name (db-temp-tables db))
+                             (gethash name (db-tables-for db name)))))
+    (when (and if-not-exists or-replace)
+      (error 'sql-syntax-error
+             :message "CREATE OR REPLACE VIEW cannot specify IF NOT EXISTS"))
+    (cond
+      (existing-table
+       (if if-not-exists
+           (return-from exec-create-view
+             (make-exec-result :command-p t :tag "CREATE VIEW"))
+           (if or-replace
+               (error 'sql-runtime-error :code "42809"
+                      :message (format nil "\"~A\" is not a view" name))
+               (error 'sql-runtime-error :code "42P07"
+                      :message (format nil "table ~A already exists" name)))))
+      (existing-view
+       (cond
+         (if-not-exists
           (return-from exec-create-view
-            (make-exec-result :command-p t :tag "CREATE VIEW"))
+            (make-exec-result :command-p t :tag "CREATE VIEW")))
+         ((not or-replace)
           (error 'sql-runtime-error :code "42P07"
-                 :message (format nil "table ~A already exists" name))))
+                 :message (format nil "table ~A already exists" name))))))
     (handler-case
         (let ((qs (asql.sql:parse-sql-all text)))
           (unless (and qs (null (cdr qs)))
@@ -325,12 +390,69 @@ collation (NOCASE / RTRIM / BINARY).  Returns :NULL if any key part is NULL."
       (sql-syntax-error (e) (error e))
       (asql-error (e) (error e))
       (error (e) (error 'sql-syntax-error :message (format nil "~A" e))))
-    (setf (gethash name (if temp (db-temp-views db) (db-main-views db)))
-          (if cols
-              (make-asql-view :name name :query-text text :temp temp :columns cols)
-              (make-asql-view :name name :query-text text :temp temp)))
+    (let ((new-view (if cols
+                        (make-asql-view :name name :query-text text :temp temp :columns cols)
+                        (make-asql-view :name name :query-text text :temp temp))))
+      (when (and or-replace existing-view)
+        (%validate-view-replace-columns db name existing-view new-view))
+      (setf (gethash name (if temp (db-temp-views db) (db-main-views db)))
+            new-view))
     (unless temp (db-mark-schema-dirty db))
     (make-exec-result :command-p t :tag "CREATE VIEW")))
+
+(defun exec-truncate (db stmt)
+  "TRUNCATE [TABLE] tbl [, ...] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT]."
+  (let ((names (asql.sql::stmt-truncate-tables stmt))
+        (restart-id (asql.sql::stmt-truncate-restart-identity stmt))
+        (cascade (asql.sql::stmt-truncate-cascade stmt))
+        (targets nil)
+        (seen (make-hash-table :test 'eq))
+        (queue nil))
+    (dolist (raw names)
+      (let* ((tbl (require-table db raw))
+             (key (if (table-temp-p db tbl) raw (db-catalog-key db raw))))
+        (unless (gethash tbl seen)
+          (setf (gethash tbl seen) t)
+          (let ((entry (cons key tbl)))
+            (push entry targets)
+            (push entry queue)))))
+    (when (asql-db-foreign-keys db)
+      (loop while queue do
+        (let* ((entry (pop queue))
+               (tname (car entry))
+               (tbl (cdr entry)))
+          (dolist (spec (fk-child-specs-referencing db tname tbl))
+            (let ((child-tbl (first spec)))
+              (unless (gethash child-tbl seen)
+                (if cascade
+                    (let ((ckey (asql-table-name child-tbl)))
+                      (setf (gethash child-tbl seen) t)
+                      (let ((ce (cons ckey child-tbl)))
+                        (push ce targets)
+                        (push ce queue)))
+                    (error 'sql-runtime-error :code "0A000"
+                           :message (format nil "cannot truncate a table referenced in a foreign key constraint: ~A"
+                                            tname)))))))))
+    (let ((touched-perm nil))
+      (dolist (entry (nreverse targets))
+        (let* ((tname (car entry))
+               (tbl (cdr entry))
+               (is-temp (table-temp-p db tbl)))
+          (setf (asql-table-rows tbl) nil
+                (asql-table-max-rowid tbl) 0)
+          (when restart-id
+            (setf (asql-table-serial-seqs tbl) nil
+                  (asql-table-serial-seqs-retired tbl) nil
+                  (asql-table-serial-col-gens tbl) nil
+                  (asql-table-serial-gen-next tbl) 1)
+            (remhash tname (if is-temp (db-temp-autoinc db) (db-main-autoinc db))))
+          (clear-table-row-caches tbl)
+          (unless is-temp
+            (setq touched-perm t)
+            (db-mark-table-dirty db tname))))
+      (when touched-perm
+        (db-mark-dirty-structural db t)))
+    (make-exec-result :command-p t :tag "TRUNCATE TABLE")))
 
 (defun exec-drop-view (db stmt)
   (let* ((name (stmt-drop-view-name stmt))
@@ -1752,23 +1874,44 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-create-trigger-p stmt) (stmt-drop-trigger-p stmt)
       (stmt-create-virtual-table-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
-      (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)))
+      (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)
+      (asql.sql::stmt-truncate-p stmt)))
+
+(defun stmt-declares-temp-p (stmt)
+  "T when STMT intrinsically declares a session-local TEMP object (safe to skip
+during tx-replay-into-shared regardless of later shadowing)."
+  (or (and (stmt-create-table-p stmt) (stmt-create-table-temp stmt))
+      (and (stmt-create-table-as-p stmt) (stmt-create-table-as-temp stmt))
+      (and (stmt-create-view-p stmt) (stmt-create-view-temp stmt))
+      (and (stmt-create-trigger-p stmt) (stmt-create-trigger-temp stmt))
+      (and (stmt-create-virtual-table-p stmt) (stmt-create-virtual-table-temp stmt))))
+
+(defun %stmt-target-temp-p (db name)
+  (let ((tbl (and name (find-table-for-query db name))))
+    (and tbl (table-temp-p db tbl) t)))
 
 (defun stmt-touches-temp-p (db stmt)
   (cond
-    ((and (stmt-create-table-p stmt) (stmt-create-table-temp stmt)) t)
-    ((and (stmt-create-view-p stmt) (stmt-create-view-temp stmt)) t)
-    ((stmt-insert-p stmt) (and (find-table-for-query db (stmt-insert-table stmt))
-                               (table-temp-p db (find-table-for-query db (stmt-insert-table stmt)))))
-    ((stmt-update-p stmt) (and (find-table-for-query db (stmt-update-table stmt))
-                               (table-temp-p db (find-table-for-query db (stmt-update-table stmt)))))
-    ((stmt-delete-p stmt) (and (find-table-for-query db (stmt-delete-table stmt))
-                               (table-temp-p db (find-table-for-query db (stmt-delete-table stmt)))))
+    ((stmt-declares-temp-p stmt) t)
+    ((stmt-insert-p stmt) (%stmt-target-temp-p db (stmt-insert-table stmt)))
+    ((stmt-update-p stmt) (%stmt-target-temp-p db (stmt-update-table stmt)))
+    ((stmt-delete-p stmt) (%stmt-target-temp-p db (stmt-delete-table stmt)))
+    ((stmt-alter-add-p stmt) (%stmt-target-temp-p db (stmt-alter-add-table stmt)))
+    ((stmt-alter-drop-column-p stmt) (%stmt-target-temp-p db (stmt-alter-drop-column-table stmt)))
+    ((stmt-alter-rename-column-p stmt) (%stmt-target-temp-p db (stmt-alter-rename-column-table stmt)))
+    ((stmt-alter-rename-table-p stmt) (%stmt-target-temp-p db (stmt-alter-rename-table-table stmt)))
+    ((stmt-create-index-p stmt) (%stmt-target-temp-p db (stmt-create-index-table stmt)))
+    ((stmt-drop-index-p stmt) (and (gethash (stmt-drop-index-name stmt) (db-temp-indexes db)) t))
     ((stmt-drop-table-p stmt) (and (gethash (stmt-drop-table-name stmt) (db-temp-tables db)) t))
     ((stmt-drop-view-p stmt) (and (gethash (stmt-drop-view-name stmt) (db-temp-views db)) t))
-    ((stmt-create-trigger-p stmt) (and (stmt-create-trigger-temp stmt) t))
+    ((stmt-create-trigger-p stmt)
+     (or (and (stmt-create-trigger-temp stmt) t)
+         (%stmt-target-temp-p db (stmt-create-trigger-table stmt))))
     ((stmt-drop-trigger-p stmt)
      (and (nth-value 1 (gethash (stmt-drop-trigger-name stmt) (db-temp-triggers db))) t))
+    ((asql.sql::stmt-truncate-p stmt)
+     (let ((tbls (asql.sql::stmt-truncate-tables stmt)))
+       (and tbls (every (lambda (tn) (%stmt-target-temp-p db tn)) tbls))))
     (t nil)))
 
 (defun tx-log-record (db stmt params)
@@ -1986,6 +2129,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
                      ((stmt-alter-rename-column-p stmt)
                       (unwind-protect (exec-alter-rename-column db stmt) (%invalidate-index-flags-cache)))
                      ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
+                     ((asql.sql::stmt-truncate-p stmt) (exec-truncate db stmt))
                      ((stmt-create-index-p stmt) (exec-create-index db stmt))
                      ((stmt-drop-index-p stmt)
                       (unwind-protect (exec-drop-index db stmt) (%invalidate-index-flags-cache)))
@@ -2647,6 +2791,50 @@ return (values INNER-QUERY COL-ALIASES T); otherwise (values Q NIL NIL)."
 
 (defun prepare-star-names (groups tbl)
   (funcall *orig-prepare-star-names* (%strip-rowid-groups groups) tbl))
+
+(defvar *orig-exec-alter-rename-table* (symbol-function 'exec-alter-rename-table))
+
+(defun exec-alter-rename-table (db stmt)
+  "Handle ALTER TABLE tbl RENAME TO new-name on TEMP tables without leaking
+them into the permanent catalog hash; delegate permanent tables to ddl.lisp."
+  (let* ((old (stmt-alter-rename-table-table stmt))
+         (new (stmt-alter-rename-table-new-name stmt))
+         (tbl (find-table-for-query db old)))
+    (if (and tbl (table-temp-p db tbl))
+        (progn
+          (when (or (gethash new (db-temp-tables db))
+                    (nth-value 1 (gethash new (db-temp-indexes db))))
+            (error 'sql-runtime-error :code "42P07"
+                   :message (format nil "there is already another table or index with this name: ~A"
+                                    new)))
+          (remhash old (db-temp-tables db))
+          (setf (asql-table-name tbl) new)
+          (setf (gethash new (db-temp-tables db)) tbl)
+          (let ((inames nil)
+                (ti (db-temp-indexes db)))
+            (maphash (lambda (k v)
+                       (when (string= (asql-index-table v) old) (push k inames)))
+                     ti)
+            (dolist (k inames)
+              (let ((ix (gethash k ti)))
+                (setf (gethash k ti)
+                      (make-asql-index :name (asql-index-name ix)
+                                       :table new
+                                       :columns (asql-index-columns ix)
+                                       :unique (asql-index-unique ix)
+                                       :predicate (let ((p (asql-index-predicate ix)))
+                                                    (and p (rename-table-in-expr p old new)))
+                                       :predicate-text (asql-index-predicate-text ix)
+                                       :entries (asql-index-entries ix)
+                                       :seq (asql-index-seq ix)
+                                       :key-exprs (let ((ks (asql-index-key-exprs ix)))
+                                                    (and ks
+                                                         (mapcar (lambda (e)
+                                                                   (rename-table-in-expr e old new))
+                                                                 ks)))
+                                       :key-texts (asql-index-key-texts ix))))))
+          (make-exec-result :command-p t :tag "ALTER TABLE"))
+        (funcall *orig-exec-alter-rename-table* db stmt))))
 
 (defun prepare-query (stmt db env frames)
   (let* ((use-rowid (%stmt-uses-implicit-rowid-p stmt))
