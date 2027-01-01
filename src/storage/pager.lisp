@@ -1,4 +1,9 @@
 (in-package #:asql.storage)
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(pager-read-page-copy
+            pager-set-snapshot-frames
+            pager-read-snapshot-page)))
 ;;; 4 KiB page file & buffer pool (M2)
 ;;;
 ;;; Page 0 is the meta header:
@@ -230,6 +235,7 @@
   (meta-dirty nil)
   staging                               ; NIL = write-through; hash = current-tx WAL staging
   committed-staging                     ; hash = committed-but-uncheckpointed WAL images
+  (snapshot-frames nil)                 ; optional hash: page-id -> pinned 4 KiB snapshot image
   (disk-n-pages 0)                      ; high-water mark of pages known to exist on disk
   cmp-buf                               ; reusable 4 KiB scratch buffer for disk comparisons
   (dirty-since-commit-pid nil)          ; NIL, single integer pid, or :MANY
@@ -781,6 +787,43 @@ high-water mark (PG-DISK-N-PAGES)."
     (%copy-octets copy 0 (bframe-data f) 0 +page-size+)
     (pager-unpin-frame p f)
     copy))
+
+(defun pager-read-page-copy (p pid)
+  "Return an isolated 4 KiB copy of page PID's bytes.
+Never exposes a live mutable BFRAME-DATA buffer that a writer could mutate mid-read."
+  (let* ((f (pager-pin-frame p pid))
+         (copy (make-octet-vec +page-size+)))
+    (unwind-protect
+         (%copy-octets copy 0 (bframe-data f) 0 +page-size+)
+      (pager-unpin-frame p f))
+    copy))
+
+(defun pager-set-snapshot-frames (p frames)
+  "Install (or clear with NIL) a hash-table mapping page-id -> pinned 4 KiB image.
+While set, PAGER-READ-SNAPSHOT-PAGE reads pinned images without seeing uncommitted
+PG-STAGING writes."
+  (setf (pg-snapshot-frames p) frames)
+  p)
+
+(defun pager-read-snapshot-page (p pid)
+  "Read an isolated 4 KiB copy of page PID for a snapshot reader.
+Consults PG-SNAPSHOT-FRAMES first, then PG-COMMITTED-STAGING, then the data file,
+intentionally bypassing uncommitted PG-STAGING writes."
+  (let* ((snap (pg-snapshot-frames p))
+         (img (or (and snap (gethash pid snap))
+                  (and (pg-committed-staging p) (gethash pid (pg-committed-staging p))))))
+    (cond
+      (img
+       (let ((copy (make-octet-vec +page-size+)))
+         (%copy-octets copy 0 img 0 (min (length img) +page-size+))
+         copy))
+      (t
+       (let ((copy (make-octet-vec +page-size+)))
+         (when (pg-file p)
+           (let ((n (os-pread (pg-file p) copy (* pid +page-size+) +page-size+)))
+             (when (< n +page-size+)
+               (fill copy 0 :start (max 0 n) :end +page-size+))))
+         copy)))))
 
 (defun pager-write-page (p pid data)
   "Copy DATA into page PID and mark it dirty."

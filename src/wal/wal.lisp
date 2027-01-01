@@ -1,4 +1,10 @@
 (in-package #:asql.wal)
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(wal-max-txid
+            wal-acquire-read-mark
+            wal-release-read-mark
+            wal-min-read-mark)))
 ;;; CRC32-protected Write-Ahead Log (M3) -- see SPEC.md section 3.
 ;;;
 ;;; A separate <db>.wal file holds a sequence of self-describing frames.  Every
@@ -478,7 +484,41 @@ region is blanked instead of removed and reads as the end of the log."
   (size 0)                              ; physical length of the log file
   (unsynced 0)                          ; octets appended since the last fsync
   (sync-mode 2)                         ; 2 = FULL (default), 1 = NORMAL (skip per-commit fdatasync)
+  (max-txid 0)                          ; highest txid observed via append/scan/recover
+  (read-marks nil)                      ; active reader pins as ((lsn . :read-mark) ...)
   records)                              ; frames found by the open-time scan
+
+(defun %wal-record-txid (w tx-id)
+  "Advance W's high-water txid mark when TX-ID is higher."
+  (when (and w (integerp tx-id) (> tx-id (wal-max-txid w)))
+    (setf (wal-max-txid w) tx-id))
+  tx-id)
+
+(defun wal-acquire-read-mark (w lsn)
+  "Register an active snapshot reader pinning LSN in W and return its mark token.
+While any read-mark is held, WAL-CHECKPOINT defers WAL-RESET/truncation."
+  (when w
+    (let ((mark (cons lsn :read-mark)))
+      (push mark (wal-read-marks w))
+      mark)))
+
+(defun wal-release-read-mark (w mark)
+  "Release a read-mark token previously returned by WAL-ACQUIRE-READ-MARK.
+Returns T when the mark was active and removed, NIL otherwise."
+  (when (and w mark)
+    (let ((found (member mark (wal-read-marks w) :test #'eq)))
+      (when found
+        (setf (wal-read-marks w) (delete mark (wal-read-marks w) :test #'eq))
+        t))))
+
+(defun wal-min-read-mark (w)
+  "Return the minimum LSN pinned by active read-marks on W, or NIL if none."
+  (let ((marks (and w (wal-read-marks w))))
+    (when marks
+      (let ((min-lsn (caar marks)))
+        (dolist (m (cdr marks) min-lsn)
+          (when (< (car m) min-lsn)
+            (setq min-lsn (car m))))))))
 
 (defun wal-magic-ok-p (buf off)
   (and (= (aref buf off) (char-code #\A))
@@ -576,11 +616,12 @@ EOF is left out.  Signals WAL-CORRUPT-ERROR when a complete frame is damaged."
                    (not (all-zero-p bytes valid-end (length bytes))))
           (wal-zero-region (wal-file w) valid-end (length bytes))
           (ignore-errors (wal-fsync-file (wal-file w))))
-        ;; continue after the highest LSN already present
+        ;; continue after the highest LSN already present and track max txid
         (let ((hi 0))
           (dolist (r recs)
             (when (>= (walrec-lsn r) hi)
-              (setq hi (1+ (walrec-lsn r)))))
+              (setq hi (1+ (walrec-lsn r))))
+            (%wal-record-txid w (walrec-txid r)))
           (setf (wal-lsn w) hi))))
     w))
 
@@ -649,6 +690,7 @@ falling back to zeroing when shrinking is unavailable."
       (incf (wal-pos w) total)
       (setf (wal-size w) (max (wal-size w) (wal-pos w)))
       (incf (wal-unsynced w) total)
+      (%wal-record-txid w tx-id)
       (setf (wal-lsn w) (1+ lsn))
       lsn)))
 
@@ -745,6 +787,9 @@ calling WAL-APPEND for each record."
                         (when (> need-end (wal-size w))
                           (setf (wal-size w) need-end))
                         (incf (wal-unsynced w) total-bytes)
+                        (%wal-record-txid w (cadr s0))
+                        (%wal-record-txid w (cadr s1))
+                        (%wal-record-txid w (cadr s2))
                         (let ((new-lsn (+ lsn 3)))
                           (setf (wal-lsn w) new-lsn)
                           (return-from wal-append-batch new-lsn))))))))))))
@@ -813,7 +858,8 @@ calling WAL-APPEND for each record."
                        (arterial:make-foreign-pointer (+ base off +wal-header-size+ plen))
                        crcb 0 +wal-crc-size+))
                     (incf off (+ +wal-header-size+ plen +wal-crc-size+))))
-              (incf lsn)))
+              (incf lsn)
+              (%wal-record-txid w tx-id)))
           (when (> need-end (wal-size w))
             (%wal-ensure-prealloc w need-end))
           (%wal-pwrite-foreign-all (asql.storage::os-file-fd f) ptr pos total-bytes)
@@ -840,7 +886,8 @@ calling WAL-APPEND for each record."
                 (setq c (%wal-copy-and-crc32 c buf (+ off +wal-header-size+) payload 0 plen)))
               (u32le-set buf crc-off (logand (logxor c #xffffffff) #xffffffff)))
             (incf off (+ +wal-header-size+ plen +wal-crc-size+))
-            (incf lsn)))
+            (incf lsn)
+            (%wal-record-txid w tx-id)))
         (wal-write-file f buf (wal-pos w) total-bytes)
         (incf (wal-pos w) total-bytes)
         (setf (wal-size w) (max (wal-size w) (wal-pos w)))
@@ -884,7 +931,8 @@ it before writing any page into the data file."
                           *wal-retire-bytes-override*
                           *wal-retire-bytes*)))
           (when (and (integerp retire) (>= retire 0)
-                     (> (wal-pos w) retire))
+                     (> (wal-pos w) retire)
+                     (null (wal-min-read-mark w)))
             (wal-reset w)))))
     (asql.storage::pager-clear-all-pending pager))
   (values))
@@ -904,6 +952,9 @@ completed CHECKPOINT record (earlier frames are already durable)."
 records of committed transactions in LSN order, then undo PAGE_BEFORE images of
 uncommitted transactions in reverse LSN order.  Returns the number of
 committed transactions replayed."
+  (when w
+    (dolist (r (wal-records w))
+      (%wal-record-txid w (walrec-txid r))))
   (let* ((recs (wal-records-after-checkpoint (and w (wal-records w))))
          (committed (make-hash-table :test 'eql))
          (images (make-hash-table :test 'eql))
