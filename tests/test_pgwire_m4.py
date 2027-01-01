@@ -40,14 +40,30 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 class PgConn:
-    def __init__(self, host: str, port: int, user: str = "postgres", db: str = "arterial", timeout: float = 10.0):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        user: str = "postgres",
+        db: str = "arterial",
+        timeout: float = 10.0,
+        application_name: str = None,
+        options: str = None,
+        send_gssenc: bool = False,
+    ):
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.settimeout(timeout)
         self.params = {}
         self.tx_status = None
-        self._startup(user, db)
+        self._startup(user, db, application_name=application_name, options=options, send_gssenc=send_gssenc)
 
-    def _startup(self, user: str, db: str):
+    def _startup(self, user: str, db: str, application_name: str = None, options: str = None, send_gssenc: bool = False):
+        if send_gssenc:
+            # Test GSSENCRequest (80877104 = 0x04d21630) -> 'N'
+            self.sock.sendall(struct.pack("!II", 8, 80877104))
+            gss_reply = _recv_exact(self.sock, 1)
+            assert gss_reply == b"N", f"expected GSSENC deny 'N', got {gss_reply!r}"
+
         # Test SSLRequest -> 'N'
         self.sock.sendall(struct.pack("!II", 8, 80877103))
         ssl_reply = _recv_exact(self.sock, 1)
@@ -55,7 +71,12 @@ class PgConn:
 
         # Send StartupMessage v3.0 (196608)
         body = bytearray(struct.pack("!I", 196608))
-        for k, v in (("user", user), ("database", db)):
+        pairs = [("user", user), ("database", db)]
+        if application_name is not None:
+            pairs.append(("application_name", application_name))
+        if options is not None:
+            pairs.append(("options", options))
+        for k, v in pairs:
             body.extend(k.encode("utf-8") + b"\x00" + v.encode("utf-8") + b"\x00")
         body.append(0)
         msg = struct.pack("!I", len(body) + 4) + bytes(body)
@@ -345,6 +366,94 @@ def run_tests(repo: str, tmpdir: str):
         fd_after = _count_fds(proc.pid)
         assert fd_after <= fd_before + 2, f"FD leak detected: before={fd_before}, after={fd_after}"
         print(f"  [PASS] fd_leak_check (before={fd_before}, after={fd_after})")
+
+        # 6b. Wave 1 wire compliance checks:
+        #     - GSSENCRequest -> 'N' + startup succeeds
+        #     - ParameterStatus set (server_encoding, TimeZone, is_superuser, application_name, ...)
+        #     - Execute max_rows pagination with PortalSuspended ('s')
+        #     - Explicit text OID 25 param preserves leading zeros ("00123")
+        #     - Error inside BEGIN sets ReadyForQuery 'E' until ROLLBACK restores 'I'
+        c = PgConn(
+            "127.0.0.1",
+            port,
+            user="appuser",
+            db="arterial",
+            application_name="s2-test-app",
+            options="-c search_path=public",
+            send_gssenc=True,
+        )
+        try:
+            for key in (
+                "server_version",
+                "server_encoding",
+                "client_encoding",
+                "DateStyle",
+                "TimeZone",
+                "integer_datetimes",
+                "standard_conforming_strings",
+                "is_superuser",
+                "session_authorization",
+                "intervalstyle",
+                "default_transaction_read_only",
+                "application_name",
+            ):
+                assert key in c.params, f"missing ParameterStatus {key!r}: {c.params}"
+            assert c.params["server_encoding"] == "UTF8", c.params
+            assert c.params["TimeZone"] == "UTC", c.params
+            assert c.params["is_superuser"] == "on", c.params
+            assert c.params["application_name"] == "s2-test-app", c.params
+            assert c.params["session_authorization"] == "appuser", c.params
+
+            # Execute max_rows=2 pagination across 5 rows (3 executes)
+            parse_p = b"page_stmt\x00SELECT id FROM big WHERE id <= 5 ORDER BY id ASC\x00" + struct.pack("!H", 0)
+            bind_p = b"page_portal\x00page_stmt\x00" + struct.pack("!HHH", 0, 0, 0)
+            c.send_msg(b"P", parse_p)
+            c.send_msg(b"B", bind_p)
+            c.send_msg(b"S", b"")
+            msgs = c._read_until_ready()
+            assert _parse_rows(msgs)[3] is None, msgs
+
+            collected = []
+            end_tags = []
+            for _ in range(3):
+                c.send_msg(b"E", b"page_portal\x00" + struct.pack("!I", 2))
+                c.send_msg(b"S", b"")
+                msgs = c._read_until_ready()
+                _, batch, _, err = _parse_rows(msgs)
+                assert err is None, msgs
+                collected.extend(batch)
+                tags_seen = [t for t, _ in msgs]
+                if b"s" in tags_seen:
+                    end_tags.append(b"s")
+                elif b"C" in tags_seen:
+                    end_tags.append(b"C")
+                else:
+                    raise AssertionError(f"expected PortalSuspended or CommandComplete, got {tags_seen}")
+            assert end_tags == [b"s", b"s", b"C"], end_tags
+            assert collected == [["1"], ["2"], ["3"], ["4"], ["5"]], collected
+
+            # Explicit text OID 25 preserves "00123" without integer coercion
+            parse_txt = b"txt_stmt\x00SELECT $1\x00" + struct.pack("!HI", 1, 25)
+            val = b"00123"
+            bind_txt = b"\x00txt_stmt\x00" + struct.pack("!HH", 0, 1) + struct.pack("!i", len(val)) + val + struct.pack("!H", 0)
+            c.send_msg(b"P", parse_txt)
+            c.send_msg(b"B", bind_txt)
+            c.send_msg(b"E", b"\x00" + struct.pack("!I", 0))
+            c.send_msg(b"S", b"")
+            msgs = c._read_until_ready()
+            _, rows, _, err = _parse_rows(msgs)
+            assert err is None and rows == [["00123"]], (rows, err)
+
+            # Error inside BEGIN sets ReadyForQuery 'E' until ROLLBACK restores 'I'
+            _, _, _, err = _parse_rows(c.simple_query("BEGIN"))
+            assert err is None and c.tx_status == "T", c.tx_status
+            _, _, _, err = _parse_rows(c.simple_query("SELECT * FROM does_not_exist_tx"))
+            assert err is not None and c.tx_status == "E", f"expected tx status 'E', got {c.tx_status!r}"
+            _, _, _, err = _parse_rows(c.simple_query("ROLLBACK"))
+            assert err is None and c.tx_status == "I", f"expected tx status 'I', got {c.tx_status!r}"
+        finally:
+            c.close()
+        print("  [PASS] wave1_pgwire_compliance")
 
         # 7. Optional real psql / psycopg checks.
         psql = shutil.which("psql")

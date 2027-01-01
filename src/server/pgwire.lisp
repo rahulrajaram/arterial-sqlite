@@ -14,8 +14,10 @@
 ;;;; ---------------------------------------------------------------------------
 
 (defparameter +pg-protocol-v3+ #x00030000)      ; 196608 = 3.0
-(defparameter +pg-ssl-request+ #x04d2162f)       ; 80877103
-(defparameter +pg-max-frame+ (* 16 1024 1024))   ; 16 MiB hard cap
+(defparameter +pg-cancel-request+ #x04d2162e)   ; 80877102
+(defparameter +pg-ssl-request+ #x04d2162f)      ; 80877103
+(defparameter +pg-gssenc-request+ #x04d21630)   ; 80877104
+(defparameter +pg-max-frame+ (* 16 1024 1024))  ; 16 MiB hard cap
 
 ;; Message type bytes (ASCII codes, listed as literals for portability).
 (defparameter +tag-parse+ 80)        ; 'P'
@@ -42,8 +44,16 @@
 (defparameter +r-close-complete+ 51)         ; '3'
 (defparameter +r-parameter-description+ 116) ; 't'
 (defparameter +r-no-data+ 110)               ; 'n'
+(defparameter +r-portal-suspended+ 115)      ; 's'
 
+(defparameter +oid-bool+ 16)
+(defparameter +oid-bytea+ 17)
+(defparameter +oid-int8+ 20)
+(defparameter +oid-int2+ 21)
+(defparameter +oid-int4+ 23)
 (defparameter +oid-text+ 25)
+(defparameter +oid-float4+ 700)
+(defparameter +oid-float8+ 701)
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Session state
@@ -52,13 +62,17 @@
 (defstruct pg-stmt
   name
   sql
-  (param-count 0))
+  (param-count 0)
+  (param-oids nil))
 
 (defstruct pg-portal
   name
   stmt
   (params #())
+  (result-formats nil)
+  (col-oids nil)
   (result nil)
+  (row-offset 0)
   (executed-p nil)
   (described-p nil))
 
@@ -75,14 +89,32 @@
   (closed-p nil)
   (statements nil)
   (portals nil)
+  ;; startup parameters
+  (user "postgres")
+  (database "arterial")
+  (application-name "")
+  (options "")
   ;; extended-protocol error recovery: ignore everything until Sync
   (ignore-until-sync nil)
   ;; transaction error state (ReadyForQuery 'E')
   (failed-tx nil)
+  (cancel-requested nil)
   (pid 0)
   (secret 0))
 
 (defvar *pg-session-counter* 0)
+(defvar *pg-session-registry* (make-hash-table :test 'equal))
+
+(defun pg-register-session (sess)
+  (setf (gethash (cons (pg-session-pid sess) (pg-session-secret sess))
+                 *pg-session-registry*)
+        sess)
+  sess)
+
+(defun pg-unregister-session (sess)
+  (remhash (cons (pg-session-pid sess) (pg-session-secret sess))
+           *pg-session-registry*)
+  (values))
 
 (defun make-pg-session (db)
   "Create a fresh pgwire session bound to the embedded DB handle DB."
@@ -251,6 +283,128 @@
 ;;;; Result rendering
 ;;;; ---------------------------------------------------------------------------
 
+(defun pg-i16be-ref (buf off)
+  (let ((u (u16be-ref buf off)))
+    (if (>= u #x8000) (- u #x10000) u)))
+
+(defun pg-i32be-ref (buf off)
+  (let ((u (u32be-ref buf off)))
+    (if (>= u #x80000000) (- u #x100000000) u)))
+
+(defun pg-u64be-ref (buf off)
+  (let ((hi (u32be-ref buf off))
+        (lo (u32be-ref buf (+ off 4))))
+    (if (zerop hi)
+        lo
+        (+ lo (* hi 4294967296)))))
+
+(defun pg-i64be-ref (buf off)
+  (let ((hi (u32be-ref buf off))
+        (lo (u32be-ref buf (+ off 4))))
+    (cond ((zerop hi) lo)
+          ((< hi #x80000000) (+ lo (* hi 4294967296)))
+          (t (+ lo (* (- hi 4294967296) 4294967296))))))
+
+(defun pg-u32-bits-to-double (bits)
+  "Convert IEEE-754 binary32 bit pattern BITS to a CL double-float."
+  (let* ((u (logand bits #xffffffff))
+         (sign (ash u -31))
+         (exp (logand (ash u -23) #xff))
+         (frac (logand u #x7fffff)))
+    (cond
+      ((and (zerop exp) (zerop frac))
+       (u64-bits-to-double (ash sign 63)))
+      ((zerop exp)
+       (let ((f frac)
+             (e -126))
+         (loop while (zerop (logand f #x800000))
+               do (setq f (ash f 1))
+                  (decf e))
+         (let ((dexp (+ e 1023))
+               (dfrac (ash (logand f #x7fffff) 29)))
+           (u64-bits-to-double (logior (ash sign 63) (ash dexp 52) dfrac)))))
+      ((= exp #xff)
+       (if (zerop frac)
+           (u64-bits-to-double (logior (ash sign 63) (ash #x7ff 52)))
+           (u64-bits-to-double (logior (ash sign 63) (ash #x7ff 52) (ash frac 29)))))
+      (t
+       (let ((dexp (+ exp 896))
+             (dfrac (ash frac 29)))
+         (u64-bits-to-double (logior (ash sign 63) (ash dexp 52) dfrac)))))))
+
+(defun pg-double-to-u32-bits (x)
+  "Convert CL float/number X to an IEEE-754 binary32 bit pattern."
+  (let* ((dbits (double-to-u64-bits (float x 1.0d0)))
+         (sign (logand (ash dbits -63) 1))
+         (dexp (logand (ash dbits -52) #x7ff))
+         (dfrac (logand dbits #xfffffffffffff)))
+    (cond
+      ((and (zerop dexp) (zerop dfrac))
+       (ash sign 31))
+      ((= dexp #x7ff)
+       (if (zerop dfrac)
+           (logior (ash sign 31) (ash #xff 23))
+           (logior (ash sign 31) (ash #xff 23) (logior (ash dfrac -29) 1))))
+      (t
+       (let ((sexp (- dexp 896)))
+         (cond
+           ((>= sexp 255)
+            (logior (ash sign 31) (ash #xff 23)))
+           ((<= sexp 0)
+            (let ((shift (+ 29 (- 1 sexp))))
+              (if (> shift 53)
+                  (ash sign 31)
+                  (let* ((sig (logior #x10000000000000 dfrac))
+                         (frac (ash sig (- shift))))
+                    (logior (ash sign 31) (logand frac #x7fffff))))))
+           (t
+            (let* ((rem (logand dfrac #x1fffffff))
+                   (frac (ash dfrac -29)))
+              (when (or (> rem #x10000000)
+                        (and (= rem #x10000000) (oddp frac)))
+                (incf frac))
+              (when (>= frac #x800000)
+                (setq frac 0)
+                (incf sexp))
+              (if (>= sexp 255)
+                  (logior (ash sign 31) (ash #xff 23))
+                  (logior (ash sign 31) (ash sexp 23) frac))))))))))
+
+(defun pg-oid-typlen (oid)
+  (cond ((eql oid +oid-bool+) 1)
+        ((eql oid +oid-int2+) 2)
+        ((eql oid +oid-int4+) 4)
+        ((eql oid +oid-int8+) 8)
+        ((eql oid +oid-float4+) 4)
+        ((eql oid +oid-float8+) 8)
+        (t -1)))
+
+(defun pg-infer-value-oid (v)
+  (cond ((sql-null-p v) nil)
+        ((integerp v) +oid-int8+)
+        ((floatp v) +oid-float8+)
+        ((sql-blob-p v) +oid-bytea+)
+        ((stringp v) +oid-text+)
+        (t +oid-text+)))
+
+(defun pg-infer-column-oids (cols rows &optional hint-oids)
+  "Infer per-column PostgreSQL type OIDs from explicit hints and runtime values."
+  (let ((out nil)
+        (ncols (length cols)))
+    (dotimes (i ncols (nreverse out))
+      (let ((hint (and hint-oids (nth i hint-oids))))
+        (if (and (integerp hint) (> hint 0))
+            (push hint out)
+            (let ((found nil))
+              (dolist (r rows)
+                (let ((v (nth i r)))
+                  (when (and v (not (sql-null-p v)))
+                    (let ((oid (pg-infer-value-oid v)))
+                      (when oid
+                        (setq found oid)
+                        (return))))))
+              (push (or found +oid-text+) out)))))))
+
 (defun pg-value-octets (v)
   "Text-format encoding of one SQL value."
   (cond ((stringp v) (string-to-utf8 v))
@@ -259,28 +413,101 @@
         ((sql-blob-p v) (string-to-utf8 (concatenate 'string "\\x" (bytes-to-hex v))))
         (t (string-to-utf8 (format nil "~A" v)))))
 
-(defun pg-out-row-description (sess cols)
-  (let ((b (pg-new-buf)))
+(defun pg-value-binary-octets (v &optional oid)
+  "Binary-format encoding of one SQL value, guided by optional OID."
+  (cond
+    ((eql oid +oid-bool+)
+     (make-octet-vec 1 (cond ((sql-blob-p v)
+                              (if (and (> (length v) 0) (not (zerop (aref v 0)))) 1 0))
+                             ((integerp v) (if (zerop v) 0 1))
+                             ((floatp v) (if (zerop v) 0 1))
+                             ((stringp v) (if (and (> (length v) 0)
+                                                   (or (string= v "t")
+                                                       (string= v "true")
+                                                       (string= v "1")))
+                                              1 0))
+                             (v 1)
+                             (t 0))))
+    ((eql oid +oid-int2+)
+     (let ((b (make-octet-vec 2)))
+       (u16be-set b 0 (if (integerp v) v (truncate v)))
+       b))
+    ((eql oid +oid-int4+)
+     (let ((b (make-octet-vec 4)))
+       (u32be-set b 0 (if (integerp v) v (truncate v)))
+       b))
+    ((eql oid +oid-int8+)
+     (let ((b (make-octet-vec 8))
+           (iv (if (integerp v) v (truncate v))))
+       (u32be-set b 0 (logand (ash iv -32) #xffffffff))
+       (u32be-set b 4 (logand iv #xffffffff))
+       b))
+    ((eql oid +oid-float4+)
+     (let ((b (make-octet-vec 4)))
+       (u32be-set b 0 (pg-double-to-u32-bits (float v 1.0d0)))
+       b))
+    ((eql oid +oid-float8+)
+     (let ((b (make-octet-vec 8))
+           (bits (double-to-u64-bits (float v 1.0d0))))
+       (u32be-set b 0 (logand (ash bits -32) #xffffffff))
+       (u32be-set b 4 (logand bits #xffffffff))
+       b))
+    ((eql oid +oid-bytea+)
+     (cond ((sql-blob-p v) v)
+           ((stringp v) (string-to-utf8 v))
+           (t (pg-value-octets v))))
+    ((eql oid +oid-text+)
+     (if (stringp v)
+         (string-to-utf8 v)
+         (pg-value-octets v)))
+    ((sql-blob-p v) v)
+    ((stringp v) (string-to-utf8 v))
+    ((integerp v)
+     (let ((b (make-octet-vec 8)))
+       (u32be-set b 0 (logand (ash v -32) #xffffffff))
+       (u32be-set b 4 (logand v #xffffffff))
+       b))
+    ((floatp v)
+     (let ((b (make-octet-vec 8))
+           (bits (double-to-u64-bits (float v 1.0d0))))
+       (u32be-set b 0 (logand (ash bits -32) #xffffffff))
+       (u32be-set b 4 (logand bits #xffffffff))
+       b))
+    (t (pg-value-octets v))))
+
+(defun pg-out-row-description (sess cols &optional col-oids result-formats)
+  (let ((b (pg-new-buf))
+        (i 0))
     (pg-buf-u16 b (length cols))
     (dolist (c cols)
-      (pg-buf-cstr b (if (stringp c) c (format nil "~A" c)))
-      (pg-buf-u32 b 0)            ; table oid
-      (pg-buf-u16 b 0)            ; column attnum
-      (pg-buf-u32 b +oid-text+)   ; type oid
-      (pg-buf-u16 b -1)           ; type size (variable)
-      (pg-buf-u32 b -1)           ; type modifier
-      (pg-buf-u16 b 0))           ; format code: text
+      (let* ((oid (or (and col-oids (nth i col-oids)) +oid-text+))
+             (typlen (pg-oid-typlen oid))
+             (fmt (pg-format-for result-formats i)))
+        (pg-buf-cstr b (if (stringp c) c (format nil "~A" c)))
+        (pg-buf-u32 b 0)            ; table oid
+        (pg-buf-u16 b 0)            ; column attnum
+        (pg-buf-u32 b oid)          ; type oid
+        (pg-buf-u16 b typlen)       ; type size
+        (pg-buf-u32 b -1)           ; type modifier
+        (pg-buf-u16 b fmt))         ; format code: 0=text, 1=binary
+      (incf i))
     (pg-out-frame sess +r-row-description+ (pg-buf->octets b))))
 
-(defun pg-out-data-row (sess row)
-  (let ((b (pg-new-buf)))
+(defun pg-out-data-row (sess row &optional col-oids result-formats)
+  (let ((b (pg-new-buf))
+        (i 0))
     (pg-buf-u16 b (length row))
     (dolist (v row)
       (if (sql-null-p v)
           (pg-buf-u32 b #xffffffff)              ; -1 length == NULL
-          (let ((bytes (pg-value-octets v)))
+          (let* ((fmt (pg-format-for result-formats i))
+                 (oid (and col-oids (nth i col-oids)))
+                 (bytes (if (= fmt 1)
+                            (pg-value-binary-octets v oid)
+                            (pg-value-octets v))))
             (pg-buf-u32 b (length bytes))
-            (pg-buf-bytes b bytes))))
+            (pg-buf-bytes b bytes)))
+      (incf i))
     (pg-out-frame sess +r-data-row+ (pg-buf->octets b))))
 
 (defun pg-out-command-complete (sess tag)
@@ -294,6 +521,9 @@
 (defun pg-out-no-data (sess)
   (pg-out-frame sess +r-no-data+ (make-octet-vec 0)))
 
+(defun pg-out-portal-suspended (sess)
+  (pg-out-frame sess +r-portal-suspended+ (make-octet-vec 0)))
+
 (defun pg-out-parse-complete (sess)
   (pg-out-frame sess +r-parse-complete+ (make-octet-vec 0)))
 
@@ -303,10 +533,11 @@
 (defun pg-out-close-complete (sess)
   (pg-out-frame sess +r-close-complete+ (make-octet-vec 0)))
 
-(defun pg-out-parameter-description (sess nparams)
+(defun pg-out-parameter-description (sess nparams &optional oids)
   (let ((b (pg-new-buf)))
     (pg-buf-u16 b nparams)
-    (dotimes (i nparams) (pg-buf-u32 b 0))  ; unspecified parameter types
+    (dotimes (i nparams)
+      (pg-buf-u32 b (or (and oids (nth i oids)) 0)))
     (pg-out-frame sess +r-parameter-description+ (pg-buf->octets b))))
 
 (defun pg-result-tag-for (res)
@@ -321,8 +552,9 @@
     (let ((cols (result-columns res))
           (rows (result-rows res)))
       (when cols
-        (pg-out-row-description sess cols)
-        (dolist (r rows) (pg-out-data-row sess r)))
+        (let ((col-oids (pg-infer-column-oids cols rows)))
+          (pg-out-row-description sess cols col-oids)
+          (dolist (r rows) (pg-out-data-row sess r col-oids))))
       (pg-out-command-complete sess (pg-result-tag-for res))))
   (values))
 
@@ -476,22 +708,64 @@
                        (t (return-from pg-float-text-p nil))))))
     (and (> digits 0) (or dotp expp))))
 
-(defun pg-text-param->value (s)
+(defun pg-text-param->value (s &optional oid)
   "Coerce a text-format parameter into a typed SQL value.
-Integer/float looking values become numbers so `col = $1' compares numerically;
-everything else stays TEXT."
-  (cond ((pg-integer-text-p s)
+When the client explicitly declared OID 25 (text), preserve S as a string.
+Otherwise integer/float looking values become numbers so `col = $1' compares
+numerically; everything else stays TEXT."
+  (cond ((eql oid +oid-text+) s)
+        ((pg-integer-text-p s)
          (handler-case (parse-integer s) (error () s)))
         ((pg-float-text-p s)
          (let ((*read-default-float-format* 'double-float))
            (handler-case (float (read-from-string s) 1.0d0) (error () s))))
         (t s)))
 
-(defun pg-decode-param (raw fmt)
+(defun pg-decode-binary-param (raw oid)
+  "Decode a binary-format (format=1) parameter according to OID."
+  (let ((n (length raw)))
+    (cond
+      ((eql oid +oid-bool+)
+       (if (= n 1)
+           (if (zerop (aref raw 0)) 0 1)
+           (pg-raise "22P02" (format nil "invalid binary bool length ~D" n))))
+      ((eql oid +oid-int2+)
+       (if (= n 2)
+           (pg-i16be-ref raw 0)
+           (pg-raise "22P02" (format nil "invalid binary int2 length ~D" n))))
+      ((eql oid +oid-int4+)
+       (if (= n 4)
+           (pg-i32be-ref raw 0)
+           (pg-raise "22P02" (format nil "invalid binary int4 length ~D" n))))
+      ((eql oid +oid-int8+)
+       (if (= n 8)
+           (pg-i64be-ref raw 0)
+           (pg-raise "22P02" (format nil "invalid binary int8 length ~D" n))))
+      ((eql oid +oid-float4+)
+       (if (= n 4)
+           (pg-u32-bits-to-double (u32be-ref raw 0))
+           (pg-raise "22P02" (format nil "invalid binary float4 length ~D" n))))
+      ((eql oid +oid-float8+)
+       (if (= n 8)
+           (u64-bits-to-double (pg-u64be-ref raw 0))
+           (pg-raise "22P02" (format nil "invalid binary float8 length ~D" n))))
+      ((eql oid +oid-bytea+)
+       (pg-sub-octets raw 0 n))
+      ((eql oid +oid-text+)
+       (utf8-to-string raw 0 n))
+      ((or (null oid) (zerop oid))
+       (pg-sub-octets raw 0 n))
+      (t
+       (error 'sql-unsupported-error
+              :message (format nil "unsupported binary parameter OID ~D" oid))))))
+
+(defun pg-decode-param (raw fmt &optional oid)
   (cond ((or (null fmt) (zerop fmt))
-         (pg-text-param->value (utf8-to-string raw)))
+         (pg-text-param->value (utf8-to-string raw) oid))
+        ((= fmt 1)
+         (pg-decode-binary-param raw oid))
         (t (error 'sql-unsupported-error
-                  :message "binary parameter format is not supported"))))
+                  :message (format nil "unsupported parameter format ~D" fmt)))))
 
 (defun pg-format-for (fmts index)
   (cond ((null fmts) 0)
@@ -503,6 +777,29 @@ everything else stays TEXT."
 ;;;; Startup handling
 ;;;; ---------------------------------------------------------------------------
 
+(defun pg-parse-startup-params (sess payload)
+  "Parse NUL-separated key/value pairs from StartupMessage body (after version)."
+  (let ((pos 0)
+        (limit (length payload)))
+    (loop while (< pos limit)
+          do (when (zerop (aref payload pos)) (return))
+             (multiple-value-bind (key p1) (pg-read-cstr payload pos)
+               (setq pos p1)
+               (when (>= pos limit) (return))
+               (multiple-value-bind (val p2) (pg-read-cstr payload pos)
+                 (setq pos p2)
+                 (cond ((string= key "user")
+                        (when (> (length val) 0)
+                          (setf (pg-session-user sess) val)))
+                       ((string= key "database")
+                        (when (> (length val) 0)
+                          (setf (pg-session-database sess) val)))
+                       ((string= key "application_name")
+                        (setf (pg-session-application-name sess) val))
+                       ((string= key "options")
+                        (setf (pg-session-options sess) val)))))))
+  (values))
+
 (defun pg-out-startup-params (sess)
   (flet ((status (k v)
            (let ((b (pg-new-buf)))
@@ -510,10 +807,17 @@ everything else stays TEXT."
              (pg-buf-cstr b v)
              (pg-out-frame sess +r-parameter-status+ (pg-buf->octets b)))))
     (status "server_version" "15.0")
+    (status "server_encoding" "UTF8")
     (status "client_encoding" "UTF8")
-    (status "standard_conforming_strings" "on")
     (status "DateStyle" "ISO, MDY")
-    (status "integer_datetimes" "on"))
+    (status "TimeZone" "UTC")
+    (status "integer_datetimes" "on")
+    (status "standard_conforming_strings" "on")
+    (status "is_superuser" "on")
+    (status "session_authorization" (or (pg-session-user sess) "postgres"))
+    (status "intervalstyle" "postgres")
+    (status "default_transaction_read_only" "off")
+    (status "application_name" (or (pg-session-application-name sess) "")))
   (values))
 
 (defun pg-out-startup-response (sess)
@@ -527,6 +831,7 @@ everything else stays TEXT."
     (pg-buf-u32 b (pg-session-pid sess))
     (pg-buf-u32 b (pg-session-secret sess))
     (pg-out-frame sess +r-backend-key-data+ (pg-buf->octets b)))
+  (pg-register-session sess)
   (setf (pg-session-state sess) :ready)
   (pg-out-ready sess)
   (values))
@@ -543,17 +848,31 @@ everything else stays TEXT."
          (pg-out-error sess "08P01"
                        (format nil "invalid startup packet length ~D" plen))
          (pg-session-discard-input sess)
+         (pg-unregister-session sess)
          (setf (pg-session-closed-p sess) t)
          nil)
         ((< len plen) nil)
         (t
          (let ((code (u32be-ref buf 4)))
            (cond
-             ((= code +pg-ssl-request+)
+             ((= code +pg-cancel-request+)
+              (when (>= plen 16)
+                (let* ((target-pid (u32be-ref buf 8))
+                       (target-secret (u32be-ref buf 12))
+                       (target (gethash (cons target-pid target-secret)
+                                        *pg-session-registry*)))
+                  (when target
+                    (setf (pg-session-cancel-requested target) t))))
+              (pg-session-consume-input sess plen)
+              (setf (pg-session-closed-p sess) t)
+              nil)
+             ((or (= code +pg-ssl-request+)
+                  (= code +pg-gssenc-request+))
               (pg-out-bytes sess (make-octet-vec 1 78))   ; single byte 'N'
               (pg-session-consume-input sess plen)
               t)
              ((= code +pg-protocol-v3+)
+              (pg-parse-startup-params sess (pg-sub-octets buf 8 plen))
               (pg-out-startup-response sess)
               (pg-session-consume-input sess plen)
               t)
@@ -561,6 +880,7 @@ everything else stays TEXT."
               (pg-out-error sess "0A000"
                             (format nil "unsupported protocol version ~D" code))
               (pg-session-discard-input sess)
+              (pg-unregister-session sess)
               (setf (pg-session-closed-p sess) t)
               nil))))))))
 
@@ -600,19 +920,30 @@ everything else stays TEXT."
 ;;;; ---------------------------------------------------------------------------
 
 (defun pg-handle-parse (sess payload)
-  (multiple-value-bind (name pos) (pg-read-cstr payload 0)
-    (multiple-value-bind (sql pos2) (pg-read-cstr payload pos)
-      (declare (ignore pos2))
-      (let ((stmt (make-pg-stmt :name name
-                                :sql sql
-                                :param-count (pg-count-params sql))))
-        (setf (gethash name (pg-session-statements sess)) stmt)
-        (pg-out-parse-complete sess))))
+  (let ((plen (length payload)))
+    (multiple-value-bind (name pos) (pg-read-cstr payload 0)
+      (multiple-value-bind (sql pos2) (pg-read-cstr payload pos)
+        (let ((oids nil)
+              (p pos2))
+          (when (<= (+ p 2) plen)
+            (let ((noids (u16be-ref payload p)))
+              (incf p 2)
+              (dotimes (i noids)
+                (when (<= (+ p 4) plen)
+                  (push (u32be-ref payload p) oids)
+                  (incf p 4)))
+              (setq oids (nreverse oids))))
+          (let ((stmt (make-pg-stmt :name name
+                                    :sql sql
+                                    :param-count (max (pg-count-params sql) (length oids))
+                                    :param-oids oids)))
+            (setf (gethash name (pg-session-statements sess)) stmt)
+            (pg-out-parse-complete sess))))))
   (values))
 
 (defun pg-unknown-result-format-p (fmts)
   (dolist (f fmts nil)
-    (when (and (integerp f) (/= f 0)) (return t))))
+    (when (and (integerp f) (/= f 0) (/= f 1)) (return t))))
 
 (defun pg-handle-bind (sess payload)
   (let ((plen (length payload)))
@@ -653,12 +984,14 @@ everything else stays TEXT."
                       ((> (+ pos vlen) plen)
                        (pg-raise "08P01" "truncated Bind parameter value"))
                       (t
-                       (let ((raw (pg-sub-octets payload pos (+ pos vlen))))
+                       (let ((raw (pg-sub-octets payload pos (+ pos vlen)))
+                             (oid (nth i (pg-stmt-param-oids stmt))))
                          (incf pos vlen)
-                         (push (pg-decode-param raw (pg-format-for fmts i)) vals))))))
+                         (push (pg-decode-param raw (pg-format-for fmts i) oid) vals))))))
                 (let* ((params (coerce (nreverse vals) 'vector))
+                       (result-formats nil)
                        (portal nil))
-                  ;; remaining: int16 nresult-formats + formats (validated)
+                  ;; remaining: int16 nresult-formats + formats (0=text, 1=binary)
                   (when (<= (+ pos 2) plen)
                     (let* ((nrf (u16be-ref payload pos))
                            (rf nil))
@@ -667,12 +1000,14 @@ everything else stays TEXT."
                         (when (<= (+ pos 2) plen)
                           (push (u16be-ref payload pos) rf)
                           (incf pos 2)))
-                      (when (pg-unknown-result-format-p (nreverse rf))
+                      (setq result-formats (nreverse rf))
+                      (when (pg-unknown-result-format-p result-formats)
                         (error 'sql-unsupported-error
-                               :message "binary result format is not supported"))))
+                               :message "unsupported result format code"))))
                   (setq portal (make-pg-portal :name portal-name
                                                :stmt stmt
-                                               :params params))
+                                               :params params
+                                               :result-formats result-formats))
                   (setf (gethash portal-name (pg-session-portals sess)) portal)
                   (pg-out-bind-complete sess)))))))))
   (values))
@@ -699,6 +1034,33 @@ everything else stays TEXT."
               (nreverse names)))))
     (error () nil)))
 
+(defun pg-stmt-column-oids (stmt)
+  "Best-effort column type OID hints for a prepared statement (SELECT only)."
+  (handler-case
+      (let ((stmts (asql.sql:parse-sql-all (pg-stmt-sql stmt)))
+            (param-oids (pg-stmt-param-oids stmt)))
+        (when (and stmts (null (cdr stmts)) (asql.sql:stmt-select-p (first stmts)))
+          (let ((oids nil))
+            (dolist (it (asql.sql:stmt-select-columns (first stmts)))
+              (let ((e (asql.sql:select-item-expr it)))
+                (cond ((asql.sql:param-expr-p e)
+                       (let* ((idx (asql.sql:param-expr-index e))
+                              (oid (and (integerp idx) (> idx 0) param-oids
+                                        (nth (1- idx) param-oids))))
+                         (push (if (and (integerp oid) (> oid 0)) oid nil) oids)))
+                      ((asql.sql:lit-expr-p e)
+                       (push (pg-infer-value-oid (asql.sql:lit-expr-value e)) oids))
+                      (t (push nil oids)))))
+            (nreverse oids))))
+    (error () nil)))
+
+(defun pg-portal-ensure-col-oids (portal cols rows)
+  (or (pg-portal-col-oids portal)
+      (let ((oids (pg-infer-column-oids cols rows
+                                        (pg-stmt-column-oids (pg-portal-stmt portal)))))
+        (setf (pg-portal-col-oids portal) oids)
+        oids)))
+
 (defun pg-execute-portal (sess portal)
   "Execute a portal once, caching its result for Describe/Execute."
   (unless (pg-portal-executed-p portal)
@@ -723,10 +1085,11 @@ everything else stays TEXT."
            (unless stmt
              (pg-raise "26000"
                        (format nil "prepared statement \"~A\" does not exist" name)))
-           (pg-out-parameter-description sess (pg-stmt-param-count stmt))
+           (pg-out-parameter-description sess (pg-stmt-param-count stmt)
+                                         (pg-stmt-param-oids stmt))
            (let ((cols (pg-stmt-column-names stmt)))
              (if cols
-                 (pg-out-row-description sess cols)
+                 (pg-out-row-description sess cols (pg-stmt-column-oids stmt))
                  (pg-out-no-data sess)))))
         ((= kind 80)                    ; 'P' portal
          (let ((portal (gethash name (pg-session-portals sess))))
@@ -734,10 +1097,12 @@ everything else stays TEXT."
              (pg-raise "34000" (format nil "portal \"~A\" does not exist" name)))
            (pg-execute-portal sess portal)
            (let* ((res (pg-portal-result portal))
-                  (cols (and (not (eq res :empty-query)) res (result-columns res))))
+                  (cols (and (not (eq res :empty-query)) res (result-columns res)))
+                  (rows (and (not (eq res :empty-query)) res (result-rows res))))
              (if cols
-                 (progn
-                   (pg-out-row-description sess cols)
+                 (let ((col-oids (pg-portal-ensure-col-oids portal cols rows)))
+                   (pg-out-row-description sess cols col-oids
+                                           (pg-portal-result-formats portal))
                    (setf (pg-portal-described-p portal) t))
                  (pg-out-no-data sess)))))
         (t (pg-raise "08P01" "invalid Describe target")))))
@@ -745,23 +1110,46 @@ everything else stays TEXT."
 
 (defun pg-handle-execute (sess payload)
   (multiple-value-bind (name pos) (pg-read-cstr payload 0)
-    (declare (ignore pos))
-    (let ((portal (gethash name (pg-session-portals sess))))
+    (let* ((max-rows (if (<= (+ pos 4) (length payload))
+                         (let ((raw (u32be-ref payload pos)))
+                           (if (>= raw #x80000000) 0 raw))
+                         0))
+           (portal (gethash name (pg-session-portals sess))))
       (unless portal
         (pg-raise "34000" (format nil "portal \"~A\" does not exist" name)))
       (pg-execute-portal sess portal)
       (let* ((res (pg-portal-result portal))
              (cols (and (not (eq res :empty-query)) res (result-columns res)))
-             (rows (and (not (eq res :empty-query)) res (result-rows res))))
+             (rows (and (not (eq res :empty-query)) res (result-rows res)))
+             (offset (pg-portal-row-offset portal)))
         (cond
           ((eq res :empty-query)
            (pg-out-empty-query sess))
           (t
-           (when (and cols (not (pg-portal-described-p portal)))
-             (pg-out-row-description sess cols)
-             (setf (pg-portal-described-p portal) t))
-           (dolist (r rows) (pg-out-data-row sess r))
-           (pg-out-command-complete sess (pg-result-tag-for res)))))))
+           (let* ((col-oids (and cols (pg-portal-ensure-col-oids portal cols rows)))
+                  (rfmts (pg-portal-result-formats portal)))
+             (when (and cols (not (pg-portal-described-p portal)))
+               (pg-out-row-description sess cols col-oids rfmts)
+               (setf (pg-portal-described-p portal) t))
+             (let* ((remaining (if (and rows (> offset 0))
+                                   (nthcdr offset rows)
+                                   rows))
+                    (emitted 0)
+                    (suspended nil))
+               (if (> max-rows 0)
+                   (loop for r in remaining
+                         do (when (>= emitted max-rows)
+                              (setq suspended t)
+                              (return))
+                            (pg-out-data-row sess r col-oids rfmts)
+                            (incf emitted))
+                   (dolist (r remaining)
+                     (pg-out-data-row sess r col-oids rfmts)
+                     (incf emitted)))
+               (setf (pg-portal-row-offset portal) (+ offset emitted))
+               (if suspended
+                   (pg-out-portal-suspended sess)
+                   (pg-out-command-complete sess (pg-result-tag-for res))))))))))
   (values))
 
 (defun pg-handle-close (sess payload)
@@ -792,6 +1180,7 @@ everything else stays TEXT."
             (setf (pg-session-ignore-until-sync sess) nil)
             (pg-out-ready sess))
            ((= tag +tag-terminate+)
+            (pg-unregister-session sess)
             (setf (pg-session-closed-p sess) t))
            (t nil)))
     (t
@@ -804,7 +1193,9 @@ everything else stays TEXT."
        ((= tag +tag-close+) (pg-handle-close sess payload))
        ((= tag +tag-sync+) (pg-out-ready sess))
        ((= tag +tag-flush+) nil)
-       ((= tag +tag-terminate+) (setf (pg-session-closed-p sess) t))
+       ((= tag +tag-terminate+)
+        (pg-unregister-session sess)
+        (setf (pg-session-closed-p sess) t))
        (t
         (pg-out-error sess "08P01"
                       (format nil "unsupported message type byte ~D" tag))
@@ -838,6 +1229,7 @@ everything else stays TEXT."
          (pg-out-error sess "08P01" (format nil "invalid message length ~D" mlen))
          (pg-out-ready sess)
          (pg-session-discard-input sess)
+         (pg-unregister-session sess)
          (setf (pg-session-closed-p sess) t)
          nil)
         ((< len (+ 1 mlen)) nil)
