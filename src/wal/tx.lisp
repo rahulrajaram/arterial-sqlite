@@ -1,4 +1,13 @@
 (in-package #:asql.wal)
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(mvcc-snapshot
+            make-mvcc-snapshot
+            mvcc-snapshot-tx-id
+            mvcc-snapshot-read-lsn
+            mvcc-snapshot-read-mark
+            mvcc-begin-snapshot
+            mvcc-end-snapshot)))
 ;;; Transaction manager, savepoints, and redo/undo coordination (M3).
 ;;;
 ;;; The manager owns the WAL transaction id, the page undo log and the savepoint
@@ -23,7 +32,7 @@
 (define-condition savepoint-error (tx-error) ()
   (:default-initargs :code "3B001"))
 
-(defstruct (tx-manager (:constructor make-tx-manager))
+(defstruct (tx-manager (:constructor %make-tx-manager))
   wal                                   ; WAL handle (NIL = log nothing)
   pager                                 ; asql.storage pager (NIL = memory only)
   (next-tx-id 1)
@@ -32,6 +41,50 @@
   (undo-entries nil)                    ; (page-id . before-image), newest first
   (undo-count 0)                        ; number of undo entries
   (savepoints nil))                     ; list of (name . undo-mark)
+
+(defun make-tx-manager (&key wal pager (next-tx-id 1)
+                             current active undo-entries (undo-count 0) savepoints)
+  "Create a tx-manager, seeding NEXT-TX-ID strictly above WAL-MAX-TXID when WAL is attached."
+  (let ((seeded-id (if wal
+                       (max next-tx-id (1+ (wal-max-txid wal)))
+                       next-tx-id)))
+    (%make-tx-manager :wal wal
+                      :pager pager
+                      :next-tx-id seeded-id
+                      :current current
+                      :active active
+                      :undo-entries undo-entries
+                      :undo-count undo-count
+                      :savepoints savepoints)))
+
+(defstruct mvcc-snapshot
+  "Lightweight read-only MVCC snapshot pinning a WAL LSN via a read-mark."
+  (tx-id 0)
+  (read-lsn 0)
+  (read-mark nil))
+
+(defun mvcc-begin-snapshot (tm &optional tx-id)
+  "Open a read snapshot on TM, pinning the current WAL LSN with a read-mark."
+  (when (null tm)
+    (return-from mvcc-begin-snapshot nil))
+  (let* ((wal (tx-manager-wal tm))
+         (lsn (if wal (wal-lsn wal) 0))
+         (mark (and wal (wal-acquire-read-mark wal lsn)))
+         (id (or tx-id (current-tx-id tm) (tx-manager-next-tx-id tm))))
+    (make-mvcc-snapshot :tx-id id
+                        :read-lsn lsn
+                        :read-mark mark)))
+
+(defun mvcc-end-snapshot (tm snap)
+  "Release SNAP's WAL read-mark on TM (idempotent). Returns T if released."
+  (when (or (null tm) (null snap))
+    (return-from mvcc-end-snapshot nil))
+  (let ((wal (tx-manager-wal tm))
+        (mark (mvcc-snapshot-read-mark snap)))
+    (when mark
+      (setf (mvcc-snapshot-read-mark snap) nil)
+      (when wal
+        (wal-release-read-mark wal mark)))))
 
 (defun current-tx-id (tm)
   "The open transaction's id, or NIL."
