@@ -965,18 +965,309 @@ equality SELECT statement to a resolved plan vector:
         (push v acc)))
     (nreverse acc)))
 
+(defun %project-sorted-range-limit-fast (sv start end desc-p tie-ci tie-desc-p
+                                         tie-nulls-first-p limit cis c0 c1 ncols)
+  "Project up to LIMIT rows from sorted bucket vector SV over [START, END).
+Walks buckets forward (ASC) or backward (DESC). When TIE-CI is non-NIL, each
+visited bucket with >1 row is stably sorted by column TIE-CI with TIE-DESC-P
+and TIE-NULLS-FIRST-P, preserving table order for remaining ties."
+  (when (or (<= limit 0) (>= start end))
+    (return-from %project-sorted-range-limit-fast nil))
+  (let ((acc nil)
+        (remaining limit)
+        (step (if desc-p -1 1))
+        (cur (if desc-p (1- end) start))
+        (stop (if desc-p (1- start) end))
+        (tie-cmp (when tie-ci
+                   (lambda (a b)
+                     (let ((va (aref a tie-ci))
+                           (vb (aref b tie-ci)))
+                       (cond
+                         ((and (integerp va) (integerp vb))
+                          (if tie-desc-p (> va vb) (< va vb)))
+                         (t
+                          (let ((an (sql-null-p va))
+                                (bn (sql-null-p vb)))
+                            (cond ((and an bn) nil)
+                                  (an tie-nulls-first-p)
+                                  (bn (not tie-nulls-first-p))
+                                  (t (let ((c (sql-value-compare va vb)))
+                                       (if tie-desc-p (> c 0) (< c 0)))))))))))))
+    (do ((k cur (+ k step)))
+        ((or (= k stop) (<= remaining 0)) (nreverse acc))
+      (let ((bucket (cdr (aref sv k))))
+        (when (and tie-cmp (cdr bucket))
+          (setq bucket (stable-sort (copy-list bucket) tie-cmp)))
+        (case ncols
+          (1 (dolist (r bucket)
+               (let ((v (make-array 1)))
+                 (setf (aref v 0) (aref r c0))
+                 (push v acc))
+               (when (= (decf remaining) 0) (return))))
+          (2 (dolist (r bucket)
+               (let ((v (make-array 2)))
+                 (setf (aref v 0) (aref r c0)
+                       (aref v 1) (aref r c1))
+                 (push v acc))
+               (when (= (decf remaining) 0) (return))))
+          (otherwise
+           (dolist (r bucket)
+             (let ((v (make-array ncols)))
+               (dotimes (j ncols)
+                 (setf (aref v j) (aref r (aref cis j))))
+               (push v acc))
+             (when (= (decf remaining) 0) (return)))))))))
+
+(defun %exec-range-limit-plan (plan params db)
+  "Execute a cached 22-element range-scan ORDER BY LIMIT plan vector.
+Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to bail."
+  (let ((tt (asql-db-temp-tables db))
+        (tv (asql-db-temp-views db))
+        (fts (asql-db-fts-tables db))
+        (att (asql-db-attached db)))
+    (when (and (or (null tt) (= (hash-table-count tt) 0))
+               (or (null tv) (= (hash-table-count tv) 0))
+               (or (null fts) (= (hash-table-count fts) 0))
+               (or (null att) (= (hash-table-count att) 0)))
+      (let ((tbl (svref plan 0))
+            (name (svref plan 2)))
+        (when (and (eq tbl (gethash name (asql-db-tables db)))
+                   (eq (asql-table-columns tbl) (svref plan 1)))
+          (let ((pidx (svref plan 9))
+                (lim-pidx (svref plan 11))
+                (lval nil)
+                (lim nil)
+                (ok t))
+            (cond
+              ((null pidx) (setq lval (svref plan 10)))
+              ((and (vectorp params) (>= pidx 1) (<= pidx (length params)))
+               (setq lval (aref params (1- pidx))))
+              (t (setq ok nil)))
+            (when ok
+              (cond
+                ((null lim-pidx) (setq lim (svref plan 12)))
+                ((and (vectorp params) (>= lim-pidx 1) (<= lim-pidx (length params)))
+                 (setq lim (aref params (1- lim-pidx))))
+                (t (setq ok nil))))
+            (when (and ok (integerp lim) (>= lim 0))
+              (let ((outnames (svref plan 7)))
+                (when (= lim 0)
+                  (return-from %exec-range-limit-plan (values outnames nil t)))
+                (when (or (eq lval :null) (eq lval +sql-null+))
+                  (return-from %exec-range-limit-plan (values outnames nil t)))
+                (when (integerp lval)
+                  (let* ((ch (asql-table-col-hash tbl))
+                         (rows (asql-table-rows tbl))
+                         (cached-sv (svref plan 19))
+                         (sv (if (and cached-sv ch
+                                      (eq ch (svref plan 17))
+                                      (eq rows (svref plan 18)))
+                                 cached-sv
+                                 (let ((built (table-col-sorted tbl (svref plan 3))))
+                                   (when (vectorp built)
+                                     (setf (svref plan 17) (asql-table-col-hash tbl)
+                                           (svref plan 18) (asql-table-rows tbl)
+                                           (svref plan 19) built))
+                                   built))))
+                    (when sv
+                      (let* ((n (length sv))
+                             (wop (svref plan 5))
+                             (start (case wop
+                                      (:gt (sorted-bucket-lower sv lval t))
+                                      (:ge (sorted-bucket-lower sv lval nil))
+                                      (t 0)))
+                             (end (case wop
+                                    (:lt (sorted-bucket-upper sv lval t))
+                                    (:le (sorted-bucket-upper sv lval nil))
+                                    (t n))))
+                        (return-from %exec-range-limit-plan
+                          (values outnames
+                                  (%project-sorted-range-limit-fast
+                                   sv start end
+                                   (svref plan 13)
+                                   (svref plan 14) (svref plan 15) (svref plan 16)
+                                   lim (svref plan 6)
+                                   (svref plan 20) (svref plan 21) (svref plan 8))
+                                  t)))))))))))))
+  (values nil nil nil))
+
+(defun %try-exec-simple-range-limit (stmt db params)
+  "Fast path for single-table:
+  SELECT col1, ... FROM tbl WHERE col op val ORDER BY col [ASC|DESC][, col2 [ASC|DESC] [NULLS FIRST|LAST]] LIMIT N
+where op is :gt/:ge/:lt/:le, col and optional col2 use BINARY collation,
+col has non-TEXT affinity, and val/N are literals or numbered parameters.
+Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to bail."
+  (let ((from (stmt-select-from stmt))
+        (where (stmt-select-where stmt))
+        (items (stmt-select-columns stmt))
+        (order-by (stmt-select-order-by stmt))
+        (limit (stmt-select-limit stmt)))
+    (unless (and items order-by (null (cddr order-by)) limit
+                 (table-ref-p from) (binary-expr-p where)
+                 (or (lit-expr-p limit)
+                     (and (param-expr-p limit) (param-expr-index limit))))
+      (return-from %try-exec-simple-range-limit (values nil nil nil)))
+    (let ((fts (asql-db-fts-tables db)))
+      (when (and fts (> (hash-table-count fts) 0))
+        (return-from %try-exec-simple-range-limit (values nil nil nil))))
+    (when (%temp-shadowed-table-ref-p db from)
+      (return-from %try-exec-simple-range-limit (values nil nil nil)))
+    (let* ((name (table-ref-name from))
+           (schema (asql.sql::table-ref-schema from))
+           (alias (or (table-ref-alias from) name))
+           (wop (binary-expr-op where)))
+      (unless (member wop '(:gt :ge :lt :le))
+        (return-from %try-exec-simple-range-limit (values nil nil nil)))
+      (multiple-value-bind (wname op rhs) (%extract-simple-cmp where alias)
+        (unless (and wname (member op '(:gt :ge :lt :le)))
+          (return-from %try-exec-simple-range-limit (values nil nil nil)))
+        (let* ((oi1 (first order-by))
+               (e1 (order-item-expr oi1))
+               (oi2 (second order-by))
+               (e2 (when oi2 (order-item-expr oi2))))
+          (unless (and (col-expr-p e1)
+                       (or (null (col-expr-table e1))
+                           (string= (col-expr-table e1) alias))
+                       (not (%implicit-rowid-col-name-p (col-expr-name e1)))
+                       (string= (col-expr-name e1) wname))
+            (return-from %try-exec-simple-range-limit (values nil nil nil)))
+          (when oi2
+            (unless (and (col-expr-p e2)
+                         (or (null (col-expr-table e2))
+                             (string= (col-expr-table e2) alias))
+                         (not (%implicit-rowid-col-name-p (col-expr-name e2))))
+              (return-from %try-exec-simple-range-limit (values nil nil nil))))
+          (let ((tbl (find-table db (db-qual-name schema name))))
+            (unless tbl
+              (return-from %try-exec-simple-range-limit (values nil nil nil)))
+            (let* ((cnames (table-col-name-vec tbl))
+                   (cols (asql-table-columns tbl))
+                   (wci (position wname cnames :test #'string=))
+                   (tie-ci (when oi2
+                             (position (col-expr-name e2) cnames :test #'string=))))
+              (unless (and wci (or (null oi2) tie-ci))
+                (return-from %try-exec-simple-range-limit (values nil nil nil)))
+              (let* ((wcol (aref cols wci))
+                     (caff (sql-type-affinity (colinfo-type wcol))))
+                (unless (and (string= (colinfo-collation wcol) "BINARY")
+                             (not (eq caff :text)))
+                  (return-from %try-exec-simple-range-limit (values nil nil nil)))
+                (when tie-ci
+                  (unless (string= (colinfo-collation (aref cols tie-ci)) "BINARY")
+                    (return-from %try-exec-simple-range-limit (values nil nil nil))))
+                (multiple-value-bind (cis outnames)
+                    (%resolve-simple-proj-cols items cnames alias)
+                  (unless cis
+                    (return-from %try-exec-simple-range-limit (values nil nil nil)))
+                  ;; Bail if an output alias shadows an ORDER BY column with a different base column.
+                  (let ((p1 (position wname outnames :test #'string=)))
+                    (when (and p1 (/= (aref cis p1) wci))
+                      (return-from %try-exec-simple-range-limit (values nil nil nil))))
+                  (when tie-ci
+                    (let ((p2 (position (col-expr-name e2) outnames :test #'string=)))
+                      (when (and p2 (/= (aref cis p2) tie-ci))
+                        (return-from %try-exec-simple-range-limit (values nil nil nil)))))
+                  (let* ((ncols (length cis))
+                         (c0 (if (>= ncols 1) (aref cis 0) 0))
+                         (c1 (if (>= ncols 2) (aref cis 1) 0))
+                         (desc-p (eq (order-item-dir oi1) :desc))
+                         (tie-dir (when oi2 (if (eq (order-item-dir oi2) :desc) :desc :asc)))
+                         (tie-desc-p (eq tie-dir :desc))
+                         (tie-nulls-first-p
+                           (when oi2
+                             (eq (order-nulls-effective tie-dir (order-item-nulls oi2)) :first))))
+                    ;; Populate bounded cache when unqualified, non-dotted, no ATTACH/TEMP/FTS.
+                    (let ((tt (asql-db-temp-tables db))
+                          (tv (asql-db-temp-views db))
+                          (att (asql-db-attached db)))
+                      (when (and (null schema)
+                                 (not (find #\. name))
+                                 (or (null tt) (= (hash-table-count tt) 0))
+                                 (or (null tv) (= (hash-table-count tv) 0))
+                                 (or (null att) (= (hash-table-count att) 0))
+                                 (eq tbl (gethash name (asql-db-tables db)))
+                                 (or (lit-expr-p rhs)
+                                     (and (param-expr-p rhs) (param-expr-index rhs))))
+                        (let ((new-plan (make-array 22)))
+                          (setf (aref new-plan 0) tbl
+                                (aref new-plan 1) cols
+                                (aref new-plan 2) name
+                                (aref new-plan 3) wci
+                                (aref new-plan 4) caff
+                                (aref new-plan 5) op
+                                (aref new-plan 6) cis
+                                (aref new-plan 7) outnames
+                                (aref new-plan 8) ncols
+                                (aref new-plan 9) (if (param-expr-p rhs) (param-expr-index rhs) nil)
+                                (aref new-plan 10) (if (lit-expr-p rhs) (lit-expr-value rhs) nil)
+                                (aref new-plan 11) (if (param-expr-p limit) (param-expr-index limit) nil)
+                                (aref new-plan 12) (if (lit-expr-p limit) (lit-expr-value limit) nil)
+                                (aref new-plan 13) desc-p
+                                (aref new-plan 14) tie-ci
+                                (aref new-plan 15) tie-desc-p
+                                (aref new-plan 16) tie-nulls-first-p
+                                (aref new-plan 17) nil
+                                (aref new-plan 18) nil
+                                (aref new-plan 19) nil
+                                (aref new-plan 20) c0
+                                (aref new-plan 21) c1)
+                          (when (>= (hash-table-count *prepared-point-lookup-cache*) 1024)
+                            (clrhash *prepared-point-lookup-cache*))
+                          (setf (gethash stmt *prepared-point-lookup-cache*) new-plan))))
+                    (multiple-value-bind (lim ok-lim)
+                        (%simple-lit-or-param-val limit params)
+                      (unless (and ok-lim (integerp lim) (>= lim 0))
+                        (return-from %try-exec-simple-range-limit (values nil nil nil)))
+                      (multiple-value-bind (lval ok-val)
+                          (%simple-lit-or-param-val rhs params)
+                        (unless ok-val
+                          (return-from %try-exec-simple-range-limit (values nil nil nil)))
+                        (when (= lim 0)
+                          (return-from %try-exec-simple-range-limit (values outnames nil t)))
+                        (when (or (eq lval :null) (eq lval +sql-null+))
+                          (return-from %try-exec-simple-range-limit (values outnames nil t)))
+                        (unless (integerp lval)
+                          (return-from %try-exec-simple-range-limit (values nil nil nil)))
+                        (let ((sv (table-col-sorted tbl wci)))
+                          (unless sv
+                            (return-from %try-exec-simple-range-limit (values nil nil nil)))
+                          (let* ((n (length sv))
+                                 (start (case op
+                                          (:gt (sorted-bucket-lower sv lval t))
+                                          (:ge (sorted-bucket-lower sv lval nil))
+                                          (t 0)))
+                                 (end (case op
+                                        (:lt (sorted-bucket-upper sv lval t))
+                                        (:le (sorted-bucket-upper sv lval nil))
+                                        (t n))))
+                            (return-from %try-exec-simple-range-limit
+                              (values outnames
+                                      (%project-sorted-range-limit-fast
+                                       sv start end desc-p
+                                       tie-ci tie-desc-p tie-nulls-first-p
+                                       lim cis c0 c1 ncols)
+                                      t))))))))))))))))
+
 (defun %exec-simple-point-lookup (stmt db params)
   "Zero-overhead fast path for single-table `SELECT col1, ... FROM tbl WHERE col = val`
 or `WHERE col op1 val1 AND col op2 val2` (range on one BINARY column), where val is a
 literal or numbered parameter ($1..$N), with no aggregates, windows, GROUP BY, HAVING,
 ORDER BY, LIMIT, OFFSET, DISTINCT, CTEs, virtual tables, implicit rowid refs, or
 affinity-converting comparisons.
+Also dispatches cached/uncached single-table `WHERE col op val ORDER BY col [ASC|DESC][, col2 ...] LIMIT N`.
 Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to fall back."
   (when *cte-env*
     (return-from %exec-simple-point-lookup (values nil nil nil)))
-  ;; Fast path: bounded EQ-keyed cache hit for single-table `col = $N` / `col = lit`.
+  ;; Fast path: bounded EQ-keyed cache hit for single-table `col = $N` / `col = lit`
+  ;; (15-slot vector) or range-scan ORDER BY LIMIT (22-slot vector).
   (let ((plan (gethash stmt *prepared-point-lookup-cache*)))
     (when plan
+      (when (= (length plan) 22)
+        (multiple-value-bind (rcols rrows rhit)
+            (%exec-range-limit-plan plan params db)
+          (when rhit
+            (return-from %exec-simple-point-lookup (values rcols rrows t))))
+        (return-from %exec-simple-point-lookup (values nil nil nil)))
       (let ((tt (asql-db-temp-tables db))
             (tv (asql-db-temp-views db))
             (fts (asql-db-fts-tables db))
@@ -1027,12 +1318,14 @@ Returns (values OUTNAMES ROWS T) when handled, or (values NIL NIL NIL) to fall b
                                     t))))))))))))))
   (when (or (stmt-select-group-by stmt)
             (stmt-select-having stmt)
-            (stmt-select-order-by stmt)
-            (stmt-select-limit stmt)
             (stmt-select-offset stmt)
             (stmt-select-distinct stmt)
             (stmt-select-distinct-on stmt))
     (return-from %exec-simple-point-lookup (values nil nil nil)))
+  (when (or (stmt-select-order-by stmt)
+            (stmt-select-limit stmt))
+    (return-from %exec-simple-point-lookup
+      (%try-exec-simple-range-limit stmt db params)))
   (let ((from (stmt-select-from stmt))
         (where (stmt-select-where stmt))
         (items (stmt-select-columns stmt)))
