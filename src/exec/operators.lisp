@@ -560,6 +560,17 @@ NULL, BLOB and non-finite floats yield NIL."
     ((string= name "pg_get_expr")
      (let ((v (first args)))
        (if (or (null v) (sql-null-p v)) +sql-null+ (sql-to-text v))))
+    ((string= name "pg_encoding_to_char")
+     (let ((v (first args)))
+       (if (or (null v) (sql-null-p v))
+           +sql-null+
+           (if (= (sql-to-integer v) 6) "UTF8" "SQL_ASCII"))))
+    ((string= name "array_length")
+     (let ((v (first args)))
+       (if (or (null v) (sql-null-p v)) +sql-null+ 0)))
+    ((string= name "array_to_string")
+     (let ((v (first args)))
+       (if (or (null v) (sql-null-p v)) +sql-null+ (sql-to-text v))))
     ((string= name "typeof")
      (let ((v (first args)))
        (cond ((sql-null-p v) "null")
@@ -2774,7 +2785,7 @@ typcategory typlen typbyval typelem typarray).")
 
 (defparameter *pg-catalog-table-names*
   '("pg_class" "pg_namespace" "pg_type" "pg_am"
-    "pg_attribute" "pg_attrdef" "pg_collation" "pg_database" "pg_settings"
+    "pg_attribute" "pg_attrdef" "pg_collation" "pg_database" "pg_index" "pg_settings"
     "pg_roles" "pg_user"
     "pg_tables" "pg_views" "pg_indexes")
   "Virtual tables this build serves under the pg_catalog schema.")
@@ -3002,14 +3013,31 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
       ((string= lc "pg_collation")
        (values '("oid" "collname") (list (vector 100 "default"))))
       ((string= lc "pg_database")
-       (values '("oid" "datname" "datdba" "encoding")
-               (list (vector 13442 "arterial" 10 6))))
+       (values '("oid" "datname" "datdba" "encoding" "datlocprovider"
+                 "datcollate" "datctype" "daticulocale" "datacl" "dattablespace")
+               (list (vector 13442 "arterial" 10 6 "c"
+                             "en_US.UTF-8" "en_US.UTF-8" +sql-null+ +sql-null+ 1663))))
+      ((string= lc "pg_index")
+       (values '("indexrelid" "indrelid" "indisunique" "indisprimary" "indkey")
+               (let ((rows nil))
+                 (dolist (iname (pg-sorted-index-names db))
+                   (let* ((idx (gethash iname (asql-db-indexes db)))
+                          (tname (asql-index-table idx)))
+                     (push (vector (pg-class-oid "i" iname)
+                                   (pg-class-oid "r" tname)
+                                   (if (asql-index-unique idx) 1 0)
+                                   0
+                                   "1")
+                           rows)))
+                 (nreverse rows))))
       ((string= lc "pg_settings")
        (values '("name" "setting")
                (pg-settings-rows db)))
       ((or (string= lc "pg_roles") (string= lc "pg_user"))
-       (values '("oid" "rolname" "rolsuper" "rolcanlogin")
-               (list (vector 10 "postgres" 1 1))))
+       (values '("oid" "rolname" "rolsuper" "rolcanlogin"
+                 "rolinherit" "rolcreaterole" "rolcreatedb"
+                 "rolconnlimit" "rolvaliduntil" "rolreplication" "rolbypassrls")
+               (list (vector 10 "postgres" 1 1 1 1 1 -1 +sql-null+ 1 1))))
       ((string= lc "pg_tables")
        (values '("schemaname" "tablename" "tableowner")
                (mapcar (lambda (n) (vector "public" n "postgres"))
