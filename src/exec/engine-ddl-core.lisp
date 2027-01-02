@@ -3373,6 +3373,7 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
       (%drop-policy-stmt-p stmt)
       (%comment-on-stmt-p stmt)
       (%drop-cast-stmt-p stmt)
+      (and (consp stmt) (eq (car stmt) :create-index-on-only))
       (asql.sql::stmt-create-role-p stmt)
       (asql.sql::stmt-drop-role-p stmt)
       (asql.sql::stmt-grant-p stmt)
@@ -3416,6 +3417,7 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
       (%drop-policy-stmt-p stmt)
       (%comment-on-stmt-p stmt)
       (%drop-cast-stmt-p stmt)
+      (and (consp stmt) (eq (car stmt) :create-index-on-only))
       (asql.sql::stmt-create-role-p stmt)
       (asql.sql::stmt-drop-role-p stmt)
       (asql.sql::stmt-grant-p stmt)
@@ -4293,6 +4295,10 @@ containing only resolved permanent target names when mixed."
                      ((%drop-policy-stmt-p stmt) (exec-drop-policy db stmt))
                      ((%comment-on-stmt-p stmt) (exec-comment-on db stmt))
                      ((%drop-cast-stmt-p stmt) (exec-drop-cast db stmt))
+                     ((and (consp stmt) (eq (car stmt) :create-index-on-only))
+                      (exec-statement-1 db (second stmt) params))
+                     ((and (consp stmt) (eq (car stmt) :for-lock))
+                      (exec-statement-1 db (second stmt) params))
                      ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
                      ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
                      (t (error 'sql-unsupported-error
@@ -8445,9 +8451,21 @@ Returns (values BEFORE AFTER) or NIL."
                 :message (format nil "role \"~A\" does not exist" trimmed)))
        (values :role trimmed))
       (:cast
-       (values :cast (%pg-w55-norm-cast-comment-key trimmed)))
+       (let ((ck (%pg-w55-norm-cast-comment-key trimmed)))
+         (when error-p
+           (let ((sep (search " AS " ck)))
+             (unless (and sep (pg-lookup-cast db (subseq ck 0 sep) (subseq ck (+ sep 4))))
+               (error 'sql-runtime-error :code "42704"
+                      :message (format nil "cast \"~A\" does not exist" trimmed)))))
+         (values :cast ck)))
       (:policy
-       (values :policy (%pg-w55-norm-policy-comment-key db trimmed error-p)))
+       (let ((pk (%pg-w55-norm-policy-comment-key db trimmed error-p)))
+         (when error-p
+           (let ((sep (search " ON " pk)))
+             (unless (and sep (pg-lookup-policies db (subseq pk (+ sep 4)) (subseq pk 0 sep)))
+               (error 'sql-runtime-error :code "42704"
+                      :message (format nil "policy \"~A\" does not exist" trimmed)))))
+         (values :policy pk)))
       ((:database :extension :language :tablespace)
        (values obj-kind (string-downcase trimmed)))
       (otherwise
@@ -10608,7 +10626,11 @@ Returns (VALUES updated-infos clean-uniques)."
       (%require-inherits-helpers))
     (let ((parent-tbls (when inherits
                          (%inherits-resolve-parents db name inherits temp)))
-          (table-checks (stmt-create-table-checks stmt))
+          (table-checks (mapcar (lambda (c)
+                                  (if (and (consp c) (eq (car c) :no-inherit))
+                                      (second c)
+                                      c))
+                                (stmt-create-table-checks stmt)))
           (table-uniques nil)
           (nnd-uniques nil)
           (defs (stmt-create-table-columns stmt))
@@ -10658,10 +10680,17 @@ Returns (VALUES updated-infos clean-uniques)."
                               :type-given (asql.sql::col-def-type-given cd)
                               :collation (string-upcase
                                           (or (asql.sql::col-def-collation cd) "BINARY"))
-                              :generated-expr (asql.sql::col-def-generated-expr cd)
+                              :generated-expr (let ((ge (asql.sql::col-def-generated-expr cd)))
+                                                (if (and (consp ge) (eq (car ge) :identity))
+                                                    nil
+                                                    ge))
                               :generated-text (asql.sql::col-def-generated-text cd)
                               :generated-stored-p (asql.sql::col-def-generated-stored-p cd)
-                              :checks (col-def-checks cd)
+                              :checks (mapcar (lambda (c)
+                                                (if (and (consp c) (eq (car c) :no-inherit))
+                                                    (second c)
+                                                    c))
+                                              (col-def-checks cd))
                               :fks (col-def-references cd))
                 infos)))
       (setq infos (nreverse infos))
