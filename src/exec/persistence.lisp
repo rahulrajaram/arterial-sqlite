@@ -405,11 +405,15 @@ Returns (values first-page last-page rowids snap)."
         (unwind-protect
              (dolist (r rows)
                (let* ((len (%fast-row-encoded-length r))
-                      (need (+ asql.storage::+slot-size+ len)))
-                 (when (> need max-cell)
+                      (overflow-p (> (+ asql.storage::+slot-size+ len) max-cell))
+                      (cell-len (if overflow-p
+                                    asql.storage::+heap-overflow-cell-size+
+                                    len))
+                      (need (+ asql.storage::+slot-size+ cell-len)))
+                 (when (and overflow-p (> len #xffffffff))
                    (error 'sql-runtime-error
-                          :message (format nil "row of ~D bytes does not fit a ~D byte page"
-                                           len asql.storage::+page-size+)))
+                          :message (format nil "row of ~D bytes exceeds maximum overflow row size"
+                                           len)))
                  (when (> need (- free-end free-start))
                    (asql.storage::page-set-nslots buf nslots)
                    (asql.storage::page-set-free-start buf free-start)
@@ -427,18 +431,36 @@ Returns (values first-page last-page rowids snap)."
                              nslots 0
                              free-start asql.storage::+page-header-size+
                              free-end asql.storage::+page-size+))))
-                 (let ((end (- free-end len)))
-                   (%fast-encode-row-into buf end r)
+                 (let ((end (- free-end cell-len)))
+                   (if overflow-p
+                       (let* ((bytes (asql.storage::make-octet-vec len))
+                              (end-pos (%fast-encode-row-into bytes 0 r))
+                              (ov-pid nil)
+                              (installed nil))
+                         (unless (= end-pos len)
+                           (error 'io-error
+                                  :message (format nil "overflow row encoding length mismatch (~D vs ~D)"
+                                                   end-pos len)))
+                         (setq ov-pid (asql.storage::%overflow-write-chain pager bytes len))
+                         (unwind-protect
+                              (progn
+                                (asql.storage::%encode-overflow-cell buf end len ov-pid)
+                                (setq installed t))
+                           (unless installed
+                             (ignore-errors (asql.storage::%overflow-free-chain pager ov-pid)))))
+                       (%fast-encode-row-into buf end r))
                    (setf (aref buf free-start) (logand end #xff)
                          (aref buf (+ free-start 1)) (logand (ash end -8) #xff)
-                         (aref buf (+ free-start 2)) (logand len #xff)
-                         (aref buf (+ free-start 3)) (logand (ash len -8) #xff))
+                         (aref buf (+ free-start 2)) (logand cell-len #xff)
+                         (aref buf (+ free-start 3)) (logand (ash cell-len -8) #xff))
                    (push (+ pid-base nslots) ids)
                    (when record-snap-p
                      (setf (aref snap-vecs snap-idx) r
                            (aref snap-pids snap-idx) pid
                            (aref snap-slots snap-idx) nslots
-                           (aref snap-lens snap-idx) len)
+                           ;; -1 sentinel marks overflow rows so in-place/delete fast paths
+                           ;; fail closed to persist-db-incremental (which frees overflow chains).
+                           (aref snap-lens snap-idx) (if overflow-p -1 len))
                      (incf snap-idx))
                    (incf nslots)
                    (setq free-end end)
