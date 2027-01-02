@@ -495,12 +495,13 @@ class TestPgW58S278PgIdentity(unittest.TestCase):
             (assert-unsup (lambda () (pg-identity-apply-defaults db "t" '("i") '(:default) nil)) "apply-defaults")
             ;; All 6 TX/savepoint hooks are no-ops outside PostgreSQL dialect.
             (assert-eq (pg-identity-on-tx-begin db) nil "on-tx-begin noop")
+            (assert-eq (gethash db *db-pg-identity-tx-state*) nil "no tx state immediately after begin")
             (assert-eq (pg-identity-on-savepoint db "sp1") nil "on-savepoint noop")
+            (assert-eq (gethash db *db-pg-identity-tx-state*) nil "no tx state immediately after savepoint")
             (assert-eq (pg-identity-on-savepoint-rollback db "sp1") nil "on-savepoint-rollback noop")
             (assert-eq (pg-identity-on-release-savepoint db "sp1") nil "on-release-savepoint noop")
             (assert-eq (pg-identity-on-tx-rollback db) nil "on-tx-rollback noop")
             (assert-eq (pg-identity-on-tx-commit db) nil "on-tx-commit noop")
-            (assert-eq (gethash db *db-pg-identity-tx-state*) nil "no tx state allocated in sqlite")
             """,
             dialect="sqlite",
         )

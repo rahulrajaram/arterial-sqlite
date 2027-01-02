@@ -6684,6 +6684,9 @@ after replay so any violation against concurrent SHARED state is rejected with
           (setting-set db "transaction_read_only"
                        (or (setting-get db "default_transaction_read_only")
                            "off"))
+          (setting-set db "transaction_deferrable"
+                       (or (setting-get db "default_transaction_deferrable")
+                           "off"))
           (when shared
             (%prune-dead-serial-seqs shared)
             (%clear-retired-serial-seqs shared)
@@ -6796,6 +6799,7 @@ after replay so any violation against concurrent SHARED state is rejected with
       (asql.sql::stmt-explain-p stmt)
       (asql.sql::stmt-set-p stmt) (asql.sql::stmt-show-p stmt)
       (asql.sql::stmt-reset-p stmt)
+      (and (consp stmt) (eq (car stmt) :set-transaction))
       (and (fboundp 'asql.sql::stmt-set-constraints-p)
            (funcall 'asql.sql::stmt-set-constraints-p stmt))))
 
@@ -6826,7 +6830,9 @@ after replay so any violation against concurrent SHARED state is rejected with
       (not (or (stmt-read-only-p stmt)
                (stmt-begin-p stmt)
                (stmt-commit-p stmt)
+               (and (consp stmt) (eq (car stmt) :commit-chain))
                (stmt-rollback-p stmt)
+               (and (consp stmt) (eq (car stmt) :rollback-chain))
                (stmt-rollback-to-p stmt)
                (stmt-savepoint-p stmt)
                (stmt-release-p stmt)
@@ -8091,8 +8097,10 @@ caches, index flags, and dirty tracking on any error)."
              (is-busy-pragma (and is-pragma (string= pname "busy_timeout")))
              (is-wal-ckpt-pragma (and is-pragma (string= pname "wal_checkpoint")))
              (is-locking-mode-pragma (and is-pragma (string= pname "locking_mode")))
-             (is-commit (stmt-commit-p stmt))
-             (is-rollback (stmt-rollback-p stmt))
+             (is-commit (or (stmt-commit-p stmt)
+                            (and (consp stmt) (eq (car stmt) :commit-chain))))
+             (is-rollback (or (stmt-rollback-p stmt)
+                              (and (consp stmt) (eq (car stmt) :rollback-chain))))
              (is-tx-ctrl (or (stmt-begin-p stmt) is-commit is-rollback
                              (stmt-rollback-to-p stmt) (stmt-savepoint-p stmt)
                              (stmt-release-p stmt)))
@@ -8328,6 +8336,7 @@ caches, index flags, and dirty tracking on any error)."
     ("datestyle" . "ISO, MDY")
     ("default_transaction_isolation" . "read committed")
     ("default_transaction_read_only" . "off")
+    ("default_transaction_deferrable" . "off")
     ("extra_float_digits" . "1")
     ("integer_datetimes" . "on")
     ("intervalstyle" . "postgres")
@@ -8343,7 +8352,8 @@ caches, index flags, and dirty tracking on any error)."
     ("standard_conforming_strings" . "on")
     ("timezone" . "UTC")
     ("transaction_isolation" . "read committed")
-    ("transaction_read_only" . "off"))
+    ("transaction_read_only" . "off")
+    ("transaction_deferrable" . "off"))
   "Default session settings: (name . text-value) pairs.")
 
 (defun db-settings (db)
@@ -8366,6 +8376,23 @@ caches, index flags, and dirty tracking on any error)."
 (defun setting-reset (db name)
   (remhash name (db-settings db))
   (values))
+
+(defun exec-set-transaction (db stmt)
+  "Apply combined (:set-transaction :isolation ... :read-only ... :deferrable ...)."
+  (let* ((opts (cdr stmt))
+         (iso (getf opts :isolation))
+         (ro (getf opts :read-only))
+         (def (getf opts :deferrable)))
+    (when iso
+      (exec-set db (asql.sql::make-stmt-set :name "transaction_isolation" :value iso)))
+    (when ro
+      (exec-set db (asql.sql::make-stmt-set
+                    :name "transaction_read_only"
+                    :value (if (eq ro :read-only) "on" "off"))))
+    (when def
+      (setting-set db "transaction_deferrable"
+                   (if (eq def :deferrable) "on" "off"))))
+  (make-exec-result :command-p t :tag "SET"))
 
 (defun exec-set (db stmt)
   "SET name = value / SET name TO value / SET name TO DEFAULT."

@@ -2156,8 +2156,12 @@ Returns :ROLLBACK-TO for a single `ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>'
             (when (and stmts (null (cdr stmts)))
               (let ((st (first stmts)))
                 (cond ((asql.sql:stmt-rollback-to-p st) :rollback-to)
-                      ((asql.sql:stmt-rollback-p st) :rollback)
-                      ((asql.sql:stmt-commit-p st) :commit)
+                      ((or (asql.sql:stmt-rollback-p st)
+                           (and (consp st) (eq (car st) :rollback-chain)))
+                       :rollback)
+                      ((or (asql.sql:stmt-commit-p st)
+                           (and (consp st) (eq (car st) :commit-chain)))
+                       :commit)
                       (t nil)))))
         (error () nil)))))
 
@@ -2622,7 +2626,9 @@ SAVEPOINT, COMMIT, and ROLLBACK."
             ((and was-tx (not now-tx))
              (when (or (eq tx-kind :rollback)
                        (eq tx-kind :commit)
-                       (and parsed-stmt (asql.sql:stmt-rollback-p parsed-stmt)))
+                       (and parsed-stmt
+                            (or (asql.sql:stmt-rollback-p parsed-stmt)
+                                (and (consp parsed-stmt) (eq (car parsed-stmt) :rollback-chain)))))
                (setf (pg-session-session-tz sess) (pg-session-tx-entry-tz sess)
                      (pg-session-session-scs sess) (pg-session-tx-entry-scs sess)))
              (setf (pg-session-local-tz sess) nil

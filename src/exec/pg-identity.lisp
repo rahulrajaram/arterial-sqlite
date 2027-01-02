@@ -144,6 +144,10 @@ Caller must hold WITH-TYPE-CATALOG-LOCK."
     (when cat-ht
       (maphash (lambda (other-tkey col-ht)
                  (when (string= (%pg-identity-schema-prefix other-tkey) schema)
+                   ;; Reserve the table relation name itself (PG shares relation namespace).
+                   (let* ((dot (position #\. other-tkey))
+                          (bare-rel (if dot (subseq other-tkey (1+ dot)) other-tkey)))
+                     (setf (gethash bare-rel used) t))
                    (maphash (lambda (col def)
                               (declare (ignore col))
                               (let ((sn (pg-identity-def-seq-name def)))

@@ -516,8 +516,6 @@ class TestPgW27S96ParserAst(unittest.TestCase):
                 "DROP TABLE s96_tx, s96_tx2",
                 "SELECT (ARRAY[1,2,3])[1:2]",
                 "WITH t AS (INSERT INTO s96_tx VALUES (9) RETURNING *) SELECT * FROM t",
-                "COMMIT AND CHAIN",
-                "ROLLBACK AND CHAIN",
                 "DECLARE c1 SCROLL CURSOR FOR SELECT 1",
                 "VACUUM (ANALYZE) s96_tx",
                 "SELECT FROM generate_series(1, 2) UNION SELECT FROM generate_series(1, 2)",
