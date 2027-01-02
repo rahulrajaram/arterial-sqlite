@@ -2217,12 +2217,21 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
   (and (fboundp 'asql.sql::stmt-drop-type-p)
        (funcall 'asql.sql::stmt-drop-type-p stmt)))
 
+(defun %stmt-create-domain-p (stmt)
+  (and (fboundp 'asql.sql::stmt-create-domain-p)
+       (funcall 'asql.sql::stmt-create-domain-p stmt)))
+
+(defun %stmt-drop-domain-p (stmt)
+  (and (fboundp 'asql.sql::stmt-drop-domain-p)
+       (funcall 'asql.sql::stmt-drop-domain-p stmt)))
+
 (defun stmt-schema-mutating-p (stmt)
   (or (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
+      (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
       (stmt-create-trigger-p stmt) (stmt-drop-trigger-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
       (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)
@@ -2239,6 +2248,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
+      (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
       (stmt-create-trigger-p stmt) (stmt-drop-trigger-p stmt)
       (stmt-create-virtual-table-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
@@ -2255,6 +2265,9 @@ during tx-replay-into-shared regardless of later shadowing)."
       (and (%stmt-create-type-p stmt)
            (fboundp 'asql.sql::stmt-create-type-temp)
            (funcall 'asql.sql::stmt-create-type-temp stmt))
+      (and (%stmt-create-domain-p stmt)
+           (fboundp 'asql.sql::stmt-create-domain-temp)
+           (funcall 'asql.sql::stmt-create-domain-temp stmt))
       (and (stmt-create-trigger-p stmt) (stmt-create-trigger-temp stmt))
       (and (stmt-create-virtual-table-p stmt) (stmt-create-virtual-table-temp stmt))))
 
@@ -2295,6 +2308,12 @@ during tx-replay-into-shared regardless of later shadowing)."
                        (funcall 'asql.sql::stmt-drop-type-names stmt))))
        (and names
             (every (lambda (tn) (%type-name-temp-p db tn))
+                   names))))
+    ((%stmt-drop-domain-p stmt)
+     (let ((names (and (fboundp 'asql.sql::stmt-drop-domain-names)
+                       (funcall 'asql.sql::stmt-drop-domain-names stmt))))
+       (and names
+            (every (lambda (dn) (%domain-name-temp-p db dn))
                    names))))
     ((stmt-create-trigger-p stmt)
      (or (and (stmt-create-trigger-temp stmt) t)
@@ -2412,8 +2431,18 @@ own definition reads a temp table IS caught."
         (let ((ty (find-composite-type db tn)))
           (and ty (asql-type-temp ty) t)))))
 
+(defun %domain-name-temp-p (db tn)
+  "T when domain name TN is pg_temp./temp.-qualified or resolves to a TEMP domain in DB."
+  (when (stringp tn)
+    (or (eq (%pg-parse-type-name tn) :temp)
+        (let ((dom (find-domain db tn)))
+          (and dom (asql-domain-temp dom) t)))))
+
 (defvar *tx-drop-type-perm-names* (%make-weak-db-table)
   "Weak map ASQL-DB -> (stmt . perm-names) captured pre-drop for mixed DROP TYPE replay.")
+
+(defvar *tx-drop-domain-perm-names* (%make-weak-db-table)
+  "Weak map ASQL-DB -> (stmt . perm-names) captured pre-drop for mixed DROP DOMAIN replay.")
 
 (defun %tx-rewrite-drop-type-perm (db stmt)
   "For STMT-DROP-TYPE in an isolated tx, return NIL if all targets are temp,
@@ -2440,6 +2469,32 @@ containing only permanent target names when mixed."
                             (funcall 'asql.sql::stmt-drop-type-if-exists stmt))
             :cascade (and (fboundp 'asql.sql::stmt-drop-type-cascade)
                           (funcall 'asql.sql::stmt-drop-type-cascade stmt))))))))
+
+(defun %tx-rewrite-drop-domain-perm (db stmt)
+  "For STMT-DROP-DOMAIN in an isolated tx, return NIL if all targets are temp,
+the original STMT if all targets are permanent, or a rewritten STMT-DROP-DOMAIN
+containing only permanent target names when mixed."
+  (multiple-value-bind (saved saved-found)
+      (with-type-catalog-lock
+        (let ((entry (gethash db *tx-drop-domain-perm-names*)))
+          (remhash db *tx-drop-domain-perm-names*)
+          (if (and entry (eq (car entry) stmt))
+              (values (cdr entry) t)
+              (values nil nil))))
+    (let* ((names (and (fboundp 'asql.sql::stmt-drop-domain-names)
+                       (funcall 'asql.sql::stmt-drop-domain-names stmt)))
+           (perm-names (if saved-found
+                           saved
+                           (remove-if (lambda (dn) (%domain-name-temp-p db dn)) names))))
+      (cond
+        ((null perm-names) nil)
+        ((= (length perm-names) (length names)) stmt)
+        (t (funcall 'asql.sql::make-stmt-drop-domain
+                    :names perm-names
+                    :if-exists (and (fboundp 'asql.sql::stmt-drop-domain-if-exists)
+                                    (funcall 'asql.sql::stmt-drop-domain-if-exists stmt))
+                    :cascade (and (fboundp 'asql.sql::stmt-drop-domain-cascade)
+                                  (funcall 'asql.sql::stmt-drop-domain-cascade stmt))))))))
 
 (defun %tx-rewrite-truncate-perm (db stmt)
   "For STMT-TRUNCATE in an isolated tx, return NIL if all targets are temp,
@@ -2469,6 +2524,8 @@ containing only resolved permanent target names when mixed."
                        (%tx-rewrite-truncate-perm db stmt))
                       ((%stmt-drop-type-p stmt)
                        (%tx-rewrite-drop-type-perm db stmt))
+                      ((%stmt-drop-domain-p stmt)
+                       (%tx-rewrite-drop-domain-perm db stmt))
                       (t stmt))))
       (when rec-stmt
         (let ((serials (and (consp *tx-serial-allocs*)
@@ -2532,7 +2589,8 @@ containing only resolved permanent target names when mixed."
 (defun %type-tx-commit (db)
   (with-type-catalog-lock
     (remhash db *db-type-tx-state*)
-    (remhash db *tx-drop-type-perm-names*)))
+    (remhash db *tx-drop-type-perm-names*)
+    (remhash db *tx-drop-domain-perm-names*)))
 
 (defun %type-tx-rollback (db)
   (with-type-catalog-lock
@@ -2540,7 +2598,8 @@ containing only resolved permanent target names when mixed."
       (when present-p
         (%type-catalog-restore-locked db (car state))
         (remhash db *db-type-tx-state*)))
-    (remhash db *tx-drop-type-perm-names*)))
+    (remhash db *tx-drop-type-perm-names*)
+    (remhash db *tx-drop-domain-perm-names*)))
 
 (defun %type-tx-savepoint (db name)
   (let* ((key (string-downcase name))
@@ -2737,6 +2796,46 @@ containing only resolved permanent target names when mixed."
                         (when (and isolated-tx-p (< (length perm-names) (length names)))
                           (with-type-catalog-lock
                             (setf (gethash db *tx-drop-type-perm-names*)
+                                  (cons stmt perm-names))))
+                        res))
+                     ((%stmt-create-domain-p stmt)
+                      (unless (postgres-dialect-p)
+                        (error 'sql-unsupported-error
+                               :message "CREATE DOMAIN is only supported in PostgreSQL dialect"))
+                      (exec-create-domain
+                       db
+                       (funcall 'asql.sql::stmt-create-domain-name stmt)
+                       (funcall 'asql.sql::stmt-create-domain-base-type stmt)
+                       :temp (and (fboundp 'asql.sql::stmt-create-domain-temp)
+                                  (funcall 'asql.sql::stmt-create-domain-temp stmt))
+                       :not-null (and (fboundp 'asql.sql::stmt-create-domain-not-null)
+                                      (funcall 'asql.sql::stmt-create-domain-not-null stmt))
+                       :default (and (fboundp 'asql.sql::stmt-create-domain-default)
+                                     (funcall 'asql.sql::stmt-create-domain-default stmt))
+                       :default-text (and (fboundp 'asql.sql::stmt-create-domain-default-text)
+                                          (funcall 'asql.sql::stmt-create-domain-default-text stmt))
+                       :checks (and (fboundp 'asql.sql::stmt-create-domain-checks)
+                                    (funcall 'asql.sql::stmt-create-domain-checks stmt))))
+                     ((%stmt-drop-domain-p stmt)
+                      (unless (postgres-dialect-p)
+                        (error 'sql-unsupported-error
+                               :message "DROP DOMAIN is only supported in PostgreSQL dialect"))
+                      (let* ((names (funcall 'asql.sql::stmt-drop-domain-names stmt))
+                             (isolated-tx-p (and (db-isolated-p db) (asql-db-tx-active db)))
+                             (perm-names (when isolated-tx-p
+                                           (with-type-catalog-lock
+                                             (remhash db *tx-drop-domain-perm-names*))
+                                           (remove-if (lambda (dn) (%domain-name-temp-p db dn)) names)))
+                             (res (exec-drop-domains-multi
+                                   db
+                                   names
+                                   :if-exists (and (fboundp 'asql.sql::stmt-drop-domain-if-exists)
+                                                   (funcall 'asql.sql::stmt-drop-domain-if-exists stmt))
+                                   :cascade (and (fboundp 'asql.sql::stmt-drop-domain-cascade)
+                                                 (funcall 'asql.sql::stmt-drop-domain-cascade stmt)))))
+                        (when (and isolated-tx-p (< (length perm-names) (length names)))
+                          (with-type-catalog-lock
+                            (setf (gethash db *tx-drop-domain-perm-names*)
                                   (cons stmt perm-names))))
                         res))
                      ((stmt-create-trigger-p stmt) (exec-create-trigger db stmt))
