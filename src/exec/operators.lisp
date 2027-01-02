@@ -272,6 +272,7 @@ holds COALESCE(left.c, right.c) as SQLite requires."
   '("count" "sum" "avg" "total" "min" "max" "group_concat"
     "bool_and" "every" "bool_or"
     "array_agg" "json_agg" "jsonb_agg" "json_object_agg" "jsonb_object_agg"
+    "json_object_agg_unique" "jsonb_object_agg_unique"
     "geopoly_group_bbox"
     "string_agg" "json_group_array" "json_group_object"
     "jsonb_group_array" "jsonb_group_object"
@@ -296,7 +297,9 @@ over the window frame, never by the GROUP BY aggregation)."
                      (member nm '("array_agg" "json_agg" "jsonb_agg") :test #'string=))
                 (= nargs 1))
                ((and (postgres-dialect-p)
-                     (member nm '("json_object_agg" "jsonb_object_agg") :test #'string=))
+                     (member nm '("json_object_agg" "jsonb_object_agg"
+                                  "json_object_agg_unique" "jsonb_object_agg_unique")
+                             :test #'string=))
                 (= nargs 2))
                ((and (string= nm "geopoly_group_bbox")
                      (fboundp 'geopoly-agg-group-bbox))
@@ -431,7 +434,9 @@ validating FILTER clauses and deduplicating equivalent nodes."
                          (/= (length args) 1)
                          (not (and (postgres-dialect-p)
                                    (= (length args) 2)
-                                   (member nm '("json_object_agg" "jsonb_object_agg") :test #'string=))))
+                                   (member nm '("json_object_agg" "jsonb_object_agg"
+                                                "json_object_agg_unique" "jsonb_object_agg_unique")
+                                           :test #'string=))))
                 (error 'sql-runtime-error
                        :message "DISTINCT aggregates must have exactly one argument"))
               (let* ((kind (cond
@@ -754,7 +759,9 @@ returning the hash table mapping AST node -> value."
                (/= (length (func-expr-args node)) 1)
                (not (and (postgres-dialect-p)
                          (= (length (func-expr-args node)) 2)
-                         (member nm '("json_object_agg" "jsonb_object_agg") :test #'string=))))
+                         (member nm '("json_object_agg" "jsonb_object_agg"
+                                      "json_object_agg_unique" "jsonb_object_agg_unique")
+                                 :test #'string=))))
       (error 'sql-runtime-error
              :message "DISTINCT aggregates must have exactly one argument"))
     (cond
@@ -1017,15 +1024,22 @@ returning the hash table mapping AST node -> value."
                    (if firstp (setq firstp nil) (write-string ", " out))
                    (write-string it out)))
                (write-char #\] out)))))
-      ((and (postgres-dialect-p) (member nm '("json_object_agg" "jsonb_object_agg") :test #'string=))
+      ((and (postgres-dialect-p)
+            (member nm '("json_object_agg" "jsonb_object_agg"
+                         "json_object_agg_unique" "jsonb_object_agg_unique")
+                    :test #'string=))
        (when (null rows)
          (return-from compute-aggregate +sql-null+))
        (let* ((args (func-expr-args node))
               (ke (first args))
               (ve (second args))
-              (is-jsonb (string= nm "jsonb_object_agg"))
+              (is-jsonb (member nm '("jsonb_object_agg" "jsonb_object_agg_unique")
+                                :test #'string=))
+              (is-unique (member nm '("json_object_agg_unique" "jsonb_object_agg_unique")
+                                 :test #'string=))
               (base-ec (%make-schema-ectx groups db params outers))
               (seen (when distinct (make-hash-table :test 'equal)))
+              (unique-keys (when is-unique (make-hash-table :test 'equal)))
               (entries nil)
               (pairs nil))
          (when (or (%pg-array-ast-p ke base-ec)
@@ -1049,6 +1063,11 @@ returning the hash table mapping AST node -> value."
                     (val-rep (if is-jsonb
                                  (%pg-jsonb-expr->jnode ve ec)
                                  (%pg-json-build-elem->text ve ec))))
+               (when is-unique
+                 (if (nth-value 1 (gethash key-str unique-keys))
+                     (error 'sql-runtime-error :code "22030"
+                            :message (format nil "duplicate JSON object key value: ~S" key-str))
+                     (setf (gethash key-str unique-keys) t)))
                (if distinct
                    (let* ((raw-val (eval-expr ve ec))
                           (val-key (if is-jsonb
@@ -1510,14 +1529,14 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
           (%pg-infer-array-elem-type (func-expr-args e) ec))
          ((member fn '("json" "json_object" "json_build_object" "json_build_array"
                        "to_json" "array_to_json" "row_to_json" "json_strip_nulls"
-                       "json_extract_path" "json_agg" "json_object_agg")
+                       "json_extract_path" "json_agg" "json_object_agg" "json_object_agg_unique")
                   :test #'string=)
           "json")
          ((member fn '("jsonb" "jsonb_object" "jsonb_build_object" "jsonb_build_array"
                        "to_jsonb" "jsonb_set" "jsonb_set_lax" "jsonb_insert"
                        "jsonb_strip_nulls" "jsonb_concat"
                        "jsonb_delete" "jsonb_delete_path" "jsonb_extract_path"
-                       "jsonb_agg" "jsonb_object_agg")
+                       "jsonb_agg" "jsonb_object_agg" "jsonb_object_agg_unique")
                   :test #'string=)
           "jsonb")
          ((member fn '("jsonb_pretty" "json_extract_path_text" "jsonb_extract_path_text"
@@ -6725,14 +6744,14 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
          ((string= fn "__asql_pg_array_lit") '(:disallowed "array"))
          ((member fn '("json" "json_object" "json_build_object" "json_build_array"
                        "to_json" "array_to_json" "row_to_json" "json_strip_nulls"
-                       "json_extract_path" "json_agg" "json_object_agg")
+                       "json_extract_path" "json_agg" "json_object_agg" "json_object_agg_unique")
                   :test #'string=)
           :json)
          ((member fn '("jsonb" "jsonb_object" "jsonb_build_object" "jsonb_build_array"
                        "to_jsonb" "jsonb_set" "jsonb_set_lax" "jsonb_insert"
                        "jsonb_strip_nulls" "jsonb_concat"
                        "jsonb_delete" "jsonb_delete_path" "jsonb_extract_path"
-                       "jsonb_agg" "jsonb_object_agg")
+                       "jsonb_agg" "jsonb_object_agg" "jsonb_object_agg_unique")
                   :test #'string=)
           :jsonb)
          ((member fn '("json_extract_path_text" "jsonb_extract_path_text"
@@ -8206,6 +8225,9 @@ Raises SQLSTATE 22023 on invalid syntax."
                (string-equal (pg-trim-ws ty) "record")
                (%row-like-p inner))
           v)
+         ((and (postgres-dialect-p)
+               (string-equal (pg-trim-ws ty) "regclass"))
+          (%pg-oid->regclass v (ectx-db ec)))
          ((and (postgres-dialect-p) (%pg-json-or-jsonb-type-name-p ty))
           (%pg-cast-to-json-or-jsonb inner v ty ec))
          ((and (postgres-dialect-p)
@@ -10645,6 +10667,28 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
       (setf h (logand #xffffffff (* h 16777619))))
     (+ 16384 (mod h (- 2147483647 16384)))))
 
+(defun %pg-oid->regclass (v db)
+  "Resolve a PostgreSQL relation OID (or text value) to a regclass name."
+  (cond
+    ((sql-null-p v) +sql-null+)
+    (t
+     (let ((oid (cond ((integerp v) v)
+                      ((and (stringp v) (> (length v) 0) (every #'digit-char-p v))
+                       (parse-integer v))
+                      (t nil))))
+       (cond
+         ((null oid) (sql-to-text v))
+         ((= oid 1259) "pg_class")
+         (t
+          (or (and db
+                   (or (dolist (n (pg-sorted-table-names db))
+                         (when (= (pg-class-oid "r" n) oid) (return n)))
+                       (dolist (n (pg-sorted-index-names db))
+                         (when (= (pg-class-oid "i" n) oid) (return n)))
+                       (dolist (n (pg-sorted-view-names db))
+                         (when (= (pg-class-oid "v" n) oid) (return n)))))
+              (sql-to-text v))))))))
+
 (defun pg-format-type-name (typname)
   "Format a pg_type.typname the way PostgreSQL's format_type(oid, -1) does."
   (cond ((string= typname "bool") "boolean")
@@ -10727,6 +10771,10 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
 (defun pg-class-rows (db)
   "Dynamic pg_catalog.pg_class rows with stable deterministic OIDs."
   (let ((rows nil))
+    ;; Built-in pg_class self-row (canonical PostgreSQL RelationRelationId = 1259).
+    (push (vector 1259 "pg_class" 11 10 "r" 0 0 "p" 1 0 2
+                  0 0 0 0 0 0 0 "d" 0)
+          rows)
     (dolist (n (pg-sorted-table-names db))
       (let* ((tbl (gethash n (asql-db-tables db)))
              (nrows (length (asql-table-rows tbl)))
