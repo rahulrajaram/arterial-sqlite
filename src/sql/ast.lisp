@@ -477,7 +477,20 @@
             stmt-create-cast make-stmt-create-cast stmt-create-cast-p
             stmt-create-cast-src-type stmt-create-cast-dst-type
             stmt-create-cast-func stmt-create-cast-context
-            stmt-create-cast-inout-p)
+            stmt-create-cast-inout-p
+            stmt-create-enum make-stmt-create-enum stmt-create-enum-p
+            stmt-create-enum-name stmt-create-enum-labels
+            stmt-create-operator make-stmt-create-operator stmt-create-operator-p
+            stmt-create-operator-name stmt-create-operator-options
+            stmt-declare-cursor make-stmt-declare-cursor stmt-declare-cursor-p
+            stmt-declare-cursor-name stmt-declare-cursor-options
+            stmt-declare-cursor-query
+            stmt-merge make-stmt-merge stmt-merge-p
+            stmt-merge-target stmt-merge-alias stmt-merge-source
+            stmt-merge-on-expr stmt-merge-clauses
+            stmt-alter-index make-stmt-alter-index stmt-alter-index-p
+            stmt-alter-index-name stmt-alter-index-action
+            stmt-alter-index-args stmt-alter-index-if-exists)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -536,6 +549,27 @@
 ;;   [AS ASSIGNMENT | AS IMPLICIT]
 ;; CONTEXT is :explicit, :assignment, or :implicit.
 (defstruct stmt-create-cast src-type dst-type func context inout-p)
+
+;; CREATE TYPE [schema.]name AS ENUM ('label' [, ...])
+;; LABELS is a list of enum label strings (NIL when absent).
+(defstruct stmt-create-enum name labels)
+
+;; CREATE OPERATOR [schema.]name (option = value [, ...])
+;; OPTIONS is an alist of operator parameter entries (NIL when absent).
+(defstruct stmt-create-operator name options)
+
+;; DECLARE name [BINARY | INSENSITIVE | [NO] SCROLL] CURSOR
+;;   [WITH HOLD | WITHOUT HOLD] FOR query
+;; OPTIONS is a list/plist of cursor options; QUERY is the cursor query AST.
+(defstruct stmt-declare-cursor name options query)
+
+;; MERGE INTO [ONLY] target [[AS] alias] USING source ON on-expr
+;;   WHEN [NOT] MATCHED ...
+;; CLAUSES is a list of WHEN clause descriptors (NIL when absent).
+(defstruct stmt-merge target alias source on-expr clauses)
+
+;; ALTER INDEX [IF EXISTS] name action [args ...]
+(defstruct stmt-alter-index name action args if-exists)
 
 ;; SQLite compatibility: EXPLAIN [QUERY PLAN] <statement>.
 ;; PostgreSQL compatibility: EXPLAIN (opt [val], ...) <statement>, where
@@ -600,6 +634,11 @@
       (stmt-create-aggregate-p x)
       (stmt-create-rule-p x) (stmt-drop-rule-p x)
       (stmt-create-cast-p x)
+      (stmt-create-enum-p x)
+      (stmt-create-operator-p x)
+      (stmt-declare-cursor-p x)
+      (stmt-merge-p x)
+      (stmt-alter-index-p x)
       (stmt-show-p x) (stmt-reset-p x)
       (stmt-explain-p x) (stmt-vacuum-p x) (stmt-reindex-p x)
       (stmt-analyze-p x) (stmt-attach-p x) (stmt-detach-p x)
