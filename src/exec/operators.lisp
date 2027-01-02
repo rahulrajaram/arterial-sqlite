@@ -239,6 +239,59 @@ holds COALESCE(left.c, right.c) as SQLite requires."
                   :message (format nil "ambiguous column name: ~A" name)))
           (t (car matches)))))
 
+(defun %pg-resolve-tableoid (ec table)
+  "Resolve PostgreSQL system column TABLEOID to (values (vector oid) 0), or NIL."
+  (labels ((oid-for-group (g)
+             (let ((alias (colgroup-alias g)))
+               (when (and alias (> (length alias) 0))
+                 (let ((db (ectx-db ec))
+                       (lc (string-downcase alias)))
+                   (cond
+                     ((and db (fboundp 'pg-sorted-view-names)
+                           (member lc (pg-sorted-view-names db) :test #'string-equal))
+                      (pg-class-oid "v" lc))
+                     (t (pg-class-oid "r" lc)))))))
+           (find-in-frame (frame)
+             (when frame
+               (let ((groups (rowframe-groups frame)))
+                 (if table
+                     (dolist (g groups nil)
+                       (when (and (colgroup-alias g)
+                                  (string-equal (colgroup-alias g) table))
+                         (return (oid-for-group g))))
+                     (when (and groups (null (cdr groups)))
+                       (oid-for-group (first groups))))))))
+    (let ((oid (or (find-in-frame (ectx-frame ec))
+                   (dolist (f (ectx-outers ec) nil)
+                     (let ((o (find-in-frame f)))
+                       (when o (return o)))))))
+      (when oid
+        (values (vector oid) 0)))))
+
+(defun %pg-resolve-star-values (ec table)
+  "Resolve PostgreSQL `TABLE.*' (or unqualified `*') to the colgroup VALUES vector."
+  (let ((exc (ectx-excluded ec)))
+    (when (and exc table (string-equal table "excluded"))
+      (return-from %pg-resolve-star-values (colgroup-values exc))))
+  (labels ((find-group (frame)
+             (when frame
+               (let ((groups (rowframe-groups frame)))
+                 (if table
+                     (dolist (g groups nil)
+                       (when (and (colgroup-alias g)
+                                  (string= (colgroup-alias g) table))
+                         (return g)))
+                     (first groups))))))
+    (let ((g (or (find-group (ectx-frame ec))
+                 (dolist (f (ectx-outers ec) nil)
+                   (let ((h (find-group f)))
+                     (when h (return h)))))))
+      (if g
+          (colgroup-values g)
+          (error 'sql-runtime-error :code "42P01"
+                 :message (format nil "missing FROM-clause entry for table \"~A\""
+                                  (or table "")))))))
+
 (defun resolve-column (ec table name)
   "Resolve TABLE.NAME (TABLE may be NIL) to (values VALUES-VECTOR INDEX)."
   (let ((exc (ectx-excluded ec)))
@@ -258,6 +311,10 @@ holds COALESCE(left.c, right.c) as SQLite requires."
     (let ((th (and table (trigger-resolve-column table name))))
       (when th
         (return-from resolve-column (values (car th) (cdr th)))))
+    (when (and (postgres-dialect-p) (string-equal name "tableoid"))
+      (multiple-value-bind (vals idx) (%pg-resolve-tableoid ec table)
+        (when vals
+          (return-from resolve-column (values vals idx)))))
     (error 'sql-runtime-error :code "42703"
            :message (format nil "no such column: ~A"
                             (if table
@@ -5933,11 +5990,14 @@ When CI-P is true, character matching is case-insensitive."
 
 (defun %pg-eval-row-constructor (items ec)
   "Evaluate PostgreSQL `ROW(...)' or parenthesized record constructor ITEMS to composite text."
-  (let ((vec (make-array (length items)))
-        (i 0))
-    (dolist (it items (%pg-json-format-composite-row vec))
-      (setf (aref vec i) (%pg-eval-row-elem it ec))
-      (incf i))))
+  (let ((vals nil))
+    (dolist (it items)
+      (if (star-expr-p it)
+          (let ((sv (%pg-resolve-star-values ec (star-expr-table it))))
+            (dotimes (j (length sv))
+              (push (aref sv j) vals)))
+          (push (%pg-eval-row-elem it ec) vals)))
+    (%pg-json-format-composite-row (coerce (nreverse vals) 'simple-vector))))
 
 (defun %nested-row-vec-p (v)
   "True when V is a nested row-value vector (not a string or bytea blob)."
@@ -5953,18 +6013,23 @@ When CI-P is true, character matching is case-insensitive."
 subqueries, or (values VALUE :scalar) for ordinary expressions and 1-column
 subqueries."
   (cond
+    ((and (postgres-dialect-p) (star-expr-p e))
+     (values (%pg-resolve-star-values ec (star-expr-table e)) :row))
     ((%row-like-p e)
      (let* ((items (%row-like-items e))
-            (vec (make-array (length items)))
-            (i 0))
-       (dolist (it items (values vec :row))
-         (setf (aref vec i)
-               (if (and (postgres-dialect-p) (%row-like-p it))
-                   (multiple-value-bind (nested nkind) (eval-row-or-scalar it ec)
-                     (declare (ignore nkind))
-                     nested)
-                   (eval-expr it ec)))
-         (incf i))))
+            (vals nil))
+       (dolist (it items (values (coerce (nreverse vals) 'simple-vector) :row))
+         (cond
+           ((and (postgres-dialect-p) (star-expr-p it))
+            (let ((sv (%pg-resolve-star-values ec (star-expr-table it))))
+              (dotimes (j (length sv))
+                (push (aref sv j) vals))))
+           ((and (postgres-dialect-p) (%row-like-p it))
+            (multiple-value-bind (nested nkind) (eval-row-or-scalar it ec)
+              (declare (ignore nkind))
+              (push nested vals)))
+           (t
+            (push (eval-expr it ec) vals))))))
     ((subquery-expr-p e)
      (let ((q (subquery-expr-query e)))
        (multiple-value-bind (cval chit) (%try-eval-corr-scalar-count q (ectx-db ec) ec)
@@ -8049,6 +8114,9 @@ Raises SQLSTATE 22023 on invalid syntax."
          ((and (member op '(:eq :ne :lt :le :gt :ge))
                (or (%row-like-p (binary-expr-left e))
                    (%row-like-p (binary-expr-right e))
+                   (and (postgres-dialect-p)
+                        (or (star-expr-p (binary-expr-left e))
+                            (star-expr-p (binary-expr-right e))))
                    (subquery-expr-p (binary-expr-left e))
                    (subquery-expr-p (binary-expr-right e))))
           (let ((db (ectx-db ec))
@@ -8383,17 +8451,21 @@ Raises SQLSTATE 22023 on invalid syntax."
     ((is-null-expr-p e)
      (let ((arg (is-null-expr-arg e))
            (notp (is-null-expr-not-p e)))
-       (if (and (postgres-dialect-p) (%row-like-p arg))
-           (let ((items (%row-like-items arg)))
+       (if (and (postgres-dialect-p) (or (%row-like-p arg) (star-expr-p arg)))
+           (let ((vals (if (star-expr-p arg)
+                           (coerce (%pg-resolve-star-values ec (star-expr-table arg)) 'list)
+                           (mapcar (lambda (it) (eval-expr it ec)) (%row-like-items arg)))))
              (if notp
-                 (if (every (lambda (it) (not (sql-null-p (eval-expr it ec)))) items) 1 0)
-                 (if (every (lambda (it) (sql-null-p (eval-expr it ec))) items) 1 0)))
+                 (if (every (lambda (v) (not (sql-null-p v))) vals) 1 0)
+                 (if (every #'sql-null-p vals) 1 0)))
            (let ((v (eval-expr arg ec)))
              (if (eq (sql-null-p v) (not notp)) 1 0)))))
     ((is-distinct-expr-p e)
      (let ((le (is-distinct-expr-left e))
            (re (is-distinct-expr-right e)))
        (if (or (%row-like-p le) (%row-like-p re)
+               (and (postgres-dialect-p)
+                    (or (star-expr-p le) (star-expr-p re)))
                (subquery-expr-p le) (subquery-expr-p re))
            (multiple-value-bind (a ak) (eval-row-or-scalar le ec)
              (multiple-value-bind (b bk) (eval-row-or-scalar re ec)
@@ -8411,6 +8483,8 @@ Raises SQLSTATE 22023 on invalid syntax."
                   (b (eval-expr re ec))
                   (same (sql-null-equal-p a b)))
              (if (is-distinct-expr-not-p e) (if same 1 0) (if same 0 1))))))
+    ((and (postgres-dialect-p) (star-expr-p e))
+     (%pg-json-format-composite-row (%pg-resolve-star-values ec (star-expr-table e))))
     ((row-expr-p e)
      (if (postgres-dialect-p)
          (%pg-eval-row-constructor (row-expr-items e) ec)
