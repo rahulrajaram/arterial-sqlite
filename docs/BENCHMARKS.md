@@ -28,6 +28,9 @@ Authoritative ledger tracking PostgreSQL 17.12 differential parity (Tier 1), com
 | W54 | #59 | `0194317` | 6,980 | 84.3% | +39 | 0 | 123 | 434 | 231 | 386 | 130 | 212 | 0 | 177/178 |
 | W55 | #60 | `c410048` | 7,019 | 84.7% | +39 | 0 | 100 | 416 | 216 | 389 | 144 | 212 | 0 | 177/178 |
 | W56 | #61 | `f79f805` | 7,028 | 84.8% | +9 | 3 | 90 | 427 | 213 | 386 | 137 | 211 | 0 | 177/178 |
+| W57 | #62 | `5b3e8a7+` | 7,071 | 85.4% | +43 | 0 | 88 | 424 | 182 | 386 | 133 | 198 | 0 | 177/178 |
+
+- **W57 highlights (`feat/pg-wave57-batch`):** New focused module `src/exec/pg-cursors.lisp` (`DECLARE`/`FETCH`/`MOVE`/`CLOSE` with DECLARE-time snapshot, position-aware `NO SCROLL`, monotonic `id` + `WITH HOLD` across `COMMIT -> BEGIN`, optimistic generation CAS, savepoint/rollback hooks, F4 surviving-def rebind; `DECLARE` excluded from `tx-replayable-p` fixing `subselect:925` `25P01`); `ON CONFLICT ON CONSTRAINT` + `UNIQUE NULLS NOT DISTINCT` `DO UPDATE` (Astra r2 CLEAN); parenthesized non-USING join aliases (`join` +24 MATCH / -25 STATE_DIFF, `transactions` +15 MATCH, `subselect` +4 MATCH). `42601` back to **0**, `TX_DIFF` broke below 200 (**198**), `STATE_DIFF` dropped **213 -> 182 (-31)**.
 
 - **W56 quality repairs (`back-on-track`):** `PG_ERR_OK` dropped `144 -> 137 (-7)` (`constraints` -10, `foreign_key` -1, `join` -1), `SILENT_DIV` dropped `389 -> 386 (-3)`, `0A000` dropped `100 -> 90 (-10, double digits!)`, `SQLSTATE_DIFF` `216 -> 213 (-3)`, `TX_DIFF` `212 -> 211 (-1)`. The 3 new `42601`s are `MOVE` (`subselect:922`) and `FETCH` (`transactions:385,400`) newly exposed after `DECLARE CURSOR` parsed.
 - **Note:** All PRs #32–#60 landed on `main` at `596edcd` (2027-01-02); `SPEC.md` and `docs/BENCHMARKS.md` added at `d9acf22`.
@@ -36,17 +39,32 @@ Authoritative ledger tracking PostgreSQL 17.12 differential parity (Tier 1), com
 
 Values are `art/pg` throughput ratio (`ops/s`, higher is faster vs live PG 17.12). Note: single-run measurements subject to host contention; compare trends across waves.
 
-| Workload | W50 (`c54b77b`) | W51 (`92a2df3`) | W52 (`d352203`) | W53 (`6a9dc42`) | W54 (`0194317` pre) | W55 (`c410048`) | W56 (`d3ac7c4`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| revenue_rollup | 1.284x | 1.086x | 1.379x | 1.446x | 1.446x | **1.902x** | 1.185x |
-| cohort_funnel | 1.045x | 0.820x | 0.991x | 0.935x | 0.947x | **1.285x** | 0.867x |
-| top_products_per_tenant | 1.091x | 1.114x | 1.189x | 1.095x | 0.971x | **1.127x** | 0.801x |
-| unpaid_invoice_reconcile | 0.903x | 0.760x | 0.910x | 0.881x | 0.907x | 0.902x | 0.857x |
-| double_entry_ledger_check | 0.506x | 0.584x | 0.663x | 0.534x | 0.493x | 0.681x | 0.514x |
-| customer_ltv_ranking | 0.575x | 0.495x | 0.560x | 0.591x | 0.546x | 0.591x | 0.526x |
-| point_lookup_tenant_status | 0.389x | 0.576x | 0.434x | 0.382x | 0.265x | 0.523x | 0.400x |
-| order_fulfillment_tx | 0.356x | 0.392x | 0.439x | 0.415x | 0.382x | 0.441x | 0.355x |
+| Workload | W50 (`c54b77b`) | W51 (`92a2df3`) | W52 (`d352203`) | W53 (`6a9dc42`) | W54 (`0194317` pre) | W55 (`c410048`) | W56 (`d3ac7c4`) | W57 (`5b3e8a7`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| revenue_rollup | 1.284x | 1.086x | 1.379x | 1.446x | 1.446x | **1.902x** | 1.185x | 1.200x |
+| cohort_funnel | 1.045x | 0.820x | 0.991x | 0.935x | 0.947x | **1.285x** | 0.867x | 0.504x |
+| top_products_per_tenant | 1.091x | 1.114x | 1.189x | 1.095x | 0.971x | **1.127x** | 0.801x | 0.903x |
+| unpaid_invoice_reconcile | 0.903x | 0.760x | 0.910x | 0.881x | 0.907x | 0.902x | 0.857x | **0.977x** |
+| double_entry_ledger_check | 0.506x | 0.584x | 0.663x | 0.534x | 0.493x | 0.681x | 0.514x | 0.670x |
+| customer_ltv_ranking | 0.575x | 0.495x | 0.560x | 0.591x | 0.546x | 0.591x | 0.526x | 0.460x |
+| point_lookup_tenant_status | 0.389x | 0.576x | 0.434x | 0.382x | 0.265x | 0.523x | 0.400x | 0.509x |
+| order_fulfillment_tx | 0.356x | 0.392x | 0.439x | 0.415x | 0.382x | 0.441x | 0.355x | **0.465x** |
 
-- Raw JSON paths: `/fast/tmp/wave50-s10.json` through `/fast/tmp/wave56-s10.json`.
-- **W56 `SPEC.md:153` non-regression gates (ALL PASS):** `oracles/gate_build.sh` PASS (0 warnings after `f79f805`), `tests/test_shell.py` 9/9 PASS, `tests/test_pgwire_m4.py` ALL CORE PASSED (FD leak 12->12, optional skips: psql/psycopg), `ASQL_DIALECT=sqlite oracles/gate_m1.sh` 90/90 PASS, `test_storage_m2.py` 3/3 PASS, `test_wal_crash_m3.py` 6/6 PASS.
-- **Still pending / periodic:** `scale=50` ecommerce benchmark and full upstream SQLite `sqllogictest` sweep (last full sweep Dec 31).
+- Raw JSON paths: `/fast/tmp/wave50-s10.json` through `/fast/tmp/wave57-s10.json`.
+- **W57 `SPEC.md:153` non-regression gates (ALL PASS):** `oracles/gate_build.sh` PASS (0 warnings), `tests/test_shell.py` 9/9 PASS, `tests/test_pgwire_m4.py` ALL CORE PASSED (FD leak 12->12, optional skips: psql/psycopg), `ASQL_DIALECT=sqlite oracles/gate_m1.sh` 90/90 PASS, `test_storage_m2.py` 3/3 PASS, `test_wal_crash_m3.py` 6/6 PASS, `test_pg_complex_workloads.py` 177/178 PASS (XFAIL=1 `s12_25`, XPASS=0, CRASH=0).
+
+### Scale=50 Baseline (`bench_ecommerce.py --scale 50`, ~57k rows, parity PASS)
+
+| Workload | W56 (`734790c`, `/fast/tmp/wave56-s50.json`) | art p50 ms | pg p50 ms |
+| --- | ---: | ---: | ---: |
+| revenue_rollup | **1.033x** | 28.727 | 30.100 |
+| cohort_funnel | **1.003x** | 5.010 | 4.697 |
+| customer_ltv_ranking | 0.523x | 14.151 | 7.031 |
+| unpaid_invoice_reconcile | 0.494x | 7.352 | 4.491 |
+| top_products_per_tenant | 0.408x | 25.279 | 11.708 |
+| double_entry_ledger_check | 0.297x | 24.900 | 6.755 |
+| point_lookup_tenant_status | 0.246x | 0.989 | 0.252 |
+| order_fulfillment_tx | 0.099x | 6.144 | 0.783 |
+
+- **Optimization targets at scale=50:** `order_fulfillment_tx` (0.099x), `point_lookup_tenant_status` (0.246x), `double_entry_ledger_check` (0.297x), `top_products_per_tenant` (0.408x).
+- **Still pending / periodic:** Full upstream SQLite `sqllogictest` sweep (last full sweep Dec 31).

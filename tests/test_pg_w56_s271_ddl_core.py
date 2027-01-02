@@ -347,7 +347,7 @@ class TestPgW56S271DdlCore(unittest.TestCase):
                    (qry (p1 "SELECT 1"))
                    (st (asql.sql:make-stmt-declare-cursor :name "MyCur" :options opts :query qry)))
               (assert-true (stmt-schema-mutating-p st) "cursor schema mutating")
-              (assert-true (tx-replayable-p st) "cursor tx replayable")
+              (assert-true (not (tx-replayable-p st)) "cursor session-local not tx replayable")
               (assert-eq (exec-result-tag (ex-ast st)) "DECLARE CURSOR" "declare cursor tag")
               (setf (char (fourth opts) 0) #\\Z))
 

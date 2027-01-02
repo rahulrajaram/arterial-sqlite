@@ -3434,7 +3434,7 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
       (asql.sql:stmt-create-enum-p stmt)
       (asql.sql:stmt-create-operator-p stmt)
       (asql.sql:stmt-alter-index-p stmt)
-      (asql.sql:stmt-declare-cursor-p stmt)
+      ;; Note: stmt-declare-cursor-p is session-local (NOT replayed on isolated tx COMMIT).
       (asql.sql:stmt-merge-p stmt)
       (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)
       (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
