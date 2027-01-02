@@ -3616,12 +3616,84 @@ unique constraints and cataloged unique indexes.  Returns
           :constraints (nreverse matched-constraints)
           :indexes (nreverse matched-indexes))))
 
+(defun %pg-constraint-col-idxs (tbl kind payload)
+  "Resolve a :PRIMARY-KEY or :UNIQUE constraint PAYLOAD on TBL to a sorted list
+of column indexes, or NIL if the payload cannot be mapped to columns."
+  (let ((cols (asql-table-columns tbl))
+        (cnames (table-col-names tbl)))
+    (cond
+      ((eq kind :primary-key)
+       (cond
+         ((and (consp payload) (every #'stringp payload))
+          (let ((idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) payload)))
+            (when (every #'integerp idxs)
+              (sort idxs #'<))))
+         (t
+          (let ((pk nil))
+            (dotimes (i (length cols))
+              (when (colinfo-primary-key (aref cols i))
+                (push i pk)))
+            (when pk (sort pk #'<))))))
+      ((eq kind :unique)
+       (cond
+         ((and (consp payload) (eq (car payload) :col-unique) (integerp (cdr payload)))
+          (let ((idx (cdr payload)))
+            (when (and (>= idx 0) (< idx (length cols)))
+              (list idx))))
+         ((and (consp payload) (every #'stringp payload))
+          (let ((idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) payload)))
+            (when (every #'integerp idxs)
+              (sort idxs #'<))))
+         (t nil)))
+      (t nil))))
+
+(defun %pg-resolve-constraint-target (tbl cname db)
+  "Resolve PG ON CONFLICT ON CONSTRAINT CNAME against TBL's named/default
+constraints and cataloged unique indexes.  Returns
+(:ARBITER :CONSTRAINTS CS-LIST :INDEXES IX-LIST), signals 42809 for
+constraints without an associated unique index (CHECK/FK/EXCLUDE), or 42704
+when no matching constraint or unique index exists on TBL."
+  (let ((entry (and db
+                    (or (and (fboundp '%lookup-table-constraint)
+                             (funcall '%lookup-table-constraint db tbl cname))
+                        (and (fboundp '%find-default-constraint)
+                             (funcall '%find-default-constraint db tbl cname))
+                        (and (fboundp '%find-unnamed-table-level-default-constraint)
+                             (funcall '%find-unnamed-table-level-default-constraint db tbl cname))))))
+    (when entry
+      (let ((kind (second entry))
+            (payload (third entry)))
+        (unless (member kind '(:primary-key :unique) :test #'eq)
+          (error 'sql-runtime-error :code "42809"
+                 :message "constraint in ON CONFLICT clause has no associated index"))
+        (let ((idxs (%pg-constraint-col-idxs tbl kind payload)))
+          (unless idxs
+            (error 'sql-runtime-error :code "42809"
+                   :message "constraint in ON CONFLICT clause has no associated index"))
+          (return-from %pg-resolve-constraint-target
+            (list :arbiter :constraints (list idxs) :indexes nil)))))
+    (when db
+      (let ((matched-indexes nil))
+        (dolist (ix (table-indexes db tbl))
+          (let ((iname (asql-index-name ix)))
+            (when (and (stringp iname)
+                       (or (string= iname cname)
+                           (string= (base-table-name iname) cname))
+                       (asql-index-unique ix))
+              (push ix matched-indexes))))
+        (when matched-indexes
+          (return-from %pg-resolve-constraint-target
+            (list :arbiter :constraints nil :indexes (nreverse matched-indexes))))))
+    (error 'sql-runtime-error :code "42704"
+           :message (format nil "constraint \"~A\" for table \"~A\" does not exist"
+                            cname (base-table-name (asql-table-name tbl))))))
+
 (defun resolve-upsert-target (tbl target &optional db action alias)
   "Conflict target specification of an ON CONFLICT clause:
   - :ANY when the target was omitted (refused with 42601 in PG DO UPDATE);
   - in PostgreSQL dialect, (:ARBITER :CONSTRAINTS CS-LIST :INDEXES IX-LIST)
     holding the exact matched PK/UNIQUE constraints and cataloged unique indexes
-    (42P10 when none matches);
+    (42P10 when none matches; 42704 / 42809 for (:CONSTRAINT name));
   - in SQLite dialect, the sorted column indexes of the matching PRIMARY KEY /
     UNIQUE constraint or non-expression non-partial UNIQUE index (42601 when none)."
   (if (eq target :any)
@@ -3634,6 +3706,17 @@ unique constraints and cataloged unique indexes.  Returns
         (when (null target)
           (error 'sql-runtime-error :code "42601"
                  :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+        (when (and (consp target) (eq (car target) :constraint))
+          (unless (postgres-dialect-p)
+            (error 'sql-runtime-error :code "42601"
+                   :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+          (unless (and (consp (cdr target))
+                       (null (cddr target))
+                       (stringp (second target)))
+            (error 'sql-runtime-error :code "42P10"
+                   :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+          (return-from resolve-upsert-target
+            (%pg-resolve-constraint-target tbl (second target) db)))
         (when (and (consp target) (eq (car target) :target-elems))
           (unless (postgres-dialect-p)
             (error 'sql-runtime-error :code "42601"
@@ -3886,22 +3969,55 @@ UPDATE SET/WHERE when the target table's base name/alias is \"excluded\"."
                                 existing nr))
           nil))))
 
+(defun %pg-unique-nnd-col-sets (db tbl)
+  "Return sorted column-index lists for active UNIQUE NULLS NOT DISTINCT
+constraints on TBL in PG dialect, or NIL."
+  (when (and db tbl (postgres-dialect-p) (fboundp '%unique-nnd-entries))
+    (let ((entries (funcall '%unique-nnd-entries db tbl)))
+      (when entries
+        (let ((cnames (table-col-names tbl))
+              (out nil))
+          (dolist (uc entries (nreverse out))
+            (let ((idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) uc)))
+              (when (every #'integerp idxs)
+                (push (sort idxs #'<) out)))))))))
+
+(defun %pg-row-conflict-on-cols-nnd (tbl row others cols)
+  "First row of OTHERS colliding with ROW on NND unique key columns COLS.
+Unlike ROW-CONFLICT-ON-COLS, NULL values compare equal to NULL values."
+  (let* ((cv (asql-table-columns tbl))
+         (colls (mapcar (lambda (ci) (colinfo-collation (aref cv ci))) cols)))
+    (flet ((nnd-key (r)
+             (mapcar (lambda (ci coll)
+                       (let ((v (aref r ci)))
+                         (if (sql-null-p v) :sql-null (sql-collate-key v coll))))
+                     cols colls)))
+      (let ((rk (nnd-key row)))
+        (dolist (r others nil)
+          (when (equal rk (nnd-key r))
+            (return-from %pg-row-conflict-on-cols-nnd r)))))))
+
 (defun %find-upsert-conflict (tbl cand rows db params tcols)
   "First existing row of ROWS colliding with CAND on conflict target TCOLS."
-  (cond
-    ((eq tcols :any)
-     (or (dolist (cs (unique-constraint-columns tbl) nil)
-           (let ((r (row-conflict-on-cols tbl cand rows cs)))
-             (when r (return r))))
-         (row-unique-index-conflict tbl cand rows db params :any)))
-    ((and (consp tcols) (eq (car tcols) :arbiter))
-     (or (dolist (cs (getf (cdr tcols) :constraints) nil)
-           (let ((r (row-conflict-on-cols tbl cand rows cs)))
-             (when r (return r))))
-         (row-unique-index-conflict tbl cand rows db params tcols)))
-    (t
-     (or (row-conflict-on-cols tbl cand rows tcols)
-         (row-unique-index-conflict tbl cand rows db params tcols)))))
+  (let ((nnd-sets (%pg-unique-nnd-col-sets db tbl)))
+    (flet ((check-cs (cs)
+             (if (and nnd-sets (member (sort (copy-list cs) #'<) nnd-sets :test #'equal))
+                 (%pg-row-conflict-on-cols-nnd tbl cand rows cs)
+                 (row-conflict-on-cols tbl cand rows cs))))
+      (cond
+        ((eq tcols :any)
+         (or (dolist (cs (unique-constraint-columns tbl) nil)
+               (let ((r (check-cs cs)))
+                 (when r (return r))))
+             (row-unique-index-conflict tbl cand rows db params :any)))
+        ((and (consp tcols) (eq (car tcols) :arbiter))
+         (or (dolist (cs (getf (cdr tcols) :constraints) nil)
+               (let ((r (check-cs cs)))
+                 (when r (return r))))
+             (row-unique-index-conflict tbl cand rows db params tcols)))
+        (t
+         (or (check-cs tcols)
+             (row-unique-index-conflict tbl cand rows db params tcols)))))))
 
 (defun insert-upsert-row (st cand)
   "One row of an INSERT ... ON CONFLICT statement (single or chained clauses).
