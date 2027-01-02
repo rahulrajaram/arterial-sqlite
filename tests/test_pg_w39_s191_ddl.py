@@ -154,12 +154,17 @@ class TestW39S191PartitionDrop(unittest.TestCase):
     (assert-true (null (find-partition-def db "events")) "events pdef removed")
     (assert-true (null (find-partition-def db "events_2025")) "events_2025 pdef removed")
 
-    ;; 3. Multi-table DROP TABLE parent, child + IF EXISTS + 42P01
+    ;; 3. Multi-table DROP TABLE parent, child (no duplicate expansion) + IF EXISTS + 42P01
     (exec-pg-create-partitioned-table
      db (parse-stmt "CREATE TABLE both_p (k int)") :range '("k"))
     (exec-pg-create-partition-of
      db "both_c" "both_p"
      (make-asql-partition-bound :kind :range :from '(0) :to '(10)))
+    (with-type-catalog-lock
+      (multiple-value-bind (resolved expanded)
+          (%pg-expand-drop-table-names-locked db '("both_p" "both_c"))
+        (assert-true (= (length resolved) 2) "resolved has exactly parent and child")
+        (assert-true (= (length expanded) 2) "DROP TABLE parent, child does not duplicate child")))
     (exec-pg-drop-table db (parse-stmt "DROP TABLE both_p, both_c"))
     (assert-true (and (null (find-table db "both_p"))
                       (null (find-table db "both_c"))

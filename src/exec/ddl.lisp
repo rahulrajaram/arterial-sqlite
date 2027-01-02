@@ -2081,6 +2081,37 @@ Returns the list of removed descendant (CHILD-LC . CHILD-TEMP-P) specs."
     (with-type-catalog-lock
       (%pg-drop-partition-entries-locked db rel-lc rel-temp-p))))
 
+(defun %pg-expand-drop-table-names-locked (db raw-names)
+  "Resolve RAW-NAMES to unique (LOCAL-LC . TEMP-P) specs and expand any
+partitioned parents to include their descendant partition table names without
+duplicating targets already listed in RAW-NAMES. Caller must hold
+*DB-TYPE-CATALOG-LOCK*.
+Returns (VALUES resolved-targets expanded-names)."
+  (let ((resolved-targets nil)
+        (expanded-names (copy-list raw-names))
+        (seen-expanded (make-hash-table :test 'equal)))
+    ;; First pass: register every explicitly named raw target so descendant
+    ;; expansion never duplicates a child also listed in RAW-NAMES (e.g.
+    ;; DROP TABLE parent, child).
+    (dolist (name raw-names)
+      (multiple-value-bind (tbl tbl-temp-p tbl-lc) (%pg-lookup-part-table db name)
+        (when tbl
+          (let ((spec (cons tbl-lc (not (null tbl-temp-p)))))
+            (unless (gethash spec seen-expanded)
+              (setf (gethash spec seen-expanded) t)
+              (push spec resolved-targets))))))
+    (setq resolved-targets (nreverse resolved-targets))
+    ;; Second pass: append any descendant partition tables not already seen.
+    (dolist (spec resolved-targets)
+      (dolist (dspec (%pg-collect-partition-descendants-locked db (car spec) (cdr spec)))
+        (unless (gethash dspec seen-expanded)
+          (setf (gethash dspec seen-expanded) t)
+          (push (concatenate 'string
+                             (if (cdr dspec) "pg_temp." "public.")
+                             (car dspec))
+                expanded-names))))
+    (values resolved-targets expanded-names)))
+
 (defun exec-pg-drop-table (db stmt)
   "Wave 39-ready wrapper over EXEC-DROP-TABLE with PostgreSQL 17.12 partition
 DROP TABLE semantics:
@@ -2090,49 +2121,32 @@ DROP TABLE semantics:
   requiring CASCADE, leaving the parent intact.
 - If EXEC-DROP-TABLE fails (e.g. 42P01, 2BP01, FK error), the S151 partition
   catalog is left completely untouched.
+- Holds a single *DB-TYPE-CATALOG-LOCK* across descendant expansion, physical
+  EXEC-DROP-TABLE, and S151 catalog cleanup so concurrent ATTACH/DETACH cannot
+  introduce an un-dropped descendant between phases. EXEC-DROP-TABLE does not
+  acquire *DB-TYPE-CATALOG-LOCK*, so lock order stays strictly acyclic.
 - All catalog mutations use immutable ASQL-PARTITION-DEF replacement so
   BEGIN / SAVEPOINT / ROLLBACK TO SAVEPOINT / ROLLBACK remain atomic."
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "partition-aware DROP TABLE is only supported in PostgreSQL dialect"))
-  (let* ((raw-names (cons (stmt-drop-table-name stmt)
-                          (asql.sql::stmt-drop-table-extra-names stmt)))
-         (resolved-targets nil)
-         (expanded-names (copy-list raw-names))
-         (seen-expanded (make-hash-table :test 'equal)))
-    ;; Phase 1: resolve targets and expand partitioned parents to include
-    ;; descendant partition tables before mutating anything.
+  (let ((raw-names (cons (stmt-drop-table-name stmt)
+                         (asql.sql::stmt-drop-table-extra-names stmt))))
     (with-type-catalog-lock
-      (dolist (name raw-names)
-        (multiple-value-bind (tbl tbl-temp-p tbl-lc) (%pg-lookup-part-table db name)
-          (when tbl
-            (let* ((tp (not (null tbl-temp-p)))
-                   (spec (cons tbl-lc tp)))
-              (unless (gethash spec seen-expanded)
-                (setf (gethash spec seen-expanded) t)
-                (push spec resolved-targets)
-                (dolist (dspec (%pg-collect-partition-descendants-locked db tbl-lc tp))
-                  (unless (gethash dspec seen-expanded)
-                    (setf (gethash dspec seen-expanded) t)
-                    (push (concatenate 'string
-                                       (if (cdr dspec) "pg_temp." "public.")
-                                       (car dspec))
-                          expanded-names)))))))))
-    (setq resolved-targets (nreverse resolved-targets))
-    ;; Phase 2: execute the physical table/view/FK drop first. If it signals
-    ;; an error (42P01, 2BP01, 42809, FK violation), S151 catalogs are untouched.
-    (let* ((expanded-stmt (make-stmt-drop-table
-                           :name (first expanded-names)
-                           :extra-names (rest expanded-names)
-                           :if-exists (stmt-drop-table-if-exists stmt)
-                           :cascade (stmt-drop-table-cascade stmt)))
-           (res (exec-drop-table db expanded-stmt)))
-      ;; Phase 3: clean up S151 partition catalog entries atomically under lock.
-      (when resolved-targets
-        (with-type-catalog-lock
+      (multiple-value-bind (resolved-targets expanded-names)
+          (%pg-expand-drop-table-names-locked db raw-names)
+        ;; Execute the physical table/view/FK drop first. If it signals an error
+        ;; (42P01, 2BP01, 42809, FK violation), S151 catalogs are untouched.
+        (let* ((expanded-stmt (make-stmt-drop-table
+                               :name (first expanded-names)
+                               :extra-names (rest expanded-names)
+                               :if-exists (stmt-drop-table-if-exists stmt)
+                               :cascade (stmt-drop-table-cascade stmt)))
+               (res (exec-drop-table db expanded-stmt)))
+          ;; Clean up S151 partition catalog entries while still holding the lock.
           (dolist (spec resolved-targets)
-            (%pg-drop-partition-entries-locked db (car spec) (cdr spec)))))
-      res)))
+            (%pg-drop-partition-entries-locked db (car spec) (cdr spec)))
+          res)))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; PostgreSQL User-Defined Function Catalog (Wave 37 S169)
