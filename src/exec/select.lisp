@@ -337,7 +337,8 @@ every row must carry the same number of terms."
                      (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
                      nil))
          (ec (make-ectx :frame (make-rowframe :groups nil) :outers outers
-                        :db db :params params))
+                        :db db :params params
+                        :excluded (and outer-ectx (ectx-excluded outer-ectx))))
          (col-types (%pg-values-column-cast-types rexprs ncols))
          (rows nil))
     (dolist (r rexprs)
@@ -6876,12 +6877,12 @@ replace `public.t` with `main.t` when `t` resolves as a real main relation."
                         :message (format nil "no such table: ~A" name))))
            ref)))
     ((join-ref-p ref)
-     (asql.sql::make-join-ref :type (join-ref-type ref)
-                              :left (%rewrite-mixed-schema-cte-join (join-ref-left ref) db)
-                              :right (%rewrite-mixed-schema-cte-join (join-ref-right ref) db)
-                              :on (join-ref-on ref)
-                              :using (join-ref-using ref)
-                              :natural (join-ref-natural ref)))
+     (let ((nr (asql.sql::copy-join-ref ref)))
+       (setf (asql.sql::join-ref-left nr)
+             (%rewrite-mixed-schema-cte-join (join-ref-left ref) db)
+             (asql.sql::join-ref-right nr)
+             (%rewrite-mixed-schema-cte-join (join-ref-right ref) db))
+       nr))
     (t ref)))
 
 (defun %select-index-source (db ref where params)
@@ -7826,7 +7827,93 @@ expressions (used for empty-left LATERAL schema discovery)."
                 (make-binary-expr :op :and :left a :right b))
               (nreverse eqs)))))
 
-(defun %select-build-lateral-join (jtype l rref on using natural db params outers)
+(defvar *query-using-alias-groups* nil
+  "List of synthetic JOIN ... USING (...) AS alias group conses created during
+the current EXEC-SELECT-SIMPLE call, excluded from unqualified `*' expansion.")
+
+(defun %join-ref-using-alias-safe (ref)
+  "Return the USING alias of JOIN-REF REF when present, guarded for pre-merge
+ASTs lacking ASQL.SQL::JOIN-REF-USING-ALIAS."
+  (and (join-ref-p ref)
+       (fboundp 'asql.sql::join-ref-using-alias)
+       (funcall 'asql.sql::join-ref-using-alias ref)))
+
+(defun %from-has-using-alias-p (ref)
+  "True when FROM subtree REF contains a JOIN ... USING (...) AS alias."
+  (and (join-ref-p ref)
+       (or (not (null (%join-ref-using-alias-safe ref)))
+           (%from-has-using-alias-p (join-ref-left ref))
+           (%from-has-using-alias-p (join-ref-right ref)))))
+
+(defun %attach-using-alias-group (rows groups using-alias using)
+  "Append a synthetic group (USING-ALIAS . #(using...)) mirroring the coalesced
+USING group appended by ADD-USING-GROUP, and register it in
+*QUERY-USING-ALIAS-GROUPS* so unqualified `*' expansion skips it."
+  (when (and using-alias using)
+    ;; PostgreSQL 42712: USING alias may not collide with any table/alias
+    ;; already visible in the joined left/right inputs.
+    (dolist (g groups)
+      (when (and (car g)
+                 (not (using-group-p g))
+                 (string-equal (car g) using-alias))
+        (error 'sql-runtime-error :code "42712"
+               :message (format nil "table name \"~A\" specified more than once"
+                                using-alias))))
+    (let ((ugrp (car (last groups))))
+      (unless (and ugrp (using-group-p ugrp))
+        (return-from %attach-using-alias-group (values rows groups)))
+      (let* ((u-names (cdr ugrp))
+             (nu (length u-names))
+             (base-offset (reduce #'+ (butlast groups)
+                                  :key (lambda (g) (length (cdr g)))
+                                  :initial-value 0))
+             (new-rows nil)
+             (alias-grp (cons using-alias (vec-copy u-names))))
+        (dolist (row rows)
+          (let ((av (make-array nu)))
+            (dotimes (i nu)
+              (setf (aref av i) (aref row (+ base-offset i))))
+            (push (concat-rows row av) new-rows)))
+        (when (boundp '*query-using-alias-groups*)
+          (push alias-grp *query-using-alias-groups*))
+        (values (nreverse new-rows)
+                (append groups (list alias-grp)))))))
+
+(defun %mask-using-alias-groups (groups)
+  "Return a copy of GROUPS with synthetic JOIN ... USING alias groups replaced
+by empty *USING-GROUP-ALIAS* placeholders, preserving group indices and
+*USING-GROUP-SPAN-MAP* spans for unqualified `*' expansion."
+  (if (and (boundp '*query-using-alias-groups*) *query-using-alias-groups*)
+      (mapcar (lambda (g)
+                (if (member g *query-using-alias-groups* :test #'eq)
+                    (cons *using-group-alias* #())
+                    g))
+              groups)
+      groups))
+
+(defun %expand-projection-smart (items groups orig-map)
+  "Expand projection ITEMS over GROUPS, skipping synthetic USING-alias groups
+only for unqualified `*' while keeping them visible for `alias.*', and
+excluding implicit rowid columns when ORIG-MAP is non-empty."
+  (let ((star-groups (%mask-using-alias-groups groups))
+        (has-orig (and orig-map (> (hash-table-count orig-map) 0))))
+    (if (eq star-groups groups)
+        (if has-orig
+            (%expand-projection-excluding-rowid items groups orig-map)
+            (expand-projection items groups))
+        (let ((out nil))
+          (dolist (it items (nreverse out))
+            (let* ((e (select-item-expr it))
+                   (eff-groups (if (and (star-expr-p e) (null (star-expr-table e)))
+                                   star-groups
+                                   groups))
+                   (part (if has-orig
+                             (%expand-projection-excluding-rowid (list it) eff-groups orig-map)
+                             (expand-projection (list it) eff-groups))))
+              (dolist (p part)
+                (push p out))))))))
+
+(defun %select-build-lateral-join (jtype l rref on using natural db params outers &optional using-alias)
   "Nested-loop execution for LATERAL (or implicitly lateral TVF) right side RREF."
   (when (member jtype '(:right :full))
     (error 'sql-runtime-error :code "42P10"
@@ -7887,7 +7974,10 @@ expressions (used for empty-left LATERAL schema discovery)."
                                       (make-rsource :groups rgroups :rows nil)
                                       eff-using)))
           (multiple-value-setq (out-rows out-groups)
-            (add-using-group out-rows lwidth lgroups rgroups eff-using ukeys))))
+            (add-using-group out-rows lwidth lgroups rgroups eff-using ukeys))
+          (when using-alias
+            (multiple-value-setq (out-rows out-groups)
+              (%attach-using-alias-group out-rows out-groups using-alias eff-using)))))
       (make-rsource :groups out-groups
                     :rows out-rows))))
 
@@ -7899,18 +7989,20 @@ Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
      (%select-exec-tvf ref db params outers))
     ((and (join-ref-p ref)
           (or (%from-has-tvf-or-lateral-p ref)
-              (%inherits-from-has-descendants-p db ref)))
+              (%inherits-from-has-descendants-p db ref)
+              (%from-has-using-alias-p ref)))
      (let* ((lref (join-ref-left ref))
             (rref (join-ref-right ref))
             (jtype (join-ref-type ref))
             (on (join-ref-on ref))
             (using (join-ref-using ref))
+            (using-alias (%join-ref-using-alias-safe ref))
             (natural (join-ref-natural ref))
             (l (%select-build-from lref db params outers)))
        (if (and (%from-has-tvf-or-lateral-p rref)
                 (or (%from-has-explicit-lateral-p rref)
                     (%from-refs-groups-p rref (rsource-groups l))))
-           (%select-build-lateral-join jtype l rref on using natural db params outers)
+           (%select-build-lateral-join jtype l rref on using natural db params outers using-alias)
            ;; Uncorrelated TVF or only left side has TVF/LATERAL; materialize right side independently.
            (let* ((r (%select-build-from rref db params outers))
                   (lgroups (rsource-groups l))
@@ -7920,6 +8012,7 @@ Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
                   (rrows (rsource-rows r))
                   (lwidth (rsource-width l))
                   (rwidth (rsource-width r))
+                  (ukeys nil)
                   (rows nil))
              (when natural
                (setq using (natural-join-columns (%strip-rowid-rsource l)
@@ -7929,15 +8022,27 @@ Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
                    (dolist (lr lrows)
                      (dolist (rr rrows) (push (concat-rows lr rr) acc)))
                    (setq rows (nreverse acc)))
-                 (let ((eff-on (if (and (null on) using)
-                                   (%build-using-eq-expr lgroups rgroups using)
-                                   on)))
-                   (setq rows (nested-loop-join lrows rrows eff-on groups outers db params
-                                                jtype lwidth rwidth))))
+                 (progn
+                   (when using
+                     (setq ukeys (using-join-keys l r using)))
+                   (if (and ukeys
+                            (not (nocase-join-p on using db))
+                            (not (%mixed-affinity-join-p on using lgroups rgroups db)))
+                       (setq rows (hash-join-rows lrows rrows ukeys nil groups outers db params
+                                                  jtype lwidth rwidth))
+                       (let ((eff-on (if (and (null on) using)
+                                         (%build-using-eq-expr lgroups rgroups using)
+                                         on)))
+                         (setq rows (nested-loop-join lrows rrows eff-on groups outers db params
+                                                      jtype lwidth rwidth))))))
              (when using
-               (let ((ukeys (using-join-keys l r using)))
+               (unless ukeys
+                 (setq ukeys (using-join-keys l r using)))
+               (multiple-value-setq (rows groups)
+                 (add-using-group rows lwidth lgroups rgroups using ukeys))
+               (when using-alias
                  (multiple-value-setq (rows groups)
-                   (add-using-group rows lwidth lgroups rgroups using ukeys))))
+                   (%attach-using-alias-group rows groups using-alias using))))
              (make-rsource :groups groups :rows rows)))))
     ((null *cte-env*)
      (%select-maybe-union-inherits ref (build-from ref db params outers) db))
@@ -8009,7 +8114,10 @@ Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
                    ((null ref) nil)
                    ((join-ref-p ref)
                     (add-from (join-ref-left ref))
-                    (add-from (join-ref-right ref)))
+                    (add-from (join-ref-right ref))
+                    (let ((ua (%join-ref-using-alias-safe ref)))
+                      (when (and ua (join-ref-using ref))
+                        (push (cons ua (coerce (join-ref-using ref) 'vector)) entries))))
                    ((table-ref-p ref)
                     (let* ((nm (table-ref-name ref))
                            (sch (asql.sql::table-ref-schema ref))
@@ -8302,7 +8410,9 @@ or NIL if unknown."
     ((tvf-ref-p ref)
      (string-equal (or (tvf-ref-alias ref) (tvf-ref-name ref)) alias))
     ((join-ref-p ref)
-     (or (%from-subtree-has-alias-p (join-ref-left ref) alias)
+     (or (let ((ua (%join-ref-using-alias-safe ref)))
+           (and ua (string-equal ua alias)))
+         (%from-subtree-has-alias-p (join-ref-left ref) alias)
          (%from-subtree-has-alias-p (join-ref-right ref) alias)))
     (t nil)))
 
@@ -9227,15 +9337,18 @@ renders that group's row as a compact JSON object.  Otherwise return NIL."
              (string-equal (func-expr-name expr) "row_to_json"))
     (let* ((args (func-expr-args expr))
            (nargs (length args)))
-      (when (and (or (= nargs 1) (= nargs 2))
-                 (col-expr-p (first args))
-                 (null (col-expr-table (first args))))
-        (let* ((alias (col-expr-name (first args)))
-               (grp (find alias groups :key #'car :test #'string-equal))
-               (col-hit (some (lambda (g)
-                                (find alias (cdr g) :test #'string-equal))
-                              groups)))
-          (when (and grp (not col-hit))
+      (let* ((a0 (first args))
+             (star-p (and (star-expr-p a0) (star-expr-table a0)))
+             (col-p (and (col-expr-p a0) (null (col-expr-table a0)))))
+        (when (and (or (= nargs 1) (= nargs 2))
+                   (or star-p col-p))
+          (let* ((alias (if star-p (star-expr-table a0) (col-expr-name a0)))
+                 (grp (find alias groups :key #'car :test #'string-equal))
+                 (col-hit (and col-p
+                               (some (lambda (g)
+                                       (find alias (cdr g) :test #'string-equal))
+                                     groups))))
+            (when (and grp (not col-hit))
             (let* ((cnames (cdr grp))
                    (ncols (length cnames))
                    (col-specs (make-array ncols))
@@ -9276,7 +9389,7 @@ renders that group's row as a compact JSON object.  Otherwise return NIL."
                         (let ((obj (make-jnode :kind :object :items (nreverse pairs))))
                           (if pretty-p
                               (%pg-json-build-render obj)
-                              (%json-render obj))))))))))))))
+                              (%json-render obj)))))))))))))))
 
 (defun %pg-eval-cproj-item (sp ec)
   (if (functionp sp)
@@ -10010,6 +10123,8 @@ Returns (values COLUMN-NAMES ROWS)."
            (*query-collation-cache* (cons db nil))
            (*implicit-rowid-active* use-rowid)
            (*implicit-tableoid-active* use-tableoid)
+           (outer-excluded (and outer-ectx (ectx-excluded outer-ectx)))
+           (*query-using-alias-groups* nil)
            (*implicit-rowid-orig-cols* (when (or use-rowid use-tableoid)
                                          (make-hash-table :test 'eq))))
       (multiple-value-bind (fcols frows fused)
@@ -10052,13 +10167,16 @@ Returns (values COLUMN-NAMES ROWS)."
                                        (%select-build-from from db params outers)))))
                          (make-rsource :groups nil :rows (list (make-array 0)))))
                  (groups (rsource-groups rs))
+                 (eff-excluded (when (and outer-excluded
+                                          (not (some (lambda (g)
+                                                       (and (car g)
+                                                            (string-equal (car g) "excluded")))
+                                                     groups)))
+                                 outer-excluded))
                  (width (rsource-width rs))
                  (rows (rsource-rows rs))
-                 (proj (if (and *implicit-rowid-orig-cols*
-                                (> (hash-table-count *implicit-rowid-orig-cols*) 0))
-                           (%expand-projection-excluding-rowid
-                            (stmt-select-columns stmt) groups *implicit-rowid-orig-cols*)
-                           (expand-projection (stmt-select-columns stmt) groups)))
+                 (proj (%expand-projection-smart
+                        (stmt-select-columns stmt) groups *implicit-rowid-orig-cols*))
                  (outnames (coerce (mapcar #'cdr proj) 'vector))
                  (ncols (length proj))
                  (having (stmt-select-having stmt))
@@ -10117,7 +10235,8 @@ Returns (values COLUMN-NAMES ROWS)."
                        (frame (make-reusable-frame groups))
                        (cg0 (when single-group-p (car (rowframe-groups frame))))
                        (ec (make-ectx :frame frame :outers outers
-                                      :db db :params params :agg outer-agg-map))
+                                      :db db :params params :agg outer-agg-map
+                                      :excluded eff-excluded))
                        (order-by (stmt-select-order-by stmt))
                        (distinct (stmt-select-distinct stmt))
                        (distinct-on (stmt-select-distinct-on stmt))
@@ -10269,7 +10388,8 @@ Returns (values COLUMN-NAMES ROWS)."
                     (let* ((frame (make-reusable-frame groups))
                            (cg0 (when single-group-p (car (rowframe-groups frame))))
                            (ec (make-ectx :frame frame :outers outers
-                                          :db db :params params :agg outer-agg-map))
+                                          :db db :params params :agg outer-agg-map
+                                          :excluded eff-excluded))
                            (acc nil))
                       (dolist (r rows)
                         (when groups
@@ -10329,7 +10449,8 @@ Returns (values COLUMN-NAMES ROWS)."
                         (let* ((frame (make-reusable-frame groups))
                                (cg0 (when single-group-p (car (rowframe-groups frame))))
                                (rec-ec (make-ectx :frame frame :outers outers
-                                                  :db db :params params))
+                                                  :db db :params params
+                                                  :excluded eff-excluded))
                                (agg-specs (%compile-agg-specs agg-nodes groups db))
                                (buckets nil))
                         (when wg-nodes
@@ -10455,7 +10576,7 @@ Returns (values COLUMN-NAMES ROWS)."
                                                      (%wg-subst-expr having wg-amap)
                                                      having))
                                      (ec (make-ectx :frame bframe :outers outers :db db :params params
-                                                    :agg amap)))
+                                                    :agg amap :excluded eff-excluded)))
                                 (when (if having-aliases
                                           (let* ((eff-proj (if wg-amap
                                                                (mapcar (lambda (p)
@@ -10471,7 +10592,8 @@ Returns (values COLUMN-NAMES ROWS)."
                                                                               :values vals))))
                                                  (hec (make-ectx :frame bframe
                                                                  :outers (cons alias-frame outers)
-                                                                 :db db :params params :agg amap)))
+                                                                 :db db :params params :agg amap
+                                                                 :excluded eff-excluded)))
                                             (sql-truthy-p (eval-expr eff-having hec)))
                                           (or (null eff-having) (sql-truthy-p (eval-expr eff-having ec))))
                                   (push ec passing)
@@ -10502,6 +10624,7 @@ Returns (values COLUMN-NAMES ROWS)."
                                                                      :db (ectx-db ec)
                                                                      :params (ectx-params ec)
                                                                      :agg (ectx-agg ec)
+                                                                     :excluded (ectx-excluded ec)
                                                                      :win win-ht)
                                                           ec))
                                              (vals (make-array ncols))
@@ -10538,7 +10661,8 @@ Returns (values COLUMN-NAMES ROWS)."
                                          (incf pidx))))))
                         (dolist (r rows)
                           (push (make-ectx :frame (row->frame groups r) :outers outers
-                                           :db db :params params :agg outer-agg-map)
+                                           :db db :params params :agg outer-agg-map
+                                           :excluded eff-excluded)
                                 ecs))
                         (setq ecs (nreverse ecs))
                         (setq win-cols (compute-window-columns win-nodes ecs db params groups))
