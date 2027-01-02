@@ -141,12 +141,36 @@ class TestPgW56S271DdlCore(unittest.TestCase):
             (assert-err (lambda () (ex "DROP TYPE mood")) "42704" "second drop mood missing")
             (assert-eq (exec-result-tag (ex "DROP TYPE IF EXISTS mood")) "DROP TYPE" "drop missing if exists")
 
-            ;; DROP SCHEMA CASCADE cleans up schema enum
+            ;; DROP SCHEMA CASCADE cleans up schema enum and operator
             (ex-ast (asql.sql:make-stmt-create-enum :name "s1.s_enum" :labels '("x" "y")))
+            (ex-ast (asql.sql:make-stmt-create-operator :name "s1.===" :options '((:function . "s_op_fn"))))
             (ex-ast '(:comment-on :type "s1.s_enum" "schema enum note"))
             (ex "DROP SCHEMA s1 CASCADE")
             (assert-eq (pg-lookup-enum db "s1.s_enum") nil "schema enum dropped on DROP SCHEMA CASCADE")
+            (assert-eq (pg-lookup-operator db "s1.===") nil "schema operator dropped on DROP SCHEMA CASCADE")
             (assert-eq (pg-lookup-comment db :type "s1.s_enum") nil "schema enum comment cleaned")
+
+            ;; Isolated tx replay helper tracks permanent enums & clears stale override
+            (ex-ast (asql.sql:make-stmt-create-enum :name "iso_perm_e" :labels '("a")))
+            (ex-ast (asql.sql:make-stmt-create-enum :name "pg_temp.iso_temp_e" :labels '("b")))
+            (let ((mixed-drop (asql.sql:make-stmt-drop-type :names '("pg_temp.iso_temp_e" "iso_perm_e"))))
+              (ex "BEGIN")
+              (setf (gethash db *tx-drop-type-perm-names*) (cons :stale '("junk")))
+              (let ((old-shared (asql-db-shared db))
+                    (dummy-shared (open-db ":memory:")))
+                (setf (asql-db-shared db) dummy-shared)
+                (unwind-protect
+                     (progn
+                       (ex-ast mixed-drop)
+                       (let ((saved (gethash db *tx-drop-type-perm-names*)))
+                         (assert-true saved "mixed enum drop records perm names")
+                         (assert-eq (cdr saved) '("iso_perm_e") "only permanent enum recorded for replay"))
+                       ;; Enum-only permanent drop clears stale override
+                       (ex-ast (asql.sql:make-stmt-create-enum :name "iso_perm2" :labels '("c")))
+                       (ex-ast (asql.sql:make-stmt-drop-type :names '("iso_perm2")))
+                       (assert-eq (gethash db *tx-drop-type-perm-names*) nil "enum-only perm drop clears stale override"))
+                  (setf (asql-db-shared db) old-shared)))
+              (ex "ROLLBACK"))
             """
         )
         self.assertIn("OK", out)
@@ -197,6 +221,12 @@ class TestPgW56S271DdlCore(unittest.TestCase):
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-create-operator
                                             :name "===" :options '((:function . "dup") (:leftarg . "int4") (:rightarg . "int4")))))
                         "42723" "duplicate operator")
+            (assert-err (lambda () (ex-ast (asql.sql:make-stmt-create-operator
+                                            :name "no_such_sc.===" :options '((:function . "f")))))
+                        "3F000" "operator unknown schema")
+            (assert-err (lambda () (ex-ast (asql.sql:make-stmt-create-operator
+                                            :name "pg_catalog.===" :options '((:function . "f")))))
+                        "42501" "operator pg_catalog denied")
             """
         )
         self.assertIn("OK", out)
@@ -249,28 +279,43 @@ class TestPgW56S271DdlCore(unittest.TestCase):
                                             :name "idx2" :action :rename-to :args "idx_part")))
                         "42P07" "rename collision")
 
-            ;; Other supported actions
+            ;; Schema-qualified rename preserves schema prefix & moves :index comment
+            (ex "CREATE TABLE s_idx.st (id INT)")
+            (ex-ast (asql.sql:make-stmt-create-index :name "s_idx.si1" :table "s_idx.st" :columns '("id")))
+            (ex-ast '(:comment-on :index "s_idx.si1" "schema idx note"))
+            (assert-err (lambda () (ex-ast (asql.sql:make-stmt-alter-index
+                                            :name "s_idx.si1" :action :rename-to :args "s_idx.si2")))
+                        "42601" "rename rejects schema-qualified new name")
             (assert-eq (exec-result-tag (ex-ast (asql.sql:make-stmt-alter-index
-                                                 :name "idx2" :action :attach-partition :args "idx_part")))
-                       "ALTER INDEX" "attach partition")
+                                                 :name "s_idx.si1" :action :rename-to :args "si2")))
+                       "ALTER INDEX" "schema-qualified rename tag")
+            (assert-eq (gethash "s_idx.si1" (asql-db-indexes db)) nil "old schema index key removed")
+            (assert-true (gethash "s_idx.si2" (asql-db-indexes db)) "new schema index key preserves prefix")
+            (assert-eq (pg-lookup-comment db :index "s_idx.si1") nil "old schema index comment moved")
+            (assert-eq (pg-lookup-comment db :index "s_idx.si2") "schema idx note" "new schema index comment present")
+
+            ;; Unimplemented actions validate args first, then refuse loudly with 0A000 (sql-unsupported-error)
+            (assert-unsup (lambda () (ex-ast (asql.sql:make-stmt-alter-index
+                                              :name "idx2" :action :attach-partition :args "idx_part")))
+                          "attach partition refuses loudly")
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-alter-index
                                             :name "idx2" :action :attach-partition :args "no_part")))
                         "42P01" "attach missing partition")
-            (assert-eq (exec-result-tag (ex-ast (asql.sql:make-stmt-alter-index
-                                                 :name "idx2" :action :set :args '((:fillfactor . 80)))))
-                       "ALTER INDEX" "set storage param")
-            (assert-eq (exec-result-tag (ex-ast (asql.sql:make-stmt-alter-index
-                                                 :name "idx2" :action :reset :args '("fillfactor"))))
-                       "ALTER INDEX" "reset storage param")
-            (assert-eq (exec-result-tag (ex-ast (asql.sql:make-stmt-alter-index
-                                                 :name "idx2" :action :set-schema :args "s_idx")))
-                       "ALTER INDEX" "set schema")
+            (assert-unsup (lambda () (ex-ast (asql.sql:make-stmt-alter-index
+                                              :name "idx2" :action :set :args '((:fillfactor . 80)))))
+                          "set storage param refuses loudly")
+            (assert-unsup (lambda () (ex-ast (asql.sql:make-stmt-alter-index
+                                              :name "idx2" :action :reset :args '("fillfactor"))))
+                          "reset storage param refuses loudly")
+            (assert-unsup (lambda () (ex-ast (asql.sql:make-stmt-alter-index
+                                              :name "idx2" :action :set-schema :args "s_idx")))
+                          "set schema refuses loudly")
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-alter-index
                                             :name "idx2" :action :set-schema :args "no_sc")))
                         "3F000" "set missing schema")
-            (assert-eq (exec-result-tag (ex-ast (asql.sql:make-stmt-alter-index
-                                                 :name "idx2" :action :set-tablespace :args "pg_default")))
-                       "ALTER INDEX" "set tablespace")
+            (assert-unsup (lambda () (ex-ast (asql.sql:make-stmt-alter-index
+                                              :name "idx2" :action :set-tablespace :args "pg_default")))
+                          "set tablespace refuses loudly")
 
             ;; Validation & unsupported action
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-alter-index
@@ -282,9 +327,9 @@ class TestPgW56S271DdlCore(unittest.TestCase):
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-alter-index
                                             :name "idx2" :action :set :args nil)))
                         "42601" "set without args")
-            (assert-err (lambda () (ex-ast (asql.sql:make-stmt-alter-index
-                                            :name "idx2" :action :bogus-op :args '("x"))))
-                        "0A000" "unsupported action")
+            (assert-unsup (lambda () (ex-ast (asql.sql:make-stmt-alter-index
+                                              :name "idx2" :action :bogus-op :args '("x"))))
+                          "unsupported action")
             """
         )
         self.assertIn("OK", out)
@@ -292,38 +337,55 @@ class TestPgW56S271DdlCore(unittest.TestCase):
     def test_declare_cursor_lifecycle_and_errors(self) -> None:
         out = _run_test(
             """
-            (let* ((opts (list :scroll (copy-seq "with-hold")))
+            ;; Non-HOLD cursor requires active transaction (25P01)
+            (assert-err (lambda () (ex-ast (asql.sql:make-stmt-declare-cursor
+                                            :name "no_tx_cur" :options nil :query '(:select 1))))
+                        "25P01" "non-HOLD cursor outside tx rejected")
+
+            ;; WITH HOLD cursor works outside tx and survives COMMIT
+            (let* ((opts (list :scroll t :hold (copy-seq "yes")))
                    (qry (list :select (copy-seq "t1")))
                    (st (asql.sql:make-stmt-declare-cursor :name "MyCur" :options opts :query qry)))
               (assert-true (stmt-schema-mutating-p st) "cursor schema mutating")
               (assert-true (tx-replayable-p st) "cursor tx replayable")
               (assert-eq (exec-result-tag (ex-ast st)) "DECLARE CURSOR" "declare cursor tag")
-              (setf (char (second opts) 0) #\\Z
+              (setf (char (fourth opts) 0) #\\Z
                     (char (second qry) 0) #\\Z))
 
             (let ((def (pg-lookup-cursor db "mycur")))
               (assert-true def "cursor found case-insensitive")
               (assert-eq (pg-cursor-def-name def) "mycur" "cursor name lowercased")
-              (assert-eq (pg-cursor-def-options def) '(:scroll "with-hold") "options intact")
+              (assert-eq (pg-cursor-def-options def) '(:scroll t :hold "yes") "options intact")
               (assert-eq (pg-cursor-def-query def) '(:select "t1") "query intact")
-              (setf (char (second (pg-cursor-def-options def)) 0) #\\X)
+              (setf (char (fourth (pg-cursor-def-options def)) 0) #\\X)
               (setf (char (second (pg-cursor-def-query def)) 0) #\\X))
             (assert-eq (pg-cursor-def-options (pg-lookup-cursor db "MYCUR"))
-                       '(:scroll "with-hold") "options copy isolated")
+                       '(:scroll t :hold "yes") "options copy isolated")
             (assert-eq (pg-cursor-def-query (pg-lookup-cursor db "MYCUR"))
                        '(:select "t1") "query copy isolated")
 
             ;; Duplicate cursor -> 42P03
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-declare-cursor
-                                            :name "mycur" :options nil :query '(:select 1))))
+                                            :name "mycur" :options '(:hold t) :query '(:select 1))))
                         "42P03" "duplicate cursor")
             ;; Validation errors
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-declare-cursor
-                                            :name "" :options nil :query '(:select 1))))
+                                            :name "" :options '(:hold t) :query '(:select 1))))
                         "42601" "empty cursor name")
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-declare-cursor
-                                            :name "c_empty" :options nil :query nil)))
+                                            :name "c_empty" :options '(:hold t) :query nil)))
                         "42601" "missing cursor query")
+
+            ;; Non-HOLD cursor is pruned on COMMIT so redeclaring succeeds
+            (ex "BEGIN")
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "tx_only_c" :options nil :query '(:select 1)))
+            (assert-true (pg-lookup-cursor db "tx_only_c") "tx cursor exists in tx")
+            (ex "COMMIT")
+            (assert-eq (pg-lookup-cursor db "tx_only_c") nil "non-HOLD cursor pruned on COMMIT")
+            (assert-true (pg-lookup-cursor db "mycur") "WITH HOLD cursor survives COMMIT")
+            (ex "BEGIN")
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "tx_only_c" :options nil :query '(:select 2)))
+            (ex "COMMIT")
             """
         )
         self.assertIn("OK", out)
@@ -391,11 +453,19 @@ class TestPgW56S271DdlCore(unittest.TestCase):
             (assert-err (lambda () (ex-ast '(:comment-on :constraint "no_chk ON ct" "x")))
                         "42704" "constraint comment missing table constraint")
 
-            ;; Missing domain / domain constraint
+            ;; Missing domain (42704 matching PG 17.12) / domain constraint
             (assert-err (lambda () (ex-ast '(:comment-on :constraint "c1 ON DOMAIN missing_dom" "x")))
-                        "42P01" "constraint comment missing domain")
+                        "42704" "constraint comment missing domain")
             (assert-err (lambda () (ex-ast '(:comment-on :constraint "no_chk ON DOMAIN pos_dom" "x")))
                         "42704" "constraint comment missing domain constraint")
+
+            ;; Domain with only named checks rejects default <dom>_check
+            (let ((nd (make-asql-domain :name "named_dom" :base-type "int4"
+                                        :checks '((:named "only_named" t)))))
+              (assert-eq (%pg-w56-domain-constraint-exists-p nd "named_dom_check") nil
+                         "domain with only named checks rejects default _check")
+              (assert-true (%pg-w56-domain-constraint-exists-p nd "only_named")
+                           "domain recognizes explicit named check"))
 
             ;; Malformed
             (assert-err (lambda () (ex-ast '(:comment-on :constraint "bad_target" "x")))
@@ -438,16 +508,16 @@ class TestPgW56S271DdlCore(unittest.TestCase):
             """
             (ex-ast (asql.sql:make-stmt-create-enum :name "base_e" :labels '("a")))
             (ex-ast (asql.sql:make-stmt-create-operator :name "~=" :options '((:function . "base_fn"))))
-            (ex-ast (asql.sql:make-stmt-declare-cursor :name "base_c" :query '(:select 1)))
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "base_c" :options '(:hold t) :query '(:select 1)))
 
             (ex "BEGIN")
             (ex-ast (asql.sql:make-stmt-create-enum :name "tx_e" :labels '("b")))
             (ex-ast (asql.sql:make-stmt-create-operator :name "~~=" :options '((:function . "tx_fn"))))
-            (ex-ast (asql.sql:make-stmt-declare-cursor :name "tx_c" :query '(:select 2)))
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "tx_c" :options '(:hold t) :query '(:select 2)))
             (ex "SAVEPOINT sp1")
             (ex-ast (asql.sql:make-stmt-create-enum :name "sp_e" :labels '("c")))
             (ex-ast (asql.sql:make-stmt-create-operator :name "~~~=" :options '((:function . "sp_fn"))))
-            (ex-ast (asql.sql:make-stmt-declare-cursor :name "sp_c" :query '(:select 3)))
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "sp_c" :options '(:hold t) :query '(:select 3)))
             (ex "ROLLBACK TO SAVEPOINT sp1")
             (assert-eq (pg-lookup-enum db "sp_e") nil "sp_e rolled back")
             (assert-eq (pg-lookup-operator db "~~~=") nil "sp op rolled back")
@@ -467,11 +537,11 @@ class TestPgW56S271DdlCore(unittest.TestCase):
             (ex "BEGIN")
             (ex-ast (asql.sql:make-stmt-create-enum :name "cm_e" :labels '("z")))
             (ex-ast (asql.sql:make-stmt-create-operator :name "<->" :options '((:function . "dist"))))
-            (ex-ast (asql.sql:make-stmt-declare-cursor :name "cm_c" :query '(:select 9)))
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "cm_c" :options '(:hold t) :query '(:select 9)))
             (ex "COMMIT")
             (assert-true (pg-lookup-enum db "cm_e") "committed enum persists")
             (assert-true (pg-lookup-operator db "<->") "committed op persists")
-            (assert-true (pg-lookup-cursor db "cm_c") "committed cursor persists")
+            (assert-true (pg-lookup-cursor db "cm_c") "committed WITH HOLD cursor persists")
 
             ;; Multi-DB isolation
             (let ((db2 (open-db ":memory:")))
