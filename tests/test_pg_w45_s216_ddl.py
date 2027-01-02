@@ -532,7 +532,36 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
             (merge-inherited-columns db nil (list pd-ws1 pd-ws2))
           (declare (ignore _))
           (assert-true (equal (colinfo-default (first m2)) '(+ 1 2))
-                       "default AST match ignores text ws"))))
+                       "default AST match ignores text ws")))
+      ;; R3: Case-sensitive string comparison in defaults and generated ASTs ('Foo' != 'foo')
+      (let ((p-upper (make-asql-table
+                      :name "p_upper"
+                      :columns (vector (make-colinfo :name "s" :type "TEXT"
+                                                     :default (make-lit-expr :value "Foo")
+                                                     :default-text "'Foo'"))))
+            (p-lower (make-asql-table
+                      :name "p_lower"
+                      :columns (vector (make-colinfo :name "s" :type "TEXT"
+                                                     :default (make-lit-expr :value "foo")
+                                                     :default-text "'foo'"))))
+            (pg-upper (make-asql-table
+                       :name "pg_upper"
+                       :columns (vector (make-colinfo :name "g" :type "TEXT"
+                                                      :generated-expr (make-lit-expr :value "Foo")
+                                                      :generated-text "'Foo'"
+                                                      :generated-stored-p t))))
+            (pg-lower (make-asql-table
+                       :name "pg_lower"
+                       :columns (vector (make-colinfo :name "g" :type "TEXT"
+                                                      :generated-expr (make-lit-expr :value "foo")
+                                                      :generated-text "'foo'"
+                                                      :generated-stored-p t)))))
+        (assert-sqlstate
+         (lambda () (merge-inherited-columns db nil (list p-upper p-lower)))
+         "42P16" "default 'Foo' vs 'foo' conflicts (case-sensitive)")
+        (assert-sqlstate
+         (lambda () (merge-inherited-columns db nil (list pg-upper pg-lower)))
+         "42P16" "generated 'Foo' vs 'foo' conflicts (case-sensitive)")))
 
     ;; NIL colinfo-name guard (no raw string-downcase crash)
     (assert-sqlstate
