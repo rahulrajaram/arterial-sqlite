@@ -2510,6 +2510,14 @@ and tracking session/local TimeZone across SET, SAVEPOINT, COMMIT, and ROLLBACK.
            (set-local-p (and set-tz-p
                              (equal (second (pg-leading-words exec-sql-text 2)) "local")))
            (norm-tz nil))
+      (when (and (not was-tx) parsed-stmt)
+        (cond
+          ((asql.sql:stmt-savepoint-p parsed-stmt)
+           (pg-raise "25P01" "SAVEPOINT can only be used in transaction blocks"))
+          ((asql.sql:stmt-rollback-to-p parsed-stmt)
+           (pg-raise "25P01" "ROLLBACK TO SAVEPOINT can only be used in transaction blocks"))
+          ((asql.sql:stmt-release-p parsed-stmt)
+           (pg-raise "25P01" "RELEASE SAVEPOINT can only be used in transaction blocks"))))
       (when set-tz-p
         (let* ((raw-val (or (asql.sql::stmt-set-value parsed-stmt) "UTC")))
           (multiple-value-bind (cn rule) (pg-resolve-timezone-spec raw-val)
@@ -3140,16 +3148,30 @@ never leak column OID hints."
                               (string-trim '(#\Space #\Tab #\Newline #\Return #\")
                                            (if dot (subseq raw-ty (1+ dot)) raw-ty))))
                       (tbl (pg-find-db-table db tname schema)))
-                 (if tbl
-                     (let* ((cols (asql.exec::asql-table-columns tbl))
-                            (n (length cols))
-                            (out nil))
-                       (dotimes (i n (maybe-add-ord (nreverse out)))
-                         (let ((ci (aref cols i)))
-                           (push (cons (string-downcase (asql.exec::colinfo-name ci))
-                                       (pg-colinfo-oid-hint (asql.exec::colinfo-type ci)))
-                                 out))))
-                     :bail))
+                 (cond
+                   (tbl
+                    (let* ((cols (asql.exec::asql-table-columns tbl))
+                           (n (length cols))
+                           (out nil))
+                      (dotimes (i n (maybe-add-ord (nreverse out)))
+                        (let ((ci (aref cols i)))
+                          (push (cons (string-downcase (asql.exec::colinfo-name ci))
+                                      (pg-colinfo-oid-hint (asql.exec::colinfo-type ci)))
+                                out)))))
+                   ((fboundp 'asql.exec::resolve-composite-type-fields)
+                    (let ((resolved (funcall 'asql.exec::resolve-composite-type-fields
+                                             db
+                                             (if schema
+                                                 (concatenate 'string schema "." tname)
+                                                 tname))))
+                      (if (and (consp resolved) (eq (car resolved) :composite))
+                          (maybe-add-ord
+                           (mapcar (lambda (field)
+                                     (cons (string-downcase (car field))
+                                           (pg-colinfo-oid-hint (cdr field))))
+                                   (second resolved)))
+                          :bail)))
+                   (t :bail)))
                :bail)))
         (t :bail)))))
 
