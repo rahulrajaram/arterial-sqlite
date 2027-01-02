@@ -249,14 +249,28 @@ class TestPgFailedCommitAutoRollbackPgwire(unittest.TestCase):
             self.assertEqual(self._parse_error_sqlstate(frames[err_idx][1]), "23503")
             self.assertEqual(frames[-1][1].decode("ascii"), "I")
 
-            # ParameterStatus updates must arrive AFTER ErrorResponse and BEFORE ReadyForQuery
+            # No TimeZone / standard_conforming_strings ParameterStatus frames before ErrorResponse
+            ps_before_err = [
+                self._parse_param_status(p)
+                for t, p in frames[:err_idx]
+                if t == b"S"
+            ]
+            ps_names_before_err = {k for k, _ in ps_before_err}
+            self.assertNotIn("TimeZone", ps_names_before_err, frames)
+            self.assertNotIn(
+                "standard_conforming_strings", ps_names_before_err, frames
+            )
+
+            # ParameterStatus updates must arrive AFTER ErrorResponse and BEFORE ReadyForQuery (exactly once each)
             ps_after_err = [
                 self._parse_param_status(p)
                 for t, p in frames[err_idx + 1 : -1]
                 if t == b"S"
             ]
-            self.assertIn(("TimeZone", orig_tz), ps_after_err, frames)
-            self.assertIn(("standard_conforming_strings", orig_scs), ps_after_err, frames)
+            self.assertEqual(ps_after_err.count(("TimeZone", orig_tz)), 1, frames)
+            self.assertEqual(
+                ps_after_err.count(("standard_conforming_strings", orig_scs)), 1, frames
+            )
             self.assertEqual(self._q(c, "SHOW TimeZone")["rows"], [[orig_tz]])
             self.assertEqual(self._q(c, "SHOW standard_conforming_strings")["rows"], [[orig_scs]])
         finally:
@@ -417,6 +431,72 @@ class TestPgFailedCommitAutoRollbackPgwire(unittest.TestCase):
         finally:
             c.close()
 
+    def test_failed_commit_40001_returns_idle_and_rolls_back(self) -> None:
+        c1 = self._connect()
+        c2 = self._connect()
+        try:
+            for sql in (
+                "CREATE TABLE doctors (id INT4 PRIMARY KEY, on_call INT4)",
+                "INSERT INTO doctors VALUES (1, 1)",
+                "INSERT INTO doctors VALUES (2, 1)",
+            ):
+                self.assertIsNone(self._q(c1, sql)["sqlstate"], sql)
+
+            orig_tz = self._q(c2, "SHOW TimeZone")["rows"][0][0]
+            alt_tz = "Pacific/Auckland" if orig_tz == "Asia/Tokyo" else "Asia/Tokyo"
+            self.assertNotEqual(orig_tz, alt_tz)
+            self.assertIsNone(self._q(c1, "BEGIN ISOLATION LEVEL SERIALIZABLE")["sqlstate"])
+            self.assertIsNone(self._q(c2, "BEGIN ISOLATION LEVEL SERIALIZABLE")["sqlstate"])
+            self.assertIsNone(self._q(c2, f"SET LOCAL TimeZone = '{alt_tz}'")["sqlstate"])
+
+            # Classic write skew: both see 2 on call and each flips a different doctor off call.
+            self.assertEqual(
+                self._q(c1, "SELECT count(*) FROM doctors WHERE on_call = 1")["rows"], [["2"]]
+            )
+            self.assertEqual(
+                self._q(c2, "SELECT count(*) FROM doctors WHERE on_call = 1")["rows"], [["2"]]
+            )
+            self.assertIsNone(self._q(c1, "UPDATE doctors SET on_call = 0 WHERE id = 1")["sqlstate"])
+            self.assertIsNone(self._q(c2, "UPDATE doctors SET on_call = 0 WHERE id = 2")["sqlstate"])
+            self.assertIsNone(self._q(c1, "COMMIT")["sqlstate"])
+
+            frames = self._simple_query_frames(c2, "COMMIT")
+            tags = [t for t, _ in frames]
+            self.assertIn(b"E", tags, frames)
+            self.assertEqual(tags[-1], b"Z", frames)
+            err_idx = tags.index(b"E")
+            self.assertEqual(self._parse_error_sqlstate(frames[err_idx][1]), "40001")
+            self.assertEqual(frames[-1][1].decode("ascii"), "I")
+            ps_before_err = [
+                self._parse_param_status(p) for t, p in frames[:err_idx] if t == b"S"
+            ]
+            self.assertEqual(
+                [p for p in ps_before_err if p[0] == "TimeZone"], [], frames
+            )
+            ps_after_err = [
+                self._parse_param_status(p)
+                for t, p in frames[err_idx + 1 : -1]
+                if t == b"S"
+            ]
+            self.assertEqual(ps_after_err.count(("TimeZone", orig_tz)), 1, frames)
+
+            # Next statement runs normally (NOT 25P02); both sessions see (1,0) and (2,1).
+            tz = self._q(c2, "SHOW TimeZone")
+            self.assertIsNone(tz["sqlstate"], tz)
+            self.assertEqual(tz["tx_status"], "I", tz)
+            self.assertEqual(tz["rows"], [[orig_tz]])
+            self.assertEqual(
+                self._q(c1, "SELECT id, on_call FROM doctors ORDER BY id")["rows"],
+                [["1", "0"], ["2", "1"]],
+            )
+            self.assertEqual(
+                self._q(c2, "SELECT id, on_call FROM doctors ORDER BY id")["rows"],
+                [["1", "0"], ["2", "1"]],
+            )
+        finally:
+            c1.close()
+            c2.close()
+
 
 class TestFailedCommitDialectContractUnit(unittest.TestCase):
     def test_pg_failed_commit_resets_tx_state_and_gucs(self) -> None:
@@ -456,6 +536,55 @@ class TestFailedCommitDialectContractUnit(unittest.TestCase):
         self.assertEqual(kv["guc_def"], "off")
         self.assertEqual(kv["sc_present"], "NIL")
         self.assertEqual(kv["rows"], "0")
+
+    def test_pg_failed_commit_40001_resets_tx_state(self) -> None:
+        body = r"""
+(labels ((make-sess (shared)
+           (let ((s (%make-asql-db
+                     :tables (asql-db-tables shared)
+                     :indexes (asql-db-indexes shared)
+                     :dirty-tables (make-hash-table :test 'equal)
+                     :dirty-indexes (make-hash-table :test 'equal)
+                     :layout (make-hash-table :test 'equal)
+                     :btree-roots (make-hash-table :test 'equal)
+                     :path (asql-db-path shared))))
+             (setf (asql-db-shared s) shared
+                   (asql-db-txm s) (asql.wal::make-tx-manager))
+             s)))
+  (let ((shared (open-db ":memory:")))
+    (execute-sql shared "CREATE TABLE doctors (id INT4 PRIMARY KEY, on_call INT4)" nil)
+    (execute-sql shared "INSERT INTO doctors VALUES (1, 1)" nil)
+    (execute-sql shared "INSERT INTO doctors VALUES (2, 1)" nil)
+    (let ((s1 (make-sess shared))
+          (s2 (make-sess shared)))
+      (execute-sql s1 "BEGIN ISOLATION LEVEL SERIALIZABLE" nil)
+      (execute-sql s2 "BEGIN ISOLATION LEVEL SERIALIZABLE" nil)
+      (execute-sql s1 "SELECT count(*) FROM doctors WHERE on_call = 1" nil)
+      (execute-sql s2 "SELECT count(*) FROM doctors WHERE on_call = 1" nil)
+      (execute-sql s1 "UPDATE doctors SET on_call = 0 WHERE id = 1" nil)
+      (execute-sql s2 "UPDATE doctors SET on_call = 0 WHERE id = 2" nil)
+      (execute-sql s1 "COMMIT" nil)
+      (let ((got-err nil))
+        (handler-case (execute-sql s2 "COMMIT" nil)
+          (sql-runtime-error (e) (setq got-err (asql-error-code e))))
+        (format t "KV:err:~A~%" got-err)
+        (format t "KV:tx_active:~A~%" (asql-db-tx-active s2))
+        (format t "KV:tx_iso:~A~%" (asql-db-tx-isolation s2))
+        (format t "KV:guc_iso:~A~%" (setting-get s2 "transaction_isolation"))
+        (format t "KV:guc_ro:~A~%" (setting-get s2 "transaction_read_only"))
+        (format t "KV:guc_def:~A~%" (setting-get s2 "transaction_deferrable"))
+        (format t "KV:docs_shared:~S~%" (exec-result-rows (execute-sql shared "SELECT id, on_call FROM doctors ORDER BY id" nil)))
+        (format t "KV:docs_s2:~S~%" (exec-result-rows (execute-sql s2 "SELECT id, on_call FROM doctors ORDER BY id" nil)))))))
+"""
+        kv = _run_lisp(body, dialect="pg")
+        self.assertEqual(kv["err"], "40001")
+        self.assertEqual(kv["tx_active"], "NIL")
+        self.assertEqual(kv["tx_iso"], "NIL")
+        self.assertEqual(kv["guc_iso"], "read committed")
+        self.assertEqual(kv["guc_ro"], "off")
+        self.assertEqual(kv["guc_def"], "off")
+        self.assertEqual(kv["docs_shared"], "((1 0) (2 1))")
+        self.assertEqual(kv["docs_s2"], "((1 0) (2 1))")
 
     def test_sqlite_failed_commit_keeps_tx_open(self) -> None:
         body = r"""
