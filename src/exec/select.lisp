@@ -111,6 +111,150 @@ typmod-free canonical base type so uncast literals are not wrongly truncated."
               (incf i)))))
       types)))
 
+(defun %pg-values-col-array-type (vstmt col-name)
+  "When VSTMT is a STMT-VALUES and COL-NAME is `columnN' (1-based), return the
+unambiguous PG array type string for column N, or NIL."
+  (when (and (stmt-values-p vstmt) col-name (stringp col-name)
+             (> (length col-name) 6)
+             (string-equal col-name "column" :end1 6))
+    (let* ((idx-str (subseq col-name 6))
+           (idx (and (every #'digit-char-p idx-str) (parse-integer idx-str)))
+           (rexprs (stmt-values-rows vstmt)))
+      (when (and idx (>= idx 1) rexprs)
+        (let* ((ncols (length (first rexprs)))
+               (col-idx (1- idx)))
+          (when (< col-idx ncols)
+            (let* ((col-types (%pg-values-column-cast-types rexprs ncols))
+                   (ct (and col-types (aref col-types col-idx))))
+              (cond
+                ((and ct (%pg-array-type-name-p ct)) ct)
+                (t
+                 (let ((found nil) (conflict nil))
+                   (dolist (r rexprs)
+                     (when (and (not conflict) (= (length r) ncols))
+                       (let* ((e (nth col-idx r))
+                              (ty (%pg-array-declared-type e nil)))
+                         (cond
+                           (ty
+                            (if (null found)
+                                (setq found ty)
+                                (unless (string-equal found ty)
+                                  (setq found (or (%pg-merge-array-types found ty)
+                                                  "anyarray")))))
+                           ((and (lit-expr-p e) (eq (lit-expr-value e) :null)) nil)
+                           ((and (cast-expr-p e) (not (%pg-array-type-name-p (cast-expr-type e))))
+                            (setq found nil conflict t))))))
+                   found))))))))))
+
+(defun %pg-from-col-array-type (from tbl-alias col-name ec)
+  "Resolve the PG array type string for column COL-NAME (with optional TBL-ALIAS)
+from a FROM AST node, recursing through JOINs and SUBQUERY-REFs (SELECT/VALUES)."
+  (cond
+    ((null from) nil)
+    ((join-ref-p from)
+     (or (%pg-from-col-array-type (join-ref-left from) tbl-alias col-name ec)
+         (%pg-from-col-array-type (join-ref-right from) tbl-alias col-name ec)))
+    ((subquery-ref-p from)
+     (let* ((alias (subquery-ref-alias from))
+            (sq (subquery-ref-query from)))
+       (when (or (null tbl-alias) (and alias (string-equal tbl-alias alias)))
+         (cond
+           ((stmt-values-p sq)
+            (%pg-values-col-array-type sq col-name))
+           ((stmt-select-p sq)
+            (dolist (it (stmt-select-columns sq))
+              (when (select-item-p it)
+                (let* ((ex (select-item-expr it))
+                       (nm (or (select-item-alias it)
+                               (and (col-expr-p ex) (col-expr-name ex)))))
+                  (when (and nm (string-equal nm col-name))
+                    (let ((ty (or (%pg-array-declared-type ex ec)
+                                  (and (col-expr-p ex)
+                                       (%pg-from-col-array-type (stmt-select-from sq)
+                                                                (col-expr-table ex)
+                                                                (col-expr-name ex)
+                                                                ec)))))
+                      (return (when (and ty (or (string-equal ty "anyarray")
+                                                (%pg-array-type-name-p ty)))
+                                ty))))))))
+           (t nil)))))
+    (t
+     (let ((ty (%pg-from-find-col-type from tbl-alias col-name ec)))
+       (when (and ty (or (string-equal ty "anyarray") (%pg-array-type-name-p ty)))
+         ty)))))
+
+(defun %pg-array-agg-arg-type (arg from base-ec)
+  "When ARG is a column reference whose PG array type is provable from FROM
+(derived SELECT/VALUES subqueries), return that array type string; else NIL."
+  (when (and from (col-expr-p arg))
+    (%pg-from-col-array-type from (col-expr-table arg) (col-expr-name arg) base-ec)))
+
+(defun %pg-eval-array-agg-arrays (node rows groups db params outers)
+  "Evaluate PG array_agg(anyarray) over ROWS when the argument's array type was
+resolved from the query's FROM clause (e.g. VALUES or derived SELECT subquery)."
+  (let ((distinct (func-expr-distinct node)))
+    (setq rows (aggregate-filter-rows node rows groups db params outers))
+    (when (func-expr-order-by node)
+      (setq rows (agg-order-rows node rows groups db params outers)))
+    (when (null rows)
+      (return-from %pg-eval-array-agg-arrays +sql-null+))
+    (let* ((arg (first (func-expr-args node)))
+           (coll (and distinct (expr-collation-name arg db groups)))
+           (seen (when distinct (make-hash-table :test 'equal)))
+           (items nil))
+      (dolist (r rows)
+        (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                              :db db :params params))
+               (v (eval-expr arg ec)))
+          (if distinct
+              (let ((k (sql-collate-key v coll)))
+                (unless (nth-value 1 (gethash k seen))
+                  (setf (gethash k seen) t)
+                  (push v items)))
+              (push v items))))
+      (setq items (nreverse items))
+      (let ((elem-dims nil)
+            (rendered nil))
+        (dolist (v items)
+          (when (sql-null-p v)
+            (error 'sql-runtime-error :code "22004"
+                   :message "array_agg of array values cannot contain NULL arrays"))
+          (multiple-value-bind (tree dims) (%pg-array-parse-with-bounds (sql-to-text v))
+            (declare (ignore tree))
+            (when (null dims)
+              (error 'sql-runtime-error :code "2202E"
+                     :message "cannot accumulate empty arrays"))
+            (if (null elem-dims)
+                (setq elem-dims dims)
+                (unless (equal elem-dims dims)
+                  (error 'sql-runtime-error :code "2202E"
+                         :message "cannot accumulate arrays of different dimensionality")))
+            (push (nth-value 0 (%pg-extract-array-bounds-nd (pg-trim-ws (sql-to-text v)))) rendered)))
+        (%pg-format-array-values (nreverse rendered))))))
+
+(defun %pg-override-derived-array-aggs (amap agg-specs from rows groups db params outers)
+  "Re-evaluate array_agg(col) entries in AMAP when COL is provably array-typed
+via FROM (derived SELECT/VALUES) even though %pg-array-declared-type returned NIL."
+  (when (and from agg-specs)
+    (let ((base-ec nil))
+      (dolist (sp agg-specs)
+        (when (and (null (agg-spec-canon-node sp))
+                   (string-equal (agg-spec-name sp) "array_agg")
+                   (= (length (func-expr-args (agg-spec-node sp))) 1))
+          (let ((arg (first (func-expr-args (agg-spec-node sp)))))
+            (when (col-expr-p arg)
+              (unless base-ec
+                (setq base-ec (%make-schema-ectx groups db params outers)))
+              (when (and (null (%pg-array-declared-type arg base-ec))
+                         (%pg-array-agg-arg-type arg from base-ec))
+                (setf (gethash (agg-spec-node sp) amap)
+                      (%pg-eval-array-agg-arrays (agg-spec-node sp) rows groups db params outers)))))))
+      (dolist (sp agg-specs)
+        (let ((canon (agg-spec-canon-node sp)))
+          (when (and canon (string-equal (agg-spec-name sp) "array_agg"))
+            (setf (gethash (agg-spec-node sp) amap)
+                  (gethash canon amap))))))))
+
 (defun exec-values (stmt db params outer-ectx)
   "Execute a standalone VALUES statement.  Returns (values COLUMN-NAMES ROWS);
 every row must carry the same number of terms."
@@ -8299,6 +8443,9 @@ Returns (values COLUMN-NAMES ROWS)."
                                              agg-specs (gbucket-rows b) groups
                                              db params outers frame cg0 single-group-p rec-ec pg-p)
                                             (gbucket-rep b)))
+                              (when pg-p
+                                (%pg-override-derived-array-aggs
+                                 amap agg-specs from (gbucket-rows b) groups db params outers))
                               (when outer-agg-map
                                 (maphash (lambda (k v)
                                            (unless (nth-value 1 (gethash k amap))
