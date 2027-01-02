@@ -23,7 +23,9 @@
     ("_BOOL" . "boolean[]")
     ("_NUMERIC" . "numeric[]")
     ("_VARCHAR" . "varchar[]")
-    ("_CHAR" . "char[]")
+    ;; _CHAR (oid 1002) is PostgreSQL's internal "char"[] (elem oid 18), NOT
+    ;; bpchar[] (oid 1014). Omit until internal "char" is supported so CREATE TYPE
+    ;; rejects it with 42704 rather than silently mis-typing it as char[]/bpchar[].
     ("_BYTEA" . "bytea[]")
     ("_DATE" . "date[]")
     ("_TIMESTAMP" . "timestamp[]")
@@ -74,7 +76,20 @@ Returns (VALUES base-type array-p)."
   (temp nil)
   (fields nil)          ; list of (field-name . declared-type-str)
   (deps nil)            ; resolved composite deps: list of (target-local-lc . target-temp-p)
+  (domain-deps nil)     ; resolved domain deps: list of (target-local-lc . target-temp-p)
   (kind :composite))
+
+(defstruct asql-domain
+  name
+  (schema "public")
+  (temp nil)
+  (base-type nil)       ; normalized base type string (e.g. "int4[]" or "text")
+  (base-dep nil)        ; resolved (kind local-lc temp-p) where kind is :domain/:composite, or NIL
+  (not-null nil)        ; T when NOT NULL declared on the domain
+  (default nil)         ; optional default value/expr
+  (default-text nil)    ; optional default SQL text
+  (checks nil)          ; optional list of CHECK constraints
+  (check-fn nil))       ; optional (lambda (val) ...) predicate signaling 23514 on violation
 
 (defun %make-weak-db-table ()
   ;; Non-SBCL fallback uses a plain :test 'eq hash table without weak keys;
@@ -97,6 +112,12 @@ Returns (VALUES base-type array-p)."
 (defvar *db-temp-composite-types* (%make-weak-db-table)
   "Weak map ASQL-DB -> hash-table(lower-name -> ASQL-TYPE) for pg_temp/temp.")
 
+(defvar *db-domains* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(lower-name -> ASQL-DOMAIN) for main/public.")
+
+(defvar *db-temp-domains* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(lower-name -> ASQL-DOMAIN) for pg_temp/temp.")
+
 (defvar *db-type-tx-state* (%make-weak-db-table)
   "Weak map ASQL-DB -> (tx-snapshot . savepoint-alist) for atomic ROLLBACK/SAVEPOINT.")
 
@@ -116,33 +137,67 @@ Returns (VALUES base-type array-p)."
           (setf (gethash db *db-temp-composite-types*)
                 (make-hash-table :test 'equal))))))
 
+(defun db-main-domains (db &optional (create-p t))
+  "Return the main/public domain hash table for DB."
+  (with-type-catalog-lock
+    (or (gethash db *db-domains*)
+        (when create-p
+          (setf (gethash db *db-domains*)
+                (make-hash-table :test 'equal))))))
+
+(defun db-temp-domains (db &optional (create-p t))
+  "Return the pg_temp/temp domain hash table for DB."
+  (with-type-catalog-lock
+    (or (gethash db *db-temp-domains*)
+        (when create-p
+          (setf (gethash db *db-temp-domains*)
+                (make-hash-table :test 'equal))))))
+
 (defun %copy-type-ht (ht)
   (when (and ht (> (hash-table-count ht) 0))
     (let ((copy (make-hash-table :test 'equal :size (hash-table-count ht))))
       (maphash (lambda (k v) (setf (gethash k copy) v)) ht)
       copy)))
 
+(defun %type-catalog-snapshot-locked (db)
+  "Return a lightweight snapshot of DB's composite type and domain catalogs,
+or NIL if all four are empty. Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (let ((m (%copy-type-ht (gethash db *db-composite-types*)))
+        (tp (%copy-type-ht (gethash db *db-temp-composite-types*)))
+        (dm (%copy-type-ht (gethash db *db-domains*)))
+        (dtp (%copy-type-ht (gethash db *db-temp-domains*))))
+    (when (or m tp dm dtp)
+      (list m tp dm dtp))))
+
 (defun %type-catalog-snapshot (db)
-  "Return a lightweight snapshot of DB's composite type catalogs, or NIL if empty."
+  "Return a lightweight snapshot of DB's composite type and domain catalogs,
+or NIL if empty."
   (with-type-catalog-lock
-    (let ((m (%copy-type-ht (gethash db *db-composite-types*)))
-          (tp (%copy-type-ht (gethash db *db-temp-composite-types*))))
-      (when (or m tp)
-        (cons m tp)))))
+    (%type-catalog-snapshot-locked db)))
 
 (defun %type-catalog-restore-locked (db snap)
-  "Restore DB's composite type catalogs from SNAP (caller holds *DB-TYPE-CATALOG-LOCK*)."
-  (let ((m (and snap (car snap)))
-        (tp (and snap (cdr snap))))
+  "Restore DB's composite type and domain catalogs from SNAP
+(caller holds *DB-TYPE-CATALOG-LOCK*)."
+  (let* ((list4-p (and (consp snap) (consp (cdr snap))))
+         (m (and snap (car snap)))
+         (tp (and snap (if list4-p (second snap) (cdr snap))))
+         (dm (and list4-p (third snap)))
+         (dtp (and list4-p (fourth snap))))
     (if m
         (setf (gethash db *db-composite-types*) (%copy-type-ht m))
         (remhash db *db-composite-types*))
     (if tp
         (setf (gethash db *db-temp-composite-types*) (%copy-type-ht tp))
-        (remhash db *db-temp-composite-types*))))
+        (remhash db *db-temp-composite-types*))
+    (if dm
+        (setf (gethash db *db-domains*) (%copy-type-ht dm))
+        (remhash db *db-domains*))
+    (if dtp
+        (setf (gethash db *db-temp-domains*) (%copy-type-ht dtp))
+        (remhash db *db-temp-domains*))))
 
 (defun %type-catalog-restore (db snap)
-  "Restore DB's composite type catalogs from SNAP (NIL clears both catalogs)."
+  "Restore DB's composite type and domain catalogs from SNAP (NIL clears all)."
   (with-type-catalog-lock
     (%type-catalog-restore-locked db snap)))
 
@@ -151,9 +206,7 @@ Returns (VALUES base-type array-p)."
   (with-type-catalog-lock
     (or (gethash db *db-type-tx-state*)
         (setf (gethash db *db-type-tx-state*)
-              (let ((m (%copy-type-ht (gethash db *db-composite-types*)))
-                    (tp (%copy-type-ht (gethash db *db-temp-composite-types*))))
-                (cons (when (or m tp) (cons m tp)) nil))))))
+              (cons (%type-catalog-snapshot-locked db) nil)))))
 
 (defun %pg-parse-type-name (name)
   "Parse optional schema qualifier on TYPE NAME.
@@ -194,6 +247,71 @@ or NIL when TYPE-NAME is not a registered composite type."
   (let ((ty (find-composite-type db type-name)))
     (when ty
       (list :composite (asql-type-fields ty)))))
+
+(defun find-domain (db name)
+  "Look up domain NAME in DB respecting PostgreSQL search order
+(pg_temp shadows public for unqualified names)."
+  (multiple-value-bind (skind local-lc) (%pg-parse-type-name name)
+    (let ((mht (db-main-domains db nil))
+          (tht (db-temp-domains db nil)))
+      (case skind
+        (:unqualified
+         (or (and tht (gethash local-lc tht))
+             (and mht (gethash local-lc mht))))
+        (:temp (and tht (gethash local-lc tht)))
+        (:main (and mht (gethash local-lc mht)))
+        (otherwise nil)))))
+
+(defun resolve-domain-type (db type-name)
+  "Resolve TYPE-NAME to `(:domain base-type check-fn)' for JSON/record helpers,
+or NIL when TYPE-NAME is not a registered domain."
+  (let ((dom (find-domain db type-name)))
+    (when dom
+      (let* ((nn (asql-domain-not-null dom))
+             (cfn (asql-domain-check-fn dom))
+             (dname (asql-domain-name dom))
+             (eff-fn
+               (cond
+                 ((and nn cfn)
+                  (lambda (val)
+                    (when (sql-null-p val)
+                      (error 'sql-runtime-error :code "23502"
+                             :message (format nil "domain ~A does not allow null values"
+                                              dname)))
+                    (funcall cfn val)))
+                 (nn
+                  (lambda (val)
+                    (when (sql-null-p val)
+                      (error 'sql-runtime-error :code "23502"
+                             :message (format nil "domain ~A does not allow null values"
+                                              dname)))))
+                 (t cfn))))
+        (list :domain (asql-domain-base-type dom) eff-fn)))))
+
+(defun %pg-resolve-type-or-domain-spec (db elem)
+  "Resolve ELEM using PG search path across composite types and domains.
+Returns `(VALUES kind local-lc temp-p)' where KIND is :COMPOSITE, :DOMAIN, or NIL."
+  (multiple-value-bind (skind local-lc) (%pg-parse-type-name elem)
+    (let ((tmht (db-main-types db nil))
+          (ttht (db-temp-types db nil))
+          (dmht (db-main-domains db nil))
+          (dtht (db-temp-domains db nil)))
+      (case skind
+        (:unqualified
+         (cond ((and ttht (gethash local-lc ttht)) (values :composite local-lc t))
+               ((and dtht (gethash local-lc dtht)) (values :domain local-lc t))
+               ((and tmht (gethash local-lc tmht)) (values :composite local-lc nil))
+               ((and dmht (gethash local-lc dmht)) (values :domain local-lc nil))
+               (t (values nil nil nil))))
+        (:temp
+         (cond ((and ttht (gethash local-lc ttht)) (values :composite local-lc t))
+               ((and dtht (gethash local-lc dtht)) (values :domain local-lc t))
+               (t (values nil nil nil))))
+        (:main
+         (cond ((and tmht (gethash local-lc tmht)) (values :composite local-lc nil))
+               ((and dmht (gethash local-lc dmht)) (values :domain local-lc nil))
+               (t (values nil nil nil))))
+        (otherwise (values nil nil nil))))))
 
 (defun %pg-type-ref-matches-p (raw target-lc target-temp-p owner-temp-p)
   "True when declared type RAW (possibly with trailing `[]') refers to
@@ -249,14 +367,19 @@ reach `(TARGET-LC . TARGET-TEMP-P)' transitively through registered types."
 
 (defun %pg-collect-type-dependents (db target-specs)
   "Given TARGET-SPECS (list of `(local-lc . temp-p)'), compute transitive
-dependent composite types and dependent table columns.
-Returns (VALUES dep-type-specs dep-table-refs), where each element of
+dependent composite types, dependent domains, and dependent table columns.
+Returns (VALUES dep-type-specs dep-table-refs dep-dom-specs), where each element of
 DEP-TABLE-REFS is `(table-key temp-p table-obj drop-col-names)'."
   (let ((dropped (make-hash-table :test 'equal))
+        (dropped-doms (make-hash-table :test 'equal))
         (dep-types nil)
+        (dep-doms nil)
         (queue (copy-list target-specs))
+        (dom-queue nil)
         (mht (db-main-types db nil))
-        (tht (db-temp-types db nil)))
+        (tht (db-temp-types db nil))
+        (dmht (db-main-domains db nil))
+        (dtht (db-temp-domains db nil)))
     (dolist (spec target-specs)
       (setf (gethash spec dropped) t))
     (flet ((scan-type-ht (ht owner-temp-p cur)
@@ -269,12 +392,48 @@ DEP-TABLE-REFS is `(table-key temp-p table-obj drop-col-names)'."
                         (setf (gethash spec dropped) t)
                         (push spec dep-types)
                         (push spec queue)))))
+                ht)))
+           (scan-type-ht-for-dom (ht owner-temp-p cur)
+             (when ht
+               (maphash
+                (lambda (k ty)
+                  (let ((spec (cons k owner-temp-p)))
+                    (unless (gethash spec dropped)
+                      (when (member cur (asql-type-domain-deps ty) :test #'equal)
+                        (setf (gethash spec dropped) t)
+                        (push spec dep-types)
+                        (push spec queue)))))
+                ht)))
+           (scan-dom-ht (ht owner-temp-p cur-kind cur-lc cur-tp)
+             (when ht
+               (maphash
+                (lambda (k dom)
+                  (let ((spec (cons k owner-temp-p))
+                        (bd (asql-domain-base-dep dom)))
+                    (unless (gethash spec dropped-doms)
+                      (when (and bd
+                                 (eq (first bd) cur-kind)
+                                 (string= (second bd) cur-lc)
+                                 (eq (third bd) cur-tp))
+                        (setf (gethash spec dropped-doms) t)
+                        (push spec dep-doms)
+                        (push spec dom-queue)))))
                 ht))))
-      (loop while queue do
-        (let ((cur (pop queue)))
-          (scan-type-ht mht nil cur)
-          (scan-type-ht tht t cur))))
-    (let ((dep-tables nil))
+      (loop while (or queue dom-queue) do
+        (if queue
+            (let ((cur (pop queue)))
+              (scan-type-ht mht nil cur)
+              (scan-type-ht tht t cur)
+              (scan-dom-ht dmht nil :composite (car cur) (cdr cur))
+              (scan-dom-ht dtht t :composite (car cur) (cdr cur)))
+            (let ((cur (pop dom-queue)))
+              (scan-dom-ht dmht nil :domain (car cur) (cdr cur))
+              (scan-dom-ht dtht t :domain (car cur) (cdr cur))
+              (scan-type-ht-for-dom mht nil cur)
+              (scan-type-ht-for-dom tht t cur)))))
+    (let ((all-dropped (append (loop for s being the hash-keys of dropped collect s)
+                               (loop for s being the hash-keys of dropped-doms collect s)))
+          (dep-tables nil))
       (flet ((scan-tbl-ht (ht owner-temp-p)
                (when ht
                  (maphash
@@ -289,8 +448,7 @@ DEP-TABLE-REFS is `(table-key temp-p table-obj drop-col-names)'."
                                      (some (lambda (spec)
                                              (%pg-type-ref-matches-p
                                               ct (car spec) (cdr spec) owner-temp-p))
-                                           (loop for s being the hash-keys of dropped
-                                                 collect s)))
+                                           all-dropped))
                             (push (colinfo-name ci) drop-cols))))
                       (when drop-cols
                         (push (list tkey owner-temp-p tbl (nreverse drop-cols))
@@ -298,7 +456,7 @@ DEP-TABLE-REFS is `(table-key temp-p table-obj drop-col-names)'."
                   ht))))
         (scan-tbl-ht (asql-db-tables db) nil)
         (scan-tbl-ht (asql-db-temp-tables db) t))
-      (values (nreverse dep-types) (nreverse dep-tables)))))
+      (values (nreverse dep-types) (nreverse dep-tables) (nreverse dep-doms)))))
 
 (defun %pg-strip-table-cols (tbl drop-col-names)
   "Remove columns named in DROP-COL-NAMES from TBL in place (rebuilding rows)."
@@ -347,9 +505,11 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
     (let* ((temp-p (or (eq skind :temp) (not (null temp))))
            (schema-name (if temp-p "pg_temp" "public"))
            (target-ht (if temp-p (db-temp-types db) (db-main-types db)))
+           (dom-ht (if temp-p (db-temp-domains db nil) (db-main-domains db nil)))
            (tbl-ht (if temp-p (asql-db-temp-tables db) (asql-db-tables db)))
            (view-ht (if temp-p (asql-db-temp-views db) (asql-db-views db)))
            (existing (or (gethash local-lc target-ht)
+                         (and dom-ht (gethash local-lc dom-ht))
                          (and tbl-ht (gethash local-lc tbl-ht))
                          (and view-ht (gethash local-lc view-ht)))))
       (when existing
@@ -362,7 +522,9 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
       (let ((seen (make-hash-table :test 'equal))
             (clean-fields nil)
             (resolved-deps nil)
-            (dep-seen (make-hash-table :test 'equal)))
+            (dep-seen (make-hash-table :test 'equal))
+            (resolved-domain-deps nil)
+            (dom-dep-seen (make-hash-table :test 'equal)))
         (dolist (fld fields)
           (let* ((cn (string-downcase (pg-trim-ws (car fld))))
                  (ct (pg-trim-ws (cdr fld))))
@@ -377,25 +539,34 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
                   (setq ct alias-ct)
                   (multiple-value-setq (elem arr-p)
                     (%pg-strip-all-array-suffixes ct))))
-              (let ((dep-spec (%pg-resolve-composite-dep-spec db elem)))
-                (when (and (not arr-p)
-                           (if dep-spec
-                               (and (string= (car dep-spec) local-lc)
-                                    (eq (cdr dep-spec) temp-p))
-                               (%pg-type-ref-matches-p elem local-lc temp-p temp-p)))
-                  (error 'sql-runtime-error :code "42P16"
-                         :message (format nil "composite type ~A cannot be made a member of itself"
-                                          local-lc)))
-                (unless (%pg-valid-array-elem-type-p db elem)
-                  (error 'sql-runtime-error :code "42704"
-                         :message (format nil "type \"~A\" does not exist"
-                                          (string-downcase ct))))
-                (when dep-spec
-                  (unless (gethash dep-spec dep-seen)
-                    (setf (gethash dep-spec dep-seen) t)
-                    (push dep-spec resolved-deps)))))
+              (multiple-value-bind (rkind rlc rtp)
+                  (%pg-resolve-type-or-domain-spec db elem)
+                (let ((dep-spec (when (eq rkind :composite) (cons rlc rtp)))
+                      (dom-spec (when (eq rkind :domain) (cons rlc rtp))))
+                  (when (and (not arr-p)
+                             (if rkind
+                                 (and (eq rkind :composite)
+                                      (string= rlc local-lc)
+                                      (eq rtp temp-p))
+                                 (%pg-type-ref-matches-p elem local-lc temp-p temp-p)))
+                    (error 'sql-runtime-error :code "42P16"
+                           :message (format nil "composite type ~A cannot be made a member of itself"
+                                            local-lc)))
+                  (unless (%pg-valid-array-elem-type-p db elem)
+                    (error 'sql-runtime-error :code "42704"
+                           :message (format nil "type \"~A\" does not exist"
+                                            (string-downcase ct))))
+                  (when dep-spec
+                    (unless (gethash dep-spec dep-seen)
+                      (setf (gethash dep-spec dep-seen) t)
+                      (push dep-spec resolved-deps)))
+                  (when dom-spec
+                    (unless (gethash dom-spec dom-dep-seen)
+                      (setf (gethash dom-spec dom-dep-seen) t)
+                      (push dom-spec resolved-domain-deps))))))
             (push (cons cn ct) clean-fields)))
-        (setq resolved-deps (nreverse resolved-deps))
+        (setq resolved-deps (nreverse resolved-deps)
+              resolved-domain-deps (nreverse resolved-domain-deps))
         (when (%pg-type-has-cycle-p db local-lc temp-p resolved-deps)
           (error 'sql-runtime-error :code "42P16"
                  :message (format nil "composite type ~A cannot be made a member of itself"
@@ -406,6 +577,7 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
                               :temp temp-p
                               :fields (nreverse clean-fields)
                               :deps resolved-deps
+                              :domain-deps resolved-domain-deps
                               :kind :composite))
         (unless temp-p
           (db-mark-schema-dirty db))
@@ -454,16 +626,18 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
                      (push spec targets)))))))))
     (setq targets (nreverse targets))
     (when targets
-      ;; Phase 2: check dependents across types and table columns.
-      (multiple-value-bind (dep-types dep-table-refs)
+      ;; Phase 2: check dependents across types, domains, and table columns.
+      (multiple-value-bind (dep-types dep-table-refs dep-doms)
           (%pg-collect-type-dependents db targets)
-        (when (and (not cascade) (or dep-types dep-table-refs))
+        (when (and (not cascade) (or dep-types dep-doms dep-table-refs))
           (error 'sql-runtime-error :code "2BP01"
                  :message (format nil "cannot drop type ~A because other objects depend on it"
                                   (caar targets))))
         ;; Phase 3: apply drops atomically (restore catalogs & tables on error).
         (let ((mht (db-main-types db nil))
               (tht (db-temp-types db nil))
+              (dmht (db-main-domains db nil))
+              (dtht (db-temp-domains db nil))
               (type-snap (%type-catalog-snapshot db))
               (tbl-snaps (mapcar (lambda (tref)
                                    (let ((tbl (third tref)))
@@ -483,6 +657,12 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
                        (when tht (remhash (car spec) tht))
                        (when mht
                          (remhash (car spec) mht)
+                         (setq main-dirty t))))
+                 (dolist (spec dep-doms)
+                   (if (cdr spec)
+                       (when dtht (remhash (car spec) dtht))
+                       (when dmht
+                         (remhash (car spec) dmht)
                          (setq main-dirty t))))
                  (dolist (tref dep-table-refs)
                    (destructuring-bind (tkey owner-temp-p tbl drop-cols) tref
@@ -508,8 +688,281 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
   "Drop a single PostgreSQL composite type: `DROP TYPE [IF EXISTS] name [CASCADE | RESTRICT]'."
   (exec-drop-types-multi db (list name) :if-exists if-exists :cascade cascade))
 
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL Domain Catalog (Wave 34 S137)
+;;;; ---------------------------------------------------------------------------
+
+(defun %pg-collect-domain-dependents (db target-dom-specs)
+  "Given TARGET-DOM-SPECS (list of `(local-lc . temp-p)'), compute transitive
+dependent domains, composite types, and table columns.
+Returns (VALUES dep-dom-specs dep-type-specs dep-table-refs)."
+  (let ((dropped-doms (make-hash-table :test 'equal))
+        (dropped-types (make-hash-table :test 'equal))
+        (dep-doms nil)
+        (dep-types nil)
+        (dom-queue (copy-list target-dom-specs))
+        (type-queue nil)
+        (dmht (db-main-domains db nil))
+        (dtht (db-temp-domains db nil))
+        (tmht (db-main-types db nil))
+        (ttht (db-temp-types db nil)))
+    (dolist (spec target-dom-specs)
+      (setf (gethash spec dropped-doms) t))
+    (flet ((scan-dom-ht (ht owner-temp-p cur-kind cur-lc cur-tp)
+             (when ht
+               (maphash
+                (lambda (k dom)
+                  (let ((spec (cons k owner-temp-p))
+                        (bd (asql-domain-base-dep dom)))
+                    (unless (gethash spec dropped-doms)
+                      (when (and bd
+                                 (eq (first bd) cur-kind)
+                                 (string= (second bd) cur-lc)
+                                 (eq (third bd) cur-tp))
+                        (setf (gethash spec dropped-doms) t)
+                        (push spec dep-doms)
+                        (push spec dom-queue)))))
+                ht)))
+           (scan-type-ht-for-dom (ht owner-temp-p cur)
+             (when ht
+               (maphash
+                (lambda (k ty)
+                  (let ((spec (cons k owner-temp-p)))
+                    (unless (gethash spec dropped-types)
+                      (when (member cur (asql-type-domain-deps ty) :test #'equal)
+                        (setf (gethash spec dropped-types) t)
+                        (push spec dep-types)
+                        (push spec type-queue)))))
+                ht)))
+           (scan-type-ht-for-type (ht owner-temp-p cur)
+             (when ht
+               (maphash
+                (lambda (k ty)
+                  (let ((spec (cons k owner-temp-p)))
+                    (unless (gethash spec dropped-types)
+                      (when (member cur (asql-type-deps ty) :test #'equal)
+                        (setf (gethash spec dropped-types) t)
+                        (push spec dep-types)
+                        (push spec type-queue)))))
+                ht))))
+      (loop while (or dom-queue type-queue) do
+        (if dom-queue
+            (let ((cur (pop dom-queue)))
+              (scan-dom-ht dmht nil :domain (car cur) (cdr cur))
+              (scan-dom-ht dtht t :domain (car cur) (cdr cur))
+              (scan-type-ht-for-dom tmht nil cur)
+              (scan-type-ht-for-dom ttht t cur))
+            (let ((cur (pop type-queue)))
+              (scan-dom-ht dmht nil :composite (car cur) (cdr cur))
+              (scan-dom-ht dtht t :composite (car cur) (cdr cur))
+              (scan-type-ht-for-type tmht nil cur)
+              (scan-type-ht-for-type ttht t cur)))))
+    (let ((all-dropped (append (loop for s being the hash-keys of dropped-doms collect s)
+                               (loop for s being the hash-keys of dropped-types collect s)))
+          (dep-tables nil))
+      (flet ((scan-tbl-ht (ht owner-temp-p)
+               (when ht
+                 (maphash
+                  (lambda (tkey tbl)
+                    (let ((drop-cols nil)
+                          (cols (asql-table-columns tbl)))
+                      (dotimes (i (length cols))
+                        (let* ((ci (aref cols i))
+                               (ct (colinfo-type ci)))
+                          (when (and (colinfo-type-given ci)
+                                     (stringp ct)
+                                     (some (lambda (spec)
+                                             (%pg-type-ref-matches-p
+                                              ct (car spec) (cdr spec) owner-temp-p))
+                                           all-dropped))
+                            (push (colinfo-name ci) drop-cols))))
+                      (when drop-cols
+                        (push (list tkey owner-temp-p tbl (nreverse drop-cols))
+                              dep-tables))))
+                  ht))))
+        (scan-tbl-ht (asql-db-tables db) nil)
+        (scan-tbl-ht (asql-db-temp-tables db) t))
+      (values (nreverse dep-doms) (nreverse dep-types) (nreverse dep-tables)))))
+
+(defun exec-create-domain (db name base-type &key temp if-not-exists not-null
+                                              default default-text checks check-fn)
+  "Create a PostgreSQL domain:
+`CREATE [TEMP] DOMAIN [IF NOT EXISTS] name AS base_type [NOT NULL] [DEFAULT ...] [CHECK ...]'."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE DOMAIN is only supported in PostgreSQL dialect"))
+  (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name name)
+    (when (eq skind :pg-catalog)
+      (error 'sql-runtime-error :code "42501"
+             :message (format nil "permission denied to create \"pg_catalog.~A\"" local-lc)))
+    (when (eq skind :unknown)
+      (error 'sql-runtime-error :code "3F000"
+             :message (format nil "schema \"~A\" does not exist" raw-schema)))
+    (when (and temp (eq skind :main))
+      (error 'sql-runtime-error :code "42601"
+             :message "cannot create temporary domain in non-temporary schema"))
+    (let* ((temp-p (or (eq skind :temp) (not (null temp))))
+           (schema-name (if temp-p "pg_temp" "public"))
+           (target-ht (if temp-p (db-temp-domains db) (db-main-domains db)))
+           (type-ht (if temp-p (db-temp-types db nil) (db-main-types db nil)))
+           (tbl-ht (if temp-p (asql-db-temp-tables db) (asql-db-tables db)))
+           (view-ht (if temp-p (asql-db-temp-views db) (asql-db-views db)))
+           (existing (or (gethash local-lc target-ht)
+                         (and type-ht (gethash local-lc type-ht))
+                         (and tbl-ht (gethash local-lc tbl-ht))
+                         (and view-ht (gethash local-lc view-ht)))))
+      (when existing
+        (if if-not-exists
+            (return-from exec-create-domain
+              (make-exec-result :command-p t :tag "CREATE DOMAIN"))
+            (error 'sql-runtime-error :code "42710"
+                   :message (format nil "type \"~A\" already exists" local-lc))))
+      ;; Validate base type before mutating catalog (atomic on error).
+      (unless (and (stringp base-type) (> (length (pg-trim-ws base-type)) 0))
+        (error 'sql-runtime-error :code "42704"
+               :message (format nil "type \"~A\" does not exist"
+                                (if (stringp base-type)
+                                    (string-downcase (pg-trim-ws base-type))
+                                    ""))))
+      (let ((ct (pg-trim-ws base-type))
+            (base-dep nil))
+        (multiple-value-bind (elem arr-p) (%pg-strip-all-array-suffixes ct)
+          (let ((alias-ct (and (not arr-p)
+                               (%pg-normalize-underscore-array-type elem))))
+            (when alias-ct
+              (setq ct alias-ct)
+              (multiple-value-setq (elem arr-p)
+                (%pg-strip-all-array-suffixes ct))))
+          (multiple-value-bind (rkind rlc rtp)
+              (%pg-resolve-type-or-domain-spec db elem)
+            (when rkind
+              (setq base-dep (list rkind rlc rtp))))
+          (unless (%pg-valid-array-elem-type-p db elem)
+            (error 'sql-runtime-error :code "42704"
+                   :message (format nil "type \"~A\" does not exist"
+                                    (string-downcase ct)))))
+        (setf (gethash local-lc target-ht)
+              (make-asql-domain :name local-lc
+                                :schema schema-name
+                                :temp temp-p
+                                :base-type ct
+                                :base-dep base-dep
+                                :not-null (not (null not-null))
+                                :default default
+                                :default-text default-text
+                                :checks checks
+                                :check-fn check-fn))
+        (unless temp-p
+          (db-mark-schema-dirty db))
+        (make-exec-result :command-p t :tag "CREATE DOMAIN")))))
+
+(defun exec-drop-domains-multi (db names &key if-exists cascade)
+  "Drop one or more PostgreSQL domains atomically:
+`DROP DOMAIN [IF EXISTS] name1, name2, ... [CASCADE | RESTRICT]'."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DROP DOMAIN is only supported in PostgreSQL dialect"))
+  (let ((targets nil)
+        (seen (make-hash-table :test 'equal)))
+    ;; Phase 1: validate every target name before mutating anything.
+    (dolist (name names)
+      (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name name)
+        (cond
+          ((eq skind :unknown)
+           (if if-exists
+               nil
+               (error 'sql-runtime-error :code "3F000"
+                      :message (format nil "schema \"~A\" does not exist" raw-schema))))
+          ((eq skind :pg-catalog)
+           (if if-exists
+               nil
+               (error 'sql-runtime-error :code "42704"
+                      :message (format nil "type \"pg_catalog.~A\" does not exist" local-lc))))
+          (t
+           (let* ((dmht (db-main-domains db nil))
+                  (dtht (db-temp-domains db nil))
+                  (found-temp-p
+                    (case skind
+                      (:unqualified
+                       (cond ((and dtht (gethash local-lc dtht)) :temp)
+                             ((and dmht (gethash local-lc dmht)) :main)
+                             (t nil)))
+                      (:temp (when (and dtht (gethash local-lc dtht)) :temp))
+                      (:main (when (and dmht (gethash local-lc dmht)) :main)))))
+             (if (null found-temp-p)
+                 (unless if-exists
+                   (error 'sql-runtime-error :code "42704"
+                          :message (format nil "type \"~A\" does not exist" local-lc)))
+                 (let ((spec (cons local-lc (eq found-temp-p :temp))))
+                   (unless (gethash spec seen)
+                     (setf (gethash spec seen) t)
+                     (push spec targets)))))))))
+    (setq targets (nreverse targets))
+    (when targets
+      ;; Phase 2: check dependents across domains, composite types, and table columns.
+      (multiple-value-bind (dep-doms dep-types dep-table-refs)
+          (%pg-collect-domain-dependents db targets)
+        (when (and (not cascade) (or dep-doms dep-types dep-table-refs))
+          (error 'sql-runtime-error :code "2BP01"
+                 :message (format nil "cannot drop domain ~A because other objects depend on it"
+                                  (caar targets))))
+        ;; Phase 3: apply drops atomically (restore catalogs & tables on error).
+        (let ((dmht (db-main-domains db nil))
+              (dtht (db-temp-domains db nil))
+              (tmht (db-main-types db nil))
+              (ttht (db-temp-types db nil))
+              (type-snap (%type-catalog-snapshot db))
+              (tbl-snaps (mapcar (lambda (tref)
+                                   (let ((tbl (third tref)))
+                                     (list tbl
+                                           (asql-table-columns tbl)
+                                           (asql-table-col-names-cache tbl)
+                                           (asql-table-col-hash tbl)
+                                           (asql-table-unique-cache tbl)
+                                           (copy-list (asql-table-rows tbl)))))
+                                 dep-table-refs))
+              (committed nil)
+              (main-dirty nil))
+          (unwind-protect
+               (progn
+                 (dolist (spec (append targets dep-doms))
+                   (if (cdr spec)
+                       (when dtht (remhash (car spec) dtht))
+                       (when dmht
+                         (remhash (car spec) dmht)
+                         (setq main-dirty t))))
+                 (dolist (spec dep-types)
+                   (if (cdr spec)
+                       (when ttht (remhash (car spec) ttht))
+                       (when tmht
+                         (remhash (car spec) tmht)
+                         (setq main-dirty t))))
+                 (dolist (tref dep-table-refs)
+                   (destructuring-bind (tkey owner-temp-p tbl drop-cols) tref
+                     (declare (ignore tkey))
+                     (%pg-strip-table-cols tbl drop-cols)
+                     (unless owner-temp-p
+                       (setq main-dirty t))))
+                 (when main-dirty
+                   (db-mark-schema-dirty db))
+                 (setq committed t))
+            (unless committed
+              (%type-catalog-restore db type-snap)
+              (dolist (ts tbl-snaps)
+                (destructuring-bind (tbl cols cache chash ucache rows) ts
+                  (setf (asql-table-columns tbl) cols
+                        (asql-table-col-names-cache tbl) cache
+                        (asql-table-col-hash tbl) chash
+                        (asql-table-unique-cache tbl) ucache
+                        (asql-table-rows tbl) rows))))))))
+    (make-exec-result :command-p t :tag "DROP DOMAIN")))
+
+(defun exec-drop-domain (db name &key if-exists cascade)
+  "Drop a single PostgreSQL domain: `DROP DOMAIN [IF EXISTS] name [CASCADE | RESTRICT]'."
+  (exec-drop-domains-multi db (list name) :if-exists if-exists :cascade cascade))
+
 (defun %pg-valid-array-elem-type-p (db elem)
-  "True when ELEM names a known builtin type, composite type, or existing relation (including TEMP)."
+  "True when ELEM names a known builtin type, composite type, domain, or existing relation (including TEMP)."
   (let* ((dot (position #\. elem))
          (schema (and dot (string-downcase (pg-trim-ws (subseq elem 0 dot)))))
          (unqual (if dot (pg-trim-ws (subseq elem (1+ dot))) elem))
@@ -519,6 +972,7 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
        (or (pg-allowed-type-p elem)
            (member (%pg-base-type-name elem) *pg-extra-array-elem-types* :test #'string=)
            (not (null (find-composite-type db elem)))
+           (not (null (find-domain db elem)))
            (not (null (gethash unqual-lc (db-temp-tables db))))
            (not (null (find-table db unqual-lc)))))
       ((string= schema "pg_catalog")
@@ -526,9 +980,11 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
            (member (%pg-base-type-name unqual) *pg-extra-array-elem-types* :test #'string=)))
       ((or (string= schema "pg_temp") (string= schema "temp"))
        (or (not (null (find-composite-type db elem)))
+           (not (null (find-domain db elem)))
            (not (null (gethash unqual-lc (db-temp-tables db))))))
       ((or (string= schema "public") (string= schema "main"))
        (or (not (null (find-composite-type db elem)))
+           (not (null (find-domain db elem)))
            (not (null (find-table db unqual-lc)))))
       (t
        (not (null (find-table db (concatenate 'string schema "." unqual-lc))))))))
