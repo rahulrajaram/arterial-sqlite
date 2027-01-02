@@ -3587,13 +3587,17 @@ in Wave 40 so this recognizer can be removed.)"
                                (asql.sql::func-expr-p (asql.sql::binary-expr-left awhere))
                                (string= (asql.sql::func-expr-name (asql.sql::binary-expr-left awhere))
                                         "__asql_gs_in_range")
+                               (asql.sql::lit-expr-p (asql.sql::binary-expr-right awhere))
+                               (eql (asql.sql::lit-expr-value (asql.sql::binary-expr-right awhere)) 1)
                                (asql.sql::table-ref-p sfrom)
                                (string= (asql.sql::table-ref-name sfrom) "__asql_gs_r")
                                (asql.sql::binary-expr-p swhere)
                                (eq (asql.sql::binary-expr-op swhere) :eq)
                                (asql.sql::func-expr-p (asql.sql::binary-expr-left swhere))
                                (string= (asql.sql::func-expr-name (asql.sql::binary-expr-left swhere))
-                                        "__asql_gs_can_step")))))
+                                        "__asql_gs_can_step")
+                               (asql.sql::lit-expr-p (asql.sql::binary-expr-right swhere))
+                               (eql (asql.sql::lit-expr-value (asql.sql::binary-expr-right swhere)) 1)))))
                  (asql.sql::table-ref-p mfrom)
                  (string= (asql.sql::table-ref-name mfrom) "__asql_gs_r")
                  t)))))))
@@ -4735,33 +4739,44 @@ bare type strings, (name . type) conses, or (name type ...) lists."
                                   (concatenate 'string
                                                (if child-temp-p "pg_temp." "public.")
                                                clocal)
-                                  name))
-                 (pre-exists-p
-                   (when (and cskind clocal
-                              (member cskind '(:temp :main :unqualified) :test #'eq))
-                     (let ((cat-ht (if child-temp-p (asql-db-temp-tables db) (asql-db-tables db)))
-                           (cat-key (if child-temp-p clocal (db-catalog-key db clocal))))
-                       (with-type-catalog-lock
-                         (and cat-ht (not (null (gethash cat-key cat-ht)))))))))
-            (let ((res (exec-pg-create-partition-of db name pof bound
-                                                    :temp temp
-                                                    :if-not-exists if-not-exists)))
-              (when (and pre-exists-p if-not-exists)
-                (return-from exec-create-table res))
-              (let ((ok nil))
-                (unwind-protect
-                     (progn
-                       (register-partitioned-table db lookup-name
-                                                   (getf pby :strategy)
-                                                   (getf pby :keys)
-                                                   :temp child-temp-p)
-                       (setq ok t)
-                       (return-from exec-create-table res))
-                  (unless ok
-                    (ignore-errors
-                      (exec-pg-drop-table
-                       db
-                       (make-stmt-drop-table :name lookup-name :if-exists t)))))))))))
+                                  name)))
+            (with-pg-partition-create-lock
+              (let ((pre-exists-p
+                      (when (and cskind clocal
+                                 (member cskind '(:temp :main :unqualified) :test #'eq))
+                        (let ((cat-ht (if child-temp-p (asql-db-temp-tables db) (asql-db-tables db)))
+                              (cat-key (if child-temp-p clocal (db-catalog-key db clocal))))
+                          (with-type-catalog-lock
+                            (and cat-ht (not (null (gethash cat-key cat-ht)))))))))
+                (let ((res (exec-pg-create-partition-of db name pof bound
+                                                        :temp temp
+                                                        :if-not-exists if-not-exists)))
+                  (when (and pre-exists-p if-not-exists)
+                    (return-from exec-create-table res))
+                  (let ((ok nil)
+                        (orig-err nil))
+                    (unwind-protect
+                         (handler-case
+                             (progn
+                               (register-partitioned-table db lookup-name
+                                                           (getf pby :strategy)
+                                                           (getf pby :keys)
+                                                           :temp child-temp-p)
+                               (setq ok t)
+                               (return-from exec-create-table res))
+                           (error (e)
+                             (setq orig-err e)
+                             (error e)))
+                      (unless ok
+                        (if orig-err
+                            (handler-case
+                                (exec-pg-drop-table
+                                 db
+                                 (make-stmt-drop-table :name lookup-name :if-exists t))
+                              (error () nil))
+                            (exec-pg-drop-table
+                             db
+                             (make-stmt-drop-table :name lookup-name :if-exists t)))))))))))))
     (when pby
       (let ((plain (asql.sql::copy-stmt-create-table stmt)))
         (setf (asql.sql::stmt-create-table-partition-by plain) nil)
