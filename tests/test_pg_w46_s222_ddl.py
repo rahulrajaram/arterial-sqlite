@@ -532,6 +532,14 @@ class TestW46S222SchemaCatalog(unittest.TestCase):
      (lambda () (register-inherits db "fkpart0.child_t" '("fkpart0.base") :temp t))
      "42601" "temp inherits in user schema rejected")
 
+    ;; 3b. Trailing-dot empty local relation name in user schema raises 42601
+    (assert-err-code
+     (lambda () (register-inherits db "fkpart0." '("fkpart0.base")))
+     "42601" "register-inherits rejects trailing-dot child")
+    (assert-err-code
+     (lambda () (register-inherits db "fkpart0.child_td" '("fkpart0.")))
+     "42601" "register-inherits rejects trailing-dot parent")
+
     ;; 4. Unregistered schema & information_schema still raise 3F000
     (dolist (bad '("nosuch.t" "information_schema.t"))
       (assert-err-code

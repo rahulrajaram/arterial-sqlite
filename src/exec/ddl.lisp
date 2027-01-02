@@ -2220,9 +2220,9 @@ bounds/cross-persistence, and 23514 on existing row violations. Holds a single
   (unless (asql-partition-bound-p bound)
     (error 'sql-runtime-error :code "42P17"
            :message "partition bound must be an ASQL-PARTITION-BOUND struct"))
-  (%pg-validate-part-parent-schema db parent)
-  (%pg-validate-part-child-schema db child)
   (with-type-catalog-lock
+    (%pg-validate-part-parent-schema-locked db parent)
+    (%pg-validate-part-child-schema-locked db child)
     (%pg-assert-partitioned-parent-locked db parent)
     (%exec-attach-partition-locked db parent child bound))
   (make-exec-result :command-p t :tag "ALTER TABLE"))
@@ -2231,14 +2231,15 @@ bounds/cross-persistence, and 23514 on existing row violations. Holds a single
   "Wave 39-ready wrapper over S151 EXEC-DETACH-PARTITION with exact PostgreSQL
 SQLSTATEs: 42P01 when PARENT does not exist, 42809 when PARENT is not a
 partitioned table, and 42P17 when CHILD is not a partition of PARENT. Holds a
-single *DB-TYPE-CATALOG-LOCK* across parent validation and detachment."
+single *DB-TYPE-CATALOG-LOCK* across schema validation, parent validation, and
+detachment."
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "DETACH PARTITION is only supported in PostgreSQL dialect"))
-  (%pg-validate-part-parent-schema db parent)
-  (multiple-value-bind (cskind ckey)
-      (%pg-validate-part-child-schema db child)
-    (with-type-catalog-lock
+  (with-type-catalog-lock
+    (%pg-validate-part-parent-schema-locked db parent)
+    (multiple-value-bind (cskind ckey)
+        (%pg-validate-part-child-schema-locked db child)
       (%pg-assert-partitioned-parent-locked db parent)
       (%exec-detach-partition-locked db parent child cskind ckey)))
   (make-exec-result :command-p t :tag "ALTER TABLE"))
@@ -2688,30 +2689,29 @@ Signals 42883 when missing unless IF-EXISTS is true."
 ;;;; ---------------------------------------------------------------------------
 
 (defun %pg-resolve-inherits-target-locked (db rel-name temp temp-p-supplied-p)
-  "Resolve REL-NAME to (VALUES local-lc temp-p skind raw-schema) for the table
-inheritance catalog. Caller holds *DB-TYPE-CATALOG-LOCK*. When TEMP-P-SUPPLIED-P
-is true, honors TEMP for unqualified names; otherwise follows PostgreSQL search
-order (pg_temp shadows public when a temp table, temp view, or temp inheritance
-entry exists)."
+  "Resolve REL-NAME to (VALUES key-lc temp-p skind raw-schema local-lc) for the
+table inheritance catalog. Caller holds *DB-TYPE-CATALOG-LOCK*. When
+TEMP-P-SUPPLIED-P is true, honors TEMP for unqualified names; otherwise follows
+PostgreSQL search order (pg_temp shadows public when a temp table, temp view,
+or temp inheritance entry exists)."
   (multiple-value-bind (skind key-lc local-lc raw-schema)
       (%pg-parse-relation-schema-locked db rel-name)
-    (declare (ignore local-lc))
     (case skind
-      (:temp (values key-lc t skind raw-schema))
-      ((:main :user) (values key-lc nil skind raw-schema))
-      (:pg-catalog (values key-lc nil skind raw-schema))
-      (:unknown (values key-lc nil skind raw-schema))
+      (:temp (values key-lc t skind raw-schema local-lc))
+      ((:main :user) (values key-lc nil skind raw-schema local-lc))
+      (:pg-catalog (values key-lc nil skind raw-schema local-lc))
+      (:unknown (values key-lc nil skind raw-schema local-lc))
       (:unqualified
        (if temp-p-supplied-p
-           (values key-lc (not (null temp)) skind raw-schema)
+           (values key-lc (not (null temp)) skind raw-schema local-lc)
            (let ((tht (asql-db-temp-tables db))
                  (tvht (asql-db-temp-views db))
                  (tiht (gethash db *db-temp-inherits*)))
              (if (or (and tht (gethash key-lc tht))
                      (and tvht (gethash key-lc tvht))
                      (and tiht (gethash key-lc tiht)))
-                 (values key-lc t skind raw-schema)
-                 (values key-lc nil skind raw-schema))))))))
+                 (values key-lc t skind raw-schema local-lc)
+                 (values key-lc nil skind raw-schema local-lc))))))))
 
 (defun %pg-inherits-ancestor-p-locked (db target-lc target-temp-p start-lc start-temp-p
                                        &optional visited)
@@ -2791,7 +2791,7 @@ dirty for permanent entries, and returns a fresh deep copy."
   (when (null parent-names)
     (return-from register-inherits nil))
   (with-type-catalog-lock
-    (multiple-value-bind (child-lc child-temp-p cskind craw-schema)
+    (multiple-value-bind (child-lc child-temp-p cskind craw-schema child-local-lc)
         (%pg-resolve-inherits-target-locked db child-name temp temp-p-supplied-p)
       (cond
         ((eq cskind :pg-catalog)
@@ -2803,7 +2803,7 @@ dirty for permanent entries, and returns a fresh deep copy."
         ((and temp (member cskind '(:main :user) :test #'eq))
          (error 'sql-runtime-error :code "42601"
                 :message "cannot create temporary relation in non-temporary schema"))
-        ((zerop (length child-lc))
+        ((or (zerop (length child-lc)) (zerop (length child-local-lc)))
          (error 'sql-runtime-error :code "42601"
                 :message "child table name must be non-empty")))
       (let* ((child-spec (cons child-lc child-temp-p))
@@ -2816,7 +2816,7 @@ dirty for permanent entries, and returns a fresh deep copy."
           (unless (and (stringp pname) (> (length (pg-trim-ws pname)) 0))
             (error 'sql-runtime-error :code "42601"
                    :message "parent table name must be a non-empty string"))
-          (multiple-value-bind (plc ptemp-p pskind praw-schema)
+          (multiple-value-bind (plc ptemp-p pskind praw-schema p-local-lc)
               (%pg-resolve-inherits-target-locked db pname nil nil)
             (cond
               ((eq pskind :pg-catalog)
@@ -2825,7 +2825,7 @@ dirty for permanent entries, and returns a fresh deep copy."
               ((eq pskind :unknown)
                (error 'sql-runtime-error :code "3F000"
                       :message (format nil "schema \"~A\" does not exist" praw-schema)))
-              ((zerop (length plc))
+              ((or (zerop (length plc)) (zerop (length p-local-lc)))
                (error 'sql-runtime-error :code "42601"
                       :message "parent table name must be non-empty")))
             ;; Parent relation must exist and be a regular (non-partitioned) table.
