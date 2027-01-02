@@ -2396,17 +2396,30 @@ unknown or duplicate target columns (shared by execution and EXPLAIN)."
       resolved)))
 
 (defun validate-insert-values-arity (stmt nidxs)
-  "Refuse a VALUES row whose term count disagrees with the target column count."
+  "Refuse a VALUES row whose term count disagrees with the target column count.
+In PostgreSQL dialect with no explicit target column list, a VALUES row may
+supply fewer expressions than target columns (at least 1); trailing columns
+receive their DEFAULT expression or NULL."
   (when (stmt-insert-default-values stmt)
     (if (null (stmt-insert-columns stmt))
         (return-from validate-insert-values-arity t)
         (error 'sql-runtime-error :code "42601"
                :message (format nil "INSERT has 0 values for ~D columns" nidxs))))
-  (dolist (rexprs (stmt-insert-rows stmt))
-    (unless (= (length rexprs) nidxs)
-      (error 'sql-runtime-error :code "42601"
-             :message (format nil "INSERT has ~D values for ~D columns"
-                              (length rexprs) nidxs))))
+  (let* ((allow-short-p (and (postgres-dialect-p)
+                             (null (stmt-insert-columns stmt))))
+         (srows (stmt-insert-rows stmt))
+         (first-len (when srows (length (car srows)))))
+    (dolist (rexprs srows)
+      (let ((nvals (length rexprs)))
+        (when (and allow-short-p (/= nvals first-len))
+          (error 'sql-runtime-error :code "42601"
+                 :message "VALUES lists must all be the same length"))
+        (unless (if allow-short-p
+                    (and (> nvals 0) (<= nvals nidxs))
+                    (= nvals nidxs))
+          (error 'sql-runtime-error :code "42601"
+                 :message (format nil "INSERT has ~D values for ~D columns"
+                                  nvals nidxs))))))
   t)
 
 (defvar *table-col-meta-cache* (make-hash-table :test 'eq)
@@ -2542,7 +2555,9 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
          (return-from insert-candidate-rows (list row))))
       ((stmt-insert-rows stmt)
        (let ((srows (stmt-insert-rows stmt))
-             (has-def-gen (%table-has-default-or-gen-p tbl)))
+             (has-def-gen (%table-has-default-or-gen-p tbl))
+             (allow-short-p (and (postgres-dialect-p)
+                                 (null (stmt-insert-columns stmt)))))
          ;; Fast path: single-row literal/param VALUES into a table with no DEFAULT/generated cols.
          (when (and (null (cdr srows)) (not has-def-gen))
            (let* ((rexprs (car srows))
@@ -2557,9 +2572,11 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                  (do ()
                      ((null is))
                    (when (null es)
-                     (error 'sql-runtime-error :code "42601"
-                            :message (format nil "INSERT has ~D values for ~D columns"
-                                             (length rexprs) (length idxs))))
+                     (if (and allow-short-p (not (null rexprs)))
+                         (return)
+                         (error 'sql-runtime-error :code "42601"
+                                :message (format nil "INSERT has ~D values for ~D columns"
+                                                 (length rexprs) (length idxs)))))
                    (let ((e (car es)))
                      (if (lit-expr-p e)
                          (let ((v (lit-expr-value e)))
@@ -2579,12 +2596,20 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                                            (length rexprs) (length idxs))))
                  (%pg-normalize-insert-array-row tbl row idxs)
                  (return-from insert-candidate-rows (list row))))))
-         (let ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
+         (let ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params))
+               (first-len (length (car srows))))
            (dolist (rexprs srows)
-             (unless (= (length rexprs) (length idxs))
-               (error 'sql-runtime-error :code "42601"
-                      :message (format nil "INSERT has ~D values for ~D columns"
-                                       (length rexprs) (length idxs))))
+             (let ((nvals (length rexprs))
+                   (nidxs (length idxs)))
+               (when (and allow-short-p (/= nvals first-len))
+                 (error 'sql-runtime-error :code "42601"
+                        :message "VALUES lists must all be the same length"))
+               (unless (if allow-short-p
+                           (and (> nvals 0) (<= nvals nidxs))
+                           (= nvals nidxs))
+                 (error 'sql-runtime-error :code "42601"
+                        :message (format nil "INSERT has ~D values for ~D columns"
+                                         nvals nidxs))))
              (let* ((has-default-kw (some (lambda (x) (eq x :default)) rexprs))
                     (vals (if has-default-kw
                               (mapcar (lambda (e)
@@ -2599,7 +2624,7 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                                          :initial-element +sql-null+))))
                (do ((is idxs (cdr is))
                     (vs vals (cdr vs)))
-                   ((null is))
+                   ((or (null is) (null vs)))
                  (unless (eq (car vs) :default)
                    (setf (aref row (car is)) (car vs))))
                (%pg-normalize-insert-array-row tbl row (if has-def-gen :all idxs))
@@ -2663,7 +2688,8 @@ names no unique constraint is refused like SQLite."
                                           (and (every #'identity ixidxs)
                                                (equal (sort (remove-duplicates ixidxs) #'<) idxs)))))
                                  (table-indexes db tbl))))
-            (error 'sql-runtime-error :code "42601"
+            (error 'sql-runtime-error
+                   :code (if (postgres-dialect-p) "42P10" "42601")
                    :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
           idxs))))
 
