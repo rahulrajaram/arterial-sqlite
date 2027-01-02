@@ -7240,33 +7240,40 @@ PKEY/PTBL's exact PK-COLS set.  Marks modified child tables dirty."
           (clear-table-row-caches ctbl)
           (db-mark-table-dirty db (asql-table-name ctbl)))))))
 
-(defun %find-unnamed-single-col-nnd-uc (db tbl col-name)
-  "Return the exact UC cons cell in (ASQL-TABLE-UNIQUES TBL) for an unnamed
-single-column UNIQUE NULLS NOT DISTINCT constraint on COL-NAME, or NIL.
-Only matches cells registered in *DB-UNIQUE-NND* and NOT owned (EQ) by any
-explicitly named :UNIQUE entry in *DB-TABLE-CONSTRAINTS*.  Searches from the
-end so the original CREATE TABLE entry is preferred over later unnamed
-ALTER TABLE additions."
-  (when (and db tbl col-name)
-    (with-type-catalog-lock
-      (let* ((nnd-ht (gethash db *db-unique-nnd*))
-             (tkey (%table-constraint-key db tbl))
-             (nnd-entries (and nnd-ht (gethash tkey nnd-ht))))
-        (when nnd-entries
-          (let* ((con-ht (gethash db *db-table-constraints*))
-                 (con-entries (and con-ht (gethash tkey con-ht)))
-                 (live (asql-table-uniques tbl)))
-            (find-if (lambda (uc)
-                       (and (consp uc)
-                            (null (cdr uc))
-                            (string= (first uc) col-name)
-                            (member uc nnd-entries :test #'eq)
-                            (not (some (lambda (ce)
-                                         (and (eq (second ce) :unique)
-                                              (eq (third ce) uc)))
-                                       con-entries))))
-                     live
-                     :from-end t)))))))
+(defun %find-unnamed-table-level-default-constraint (db tbl cname)
+  "Infer (CNAME KIND PAYLOAD) for an unnamed table-level UNIQUE / FOREIGN KEY
+constraint on TBL matching PostgreSQL's default <table>_<c1>_..._key / _fkey name.
+Skips any payload EQ to an entry explicitly registered in *DB-TABLE-CONSTRAINTS*,
+and searches from the end so original CREATE TABLE constraints take precedence
+over later unnamed ALTER TABLE additions."
+  (let* ((base (base-table-name (asql-table-name tbl)))
+         (con-entries (with-type-catalog-lock
+                        (let ((ht (gethash db *db-table-constraints*)))
+                          (and ht (copy-list (gethash (%table-constraint-key db tbl) ht)))))))
+    (flet ((registered-p (kind payload)
+             (some (lambda (ce)
+                     (and (eq (second ce) kind)
+                          (eq (third ce) payload)))
+                   con-entries)))
+      (let ((uc (find-if (lambda (u)
+                           (and (consp u) (every #'stringp u)
+                                (string= cname (format nil "~A~{_~A~}_key" base u))
+                                (not (registered-p :unique u))))
+                         (asql-table-uniques tbl)
+                         :from-end t)))
+        (when uc
+          (return-from %find-unnamed-table-level-default-constraint
+            (list cname :unique uc))))
+      (let ((fk (find-if (lambda (e)
+                           (and (consp e) (consp (first e)) (every #'stringp (first e))
+                                (string= cname (format nil "~A~{_~A~}_fkey" base (first e)))
+                                (not (registered-p :foreign-key e))))
+                         (asql-table-foreign-keys tbl)
+                         :from-end t)))
+        (when fk
+          (return-from %find-unnamed-table-level-default-constraint
+            (list cname :foreign-key fk)))))
+    nil))
 
 (defun exec-alter-drop-constraint (db tname cname &key if-exists cascade)
   "ALTER TABLE tname DROP CONSTRAINT [IF EXISTS] cname [CASCADE | RESTRICT].
@@ -7276,7 +7283,8 @@ clearing caches and marking the table and schema dirty."
    (lambda ()
      (let* ((tbl (require-table db tname))
             (entry (or (%lookup-table-constraint db tbl cname)
-                       (%find-default-constraint db tbl cname))))
+                       (%find-default-constraint db tbl cname)
+                       (%find-unnamed-table-level-default-constraint db tbl cname))))
        (unless entry
          (when if-exists
            (return-from exec-alter-drop-constraint
@@ -7315,16 +7323,9 @@ clearing caches and marking the table and schema dirty."
            (:unique
             (cond
               ((and (consp payload) (eq (car payload) :col-unique))
-               (let* ((col-idx (cdr payload))
-                      (col-name (colinfo-name (aref cols col-idx)))
-                      (newcols (%clone-table-columns cols))
-                      (nnd-target (%find-unnamed-single-col-nnd-uc db tbl col-name)))
-                 (setf (colinfo-unique (aref newcols col-idx)) nil)
-                 (setf (asql-table-columns tbl) newcols)
-                 (when nnd-target
-                   (%unique-nnd-unregister db tbl nnd-target)
-                   (setf (asql-table-uniques tbl)
-                         (remove nnd-target (asql-table-uniques tbl) :test #'eq :count 1)))))
+               (let ((newcols (%clone-table-columns cols)))
+                 (setf (colinfo-unique (aref newcols (cdr payload))) nil)
+                 (setf (asql-table-columns tbl) newcols)))
               (t
                (let* ((us (asql-table-uniques tbl))
                       (target (or (find payload us :test #'eq)

@@ -211,8 +211,13 @@ class TestPgW53S261DdlCore(unittest.TestCase):
     def test_single_col_nnd_drop_constraint_default_name(self) -> None:
         out = _run_test(
             """
-            ;; Column-level UNIQUE NULLS NOT DISTINCT: parser sets col-def-unique AND (:unique-nnd ("a"))
-            (ex "CREATE TABLE dc1 (a INT UNIQUE NULLS NOT DISTINCT, t TEXT)")
+            ;; Updated parser shape: single-col UNIQUE NULLS NOT DISTINCT sets col-def-unique = nil
+            ;; and stores (:unique-nnd ("a")) solely in stmt-create-table-uniques.
+            (ex-ast (asql.sql::make-stmt-create-table
+                     :name "dc1"
+                     :columns (list (asql.sql::make-col-def :name "a" :type "INT" :type-given t :unique nil)
+                                    (asql.sql::make-col-def :name "t" :type "TEXT" :type-given t))
+                     :uniques '((:unique-nnd ("a")))))
             (ex "INSERT INTO dc1 VALUES (1, 'one'), (NULL, 'six')")
             (assert-err
              (lambda () (ex "INSERT INTO dc1 VALUES (NULL, 'seven')"))
@@ -220,7 +225,7 @@ class TestPgW53S261DdlCore(unittest.TestCase):
             (ex "ALTER TABLE dc1 DROP CONSTRAINT dc1_a_key")
             (let ((tbl (find-table-for-query db "dc1")))
               (assert-true (not (colinfo-unique (aref (asql-table-columns tbl) 0)))
-                           "colinfo-unique cleared")
+                           "colinfo-unique stays nil")
               (assert-true (null (%unique-nnd-entries db tbl))
                            "NND entry cleared")
               (assert-true (null (asql-table-uniques tbl))
@@ -234,16 +239,37 @@ class TestPgW53S261DdlCore(unittest.TestCase):
             (assert-eq (exec-result-tag (ex "ALTER TABLE dc1 DROP CONSTRAINT IF EXISTS dc1_a_key"))
                        "ALTER TABLE" "IF EXISTS after drop is no-op")
 
-            ;; Table-level single-col UNIQUE NULLS NOT DISTINCT (a)
-            (ex "CREATE TABLE dc2 (a INT, UNIQUE NULLS NOT DISTINCT (a))")
-            (ex "INSERT INTO dc2 VALUES (NULL)")
-            (assert-err (lambda () (ex "INSERT INTO dc2 VALUES (NULL)")) "23505" "dc2 NND active")
-            (ex "ALTER TABLE dc2 DROP CONSTRAINT dc2_a_key")
-            (ex "INSERT INTO dc2 VALUES (NULL), (NULL)")
-            (assert-eq (length (q "SELECT a FROM dc2")) 3 "dc2 dup NULLs allowed after drop")
+            ;; Astra r1 regression: plain col-level UNIQUE (col-def-unique = t) PLUS separate
+            ;; unnamed table-level UNIQUE NULLS NOT DISTINCT (a): dropping plain (:col-unique . 0)
+            ;; MUST NOT delete the unrelated NND constraint!
+            (ex-ast (asql.sql::make-stmt-create-table
+                     :name "dc_both"
+                     :columns (list (asql.sql::make-col-def :name "a" :type "INT" :type-given t :unique t)
+                                    (asql.sql::make-col-def :name "t" :type "TEXT" :type-given t))
+                     :uniques '((:unique-nnd ("a")))))
+            (ex "INSERT INTO dc_both VALUES (1, 'one'), (NULL, 'six')")
+            (ex "ALTER TABLE dc_both DROP CONSTRAINT dc_both_a_key")
+            (let ((tbl (find-table-for-query db "dc_both")))
+              (assert-true (not (colinfo-unique (aref (asql-table-columns tbl) 0)))
+                           "dc_both colinfo-unique cleared")
+              (assert-eq (length (%unique-nnd-entries db tbl)) 1
+                         "dc_both separate NND entry preserved"))
+            (assert-err
+             (lambda () (ex "INSERT INTO dc_both VALUES (NULL, 'seven')"))
+             "23505" "dc_both separate NND still rejects dup NULL")
+            ;; Second drop removes the remaining unnamed table-level NND constraint
+            (ex "ALTER TABLE dc_both DROP CONSTRAINT dc_both_a_key")
+            (assert-true (null (%unique-nnd-entries db (find-table-for-query db "dc_both")))
+                         "dc_both NND cleared on second drop")
+            (ex "INSERT INTO dc_both VALUES (1, 'dup1'), (NULL, 'seven')")
+            (assert-eq (length (q "SELECT a FROM dc_both")) 4
+                       "dc_both allows dups after both constraints dropped")
 
             ;; Coexisting named NND constraint on same column is preserved when dropping default *_key
-            (ex "CREATE TABLE dc3 (a INT UNIQUE NULLS NOT DISTINCT)")
+            (ex-ast (asql.sql::make-stmt-create-table
+                     :name "dc3"
+                     :columns (list (asql.sql::make-col-def :name "a" :type "INT" :type-given t :unique nil))
+                     :uniques '((:unique-nnd ("a")))))
             (ex "INSERT INTO dc3 VALUES (NULL)")
             (ex-ast (asql.sql:make-stmt-alter-add-constraint
                      :table "dc3" :cname "uq_a_nnd"
@@ -256,20 +282,25 @@ class TestPgW53S261DdlCore(unittest.TestCase):
             (ex "INSERT INTO dc3 VALUES (NULL)")
             (assert-eq (length (q "SELECT a FROM dc3")) 2 "dup NULL allowed after dropping uq_a_nnd")
 
-            ;; Plain UNIQUE + named NND: dropping *_key leaves named NND untouched
-            (ex "CREATE TABLE dc4 (a INT UNIQUE)")
+            ;; Plain table with only named NND: default dc4_a_key must NOT match uq_dc4_nnd
+            (ex "CREATE TABLE dc4 (a INT)")
             (ex "INSERT INTO dc4 VALUES (NULL)")
             (ex-ast (asql.sql:make-stmt-alter-add-constraint
                      :table "dc4" :cname "uq_dc4_nnd"
                      :kind :unique :columns '("a") :nulls-not-distinct t))
-            (ex "ALTER TABLE dc4 DROP CONSTRAINT dc4_a_key")
+            (assert-err
+             (lambda () (ex "ALTER TABLE dc4 DROP CONSTRAINT dc4_a_key"))
+             "42704" "dc4_a_key does not match explicitly named uq_dc4_nnd")
             (assert-err
              (lambda () (ex "INSERT INTO dc4 VALUES (NULL)"))
-             "23505" "dc4 named NND intact after dropping plain dc4_a_key")
+             "23505" "dc4 named NND intact")
 
             ;; Unnamed ALTER TABLE ADD UNIQUE NULLS NOT DISTINCT after CREATE TABLE:
             ;; dropping *_key removes the original CREATE TABLE entry (:from-end t), leaving the added one.
-            (ex "CREATE TABLE dc5 (a INT UNIQUE NULLS NOT DISTINCT)")
+            (ex-ast (asql.sql::make-stmt-create-table
+                     :name "dc5"
+                     :columns (list (asql.sql::make-col-def :name "a" :type "INT" :type-given t :unique nil))
+                     :uniques '((:unique-nnd ("a")))))
             (ex "INSERT INTO dc5 VALUES (NULL)")
             (ex-ast (asql.sql:make-stmt-alter-add-constraint
                      :table "dc5" :cname nil
@@ -283,8 +314,11 @@ class TestPgW53S261DdlCore(unittest.TestCase):
              (lambda () (ex "INSERT INTO dc5 VALUES (NULL)"))
              "23505" "dc5 added unnamed NND still enforced")
 
-            ;; TX rollback restores both colinfo-unique and NND after DROP CONSTRAINT *_key
-            (ex "CREATE TABLE dc_tx (a INT UNIQUE NULLS NOT DISTINCT)")
+            ;; TX rollback restores NND after DROP CONSTRAINT *_key
+            (ex-ast (asql.sql::make-stmt-create-table
+                     :name "dc_tx"
+                     :columns (list (asql.sql::make-col-def :name "a" :type "INT" :type-given t :unique nil))
+                     :uniques '((:unique-nnd ("a")))))
             (ex "INSERT INTO dc_tx VALUES (NULL)")
             (ex "BEGIN")
             (ex "ALTER TABLE dc_tx DROP CONSTRAINT dc_tx_a_key")
