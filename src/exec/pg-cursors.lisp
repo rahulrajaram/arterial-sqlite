@@ -12,11 +12,14 @@
 ;;;;
 ;;;; Exported lifecycle hooks for `engine-ddl-core.lisp`:
 ;;;;   - (pg-cursor-on-declare db raw-name options query params)
-;;;;   - (pg-cursor-on-tx-commit db)
-;;;;   - (pg-cursor-on-tx-rollback db)
-;;;;   - (pg-cursor-on-savepoint db name)
-;;;;   - (pg-cursor-on-savepoint-rollback db name)
-;;;;   - (pg-cursor-on-release-savepoint db name)
+;;;;     (validates duplicate 42P03, materializes snapshot, then atomically
+;;;;      registers both PG-CURSOR-DEF in *DB-PG-CURSORS* and PG-CURSOR-STATE
+;;;;      in *DB-PG-CURSOR-STATES*; callers must NOT pre-insert into *DB-PG-CURSORS*)
+;;;;   - (pg-cursor-on-tx-commit db)            ; call after %pg-ddl-side-tx-commit
+;;;;   - (pg-cursor-on-tx-rollback db)          ; call after %pg-ddl-side-tx-rollback
+;;;;   - (pg-cursor-on-savepoint db name)       ; call after %pg-ddl-side-tx-savepoint
+;;;;   - (pg-cursor-on-savepoint-rollback db name) ; call after %pg-ddl-side-tx-rollback-to
+;;;;   - (pg-cursor-on-release-savepoint db name)  ; call after %pg-ddl-side-tx-release
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(exec-fetch
@@ -139,14 +142,15 @@ Caller must hold WITH-TYPE-CATALOG-LOCK."
                    (setf (gethash db *db-pg-cursor-states*) kept)
                    (remhash db *db-pg-cursor-states*))))))))))
 
-(defun %pg-cursor-state-matches-p (st cur-def)
-  "Return T when cached state ST belongs to live cursor definition CUR-DEF.
-Explicit lifecycle hooks (pg-cursor-on-tx-commit / rollback / savepoint-rollback)
-remove dropped cursors and clear :def to NIL on surviving cursors so they
-rebind cleanly to copied PG-CURSOR-DEF entries without heuristics."
+(defun %pg-cursor-state-matches-p (st cur-def &optional expected-id)
+  "Return T when cached state ST strictly matches live cursor definition CUR-DEF
+(and EXPECTED-ID when supplied). Never treats DEF = NIL as a wildcard match."
   (and st
-       (or (null (pg-cursor-state-def st))
-           (eq (pg-cursor-state-def st) cur-def))))
+       cur-def
+       (if expected-id
+           (= (pg-cursor-state-id st) expected-id)
+           t)
+       (eq (pg-cursor-state-def st) cur-def)))
 
 (defun %pg-cursor-resolve-op (dir count)
   "Normalize (DIR COUNT) to (OP . ARG) matching PostgreSQL 17.12 FETCH/MOVE."
@@ -326,20 +330,21 @@ Returns one of:
              (live-st (and existing-ht (gethash key existing-ht))))
         (cond
           (published-p
-           (cond
-             ((and live-st
-                   (= (pg-cursor-state-id live-st) (pg-cursor-state-id base-state))
-                   (= (pg-cursor-state-generation live-st)
-                      (pg-cursor-state-generation base-state)))
-              (let ((new-ht (or (%pg-cursor-copy-states-ht existing-ht)
-                                (make-hash-table :test 'equal))))
-                (setf (gethash (copy-seq key) new-ht) new-state
-                      (gethash db *db-pg-cursor-states*) new-ht))
-              (values :published nil))
-             ((and live-st (%pg-cursor-state-matches-p live-st live-def))
-              (values :retry (copy-pg-cursor-state live-st)))
-             (t
-              (values :missing nil))))
+           (let ((expected-id (pg-cursor-state-id base-state)))
+             (cond
+               ((or (null live-st)
+                    (not (= (pg-cursor-state-id live-st) expected-id))
+                    (not (eq (pg-cursor-state-def live-st) live-def)))
+                (values :missing nil))
+               ((= (pg-cursor-state-generation live-st)
+                   (pg-cursor-state-generation base-state))
+                (let ((new-ht (or (%pg-cursor-copy-states-ht existing-ht)
+                                  (make-hash-table :test 'equal))))
+                  (setf (gethash (copy-seq key) new-ht) new-state
+                        (gethash db *db-pg-cursor-states*) new-ht))
+                (values :published nil))
+               (t
+                (values :retry (copy-pg-cursor-state live-st))))))
           (t
            (cond
              ((and live-st (%pg-cursor-state-matches-p live-st live-def))
@@ -439,92 +444,127 @@ Returns one of:
   "Execute (:move dir count cursor-name) against *DB-PG-CURSORS*."
   (%pg-cursor-exec-move-or-fetch db stmt params nil))
 
+(defun %pg-cursor-duplicate-error (name)
+  (error 'sql-runtime-error :code "42P03"
+         :message (format nil "cursor \"~A\" already exists" name)))
+
+(defun %pg-cursor-sync-cur-ht-locked (db kept-states)
+  "Mirror KEPT-STATES onto *DB-PG-CURSORS* under WITH-TYPE-CATALOG-LOCK.
+For each surviving cursor state, reuses a copy of the existing PG-CURSOR-DEF
+when present or rebuilds one from the state's options/query when missing, and
+binds PG-CURSOR-STATE-DEF to that exact object."
+  (let ((cur-ht (gethash db *db-pg-cursors*))
+        (kept-cur nil))
+    (when kept-states
+      (maphash (lambda (k st)
+                 (let* ((existing (and cur-ht (gethash k cur-ht)))
+                        (def (if existing
+                                 (%copy-cursor-def existing)
+                                 (make-pg-cursor-def
+                                  :name (copy-seq k)
+                                  :options (%pg-cursor-deep-copy-value
+                                            (pg-cursor-state-options st))
+                                  :query (%pg-cursor-deep-copy-value
+                                          (pg-cursor-state-query st))))))
+                   (setf (pg-cursor-state-def st) def)
+                   (unless kept-cur
+                     (setq kept-cur (make-hash-table :test 'equal)))
+                   (setf (gethash (if (stringp k) (copy-seq k) k) kept-cur) def)))
+               kept-states))
+    (if kept-cur
+        (setf (gethash db *db-pg-cursors*) kept-cur)
+        (remhash db *db-pg-cursors*))))
+
 (defun pg-cursor-on-declare (db raw-name options query params)
-  "Capture DECLARE-time snapshot and PARAMS for cursor RAW-NAME on DB.
-Call from `exec-declare-cursor' after duplicate and transaction checks.
+  "Atomically declare cursor RAW-NAME on DB:
+1. Fail fast with 42P03 if RAW-NAME already exists in *DB-PG-CURSORS*.
+2. Materialize snapshot with DECLARE-time PARAMS outside WITH-TYPE-CATALOG-LOCK
+   (if materialization fails, neither *DB-PG-CURSORS* nor *DB-PG-CURSOR-STATES*
+    is modified).
+3. Re-check duplicate under lock and publish both PG-CURSOR-DEF and
+   PG-CURSOR-STATE together.
+Callers (exec-declare-cursor) must NOT pre-insert into *DB-PG-CURSORS*.
 Returns the assigned monotonic cursor ID."
   (when db
     (let* ((key (%pg-cursor-canon-name raw-name))
-           (in-tx-p (and (asql-db-tx-active db) t))
-           ;; Materialize outside WITH-TYPE-CATALOG-LOCK so query execution cannot deadlock.
-           (state (%pg-cursor-materialize-snapshot
-                   db options query params
-                   :def nil
-                   :declared-in-tx-p in-tx-p)))
+           (in-tx-p (and (asql-db-tx-active db) t)))
       (with-type-catalog-lock
-        (let* ((id (%pg-cursor-alloc-id-locked))
-               (cur-ht (gethash db *db-pg-cursors*))
-               (cur-def (and cur-ht (gethash key cur-ht)))
-               (new-ht (or (%pg-cursor-copy-states-ht
-                            (gethash db *db-pg-cursor-states*))
-                           (make-hash-table :test 'equal))))
-          (setf (pg-cursor-state-id state) id
-                (pg-cursor-state-def state) cur-def
-                (gethash (copy-seq key) new-ht) state
-                (gethash db *db-pg-cursor-states*) new-ht)
-          id)))))
+        (let ((cur-ht (gethash db *db-pg-cursors*)))
+          (when (and cur-ht (nth-value 1 (gethash key cur-ht)))
+            (%pg-cursor-duplicate-error key))))
+      ;; Materialize outside WITH-TYPE-CATALOG-LOCK so query execution cannot deadlock.
+      (let ((state (%pg-cursor-materialize-snapshot
+                    db options query params
+                    :def nil
+                    :declared-in-tx-p in-tx-p)))
+        (with-type-catalog-lock
+          (let ((cur-ht (gethash db *db-pg-cursors*)))
+            (when (and cur-ht (nth-value 1 (gethash key cur-ht)))
+              (%pg-cursor-duplicate-error key))
+            (let* ((id (%pg-cursor-alloc-id-locked))
+                   (def (make-pg-cursor-def
+                         :name (copy-seq key)
+                         :options (%pg-cursor-deep-copy-value options)
+                         :query (%pg-cursor-deep-copy-value query)))
+                   (new-cur (or (%copy-cursors-ht cur-ht)
+                                (make-hash-table :test 'equal)))
+                   (new-st (or (%pg-cursor-copy-states-ht
+                                (gethash db *db-pg-cursor-states*))
+                               (make-hash-table :test 'equal))))
+              (setf (pg-cursor-state-id state) id
+                    (pg-cursor-state-def state) def
+                    (gethash (copy-seq key) new-cur) def
+                    (gethash (copy-seq key) new-st) state
+                    (gethash db *db-pg-cursors*) new-cur
+                    (gethash db *db-pg-cursor-states*) new-st)
+              id)))))))
 
 (defun pg-cursor-on-tx-commit (db)
   "Keep only WITH HOLD cursor states on COMMIT (preserving position, id, and
-generation) and clear all non-HOLD states and savepoints for DB."
+generation), bind their defs cleanly via *DB-PG-CURSORS*, drop all non-HOLD
+states, and clear savepoints for DB."
   (when db
     (with-type-catalog-lock
-      (let ((st-ht (gethash db *db-pg-cursor-states*)))
+      (let ((st-ht (gethash db *db-pg-cursor-states*))
+            (kept nil))
         (when st-ht
-          (let ((kept nil))
-            (maphash (lambda (k v)
-                       (when (pg-cursor-state-hold-p v)
-                         (let ((c (copy-pg-cursor-state v)))
-                           (setf (pg-cursor-state-declared-in-tx-p c) nil
-                                 (pg-cursor-state-def c) nil)
-                           (unless kept
-                             (setq kept (make-hash-table :test 'equal)))
-                           (setf (gethash (if (stringp k) (copy-seq k) k) kept) c))))
-                     st-ht)
-            (if kept
-                (setf (gethash db *db-pg-cursor-states*) kept)
-                (remhash db *db-pg-cursor-states*)))))
-      (remhash db *db-pg-cursor-savepoints*)))
+          (maphash (lambda (k v)
+                     (when (pg-cursor-state-hold-p v)
+                       (let ((c (copy-pg-cursor-state v)))
+                         (setf (pg-cursor-state-declared-in-tx-p c) nil)
+                         (unless kept
+                           (setq kept (make-hash-table :test 'equal)))
+                         (setf (gethash (if (stringp k) (copy-seq k) k) kept) c))))
+                   st-ht))
+        (%pg-cursor-sync-cur-ht-locked db kept)
+        (if kept
+            (setf (gethash db *db-pg-cursor-states*) kept)
+            (remhash db *db-pg-cursor-states*))
+        (remhash db *db-pg-cursor-savepoints*))))
   nil)
 
 (defun pg-cursor-on-tx-rollback (db)
   "Drop all non-HOLD cursor states and any WITH HOLD cursor states declared
 inside the aborted transaction; keep pre-TX WITH HOLD cursor states at their
-current position. Clear savepoints for DB and mirror surviving cursors onto
-*DB-PG-CURSORS* so closed pre-TX cursors are not resurrected."
+current position. Rebuild any missing surviving PG-CURSOR-DEF entries onto
+*DB-PG-CURSORS* and clear savepoints for DB."
   (when db
     (with-type-catalog-lock
       (let ((st-ht (gethash db *db-pg-cursor-states*))
-            (cur-ht (gethash db *db-pg-cursors*))
             (kept nil))
         (when st-ht
           (maphash (lambda (k v)
                      (when (and (pg-cursor-state-hold-p v)
                                 (not (pg-cursor-state-declared-in-tx-p v)))
                        (let ((c (copy-pg-cursor-state v)))
-                         (setf (pg-cursor-state-def c) nil)
                          (unless kept
                            (setq kept (make-hash-table :test 'equal)))
                          (setf (gethash (if (stringp k) (copy-seq k) k) kept) c))))
                    st-ht))
+        (%pg-cursor-sync-cur-ht-locked db kept)
         (if kept
             (setf (gethash db *db-pg-cursor-states*) kept)
             (remhash db *db-pg-cursor-states*))
-        (when cur-ht
-          (let ((kept-cur nil))
-            (when kept
-              (maphash (lambda (k v)
-                         (declare (ignore v))
-                         (let ((def (gethash k cur-ht)))
-                           (when def
-                             (unless kept-cur
-                               (setq kept-cur (make-hash-table :test 'equal)))
-                             (setf (gethash (if (stringp k) (copy-seq k) k) kept-cur)
-                                   (%copy-cursor-def def)))))
-                       kept))
-            (if kept-cur
-                (setf (gethash db *db-pg-cursors*) kept-cur)
-                (remhash db *db-pg-cursors*))))
         (remhash db *db-pg-cursor-savepoints*))))
   nil)
 
@@ -546,9 +586,9 @@ current position. Clear savepoints for DB and mirror surviving cursors onto
 
 (defun pg-cursor-on-savepoint-rollback (db name)
   "Drop cursor states whose (canon-name . id) was not open at savepoint NAME.
-Does not resurrect explicitly closed cursors (also pruning any restored copy
-from *DB-PG-CURSORS*); surviving cursors keep their current position and
-generation."
+Does not resurrect explicitly closed cursors; rebuilds any missing surviving
+PG-CURSOR-DEF entries onto *DB-PG-CURSORS*; surviving cursors keep their
+current position and generation."
   (when (and db name)
     (with-type-catalog-lock
       (let* ((stack (gethash db *db-pg-cursor-savepoints*))
@@ -556,38 +596,20 @@ generation."
         (when tail
           (let ((allowed (cdar tail))
                 (st-ht (gethash db *db-pg-cursor-states*))
-                (cur-ht (gethash db *db-pg-cursors*))
                 (kept nil))
             (when st-ht
               (maphash (lambda (k v)
                          (let ((entry (assoc k allowed :test #'string=)))
                            (when (and entry (= (cdr entry) (pg-cursor-state-id v)))
                              (let ((c (copy-pg-cursor-state v)))
-                               (setf (pg-cursor-state-def c) nil)
                                (unless kept
                                  (setq kept (make-hash-table :test 'equal)))
                                (setf (gethash (if (stringp k) (copy-seq k) k) kept) c)))))
                        st-ht))
+            (%pg-cursor-sync-cur-ht-locked db kept)
             (if kept
                 (setf (gethash db *db-pg-cursor-states*) kept)
                 (remhash db *db-pg-cursor-states*))
-            ;; Mirror the surviving set onto *db-pg-cursors* so
-            ;; %pg-ddl-side-tx-rollback-to cannot resurrect explicitly closed cursors.
-            (when cur-ht
-              (let ((kept-cur nil))
-                (when kept
-                  (maphash (lambda (k v)
-                             (declare (ignore v))
-                             (let ((def (gethash k cur-ht)))
-                               (when def
-                                 (unless kept-cur
-                                   (setq kept-cur (make-hash-table :test 'equal)))
-                                 (setf (gethash (if (stringp k) (copy-seq k) k) kept-cur)
-                                       (%copy-cursor-def def)))))
-                           kept))
-                (if kept-cur
-                    (setf (gethash db *db-pg-cursors*) kept-cur)
-                    (remhash db *db-pg-cursors*))))
             (setf (gethash db *db-pg-cursor-savepoints*) tail))))))
   nil)
 
@@ -626,7 +648,11 @@ generation."
   (let ((target (second stmt)))
     (cond
       ((eq target :all)
-       (pg-close-all-cursors db)
+       ;; SQL CLOSE ALL clears open cursors and states, preserving active
+       ;; savepoint bookkeeping (unlike pg-close-all-cursors session teardown).
+       (with-type-catalog-lock
+         (remhash db *db-pg-cursors*)
+         (remhash db *db-pg-cursor-states*))
        (make-exec-result :command-p t :tag "CLOSE CURSOR"))
       (t
        (let ((key (%pg-cursor-canon-name target)))
