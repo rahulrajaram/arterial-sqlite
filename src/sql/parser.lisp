@@ -6036,6 +6036,387 @@ CREATE USER defaults (:login . t) unless LOGIN/NOLOGIN is explicitly specified."
         (setq ordered (cons (cons :login t) ordered)))
       (make-stmt-create-role :name name :options ordered))))
 
+(defun %parse-pg-balanced-parens-text (what)
+  "Starting at `(', consume balanced parentheses and return raw source text."
+  (let ((start *tpos*))
+    (expect-punct "(")
+    (let ((depth 1))
+      (loop while (> depth 0) do
+        (when (eof-now-p)
+          (syntax-err "unterminated parameter list in ~A" what))
+        (cond ((accept-punct "(") (incf depth))
+              ((accept-punct ")") (decf depth))
+              (t (advance-tok)))))
+    (token-span-full-text start)))
+
+(defun %parse-pg-func-signature (what &optional (require-parens t))
+  "Parse `[schema.]name' with optional (or required) balanced `(...)' parameter
+list and return the raw source text."
+  (let ((start *tpos*))
+    (parse-table-name what)
+    (cond
+      ((punct-at-p 0 "(")
+       (%parse-pg-balanced-parens-text what))
+      (require-parens
+       (syntax-err "expected \"(\" after function name in ~A" what)))
+    (token-span-full-text start)))
+
+(defun %parse-pg-grant-privilege ()
+  "Parse one GRANT/REVOKE privilege item, optionally with `(col, ...)'.
+Returns a keyword (e.g. `:select', `:all') or `(kw col1 col2 ...)'."
+  (let ((priv
+          (cond
+            ((accept-kw "all")
+             (accept-kw "privileges")
+             :all)
+            ((accept-kw "select") :select)
+            ((accept-kw "insert") :insert)
+            ((accept-kw "update") :update)
+            ((accept-kw "delete") :delete)
+            ((accept-kw "truncate") :truncate)
+            ((accept-kw "references") :references)
+            ((accept-kw "trigger") :trigger)
+            ((accept-kw "execute") :execute)
+            ((accept-kw "usage") :usage)
+            ((accept-kw "create") :create)
+            ((accept-kw "connect") :connect)
+            ((or (accept-kw "temporary") (accept-kw "temp")) :temporary)
+            ((accept-kw "set") :set)
+            ((accept-kw "maintain") :maintain)
+            ((accept-kw "alter")
+             (expect-kw "system")
+             :alter-system)
+            (t
+             (syntax-err "expected privilege name in GRANT/REVOKE")))))
+    (if (accept-punct "(")
+        (let ((cols (parse-comma-list (lambda () (parse-name "column name")))))
+          (expect-punct ")")
+          (cons priv cols))
+        priv)))
+
+(defun %parse-pg-grant-privileges ()
+  "Parse a GRANT/REVOKE privilege list."
+  (parse-comma-list #'%parse-pg-grant-privilege))
+
+(defun %parse-pg-grant-object-clause ()
+  "Parse `ON [obj-kind] objects' for GRANT/REVOKE.
+Returns `(values obj-kind objects)'."
+  (expect-kw "on")
+  (let ((obj-kind :table)
+        (sig-func-p nil)
+        (simple-name-p nil))
+    (cond
+      ((accept-kw "all")
+       (cond
+         ((accept-kw "tables") (setq obj-kind :all-tables-in-schema))
+         ((accept-kw "sequences") (setq obj-kind :all-sequences-in-schema))
+         ((accept-kw "functions") (setq obj-kind :all-functions-in-schema))
+         ((accept-kw "procedures") (setq obj-kind :all-procedures-in-schema))
+         ((accept-kw "routines") (setq obj-kind :all-routines-in-schema))
+         (t (syntax-err "expected TABLES, SEQUENCES, FUNCTIONS, PROCEDURES, or ROUTINES after ON ALL")))
+       (expect-kw "in")
+       (expect-kw "schema")
+       (setq simple-name-p t))
+      ((accept-kw "table") (setq obj-kind :table))
+      ((accept-kw "sequence") (setq obj-kind :sequence))
+      ((accept-kw "function") (setq obj-kind :function sig-func-p t))
+      ((accept-kw "procedure") (setq obj-kind :procedure sig-func-p t))
+      ((accept-kw "routine") (setq obj-kind :routine sig-func-p t))
+      ((accept-kw "schema") (setq obj-kind :schema simple-name-p t))
+      ((accept-kw "database") (setq obj-kind :database simple-name-p t))
+      ((accept-kw "type") (setq obj-kind :type))
+      ((accept-kw "domain") (setq obj-kind :domain)))
+    (let ((objects
+            (parse-comma-list
+             (lambda ()
+               (cond
+                 (sig-func-p (%parse-pg-func-signature "GRANT/REVOKE object" nil))
+                 (simple-name-p (parse-name "object name"))
+                 (t (parse-table-name "object name")))))))
+      (values obj-kind objects))))
+
+(defun %parse-pg-grantee-list ()
+  "Parse a comma-separated list of role names (including PUBLIC, CURRENT_USER,
+CURRENT_ROLE, SESSION_USER)."
+  (parse-comma-list
+   (lambda ()
+     (when (and (kw-at-p 0 "group") (name-at-p 1))
+       (advance-tok))
+     (parse-name "role name"))))
+
+(defun parse-pg-grant ()
+  "Parse PostgreSQL `GRANT privileges ON [obj-kind] objects TO grantees [WITH GRANT OPTION]'."
+  (expect-kw "grant")
+  (let ((privileges (%parse-pg-grant-privileges)))
+    (multiple-value-bind (obj-kind objects) (%parse-pg-grant-object-clause)
+      (expect-kw "to")
+      (let ((grantees (%parse-pg-grantee-list))
+            (with-grant-option nil))
+        (when (accept-kw "with")
+          (expect-kw "grant")
+          (expect-kw "option")
+          (setq with-grant-option t))
+        (make-stmt-grant :privileges privileges
+                         :obj-kind obj-kind
+                         :objects objects
+                         :grantees grantees
+                         :with-grant-option with-grant-option)))))
+
+(defun parse-pg-revoke ()
+  "Parse PostgreSQL `REVOKE [GRANT OPTION FOR] privileges ON [obj-kind] objects FROM grantees [CASCADE|RESTRICT]'."
+  (expect-kw "revoke")
+  (let ((grant-option-for nil))
+    (when (and (kw-at-p 0 "grant") (kw-at-p 1 "option"))
+      (advance-tok)
+      (advance-tok)
+      (expect-kw "for")
+      (setq grant-option-for t))
+    (let ((privileges (%parse-pg-grant-privileges)))
+      (multiple-value-bind (obj-kind objects) (%parse-pg-grant-object-clause)
+        (expect-kw "from")
+        (let ((grantees (%parse-pg-grantee-list))
+              (cascade-p nil))
+          (cond
+            ((accept-kw "cascade") (setq cascade-p t))
+            ((accept-kw "restrict") (setq cascade-p nil)))
+          (make-stmt-revoke :privileges privileges
+                            :obj-kind obj-kind
+                            :objects objects
+                            :grantees grantees
+                            :grant-option-for grant-option-for
+                            :cascade-p cascade-p))))))
+
+(defun %parse-pg-agg-arg ()
+  "Parse one argument in `CREATE AGGREGATE name (args)' without consuming a
+trailing `ORDER BY' clause as a type name."
+  (let ((mode nil)
+        (arg-name nil)
+        (arg-type nil))
+    (cond
+      ((accept-kw "inout") (setq mode :inout))
+      ((accept-kw "variadic") (setq mode :variadic))
+      ((and (kw-at-p 0 "in")
+            (name-at-p 1)
+            (not (kw-at-p 1 "default"))
+            (not (and (kw-at-p 1 "order") (kw-at-p 2 "by"))))
+       (advance-tok)
+       (setq mode :in))
+      ((and (kw-at-p 0 "out")
+            (name-at-p 1)
+            (not (kw-at-p 1 "default"))
+            (not (and (kw-at-p 1 "order") (kw-at-p 2 "by"))))
+       (advance-tok)
+       (setq mode :out)))
+    (unless (name-token-p (peek))
+      (syntax-err "expected aggregate argument name or type"))
+    (let* ((tok0 (peek))
+           (tok1 (peek 1))
+           (tok0-lc (string-downcase (token-val tok0))))
+      (if (and (name-token-p tok1)
+               (not (kw-p tok1 "default"))
+               (not (and (kw-p tok1 "order") (kw-at-p 2 "by")))
+               (not (punct-p tok1 "."))
+               (not (punct-p tok1 ","))
+               (not (punct-p tok1 ")"))
+               (not (%pg-func-type-starter-p tok0-lc)))
+          (progn
+            (setq arg-name (token-val (next-tok)))
+            (setq arg-type (parse-type-name-raw)))
+          (setq arg-type (parse-type-name-raw))))
+    (list :mode mode :name arg-name :type arg-type :default nil)))
+
+(defun %parse-pg-agg-option-value (opt-key opt-name)
+  "Parse the RHS value of an option in `CREATE AGGREGATE ... (opt = val, ...)'."
+  (let ((tok (peek)))
+    (cond
+      ((eq (token-kind tok) :str)
+       (token-val (next-tok)))
+      ((or (eq (token-kind tok) :int) (eq (token-kind tok) :float))
+       (token-val (next-tok)))
+      ((or (punct-p tok "-") (punct-p tok "+"))
+       (let ((neg (punct-p tok "-")))
+         (advance-tok)
+         (let ((ntok (peek)))
+           (if (or (eq (token-kind ntok) :int) (eq (token-kind ntok) :float))
+               (let ((v (token-val (next-tok))))
+                 (if neg (- v) v))
+               (syntax-err "expected number after sign in CREATE AGGREGATE option ~A" opt-name)))))
+      ((name-token-p tok)
+       (if (member opt-key '(:stype :mstype :basetype) :test #'eq)
+           (parse-type-name-raw)
+           (%parse-pg-func-signature (format nil "CREATE AGGREGATE option ~A" opt-name) nil)))
+      ((and (eq (token-kind tok) :punct)
+            (not (member (token-val tok) '("," ")" "(" ";") :test #'string=)))
+       (token-val (next-tok)))
+      (t
+       (syntax-err "expected value for CREATE AGGREGATE option ~A" opt-name)))))
+
+(defun parse-pg-create-aggregate (or-replace)
+  "Parse PostgreSQL `CREATE [OR REPLACE] AGGREGATE name (args) (opt = val, ...)'
+into a `stmt-create-aggregate' AST.
+ARGS shapes:
+  - NIL for `()'
+  - `(:star)' for `(*)'
+  - list of `(:mode :name :type :default)' plists for regular aggregates
+  - `(:direct <direct-args> :order-by <order-by-args>)' for ordered-set aggregates.
+OPTIONS is an alist preserving source order with keyword keys (e.g. `:stype',
+`:sfunc', `:finalfunc', `:initcond', `:finalfunc-extra')."
+  (let ((name (parse-table-name "aggregate name"))
+        (args nil)
+        (options nil))
+    (expect-punct "(")
+    (cond
+      ((punct-at-p 0 ")")
+       (setq args nil))
+      ((accept-punct "*")
+       (setq args '(:star)))
+      ((and (kw-at-p 0 "order") (kw-at-p 1 "by"))
+       (advance-tok)
+       (advance-tok)
+       (setq args (list :direct nil
+                        :order-by (parse-comma-list #'%parse-pg-agg-arg))))
+      (t
+       (let ((direct (parse-comma-list #'%parse-pg-agg-arg)))
+         (if (and (kw-at-p 0 "order") (kw-at-p 1 "by"))
+             (progn
+               (advance-tok)
+               (advance-tok)
+               (setq args (list :direct direct
+                                :order-by (parse-comma-list #'%parse-pg-agg-arg))))
+             (setq args direct)))))
+    (expect-punct ")")
+    (expect-punct "(")
+    (when (punct-at-p 0 ")")
+      (syntax-err "expected at least one option in CREATE AGGREGATE"))
+    (setq options
+          (parse-comma-list
+           (lambda ()
+             (let* ((raw-name (string-downcase (parse-name "aggregate option name")))
+                    (key (intern (string-upcase (substitute #\- #\_ raw-name)) :keyword)))
+               (if (accept-punct "=")
+                   (cons key (%parse-pg-agg-option-value key raw-name))
+                   (cons key t))))))
+    (expect-punct ")")
+    (make-stmt-create-aggregate :name name
+                                :args args
+                                :options options
+                                :or-replace or-replace)))
+
+(defun %parse-pg-rule-action ()
+  "Parse a single action command inside a PostgreSQL CREATE RULE statement."
+  (cond
+    ((kw-at-p 0 "select") (parse-select))
+    ((kw-at-p 0 "values") (parse-select))
+    ((punct-at-p 0 "(") (parse-select))
+    ((kw-at-p 0 "with") (parse-with t))
+    ((kw-at-p 0 "insert") (parse-insert))
+    ((kw-at-p 0 "update") (parse-update))
+    ((kw-at-p 0 "delete") (parse-delete))
+    ((accept-kw "notify")
+     (let ((channel (parse-name "channel name"))
+           (payload nil))
+       (when (accept-punct ",")
+         (unless (eq (token-kind (peek)) :str)
+           (syntax-err "expected string payload after \",\" in NOTIFY"))
+         (setq payload (token-val (next-tok))))
+       (list :notify channel payload)))
+    (t
+     (syntax-err "expected SELECT, INSERT, UPDATE, DELETE, WITH, or NOTIFY in CREATE RULE action"))))
+
+(defun parse-pg-create-rule (or-replace)
+  "Parse PostgreSQL `CREATE [OR REPLACE] RULE name AS ON event TO table
+[WHERE expr] DO [ALSO | INSTEAD] { NOTHING | cmd | (cmd; ...) }'."
+  (let ((name (parse-name "rule name")))
+    (expect-kw "as")
+    (expect-kw "on")
+    (let ((event
+            (cond
+              ((accept-kw "select") :select)
+              ((accept-kw "insert") :insert)
+              ((accept-kw "update") :update)
+              ((accept-kw "delete") :delete)
+              (t (syntax-err "expected SELECT, INSERT, UPDATE, or DELETE after AS ON in CREATE RULE")))))
+      (expect-kw "to")
+      (let ((table (parse-table-name "table name"))
+            (where-expr nil)
+            (instead-p nil)
+            (actions nil))
+        (when (accept-kw "where")
+          (setq where-expr (parse-expr)))
+        (expect-kw "do")
+        (cond
+          ((accept-kw "instead") (setq instead-p t))
+          ((accept-kw "also") (setq instead-p nil)))
+        (cond
+          ((accept-kw "nothing")
+           (setq actions nil))
+          ((accept-punct "(")
+           (unless (accept-punct ")")
+             (loop
+               (push (%parse-pg-rule-action) actions)
+               (if (accept-punct ";")
+                   (when (accept-punct ")") (return))
+                   (progn (expect-punct ")") (return))))
+             (setq actions (nreverse actions))))
+          (t
+           (setq actions (list (%parse-pg-rule-action)))))
+        (make-stmt-create-rule :name name
+                               :table table
+                               :event event
+                               :where-expr where-expr
+                               :instead-p instead-p
+                               :actions actions
+                               :or-replace or-replace)))))
+
+(defun parse-pg-drop-rule ()
+  "Parse PostgreSQL `DROP RULE [IF EXISTS] name ON [schema.]table [CASCADE | RESTRICT]'."
+  (let* ((if-exists (parse-if-exists))
+         (name (parse-name "rule name")))
+    (expect-kw "on")
+    (let ((table (parse-table-name "table name"))
+          (cascade-p nil))
+      (cond
+        ((accept-kw "cascade") (setq cascade-p t))
+        ((accept-kw "restrict") (setq cascade-p nil)))
+      (make-stmt-drop-rule :name name
+                           :table table
+                           :if-exists if-exists
+                           :cascade-p cascade-p))))
+
+(defun parse-pg-create-cast ()
+  "Parse PostgreSQL `CREATE CAST (src AS dst) {WITH FUNCTION fn(args) |
+WITHOUT FUNCTION | WITH INOUT} [AS ASSIGNMENT | AS IMPLICIT]'."
+  (expect-punct "(")
+  (let ((src-type (parse-type-name-raw)))
+    (expect-kw "as")
+    (let ((dst-type (parse-type-name-raw)))
+      (expect-punct ")")
+      (let ((func nil)
+            (inout-p nil)
+            (context :explicit))
+        (cond
+          ((accept-kw "without")
+           (expect-kw "function"))
+          ((accept-kw "with")
+           (cond
+             ((accept-kw "inout")
+              (setq inout-p t))
+             ((accept-kw "function")
+              (setq func (%parse-pg-func-signature "CREATE CAST" t)))
+             (t (syntax-err "expected FUNCTION or INOUT after WITH in CREATE CAST"))))
+          (t
+           (syntax-err "expected WITH FUNCTION, WITHOUT FUNCTION, or WITH INOUT in CREATE CAST")))
+        (when (accept-kw "as")
+          (cond
+            ((accept-kw "assignment") (setq context :assignment))
+            ((accept-kw "implicit") (setq context :implicit))
+            (t (syntax-err "expected ASSIGNMENT or IMPLICIT after AS in CREATE CAST"))))
+        (make-stmt-create-cast :src-type src-type
+                               :dst-type dst-type
+                               :func func
+                               :context context
+                               :inout-p inout-p)))))
+
 (defun parse-create ()
   (let ((start (progn (expect-kw "create") (1- *tpos*)))
         (or-replace nil)
@@ -6170,6 +6551,25 @@ CREATE USER defaults (:login . t) unless LOGIN/NOLOGIN is explicitly specified."
                  (parse-create-role is-user))
                (unsupported "CREATE ~:[~;OR REPLACE ~]~A is not supported"
                             or-replace kw))))
+        ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "aggregate"))
+         (when recursive (syntax-err "RECURSIVE is not valid for AGGREGATE"))
+         (when unique (syntax-err "UNIQUE is not valid before AGGREGATE"))
+         (when temp (syntax-err "TEMPORARY is not valid for AGGREGATE"))
+         (advance-tok)
+         (parse-pg-create-aggregate or-replace))
+        ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "rule"))
+         (when recursive (syntax-err "RECURSIVE is not valid for RULE"))
+         (when unique (syntax-err "UNIQUE is not valid before RULE"))
+         (when temp (syntax-err "TEMPORARY is not valid for RULE"))
+         (advance-tok)
+         (parse-pg-create-rule or-replace))
+        ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "cast"))
+         (when or-replace (syntax-err "OR REPLACE is not valid for CAST"))
+         (when recursive (syntax-err "RECURSIVE is not valid for CAST"))
+         (when unique (syntax-err "UNIQUE is not valid before CAST"))
+         (when temp (syntax-err "TEMPORARY is not valid for CAST"))
+         (advance-tok)
+         (parse-pg-create-cast))
         ((and (postgres-dialect-p)
               (eq (svref *tkinds* *tpos*) :ident)
               (member (svref *tvals* *tpos*)
@@ -6588,6 +6988,9 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
                    (names (parse-comma-list (lambda () (parse-name "role name")))))
                (make-stmt-drop-role :names names :if-exists ie)))
            (unsupported "DROP ~A is not supported" kw))))
+    ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "rule"))
+     (advance-tok)
+     (parse-pg-drop-rule))
     ((and (postgres-dialect-p)
           (eq (svref *tkinds* *tpos*) :ident)
           (member (svref *tvals* *tpos*)
@@ -7353,6 +7756,10 @@ and raise 0A000."
               (parse-pg-declare-cursor))
              ((and (postgres-dialect-p) (kw-at-p 0 "comment") (kw-at-p 1 "on"))
               (unsupported "COMMENT ON is not supported"))
+             ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "grant"))
+              (parse-pg-grant))
+             ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "revoke"))
+              (parse-pg-revoke))
              (t
               (let ((ke (svref *tkws* pos)))
                 (if (null ke)
