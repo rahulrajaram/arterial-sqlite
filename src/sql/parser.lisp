@@ -5482,6 +5482,59 @@ after `ALTER TABLE [ONLY] <table> ADD' into a `stmt-alter-add-constraint' AST."
       (t
        (unsupported "ALTER TABLE ... ADD table constraint is not supported")))))
 
+(defun parse-pg-alter-action (table)
+  "Parse one ALTER TABLE action (ADD [COLUMN], ADD table constraint, or DROP [COLUMN])
+for TABLE, returning the corresponding stmt-alter-* AST node."
+  (cond
+    ((accept-kw "add")
+     (cond
+       ((and (postgres-dialect-p)
+             (or (and (kw-at-p 0 "constraint") (name-at-p 1)
+                      (or (kw-at-p 2 "foreign") (kw-at-p 2 "primary")
+                          (kw-at-p 2 "unique") (kw-at-p 2 "check")
+                          (kw-at-p 2 "exclude")))
+                 (and (kw-at-p 0 "foreign") (kw-at-p 1 "key"))
+                 (and (kw-at-p 0 "primary") (kw-at-p 1 "key"))
+                 (and (kw-at-p 0 "unique")
+                      (or (punct-at-p 1 "(") (kw-at-p 1 "nulls") (kw-at-p 1 "using")))
+                 (and (kw-at-p 0 "check") (punct-at-p 1 "("))
+                 (and (kw-at-p 0 "exclude")
+                      (or (kw-at-p 1 "using") (punct-at-p 1 "(")))))
+        (if *pg-enable-next-ast*
+            (parse-pg-alter-add-constraint table)
+            (unsupported "ALTER TABLE ... ADD table constraint is not supported")))
+       (t
+        (accept-kw "column")
+        (make-stmt-alter-add :table table :col (parse-col-def)))))
+    ((accept-kw "drop")
+     (cond
+       ((kw-p (peek) "constraint")
+        (unsupported "ALTER TABLE ... DROP CONSTRAINT is not supported"))
+       (t
+        (accept-kw "column")
+        (make-stmt-alter-drop-column :table table
+                                     :col (parse-name "column name")))))
+    ((and (postgres-dialect-p) (accept-kw "alter"))
+     (unsupported "ALTER TABLE ... ALTER COLUMN/CONSTRAINT is not supported"))
+    ((and (postgres-dialect-p)
+          (or (kw-at-p 0 "enable")
+              (kw-at-p 0 "disable")
+              (and (kw-at-p 0 "set")
+                   (or (punct-at-p 1 "(") (kw-at-p 1 "schema")
+                       (kw-at-p 1 "tablespace") (kw-at-p 1 "logged")
+                       (kw-at-p 1 "unlogged") (kw-at-p 1 "without")
+                       (kw-at-p 1 "with") (kw-at-p 1 "access")))
+              (kw-at-p 0 "validate")
+              (kw-at-p 0 "owner")
+              (kw-at-p 0 "replica")
+              (kw-at-p 0 "cluster")
+              (kw-at-p 0 "inherit")
+              (and (kw-at-p 0 "no") (kw-at-p 1 "inherit"))
+              (and (kw-at-p 0 "reset") (punct-at-p 1 "("))))
+     (unsupported "ALTER TABLE ... ~A is not supported"
+                  (string-upcase (svref *tvals* *tpos*))))
+    (t (syntax-err "expected ADD or DROP action in multi-action ALTER TABLE"))))
+
 (defun parse-alter ()
   (expect-kw "alter")
   (when (and (postgres-dialect-p)
@@ -5503,29 +5556,16 @@ after `ALTER TABLE [ONLY] <table> ADD' into a `stmt-alter-add-constraint' AST."
     (advance-tok))
   (let ((table (parse-table-name "table name")))
     (cond
-      ((accept-kw "add")
-       (cond
-         ((and (postgres-dialect-p)
-               (or (and (kw-at-p 0 "constraint") (name-at-p 1)
-                        (or (kw-at-p 2 "foreign") (kw-at-p 2 "primary")
-                            (kw-at-p 2 "unique") (kw-at-p 2 "check")
-                            (kw-at-p 2 "exclude")))
-                   (and (kw-at-p 0 "foreign") (kw-at-p 1 "key"))
-                   (and (kw-at-p 0 "primary") (kw-at-p 1 "key"))
-                   (and (kw-at-p 0 "unique")
-                        (or (punct-at-p 1 "(") (kw-at-p 1 "nulls") (kw-at-p 1 "using")))
-                   (and (kw-at-p 0 "check") (punct-at-p 1 "("))
-                   (and (kw-at-p 0 "exclude")
-                        (or (kw-at-p 1 "using") (punct-at-p 1 "(")))))
-          (if *pg-enable-next-ast*
-              (parse-pg-alter-add-constraint table)
-              (unsupported "ALTER TABLE ... ADD table constraint is not supported")))
-         (t
-          (accept-kw "column")
-          (let ((st (make-stmt-alter-add :table table :col (parse-col-def))))
-            (when (and (postgres-dialect-p) (punct-at-p 0 *p-comma*))
-              (unsupported "multi-action ALTER TABLE is not supported"))
-            st))))
+      ((or (kw-at-p 0 "add") (kw-at-p 0 "drop"))
+       (let ((first-action (parse-pg-alter-action table)))
+         (if (and (postgres-dialect-p) (punct-at-p 0 *p-comma*))
+             (if *pg-enable-next-ast*
+                 (let ((actions (list first-action)))
+                   (loop while (accept-punct ",")
+                         do (push (parse-pg-alter-action table) actions))
+                   (cons :alter-multi (nreverse actions)))
+                 (unsupported "multi-action ALTER TABLE is not supported"))
+             first-action)))
       ((accept-kw "rename")
        (cond
          ((accept-kw "to")
@@ -5537,17 +5577,6 @@ after `ALTER TABLE [ONLY] <table> ADD' into a `stmt-alter-add-constraint' AST."
             (make-stmt-alter-rename-column :table table :old-name old
                                            :new-name (parse-name "new column name"))))
          (t (syntax-err "expected TO or COLUMN after ALTER TABLE ... RENAME"))))
-      ((accept-kw "drop")
-       (cond
-         ((kw-p (peek) "constraint")
-          (unsupported "ALTER TABLE ... DROP CONSTRAINT is not supported"))
-         (t
-          (accept-kw "column")
-          (let ((st (make-stmt-alter-drop-column :table table
-                                                 :col (parse-name "column name"))))
-            (when (and (postgres-dialect-p) (punct-at-p 0 *p-comma*))
-              (unsupported "multi-action ALTER TABLE is not supported"))
-            st))))
       ((and (postgres-dialect-p) (accept-kw "alter"))
        (unsupported "ALTER TABLE ... ALTER COLUMN/CONSTRAINT is not supported"))
       ((and (postgres-dialect-p) (accept-kw "attach"))
