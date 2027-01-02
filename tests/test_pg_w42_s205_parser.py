@@ -132,9 +132,11 @@ class TestW42S205MultiAlterParser(unittest.TestCase):
                       (consp (second (cdr s-nn)))
                       (eq (car (second (cdr s-nn))) :alter-col-set-not-null))
                  "multi with ALTER COLUMN SET NOT NULL -> :alter-col-set-not-null"))
-  (assert-unsupported
-   "ALTER TABLE t DROP COLUMN a, ALTER COLUMN b TYPE text"
-   "multi with unsupported ALTER COLUMN TYPE -> 0A000")
+  (let ((s-ty (parse-sql "ALTER TABLE t DROP COLUMN a, ALTER COLUMN b TYPE text")))
+    (assert-true (and (consp s-ty) (eq (car s-ty) :alter-multi)
+                      (consp (second (cdr s-ty)))
+                      (eq (car (second (cdr s-ty))) :alter-type))
+                 "multi with ALTER COLUMN TYPE -> :alter-type"))
   ;; 7. Feature flag off preserves legacy 0A000
   (let ((*pg-enable-next-ast* nil))
     (assert-unsupported

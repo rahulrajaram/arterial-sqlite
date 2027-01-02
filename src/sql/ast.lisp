@@ -448,7 +448,13 @@
             stmt-create-sequence-p stmt-create-sequence-name
             stmt-create-sequence-temp stmt-create-sequence-if-not-exists
             stmt-create-sequence-options
-            stmt-create-index-key-colls stmt-create-index-key-opclasses)
+            stmt-create-index-key-colls stmt-create-index-key-opclasses
+            stmt-create-role make-stmt-create-role stmt-create-role-p
+            stmt-create-role-name stmt-create-role-options
+            stmt-drop-role make-stmt-drop-role stmt-drop-role-p
+            stmt-drop-role-names stmt-drop-role-if-exists
+            stmt-set-role make-stmt-set-role stmt-set-role-p
+            stmt-set-role-name stmt-set-role-kind stmt-set-role-reset-p)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -467,6 +473,20 @@
 ;; SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }
 ;; NAMES is a list of constraint name strings (NIL when ALL-P is true).
 (defstruct stmt-set-constraints names all-p deferred-p)
+
+;; CREATE ROLE / CREATE USER name [option ...]
+;; OPTIONS holds parsed role option entries (NIL when absent).
+(defstruct stmt-create-role name options)
+
+;; DROP ROLE / DROP USER [IF EXISTS] name [, ...]
+;; NAMES is a list of role name strings.
+(defstruct stmt-drop-role names if-exists)
+
+;; SET [SESSION | LOCAL] ROLE role_name | NONE
+;; SET [SESSION | LOCAL] SESSION AUTHORIZATION role_name | DEFAULT
+;; RESET ROLE | RESET SESSION AUTHORIZATION
+;; KIND is :role or :session-authorization; RESET-P is T for RESET forms.
+(defstruct stmt-set-role name kind reset-p)
 
 ;; SQLite compatibility: EXPLAIN [QUERY PLAN] <statement>.
 ;; PostgreSQL compatibility: EXPLAIN (opt [val], ...) <statement>, where
@@ -526,6 +546,7 @@
       (stmt-begin-p x) (stmt-commit-p x)
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
       (stmt-release-p x) (stmt-set-p x) (stmt-set-constraints-p x)
+      (stmt-create-role-p x) (stmt-drop-role-p x) (stmt-set-role-p x)
       (stmt-show-p x) (stmt-reset-p x)
       (stmt-explain-p x) (stmt-vacuum-p x) (stmt-reindex-p x)
       (stmt-analyze-p x) (stmt-attach-p x) (stmt-detach-p x)
