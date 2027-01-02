@@ -1584,6 +1584,10 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
      (let ((fn (string-downcase (func-expr-name e))))
        (cond
          ((string= fn "__asql_pg_array_overlap") "bool")
+         ((string= fn "__asql_pg_overlay")
+          (let ((st (and (func-expr-args e)
+                         (%pg-infer-scalar-type (first (func-expr-args e)) ec))))
+            (if (and st (string-equal st "bytea")) "bytea" "text")))
          ((string= fn "__asql_pg_array_lit")
           (%pg-infer-array-elem-type (func-expr-args e) ec))
          ((member fn '("json" "json_object" "json_build_object" "json_build_array"
@@ -2702,7 +2706,7 @@ Returns (VALUES rounded-kind rounded-sign rounded-mag-int target-scale msb-exp).
       (let* ((c (char-code (char s i)))
              (w (cond ((< c #x80) 1) ((< c #x800) 2) ((< c #x10000) 3) (t 4))))
         (when (> (+ total w) max-bytes)
-          (return (subseq s 0 i)))
+          (return-from %pg-truncate-utf8-bytes (subseq s 0 i)))
         (incf total w)
         (incf i)))
     s))
@@ -6828,6 +6832,11 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
      (let ((fn (string-downcase (func-expr-name e))))
        (cond
          ((string= fn "__asql_pg_array_overlap") '(:disallowed "boolean"))
+         ((string= fn "__asql_pg_overlay")
+          (let ((a0 (first (func-expr-args e))))
+            (if (and a0 (equal (%pg-json-ast-kind a0 ec) '(:disallowed "bytea")))
+                '(:disallowed "bytea")
+                :text)))
          ((string= fn "__asql_pg_array_lit") '(:disallowed "array"))
          ((member fn '("json" "json_object" "json_build_object" "json_build_array"
                        "to_json" "array_to_json" "row_to_json" "json_strip_nulls"
@@ -7166,6 +7175,108 @@ NULL elements never overlap with NULL elements, matching PG 17.12 `&&' semantics
          (l (eval-expr le ec))
          (r (eval-expr re ec)))
     (%pg-array-eval-overlap-op le l re r ec)))
+
+(defun %pg-eval-overlay (args ec)
+  "Evaluate `__asql_pg_overlay(s, rep, start [, len])' with PG 17.12 OVERLAY() semantics."
+  (let ((argc (length args)))
+    (unless (or (= argc 3) (= argc 4))
+      (error 'sql-runtime-error :code "42883"
+             :message "function __asql_pg_overlay does not exist for given argument count"))
+    (let* ((s (eval-expr (first args) ec))
+           (rep (eval-expr (second args) ec))
+           (st-val (eval-expr (third args) ec))
+           (len-val (when (= argc 4) (eval-expr (fourth args) ec))))
+      (when (or (sql-null-p s)
+                (sql-null-p rep)
+                (sql-null-p st-val)
+                (and (= argc 4) (sql-null-p len-val)))
+        (return-from %pg-eval-overlay +sql-null+))
+      (let* ((raw-start (%pg-coerce-subscript-int st-val))
+             (start (pg-int-cast-result raw-start "INT4"))
+             (bytea-p (and (sql-blob-p s) (sql-blob-p rep))))
+        (when (<= start 0)
+          (error 'sql-runtime-error :code "22011"
+                 :message "negative substring length not allowed"))
+        (cond
+          (bytea-p
+           (let* ((slen (length s))
+                  (rlen (length rep))
+                  (len (if (= argc 4)
+                           (pg-int-cast-result (%pg-coerce-subscript-int len-val) "INT4")
+                           rlen)))
+             (when (< len 0)
+               (error 'sql-runtime-error :code "22011"
+                      :message "negative substring length not allowed"))
+             (when (> (+ start len) 2147483647)
+               (error 'sql-runtime-error :code "22003"
+                      :message "integer out of range"))
+             (let* ((prefix-end (min slen (1- start)))
+                    (suffix-start (min slen (1- (+ start len))))
+                    (suffix-len (- slen suffix-start))
+                    (out (make-octet-vec (+ prefix-end rlen suffix-len))))
+               (when (> prefix-end 0)
+                 (replace out s :start1 0 :end1 prefix-end :start2 0 :end2 prefix-end))
+               (when (> rlen 0)
+                 (replace out rep :start1 prefix-end :end1 (+ prefix-end rlen) :start2 0 :end2 rlen))
+               (when (> suffix-len 0)
+                 (replace out s :start1 (+ prefix-end rlen) :start2 suffix-start :end2 slen))
+               out)))
+          (t
+           (let* ((ts (sql-to-text s))
+                  (tr (sql-to-text rep))
+                  (slen (length ts))
+                  (rlen (length tr))
+                  (len (if (= argc 4)
+                           (pg-int-cast-result (%pg-coerce-subscript-int len-val) "INT4")
+                           rlen)))
+             (when (< len 0)
+               (error 'sql-runtime-error :code "22011"
+                      :message "negative substring length not allowed"))
+             (when (> (+ start len) 2147483647)
+               (error 'sql-runtime-error :code "22003"
+                      :message "integer out of range"))
+             (let* ((prefix-end (min slen (1- start)))
+                    (suffix-start (min slen (1- (+ start len)))))
+               (concatenate 'string
+                            (if (> prefix-end 0) (subseq ts 0 prefix-end) "")
+                            tr
+                            (if (< suffix-start slen) (subseq ts suffix-start) ""))))))))))
+
+(defun %pg-parse-char-cast-type (ty)
+  "Parse PG CHAR/CHARACTER/BPCHAR/VARCHAR/CHARACTER VARYING [(n)] cast type.
+Returns (VALUES kind max-len) where KIND is :bpchar or :varchar and MAX-LEN
+is an integer or NIL, or NIL if TY is not a character cast type."
+  (when (stringp ty)
+    (let* ((u (string-upcase (pg-trim-ws ty)))
+           (paren (position #\( u))
+           (base (if paren (pg-trim-ws (subseq u 0 paren)) u))
+           (kind (cond
+                   ((member base '("CHAR" "CHARACTER" "BPCHAR") :test #'string=) :bpchar)
+                   ((member base '("VARCHAR" "CHARACTER VARYING") :test #'string=) :varchar)
+                   (t nil))))
+      (when kind
+        (if (null paren)
+            (values kind nil)
+            (let ((close (position #\) u :start (1+ paren))))
+              (when (and close (= close (1- (length u))))
+                (let ((inner (pg-trim-ws (subseq u (1+ paren) close))))
+                  (when (and (> (length inner) 0)
+                             (every #'digit-char-p inner))
+                    (values kind (parse-integer inner)))))))))))
+
+(defun %pg-format-char-cast (s kind max-len)
+  "Format string S for explicit PG CHAR(N)/BPCHAR(N)/VARCHAR(N) cast."
+  (let ((len (length s)))
+    (cond
+      ((null max-len) s)
+      ((<= max-len 0)
+       (error 'sql-runtime-error :code "22023"
+              :message (format nil "length for type ~A must be at least 1"
+                               (if (eq kind :bpchar) "char" "varchar"))))
+      ((> len max-len) (subseq s 0 max-len))
+      ((and (eq kind :bpchar) (< len max-len))
+       (concatenate 'string s (make-string (- max-len len) :initial-element #\Space)))
+      (t s))))
 
 (defun %pg-array-contains-p (left-val right-val)
   "Return T when PG array LEFT-VAL contains all elements of PG array RIGHT-VAL (NULL is never contained)."
@@ -8426,6 +8537,45 @@ Raises SQLSTATE 22023 on invalid syntax."
                (%pg-text-cast-type-p ty)
                (eq (%pg-expr-val-kind inner ec) :interval))
           (sql-cast (%pg-parse-and-format-interval (sql-to-text v)) ty))
+         ((and (postgres-dialect-p) (%pg-name-type-name-p ty))
+          (if (sql-null-p v)
+              +sql-null+
+              (cond
+                ((eq (%pg-json-ast-kind inner ec) :jsonb)
+                 (error 'sql-runtime-error :code "42846"
+                        :message "cannot cast type jsonb to name"))
+                ((eq (%pg-json-ast-kind inner ec) :json)
+                 (error 'sql-runtime-error :code "42846"
+                        :message "cannot cast type json to name"))
+                ((%pg-bool-ast-p inner ec)
+                 (error 'sql-runtime-error :code "42846"
+                        :message "cannot cast type boolean to name"))
+                ((or (integerp v) (floatp v) (sql-blob-p v))
+                 (let ((src-ty (cond ((integerp v) "integer")
+                                     ((floatp v) "double precision")
+                                     ((sql-blob-p v) "bytea")
+                                     (t "unknown"))))
+                   (error 'sql-runtime-error :code "42846"
+                          :message (format nil "cannot cast type ~A to name" src-ty))))
+                (t
+                 (%pg-truncate-utf8-bytes (sql-to-text v) 63)))))
+         ((and (postgres-dialect-p)
+               (nth-value 1 (%pg-parse-char-cast-type ty)))
+          (if (sql-null-p v)
+              +sql-null+
+              (multiple-value-bind (kind max-len) (%pg-parse-char-cast-type ty)
+                (let ((s (cond
+                           ((%pg-bool-ast-p inner ec)
+                            (cond ((stringp v)
+                                   (cond ((or (string= v "t") (string= v "true")) "true")
+                                         ((or (string= v "f") (string= v "false")) "false")
+                                         (t (if (sql-truthy-p v) "true" "false"))))
+                                  ((sql-truthy-p v) "true")
+                                  (t "false")))
+                           ((eq (%pg-expr-val-kind inner ec) :interval)
+                            (%pg-parse-and-format-interval (sql-to-text v)))
+                           (t (sql-to-text v)))))
+                  (%pg-format-char-cast s kind max-len)))))
          ((and (postgres-dialect-p)
                (string-equal (pg-trim-ws ty) "record")
                (%row-like-p inner))
@@ -10498,6 +10648,8 @@ Looks up view definition text in the catalog or signals SQLSTATE 42P01."
        (return-from eval-func (%pg-eval-array-slice-set (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "__asql_pg_array_overlap"))
        (return-from eval-func (%pg-eval-array-overlap (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "__asql_pg_overlay"))
+       (return-from eval-func (%pg-eval-overlay (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "__asql_pg_array_lit"))
        (return-from eval-func (%pg-eval-array-lit (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "__asql_pg_any_all"))
