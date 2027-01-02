@@ -1272,21 +1272,24 @@
   (let ((tag (and res (result-tag res))))
     (cond ((and (stringp tag) (> (length tag) 0)) tag)
           ((and res (result-columns res)) "SELECT")
+          ((and res (postgres-dialect-p) (not (result-command-p res)))
+           (format nil "SELECT ~D" (length (result-rows res))))
           (t "OK"))))
 
 (defun pg-emit-result (sess res &optional hint-oids col-scales)
   "Emit RowDescription/DataRow/CommandComplete for one execution result."
   (when res
-    (let ((cols (result-columns res))
-          (rows (result-rows res)))
-      (when cols
-        (let* ((col-oids (pg-infer-column-oids cols rows hint-oids))
-               (ncols (length cols))
+    (let* ((cols (result-columns res))
+           (rows (result-rows res))
+           (pg-p (postgres-dialect-p))
+           (zero-col-query-p (and pg-p (null cols) (not (result-command-p res)))))
+      (when (or cols zero-col-query-p)
+        (let* ((col-oids (and cols (pg-infer-column-oids cols rows hint-oids)))
+               (ncols (if cols (length cols) 0))
                (oids-vec (pg-list->simple-vec col-oids))
                (oids-len (if oids-vec (length oids-vec) 0))
                (scales-vec (pg-list->simple-vec col-scales))
-               (scales-len (if scales-vec (length scales-vec) 0))
-               (pg-p (postgres-dialect-p)))
+               (scales-len (if scales-vec (length scales-vec) 0)))
           (pg-out-row-description sess cols col-oids)
           (dolist (r rows)
             (pg-out-data-row-fast sess r ncols oids-vec oids-len
@@ -2768,7 +2771,7 @@ and tracking session/local TimeZone across SET, SAVEPOINT, COMMIT, and ROLLBACK.
                        (push "?column?" names))
                       (t (setq ok nil)))))
             (when (and ok (= (length names) (length (asql.sql:stmt-select-columns (first stmts)))))
-              (nreverse names)))))
+              (values (nreverse names) t)))))
     (error () nil)))
 
 (defun pg-bool-type-name-p (ty)
@@ -4702,9 +4705,10 @@ Returns (values hh mm ss frac-us) or (values NIL NIL NIL NIL)."
                        (format nil "prepared statement \"~A\" does not exist" name)))
            (pg-out-parameter-description sess (pg-stmt-param-count stmt)
                                          (pg-stmt-param-oids stmt))
-           (let ((cols (pg-stmt-column-names stmt)))
-             (if cols
-                 (pg-out-row-description sess cols (pg-stmt-column-oids stmt (pg-session-db sess)))
+           (multiple-value-bind (cols query-p) (pg-stmt-column-names stmt)
+             (if (or cols (and (postgres-dialect-p) query-p))
+                 (pg-out-row-description sess cols
+                                         (and cols (pg-stmt-column-oids stmt (pg-session-db sess))))
                  (pg-out-no-data sess)))))
         ((= kind 80)                    ; 'P' portal
          (let ((portal (gethash name (pg-session-portals sess))))
@@ -4713,9 +4717,14 @@ Returns (values hh mm ss frac-us) or (values NIL NIL NIL NIL)."
            (pg-execute-portal sess portal)
            (let* ((res (pg-portal-result portal))
                   (cols (and (not (eq res :empty-query)) res (result-columns res)))
-                  (rows (and (not (eq res :empty-query)) res (result-rows res))))
-             (if cols
-                 (let ((col-oids (pg-portal-ensure-col-oids portal cols rows (pg-session-db sess))))
+                  (rows (and (not (eq res :empty-query)) res (result-rows res)))
+                  (zero-col-query-p (and (postgres-dialect-p)
+                                         (not (eq res :empty-query))
+                                         res
+                                         (null cols)
+                                         (not (result-command-p res)))))
+             (if (or cols zero-col-query-p)
+                 (let ((col-oids (and cols (pg-portal-ensure-col-oids portal cols rows (pg-session-db sess)))))
                    (pg-out-row-description sess cols col-oids
                                            (pg-portal-result-formats portal))
                    (setf (pg-portal-described-p portal) t))
@@ -4736,6 +4745,11 @@ Returns (values hh mm ss frac-us) or (values NIL NIL NIL NIL)."
       (let* ((res (pg-portal-result portal))
              (cols (and (not (eq res :empty-query)) res (result-columns res)))
              (rows (and (not (eq res :empty-query)) res (result-rows res)))
+             (zero-col-query-p (and (postgres-dialect-p)
+                                    (not (eq res :empty-query))
+                                    res
+                                    (null cols)
+                                    (not (result-command-p res))))
              (offset (pg-portal-row-offset portal)))
         (cond
           ((eq res :empty-query)
@@ -4744,7 +4758,7 @@ Returns (values hh mm ss frac-us) or (values NIL NIL NIL NIL)."
            (let* ((col-oids (and cols (pg-portal-ensure-col-oids portal cols rows (pg-session-db sess))))
                   (col-scales (and cols (pg-portal-ensure-col-scales portal (pg-session-db sess))))
                   (rfmts (pg-portal-result-formats portal)))
-             (when (and cols (not (pg-portal-described-p portal)))
+             (when (and (or cols zero-col-query-p) (not (pg-portal-described-p portal)))
                (pg-out-row-description sess cols col-oids rfmts)
                (setf (pg-portal-described-p portal) t))
              (let* ((ncols (if cols (length cols) 0))
