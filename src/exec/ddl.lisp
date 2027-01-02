@@ -1967,6 +1967,187 @@ single *DB-TYPE-CATALOG-LOCK* across parent validation and detachment."
       (%exec-detach-partition-locked db parent child cskind clocal)))
   (make-exec-result :command-p t :tag "ALTER TABLE"))
 
+(defun %pg-collect-partition-descendants-locked (db rel-lc rel-temp-p &optional visited)
+  "Recursively collect all descendant partition specs (CHILD-LC . CHILD-TEMP-P)
+below (REL-LC . REL-TEMP-P) in post-order (deepest descendants first, excluding
+the root itself). Cycle-safe. Caller must hold *DB-TYPE-CATALOG-LOCK*."
+  (let* ((seen (or visited (make-hash-table :test 'equal)))
+         (tp (not (null rel-temp-p)))
+         (key (cons rel-lc tp)))
+    (when (gethash key seen)
+      (return-from %pg-collect-partition-descendants-locked nil))
+    (setf (gethash key seen) t)
+    (let* ((cat (gethash db (if tp *db-temp-partitions* *db-partitions*)))
+           (pdef (and cat (gethash rel-lc cat)))
+           (acc nil))
+      (when pdef
+        (dolist (bound (asql-partition-def-children pdef))
+          (let* ((clc (asql-partition-bound-child bound))
+                 (ctp (not (null (asql-partition-bound-child-temp-p bound))))
+                 (ckey (cons clc ctp)))
+            (unless (gethash ckey seen)
+              (setq acc (nconc (%pg-collect-partition-descendants-locked db clc ctp seen)
+                               (list ckey)
+                               acc))))))
+      acc)))
+
+(defun %pg-drop-partition-entries-locked (db rel-lc rel-temp-p)
+  "Clean up S151 partition catalog entries when relation (REL-LC . REL-TEMP-P)
+is dropped, matching PostgreSQL 17.12 DROP TABLE semantics:
+- If it is a child partition, detach it immutably from its parent (no CASCADE
+  required) by installing a fresh ASQL-PARTITION-DEF copy without that child.
+- If it is a partitioned parent (or sub-partitioned child), remove its own
+  ASQL-PARTITION-DEF entry and all descendant partition catalog entries.
+Marks schema dirty if any permanent catalog entry changes. Caller must hold
+*DB-TYPE-CATALOG-LOCK*. Returns the list of descendant (CHILD-LC . CHILD-TEMP-P)
+pairs that were removed."
+  (let* ((tp (not (null rel-temp-p)))
+         (descendants (%pg-collect-partition-descendants-locked db rel-lc tp))
+         (dirty-p nil))
+    ;; Detach from parent if this relation is currently a child partition.
+    (multiple-value-bind (owner-lc owner-tp)
+        (%pg-find-child-owner-locked db rel-lc tp)
+      (when owner-lc
+        (let* ((owner-ht (gethash db (if owner-tp *db-temp-partitions* *db-partitions*)))
+               (owner-pdef (and owner-ht (gethash owner-lc owner-ht))))
+          (when owner-pdef
+            (let ((match-fn (lambda (b)
+                              (and (string= (asql-partition-bound-child b) rel-lc)
+                                   (eq (not (null (asql-partition-bound-child-temp-p b)))
+                                       tp)))))
+              (when (some match-fn (asql-partition-def-children owner-pdef))
+                (setf (gethash owner-lc owner-ht)
+                      (make-asql-partition-def
+                       :parent owner-lc
+                       :strategy (asql-partition-def-strategy owner-pdef)
+                       :key-cols (copy-list (asql-partition-def-key-cols owner-pdef))
+                       :children (remove-if match-fn (asql-partition-def-children owner-pdef))))
+                (unless owner-tp
+                  (setq dirty-p t))))))))
+    ;; Remove partition definitions for this relation and all descendants.
+    (dolist (spec (cons (cons rel-lc tp) descendants))
+      (let* ((slc (car spec))
+             (stp (cdr spec))
+             (cat (gethash db (if stp *db-temp-partitions* *db-partitions*))))
+        (when (and cat (gethash slc cat))
+          (remhash slc cat)
+          (unless stp
+            (setq dirty-p t)))))
+    (when dirty-p
+      (db-mark-schema-dirty db))
+    descendants))
+
+(defun %pg-resolve-part-drop-target (db rel-name temp temp-p-supplied-p)
+  "Resolve REL-NAME to (VALUES local-lc temp-p) for partition drop cleanup.
+When TEMP-P-SUPPLIED-P is true, honors TEMP explicitly (useful when the table
+hash entry has already been removed by EXEC-DROP-TABLE). Otherwise follows
+PostgreSQL search order (pg_temp shadows public, including unpartitioned temp
+tables)."
+  (multiple-value-bind (skind local-lc) (%pg-parse-type-name rel-name)
+    (case skind
+      (:temp (values local-lc t))
+      (:main (values local-lc nil))
+      (:unqualified
+       (if temp-p-supplied-p
+           (values local-lc (not (null temp)))
+           (multiple-value-bind (tbl tbl-temp-p tbl-lc) (%pg-lookup-part-table db rel-name)
+             (declare (ignore tbl))
+             (values tbl-lc (not (null tbl-temp-p))))))
+      (otherwise (values nil nil)))))
+
+(defun pg-collect-partition-descendants (db rel-name &key (temp nil temp-p-supplied-p))
+  "Return all descendant partition specs (CHILD-LC . CHILD-TEMP-P) for REL-NAME
+in DB (post-order, deepest first), or NIL if not partitioned or non-PG dialect."
+  (unless (postgres-dialect-p)
+    (return-from pg-collect-partition-descendants nil))
+  (multiple-value-bind (rel-lc rel-temp-p)
+      (%pg-resolve-part-drop-target db rel-name temp temp-p-supplied-p)
+    (unless rel-lc
+      (return-from pg-collect-partition-descendants nil))
+    (with-type-catalog-lock
+      (%pg-collect-partition-descendants-locked db rel-lc rel-temp-p))))
+
+(defun pg-cleanup-partition-on-drop (db rel-name &key (temp nil temp-p-supplied-p))
+  "Clean up S151 partition catalog entries for dropped relation REL-NAME under
+*DB-TYPE-CATALOG-LOCK*. Detaches child partitions immutably from their parent
+and removes partition definitions for partitioned parents and all descendants.
+Returns the list of removed descendant (CHILD-LC . CHILD-TEMP-P) specs."
+  (unless (postgres-dialect-p)
+    (return-from pg-cleanup-partition-on-drop nil))
+  (multiple-value-bind (rel-lc rel-temp-p)
+      (%pg-resolve-part-drop-target db rel-name temp temp-p-supplied-p)
+    (unless rel-lc
+      (return-from pg-cleanup-partition-on-drop nil))
+    (with-type-catalog-lock
+      (%pg-drop-partition-entries-locked db rel-lc rel-temp-p))))
+
+(defun %pg-expand-drop-table-names-locked (db raw-names)
+  "Resolve RAW-NAMES to unique (LOCAL-LC . TEMP-P) specs and expand any
+partitioned parents to include their descendant partition table names without
+duplicating targets already listed in RAW-NAMES. Caller must hold
+*DB-TYPE-CATALOG-LOCK*.
+Returns (VALUES resolved-targets expanded-names)."
+  (let ((resolved-targets nil)
+        (expanded-names (copy-list raw-names))
+        (seen-expanded (make-hash-table :test 'equal)))
+    ;; First pass: register every explicitly named raw target so descendant
+    ;; expansion never duplicates a child also listed in RAW-NAMES (e.g.
+    ;; DROP TABLE parent, child).
+    (dolist (name raw-names)
+      (multiple-value-bind (tbl tbl-temp-p tbl-lc) (%pg-lookup-part-table db name)
+        (when tbl
+          (let ((spec (cons tbl-lc (not (null tbl-temp-p)))))
+            (unless (gethash spec seen-expanded)
+              (setf (gethash spec seen-expanded) t)
+              (push spec resolved-targets))))))
+    (setq resolved-targets (nreverse resolved-targets))
+    ;; Second pass: append any descendant partition tables not already seen.
+    (dolist (spec resolved-targets)
+      (dolist (dspec (%pg-collect-partition-descendants-locked db (car spec) (cdr spec)))
+        (unless (gethash dspec seen-expanded)
+          (setf (gethash dspec seen-expanded) t)
+          (push (concatenate 'string
+                             (if (cdr dspec) "pg_temp." "public.")
+                             (car dspec))
+                expanded-names))))
+    (values resolved-targets expanded-names)))
+
+(defun exec-pg-drop-table (db stmt)
+  "Wave 39-ready wrapper over EXEC-DROP-TABLE with PostgreSQL 17.12 partition
+DROP TABLE semantics:
+- Dropping a partitioned parent also drops all descendant partition tables and
+  removes their S151 partition catalog entries (without requiring CASCADE).
+- Dropping a child partition detaches it immutably from its parent without
+  requiring CASCADE, leaving the parent intact.
+- If EXEC-DROP-TABLE fails (e.g. 42P01, 2BP01, FK error), the S151 partition
+  catalog is left completely untouched.
+- Holds a single *DB-TYPE-CATALOG-LOCK* across descendant expansion, physical
+  EXEC-DROP-TABLE, and S151 catalog cleanup so concurrent ATTACH/DETACH cannot
+  introduce an un-dropped descendant between phases. EXEC-DROP-TABLE does not
+  acquire *DB-TYPE-CATALOG-LOCK*, so lock order stays strictly acyclic.
+- All catalog mutations use immutable ASQL-PARTITION-DEF replacement so
+  BEGIN / SAVEPOINT / ROLLBACK TO SAVEPOINT / ROLLBACK remain atomic."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "partition-aware DROP TABLE is only supported in PostgreSQL dialect"))
+  (let ((raw-names (cons (stmt-drop-table-name stmt)
+                         (asql.sql::stmt-drop-table-extra-names stmt))))
+    (with-type-catalog-lock
+      (multiple-value-bind (resolved-targets expanded-names)
+          (%pg-expand-drop-table-names-locked db raw-names)
+        ;; Execute the physical table/view/FK drop first. If it signals an error
+        ;; (42P01, 2BP01, 42809, FK violation), S151 catalogs are untouched.
+        (let* ((expanded-stmt (make-stmt-drop-table
+                               :name (first expanded-names)
+                               :extra-names (rest expanded-names)
+                               :if-exists (stmt-drop-table-if-exists stmt)
+                               :cascade (stmt-drop-table-cascade stmt)))
+               (res (exec-drop-table db expanded-stmt)))
+          ;; Clean up S151 partition catalog entries while still holding the lock.
+          (dolist (spec resolved-targets)
+            (%pg-drop-partition-entries-locked db (car spec) (cdr spec)))
+          res)))))
+
 ;;;; ---------------------------------------------------------------------------
 ;;;; PostgreSQL User-Defined Function Catalog (Wave 37 S169)
 ;;;; ---------------------------------------------------------------------------
