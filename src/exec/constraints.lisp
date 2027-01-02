@@ -394,14 +394,22 @@ column index in COL-IDXS of TBL."
             col-idxs)))
 
 (defun %fk-float-sign-changed-p (orow nrow idx-list)
-  "True when any column in IDX-LIST is a float whose sign bit changed between
-OROW and NROW (e.g. -0.0d0 -> +0.0d0, which share SQL-VALUE-KEY 0)."
+  "True when any column in IDX-LIST is a non-NaN float whose sign bit changed
+between OROW and NROW (e.g. -0.0d0 -> +0.0d0, which share SQL-VALUE-KEY 0).
+Guards against NaN so (= ov nv) never signals FLOATING-POINT-INVALID-OPERATION."
   (some (lambda (ci)
           (let ((ov (aref orow ci))
                 (nv (aref nrow ci)))
             (and (floatp ov) (floatp nv)
-                 (= ov nv)
-                 (not (eql (float-sign ov) (float-sign nv))))))
+                 (not (or #+sbcl (or (sb-ext:float-nan-p ov)
+                                     (sb-ext:float-nan-p nv))
+                          #-sbcl (and (fboundp 'rtree-nan-p)
+                                      (or (rtree-nan-p ov)
+                                          (rtree-nan-p nv)))))
+                 (handler-case
+                     (and (= ov nv)
+                          (not (eql (float-sign ov) (float-sign nv))))
+                   (arithmetic-error () nil)))))
         idx-list))
 
 (defun fk-key-change-map (old-rows new-rows pidxs)
