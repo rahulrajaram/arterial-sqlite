@@ -221,6 +221,41 @@ class TestW37S169FunctionCatalog(unittest.TestCase):
                           "SELECT $1 + 10")
                  "dropping unqualified removes temp shadow first")
 
+    ;; 8. Astra P1: unqualified DROP without arg-types rejects cross-schema ambiguity (42725)
+    (exec-create-function db "ambig_fn" '("text") "text" :body "SELECT $1")
+    (exec-create-function db "pg_temp.ambig_fn" '("int") "int" :body "SELECT $1")
+    (assert-sqlstate
+     (lambda () (exec-drop-function db "ambig_fn"))
+     "42725" "cross-schema unqualified DROP without arg-types")
+    (assert-sqlstate
+     (lambda () (exec-drop-function db "ambig_fn" :if-exists t))
+     "42725" "cross-schema unqualified DROP IF EXISTS without arg-types")
+    ;; Exact signature still prefers pg_temp over public
+    (exec-create-function db "pg_temp.ambig_fn" '("text") "text" :body "SELECT 'tmp'")
+    (exec-drop-function db "ambig_fn" :arg-types '("text"))
+    (assert-true (string= (asql-func-def-body (find-function-def db "ambig_fn" '("text")))
+                          "SELECT $1")
+                 "exact sig DROP removed pg_temp copy, public survives")
+
+    ;; 9. Astra P2: time / time without time zone / timetz / timestamp aliases
+    (exec-create-function db "t_fn" '("time") "time without time zone" :body "SELECT $1")
+    (assert-sqlstate
+     (lambda () (exec-create-function db "t_fn" '("time without time zone") "time"))
+     "42723" "time vs time without time zone duplicate")
+    (exec-create-function db "t_fn" '("time without time zone") "time"
+                          :or-replace-p t :body "SELECT $1")
+    (exec-drop-function db "t_fn" :arg-types '("time without time zone"))
+    (assert-true (null (find-function-def db "t_fn" '("time"))) "time alias dropped")
+
+    (exec-create-function db "tz_fn" '("timetz") "time with time zone" :body "SELECT $1")
+    (assert-sqlstate
+     (lambda () (exec-create-function db "tz_fn" '("time with time zone") "timetz"))
+     "42723" "timetz vs time with time zone duplicate")
+    (exec-create-function db "tz_fn" '("time with time zone") "timetz"
+                          :or-replace-p t :body "SELECT $1")
+    (exec-drop-function db "tz_fn" :arg-types '("time with time zone"))
+    (assert-true (null (find-function-def db "tz_fn" '("timetz"))) "timetz alias dropped")
+
     (format t "ALL_FUNC_CATALOG_TESTS_OK~%")))
 '''
         out = _run_lisp(expr, dialect="pg")

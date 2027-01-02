@@ -1790,6 +1790,8 @@ and folds common type aliases)."
                      "character")
                     ((string= collapsed "timestamptz") "timestamp with time zone")
                     ((string= collapsed "timestamp without time zone") "timestamp")
+                    ((string= collapsed "timetz") "time with time zone")
+                    ((string= collapsed "time without time zone") "time")
                     (t collapsed))))
       (if arr-p
           (concatenate 'string canon "[]")
@@ -1964,6 +1966,12 @@ Signals 42883 when missing unless IF-EXISTS is true."
                  (is-temp nil))
             (case skind
               (:unqualified
+               (when (and (not arg-types-p)
+                          tht (gethash local-lc tht)
+                          mht (gethash local-lc mht))
+                 (error 'sql-runtime-error :code "42725"
+                        :message (format nil "function name \"~A\" is not unique"
+                                         local-lc)))
                (let ((td (pick-target tht)))
                  (if td
                      (setq target-ht tht target-def td is-temp t)
