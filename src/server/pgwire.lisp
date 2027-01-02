@@ -114,6 +114,11 @@
   (local-tz nil)
   (tx-entry-tz "UTC")
   (tz-savepoints nil)
+  ;; session/transaction standard_conforming_strings tracking (default T = "on")
+  (session-scs t)
+  (local-scs :unset)
+  (tx-entry-scs t)
+  (scs-savepoints nil)
   ;; extended-protocol error recovery: ignore everything until Sync
   (ignore-until-sync nil)
   ;; active COPY ... FROM STDIN state plist (or NIL)
@@ -1305,16 +1310,21 @@
   (or (char= ch #\Space) (char= ch #\Tab)
       (char= ch #\Newline) (char= ch #\Return) (char= ch #\Page)))
 
-(defun pg-skip-quoted (sql i n quote)
-  "Return the index just past the quoted run starting at I."
+(defun pg-skip-quoted (sql i n quote &optional escape-p)
+  "Return the index just past the quoted run starting at I.
+When ESCAPE-P is true, backslash escapes the following character."
   (let ((j (1+ i)))
     (block done
       (loop while (< j n)
-            do (if (char= (char sql j) quote)
-                   (if (and (< (1+ j) n) (char= (char sql (1+ j)) quote))
-                       (incf j 2)
-                       (progn (incf j) (return-from done j)))
-                   (incf j)))
+            do (let ((ch (char sql j)))
+                 (cond
+                   ((and escape-p (char= ch #\\))
+                    (incf j 2))
+                   ((char= ch quote)
+                    (if (and (< (1+ j) n) (char= (char sql (1+ j)) quote))
+                        (incf j 2)
+                        (progn (incf j) (return-from done j))))
+                   (t (incf j)))))
       n)))
 
 (defun pg-skip-line-comment (sql i n)
@@ -1428,7 +1438,10 @@ or N if unterminated."
                    (push chunk stmts)))))
       (loop while (< i n)
             do (let ((ch (char sql i)))
-                 (cond ((char= ch #\') (setq i (pg-skip-quoted sql i n #\')))
+                 (cond ((char= ch #\')
+                        (setq i (pg-skip-quoted sql i n #\'
+                                                (and (asql.util:postgres-dialect-p)
+                                                     (not asql.sql::*pg-standard-conforming-strings*)))))
                        ((char= ch #\") (setq i (pg-skip-quoted sql i n #\")))
                        ((char= ch #\$)
                         (let ((dend (pg-match-dollar-tag-end sql i n)))
@@ -1466,7 +1479,10 @@ or N if unterminated."
         (maxidx 0))
     (loop while (< i n)
           do (let ((ch (char sql i)))
-               (cond ((char= ch #\') (setq i (pg-skip-quoted sql i n #\')))
+               (cond ((char= ch #\')
+                      (setq i (pg-skip-quoted sql i n #\'
+                                              (and (asql.util:postgres-dialect-p)
+                                                   (not asql.sql::*pg-standard-conforming-strings*)))))
                      ((char= ch #\") (setq i (pg-skip-quoted sql i n #\")))
                      ((and (char= ch #\-) (< (1+ i) n) (char= (char sql (1+ i)) #\-))
                       (setq i (pg-skip-line-comment sql i n)))
@@ -1672,6 +1688,18 @@ numerically; everything else stays TEXT."
   (or (and sess (or (pg-session-local-tz sess) (pg-session-session-tz sess)))
       "UTC"))
 
+(defun pg-session-effective-scs (sess)
+  "Return the active standard_conforming_strings boolean for SESS (default T)."
+  (if (null sess)
+      t
+      (let ((loc (pg-session-local-scs sess)))
+        (if (eq loc :unset)
+            (pg-session-session-scs sess)
+            loc))))
+
+(defun pg-scs-param-str (val)
+  (if val "on" "off"))
+
 (defun pg-out-startup-params (sess)
   (flet ((status (k v)
            (pg-out-parameter-status sess k v)))
@@ -1681,7 +1709,7 @@ numerically; everything else stays TEXT."
     (status "DateStyle" "ISO, MDY")
     (status "TimeZone" (pg-session-effective-tz sess))
     (status "integer_datetimes" "on")
-    (status "standard_conforming_strings" "on")
+    (status "standard_conforming_strings" (pg-scs-param-str (pg-session-effective-scs sess)))
     (status "is_superuser" "on")
     (status "session_authorization" (or (pg-session-user sess) "postgres"))
     (status "intervalstyle" "postgres")
@@ -2490,9 +2518,26 @@ or (values NIL NIL) when invalid."
     (when db
       (asql.exec::setting-set db "timezone" (pg-session-effective-tz sess)))))
 
+(defun pg-sync-session-scs-to-db (sess)
+  "Synchronize SESS's active standard_conforming_strings into its embedded DB settings."
+  (let ((db (pg-session-db sess)))
+    (when db
+      (asql.exec::setting-set db "standard_conforming_strings"
+                              (pg-scs-param-str (pg-session-effective-scs sess))))))
+
+(defun pg-parse-scs-bool (raw-val)
+  "Parse a PostgreSQL boolean GUC value for standard_conforming_strings.
+Returns (values bool valid-p)."
+  (if (null raw-val)
+      (values t t)
+      (handler-case
+          (values (not (zerop (asql.exec::pg-parse-boolean raw-val))) t)
+        (error () (values nil nil)))))
+
 (defun pg-exec-sql-for-session (sess sql &optional params)
   "Execute SQL (with optional PARAMS) for SESS, preserving PG failed-TX semantics
-and tracking session/local TimeZone across SET, SAVEPOINT, COMMIT, and ROLLBACK."
+and tracking session/local TimeZone and standard_conforming_strings across SET,
+SAVEPOINT, COMMIT, and ROLLBACK."
   (let* ((db (pg-session-db sess))
          (in-failed-tx (and (pg-db-tx-active-p sess)
                             (pg-session-failed-tx sess)))
@@ -2507,6 +2552,8 @@ and tracking session/local TimeZone across SET, SAVEPOINT, COMMIT, and ROLLBACK.
                  sql))
            (was-tx (pg-db-tx-active-p sess))
            (old-effective-tz (pg-session-effective-tz sess))
+           (old-effective-scs (pg-session-effective-scs sess))
+           (asql.sql::*pg-standard-conforming-strings* old-effective-scs)
            (parsed-stmt (let ((parts (pg-split-sql exec-sql-text)))
                           (when (and parts (null (cdr parts)))
                             (handler-case
@@ -2514,12 +2561,14 @@ and tracking session/local TimeZone across SET, SAVEPOINT, COMMIT, and ROLLBACK.
                                   (when (and stmts (null (cdr stmts)))
                                     (first stmts)))
                               (error () nil)))))
-           (set-tz-p (and parsed-stmt
-                          (asql.sql::stmt-set-p parsed-stmt)
-                          (string-equal (asql.sql::stmt-set-name parsed-stmt) "timezone")))
-           (set-local-p (and set-tz-p
+           (set-stmt-p (and parsed-stmt (asql.sql::stmt-set-p parsed-stmt)))
+           (set-name (when set-stmt-p (asql.sql::stmt-set-name parsed-stmt)))
+           (set-tz-p (and set-stmt-p (string-equal set-name "timezone")))
+           (set-scs-p (and set-stmt-p (string-equal set-name "standard_conforming_strings")))
+           (set-local-p (and (or set-tz-p set-scs-p)
                              (equal (second (pg-leading-words exec-sql-text 2)) "local")))
-           (norm-tz nil))
+           (norm-tz nil)
+           (norm-scs t))
       (when (and (not was-tx) parsed-stmt)
         (cond
           ((asql.sql:stmt-savepoint-p parsed-stmt)
@@ -2536,6 +2585,13 @@ and tracking session/local TimeZone across SET, SAVEPOINT, COMMIT, and ROLLBACK.
               (pg-raise "22023"
                         (format nil "invalid value for parameter \"TimeZone\": \"~A\"" raw-val)))
             (setq norm-tz cn))))
+      (when set-scs-p
+        (multiple-value-bind (val valid-p)
+            (pg-parse-scs-bool (asql.sql::stmt-set-value parsed-stmt))
+          (unless valid-p
+            (pg-raise "22023"
+                      "parameter \"standard_conforming_strings\" requires a Boolean value"))
+          (setq norm-scs val)))
       (let ((res (if params
                      (execute-sql-params db exec-sql-text params)
                      (execute-sql db exec-sql-text nil))))
@@ -2546,15 +2602,22 @@ and tracking session/local TimeZone across SET, SAVEPOINT, COMMIT, and ROLLBACK.
             ((and (not was-tx) now-tx)
              (setf (pg-session-tx-entry-tz sess) (pg-session-session-tz sess)
                    (pg-session-local-tz sess) nil
-                   (pg-session-tz-savepoints sess) nil))
+                   (pg-session-tz-savepoints sess) nil
+                   (pg-session-tx-entry-scs sess) (pg-session-session-scs sess)
+                   (pg-session-local-scs sess) :unset
+                   (pg-session-scs-savepoints sess) nil))
             ((and was-tx (not now-tx))
              (when (or (eq tx-kind :rollback)
                        (eq tx-kind :commit)
                        (and parsed-stmt (asql.sql:stmt-rollback-p parsed-stmt)))
-               (setf (pg-session-session-tz sess) (pg-session-tx-entry-tz sess)))
+               (setf (pg-session-session-tz sess) (pg-session-tx-entry-tz sess)
+                     (pg-session-session-scs sess) (pg-session-tx-entry-scs sess)))
              (setf (pg-session-local-tz sess) nil
-                   (pg-session-tz-savepoints sess) nil)
-             (pg-sync-session-tz-to-db sess))
+                   (pg-session-tz-savepoints sess) nil
+                   (pg-session-local-scs sess) :unset
+                   (pg-session-scs-savepoints sess) nil)
+             (pg-sync-session-tz-to-db sess)
+             (pg-sync-session-scs-to-db sess))
             (set-tz-p
              (if set-local-p
                  (when now-tx
@@ -2562,6 +2625,13 @@ and tracking session/local TimeZone across SET, SAVEPOINT, COMMIT, and ROLLBACK.
                  (setf (pg-session-session-tz sess) norm-tz
                        (pg-session-local-tz sess) nil))
              (pg-sync-session-tz-to-db sess))
+            (set-scs-p
+             (if set-local-p
+                 (when now-tx
+                   (setf (pg-session-local-scs sess) norm-scs))
+                 (setf (pg-session-session-scs sess) norm-scs
+                       (pg-session-local-scs sess) :unset))
+             (pg-sync-session-scs-to-db sess))
             ((and parsed-stmt (asql.sql::stmt-reset-p parsed-stmt))
              (let ((rname (asql.sql::stmt-reset-name parsed-stmt)))
                (cond
@@ -2569,40 +2639,70 @@ and tracking session/local TimeZone across SET, SAVEPOINT, COMMIT, and ROLLBACK.
                   (setf (pg-session-session-tz sess) "UTC"
                         (pg-session-local-tz sess) nil
                         (pg-session-tx-entry-tz sess) "UTC"
-                        (pg-session-tz-savepoints sess) nil)
-                  (pg-sync-session-tz-to-db sess))
+                        (pg-session-tz-savepoints sess) nil
+                        (pg-session-session-scs sess) t
+                        (pg-session-local-scs sess) :unset
+                        (pg-session-tx-entry-scs sess) t
+                        (pg-session-scs-savepoints sess) nil)
+                  (pg-sync-session-tz-to-db sess)
+                  (pg-sync-session-scs-to-db sess))
                  ((string-equal rname "timezone")
                   (setf (pg-session-session-tz sess) "UTC"
                         (pg-session-local-tz sess) nil)
-                  (pg-sync-session-tz-to-db sess)))))
+                  (pg-sync-session-tz-to-db sess))
+                 ((string-equal rname "standard_conforming_strings")
+                  (setf (pg-session-session-scs sess) t
+                        (pg-session-local-scs sess) :unset)
+                  (pg-sync-session-scs-to-db sess)))))
             ((and parsed-stmt (asql.sql:stmt-savepoint-p parsed-stmt))
-             (push (list (string-downcase (asql.sql:stmt-savepoint-name parsed-stmt))
-                         (pg-session-session-tz sess)
-                         (pg-session-local-tz sess))
-                   (pg-session-tz-savepoints sess)))
+             (let ((sp-name (string-downcase (asql.sql:stmt-savepoint-name parsed-stmt))))
+               (push (list sp-name
+                           (pg-session-session-tz sess)
+                           (pg-session-local-tz sess))
+                     (pg-session-tz-savepoints sess))
+               (push (list sp-name
+                           (pg-session-session-scs sess)
+                           (pg-session-local-scs sess))
+                     (pg-session-scs-savepoints sess))))
             ((and parsed-stmt (asql.sql:stmt-rollback-to-p parsed-stmt))
              (let* ((sp-name (string-downcase (asql.sql:stmt-rollback-to-name parsed-stmt)))
                     (tail (member sp-name (pg-session-tz-savepoints sess)
-                                  :key #'first :test #'string=)))
+                                  :key #'first :test #'string=))
+                    (scs-tail (member sp-name (pg-session-scs-savepoints sess)
+                                      :key #'first :test #'string=)))
                (when tail
                  (setf (pg-session-session-tz sess) (second (car tail))
                        (pg-session-local-tz sess) (third (car tail))
                        (pg-session-tz-savepoints sess) tail)
-                 (pg-sync-session-tz-to-db sess))))
+                 (pg-sync-session-tz-to-db sess))
+               (when scs-tail
+                 (setf (pg-session-session-scs sess) (second (car scs-tail))
+                       (pg-session-local-scs sess) (third (car scs-tail))
+                       (pg-session-scs-savepoints sess) scs-tail)
+                 (pg-sync-session-scs-to-db sess))))
             ((and parsed-stmt (asql.sql:stmt-release-p parsed-stmt))
              (let* ((sp-name (string-downcase (asql.sql:stmt-release-name parsed-stmt)))
                     (tail (member sp-name (pg-session-tz-savepoints sess)
-                                  :key #'first :test #'string=)))
+                                  :key #'first :test #'string=))
+                    (scs-tail (member sp-name (pg-session-scs-savepoints sess)
+                                      :key #'first :test #'string=)))
                (when tail
-                 (setf (pg-session-tz-savepoints sess) (cdr tail)))))))
-        (let ((new-effective-tz (pg-session-effective-tz sess)))
+                 (setf (pg-session-tz-savepoints sess) (cdr tail)))
+               (when scs-tail
+                 (setf (pg-session-scs-savepoints sess) (cdr scs-tail)))))))
+        (let ((new-effective-tz (pg-session-effective-tz sess))
+              (new-effective-scs (pg-session-effective-scs sess)))
           (unless (string= old-effective-tz new-effective-tz)
-            (pg-out-parameter-status sess "TimeZone" new-effective-tz)))
+            (pg-out-parameter-status sess "TimeZone" new-effective-tz))
+          (unless (eq old-effective-scs new-effective-scs)
+            (pg-out-parameter-status sess "standard_conforming_strings"
+                                     (pg-scs-param-str new-effective-scs))))
         res))))
 
 (defun pg-handle-query (sess payload)
   (setf (pg-session-ignore-until-sync sess) nil)
-  (let* ((stop (or (position 0 payload) (length payload)))
+  (let* ((asql.sql::*pg-standard-conforming-strings* (pg-session-effective-scs sess))
+         (stop (or (position 0 payload) (length payload)))
          (sql (utf8-to-string payload 0 stop))
          (stmts (pg-split-sql sql)))
     (if (null stmts)
@@ -2673,10 +2773,12 @@ and tracking session/local TimeZone across SET, SAVEPOINT, COMMIT, and ROLLBACK.
               (push (u32be-ref payload p) oids)
               (incf p 4))
             (setq oids (nreverse oids)))
-          (let ((stmt (make-pg-stmt :name name
-                                    :sql sql
-                                    :param-count (max (pg-count-params sql) (length oids))
-                                    :param-oids oids)))
+          (let ((stmt (let ((asql.sql::*pg-standard-conforming-strings*
+                               (pg-session-effective-scs sess)))
+                        (make-pg-stmt :name name
+                                      :sql sql
+                                      :param-count (max (pg-count-params sql) (length oids))
+                                      :param-oids oids))))
             (setf (gethash name (pg-session-statements sess)) stmt)
             (pg-out-parse-complete sess))))))
   (values))
@@ -4722,9 +4824,10 @@ Returns (values hh mm ss frac-us) or (values NIL NIL NIL NIL)."
       (pg-raise "25P02"
                 "current transaction is aborted, commands ignored until end of transaction block"))
     (unless (pg-portal-executed-p portal)
-      (let ((res (if (pg-sql-has-code-p sql)
-                     (pg-exec-sql-for-session sess sql (pg-portal-params portal))
-                     :empty-query)))
+      (let* ((asql.sql::*pg-standard-conforming-strings* (pg-session-effective-scs sess))
+             (res (if (pg-sql-has-code-p sql)
+                      (pg-exec-sql-for-session sess sql (pg-portal-params portal))
+                      :empty-query)))
         (when (and res (not (eq res :empty-query)) (result-columns res))
           (multiple-value-bind (hint-oids col-scales col-fmts)
               (pg-sql-column-metadata sql (pg-stmt-param-oids stmt) (pg-session-db sess))
@@ -4742,7 +4845,8 @@ Returns (values hh mm ss frac-us) or (values NIL NIL NIL NIL)."
 (defun pg-handle-describe (sess payload)
   (when (< (length payload) 1)
     (pg-raise "08P01" "empty Describe message"))
-  (let ((kind (aref payload 0)))
+  (let ((kind (aref payload 0))
+        (asql.sql::*pg-standard-conforming-strings* (pg-session-effective-scs sess)))
     (multiple-value-bind (name pos) (pg-read-cstr payload 1)
       (declare (ignore pos))
       (cond
@@ -4841,7 +4945,8 @@ Returns (values hh mm ss frac-us) or (values NIL NIL NIL NIL)."
 (defun pg-handle-close (sess payload)
   (when (< (length payload) 1)
     (pg-raise "08P01" "empty Close message"))
-  (let ((kind (aref payload 0)))
+  (let ((kind (aref payload 0))
+        (asql.sql::*pg-standard-conforming-strings* (pg-session-effective-scs sess)))
     (multiple-value-bind (name pos) (pg-read-cstr payload 1)
       (declare (ignore pos))
       (cond ((= kind 83) (remhash name (pg-session-statements sess)))

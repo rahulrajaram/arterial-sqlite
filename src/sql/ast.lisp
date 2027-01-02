@@ -363,9 +363,12 @@
 (defstruct stmt-show name)
 (defstruct stmt-reset name)
 
-;; SQLite compatibility: EXPLAIN [QUERY PLAN] <statement>.  The inner statement
-;; is a real parsed AST (never a re-split string) and is never executed.
-(defstruct stmt-explain inner query-plan)
+;; SQLite compatibility: EXPLAIN [QUERY PLAN] <statement>.
+;; PostgreSQL compatibility: EXPLAIN (opt [val], ...) <statement>, where
+;; OPTIONS is a list of (NAME . VALUE) pairs (NIL when absent).
+;; The inner statement is a real parsed AST (never a re-split string) and is
+;; never executed unless ANALYZE is requested.
+(defstruct stmt-explain inner query-plan options)
 
 ;; VACUUM [schema] [INTO expr]
 (defstruct stmt-vacuum schema into)
