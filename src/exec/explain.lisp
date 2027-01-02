@@ -672,14 +672,19 @@ access path return zero rows rather than a fabricated plan line."
 
 (defun exec-explain (db stmt params)
   (let ((inner (asql.sql::stmt-explain-inner stmt)))
-    (if (asql.sql::stmt-explain-query-plan stmt)
-        (progn
-          (explain-prepare db inner params)
-          (make-exec-result :columns '("id" "parent" "notused" "detail")
-                            :rows (eqp-rows db inner params)
-                            :command-p nil
-                            :tag "EXPLAIN"))
-        (exec-explain-plain db inner params))))
+    (cond
+      ((and (postgres-dialect-p)
+            (fboundp 'asql.sql::stmt-explain-options)
+            (funcall 'asql.sql::stmt-explain-options stmt))
+       (exec-explain-pg db inner params
+                        (funcall 'asql.sql::stmt-explain-options stmt)))
+      ((asql.sql::stmt-explain-query-plan stmt)
+       (explain-prepare db inner params)
+       (make-exec-result :columns '("id" "parent" "notused" "detail")
+                         :rows (eqp-rows db inner params)
+                         :command-p nil
+                         :tag "EXPLAIN"))
+      (t (exec-explain-plain db inner params)))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; PostgreSQL EXPLAIN (...) options and formatters
@@ -769,8 +774,11 @@ for invalid values/combinations and 42601 for duplicate/unrecognized options."
         (timing :unset)
         (summary :unset)
         (fmt :text)
-        (seen nil))
-    (dolist (entry raw-options)
+        (seen nil)
+        (opts-list (if (or (null raw-options) (eq raw-options :empty))
+                       nil
+                       raw-options)))
+    (dolist (entry opts-list)
       (multiple-value-bind (raw-name raw-val has-val)
           (cond
             ((consp entry)
