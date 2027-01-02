@@ -3343,6 +3343,22 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
   "T when STMT is (:alter-col-set-storage tname col mode)."
   (and (consp stmt) (eq (car stmt) :alter-col-set-storage)))
 
+(defun %create-policy-stmt-p (stmt)
+  "T when STMT is (:create-policy name table permissive-p cmd roles using-expr with-check-expr)."
+  (and (consp stmt) (eq (car stmt) :create-policy)))
+
+(defun %drop-policy-stmt-p (stmt)
+  "T when STMT is (:drop-policy name table if-exists)."
+  (and (consp stmt) (eq (car stmt) :drop-policy)))
+
+(defun %comment-on-stmt-p (stmt)
+  "T when STMT is (:comment-on obj-kind target comment-text)."
+  (and (consp stmt) (eq (car stmt) :comment-on)))
+
+(defun %drop-cast-stmt-p (stmt)
+  "T when STMT is (:drop-cast src-type dst-type if-exists cascade-p)."
+  (and (consp stmt) (eq (car stmt) :drop-cast)))
+
 (defun stmt-schema-mutating-p (stmt)
   (or (%alter-multi-stmt-p stmt)
       (%alter-drop-constraint-stmt-p stmt)
@@ -3353,6 +3369,10 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
       (%alter-col-drop-default-stmt-p stmt)
       (%alter-col-type-stmt-p stmt)
       (%alter-col-set-storage-stmt-p stmt)
+      (%create-policy-stmt-p stmt)
+      (%drop-policy-stmt-p stmt)
+      (%comment-on-stmt-p stmt)
+      (%drop-cast-stmt-p stmt)
       (asql.sql::stmt-create-role-p stmt)
       (asql.sql::stmt-drop-role-p stmt)
       (asql.sql::stmt-grant-p stmt)
@@ -3392,6 +3412,10 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
       (%alter-col-drop-default-stmt-p stmt)
       (%alter-col-type-stmt-p stmt)
       (%alter-col-set-storage-stmt-p stmt)
+      (%create-policy-stmt-p stmt)
+      (%drop-policy-stmt-p stmt)
+      (%comment-on-stmt-p stmt)
+      (%drop-cast-stmt-p stmt)
       (asql.sql::stmt-create-role-p stmt)
       (asql.sql::stmt-drop-role-p stmt)
       (asql.sql::stmt-grant-p stmt)
@@ -3461,6 +3485,16 @@ during tx-replay-into-shared regardless of later shadowing)."
          (%alter-col-type-stmt-p stmt)
          (%alter-col-set-storage-stmt-p stmt))
      (%stmt-target-temp-p db (second stmt)))
+    ((or (%create-policy-stmt-p stmt)
+         (%drop-policy-stmt-p stmt))
+     (and (%drop-schema-proper-list-p (cdr stmt))
+          (stringp (third stmt))
+          (%stmt-target-temp-p db (third stmt))))
+    ((%comment-on-stmt-p stmt)
+     (and (%drop-schema-proper-list-p (cdr stmt))
+          (= (length (cdr stmt)) 3)
+          (stringp (third stmt))
+          (%pg-w55-comment-target-temp-p db (second stmt) (third stmt))))
     ((stmt-declares-temp-p stmt) t)
     ((stmt-insert-p stmt) (%stmt-target-temp-p db (stmt-insert-table stmt)))
     ((stmt-update-p stmt) (%stmt-target-temp-p db (stmt-update-table stmt)))
@@ -4166,6 +4200,11 @@ containing only resolved permanent target names when mixed."
                               (stmt-alter-rename-column-table stmt)
                               (stmt-alter-rename-column-old-name stmt)
                               (stmt-alter-rename-column-new-name stmt))
+                             (%pg-w55-comment-rename-column
+                              db
+                              (stmt-alter-rename-column-table stmt)
+                              (stmt-alter-rename-column-old-name stmt)
+                              (stmt-alter-rename-column-new-name stmt))
                              res)
                         (%invalidate-index-flags-cache)))
                      ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
@@ -4250,6 +4289,10 @@ containing only resolved permanent target names when mixed."
                      ((asql.sql::stmt-create-rule-p stmt) (exec-create-rule db stmt))
                      ((asql.sql::stmt-drop-rule-p stmt) (exec-drop-rule db stmt))
                      ((asql.sql::stmt-create-cast-p stmt) (exec-create-cast db stmt))
+                     ((%create-policy-stmt-p stmt) (exec-create-policy db stmt))
+                     ((%drop-policy-stmt-p stmt) (exec-drop-policy db stmt))
+                     ((%comment-on-stmt-p stmt) (exec-comment-on db stmt))
+                     ((%drop-cast-stmt-p stmt) (exec-drop-cast db stmt))
                      ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
                      ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
                      (t (error 'sql-unsupported-error
@@ -5478,6 +5521,15 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
   (context :explicit :type symbol)
   (inout-p nil))
 
+(defstruct pg-policy-def
+  (name "" :type string)
+  (table "" :type string)
+  (permissive-p t)
+  (cmd :all :type symbol)
+  (roles nil)
+  (using-expr nil)
+  (with-check-expr nil))
+
 (defvar *db-pg-acls* (%make-weak-db-table)
   "Weak map ASQL-DB -> hash-table((obj-kind . canon-obj-key) -> list of PG-ACL-ENTRY).")
 
@@ -5489,6 +5541,12 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
 
 (defvar *db-pg-casts* (%make-weak-db-table)
   "Weak map ASQL-DB -> hash-table((norm-src . norm-dst) -> PG-CAST-DEF).")
+
+(defvar *db-pg-policies* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(canon-table-key -> list of PG-POLICY-DEF).")
+
+(defvar *db-pg-comments* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table((obj-kind . canon-target) -> comment-text).")
 
 (defun %copy-acl-ht (ht)
   (when (and ht (> (hash-table-count ht) 0))
@@ -5533,6 +5591,64 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
                ht)
       copy)))
 
+(defun %pg-w55-deep-copy-value (val &optional seen)
+  "Deep-copy lists, strings, and simple vectors in VAL so callers and snapshots
+cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
+  (cond
+    ((stringp val) (copy-seq val))
+    ((consp val)
+     (let ((hit (and seen (assoc val seen :test #'eq))))
+       (if hit
+           (cdr hit)
+           (let* ((cell (cons nil nil))
+                  (next-seen (cons (cons val cell) seen)))
+             (setf (car cell) (%pg-w55-deep-copy-value (car val) next-seen)
+                   (cdr cell) (%pg-w55-deep-copy-value (cdr val) next-seen))
+             cell))))
+    ((vectorp val)
+     (let ((hit (and seen (assoc val seen :test #'eq))))
+       (if hit
+           (cdr hit)
+           (let* ((len (length val))
+                  (copy (make-array len))
+                  (next-seen (cons (cons val copy) seen)))
+             (dotimes (i len copy)
+               (setf (aref copy i) (%pg-w55-deep-copy-value (aref val i) next-seen)))))))
+    (t val)))
+
+(defun %copy-policy-def (def)
+  (let ((c (copy-pg-policy-def def)))
+    (setf (pg-policy-def-name c) (copy-seq (pg-policy-def-name def))
+          (pg-policy-def-table c) (copy-seq (pg-policy-def-table def))
+          (pg-policy-def-roles c)
+          (mapcar (lambda (r) (if (stringp r) (copy-seq r) r))
+                  (pg-policy-def-roles def))
+          (pg-policy-def-using-expr c)
+          (%pg-w55-deep-copy-value (pg-policy-def-using-expr def))
+          (pg-policy-def-with-check-expr c)
+          (%pg-w55-deep-copy-value (pg-policy-def-with-check-expr def)))
+    c))
+
+(defun %copy-policies-ht (ht)
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (k v)
+                 (setf (gethash (if (stringp k) (copy-seq k) k) copy)
+                       (mapcar #'%copy-policy-def v)))
+               ht)
+      copy)))
+
+(defun %copy-comments-ht (ht)
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (k v)
+                 (setf (gethash (cons (car k)
+                                      (if (stringp (cdr k)) (copy-seq (cdr k)) (cdr k)))
+                                copy)
+                       (if (stringp v) (copy-seq v) v)))
+               ht)
+      copy)))
+
 (defstruct pg-ddl-side-tx-state
   (nnd-snap nil)
   (storage-snap nil)
@@ -5540,10 +5656,12 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
   (agg-snap nil)
   (rule-snap nil)
   (cast-snap nil)
+  (policy-snap nil)
+  (comment-snap nil)
   (savepoints nil))
 
 (defvar *db-pg-ddl-side-tx-state* (%make-weak-db-table)
-  "Weak map DB -> PG-DDL-SIDE-TX-STATE snapshotting NND, column storage, ACL, aggregate, rule, and cast catalogs.")
+  "Weak map DB -> PG-DDL-SIDE-TX-STATE snapshotting NND, column storage, ACL, aggregate, rule, cast, policy, and comment catalogs.")
 
 (defun %copy-list-map-ht (ht)
   "Return a fresh shallow copy of HT (copying each list value), or NIL when HT is NIL/empty."
@@ -5572,7 +5690,7 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
         (setf (gethash db *db-col-storage*) (%copy-list-map-ht snap))
         (remhash db *db-col-storage*))))
 
-(defun %restore-pg-ddl-side-maps-locked (db nnd-s st-s acl-s agg-s rule-s cast-s)
+(defun %restore-pg-ddl-side-maps-locked (db nnd-s st-s acl-s agg-s rule-s cast-s policy-s comment-s)
   (if nnd-s
       (setf (gethash db *db-unique-nnd*) (%copy-list-map-ht nnd-s))
       (remhash db *db-unique-nnd*))
@@ -5590,7 +5708,13 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
       (remhash db *db-pg-rules*))
   (if cast-s
       (setf (gethash db *db-pg-casts*) (%copy-casts-ht cast-s))
-      (remhash db *db-pg-casts*)))
+      (remhash db *db-pg-casts*))
+  (if policy-s
+      (setf (gethash db *db-pg-policies*) (%copy-policies-ht policy-s))
+      (remhash db *db-pg-policies*))
+  (if comment-s
+      (setf (gethash db *db-pg-comments*) (%copy-comments-ht comment-s))
+      (remhash db *db-pg-comments*)))
 
 (defun %pg-ddl-side-tx-begin (db)
   (when db
@@ -5602,7 +5726,9 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
              :acl-snap (%copy-acl-ht (gethash db *db-pg-acls*))
              :agg-snap (%copy-aggregates-ht (gethash db *db-pg-aggregates*))
              :rule-snap (%copy-rules-ht (gethash db *db-pg-rules*))
-             :cast-snap (%copy-casts-ht (gethash db *db-pg-casts*)))))))
+             :cast-snap (%copy-casts-ht (gethash db *db-pg-casts*))
+             :policy-snap (%copy-policies-ht (gethash db *db-pg-policies*))
+             :comment-snap (%copy-comments-ht (gethash db *db-pg-comments*)))))))
 
 (defun %pg-ddl-side-tx-commit (db)
   (when db
@@ -5621,7 +5747,9 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
            (pg-ddl-side-tx-state-acl-snap st)
            (pg-ddl-side-tx-state-agg-snap st)
            (pg-ddl-side-tx-state-rule-snap st)
-           (pg-ddl-side-tx-state-cast-snap st)))
+           (pg-ddl-side-tx-state-cast-snap st)
+           (pg-ddl-side-tx-state-policy-snap st)
+           (pg-ddl-side-tx-state-comment-snap st)))
         (remhash db *db-pg-ddl-side-tx-state*)))))
 
 (defun %pg-ddl-side-tx-savepoint (db name)
@@ -5633,6 +5761,8 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
              (agg-s (%copy-aggregates-ht (gethash db *db-pg-aggregates*)))
              (rule-s (%copy-rules-ht (gethash db *db-pg-rules*)))
              (cast-s (%copy-casts-ht (gethash db *db-pg-casts*)))
+             (policy-s (%copy-policies-ht (gethash db *db-pg-policies*)))
+             (comment-s (%copy-comments-ht (gethash db *db-pg-comments*)))
              (st (or (gethash db *db-pg-ddl-side-tx-state*)
                      (setf (gethash db *db-pg-ddl-side-tx-state*)
                            (make-pg-ddl-side-tx-state :nnd-snap nnd-s
@@ -5640,8 +5770,10 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
                                                       :acl-snap acl-s
                                                       :agg-snap agg-s
                                                       :rule-snap rule-s
-                                                      :cast-snap cast-s)))))
-        (push (cons name (list nnd-s st-s acl-s agg-s rule-s cast-s))
+                                                      :cast-snap cast-s
+                                                      :policy-snap policy-s
+                                                      :comment-snap comment-s)))))
+        (push (cons name (list nnd-s st-s acl-s agg-s rule-s cast-s policy-s comment-s))
               (pg-ddl-side-tx-state-savepoints st))))))
 
 (defun %pg-ddl-side-tx-release (db name)
@@ -6094,7 +6226,8 @@ suppresses rows colliding on covered NND constraints instead of raising 23505."
                             (remove old-col entries :key #'car :test #'string=)))))))))))
 
 (defun %ddl-side-rename-table (db old-tkey new-tkey)
-  "Move side-table entries (*DB-COL-STORAGE*, *DB-UNIQUE-NND*) from OLD-TKEY to NEW-TKEY."
+  "Move side-table entries (*DB-COL-STORAGE*, *DB-UNIQUE-NND*, *DB-PG-POLICIES*,
+and :table/:column/:policy entries in *DB-PG-COMMENTS*) from OLD-TKEY to NEW-TKEY."
   (when (and db old-tkey new-tkey (not (string= old-tkey new-tkey)))
     (with-type-catalog-lock
       (dolist (side (list *db-col-storage* *db-unique-nnd*))
@@ -6103,7 +6236,65 @@ suppresses rows colliding on covered NND constraints instead of raising 23505."
             (multiple-value-bind (val found) (gethash old-tkey ht)
               (when found
                 (remhash old-tkey ht)
-                (setf (gethash new-tkey ht) val)))))))))
+                (setf (gethash new-tkey ht) val))))))
+      (let ((old-canon (%pg-w54-norm-ident-key old-tkey))
+            (new-canon (%pg-w54-norm-ident-key new-tkey)))
+        (when (and old-canon new-canon (not (string= old-canon new-canon)))
+          (let ((pol-ht (%copy-policies-ht (gethash db *db-pg-policies*))))
+            (when pol-ht
+              (multiple-value-bind (val found) (gethash old-canon pol-ht)
+                (when found
+                  (remhash old-canon pol-ht)
+                  (setf (gethash new-canon pol-ht)
+                        (mapcar (lambda (p)
+                                  (let ((c (%copy-policy-def p)))
+                                    (setf (pg-policy-def-table c) (copy-seq new-canon))
+                                    c))
+                                val))
+                  (setf (gethash db *db-pg-policies*) pol-ht)))))
+          (let ((cmt-ht (%copy-comments-ht (gethash db *db-pg-comments*))))
+            (when cmt-ht
+              (let ((changed nil)
+                    (prefix (concatenate 'string old-canon "."))
+                    (on-suffix (concatenate 'string " ON " old-canon))
+                    (moves nil))
+                (let ((old-tk (cons :table old-canon)))
+                  (multiple-value-bind (v f) (gethash old-tk cmt-ht)
+                    (when f
+                      (push (list old-tk (cons :table new-canon) v) moves)
+                      (setq changed t))))
+                (maphash (lambda (k v)
+                           (cond
+                             ((and (eq (car k) :column)
+                                   (stringp (cdr k))
+                                   (> (length (cdr k)) (length prefix))
+                                   (string= (cdr k) prefix :end1 (length prefix))
+                                   (not (position #\. (cdr k) :start (length prefix))))
+                              (let ((col (subseq (cdr k) (length prefix))))
+                                (push (list k
+                                            (cons :column (concatenate 'string new-canon "." col))
+                                            v)
+                                      moves)
+                                (setq changed t)))
+                             ((and (eq (car k) :policy)
+                                   (stringp (cdr k))
+                                   (> (length (cdr k)) (length on-suffix))
+                                   (let ((start (- (length (cdr k)) (length on-suffix))))
+                                     (string= (cdr k) on-suffix :start1 start)))
+                              (let* ((start (- (length (cdr k)) (length on-suffix)))
+                                     (pname (subseq (cdr k) 0 start)))
+                                (push (list k
+                                            (cons :policy (concatenate 'string pname " ON " new-canon))
+                                            v)
+                                      moves)
+                                (setq changed t)))))
+                         cmt-ht)
+                (when changed
+                  (dolist (m moves)
+                    (remhash (first m) cmt-ht))
+                  (dolist (m moves)
+                    (setf (gethash (second m) cmt-ht) (third m)))
+                  (setf (gethash db *db-pg-comments*) cmt-ht))))))))))
 
 (defun exec-alter-column-set-storage (db tname cname mode)
   "ALTER TABLE tname ALTER [COLUMN] cname SET STORAGE mode.
@@ -6673,11 +6864,14 @@ unprivileged callers with 42501."
                       :message (format nil "permission denied to drop role \"~A\"" rname)))
               (t
                (pushnew rname to-drop :test #'string=)))))
-        ;; Phase 2: delete validated roles and prune stale memberships and ACLs.
+        ;; Reject dropping any role referenced by an active policy (PG 2BP01).
+        (%pg-w55-check-role-policy-deps-locked db to-drop)
+        ;; Phase 2: delete validated roles and prune stale memberships, ACLs, and role comments.
         (dolist (rname to-drop)
           (remhash rname ht))
         (%role-prune-memberships-locked ht to-drop)
-        (%pg-w54-prune-role-acls-locked db to-drop)))
+        (%pg-w54-prune-role-acls-locked db to-drop)
+        (%pg-w55-prune-role-comments-locked db to-drop)))
     (make-exec-result :command-p t :tag "DROP ROLE")))
 
 (defun exec-set-role (db stmt)
@@ -6804,8 +6998,122 @@ and map temp. -> pg_temp.  Returns canonical lowercase string or NIL."
         (setf (gethash db *db-pg-rules*) (%copy-rules-ht snap))
         (remhash db *db-pg-rules*))))
 
+(defun %pg-w55-snapshot-policies (db)
+  (with-type-catalog-lock
+    (%copy-policies-ht (gethash db *db-pg-policies*))))
+
+(defun %pg-w55-restore-policies (db snap)
+  (with-type-catalog-lock
+    (if snap
+        (setf (gethash db *db-pg-policies*) (%copy-policies-ht snap))
+        (remhash db *db-pg-policies*))))
+
+(defun %pg-w55-snapshot-comments (db)
+  (with-type-catalog-lock
+    (%copy-comments-ht (gethash db *db-pg-comments*))))
+
+(defun %pg-w55-restore-comments (db snap)
+  (with-type-catalog-lock
+    (if snap
+        (setf (gethash db *db-pg-comments*) (%copy-comments-ht snap))
+        (remhash db *db-pg-comments*))))
+
+(defun %pg-w55-rel-comment-key-p (k obj-kind canon prefix)
+  (let ((ok (car k))
+        (nm (cdr k)))
+    (or (and (eq ok obj-kind) (stringp nm) (string= nm canon))
+        (and (member obj-kind '(:table :view) :test #'eq)
+             (eq ok :column)
+             (stringp nm)
+             (> (length nm) (length prefix))
+             (string= nm prefix :end1 (length prefix))
+             (not (position #\. nm :start (length prefix))))
+        (and (eq obj-kind :table)
+             (eq ok :policy)
+             (stringp nm)
+             (let ((on-suffix (concatenate 'string " ON " canon)))
+               (and (> (length nm) (length on-suffix))
+                    (string= nm on-suffix
+                             :start1 (- (length nm) (length on-suffix)))))))))
+
+(defun %pg-w55-check-role-policy-deps-locked (db to-drop)
+  "Signal 2BP01 if any role in TO-DROP is referenced by an active policy on DB.
+Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (when (and db to-drop)
+    (let ((pol-ht (gethash db *db-pg-policies*)))
+      (when pol-ht
+        (maphash (lambda (tkey entries)
+                   (declare (ignore tkey))
+                   (dolist (p entries)
+                     (dolist (r (pg-policy-def-roles p))
+                       (when (member r to-drop :test #'string=)
+                         (error 'sql-runtime-error :code "2BP01"
+                                :message (format nil "role \"~A\" cannot be dropped because some objects depend on it"
+                                                 r))))))
+                 pol-ht)))))
+
+(defun %pg-w55-prune-role-comments-locked (db dropped-roles)
+  "Remove :role comments for any role in DROPPED-ROLES (copy-on-write).
+Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (when (and db dropped-roles)
+    (let ((cur (gethash db *db-pg-comments*)))
+      (when cur
+        (let ((dead nil))
+          (maphash (lambda (k v)
+                     (declare (ignore v))
+                     (when (and (eq (car k) :role)
+                                (stringp (cdr k))
+                                (member (cdr k) dropped-roles :test #'string=))
+                       (push k dead)))
+                   cur)
+          (when dead
+            (let ((ht (%copy-comments-ht cur)))
+              (dolist (k dead) (remhash k ht))
+              (if (> (hash-table-count ht) 0)
+                  (setf (gethash db *db-pg-comments*) ht)
+                  (remhash db *db-pg-comments*)))))))))
+
+(defun %pg-w55-comment-drop-column (db tbl cname)
+  "Remove CNAME's :column comment from TBL on DB (copy-on-write)."
+  (when (and db tbl (stringp cname) (> (length (pg-trim-ws cname)) 0))
+    (let ((tcanon (%pg-w54-norm-ident-key (%table-constraint-key db tbl))))
+      (when tcanon
+        (let ((ckey (cons :column
+                          (concatenate 'string tcanon "."
+                                       (string-downcase (pg-trim-ws cname))))))
+          (with-type-catalog-lock
+            (let ((cur (gethash db *db-pg-comments*)))
+              (when (and cur (nth-value 1 (gethash ckey cur)))
+                (let ((ht (%copy-comments-ht cur)))
+                  (remhash ckey ht)
+                  (if (> (hash-table-count ht) 0)
+                      (setf (gethash db *db-pg-comments*) ht)
+                      (remhash db *db-pg-comments*)))))))))))
+
+(defun %pg-w55-comment-rename-column (db tname old-col new-col)
+  "Move OLD-COL -> NEW-COL :column comment for TNAME on DB (copy-on-write)."
+  (let ((tbl (and db tname (find-table-for-query db tname))))
+    (when (and tbl
+               (stringp old-col) (> (length (pg-trim-ws old-col)) 0)
+               (stringp new-col) (> (length (pg-trim-ws new-col)) 0))
+      (let* ((tcanon (%pg-w54-norm-ident-key (%table-constraint-key db tbl)))
+             (old-lc (string-downcase (pg-trim-ws old-col)))
+             (new-lc (string-downcase (pg-trim-ws new-col))))
+        (when (and tcanon (not (string= old-lc new-lc)))
+          (let ((old-key (cons :column (concatenate 'string tcanon "." old-lc)))
+                (new-key (cons :column (concatenate 'string tcanon "." new-lc))))
+            (with-type-catalog-lock
+              (let ((cur (gethash db *db-pg-comments*)))
+                (when cur
+                  (multiple-value-bind (v f) (gethash old-key cur)
+                    (when f
+                      (let ((ht (%copy-comments-ht cur)))
+                        (remhash old-key ht)
+                        (setf (gethash new-key ht) (if (stringp v) (copy-seq v) v))
+                        (setf (gethash db *db-pg-comments*) ht)))))))))))))
+
 (defun %pg-w54-drop-rel-meta (db obj-kind raw-key)
-  "Remove ACL and rule metadata for OBJ-KIND/RAW-KEY from DB.
+  "Remove ACL, rule, policy, and comment metadata for OBJ-KIND/RAW-KEY from DB.
 Returns a list of undo closures suitable for PUSH onto UNDO-OPS."
   (let ((canon (%pg-w54-norm-ident-key raw-key))
         (undos nil))
@@ -6842,6 +7150,58 @@ Returns a list of undo closures suitable for PUSH onto UNDO-OPS."
                                   (setf (gethash db *db-pg-rules*)
                                         (make-hash-table :test 'equal)))))
                       (setf (gethash canon ht) (mapcar #'%copy-rule-def rv)))))
+                undos)))
+      (when (eq obj-kind :table)
+        (multiple-value-bind (pv pf)
+            (with-type-catalog-lock
+              (let ((ht (%copy-policies-ht (gethash db *db-pg-policies*))))
+                (if ht
+                    (multiple-value-bind (v f) (gethash canon ht)
+                      (when f
+                        (remhash canon ht)
+                        (if (> (hash-table-count ht) 0)
+                            (setf (gethash db *db-pg-policies*) ht)
+                            (remhash db *db-pg-policies*)))
+                      (values (when f (mapcar #'%copy-policy-def v)) f))
+                    (values nil nil))))
+          (when pf
+            (push (lambda ()
+                    (with-type-catalog-lock
+                      (let ((ht (or (%copy-policies-ht (gethash db *db-pg-policies*))
+                                    (make-hash-table :test 'equal))))
+                        (setf (gethash canon ht) (mapcar #'%copy-policy-def pv))
+                        (setf (gethash db *db-pg-policies*) ht))))
+                  undos))))
+      (let ((prefix (concatenate 'string canon "."))
+            (removed-comments nil))
+        (with-type-catalog-lock
+          (let ((ht (%copy-comments-ht (gethash db *db-pg-comments*))))
+            (when ht
+              (maphash (lambda (k v)
+                         (when (%pg-w55-rel-comment-key-p k obj-kind canon prefix)
+                           (push (cons k v) removed-comments)))
+                       ht)
+              (when removed-comments
+                (dolist (pair removed-comments)
+                  (remhash (car pair) ht))
+                (if (> (hash-table-count ht) 0)
+                    (setf (gethash db *db-pg-comments*) ht)
+                    (remhash db *db-pg-comments*))))))
+        (when removed-comments
+          (push (lambda ()
+                  (with-type-catalog-lock
+                    (let ((ht (or (%copy-comments-ht (gethash db *db-pg-comments*))
+                                  (make-hash-table :test 'equal))))
+                      (dolist (pair removed-comments)
+                        (setf (gethash (cons (caar pair)
+                                             (if (stringp (cdar pair))
+                                                 (copy-seq (cdar pair))
+                                                 (cdar pair)))
+                                       ht)
+                              (if (stringp (cdr pair))
+                                  (copy-seq (cdr pair))
+                                  (cdr pair))))
+                      (setf (gethash db *db-pg-comments*) ht))))
                 undos))))
     undos))
 
@@ -6882,7 +7242,7 @@ keys for dropped roles).  Caller holds *DB-TYPE-CATALOG-LOCK*."
         schemas))
 
 (defun %pg-w54-prune-schema-meta (db schemas)
-  "Remove ACL and rule metadata belonging to any schema in SCHEMAS."
+  "Remove ACL, rule, policy, and comment metadata belonging to any schema in SCHEMAS."
   (when (and db schemas)
     (with-type-catalog-lock
       (let ((acl-ht (gethash db *db-pg-acls*)))
@@ -6909,7 +7269,51 @@ keys for dropped roles).  Caller holds *DB-TYPE-CATALOG-LOCK*."
                        (when (%pg-w54-key-in-any-schema-p k schemas)
                          (push k dead)))
                      rule-ht)
-            (dolist (k dead) (remhash k rule-ht))))))))
+            (dolist (k dead) (remhash k rule-ht)))))
+      (let ((pol-ht (%copy-policies-ht (gethash db *db-pg-policies*))))
+        (when pol-ht
+          (let ((dead nil))
+            (maphash (lambda (k v)
+                       (declare (ignore v))
+                       (when (%pg-w54-key-in-any-schema-p k schemas)
+                         (push k dead)))
+                     pol-ht)
+            (when dead
+              (dolist (k dead) (remhash k pol-ht))
+              (if (> (hash-table-count pol-ht) 0)
+                  (setf (gethash db *db-pg-policies*) pol-ht)
+                  (remhash db *db-pg-policies*))))))
+      (let ((cmt-ht (%copy-comments-ht (gethash db *db-pg-comments*))))
+        (when cmt-ht
+          (let ((dead nil))
+            (maphash (lambda (k v)
+                       (declare (ignore v))
+                       (let ((ok (car k))
+                             (nm (cdr k)))
+                         (when (stringp nm)
+                           (cond
+                             ((and (eq ok :schema) (member nm schemas :test #'string=))
+                              (push k dead))
+                             ((and (member ok '(:table :view :sequence :function :procedure :routine :type :domain :index)
+                                           :test #'eq)
+                                   (%pg-w54-key-in-any-schema-p nm schemas))
+                              (push k dead))
+                             ((and (eq ok :column)
+                                   (let ((dot (position #\. nm :from-end t)))
+                                     (and dot (%pg-w54-key-in-any-schema-p (subseq nm 0 dot) schemas))))
+                              (push k dead))
+                             ((and (eq ok :policy)
+                                   (let ((pos (search " ON " nm :from-end t)))
+                                     (and pos
+                                          (< (+ pos 4) (length nm))
+                                          (%pg-w54-key-in-any-schema-p (subseq nm (+ pos 4)) schemas))))
+                              (push k dead))))))
+                     cmt-ht)
+            (when dead
+              (dolist (k dead) (remhash k cmt-ht))
+              (if (> (hash-table-count cmt-ht) 0)
+                  (setf (gethash db *db-pg-comments*) cmt-ht)
+                  (remhash db *db-pg-comments*)))))))))
 
 (defparameter *pg-w54-valid-obj-kinds*
   '(:table :view :sequence :schema :database
@@ -7691,6 +8095,460 @@ and invalid context or conflicting WITH FUNCTION / WITH INOUT (42601)."
         (let* ((ht (gethash db *db-pg-casts*))
                (def (and ht (gethash (cons src dst) ht))))
           (when def (copy-pg-cast-def def)))))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Wave 55 S268: CREATE/DROP POLICY, COMMENT ON, DROP CAST
+;;;; ---------------------------------------------------------------------------
+
+(defun %pg-w55-norm-policy-roles (raw-roles)
+  (cond
+    ((null raw-roles) (list "PUBLIC"))
+    ((not (%drop-schema-proper-list-p raw-roles))
+     (error 'sql-runtime-error :code "42601"
+            :message "CREATE POLICY roles must be a list of role names"))
+    (t
+     (let ((out nil))
+       (dolist (r raw-roles (nreverse out))
+         (unless (and (stringp r) (> (length (pg-trim-ws r)) 0))
+           (error 'sql-runtime-error :code "42601"
+                  :message "CREATE POLICY role name must be a non-empty string"))
+         (push (copy-seq (pg-trim-ws r)) out))))))
+
+(defun exec-create-policy (db stmt)
+  "Execute (:create-policy name table permissive-p cmd roles using-expr with-check-expr).
+Requires target table exists (42P01; 42809 for view), validates all non-PUBLIC
+roles exist (42704, resolving current_user/current_role/session_user), and
+rejects duplicate policy name on the same table (42710)."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE POLICY is only supported in PostgreSQL dialect"))
+  (unless (and (%drop-schema-proper-list-p (cdr stmt))
+               (= (length (cdr stmt)) 7))
+    (error 'sql-runtime-error :code "42601"
+           :message (format nil "malformed CREATE POLICY statement: ~S" stmt)))
+  (destructuring-bind (raw-name raw-table permissive-p raw-cmd raw-roles using-expr with-check-expr)
+      (cdr stmt)
+    (let ((norm-name (and (stringp raw-name)
+                          (> (length (pg-trim-ws raw-name)) 0)
+                          (string-downcase (pg-trim-ws raw-name)))))
+      (unless norm-name
+        (error 'sql-runtime-error :code "42601"
+               :message "CREATE POLICY requires a non-empty policy name"))
+      (unless (and (stringp raw-table) (> (length (pg-trim-ws raw-table)) 0))
+        (error 'sql-runtime-error :code "42601"
+               :message "CREATE POLICY requires a non-empty table name"))
+      (let ((cmd (if raw-cmd
+                     (%pg-w54-norm-kw raw-cmd
+                                      '(:all :select :insert :update :delete)
+                                      "CREATE POLICY command must be ALL, SELECT, INSERT, UPDATE, or DELETE")
+                     :all))
+            (roles (%pg-w55-norm-policy-roles raw-roles)))
+        (multiple-value-bind (kind obj tkey) (%pg-w54-resolve-rel db raw-table)
+          (declare (ignore obj))
+          (unless kind
+            (error 'sql-runtime-error :code "42P01"
+                   :message (format nil "relation \"~A\" does not exist" raw-table)))
+          (unless (eq kind :table)
+            (error 'sql-runtime-error :code "42809"
+                   :message (format nil "\"~A\" is not a table" raw-table)))
+          (with-type-catalog-lock
+            (let* ((role-ht (%pg-roles-ensure-ht-locked db))
+                   (sess (%pg-role-session-ensure-locked db))
+                   (resolved-roles (%pg-w54-resolve-grantees-locked role-ht sess roles))
+                   (cur (gethash db *db-pg-policies*))
+                   (cur-entries (and cur (gethash tkey cur)))
+                   (existing (find norm-name cur-entries :key #'pg-policy-def-name :test #'string=)))
+              (when existing
+                (error 'sql-runtime-error :code "42710"
+                       :message (format nil "policy \"~A\" for table \"~A\" already exists"
+                                        norm-name raw-table)))
+              (let ((ht (or (%copy-policies-ht cur)
+                            (make-hash-table :test 'equal)))
+                    (def (make-pg-policy-def
+                          :name (copy-seq norm-name)
+                          :table (copy-seq tkey)
+                          :permissive-p (not (null permissive-p))
+                          :cmd cmd
+                          :roles (mapcar #'copy-seq resolved-roles)
+                          :using-expr (%pg-w55-deep-copy-value using-expr)
+                          :with-check-expr (%pg-w55-deep-copy-value with-check-expr))))
+                (setf (gethash tkey ht) (append (gethash tkey ht) (list def))
+                      (gethash db *db-pg-policies*) ht))))))
+      (make-exec-result :command-p t :tag "CREATE POLICY"))))
+
+(defun exec-drop-policy (db stmt)
+  "Execute (:drop-policy name table if-exists).
+Requires target table exists (42P01; 42809 for view), rejects missing policy
+without IF EXISTS (42704), and cleans up any :policy comment for the dropped policy."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DROP POLICY is only supported in PostgreSQL dialect"))
+  (unless (and (%drop-schema-proper-list-p (cdr stmt))
+               (<= 2 (length (cdr stmt)) 3))
+    (error 'sql-runtime-error :code "42601"
+           :message (format nil "malformed DROP POLICY statement: ~S" stmt)))
+  (destructuring-bind (raw-name raw-table &optional if-exists) (cdr stmt)
+    (let ((norm-name (and (stringp raw-name)
+                          (> (length (pg-trim-ws raw-name)) 0)
+                          (string-downcase (pg-trim-ws raw-name)))))
+      (unless norm-name
+        (error 'sql-runtime-error :code "42601"
+               :message "DROP POLICY requires a non-empty policy name"))
+      (unless (and (stringp raw-table) (> (length (pg-trim-ws raw-table)) 0))
+        (error 'sql-runtime-error :code "42601"
+               :message "DROP POLICY requires a non-empty table name"))
+      (multiple-value-bind (kind obj tkey) (%pg-w54-resolve-rel db raw-table)
+        (declare (ignore obj))
+        (unless kind
+          (error 'sql-runtime-error :code "42P01"
+                 :message (format nil "relation \"~A\" does not exist" raw-table)))
+        (unless (eq kind :table)
+          (error 'sql-runtime-error :code "42809"
+                 :message (format nil "\"~A\" is not a table" raw-table)))
+        (let ((pol-cmt-key (cons :policy (concatenate 'string norm-name " ON " tkey))))
+          (with-type-catalog-lock
+            (let* ((cur (gethash db *db-pg-policies*))
+                   (entries (and cur (gethash tkey cur)))
+                   (existing (find norm-name entries :key #'pg-policy-def-name :test #'string=)))
+              (cond
+                ((null existing)
+                 (unless if-exists
+                   (error 'sql-runtime-error :code "42704"
+                          :message (format nil "policy \"~A\" for table \"~A\" does not exist"
+                                           norm-name raw-table))))
+                (t
+                 (let* ((ht (%copy-policies-ht cur))
+                        (kept (remove norm-name (gethash tkey ht)
+                                      :key #'pg-policy-def-name :test #'string= :count 1)))
+                   (if kept
+                       (setf (gethash tkey ht) kept)
+                       (remhash tkey ht))
+                   (if (> (hash-table-count ht) 0)
+                       (setf (gethash db *db-pg-policies*) ht)
+                       (remhash db *db-pg-policies*)))
+                 (let ((cmt-cur (gethash db *db-pg-comments*)))
+                   (when (and cmt-cur (nth-value 1 (gethash pol-cmt-key cmt-cur)))
+                     (let ((cmt-ht (%copy-comments-ht cmt-cur)))
+                       (remhash pol-cmt-key cmt-ht)
+                       (if (> (hash-table-count cmt-ht) 0)
+                           (setf (gethash db *db-pg-comments*) cmt-ht)
+                           (remhash db *db-pg-comments*)))))))))))
+      (make-exec-result :command-p t :tag "DROP POLICY"))))
+
+(defun pg-lookup-policies (db table &optional name)
+  "Return a fresh list of copied PG-POLICY-DEF structs for TABLE on DB,
+optionally filtered by policy NAME (case-insensitive)."
+  (when (and db (stringp table) (> (length (pg-trim-ws table)) 0))
+    (let ((norm-name (when name
+                       (and (stringp name)
+                            (> (length (pg-trim-ws name)) 0)
+                            (string-downcase (pg-trim-ws name)))))
+          (tkey (multiple-value-bind (kind obj ck) (%pg-w54-resolve-rel db table)
+                  (declare (ignore kind obj))
+                  (or ck (%pg-w54-norm-ident-key table)))))
+      (with-type-catalog-lock
+        (let* ((ht (gethash db *db-pg-policies*))
+               (entries (and ht (gethash tkey ht))))
+          (when entries
+            (let ((matched (if norm-name
+                               (remove-if-not (lambda (p) (string= (pg-policy-def-name p) norm-name))
+                                              entries)
+                               entries)))
+              (mapcar #'%copy-policy-def matched))))))))
+
+(defun %pg-w55-norm-comment-obj-kind (raw &optional error-p)
+  (let ((s (cond
+             ((keywordp raw) (string-downcase (symbol-name raw)))
+             ((symbolp raw) (when raw (string-downcase (symbol-name raw))))
+             ((stringp raw) (string-downcase (pg-trim-ws raw)))
+             (t nil))))
+    (cond
+      ((and s (> (length s) 0))
+       (let ((norm (substitute #\- #\Space (substitute #\- #\Tab s))))
+         (intern (string-upcase norm) :keyword)))
+      (error-p
+       (error 'sql-runtime-error :code "42601"
+              :message (format nil "invalid COMMENT ON object kind: ~S" raw)))
+      (t nil))))
+
+(defun %pg-w55-split-ws-kw (str kw)
+  "Split STR at the last whitespace-delimited occurrence of KW (case-insensitive).
+Returns (values BEFORE AFTER) or NIL."
+  (let* ((len (length str))
+         (klen (length kw)))
+    (flet ((ws-p (ch) (or (char= ch #\Space) (char= ch #\Tab)
+                          (char= ch #\Newline) (char= ch #\Return))))
+      (loop for i from (- len klen 1) downto 1
+            when (and (ws-p (char str (1- i)))
+                      (ws-p (char str (+ i klen)))
+                      (string-equal str kw :start1 i :end1 (+ i klen)))
+              do (return-from %pg-w55-split-ws-kw
+                   (values (pg-trim-ws (subseq str 0 (1- i)))
+                           (pg-trim-ws (subseq str (+ i klen 1))))))))
+  nil)
+
+(defun %pg-w55-norm-cast-comment-key (raw-target)
+  (let ((s (pg-trim-ws raw-target)))
+    (when (and (>= (length s) 2)
+               (char= (char s 0) #\()
+               (char= (char s (1- (length s))) #\)))
+      (setq s (pg-trim-ws (subseq s 1 (1- (length s))))))
+    (multiple-value-bind (lhs rhs) (%pg-w55-split-ws-kw s "AS")
+      (if (and lhs rhs (> (length lhs) 0) (> (length rhs) 0))
+          (concatenate 'string
+                       (%pg-normalize-func-type lhs)
+                       " AS "
+                       (%pg-normalize-func-type rhs))
+          (string-downcase (pg-trim-ws raw-target))))))
+
+(defun %pg-w55-norm-policy-comment-key (db raw-target &optional error-p)
+  (multiple-value-bind (pname tname) (%pg-w55-split-ws-kw (pg-trim-ws raw-target) "ON")
+    (cond
+      ((and pname tname (> (length pname) 0) (> (length tname) 0))
+       (multiple-value-bind (kind obj tcanon) (%pg-w54-resolve-rel db tname)
+         (declare (ignore obj))
+         (cond
+           ((eq kind :table)
+            (concatenate 'string (string-downcase pname) " ON " tcanon))
+           (error-p
+            (if kind
+                (error 'sql-runtime-error :code "42809"
+                       :message (format nil "\"~A\" is not a table" tname))
+                (error 'sql-runtime-error :code "42P01"
+                       :message (format nil "relation \"~A\" does not exist" tname))))
+           (t
+            (concatenate 'string (string-downcase pname) " ON "
+                         (or tcanon (%pg-w54-norm-ident-key tname)))))))
+      (t
+       (or (%pg-w54-norm-ident-key raw-target)
+           (string-downcase (pg-trim-ws raw-target)))))))
+
+(defun %pg-w55-comment-target-temp-p (db raw-kind target)
+  (let ((kind (%pg-w55-norm-comment-obj-kind raw-kind nil)))
+    (cond
+      ((member kind '(:table :view) :test #'eq)
+       (multiple-value-bind (rk obj ck) (%pg-w54-resolve-rel db target)
+         (declare (ignore obj))
+         (and rk ck
+              (>= (length ck) 8)
+              (string= ck "pg_temp." :end1 8))))
+      ((eq kind :column)
+       (let ((dot (position #\. (pg-trim-ws target) :from-end t)))
+         (when (and dot (> dot 0))
+           (let ((tbl-part (subseq (pg-trim-ws target) 0 dot)))
+             (multiple-value-bind (rk obj ck) (%pg-w54-resolve-rel db tbl-part)
+               (declare (ignore obj))
+               (and rk ck
+                    (>= (length ck) 8)
+                    (string= ck "pg_temp." :end1 8)))))))
+      ((eq kind :policy)
+       (multiple-value-bind (pname tname) (%pg-w55-split-ws-kw (pg-trim-ws target) "ON")
+         (declare (ignore pname))
+         (when (and tname (> (length tname) 0))
+           (multiple-value-bind (rk obj ck) (%pg-w54-resolve-rel db tname)
+             (declare (ignore obj))
+             (and rk ck
+                  (>= (length ck) 8)
+                  (string= ck "pg_temp." :end1 8))))))
+      (t nil))))
+
+(defun %pg-w55-canon-comment-key (db obj-kind raw-target &optional error-p)
+  (let ((trimmed (and (stringp raw-target) (pg-trim-ws raw-target))))
+    (unless (and trimmed (> (length trimmed) 0))
+      (if error-p
+          (error 'sql-runtime-error :code "42601"
+                 :message "COMMENT ON requires a non-empty target name")
+          (return-from %pg-w55-canon-comment-key (values nil nil))))
+    (case obj-kind
+      (:table
+       (multiple-value-bind (kind obj canon) (%pg-w54-resolve-rel db trimmed)
+         (declare (ignore obj))
+         (cond
+           ((eq kind :table) (values :table canon))
+           (error-p
+            (if kind
+                (error 'sql-runtime-error :code "42809"
+                       :message (format nil "\"~A\" is not a table" trimmed))
+                (error 'sql-runtime-error :code "42P01"
+                       :message (format nil "relation \"~A\" does not exist" trimmed))))
+           (t (values :table (%pg-w54-norm-ident-key trimmed))))))
+      (:view
+       (multiple-value-bind (kind obj canon) (%pg-w54-resolve-rel db trimmed)
+         (declare (ignore obj))
+         (cond
+           ((eq kind :view) (values :view canon))
+           (error-p
+            (if kind
+                (error 'sql-runtime-error :code "42809"
+                       :message (format nil "\"~A\" is not a view" trimmed))
+                (error 'sql-runtime-error :code "42P01"
+                       :message (format nil "relation \"~A\" does not exist" trimmed))))
+           (t (values :view (%pg-w54-norm-ident-key trimmed))))))
+      (:column
+       (let ((dot (position #\. trimmed :from-end t)))
+         (unless (and dot (> dot 0) (< (1+ dot) (length trimmed)))
+           (if error-p
+               (error 'sql-runtime-error :code "42601"
+                      :message (format nil "COMMENT ON COLUMN requires table.column target, got ~S"
+                                       raw-target))
+               (return-from %pg-w55-canon-comment-key (values nil nil))))
+         (let* ((tbl-raw (pg-trim-ws (subseq trimmed 0 dot)))
+                (col-raw (pg-trim-ws (subseq trimmed (1+ dot)))))
+           (unless (and (> (length tbl-raw) 0) (> (length col-raw) 0))
+             (if error-p
+                 (error 'sql-runtime-error :code "42601"
+                        :message (format nil "COMMENT ON COLUMN requires table.column target, got ~S"
+                                         raw-target))
+                 (return-from %pg-w55-canon-comment-key (values nil nil))))
+           (multiple-value-bind (kind obj ck) (%pg-w54-resolve-rel db tbl-raw)
+             (when error-p
+               (unless kind
+                 (error 'sql-runtime-error :code "42P01"
+                        :message (format nil "relation \"~A\" does not exist" tbl-raw)))
+               (let ((cols (if (eq kind :table)
+                               (table-col-names obj)
+                               (prepare-view-cols db obj))))
+                 (unless (find col-raw cols :test #'string-equal)
+                   (error 'sql-runtime-error :code "42703"
+                          :message (format nil "column \"~A\" of relation \"~A\" does not exist"
+                                           col-raw tbl-raw)))))
+             (let ((tcanon (or ck (%pg-w54-norm-ident-key tbl-raw))))
+               (unless tcanon
+                 (if error-p
+                     (error 'sql-runtime-error :code "42601"
+                            :message (format nil "COMMENT ON COLUMN requires table.column target, got ~S"
+                                             raw-target))
+                     (return-from %pg-w55-canon-comment-key (values nil nil))))
+               (values :column (concatenate 'string tcanon "." (string-downcase col-raw))))))))
+      (:sequence
+       (let ((seq (%find-pg-sequence db trimmed)))
+         (when (and error-p (null seq))
+           (error 'sql-runtime-error :code "42P01"
+                  :message (format nil "relation \"~A\" does not exist" trimmed)))
+         (values :sequence
+                 (if seq
+                     (let ((sc (asql-pg-sequence-schema seq))
+                           (bn (asql-pg-sequence-name seq)))
+                       (if (string= sc "public")
+                           bn
+                           (concatenate 'string sc "." bn)))
+                     (%pg-w54-norm-ident-key trimmed)))))
+      (:schema
+       (let ((sn (string-downcase trimmed)))
+         (when (and error-p (not (schema-exists-p db sn)))
+           (error 'sql-runtime-error :code "42P01"
+                  :message (format nil "schema \"~A\" does not exist" trimmed)))
+         (values :schema sn)))
+      (:role
+       (when (and error-p (not (pg-role-exists-p db trimmed)))
+         (error 'sql-runtime-error :code "42704"
+                :message (format nil "role \"~A\" does not exist" trimmed)))
+       (values :role trimmed))
+      (:cast
+       (values :cast (%pg-w55-norm-cast-comment-key trimmed)))
+      (:policy
+       (values :policy (%pg-w55-norm-policy-comment-key db trimmed error-p)))
+      ((:database :extension :language :tablespace)
+       (values obj-kind (string-downcase trimmed)))
+      (otherwise
+       (values obj-kind (or (%pg-w54-norm-ident-key trimmed)
+                            (string-downcase trimmed)))))))
+
+(defun exec-comment-on (db stmt)
+  "Execute (:comment-on obj-kind target comment-text).
+Stores COMMENT-TEXT in *DB-PG-COMMENTS* (TX/savepoint rollback safe);
+NIL deletes the comment matching PostgreSQL IS NULL."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "COMMENT ON is only supported in PostgreSQL dialect"))
+  (unless (and (%drop-schema-proper-list-p (cdr stmt))
+               (= (length (cdr stmt)) 3))
+    (error 'sql-runtime-error :code "42601"
+           :message (format nil "malformed COMMENT ON statement: ~S" stmt)))
+  (destructuring-bind (raw-kind raw-target comment-text) (cdr stmt)
+    (unless (or (null comment-text) (stringp comment-text))
+      (error 'sql-runtime-error :code "42601"
+             :message "COMMENT text must be a string or NULL"))
+    (let ((obj-kind (%pg-w55-norm-comment-obj-kind raw-kind t)))
+      (multiple-value-bind (rk ck)
+          (%pg-w55-canon-comment-key db obj-kind raw-target t)
+        (let ((key (cons rk ck)))
+          (with-type-catalog-lock
+            (let ((cur (gethash db *db-pg-comments*)))
+              (cond
+                ((null comment-text)
+                 (when (and cur (nth-value 1 (gethash key cur)))
+                   (let ((ht (%copy-comments-ht cur)))
+                     (remhash key ht)
+                     (if (> (hash-table-count ht) 0)
+                         (setf (gethash db *db-pg-comments*) ht)
+                         (remhash db *db-pg-comments*)))))
+                (t
+                 (let ((ht (or (%copy-comments-ht cur)
+                               (make-hash-table :test 'equal))))
+                   (setf (gethash key ht) (copy-seq comment-text)
+                         (gethash db *db-pg-comments*) ht)))))))))
+    (make-exec-result :command-p t :tag "COMMENT")))
+
+(defun pg-lookup-comment (db obj-kind target)
+  "Return a copied comment string for (OBJ-KIND TARGET) on DB, or NIL."
+  (when (and db (stringp target) (> (length (pg-trim-ws target)) 0))
+    (let ((norm-kind (%pg-w55-norm-comment-obj-kind obj-kind nil)))
+      (when norm-kind
+        (multiple-value-bind (rk ck)
+            (%pg-w55-canon-comment-key db norm-kind target nil)
+          (when (and rk ck)
+            (with-type-catalog-lock
+              (let* ((ht (gethash db *db-pg-comments*))
+                     (val (and ht (gethash (cons rk ck) ht))))
+                (when (stringp val) (copy-seq val))))))))))
+
+(defun exec-drop-cast (db stmt)
+  "Execute (:drop-cast src-type dst-type if-exists cascade-p).
+Removes normalized (src . dst) entry from *DB-PG-CASTS* (TX/savepoint rollback
+safe). Missing cast without IF EXISTS raises 42704."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DROP CAST is only supported in PostgreSQL dialect"))
+  (unless (and (%drop-schema-proper-list-p (cdr stmt))
+               (<= 2 (length (cdr stmt)) 4))
+    (error 'sql-runtime-error :code "42601"
+           :message (format nil "malformed DROP CAST statement: ~S" stmt)))
+  (destructuring-bind (raw-src raw-dst &optional if-exists cascade-p) (cdr stmt)
+    (declare (ignore cascade-p))
+    (unless (and (stringp raw-src) (> (length (pg-trim-ws raw-src)) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message "DROP CAST requires a non-empty source type"))
+    (unless (and (stringp raw-dst) (> (length (pg-trim-ws raw-dst)) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message "DROP CAST requires a non-empty target type"))
+    (let* ((src (%pg-normalize-func-type raw-src))
+           (dst (%pg-normalize-func-type raw-dst))
+           (key (cons src dst)))
+      (with-type-catalog-lock
+        (let* ((cur (gethash db *db-pg-casts*))
+               (found (and cur (nth-value 1 (gethash key cur)))))
+          (cond
+            ((not found)
+             (unless if-exists
+               (error 'sql-runtime-error :code "42704"
+                      :message (format nil "cast from type ~A to type ~A does not exist"
+                                       src dst))))
+            (t
+             (let ((ht (%copy-casts-ht cur)))
+               (remhash key ht)
+               (if (> (hash-table-count ht) 0)
+                   (setf (gethash db *db-pg-casts*) ht)
+                   (remhash db *db-pg-casts*)))
+             (let ((cmt-cur (gethash db *db-pg-comments*))
+                   (cast-cmt-key (cons :cast (concatenate 'string src " AS " dst))))
+               (when (and cmt-cur (nth-value 1 (gethash cast-cmt-key cmt-cur)))
+                 (let ((cmt-ht (%copy-comments-ht cmt-cur)))
+                   (remhash cast-cmt-key cmt-ht)
+                   (if (> (hash-table-count cmt-ht) 0)
+                       (setf (gethash db *db-pg-comments*) cmt-ht)
+                       (remhash db *db-pg-comments*))))))))))
+    (make-exec-result :command-p t :tag "DROP CAST")))
 
 (defun %table-constraint-key (db tbl)
   "Stable key for TBL inside *DB-TABLE-CONSTRAINTS*, isolating TEMP tables."
@@ -9077,6 +9935,8 @@ snapshot and constraint-name registry are restored before re-signaling."
            (storage-snap (%snapshot-col-storage db))
            (acl-snap (%pg-w54-snapshot-acls db))
            (rule-snap (%pg-w54-snapshot-rules db))
+           (policy-snap (%pg-w55-snapshot-policies db))
+           (comment-snap (%pg-w55-snapshot-comments db))
            (txlog-len (length (asql-db-txlog db))))
        (handler-case
            (progn
@@ -9095,6 +9955,8 @@ snapshot and constraint-name registry are restored before re-signaling."
            (%restore-col-storage db storage-snap)
            (%pg-w54-restore-acls db acl-snap)
            (%pg-w54-restore-rules db rule-snap)
+           (%pg-w55-restore-policies db policy-snap)
+           (%pg-w55-restore-comments db comment-snap)
            (tx-log-truncate db txlog-len)
            (db-mark-dirty-structural db t)
            (%invalidate-index-flags-cache)
@@ -9235,6 +10097,7 @@ referenced by a constraint, generated column, index, trigger, or view."
       (setf (asql-table-rows tbl) (nreverse newrows))
       (clear-table-row-caches tbl))
     (%col-storage-drop-column db tbl cname)
+    (%pg-w55-comment-drop-column db tbl cname)
     (setf (asql-table-col-hash tbl) nil
           (asql-table-col-names-cache tbl) nil)
     (db-mark-table-dirty db tname)
@@ -10706,10 +11569,14 @@ and surviving tables' column FK vectors / table-level FK lists)."
               (lambda () (setf (asql-db-fts-tables owner) nil)))
           ops)
     (let ((acl-snap (%pg-w54-snapshot-acls db))
-          (rule-snap (%pg-w54-snapshot-rules db)))
+          (rule-snap (%pg-w54-snapshot-rules db))
+          (policy-snap (%pg-w55-snapshot-policies db))
+          (comment-snap (%pg-w55-snapshot-comments db)))
       (push (lambda ()
               (%pg-w54-restore-acls db acl-snap)
-              (%pg-w54-restore-rules db rule-snap))
+              (%pg-w54-restore-rules db rule-snap)
+              (%pg-w55-restore-policies db policy-snap)
+              (%pg-w55-restore-comments db comment-snap))
             ops))
     (push (if orig-dirty-tables
               (%snapshot-ht-for-undo orig-dirty-tables (lambda (h) (setf (asql-db-dirty-tables db) h)))
