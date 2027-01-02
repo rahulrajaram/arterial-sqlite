@@ -1359,7 +1359,7 @@ Returns (values COLUMN-NAMES ROWS)."
                          (some (lambda (it)
                                  (and (select-item-p it)
                                       (expr-bit-p (select-item-expr it))))
-                               (stmt-select-items arm)))
+                               (stmt-select-columns arm)))
                         (t nil))))
              (when (some #'arm-has-bit-p (butlast arms))
                (error 'sql-unsupported-error :code "0A000"
