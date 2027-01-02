@@ -315,33 +315,80 @@ class DropSchemaEngineTests(unittest.TestCase):
             HELPERS
             + '''
 (let ((db (open-db ":memory:")))
-  ;; Same-named permanent table and TEMP table
+  (exec-statement-1 db (make-stmt-create-schema :name "s_keep") nil)
+
+  ;; Simultaneous unqualified permanent "shared_nm", literal "public.shared_nm",
+  ;; AND shadowing TEMP "shared_nm"
   (exec-sql db "CREATE TABLE shared_nm (id INT PRIMARY KEY)")
   (exec-sql db "CREATE TEMP TABLE shared_nm (id INT PRIMARY KEY)")
   (exec-sql db "INSERT INTO shared_nm VALUES (99)")
+  (exec-sql db "CREATE TEMP VIEW tv_temp_only AS SELECT id FROM shared_nm")
+  (setf (gethash "public.shared_nm" (asql-db-tables db))
+        (make-asql-table :name "public.shared_nm"
+                         :columns (vector (make-colinfo :name "id" :type "INTEGER"))))
 
-  ;; Permanent view and TEMP view
+  ;; Literal "public.lit_only" with index, autoinc, dependent view, cross-schema
+  ;; surviving child FKs (both col-level and table-level), and FTS5 metadata
+  (setf (gethash "public.lit_only" (asql-db-tables db))
+        (make-asql-table :name "public.lit_only"
+                         :columns (vector (make-colinfo :name "id" :type "INTEGER" :primary-key t)
+                                          (make-colinfo :name "k" :type "INTEGER"))))
+  (setf (gethash "idx_lit_only" (asql-db-indexes db))
+        (make-asql-index :name "idx_lit_only" :table "public.lit_only" :columns '("id")))
+  (setf (gethash "public.lit_only" (db-main-autoinc db)) 77)
+  (setf (gethash "public.lit_only" (db-fts-tables db)) :fts-lit)
+  (exec-statement-1 db (make-stmt-create-view :name "s_keep.v_on_lit"
+                                              :query-text "SELECT id FROM public.lit_only") nil)
+  (let ((c-col (make-colinfo :name "lid" :type "INTEGER"
+                             :fks (list (make-fk-def :parent "public.lit_only" :cols '("id")))))
+        (c-id (make-colinfo :name "id" :type "INTEGER" :primary-key t))
+        (t-fk (list "fk_lit" (make-fk-def :parent "public.lit_only" :cols '("id")))))
+    (setf (gethash "s_keep.child_lit" (asql-db-tables db))
+          (make-asql-table :name "s_keep.child_lit"
+                           :columns (vector c-id c-col)
+                           :foreign-keys (list t-fk))))
+
+  ;; Permanent view and dependent TEMP view
   (exec-sql db "CREATE VIEW pv AS SELECT 1 AS a")
   (exec-sql db "CREATE TEMP VIEW tv AS SELECT * FROM pv")
 
-  ;; Hand-crafted literal "public.lit_only" key in asql-db-tables
-  (setf (gethash "public.lit_only" (asql-db-tables db))
-        (make-asql-table :name "public.lit_only"
-                         :columns (vector (make-colinfo :name "id" :type "INTEGER"))))
-
-  (let ((res (exec-statement-1 db (make-stmt-drop-schema :names '("public") :cascade t) nil)))
-    (assert-eq (result-tag res) "DROP SCHEMA" "drop public tag"))
+  ;; Verify FTS5 drop runs strictly AFTER commit
+  (let ((fts-calls nil)
+        (saved-fts (symbol-function 'fts5-drop-table)))
+    (setf (fdefinition 'fts5-drop-table)
+          (lambda (d nm)
+            (push nm fts-calls)
+            (funcall saved-fts d nm)))
+    (unwind-protect
+         (let ((res (exec-statement-1 db (make-stmt-drop-schema :names '("public") :cascade t) nil)))
+           (assert-eq (result-tag res) "DROP SCHEMA" "drop public tag"))
+      (setf (fdefinition 'fts5-drop-table) saved-fts))
+    (assert-true (member "public.lit_only" fts-calls :test #'string=)
+                 "fts5-drop-table flushed for literal public.lit_only after commit"))
 
   (assert-true (not (schema-exists-p db "public")) "public dropped")
   (assert-true (null (gethash "shared_nm" (asql-db-tables db))) "perm shared_nm dropped")
+  (assert-true (null (gethash "public.shared_nm" (asql-db-tables db))) "literal public.shared_nm dropped")
   (assert-true (null (gethash "public.lit_only" (asql-db-tables db))) "literal public.lit_only dropped")
+  (assert-true (null (gethash "idx_lit_only" (asql-db-indexes db))) "literal idx_lit_only dropped")
+  (assert-true (null (gethash "public.lit_only" (db-main-autoinc db))) "literal autoinc dropped")
+  (assert-true (null (gethash "public.lit_only" (db-fts-tables db))) "literal fts5 dropped")
+  (assert-true (null (gethash "s_keep.v_on_lit" (db-main-views db))) "view depending on literal public.lit_only dropped")
   (assert-true (null (gethash "pv" (db-main-views db))) "pv dropped")
   (assert-true (null (gethash "tv" (db-temp-views db))) "dependent temp view tv dropped")
 
-  ;; Shadowing TEMP table must still exist with its row!
+  ;; Cross-schema child FKs referencing literal public.lit_only are stripped cleanly
+  (let* ((ct (gethash "s_keep.child_lit" (asql-db-tables db)))
+         (lid-col (find "lid" (asql-table-columns ct) :key #'colinfo-name :test #'string=)))
+    (assert-true ct "s_keep.child_lit preserved")
+    (assert-true (null (colinfo-fks lid-col)) "child_lit col FK to literal public.lit_only stripped")
+    (assert-true (null (asql-table-foreign-keys ct)) "child_lit table FK to literal public.lit_only stripped"))
+
+  ;; Shadowing TEMP table AND temp view referencing it must still exist with its row!
   (let ((tt (gethash "shared_nm" (db-temp-tables db))))
     (assert-true tt "temp shared_nm preserved")
     (assert-eq (length (asql-table-rows tt)) 1 "temp shared_nm row preserved"))
+  (assert-true (gethash "tv_temp_only" (db-temp-views db)) "temp view over temp shared_nm preserved")
 
   (format t "OK-PUBLIC-TEMP~%"))
 '''
@@ -365,6 +412,7 @@ class DropSchemaEngineTests(unittest.TestCase):
   (exec-sql db "CREATE TABLE surv_tchild (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a, b) REFERENCES s1.cparen(a, b))")
   (setf (gethash "s1.my_t" (db-main-types db)) (make-asql-type :name "my_t" :schema "s1"))
   (setf (gethash "s1.parent" (db-main-autoinc db)) 42)
+  (setf (gethash "s1.parent" (db-fts-tables db)) :fts-s1-parent)
   ;; Sanity check preconditions before injected failure
   (let* ((sc (find-table db "surv_child"))
          (pid-col (find "pid" (asql-table-columns sc) :key #'colinfo-name :test #'string=)))
@@ -372,8 +420,13 @@ class DropSchemaEngineTests(unittest.TestCase):
   (assert-true (asql-table-foreign-keys (find-table db "surv_tchild")) "pre: surv_tchild table FK present")
   (clear-dirty db)
 
-  ;; Inject failure in drop-schema AFTER exec-drop-table + view removal already mutated state!
-  (let ((saved (symbol-function 'drop-schema)))
+  ;; 1. Inject failure in drop-schema AFTER exec-drop-table + view removal already mutated state!
+  ;;    Also verify fts5-drop-table is NEVER invoked on rollback!
+  (let ((saved (symbol-function 'drop-schema))
+        (saved-fts (symbol-function 'fts5-drop-table))
+        (fts-called nil))
+    (setf (fdefinition 'fts5-drop-table)
+          (lambda (&rest args) (declare (ignore args)) (setq fts-called t)))
     (setf (fdefinition 'drop-schema)
           (lambda (&rest args)
             (declare (ignore args))
@@ -381,7 +434,9 @@ class DropSchemaEngineTests(unittest.TestCase):
     (unwind-protect
          (assert-sqlstate (lambda () (exec-statement-1 db (make-stmt-drop-schema :names '("s1") :cascade t) nil))
                           "XX000" "injected failure propagates")
-      (setf (fdefinition 'drop-schema) saved)))
+      (setf (fdefinition 'drop-schema) saved
+            (fdefinition 'fts5-drop-table) saved-fts))
+    (assert-true (not fts-called) "fts5-drop-table NOT called on rollback"))
 
   ;; EVERYTHING must be restored completely!
   (assert-true (schema-exists-p db "s1") "s1 restored")
@@ -394,6 +449,7 @@ class DropSchemaEngineTests(unittest.TestCase):
   (assert-true (gethash "v_pub_dep" (db-main-views db)) "v_pub_dep restored")
   (assert-true (gethash "s1.my_t" (db-main-types db)) "s1.my_t restored")
   (assert-eq (gethash "s1.parent" (db-main-autoinc db)) 42 "autoinc restored")
+  (assert-eq (gethash "s1.parent" (db-fts-tables db)) :fts-s1-parent "fts5 metadata restored")
   (assert-true (not (asql-db-schema-dirty db)) "schema-dirty restored")
 
   ;; Surviving child tables' column FK AND table-level FK must both be restored!
@@ -403,7 +459,30 @@ class DropSchemaEngineTests(unittest.TestCase):
   (let ((stc (find-table db "surv_tchild")))
     (assert-true (asql-table-foreign-keys stc) "surv_tchild table FK restored"))
 
-  ;; Also test throwing undo closure does not mask original error!
+  ;; 2. Failure inside cache invalidation (before ok = t) rolls back completely!
+  (let ((saved-inv (symbol-function '%invalidate-index-flags-cache))
+        (saved-fts (symbol-function 'fts5-drop-table))
+        (inv-calls 0)
+        (fts-called nil))
+    (setf (fdefinition 'fts5-drop-table)
+          (lambda (&rest args) (declare (ignore args)) (setq fts-called t)))
+    (setf (fdefinition '%invalidate-index-flags-cache)
+          (lambda ()
+            (incf inv-calls)
+            (when (= inv-calls 1)
+              (error 'sql-runtime-error :code "XX002" :message "injected cache inv failure"))
+            (funcall saved-inv)))
+    (unwind-protect
+         (assert-sqlstate (lambda () (exec-statement-1 db (make-stmt-drop-schema :names '("s1") :cascade t) nil))
+                          "XX002" "cache invalidation failure triggers rollback")
+      (setf (fdefinition '%invalidate-index-flags-cache) saved-inv
+            (fdefinition 'fts5-drop-table) saved-fts))
+    (assert-true (not fts-called) "fts5-drop-table NOT called on cache-inv rollback"))
+  (assert-true (schema-exists-p db "s1") "s1 restored after cache-inv failure")
+  (assert-true (find-table db "s1.parent") "s1.parent restored after cache-inv failure")
+  (assert-true (asql-table-foreign-keys (find-table db "surv_tchild")) "surv_tchild FK restored after cache-inv failure")
+
+  ;; 3. Throwing undo closure does not mask original error AND still restores other tables!
   (let ((saved-drop (symbol-function 'drop-schema))
         (saved-undo (symbol-function '%capture-schema-undo-ops)))
     (setf (fdefinition 'drop-schema)
@@ -421,6 +500,7 @@ class DropSchemaEngineTests(unittest.TestCase):
             (fdefinition '%capture-schema-undo-ops) saved-undo)))
   (assert-true (schema-exists-p db "s1") "s1 still restored despite throwing undo")
   (assert-true (find-table db "s1.parent") "s1.parent still restored despite throwing undo")
+  (assert-true (asql-table-foreign-keys (find-table db "surv_tchild")) "surv_tchild FK still restored despite throwing undo")
 
   (format t "OK-ROLLBACK~%"))
 '''

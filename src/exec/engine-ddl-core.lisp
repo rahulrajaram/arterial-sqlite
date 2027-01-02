@@ -641,8 +641,11 @@ Restores all table rows if any constraint fails."
 (defun %ref-matches-target-p (db ref target-name target-temp-p view-temp-p)
   "T when (SCHEMA . NAME) REF inside a view (VIEW-TEMP-P) resolves to
 TARGET-NAME (with TARGET-TEMP-P).  Permanent views resolve permanent targets
-only; TEMP views resolve TEMP first (shadowing permanent)."
+only; TEMP views resolve TEMP first (shadowing permanent).
+Per S222's canonical-lowercase schema catalog invariant, schema qualifiers are
+folded once with STRING-DOWNCASE and compared strictly with STRING=."
   (let* ((sc (car ref))
+         (sc-lc (and (stringp sc) (string-downcase sc)))
          (nm (cdr ref))
          (target-sc (and (not target-temp-p)
                          (multiple-value-bind (ts tb) (db-schema-qualifier target-name)
@@ -652,11 +655,11 @@ only; TEMP views resolve TEMP first (shadowing permanent)."
     (and (stringp nm)
          (string= nm bname)
          (cond
-           ((and sc (or (string= sc "temp") (string= sc "pg_temp")))
+           ((and sc-lc (or (string= sc-lc "temp") (string= sc-lc "pg_temp")))
             target-temp-p)
-           ((and sc (or (string= sc "main") (string= sc "public")))
+           ((and sc-lc (or (string= sc-lc "main") (string= sc-lc "public")))
             (and (not target-temp-p) (null target-sc)))
-           ((null sc)
+           ((null sc-lc)
             (and (null target-sc)
                  (cond
                    (view-temp-p
@@ -668,7 +671,7 @@ only; TEMP views resolve TEMP first (shadowing permanent)."
            (t
             (and (not target-temp-p)
                  target-sc
-                 (string-equal sc target-sc)))))))
+                 (string= sc-lc target-sc)))))))
 
 (defun %collect-dependent-views (db target-specs)
   "Return (values MAIN-VIEW-NAMES TEMP-VIEW-NAMES) transitively depending on
@@ -740,6 +743,11 @@ remaining permanent tables (used by DROP TABLE ... CASCADE)."
 
 (defvar *in-pg-drop-table* nil
   "Re-entrancy guard when EXEC-DROP-TABLE delegates to EXEC-PG-DROP-TABLE.")
+
+(defvar *deferred-fts5-drops* nil
+  "When bound to a cons cell (T . keys-list) by an enclosing atomic DDL
+statement (e.g. EXEC-DROP-SCHEMA), EXEC-DROP-TABLE appends FTS5 table keys
+to its cdr instead of invoking FTS5-DROP-TABLE before the outer commit.")
 
 (defun %holding-type-catalog-lock-p ()
   "Return T if the current thread already holds *DB-TYPE-CATALOG-LOCK*."
@@ -1170,8 +1178,14 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
                   (handler-case (%invalidate-index-flags-cache) (error () nil))
                   (handler-case (clrhash *prepared-insert-cache*) (error () nil)))))
             ;; Defer FTS5 drops until after Phase 4a+4b succeed cleanly.
-            (dolist (fkey (nreverse pending-fts5-drops))
-              (fts5-drop-table db fkey)))
+            ;; When inside an outer atomic DDL (e.g. EXEC-DROP-SCHEMA), record
+            ;; keys so FTS5 metadata is only removed after the outer commit.
+            (let ((fts-keys (nreverse pending-fts5-drops)))
+              (if (consp *deferred-fts5-drops*)
+                  (dolist (fkey fts-keys)
+                    (push fkey (cdr *deferred-fts5-drops*)))
+                  (dolist (fkey fts-keys)
+                    (fts5-drop-table db fkey)))))
           (%invalidate-index-flags-cache)
           (clrhash *prepared-insert-cache*)
           (when (or has-perm dep-main)
@@ -6544,14 +6558,16 @@ snapshot/restore hooks are missing or only partially loaded."
                 ((eq slow (cdr fast)) (return nil)))))))
 
 (defun %drop-schema-key-in-schema-p (key schema-lc)
-  "True when catalog KEY belongs to schema SCHEMA-LC.
-Matches `<schema-lc>.' prefix (case-insensitive); for `public', also matches
-unqualified keys (no `.' separator)."
-  (when (stringp key)
+  "True when catalog KEY belongs to canonical lowercased schema SCHEMA-LC.
+S222's schema catalog always stores canonical lowercased schema names
+((string-downcase (pg-trim-ws raw))).  Matches `<schema-lc>.' prefix after
+folding KEY's qualifier once with STRING-DOWNCASE and comparing with STRING=;
+for `public', also matches unqualified keys (no `.' separator)."
+  (when (and (stringp key) (stringp schema-lc))
     (let ((dot (position #\. key)))
       (if dot
           (and (= dot (length schema-lc))
-               (string-equal key schema-lc :end1 dot))
+               (string= (string-downcase (subseq key 0 dot)) schema-lc))
           (string= schema-lc "public")))))
 
 (defun %drop-schema-system-schema-p (schema-lc)
@@ -6597,28 +6613,103 @@ and surviving tables' column FK vectors / table-level FK lists)."
                 (lambda () (setf (asql-db-dirty-tables shared) nil)))
             ops))
     (when all-tables
-      (let ((saved nil))
-        (maphash (lambda (tn tbl)
-                   (declare (ignore tn))
-                   (let* ((cols (asql-table-columns tbl))
-                          (col-copy (make-array (length cols))))
-                     (dotimes (i (length cols))
-                       (setf (aref col-copy i) (aref cols i)))
-                     (push (list tbl col-copy (asql-table-foreign-keys tbl)) saved)))
-                 all-tables)
-        (when saved
-          (push (lambda ()
-                  (dolist (ent saved)
-                    (let ((tbl (first ent))
-                          (col-copy (second ent))
-                          (orig-tfks (third ent)))
-                      (let ((cols (asql-table-columns tbl)))
-                        (dotimes (i (length col-copy))
-                          (setf (aref cols i) (aref col-copy i))))
-                      (setf (asql-table-foreign-keys tbl) orig-tfks)
-                      (clear-table-row-caches tbl))))
-                ops))))
+      (maphash (lambda (tn tbl)
+                 (declare (ignore tn))
+                 (let* ((t-ref tbl)
+                        (col-copy (map 'vector #'copy-colinfo (asql-table-columns tbl)))
+                        (orig-tfks (copy-list (asql-table-foreign-keys tbl))))
+                   (push (lambda ()
+                           (let ((cols (asql-table-columns t-ref)))
+                             (dotimes (i (length col-copy))
+                               (setf (aref cols i) (copy-colinfo (aref col-copy i)))))
+                           (setf (asql-table-foreign-keys t-ref) (copy-list orig-tfks))
+                           (clear-table-row-caches t-ref))
+                         ops)))
+               all-tables))
     ops))
+
+(defun %drop-literal-public-tables (db literal-keys)
+  "Drop literal `public.<key>' entries stored verbatim in ASQL-DB-TABLES with
+full permanent-table dependency cleanup: inheritance/partition catalog cleanup,
+dependent main/temp views, table removal, indexes, autoinc, triggers, deferred
+FTS5 metadata drop, and cross-schema child FK stripping on surviving tables."
+  (when literal-keys
+    (let* ((tbls (asql-db-tables db))
+           (mv (db-main-views db))
+           (tv (db-temp-views db))
+           (ai-ht (db-main-autoinc db))
+           (trig-ht (%main-trigger-hash db))
+           (literal-lc (mapcar #'string-downcase literal-keys)))
+      ;; 1. Clean up inheritance & partition metadata for each literal key.
+      (dolist (lk literal-keys)
+        (when (and (postgres-dialect-p) (%inherits-helpers-available-p))
+          (funcall 'cleanup-inherits-on-drop db lk :temp nil :cascade t))
+        (when (and (postgres-dialect-p) (fboundp 'pg-cleanup-partition-on-drop))
+          (funcall 'pg-cleanup-partition-on-drop db lk :temp nil)))
+      ;; 2. Collect and drop dependent main/temp views.
+      (multiple-value-bind (dep-main dep-temp)
+          (%collect-dependent-views
+           db
+           (mapcar (lambda (lk) (cons lk nil)) literal-keys))
+        (dolist (vn dep-main)
+          (remhash vn mv))
+        (dolist (vn dep-temp)
+          (remhash vn tv)))
+      ;; 3. Remove physical table entries, indexes, autoinc, triggers, and defer FTS5 drops.
+      (dolist (lk literal-keys)
+        (when tbls (remhash lk tbls))
+        (dolist (ih (db-index-hashes db))
+          (let ((dead nil))
+            (maphash (lambda (k v)
+                       (when (string= (asql-index-table v) lk)
+                         (push k dead)))
+                     ih)
+            (dolist (k dead)
+              (remhash k ih))))
+        (when ai-ht (remhash lk ai-ht))
+        (when trig-ht (drop-triggers-for-table trig-ht lk))
+        (if (consp *deferred-fts5-drops*)
+            (push lk (cdr *deferred-fts5-drops*))
+            (fts5-drop-table db lk)))
+      ;; 4. Strip child FKs from surviving tables referencing any dropped literal public key.
+      (when tbls
+        (flet ((fk-parent-dropped-p (parent)
+                 (let ((p-lc (and (stringp parent) (string-downcase parent))))
+                   (and p-lc
+                        (or (member p-lc literal-lc :test #'string=)
+                            (and (not (%sql-name-has-dot-p parent))
+                                 (not (gethash parent tbls))
+                                 (member (concatenate 'string "public." p-lc)
+                                         literal-lc :test #'string=)))))))
+          (maphash (lambda (tname tbl)
+                     (let ((cols (asql-table-columns tbl))
+                           (changed nil))
+                       (dotimes (i (length cols))
+                         (let* ((c (aref cols i))
+                                (fks (colinfo-fks c)))
+                           (when fks
+                             (let ((kept (remove-if
+                                          (lambda (fk)
+                                            (fk-parent-dropped-p (asql.sql::fk-def-parent fk)))
+                                          fks)))
+                               (when (/= (length kept) (length fks))
+                                 (let ((nc (copy-colinfo c)))
+                                   (setf (colinfo-fks nc) kept
+                                         (aref cols i) nc
+                                         changed t)))))))
+                       (let ((tfks (asql-table-foreign-keys tbl)))
+                         (when tfks
+                           (let ((kept (remove-if
+                                        (lambda (entry)
+                                          (fk-parent-dropped-p (asql.sql::fk-def-parent (second entry))))
+                                        tfks)))
+                             (when (/= (length kept) (length tfks))
+                               (setf (asql-table-foreign-keys tbl) kept
+                                     changed t)))))
+                       (when changed
+                         (clear-table-row-caches tbl)
+                         (db-mark-table-dirty db tname))))
+                   tbls))))))
 
 (defun %collect-schema-physical-keys (ht target-schemas)
   "Collect sorted keys in hash table HT belonging to any schema in TARGET-SCHEMAS."
@@ -6704,6 +6795,7 @@ statement-level snapshot + undo rollback boundary."
                    :message "failed to capture catalog snapshot before DROP SCHEMA"))
           (let ((undo-ops (nconc (%capture-drop-schema-extra-undo-ops db)
                                  (%capture-schema-undo-ops db)))
+                (*deferred-fts5-drops* (cons t nil))
                 (ok nil))
             (unwind-protect
                  (progn
@@ -6720,10 +6812,11 @@ statement-level snapshot + undo rollback boundary."
                                        tk
                                        (concatenate 'string "public." tk))))
                          (if (and (%sql-name-has-dot-p tk)
-                                  (string-equal (subseq tk 0 (position #\. tk)) "public"))
+                                  (%drop-schema-key-in-schema-p tk "public"))
                              (push tk literal-public-keys)
                              (push qual drop-table-names))))
-                     (setq drop-table-names (nreverse drop-table-names))
+                     (setq drop-table-names (nreverse drop-table-names)
+                           literal-public-keys (nreverse literal-public-keys))
                      (when drop-table-names
                        (exec-drop-table db
                                         (make-stmt-drop-table :name (first drop-table-names)
@@ -6731,9 +6824,7 @@ statement-level snapshot + undo rollback boundary."
                                                               :if-exists nil
                                                               :cascade t)))
                      (when literal-public-keys
-                       (let ((tbls (asql-db-tables db)))
-                         (dolist (lk literal-public-keys)
-                           (remhash lk tbls)))))
+                       (%drop-literal-public-tables db literal-public-keys)))
                    ;; 3b: Drop any remaining permanent views belonging to target schemas
                    ;; plus any surviving main/temp views transitively depending on them.
                    (let* ((mv (db-main-views db))
@@ -6753,6 +6844,8 @@ statement-level snapshot + undo rollback boundary."
                    ;; 3c: Remove remaining catalog-owned entries and schema entries via S222.
                    (funcall 'drop-schema db targets :if-exists if-exists :cascade t)
                    (db-mark-schema-dirty db)
+                   (%invalidate-index-flags-cache)
+                   (clrhash *prepared-insert-cache*)
                    (setq ok t))
               (unless ok
                 (dolist (undo undo-ops)
@@ -6761,7 +6854,9 @@ statement-level snapshot + undo rollback boundary."
                   (handler-case (%safe-type-catalog-restore db type-snap)
                     (error () nil)))
                 (handler-case (%invalidate-index-flags-cache) (error () nil))
-                (handler-case (clrhash *prepared-insert-cache*) (error () nil))))))
-        (%invalidate-index-flags-cache)
-        (clrhash *prepared-insert-cache*)
+                (handler-case (clrhash *prepared-insert-cache*) (error () nil))))
+            ;; Flush deferred FTS5 drops only after the outer statement commits.
+            (when ok
+              (dolist (fkey (nreverse (cdr *deferred-fts5-drops*)))
+                (fts5-drop-table db fkey)))))
         (make-exec-result :command-p t :tag "DROP SCHEMA")))))
