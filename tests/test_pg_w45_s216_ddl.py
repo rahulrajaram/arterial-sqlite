@@ -364,7 +364,38 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
       (check-mismatch "timestamp(3)" "timestamp(6)" "timestamp precision mismatch")
       (check-mismatch "int[]" "bigint[]" "int[] vs bigint[]")
       (check-mismatch "int[]" "int" "int[] vs int")
-      (check-mismatch "my_enum" "other_enum" "custom enum mismatch"))
+      (check-mismatch "my_enum" "other_enum" "custom enum mismatch")
+      ;; R2-01 / R2-02 mismatches
+      (check-mismatch "bpchar" "char(1)" "bpchar vs char(1)")
+      (check-mismatch "numeric(10)" "numeric(10,2)" "numeric(10) vs numeric(10,2)")
+      (check-mismatch "float(24)" "double precision" "float(24) vs double precision")
+      (check-mismatch "float(25)" "real" "float(25) vs real")
+      (check-mismatch "serial2" "integer" "serial2 vs integer")
+      (check-mismatch "serial4" "bigint" "serial4 vs bigint"))
+
+    ;; R2-01 / R2-02 valid aliases & effective modifiers
+    (flet ((check-match (t1 t2 msg)
+             (handler-case
+                 (merge-inherited-columns
+                  db
+                  (list (make-colinfo :name "x" :type t2))
+                  (list (make-asql-table :name "pt"
+                                         :columns (vector (make-colinfo :name "x" :type t1)))))
+               (error (e)
+                 (error "ASSERT-FAIL: ~A (unexpected error ~A)" msg e)))))
+      (check-match "char" "char(1)" "char == char(1)")
+      (check-match "character" "char(1)" "character == char(1)")
+      (check-match "bpchar(1)" "char(1)" "bpchar(1) == char(1)")
+      (check-match "numeric(10)" "numeric(10,0)" "numeric(10) == numeric(10,0)")
+      (check-match "decimal(10)" "numeric(10, 0)" "decimal(10) == numeric(10, 0)")
+      (check-match "float(1)" "real" "float(1) == real")
+      (check-match "float(24)" "real" "float(24) == real")
+      (check-match "float(25)" "double precision" "float(25) == double precision")
+      (check-match "float(53)" "double precision" "float(53) == double precision")
+      (check-match "serial2" "smallint" "serial2 == smallint")
+      (check-match "serial4" "integer" "serial4 == integer")
+      (check-match "serial8" "bigint" "serial8 == bigint")
+      (check-match "numeric(10)[]" "numeric(10,0)[]" "numeric(10)[] == numeric(10,0)[]"))
 
     ;; Collation mismatch -> 42P21
     (assert-sqlstate
@@ -462,7 +493,63 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
                               :default 1 :default-text "1"
                               :generated-expr '(+ a 1) :generated-text "a + 1"))
           nil))
-       "42P16" "col cannot have both default and generated"))
+       "42P16" "col cannot have both default and generated")
+      ;; R2-03: Parent with both default and generated raises 42P16 in BOTH orders
+      (let ((p-bad (make-asql-table
+                    :name "p_bad"
+                    :columns (vector (make-colinfo :name "g" :type "INT"
+                                                   :default 1 :default-text "1"
+                                                   :generated-expr '(+ a 1)
+                                                   :generated-text "a + 1")))))
+        (assert-sqlstate
+         (lambda () (merge-inherited-columns db nil (list p-bad pr1)))
+         "42P16" "first parent gen+default rejected")
+        (assert-sqlstate
+         (lambda () (merge-inherited-columns db nil (list pr1 p-bad)))
+         "42P16" "later parent gen+default rejected"))
+      ;; R2-04: Equal parsed AST expressions match despite whitespace text differences
+      (let ((pg-ws (make-asql-table
+                    :name "pg_ws"
+                    :columns (vector (make-colinfo :name "g" :type "INT"
+                                                   :generated-expr '(+ a 1)
+                                                   :generated-text "a+1"
+                                                   :generated-stored-p t))))
+            (pd-ws1 (make-asql-table
+                     :name "pd_ws1"
+                     :columns (vector (make-colinfo :name "d" :type "INT"
+                                                    :default '(+ 1 2)
+                                                    :default-text "1 + 2"))))
+            (pd-ws2 (make-asql-table
+                     :name "pd_ws2"
+                     :columns (vector (make-colinfo :name "d" :type "INT"
+                                                    :default '(+ 1 2)
+                                                    :default-text "1+2")))))
+        (multiple-value-bind (m1 _)
+            (merge-inherited-columns db nil (list pg1 pg-ws))
+          (declare (ignore _))
+          (assert-true (%pg-colinfo-generated-p (first m1)) "gen AST match ignores text ws"))
+        (multiple-value-bind (m2 _)
+            (merge-inherited-columns db nil (list pd-ws1 pd-ws2))
+          (declare (ignore _))
+          (assert-true (equal (colinfo-default (first m2)) '(+ 1 2))
+                       "default AST match ignores text ws"))))
+
+    ;; NIL colinfo-name guard (no raw string-downcase crash)
+    (assert-sqlstate
+     (lambda ()
+       (merge-inherited-columns
+        db
+        (list (make-colinfo :name nil :type "INT"))
+        nil))
+     "42601" "nil child colinfo-name rejected cleanly")
+    (assert-sqlstate
+     (lambda ()
+       (merge-inherited-columns
+        db
+        nil
+        (list (make-asql-table :name "p_nil"
+                               :columns (vector (make-colinfo :name nil :type "INT"))))))
+     "42601" "nil parent colinfo-name rejected cleanly")
 
     ;; 6. Duplicate child column -> 42701
     (assert-sqlstate

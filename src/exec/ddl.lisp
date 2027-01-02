@@ -2833,9 +2833,9 @@ Handles trailing `VARCHAR(10)' and infix `TIMESTAMP(3) WITH TIME ZONE'."
 (or uppercase string for custom/unknown types), or NIL if empty."
   (cond
     ((zerop (length base)) nil)
-    ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=) :int4)
-    ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=) :int2)
-    ((member base '("INT8" "BIGINT" "BIGSERIAL") :test #'string=) :int8)
+    ((member base '("INT" "INTEGER" "INT4" "SERIAL" "SERIAL4") :test #'string=) :int4)
+    ((member base '("INT2" "SMALLINT" "SMALLSERIAL" "SERIAL2") :test #'string=) :int2)
+    ((member base '("INT8" "BIGINT" "BIGSERIAL" "SERIAL8") :test #'string=) :int8)
     ((member base '("NUMERIC" "DECIMAL") :test #'string=) :numeric)
     ((member base '("REAL" "FLOAT4") :test #'string=) :float4)
     ((member base '("DOUBLE PRECISION" "FLOAT8" "FLOAT") :test #'string=) :float8)
@@ -2860,9 +2860,19 @@ Handles trailing `VARCHAR(10)' and infix `TIMESTAMP(3) WITH TIME ZONE'."
     ((string= base "INTERVAL") :interval)
     (t base)))
 
+(defun %pg-parse-pos-int-typmod (typmod)
+  "If TYPMOD is a pure decimal integer string, return its integer value; else NIL."
+  (when (and (stringp typmod)
+             (> (length typmod) 0)
+             (every #'digit-char-p typmod))
+    (parse-integer typmod)))
+
 (defun %pg-inherits-type-key (ci)
   "Return strict canonical PG 17.12 type key (base . typmod) or (:array base . typmod)
-for COLINFO CI, or NIL if untyped."
+for COLINFO CI, or NIL if untyped.
+- Bare CHAR / CHARACTER default to typmod \"1\"; bare BPCHAR keeps NIL typmod.
+- NUMERIC(p) / DECIMAL(p) normalize to typmod \"p,0\".
+- FLOAT(p) maps 1..24 -> :float4 and 25..53 -> :float8 (with NIL typmod)."
   (when (and ci (stringp (colinfo-type ci)))
     (let ((trimmed (pg-trim-ws (colinfo-type ci))))
       (when (> (length trimmed) 0)
@@ -2875,10 +2885,28 @@ for COLINFO CI, or NIL if untyped."
                                elem)))
               (multiple-value-bind (base typmod)
                   (%pg-split-type-typmod (string-upcase (pg-trim-ws unqual)))
-                (let* ((canon (%pg-inherits-canonical-base base))
-                       (eff-typmod (if (and (eq canon :bpchar) (null typmod))
-                                       "1"
-                                       typmod)))
+                (let ((canon (%pg-inherits-canonical-base base))
+                      (eff-typmod typmod))
+                  (cond
+                    ;; Only bare CHAR / CHARACTER default to length 1; bare BPCHAR does not.
+                    ((and (null eff-typmod)
+                          (member base '("CHAR" "CHARACTER") :test #'string=))
+                     (setq eff-typmod "1"))
+                    ;; NUMERIC(p) == NUMERIC(p,0).
+                    ((and (eq canon :numeric)
+                          eff-typmod
+                          (not (position #\, eff-typmod))
+                          (%pg-parse-pos-int-typmod eff-typmod))
+                     (setq eff-typmod (concatenate 'string eff-typmod ",0")))
+                    ;; FLOAT(p): 1..24 -> real (:float4), 25..53 -> double precision (:float8).
+                    ((and (string= base "FLOAT") eff-typmod)
+                     (let ((p (%pg-parse-pos-int-typmod eff-typmod)))
+                       (when p
+                         (cond
+                           ((and (>= p 1) (<= p 24))
+                            (setq canon :float4 eff-typmod nil))
+                           ((and (>= p 25) (<= p 53))
+                            (setq canon :float8 eff-typmod nil)))))))
                   (cond
                     ((null canon) nil)
                     (arr-p (list* :array canon eff-typmod))
@@ -2895,25 +2923,30 @@ for COLINFO CI, or NIL if untyped."
            (> (length (pg-trim-ws (colinfo-generated-text ci))) 0))))
 
 (defun %pg-colinfo-defaults-equal-p (a b)
-  (let ((ta (and (stringp (colinfo-default-text a)) (pg-trim-ws (colinfo-default-text a))))
-        (tb (and (stringp (colinfo-default-text b)) (pg-trim-ws (colinfo-default-text b)))))
-    (if (and ta (> (length ta) 0) tb (> (length tb) 0))
-        (string= ta tb)
-        (equal (colinfo-default a) (colinfo-default b)))))
+  (if (and (not (null (colinfo-default a)))
+           (not (null (colinfo-default b))))
+      (equalp (colinfo-default a) (colinfo-default b))
+      (let ((ta (and (stringp (colinfo-default-text a)) (pg-trim-ws (colinfo-default-text a))))
+            (tb (and (stringp (colinfo-default-text b)) (pg-trim-ws (colinfo-default-text b)))))
+        (and ta tb (> (length ta) 0) (string= ta tb)))))
 
 (defun %pg-colinfo-gen-equal-p (a b)
   (and (eq (not (null (colinfo-generated-stored-p a)))
            (not (null (colinfo-generated-stored-p b))))
-       (let ((ta (and (stringp (colinfo-generated-text a))
-                      (pg-trim-ws (colinfo-generated-text a))))
-             (tb (and (stringp (colinfo-generated-text b))
-                      (pg-trim-ws (colinfo-generated-text b)))))
-         (if (and ta (> (length ta) 0) tb (> (length tb) 0))
-             (string= ta tb)
-             (equal (colinfo-generated-expr a) (colinfo-generated-expr b))))))
+       (if (and (not (null (colinfo-generated-expr a)))
+                (not (null (colinfo-generated-expr b))))
+           (equalp (colinfo-generated-expr a) (colinfo-generated-expr b))
+           (let ((ta (and (stringp (colinfo-generated-text a))
+                          (pg-trim-ws (colinfo-generated-text a))))
+                 (tb (and (stringp (colinfo-generated-text b))
+                          (pg-trim-ws (colinfo-generated-text b)))))
+             (and ta tb (> (length ta) 0) (string= ta tb))))))
 
 (defun %pg-merge-checks (existing-checks new-checks)
-  "Return a new list combining EXISTING-CHECKS and NEW-CHECKS without EQUAL duplicates."
+  "Return a new list combining EXISTING-CHECKS and NEW-CHECKS without EQUAL duplicates.
+Scope note: named-constraint identity and same-name/different-expression conflict
+detection are unavailable because colinfo-checks and asql-table-checks store
+unnamed AST expression lists."
   (let ((acc (copy-list existing-checks)))
     (dolist (chk new-checks acc)
       (unless (member chk acc :test #'equal)
@@ -3002,17 +3035,21 @@ Returns (VALUES merged-colinfo-list inherited-check-exprs)."
       (let ((pcols (asql-table-columns ptbl)))
         (dotimes (i (length pcols))
           (let* ((pc (aref pcols i))
-                 (ckey (string-downcase (colinfo-name pc)))
-                 (existing (gethash ckey col-map)))
-            (if (null existing)
-                (progn
-                  (when (and (%pg-colinfo-generated-p pc)
-                             (%pg-colinfo-has-default-p pc))
-                    (error 'sql-runtime-error :code "42P16"
-                           :message (format nil "column \"~A\" cannot have both a DEFAULT and a GENERATED expression"
-                                            (colinfo-name pc))))
-                  (setf (gethash ckey col-map) (%pg-copy-inherited-colinfo pc))
-                  (push ckey order))
+                 (pname (colinfo-name pc)))
+            (unless (and (stringp pname) (> (length pname) 0))
+              (error 'sql-runtime-error :code "42601"
+                     :message "parent column name must be a non-empty string"))
+            (when (and (%pg-colinfo-generated-p pc)
+                       (%pg-colinfo-has-default-p pc))
+              (error 'sql-runtime-error :code "42P16"
+                     :message (format nil "column \"~A\" cannot have both a DEFAULT and a GENERATED expression"
+                                      pname)))
+            (let* ((ckey (string-downcase pname))
+                   (existing (gethash ckey col-map)))
+              (if (null existing)
+                  (progn
+                    (setf (gethash ckey col-map) (%pg-copy-inherited-colinfo pc))
+                    (push ckey order))
                 (let ((ex-gen-p (%pg-colinfo-generated-p existing))
                       (pc-gen-p (%pg-colinfo-generated-p pc))
                       (ex-def-p (%pg-colinfo-has-default-p existing))
@@ -3050,13 +3087,17 @@ Returns (VALUES merged-colinfo-list inherited-check-exprs)."
                        (setf (gethash ckey default-conflicts) t)))
                     ((and (not ex-def-p) pc-def-p (not ex-gen-p))
                      (setf (colinfo-default existing) (colinfo-default pc)
-                           (colinfo-default-text existing) (colinfo-default-text pc))))))))))
+                           (colinfo-default-text existing) (colinfo-default-text pc)))))))))))
     ;; 2. Walk child's own columns, merging with inherited columns or appending.
     (dolist (cc child-list)
-      (let ((ckey (string-downcase (colinfo-name cc))))
+      (let ((cname (colinfo-name cc)))
+        (unless (and (stringp cname) (> (length cname) 0))
+          (error 'sql-runtime-error :code "42601"
+                 :message "child column name must be a non-empty string"))
+        (let ((ckey (string-downcase cname)))
         (when (gethash ckey seen-child)
           (error 'sql-runtime-error :code "42701"
-                 :message (format nil "duplicate column name: ~A" (colinfo-name cc))))
+                 :message (format nil "duplicate column name: ~A" cname)))
         (setf (gethash ckey seen-child) t)
         (let ((existing (gethash ckey col-map)))
           (if (null existing)
@@ -3104,7 +3145,7 @@ Returns (VALUES merged-colinfo-list inherited-check-exprs)."
                                              (colinfo-name existing))))
                    (setf (colinfo-default existing) (colinfo-default cc)
                          (colinfo-default-text existing) (colinfo-default-text cc))
-                   (remhash ckey default-conflicts))))))))
+                   (remhash ckey default-conflicts)))))))))
     ;; 3. Enforce unresolved parent conflicts and final invariants.
     (let ((merged (mapcar (lambda (ckey)
                             (let ((col (gethash ckey col-map)))
