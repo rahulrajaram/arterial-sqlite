@@ -9191,13 +9191,635 @@ renders that group's row as a compact JSON object.  Otherwise return NIL."
       (funcall sp ec)
       (eval-expr sp ec)))
 
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL WITHIN GROUP ordered-set & hypothetical-set aggregates (S230)
+;;;; ---------------------------------------------------------------------------
+
+(defparameter *pg-ordered-set-agg-names*
+  '("percentile_cont" "percentile_disc" "mode"))
+
+(defparameter *pg-hypothetical-set-agg-names*
+  '("rank" "dense_rank" "percent_rank" "cume_dist"))
+
+(defun %func-expr-within-group-safe (node)
+  "Return the WITHIN GROUP order-item list of FUNC-EXPR NODE when present,
+guarded for pre-merge ASTs lacking FUNC-EXPR-WITHIN-GROUP."
+  (and (func-expr-p node)
+       (fboundp 'asql.sql::func-expr-within-group)
+       (funcall 'asql.sql::func-expr-within-group node)))
+
+(defun %wg-node-p (node)
+  (not (null (%func-expr-within-group-safe node))))
+
+(defun %wg-subexprs-no-subquery (e)
+  "Direct sub-expressions of E including WITHIN GROUP ORDER BY items,
+never entering subqueries."
+  (let ((wg (%func-expr-within-group-safe e)))
+    (if wg
+        (append (expr-subexprs e) (mapcar #'order-item-expr wg))
+        (expr-subexprs e))))
+
+(defun %wg-expr-has-any-p (e)
+  (when e
+    (or (%wg-node-p e)
+        (some #'%wg-expr-has-any-p (%wg-subexprs-no-subquery e)))))
+
+(defun %wg-stmt-has-any-p (stmt)
+  "True when STMT references any WITHIN GROUP call in its clauses."
+  (or (some (lambda (it) (%wg-expr-has-any-p (select-item-expr it)))
+            (stmt-select-columns stmt))
+      (%wg-expr-has-any-p (stmt-select-where stmt))
+      (some #'%wg-expr-has-any-p (stmt-select-group-by stmt))
+      (%wg-expr-has-any-p (stmt-select-having stmt))
+      (some (lambda (oi) (%wg-expr-has-any-p (order-item-expr oi)))
+            (stmt-select-order-by stmt))))
+
+(defun %wg-expr-has-agg-p (e)
+  "True when E contains any regular aggregate or WITHIN GROUP aggregate call
+(never entering subqueries)."
+  (when e
+    (or (%wg-node-p e)
+        (aggregate-func-node-p e)
+        (some #'%wg-expr-has-agg-p (%wg-subexprs-no-subquery e)))))
+
+(defun %wg-validate-node (node)
+  "Validate a WITHIN GROUP FUNC-EXPR NODE against PostgreSQL 17.12 rules."
+  (let* ((nm (string-downcase (func-expr-name node)))
+         (wg-items (%func-expr-within-group-safe node))
+         (args (func-expr-args node))
+         (nargs (length args))
+         (nwg (length wg-items)))
+    (when (func-expr-over node)
+      (error 'sql-runtime-error :code "42809"
+             :message (format nil "cannot use WITHIN GROUP with window specification for ~A" nm)))
+    (when (func-expr-distinct node)
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "DISTINCT is not allowed in ordered-set aggregate ~A" nm)))
+    (when (func-expr-star node)
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "(*) is not allowed in ordered-set aggregate ~A" nm)))
+    (unless (or (member nm *pg-ordered-set-agg-names* :test #'string=)
+                (member nm *pg-hypothetical-set-agg-names* :test #'string=))
+      (error 'sql-runtime-error :code "42809"
+             :message (format nil "~A is not an ordered-set aggregate, so it cannot have WITHIN GROUP" nm)))
+    (dolist (a args)
+      (when (%wg-expr-has-agg-p a)
+        (error 'sql-runtime-error :code "42803"
+               :message "aggregate function calls cannot be nested")))
+    (when (and (func-expr-filter node) (%wg-expr-has-agg-p (func-expr-filter node)))
+      (error 'sql-runtime-error :code "42803"
+             :message "misuse of aggregate function in FILTER clause"))
+    (dolist (oi wg-items)
+      (when (%wg-expr-has-agg-p (order-item-expr oi))
+        (error 'sql-runtime-error :code "42803"
+               :message "aggregate function calls cannot be nested")))
+    (cond
+      ((or (string= nm "percentile_cont") (string= nm "percentile_disc"))
+       (unless (= nargs 1)
+         (error 'sql-runtime-error :code "42883"
+                :message (format nil "ordered-set aggregate ~A requires 1 direct argument" nm)))
+       (unless (= nwg 1)
+         (error 'sql-runtime-error :code "42883"
+                :message (format nil "ordered-set aggregate ~A requires 1 WITHIN GROUP ORDER BY item" nm))))
+      ((string= nm "mode")
+       (unless (= nargs 0)
+         (error 'sql-runtime-error :code "42883"
+                :message "ordered-set aggregate mode takes no direct arguments"))
+       (unless (= nwg 1)
+         (error 'sql-runtime-error :code "42883"
+                :message "ordered-set aggregate mode requires 1 WITHIN GROUP ORDER BY item")))
+      (t
+       (unless (and (>= nargs 1) (= nargs nwg))
+         (error 'sql-runtime-error :code "42883"
+                :message (format nil "hypothetical-set aggregate ~A requires matching direct and WITHIN GROUP argument counts" nm)))))))
+
+(defun %select-collect-agg-and-wg-nodes (stmt)
+  "Collect (VALUES REGULAR-AGG-NODES WITHIN-GROUP-NODES) for STMT, validating
+WITHIN GROUP usage without delegating to operators.lisp COLLECT-AGG-NODES."
+  (let ((reg-acc nil)
+        (wg-acc nil)
+        (pg-p (postgres-dialect-p)))
+    (when (%wg-expr-has-any-p (stmt-select-where stmt))
+      (error 'sql-runtime-error :code "42803"
+             :message "aggregate functions are not allowed in WHERE"))
+    (when (some #'%wg-expr-has-any-p (stmt-select-group-by stmt))
+      (error 'sql-runtime-error :code "42803"
+             :message "aggregate functions are not allowed in GROUP BY"))
+    (labels ((scan (e)
+               (when e
+                 (cond
+                   ((%wg-node-p e)
+                    (%wg-validate-node e)
+                    (pushnew e wg-acc :test #'eq))
+                   (t
+                    (when (and pg-p
+                               (func-expr-p e)
+                               (null (func-expr-over e))
+                               (let ((nm (string-downcase (func-expr-name e))))
+                                 (member nm *pg-ordered-set-agg-names* :test #'string=)))
+                      (error 'sql-runtime-error :code "42809"
+                             :message (format nil "WITHIN GROUP is required for ordered-set aggregate ~A"
+                                              (string-downcase (func-expr-name e)))))
+                    (when (aggregate-func-node-p e)
+                      (pushnew e reg-acc :test #'eq))
+                    (dolist (c (expr-subexprs e))
+                      (scan c)))))))
+      (dolist (it (stmt-select-columns stmt)) (scan (select-item-expr it)))
+      (scan (stmt-select-having stmt))
+      (dolist (oi (stmt-select-order-by stmt)) (scan (order-item-expr oi))))
+    (values (nreverse reg-acc) (nreverse wg-acc))))
+
+(defun %wg-resolve-col-pos (col groups)
+  "Resolve COL-EXPR against GROUPS to (GI . CI), or NIL if not found in GROUPS."
+  (let ((tbl (col-expr-table col))
+        (nm (col-expr-name col))
+        (eq-fn (if (postgres-dialect-p) #'string= #'string-equal))
+        (gi 0))
+    (dolist (g groups nil)
+      (when (or (null tbl) (and (car g) (funcall eq-fn (car g) tbl)))
+        (let ((names (cdr g)))
+          (dotimes (ci (length names))
+            (when (funcall eq-fn (aref names ci) nm)
+              (return-from %wg-resolve-col-pos (cons gi ci))))))
+      (incf gi))))
+
+(defun %wg-expr-in-group-by-p (expr group-by groups)
+  "True when EXPR matches any expression in GROUP-BY (directly or by resolved column)."
+  (some (lambda (g)
+          (or (%expr-equiv-p expr g)
+              (and (col-expr-p expr)
+                   (col-expr-p g)
+                   (let ((p1 (%wg-resolve-col-pos expr groups))
+                         (p2 (%wg-resolve-col-pos g groups)))
+                     (and p1 p2 (equal p1 p2))))))
+        group-by))
+
+(defun %wg-validate-direct-arg-grouping (wg-nodes group-by groups)
+  "In PostgreSQL mode, reject ungrouped local columns in direct arguments of
+WITHIN GROUP ordered-set / hypothetical-set aggregates (42803)."
+  (when (and (postgres-dialect-p) groups)
+    (labels ((check (e)
+               (when e
+                 (cond
+                   ((%wg-expr-in-group-by-p e group-by groups) nil)
+                   ((col-expr-p e)
+                    (when (%wg-resolve-col-pos e groups)
+                      (let ((label (if (col-expr-table e)
+                                       (format nil "~A.~A" (col-expr-table e) (col-expr-name e))
+                                       (col-expr-name e))))
+                        (error 'sql-runtime-error :code "42803"
+                               :message (format nil "column \"~A\" must appear in the GROUP BY clause or be used in an aggregate function"
+                                                label)))))
+                   (t
+                    (dolist (c (expr-subexprs e))
+                      (check c)))))))
+      (dolist (node wg-nodes)
+        (dolist (a (func-expr-args node))
+          (check a))))))
+
+(defun %wg-parse-fraction (val)
+  "Parse and validate a single percentile fraction in [0, 1].
+Returns :NULL for SQL NULL, or a finite double-float in [0.0d0, 1.0d0].
+Raises SQLSTATE 22023 for NaN, Infinity, < 0, or > 1."
+  (cond
+    ((or (sql-null-p val) (eq val :null)) :null)
+    ((let ((sk (pg-special-float-kind val)))
+       (when sk
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "percentile value ~A is not between 0 and 1"
+                                 (pg-special-float-string sk)))))
+     nil)
+    ((integerp val)
+     (let ((p (float val 1.0d0)))
+       (when (or (< p 0.0d0) (> p 1.0d0))
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "percentile value ~A is not between 0 and 1" val)))
+       p))
+    ((floatp val)
+     (cond
+       ((/= val val)
+        (error 'sql-runtime-error :code "22023"
+               :message "percentile value NaN is not between 0 and 1"))
+       ((/= (- val val) 0.0d0)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "percentile value ~A is not between 0 and 1"
+                                (if (< val 0.0d0) "-Infinity" "Infinity"))))
+       (t
+        (let ((p (float val 1.0d0)))
+          (when (or (< p 0.0d0) (> p 1.0d0))
+            (error 'sql-runtime-error :code "22023"
+                   :message (format nil "percentile value ~A is not between 0 and 1"
+                                    (sql-to-text p))))
+          p))))
+    ((stringp val)
+     (let* ((parsed (pg-parse-float val "double precision"))
+            (sk (pg-special-float-kind parsed)))
+       (when sk
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "percentile value ~A is not between 0 and 1"
+                                 (pg-special-float-string sk))))
+       (let ((p (float parsed 1.0d0)))
+         (when (or (/= p p) (< p 0.0d0) (> p 1.0d0))
+           (error 'sql-runtime-error :code "22023"
+                  :message (format nil "percentile value ~A is not between 0 and 1"
+                                   (sql-to-text p))))
+         p)))
+    (t
+     (error 'sql-runtime-error :code "22023"
+            :message (format nil "percentile value ~A is not between 0 and 1" val)))))
+
+(defun %wg-array-arg-p (arg-expr arg-val ec)
+  (and (not (sql-null-p arg-val))
+       (or (%pg-array-ast-p arg-expr ec)
+           (and (stringp arg-val)
+                (let ((ts (pg-trim-ws arg-val)))
+                  (and (>= (length ts) 2)
+                       (or (char= (char ts 0) #\{)
+                           (char= (char ts 0) #\[))))))))
+
+(defun %wg-validate-fraction-tree (tree depth)
+  (if (= depth 0)
+      (%wg-parse-fraction tree)
+      (dolist (ch tree)
+        (%wg-validate-fraction-tree ch (1- depth)))))
+
+(defun %wg-numeric-value (val fn-name)
+  (cond
+    ((integerp val) (float val 1.0d0))
+    ((floatp val)
+     (cond ((/= val val) "NaN")
+           ((/= (- val val) 0.0d0) (if (< val 0.0d0) "-Infinity" "Infinity"))
+           (t (float val 1.0d0))))
+    ((stringp val)
+     (let ((sk (pg-special-float-kind val)))
+       (if sk
+           (pg-special-float-string sk)
+           (pg-parse-float val "double precision"))))
+    (t
+     (error 'sql-runtime-error :code "22P02"
+            :message (format nil "~A requires numeric input" fn-name)))))
+
+(defun %wg-compare-numeric (a b dir coll)
+  (let* ((sa (pg-special-float-kind a))
+         (sb (pg-special-float-kind b))
+         (c (cond
+              ((or sa sb)
+               (let ((ra (case sa (:neg-inf 0) ((nil) 1) (:pos-inf 2) (:nan 3)))
+                     (rb (case sb (:neg-inf 0) ((nil) 1) (:pos-inf 2) (:nan 3))))
+                 (cond ((< ra rb) -1) ((> ra rb) 1) (t 0))))
+              (t (sql-value-compare a b coll)))))
+    (if (eq dir :desc) (- c) c)))
+
+(defun %wg-percentile-cont-scalar (p vec has-nan)
+  (when has-nan
+    (return-from %wg-percentile-cont-scalar "NaN"))
+  (let* ((n (length vec))
+         (rn (* p (float (1- n) 1.0d0)))
+         (frn (floor rn))
+         (crn (ceiling rn))
+         (lo (aref vec frn))
+         (hi (aref vec crn)))
+    (if (= frn crn)
+        lo
+        (let ((slo (pg-special-float-kind lo))
+              (shi (pg-special-float-kind hi)))
+          (cond
+            ((or slo shi)
+             (cond
+               ((or (eq slo :nan) (eq shi :nan)) "NaN")
+               ((and slo shi (not (eq slo shi))) "NaN")
+               (slo lo)
+               (t hi)))
+            (t
+             (+ lo (* (- rn (float frn 1.0d0)) (- hi lo)))))))))
+
+(defun %wg-percentile-disc-scalar (p vec)
+  (let* ((n (length vec))
+         (idx (max 0 (min (1- n) (1- (ceiling (* p (float n 1.0d0))))))))
+    (aref vec idx)))
+
+(defun %wg-collect-sorted-single (oi wg-rows groups db params outers numeric-p fn-name)
+  "Evaluate OI over WG-ROWS, drop NULLs, and sort non-NULL values.
+Returns (VALUES SORTED-VEC HAS-NAN)."
+  (let* ((expr (order-item-expr oi))
+         (dir (order-item-dir oi))
+         (nulls (agg-order-nulls-effective dir (order-item-nulls oi)))
+         (coll (expr-collation-name expr db groups))
+         (vals nil)
+         (has-nan nil))
+    (dolist (r wg-rows)
+      (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                            :db db :params params))
+             (v (eval-expr expr ec)))
+        (unless (sql-null-p v)
+          (if numeric-p
+              (let ((nv (%wg-numeric-value v fn-name)))
+                (when (eq (pg-special-float-kind nv) :nan)
+                  (setq has-nan t))
+                (push nv vals))
+              (push v vals)))))
+    (if (null vals)
+        (values (make-array 0) nil)
+        (let ((sorted (sort vals
+                            (lambda (a b)
+                              (< (if numeric-p
+                                     (%wg-compare-numeric a b dir coll)
+                                     (order-compare-values a b dir nulls coll))
+                                 0)))))
+          (values (coerce sorted 'vector) has-nan)))))
+
+(defun %wg-eval-percentile (node is-disc-p wg-rows groups db params outers direct-ec)
+  (let* ((fn-name (if is-disc-p "percentile_disc" "percentile_cont"))
+         (arg-expr (first (func-expr-args node)))
+         (oi (first (%func-expr-within-group-safe node)))
+         (arg-val (eval-expr arg-expr direct-ec)))
+    (if (%wg-array-arg-p arg-expr arg-val direct-ec)
+        (multiple-value-bind (tree dims) (%pg-array-parse-with-bounds arg-val)
+          (when (null dims)
+            (return-from %wg-eval-percentile "{}"))
+          (let ((depth (length dims)))
+            (%wg-validate-fraction-tree tree depth)
+            (multiple-value-bind (vec has-nan)
+                (%wg-collect-sorted-single oi wg-rows groups db params outers
+                                           (not is-disc-p) fn-name)
+              (when (= (length vec) 0)
+                (return-from %wg-eval-percentile +sql-null+))
+              (labels ((map-tree (tr d)
+                         (if (= d 0)
+                             (let ((p (%wg-parse-fraction tr)))
+                               (if (eq p :null)
+                                   +sql-null+
+                                   (if is-disc-p
+                                       (%wg-percentile-disc-scalar p vec)
+                                       (%wg-percentile-cont-scalar p vec has-nan))))
+                             (mapcar (lambda (ch) (map-tree ch (1- d))) tr))))
+                (%pg-render-array-tree (map-tree tree depth) depth)))))
+        (let ((p (%wg-parse-fraction arg-val)))
+          (when (eq p :null)
+            (return-from %wg-eval-percentile +sql-null+))
+          (multiple-value-bind (vec has-nan)
+              (%wg-collect-sorted-single oi wg-rows groups db params outers
+                                         (not is-disc-p) fn-name)
+            (when (= (length vec) 0)
+              (return-from %wg-eval-percentile +sql-null+))
+            (if is-disc-p
+                (%wg-percentile-disc-scalar p vec)
+                (%wg-percentile-cont-scalar p vec has-nan)))))))
+
+(defun %wg-eval-mode (node wg-rows groups db params outers)
+  (let* ((oi (first (%func-expr-within-group-safe node)))
+         (dir (order-item-dir oi))
+         (nulls (agg-order-nulls-effective dir (order-item-nulls oi)))
+         (coll (expr-collation-name (order-item-expr oi) db groups)))
+    (multiple-value-bind (vec _has-nan)
+        (%wg-collect-sorted-single oi wg-rows groups db params outers nil "mode")
+      (declare (ignore _has-nan))
+      (let ((n (length vec)))
+        (when (= n 0)
+          (return-from %wg-eval-mode +sql-null+))
+        (let ((best-val (aref vec 0))
+              (best-cnt 1)
+              (cur-val (aref vec 0))
+              (cur-cnt 1))
+          (loop for i from 1 below n do
+            (let ((v (aref vec i)))
+              (if (= (order-compare-values v cur-val dir nulls coll) 0)
+                  (incf cur-cnt)
+                  (progn
+                    (when (> cur-cnt best-cnt)
+                      (setq best-val cur-val best-cnt cur-cnt))
+                    (setq cur-val v cur-cnt 1)))))
+          (when (> cur-cnt best-cnt)
+            (setq best-val cur-val))
+          best-val)))))
+
+(defun %wg-coerce-hyp-val (val sample-val)
+  (cond
+    ((sql-null-p val) val)
+    ((and (stringp val) (integerp sample-val))
+     (pg-parse-integer val "integer"))
+    ((and (stringp val) (floatp sample-val))
+     (pg-parse-float val "double precision"))
+    ((and (or (integerp val) (floatp val))
+          (stringp sample-val)
+          (null (pg-special-float-kind sample-val)))
+     (error 'sql-runtime-error :code "42804"
+            :message (format nil "WITHIN GROUP types text and ~A cannot be matched"
+                             (if (integerp val) "integer" "double precision"))))
+    (t val)))
+
+(defun %wg-eval-hypothetical (node nm wg-rows groups db params outers direct-ec)
+  (let* ((wg-items (%func-expr-within-group-safe node))
+         (eff-items (mapcar (lambda (oi)
+                              (let ((dir (order-item-dir oi)))
+                                (make-order-item
+                                 :expr (order-item-expr oi)
+                                 :dir dir
+                                 :nulls (agg-order-nulls-effective
+                                         dir (order-item-nulls oi)))))
+                            wg-items))
+         (colls (mapcar (lambda (oi)
+                          (expr-collation-name (order-item-expr oi) db groups))
+                        wg-items))
+         (hyp-raw (mapcar (lambda (a) (eval-expr a direct-ec))
+                          (func-expr-args node)))
+         (row-keys nil))
+    (dolist (r wg-rows)
+      (let ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                           :db db :params params)))
+        (push (mapcar (lambda (oi) (eval-expr (order-item-expr oi) ec))
+                      wg-items)
+              row-keys)))
+    (setq row-keys (nreverse row-keys))
+    ;; Coerce hypothetical direct arguments against sample non-NULL column values
+    (let ((hyp-vals nil)
+          (j 0))
+      (dolist (hv hyp-raw)
+        (let ((sample nil))
+          (dolist (rk row-keys)
+            (let ((cv (nth j rk)))
+              (unless (sql-null-p cv)
+                (setq sample cv)
+                (return))))
+          (push (if sample (%wg-coerce-hyp-val hv sample) hv) hyp-vals))
+        (incf j))
+      (setq hyp-vals (nreverse hyp-vals))
+      (let ((n (length row-keys))
+            (strict-before 0)
+            (equal-count 0)
+            (before-keys nil))
+        (dolist (rk row-keys)
+          (let ((c (compare-key-lists rk hyp-vals eff-items colls)))
+            (cond ((< c 0)
+                   (incf strict-before)
+                   (push rk before-keys))
+                  ((= c 0)
+                   (incf equal-count)))))
+        (cond
+          ((string= nm "rank")
+           (1+ strict-before))
+          ((string= nm "dense_rank")
+           (let ((distinct-before 0))
+             (when before-keys
+               (let ((sorted (sort before-keys
+                                   (lambda (a b)
+                                     (< (compare-key-lists a b eff-items colls) 0)))))
+                 (setq distinct-before 1)
+                 (let ((prev (first sorted)))
+                   (dolist (k (rest sorted))
+                     (when (/= (compare-key-lists k prev eff-items colls) 0)
+                       (incf distinct-before)
+                       (setq prev k))))))
+             (1+ distinct-before)))
+          ((string= nm "percent_rank")
+           (if (zerop n)
+               0.0d0
+               (float (/ strict-before n) 1.0d0)))
+          ((string= nm "cume_dist")
+           (float (/ (+ strict-before equal-count 1) (1+ n)) 1.0d0)))))))
+
+(defun %wg-compute-bucket-values (wg-nodes rows groups db params outers bframe amap)
+  "Evaluate all WITHIN GROUP aggregate nodes for one bucket and return an EQ hash table."
+  (let ((wg-amap (make-hash-table :test 'eq))
+        (direct-ec (make-ectx :frame bframe :outers outers :db db :params params :agg amap)))
+    (dolist (node wg-nodes wg-amap)
+      (let* ((nm (string-downcase (func-expr-name node)))
+             (wg-rows (aggregate-filter-rows node rows groups db params outers))
+             (val (cond
+                    ((string= nm "percentile_cont")
+                     (%wg-eval-percentile node nil wg-rows groups db params outers direct-ec))
+                    ((string= nm "percentile_disc")
+                     (%wg-eval-percentile node t wg-rows groups db params outers direct-ec))
+                    ((string= nm "mode")
+                     (%wg-eval-mode node wg-rows groups db params outers))
+                    (t
+                     (%wg-eval-hypothetical node nm wg-rows groups db params outers direct-ec)))))
+        (setf (gethash node wg-amap) val)))))
+
+(defun %wg-subst-expr (e wg-amap)
+  "Return a copy of expression E with every node present in WG-AMAP replaced
+by a LIT-EXPR holding its computed bucket value.  Preserves EQ identity for
+subtrees containing no WG-AMAP keys (so window-node hashes remain valid)."
+  (cond
+    ((null e) nil)
+    ((and (func-expr-p e) (nth-value 1 (gethash e wg-amap)))
+     (let ((v (gethash e wg-amap)))
+       (make-lit-expr :value (if (sql-null-p v) :null v))))
+    ((not (%wg-expr-has-any-p e)) e)
+    ((unary-expr-p e)
+     (make-unary-expr :op (unary-expr-op e)
+                      :arg (%wg-subst-expr (unary-expr-arg e) wg-amap)))
+    ((binary-expr-p e)
+     (make-binary-expr :op (binary-expr-op e)
+                       :left (%wg-subst-expr (binary-expr-left e) wg-amap)
+                       :right (%wg-subst-expr (binary-expr-right e) wg-amap)))
+    ((func-expr-p e)
+     (let ((wg (%func-expr-within-group-safe e)))
+       (if wg
+           (make-func-expr :name (func-expr-name e)
+                           :args (mapcar (lambda (a) (%wg-subst-expr a wg-amap))
+                                         (func-expr-args e))
+                           :distinct (func-expr-distinct e)
+                           :star (func-expr-star e)
+                           :filter (when (func-expr-filter e)
+                                     (%wg-subst-expr (func-expr-filter e) wg-amap))
+                           :over (func-expr-over e)
+                           :order-by (func-expr-order-by e)
+                           :within-group wg)
+           (make-func-expr :name (func-expr-name e)
+                           :args (mapcar (lambda (a) (%wg-subst-expr a wg-amap))
+                                         (func-expr-args e))
+                           :distinct (func-expr-distinct e)
+                           :star (func-expr-star e)
+                           :filter (when (func-expr-filter e)
+                                     (%wg-subst-expr (func-expr-filter e) wg-amap))
+                           :over (func-expr-over e)
+                           :order-by (func-expr-order-by e)))))
+    ((case-expr-p e)
+     (make-case-expr :operand (when (case-expr-operand e)
+                                (%wg-subst-expr (case-expr-operand e) wg-amap))
+                     :whens (mapcar (lambda (w)
+                                      (cons (%wg-subst-expr (car w) wg-amap)
+                                            (%wg-subst-expr (cdr w) wg-amap)))
+                                    (case-expr-whens e))
+                     :else (when (case-expr-else e)
+                             (%wg-subst-expr (case-expr-else e) wg-amap))))
+    ((cast-expr-p e)
+     (make-cast-expr :arg (%wg-subst-expr (cast-expr-arg e) wg-amap)
+                     :type (cast-expr-type e)))
+    ((between-expr-p e)
+     (make-between-expr :arg (%wg-subst-expr (between-expr-arg e) wg-amap)
+                        :low (%wg-subst-expr (between-expr-low e) wg-amap)
+                        :high (%wg-subst-expr (between-expr-high e) wg-amap)
+                        :not-p (between-expr-not-p e)))
+    ((in-expr-p e)
+     (make-in-expr :arg (%wg-subst-expr (in-expr-arg e) wg-amap)
+                   :items (mapcar (lambda (it) (%wg-subst-expr it wg-amap))
+                                  (in-expr-items e))
+                   :query (in-expr-query e)
+                   :not-p (in-expr-not-p e)))
+    ((like-expr-p e)
+     (make-like-expr :arg (%wg-subst-expr (like-expr-arg e) wg-amap)
+                     :pattern (%wg-subst-expr (like-expr-pattern e) wg-amap)
+                     :escape (when (like-expr-escape e)
+                               (%wg-subst-expr (like-expr-escape e) wg-amap))
+                     :not-p (like-expr-not-p e)
+                     :glob-p (like-expr-glob-p e)
+                     :ilike-p (like-expr-ilike-p e)))
+    ((is-null-expr-p e)
+     (make-is-null-expr :arg (%wg-subst-expr (is-null-expr-arg e) wg-amap)
+                        :not-p (is-null-expr-not-p e)))
+    ((is-distinct-expr-p e)
+     (make-is-distinct-expr :left (%wg-subst-expr (is-distinct-expr-left e) wg-amap)
+                            :right (%wg-subst-expr (is-distinct-expr-right e) wg-amap)
+                            :not-p (is-distinct-expr-not-p e)))
+    ((collate-expr-p e)
+     (make-collate-expr :arg (%wg-subst-expr (collate-expr-arg e) wg-amap)
+                        :collation (collate-expr-collation e)))
+    ((row-expr-p e)
+     (make-row-expr :items (mapcar (lambda (it) (%wg-subst-expr it wg-amap))
+                                   (row-expr-items e))))
+    (t e)))
+
+(defun %wg-sort-records (records outnames order-items rec-wg-map db params outers groups)
+  "Sort OROW RECORDS when ORDER-ITEMS contains WITHIN GROUP aggregate nodes.
+Check positional indices against the original ORDER-ITEM expression so a
+substituted integer aggregate result (e.g. 10) is never misinterpreted as
+an ORDER BY column position."
+  (let ((pairs nil)
+        (colls (mapcar (lambda (oi) (expr-collation-name (order-item-expr oi) db groups))
+                       order-items)))
+    (dolist (rec records)
+      (let* ((wg-amap (gethash rec rec-wg-map))
+             (rowvals (orow-values rec))
+             (outgroup (make-colgroup :alias nil :names outnames :values rowvals))
+             (frame (make-rowframe :groups (list outgroup)))
+             (baseframe (orow-base-frame rec))
+             (ec (make-ectx :frame frame
+                            :outers (if baseframe (cons baseframe outers) outers)
+                            :db db :params params
+                            :agg (orow-agg rec)))
+             (keys (mapcar (lambda (oi)
+                             (let* ((orig-e (order-item-expr oi))
+                                    (pos (order-positional-index orig-e outnames)))
+                               (if pos
+                                   (aref rowvals pos)
+                                   (eval-expr (if wg-amap
+                                                  (%wg-subst-expr orig-e wg-amap)
+                                                  orig-e)
+                                              ec))))
+                           order-items)))
+        (push (cons rec keys) pairs)))
+    (mapcar #'car (sort-pairs-by-keys (nreverse pairs) order-items colls))))
+
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
   (let ((has-inh (and (postgres-dialect-p)
-                      (%inherits-from-has-descendants-p db (stmt-select-from stmt)))))
+                      (%inherits-from-has-descendants-p db (stmt-select-from stmt))))
+        (has-wg (%wg-stmt-has-any-p stmt)))
     ;; Fast path for plain single-table point lookup `SELECT c1, ... FROM t WHERE k = lit`.
-    (when (and (null outer-ectx) (not has-inh))
+    (when (and (null outer-ectx) (not has-inh) (not has-wg))
       (multiple-value-bind (pcols prows phit)
           (%exec-simple-point-lookup stmt db params)
         (when phit
@@ -9221,16 +9843,16 @@ Returns (values COLUMN-NAMES ROWS)."
            (*implicit-rowid-orig-cols* (when (or use-rowid use-tableoid)
                                          (make-hash-table :test 'eq))))
       (multiple-value-bind (fcols frows fused)
-          (if (or use-rowid has-inh)
+          (if (or use-rowid has-inh has-wg)
               (values nil nil nil)
               (%fused-join-aggregate-fast stmt db params outers))
-        (when (and (not fused) (not use-rowid) (not has-inh) (null outer-ectx))
+        (when (and (not fused) (not use-rowid) (not has-inh) (not has-wg) (null outer-ectx))
           (multiple-value-setq (fcols frows fused)
             (%exec-fused-join-group-by-cond stmt db params outers)))
-        (when (and (not fused) (not use-rowid) (not has-inh) (null outer-ectx))
+        (when (and (not fused) (not use-rowid) (not has-inh) (not has-wg) (null outer-ectx))
           (multiple-value-setq (fcols frows fused)
             (%exec-fused-join-group-by-semi stmt db params outers)))
-        (when (and (not fused) (not use-rowid) (not has-inh) (null outer-ectx))
+        (when (and (not fused) (not use-rowid) (not has-inh) (not has-wg) (null outer-ectx))
           (multiple-value-setq (fcols frows fused)
             (%exec-fused-multi-join-group-by stmt db params outers)))
         (if fused
@@ -9273,7 +9895,13 @@ Returns (values COLUMN-NAMES ROWS)."
                  (win-nodes (validate-window-usage stmt))
                  (group-by (expand-group-by (stmt-select-group-by stmt) stmt))
                  (outer-agg-map (and outer-ectx (ectx-agg outer-ectx)))
-                 (own-agg-nodes (let ((raw (collect-agg-nodes stmt)))
+                 (wg-nodes nil)
+                 (own-agg-nodes (let ((raw (if has-wg
+                                               (multiple-value-bind (reg wg)
+                                                   (%select-collect-agg-and-wg-nodes stmt)
+                                                 (setq wg-nodes wg)
+                                                 reg)
+                                               (collect-agg-nodes stmt))))
                                   (if outer-agg-map
                                       (remove-if (lambda (n)
                                                    (nth-value 1 (gethash n outer-agg-map)))
@@ -9281,7 +9909,7 @@ Returns (values COLUMN-NAMES ROWS)."
                                       raw)))
                  (lifted-agg-nodes (%collect-lifted-outer-aggs stmt groups db outer-agg-map))
                  (agg-nodes (nconc own-agg-nodes lifted-agg-nodes))
-                 (is-agg (or group-by agg-nodes))
+                 (is-agg (or group-by agg-nodes wg-nodes))
                  (cwhere (when remaining-where
                            (let* ((cs (conjuncts remaining-where))
                                   (has-sq-p nil))
@@ -9461,6 +10089,11 @@ Returns (values COLUMN-NAMES ROWS)."
                 (let ((records nil)
                       (win-cols nil)
                       (win-row-idx nil)
+                      (rec-wg-map (when wg-nodes (make-hash-table :test 'eq)))
+                      (wg-order-by-p (and wg-nodes
+                                          (some (lambda (oi)
+                                                  (%wg-expr-has-any-p (order-item-expr oi)))
+                                                (stmt-select-order-by stmt))))
                       (win-ob-p (and win-nodes (order-by-has-window-p (stmt-select-order-by stmt)))))
                   (when cwhere
                     (let* ((frame (make-reusable-frame groups))
@@ -9501,6 +10134,7 @@ Returns (values COLUMN-NAMES ROWS)."
                         (when (and group-by
                                    (null having)
                                    (null win-nodes)
+                                   (null wg-nodes)
                                    (null lifted-agg-nodes)
                                    (null outer-agg-map)
                                    (null (stmt-select-distinct stmt))
@@ -9528,6 +10162,8 @@ Returns (values COLUMN-NAMES ROWS)."
                                                   :db db :params params))
                                (agg-specs (%compile-agg-specs agg-nodes groups db))
                                (buckets nil))
+                        (when wg-nodes
+                          (%wg-validate-direct-arg-grouping wg-nodes group-by groups))
                         (if group-by
                             (let* ((tbl (make-hash-table :test 'equal))
                                    (cgby (mapcar (lambda (e) (compile-query-expr e groups db)) group-by))
@@ -9609,7 +10245,8 @@ Returns (values COLUMN-NAMES ROWS)."
                                                        having)
                                                       (when found t))))))
                               (mm-spec (%sqlite-minmax-bare-col-spec agg-specs proj having group-by pg-p))
-                              (passing nil))
+                              (passing nil)
+                              (passing-wg nil))
                           (when (and pg-p having
                                      (or (and (lit-expr-p having)
                                               (not (lit-expr-bool-p having))
@@ -9640,10 +10277,23 @@ Returns (values COLUMN-NAMES ROWS)."
                                              (setf (gethash k amap) v)))
                                          outer-agg-map))
                               (let* ((bframe (row->frame groups rep))
+                                     (wg-amap (when wg-nodes
+                                                (%wg-compute-bucket-values
+                                                 wg-nodes (gbucket-rows b) groups
+                                                 db params outers bframe amap)))
+                                     (eff-having (if (and wg-amap having)
+                                                     (%wg-subst-expr having wg-amap)
+                                                     having))
                                      (ec (make-ectx :frame bframe :outers outers :db db :params params
                                                     :agg amap)))
                                 (when (if having-aliases
-                                          (let* ((vals (provisional-project-values proj ec ncols))
+                                          (let* ((eff-proj (if wg-amap
+                                                               (mapcar (lambda (p)
+                                                                         (cons (%wg-subst-expr (car p) wg-amap)
+                                                                               (cdr p)))
+                                                                       proj)
+                                                               proj))
+                                                 (vals (provisional-project-values eff-proj ec ncols))
                                                  (alias-frame (make-rowframe
                                                                :groups (list (make-colgroup
                                                                               :alias nil
@@ -9652,19 +10302,63 @@ Returns (values COLUMN-NAMES ROWS)."
                                                  (hec (make-ectx :frame bframe
                                                                  :outers (cons alias-frame outers)
                                                                  :db db :params params :agg amap)))
-                                            (sql-truthy-p (eval-expr having hec)))
-                                          (or (null having) (sql-truthy-p (eval-expr having ec))))
-                                  (push ec passing)))))
+                                            (sql-truthy-p (eval-expr eff-having hec)))
+                                          (or (null eff-having) (sql-truthy-p (eval-expr eff-having ec))))
+                                  (push ec passing)
+                                  (when wg-amap
+                                    (push wg-amap passing-wg))))))
                           (setq passing (nreverse passing))
-                          (let ((cproj (when win-nodes
-                                         (let ((v (make-array ncols))
-                                               (pidx 0))
-                                           (dolist (p proj v)
-                                             (setf (aref v pidx) (compile-query-expr (car p) groups db))
-                                             (incf pidx))))))
-                            (setq win-cols (compute-window-columns win-nodes passing db params groups))
-                            (multiple-value-setq (records win-row-idx)
-                              (project-records-with-windows passing win-cols proj ncols cproj win-ob-p))))))
+                          (when wg-nodes
+                            (setq passing-wg (nreverse passing-wg)))
+                          (if wg-nodes
+                              (progn
+                                (setq win-cols (compute-window-columns win-nodes passing db params groups))
+                                (let ((row-idx-ht (when win-ob-p (make-hash-table :test 'eq)))
+                                      (win-ht (when win-cols (make-hash-table :test 'eq)))
+                                      (recs nil)
+                                      (ri 0))
+                                  (do ((ecs-it passing (cdr ecs-it))
+                                       (wg-it passing-wg (cdr wg-it)))
+                                      ((null ecs-it))
+                                    (let ((ec (car ecs-it))
+                                          (wg-amap (car wg-it)))
+                                      (when win-ht
+                                        (clrhash win-ht)
+                                        (dolist (wc win-cols)
+                                          (setf (gethash (car wc) win-ht) (aref (cdr wc) ri))))
+                                      (let* ((eval-ec (if win-ht
+                                                          (make-ectx :frame (ectx-frame ec)
+                                                                     :outers (ectx-outers ec)
+                                                                     :db (ectx-db ec)
+                                                                     :params (ectx-params ec)
+                                                                     :agg (ectx-agg ec)
+                                                                     :win win-ht)
+                                                          ec))
+                                             (vals (make-array ncols))
+                                             (i 0))
+                                        (dolist (p proj)
+                                          (setf (aref vals i)
+                                                (eval-expr (%wg-subst-expr (car p) wg-amap) eval-ec))
+                                          (incf i))
+                                        (let ((rec (make-orow :values vals
+                                                              :base-frame (ectx-frame ec)
+                                                              :agg (ectx-agg ec))))
+                                          (setf (gethash rec rec-wg-map) wg-amap)
+                                          (when row-idx-ht
+                                            (setf (gethash rec row-idx-ht) ri))
+                                          (push rec recs))))
+                                    (incf ri))
+                                  (setq records (nreverse recs))
+                                  (setq win-row-idx row-idx-ht)))
+                              (let ((cproj (when win-nodes
+                                             (let ((v (make-array ncols))
+                                                   (pidx 0))
+                                               (dolist (p proj v)
+                                                 (setf (aref v pidx) (compile-query-expr (car p) groups db))
+                                                 (incf pidx))))))
+                                (setq win-cols (compute-window-columns win-nodes passing db params groups))
+                                (multiple-value-setq (records win-row-idx)
+                                  (project-records-with-windows passing win-cols proj ncols cproj win-ob-p)))))))
                       (let ((ecs nil)
                             (cproj (when win-nodes
                                      (let ((v (make-array ncols))
@@ -9687,11 +10381,15 @@ Returns (values COLUMN-NAMES ROWS)."
                       (distinct-on
                        (when order-by
                          (setq records
-                               (if win-row-idx
-                                   (sort-records-with-windows records win-cols win-row-idx
-                                                              outnames order-by db params outers groups)
-                                   (%sort-records-fast records outnames proj
-                                                       order-by db params outers groups))))
+                               (cond
+                                 (win-row-idx
+                                  (sort-records-with-windows records win-cols win-row-idx
+                                                             outnames order-by db params outers groups))
+                                 (wg-order-by-p
+                                  (%wg-sort-records records outnames order-by rec-wg-map db params outers groups))
+                                 (t
+                                  (%sort-records-fast records outnames proj
+                                                      order-by db params outers groups)))))
                        (setq records (%dedup-distinct-on records distinct-on outnames
                                                          db params outers groups)))
                       (t
@@ -9712,11 +10410,15 @@ Returns (values COLUMN-NAMES ROWS)."
                            (setq records (nreverse acc))))
                        (when order-by
                          (setq records
-                               (if win-row-idx
-                                   (sort-records-with-windows records win-cols win-row-idx
-                                                              outnames order-by db params outers groups)
-                                   (%sort-records-fast records outnames proj
-                                                       order-by db params outers groups)))))))
+                               (cond
+                                 (win-row-idx
+                                  (sort-records-with-windows records win-cols win-row-idx
+                                                             outnames order-by db params outers groups))
+                                 (wg-order-by-p
+                                  (%wg-sort-records records outnames order-by rec-wg-map db params outers groups))
+                                 (t
+                                  (%sort-records-fast records outnames proj
+                                                      order-by db params outers groups))))))))
                   ;; ---- LIMIT / OFFSET ----------------------------------------------------
                   (setq records (apply-limit-offset records
                                                     (stmt-select-limit stmt)
