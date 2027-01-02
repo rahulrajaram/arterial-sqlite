@@ -204,6 +204,11 @@ LISP_HARNESS = r"""
       "WITH RECURSIVE sg(f,t,label) AS (SELECT * FROM graph g UNION ALL SELECT g.* FROM graph g, sg WHERE g.f=sg.t) SELECT * FROM sg"
       :cycle-clause (list :cols '("f" "t") :mark-col "is_cycle" :true-val t-expr :false-val i-expr :path-col "path")))
 
+  ;; 13. Nested UNION ALL on RHS of recursive CTE with SEARCH (with.sql:522 -> PG 42601)
+  (test-run-cte "err_search_rhs_setop" db
+    "WITH RECURSIVE sg(f,t,label) AS (SELECT * FROM graph0 g UNION ALL (SELECT * FROM graph0 g UNION ALL SELECT g.* FROM graph0 g, sg WHERE g.f=sg.t)) SELECT * FROM sg"
+    :search-clause '(:mode :depth :cols ("f" "t") :seq-col "seq"))
+
   (close-db db))
 """
 
@@ -423,6 +428,7 @@ class TestPgW43S211Select(unittest.TestCase):
             "err_seq_eq_mark": "42701",
             "err_seq_eq_path": "42701",
             "err_cycle_type_mismatch": "42804",
+            "err_search_rhs_setop": "42601",
         }
         for name, code in expected.items():
             r = self._get(name)
