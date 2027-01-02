@@ -4263,6 +4263,9 @@ containing only resolved permanent target names when mixed."
                                         (setting-get db "transaction_read_only")))
                             (saved-def (when (and (consp stmt) (eq (car stmt) :commit-chain))
                                          (setting-get db "transaction_deferrable"))))
+                      (when (and chain-p (not was-tx-active))
+                        (error 'sql-runtime-error :code "25P01"
+                               :message "COMMIT AND CHAIN can only be used in transaction blocks"))
                       ;; Persist attached dirty DBs BEFORE exec-commit clears tx-active /
                       ;; tx-snapshot, so a 40001/55P03/I/O failure on aux leaves main
                       ;; rollbackable (no 2PC super-journal if main later fails).
@@ -4277,15 +4280,16 @@ containing only resolved permanent target names when mixed."
                             (unwind-protect
                                  (prog1 (exec-commit db)
                                    (setq committed-p t)
-                                   (%type-tx-commit db)
-                                   (%deferred-constraints-tx-commit db)
-                                   (%pg-seq-tx-commit db)
-                                   (%pg-role-tx-commit db)
-                                   (%pg-ddl-side-tx-commit db)
-                                   (when (fboundp 'pg-cursor-on-tx-commit)
-                                     (funcall 'pg-cursor-on-tx-commit db))
-                                   (when (fboundp 'pg-identity-on-tx-commit)
-                                     (funcall 'pg-identity-on-tx-commit db)))
+                                   (when was-tx-active
+                                     (%type-tx-commit db)
+                                     (%deferred-constraints-tx-commit db)
+                                     (%pg-seq-tx-commit db)
+                                     (%pg-role-tx-commit db)
+                                     (%pg-ddl-side-tx-commit db)
+                                     (when (fboundp 'pg-cursor-on-tx-commit)
+                                       (funcall 'pg-cursor-on-tx-commit db))
+                                     (when (fboundp 'pg-identity-on-tx-commit)
+                                       (funcall 'pg-identity-on-tx-commit db))))
                               (when (and *pg-seq-commit-added*
                                          (not committed-p)
                                          (cdr *pg-seq-commit-added*))
@@ -4320,18 +4324,22 @@ containing only resolved permanent target names when mixed."
                                         (setting-get db "transaction_read_only")))
                             (saved-def (when (and (consp stmt) (eq (car stmt) :rollback-chain))
                                          (setting-get db "transaction_deferrable"))))
+                      (when (and chain-p (not was-tx-active))
+                        (error 'sql-runtime-error :code "25P01"
+                               :message "ROLLBACK AND CHAIN can only be used in transaction blocks"))
                       (prog1
                           (unwind-protect
                                (prog1 (exec-rollback db)
-                                 (%type-tx-rollback db)
-                                 (%deferred-constraints-tx-rollback db)
-                                 (%pg-seq-tx-rollback db)
-                                 (%pg-role-tx-rollback db)
-                                 (%pg-ddl-side-tx-rollback db)
-                                 (when (fboundp 'pg-cursor-on-tx-rollback)
-                                   (funcall 'pg-cursor-on-tx-rollback db))
-                                 (when (fboundp 'pg-identity-on-tx-rollback)
-                                   (funcall 'pg-identity-on-tx-rollback db)))
+                                 (when was-tx-active
+                                   (%type-tx-rollback db)
+                                   (%deferred-constraints-tx-rollback db)
+                                   (%pg-seq-tx-rollback db)
+                                   (%pg-role-tx-rollback db)
+                                   (%pg-ddl-side-tx-rollback db)
+                                   (when (fboundp 'pg-cursor-on-tx-rollback)
+                                     (funcall 'pg-cursor-on-tx-rollback db))
+                                   (when (fboundp 'pg-identity-on-tx-rollback)
+                                     (funcall 'pg-identity-on-tx-rollback db))))
                             (%invalidate-index-flags-cache))
                         (when chain-p
                           (exec-begin db)
@@ -5622,7 +5630,7 @@ SQLite by refusing non-constant DEFAULT expressions on non-empty tables."
 marking UNIQUE constraints created with NULLS NOT DISTINCT.")
 
 (defvar *db-unique-deferrable* (%make-weak-db-table)
-  "Weak map DB -> hash-table(canon-table-key -> hash-table(sorted-col-idxs -> plist(:name ... :deferrable t :initially-deferred ...)))
+  "Weak map DB -> hash-table(canon-table-key -> hash-table(sorted-col-idxs -> list of plist(:name ... :deferrable t :initially-deferred ...)))
 storing DEFERRABLE / INITIALLY DEFERRED metadata for UNIQUE and PRIMARY KEY constraints.")
 
 (defvar *db-col-storage* (%make-weak-db-table)
@@ -5893,21 +5901,35 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
 (defvar *db-pg-ddl-side-tx-state* (%make-weak-db-table)
   "Weak map DB -> PG-DDL-SIDE-TX-STATE snapshotting NND, column storage, ACL, aggregate, rule, cast, policy, comment, enum, operator, cursor, and unique-deferrable catalogs.")
 
+(defun %copy-unique-deferrable-plist (plist)
+  (when plist
+    (let ((nm (getf plist :name)))
+      (list :name (if (stringp nm) (copy-seq nm) nm)
+            :deferrable (getf plist :deferrable)
+            :initially-deferred (getf plist :initially-deferred)))))
+
+(defun %copy-unique-deferrable-bucket (bucket)
+  (when bucket
+    (mapcar #'%copy-unique-deferrable-plist bucket)))
+
 (defun %copy-unique-deferrable-ht (ht)
-  "Deep copy HT mapping canon-table-key -> inner-ht(sorted-col-idxs -> plist), or NIL when empty."
+  "Deep copy HT mapping canon-table-key -> inner-ht(sorted-col-idxs -> list of plists), or NIL when empty."
   (when (and ht (> (hash-table-count ht) 0))
     (let ((copy (make-hash-table :test 'equal)))
       (maphash (lambda (tkey inner)
                  (when (and inner (> (hash-table-count inner) 0))
                    (let ((icopy (make-hash-table :test 'equal)))
-                     (maphash (lambda (idxs plist)
-                                (setf (gethash (copy-list idxs) icopy)
-                                      (copy-list plist)))
+                     (maphash (lambda (idxs bucket)
+                                (when bucket
+                                  (setf (gethash (copy-list idxs) icopy)
+                                        (%copy-unique-deferrable-bucket bucket))))
                               inner)
-                     (setf (gethash (if (stringp tkey) (copy-seq tkey) tkey) copy)
-                           icopy))))
+                     (when (> (hash-table-count icopy) 0)
+                       (setf (gethash (if (stringp tkey) (copy-seq tkey) tkey) copy)
+                             icopy)))))
                ht)
-      copy)))
+      (when (> (hash-table-count copy) 0)
+        copy))))
 
 (defun %snapshot-unique-deferrable (db)
   (with-type-catalog-lock
@@ -6184,13 +6206,6 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
                 (values nil nil))))
         (values nil nil))))
 
-(defun %copy-unique-deferrable-plist (plist)
-  (when plist
-    (let ((nm (getf plist :name)))
-      (list :name (if (stringp nm) (copy-seq nm) nm)
-            :deferrable (getf plist :deferrable)
-            :initially-deferred (getf plist :initially-deferred)))))
-
 (defun %unique-deferrable-put-table (db raw-tkey inner-ht)
   "Restore INNER-HT for RAW-TKEY in DB's *DB-UNIQUE-DEFERRABLE* (CoW, for DROP TABLE undo)."
   (let ((canon (and (stringp raw-tkey) (%pg-w54-norm-ident-key raw-tkey))))
@@ -6200,21 +6215,28 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
                (ht-copy (or (%copy-unique-deferrable-ht old)
                             (make-hash-table :test 'equal)))
                (icopy (make-hash-table :test 'equal)))
-          (maphash (lambda (idxs plist)
-                     (setf (gethash (copy-list idxs) icopy) (%copy-unique-deferrable-plist plist)))
+          (maphash (lambda (idxs bucket)
+                     (when bucket
+                       (setf (gethash (copy-list idxs) icopy)
+                             (%copy-unique-deferrable-bucket bucket))))
                    inner-ht)
-          (setf (gethash canon ht-copy) icopy)
-          (setf (gethash db *db-unique-deferrable*) ht-copy))))))
+          (when (> (hash-table-count icopy) 0)
+            (setf (gethash canon ht-copy) icopy)
+            (setf (gethash db *db-unique-deferrable*) ht-copy)))))))
 
 (defun %unique-deferrable-register (db tbl col-idxs &key name deferrable initially-deferred)
   "Register or update DEFERRABLE / INITIALLY DEFERRED metadata for UNIQUE/PK COL-IDXS on TBL.
-Uses copy-on-write on both outer and inner hash tables for safe TX/savepoint rollback.
-When DEFERRABLE is NIL, unregisters any existing entry for COL-IDXS."
+Uses list-buckets keyed by sorted column indices so overlapping PK and UNIQUE constraints
+on the same column-set coexist without overwriting each other, with copy-on-write on both
+outer and inner hash tables for safe TX/savepoint rollback.
+When DEFERRABLE is NIL, unregisters matching NAME (or one unnamed entry when NAME is NIL)."
   (when (and db tbl)
     (let ((sorted (%unique-deferrable-sort-idxs col-idxs)))
       (when sorted
         (if (not deferrable)
-            (%unique-deferrable-unregister db tbl sorted)
+            (if (stringp name)
+                (%unique-deferrable-unregister-by-name db tbl name)
+                (%unique-deferrable-unregister-unnamed db tbl sorted))
             (let ((canon (%unique-deferrable-tkey db tbl)))
               (when canon
                 (with-type-catalog-lock
@@ -6223,15 +6245,24 @@ When DEFERRABLE is NIL, unregisters any existing entry for COL-IDXS."
                                       (make-hash-table :test 'equal)))
                          (inner (or (gethash canon ht-copy)
                                     (setf (gethash canon ht-copy)
-                                          (make-hash-table :test 'equal)))))
-                    (setf (gethash sorted inner)
-                          (list :name (and (stringp name) (copy-seq name))
-                                :deferrable t
-                                :initially-deferred (and initially-deferred t)))
+                                          (make-hash-table :test 'equal))))
+                         (bucket (gethash sorted inner))
+                         (name-copy (and (stringp name) (copy-seq name)))
+                         (entry (list :name name-copy
+                                      :deferrable t
+                                      :initially-deferred (and initially-deferred t)))
+                         (kept (if (stringp name-copy)
+                                   (remove-if (lambda (p)
+                                                (let ((n (getf p :name)))
+                                                  (and (stringp n)
+                                                       (string= n name-copy))))
+                                              bucket)
+                                   bucket)))
+                    (setf (gethash sorted inner) (cons entry kept))
                     (setf (gethash db *db-unique-deferrable*) ht-copy))))))))))
 
 (defun %unique-deferrable-unregister (db tbl col-idxs)
-  "Remove DEFERRABLE metadata for UNIQUE/PK COL-IDXS on TBL (CoW)."
+  "Remove all DEFERRABLE metadata entries for UNIQUE/PK COL-IDXS on TBL (CoW)."
   (when (and db tbl)
     (let ((sorted (%unique-deferrable-sort-idxs col-idxs))
           (canon (%unique-deferrable-tkey db tbl)))
@@ -6249,8 +6280,36 @@ When DEFERRABLE is NIL, unregisters any existing entry for COL-IDXS."
                       (setf (gethash db *db-unique-deferrable*) ht-copy)
                       (remhash db *db-unique-deferrable*)))))))))))
 
+(defun %unique-deferrable-unregister-unnamed (db tbl col-idxs)
+  "Remove one unnamed (:NAME NIL) DEFERRABLE metadata entry for COL-IDXS on TBL (CoW).
+Returns T when an entry was removed, NIL otherwise."
+  (when (and db tbl)
+    (let ((sorted (%unique-deferrable-sort-idxs col-idxs))
+          (canon (%unique-deferrable-tkey db tbl)))
+      (when (and sorted canon)
+        (with-type-catalog-lock
+          (let ((old (gethash db *db-unique-deferrable*)))
+            (when (and old (gethash canon old))
+              (let* ((ht-copy (%copy-unique-deferrable-ht old))
+                     (inner (gethash canon ht-copy))
+                     (bucket (and inner (gethash sorted inner))))
+                (when bucket
+                  (let ((kept (remove-if (lambda (p) (null (getf p :name)))
+                                         bucket :count 1)))
+                    (when (< (length kept) (length bucket))
+                      (if kept
+                          (setf (gethash sorted inner) kept)
+                          (remhash sorted inner))
+                      (when (= (hash-table-count inner) 0)
+                        (remhash canon ht-copy))
+                      (if (> (hash-table-count ht-copy) 0)
+                          (setf (gethash db *db-unique-deferrable*) ht-copy)
+                          (remhash db *db-unique-deferrable*))
+                      t)))))))))))
+
 (defun %unique-deferrable-unregister-by-name (db tbl cname)
-  "Remove any DEFERRABLE metadata entry matching constraint name CNAME on TBL (CoW)."
+  "Remove any DEFERRABLE metadata entry matching constraint name CNAME on TBL (CoW).
+Returns T when at least one entry was removed, NIL otherwise."
   (when (and db tbl (stringp cname))
     (let ((canon (%unique-deferrable-tkey db tbl)))
       (when canon
@@ -6259,21 +6318,30 @@ When DEFERRABLE is NIL, unregisters any existing entry for COL-IDXS."
             (when (and old (gethash canon old))
               (let* ((ht-copy (%copy-unique-deferrable-ht old))
                      (inner (gethash canon ht-copy))
-                     (dead nil))
+                     (removed-p nil)
+                     (empty-keys nil))
                 (when inner
-                  (maphash (lambda (idxs plist)
-                             (let ((n (getf plist :name)))
-                               (when (and (stringp n) (string= n cname))
-                                 (push idxs dead))))
+                  (maphash (lambda (idxs bucket)
+                             (let ((kept (remove-if (lambda (p)
+                                                      (let ((n (getf p :name)))
+                                                        (and (stringp n)
+                                                             (string= n cname))))
+                                                    bucket)))
+                               (when (< (length kept) (length bucket))
+                                 (setq removed-p t)
+                                 (if kept
+                                     (setf (gethash idxs inner) kept)
+                                     (push idxs empty-keys)))))
                            inner)
-                  (when dead
-                    (dolist (idxs dead)
+                  (when removed-p
+                    (dolist (idxs empty-keys)
                       (remhash idxs inner))
                     (when (= (hash-table-count inner) 0)
                       (remhash canon ht-copy))
                     (if (> (hash-table-count ht-copy) 0)
                         (setf (gethash db *db-unique-deferrable*) ht-copy)
-                        (remhash db *db-unique-deferrable*))))))))))))
+                        (remhash db *db-unique-deferrable*))
+                    t))))))))))
 
 (defun %unique-deferrable-on-drop-column (db tbl dropped-pos)
   "Shift stored column indices after dropping column DROPPED-POS on TBL (CoW)."
@@ -6287,13 +6355,16 @@ When DEFERRABLE is NIL, unregisters any existing entry for COL-IDXS."
                      (inner (gethash canon ht-copy))
                      (new-inner (make-hash-table :test 'equal)))
                 (when inner
-                  (maphash (lambda (idxs plist)
+                  (maphash (lambda (idxs bucket)
                              (unless (member dropped-pos idxs :test #'=)
-                               (let ((shifted (mapcar (lambda (i)
-                                                        (if (> i dropped-pos) (1- i) i))
-                                                      idxs)))
-                                 (setf (gethash (sort shifted #'<) new-inner)
-                                       (%copy-unique-deferrable-plist plist)))))
+                               (let* ((shifted (sort (mapcar (lambda (i)
+                                                               (if (> i dropped-pos) (1- i) i))
+                                                             idxs)
+                                                     #'<))
+                                      (copied (%copy-unique-deferrable-bucket bucket)))
+                                 (when copied
+                                   (setf (gethash shifted new-inner)
+                                         (append copied (gethash shifted new-inner)))))))
                            inner)
                   (if (> (hash-table-count new-inner) 0)
                       (setf (gethash canon ht-copy) new-inner)
@@ -6304,8 +6375,9 @@ When DEFERRABLE is NIL, unregisters any existing entry for COL-IDXS."
 
 (defun pg-unique-constraint-deferrable-info (db tbl col-idxs)
   "Return a fresh plist (:name ... :deferrable t :initially-deferred ...) when
-UNIQUE/PRIMARY KEY constraint on (DB, TBL, COL-IDXS) is registered DEFERRABLE,
-or NIL otherwise (including in SQLite dialect mode)."
+a UNIQUE/PRIMARY KEY constraint on (DB, TBL, COL-IDXS) is registered DEFERRABLE,
+or NIL otherwise (including in SQLite dialect mode).  When multiple overlapping
+constraints share COL-IDXS, prefers an :INITIALLY-DEFERRED entry."
   (when (and (postgres-dialect-p) db tbl)
     (let ((sorted (%unique-deferrable-sort-idxs col-idxs))
           (canon (%unique-deferrable-tkey db tbl)))
@@ -6313,9 +6385,11 @@ or NIL otherwise (including in SQLite dialect mode)."
         (with-type-catalog-lock
           (let* ((ht (gethash db *db-unique-deferrable*))
                  (inner (and ht (gethash canon ht)))
-                 (plist (and inner (gethash sorted inner))))
-            (when plist
-              (%copy-unique-deferrable-plist plist))))))))
+                 (bucket (and inner (gethash sorted inner))))
+            (when bucket
+              (%copy-unique-deferrable-plist
+               (or (find-if (lambda (p) (getf p :initially-deferred)) bucket)
+                   (first bucket))))))))))
 
 (export 'pg-unique-constraint-deferrable-info '#:asql.exec)
 
@@ -10228,7 +10302,7 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
                 (pcnames (table-col-names ptbl)))
            (declare (ignore idxs))
            (unless pcols-eff
-             (error 'sql-runtime-error :code "42830"
+             (error 'sql-runtime-error :code (if (postgres-dialect-p) "42704" "42830")
                     :message (format nil "there is no primary key for referenced table \"~A\"" ptname)))
            (unless (= (length req-cols) (length pcols-eff))
              (error 'sql-runtime-error :code "42830"
@@ -10470,29 +10544,30 @@ clearing caches and marking the table and schema dirty."
                             (colinfo-pk-desc ci) nil
                             (colinfo-autoincrement ci) nil))))
                 (setf (asql-table-columns tbl) newcols))
-              (when pk-idxs
-                (%unique-deferrable-unregister db tbl pk-idxs))
-              (%unique-deferrable-unregister-by-name db tbl cname)))
+              (unless (%unique-deferrable-unregister-by-name db tbl cname)
+                (when pk-idxs
+                  (%unique-deferrable-unregister-unnamed db tbl pk-idxs)))))
            (:unique
             (cond
               ((and (consp payload) (eq (car payload) :col-unique))
                (let ((newcols (%clone-table-columns cols)))
                  (setf (colinfo-unique (aref newcols (cdr payload))) nil)
                  (setf (asql-table-columns tbl) newcols))
-               (%unique-deferrable-unregister db tbl (list (cdr payload)))
-               (%unique-deferrable-unregister-by-name db tbl cname))
+               (unless (%unique-deferrable-unregister-by-name db tbl cname)
+                 (%unique-deferrable-unregister-unnamed db tbl (list (cdr payload)))))
               (t
                (let* ((us (asql-table-uniques tbl))
                       (target (or (find payload us :test #'eq)
                                   (find payload us :test #'equal))))
                  (when target
                    (%unique-nnd-unregister db tbl target)
-                   (let* ((cnames (table-col-names tbl))
-                          (idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) target)))
-                     (when (and idxs (every #'integerp idxs))
-                       (%unique-deferrable-unregister db tbl idxs)))
                    (setf (asql-table-uniques tbl) (remove target us :test #'eq :count 1)))
-                 (%unique-deferrable-unregister-by-name db tbl cname)))))
+                 (unless (%unique-deferrable-unregister-by-name db tbl cname)
+                   (when target
+                     (let* ((cnames (table-col-names tbl))
+                            (idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) target)))
+                       (when (and idxs (every #'integerp idxs))
+                         (%unique-deferrable-unregister-unnamed db tbl idxs)))))))))
            (:check
             (let* ((cks (asql-table-checks tbl))
                    (target (or (find payload cks :test #'eq)
@@ -11398,26 +11473,64 @@ references (e.g. ctid and t.ctid)."
     ((string= base "INTERVAL") :interval)
     (t nil)))
 
+(defun %pg-fk-array-elem-type (base)
+  "Map an uppercase PG array element base type name BASE to its exact canonical
+element type keyword for PG 17 array_eq FK checking, or NIL if unrecognized."
+  (cond
+    ((zerop (length base)) nil)
+    ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=) :int2)
+    ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=) :int4)
+    ((member base '("INT8" "BIGINT" "BIGSERIAL") :test #'string=) :int8)
+    ((member base '("REAL" "FLOAT4") :test #'string=) :float4)
+    ((member base '("DOUBLE PRECISION" "FLOAT8" "FLOAT") :test #'string=) :float8)
+    ((member base '("NUMERIC" "DECIMAL") :test #'string=) :numeric)
+    ((string= base "TEXT") :text)
+    ((member base '("VARCHAR" "CHARACTER VARYING") :test #'string=) :varchar)
+    ((member base '("CHAR" "CHARACTER" "BPCHAR") :test #'string=) :bpchar)
+    ((string= base "NAME") :name)
+    ((member base '("BOOL" "BOOLEAN") :test #'string=) :bool)
+    ((string= base "INET") :inet)
+    ((string= base "CIDR") :cidr)
+    ((string= base "MACADDR") :macaddr)
+    ((string= base "MACADDR8") :macaddr8)
+    ((string= base "UUID") :uuid)
+    ((string= base "BYTEA") :bytea)
+    ((string= base "JSONB") :jsonb)
+    ((string= base "JSON") :json)
+    ((string= base "DATE") :date)
+    ((member base '("TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE") :test #'string=) :timestamp)
+    ((member base '("TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE") :test #'string=) :timestamptz)
+    ((member base '("TIME" "TIME WITHOUT TIME ZONE") :test #'string=) :time)
+    ((member base '("TIMETZ" "TIME WITH TIME ZONE") :test #'string=) :timetz)
+    ((string= base "INTERVAL") :interval)
+    (t nil)))
+
 (defun %pg-fk-type-family (col)
   "Return a canonical PG type family for COL's declared type, or NIL if unknown/untyped.
-Families reflect PG 17 cross-type btree equality operators (e.g. int2/int4/int8 share :int,
-while numeric, inet, cidr, timestamp, and arrays are distinct families)."
+Scalar families reflect PG 17 cross-type btree equality operators (e.g. int2/int4/int8 share
+:int), while array types encode the exact canonical element type (so int4[] /= int8[] and
+inet[] /= cidr[])."
   (when (and col (colinfo-type-given col) (stringp (colinfo-type col)))
     (let* ((raw (pg-trim-ws (colinfo-type col)))
            (len (length raw)))
       (cond
         ((zerop len) nil)
         ((and (>= len 2) (string= (subseq raw (- len 2)) "[]"))
-         (let ((efam (%pg-fk-type-family-name (%pg-base-type-name (subseq raw 0 (- len 2))))))
-           (and efam (cons :array efam))))
+         (let ((elem raw))
+           (loop while (and (>= (length elem) 2)
+                            (string= (subseq elem (- (length elem) 2)) "[]"))
+                 do (setq elem (pg-trim-ws (subseq elem 0 (- (length elem) 2)))))
+           (let ((etype (%pg-fk-array-elem-type (%pg-base-type-name elem))))
+             (and etype (cons :array etype)))))
         (t (%pg-fk-type-family-name (%pg-base-type-name raw)))))))
 
 (defun %pg-fk-types-compatible-p (child-col parent-col)
   "T when CHILD-COL and PARENT-COL can participate in a PG 17 foreign key.
 Conservative: returns T when either column type is omitted or unrecognized.
 Allows PG 17 implicit-cast / cross-type-opfamily FK pairs (int->numeric,
-int->float, numeric->float, date<->timestamp) while rejecting incompatible
-pairs such as numeric->int, float->int, float->numeric, inet<->int, etc."
+int->float, numeric->float, date<->timestamp, inet<->cidr) while rejecting
+incompatible pairs such as numeric->int, float->int, float->numeric, inet<->int,
+and mismatched array element types (e.g. int4[]<->int8[], inet[]<->cidr[])."
   (let ((cf (%pg-fk-type-family child-col))
         (pf (%pg-fk-type-family parent-col)))
     (or (null cf)
@@ -11427,7 +11540,8 @@ pairs such as numeric->int, float->int, float->numeric, inet<->int, etc."
         (and (eq cf :numeric) (eq pf :float))
         (and (eq cf :date) (eq pf :timestamp))
         (and (eq cf :timestamp) (eq pf :date))
-        (and (eq cf :cidr) (eq pf :inet)))))
+        (and (eq cf :cidr) (eq pf :inet))
+        (and (eq cf :inet) (eq pf :cidr)))))
 
 (defun %pg-validate-create-table-fks (db new-tbl temp)
   "Validate FOREIGN KEY definitions at CREATE TABLE time in PostgreSQL dialect.
