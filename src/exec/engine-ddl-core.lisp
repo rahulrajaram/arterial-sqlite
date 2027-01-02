@@ -2643,6 +2643,11 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
 (defvar *db-pg-seq-session* (%make-weak-db-table)
   "Weak map ASQL-DB -> PG-SEQ-SESSION-STATE for per-session currval/lastval.")
 
+(defvar *pg-seq-commit-added* nil
+  "When non-NIL during an isolated session COMMIT replay, holds (shared-db . entries)
+where each entry is (target-ht key seq-obj) inserted into SHARED-DB by this replay,
+so a failed COMMIT removes only its own sequences without touching concurrent commits.")
+
 (defvar *db-pg-seq-tx-state* (%make-weak-db-table)
   "Weak map ASQL-DB -> PG-SEQ-TX-STATE holding catalog-membership snapshots (never rolling back nextval).")
 
@@ -3169,19 +3174,24 @@ Supported plist keys (matching S245 `parse-create-sequence'):
                    (error 'sql-runtime-error :code "42P07"
                           :message (format nil "relation \"~A\" already exists" raw-name)))
                   (t
-                   (setf (gethash key target-ht)
-                         (make-asql-pg-sequence
-                          :name base-lc
-                          :schema eff-schema
-                          :temp eff-temp
-                          :start start
-                          :increment inc
-                          :minvalue minv
-                          :maxvalue maxv
-                          :cycle cycle
-                          :cache cache
-                          :owned-by owned-by))
-                   (setq created-p t)))))
+                   (let ((seq-obj (make-asql-pg-sequence
+                                   :name base-lc
+                                   :schema eff-schema
+                                   :temp eff-temp
+                                   :start start
+                                   :increment inc
+                                   :minvalue minv
+                                   :maxvalue maxv
+                                   :cycle cycle
+                                   :cache cache
+                                   :owned-by owned-by)))
+                     (setf (gethash key target-ht) seq-obj)
+                     (when (and (not eff-temp)
+                                (consp *pg-seq-commit-added*)
+                                (eq direct-owner (car *pg-seq-commit-added*)))
+                       (push (list target-ht key seq-obj)
+                             (cdr *pg-seq-commit-added*)))
+                     (setq created-p t))))))
             (when (and created-p (not eff-temp))
               (db-mark-schema-dirty direct-owner))
             (make-exec-result :command-p t :tag "CREATE SEQUENCE")))))))
@@ -3991,9 +4001,8 @@ containing only resolved permanent target names when mixed."
                                  (fboundp 'attach-persist-attached-dbs))
                         (funcall 'attach-persist-attached-dbs db))
                       (let* ((shared (asql-db-shared db))
-                             (shared-seq-snap (when (and shared was-tx-active)
-                                                (with-type-catalog-lock
-                                                  (%pg-seq-catalog-snap shared))))
+                             (*pg-seq-commit-added* (when (and shared was-tx-active)
+                                                      (cons shared nil)))
                              (committed-p nil))
                         (unwind-protect
                              (prog1 (exec-commit db)
@@ -4001,9 +4010,14 @@ containing only resolved permanent target names when mixed."
                                (%type-tx-commit db)
                                (%deferred-constraints-tx-commit db)
                                (%pg-seq-tx-commit db))
-                          (when (and shared-seq-snap (not committed-p))
+                          (when (and *pg-seq-commit-added*
+                                     (not committed-p)
+                                     (cdr *pg-seq-commit-added*))
                             (with-type-catalog-lock
-                              (%pg-seq-catalog-restore shared shared-seq-snap))))))
+                              (dolist (entry (cdr *pg-seq-commit-added*))
+                                (destructuring-bind (ht key seq-obj) entry
+                                  (when (eq (gethash key ht) seq-obj)
+                                    (remhash key ht)))))))))
                      ((stmt-rollback-p stmt)
                       (unwind-protect
                            (prog1 (exec-rollback db)

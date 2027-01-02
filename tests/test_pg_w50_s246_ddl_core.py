@@ -405,7 +405,37 @@ class TestPgW50S246DdlCore(unittest.TestCase):
     (capture "s2_curr_before" (lambda () (exec-statement-1 s2 (p1 "SELECT currval('shared_pub')") nil)))
     (capture "s2_n2" (lambda () (exec-statement-1 s2 (p1 "SELECT nextval('shared_pub')") nil)))
     (capture "s1_n3" (lambda () (exec-statement-1 s1 (p1 "SELECT nextval('shared_pub')") nil)))
-    (capture "s1_dup" (lambda () (cseq s1 "shared_pub")))))
+    (capture "s1_dup" (lambda () (cseq s1 "shared_pub"))))
+
+  ;; 5. Failed COMMIT on session A removes only A's replayed sequence,
+  ;; never discarding session B's sequence committed concurrently.
+  ;; Exercises the real `exec-statement-1` COMMIT unwind-protect path.
+  (let ((sa (open-db ":memory:"))
+        (sb (open-db ":memory:"))
+        (orig-replay (symbol-function 'tx-replay-into-shared)))
+    (setf (asql-db-shared sa) db
+          (asql-db-shared sb) db)
+    (exec-statement-1 sa (p1 "BEGIN") nil)
+    (setf (asql-db-txlog sa)
+          (list (list (asql.sql:make-stmt-create-sequence :name "seq_a_fail" :options '(:start 1)) nil nil)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'tx-replay-into-shared)
+                 (lambda (sess sh &optional snap)
+                   (declare (ignore sess snap))
+                   ;; A's replay inserts seq_a_fail into shared.
+                   (cseq sh "seq_a_fail" :opts '(:start 1))
+                   ;; Concurrently, B commits seq_b_ok (outside A's collector).
+                   (let ((*pg-seq-commit-added* nil))
+                     (cseq sb "seq_b_ok" :opts '(:start 77)))
+                   ;; Now A's replay fails.
+                   (error 'sql-runtime-error :code "23503" :message "simulated replay failure")))
+           (capture "sa_fail_commit"
+                    (lambda () (exec-statement-1 sa (p1 "COMMIT") nil))))
+      (setf (symbol-function 'tx-replay-into-shared) orig-replay))
+    (format t "KV:a_removed:~A~%" (null (%find-pg-sequence db "seq_a_fail")))
+    (format t "KV:b_survived:~A~%" (not (null (%find-pg-sequence db "seq_b_ok"))))
+    (capture "b_val" (lambda () (exec-statement-1 sb (p1 "SELECT nextval('seq_b_ok')") nil)))))
 '''
         )
         kv = _parse_kv(out)
@@ -433,6 +463,10 @@ class TestPgW50S246DdlCore(unittest.TestCase):
         self.assertEqual(kv["s2_n2"], "OK:NIL:SELECT 1:((2))")
         self.assertEqual(kv["s1_n3"], "OK:NIL:SELECT 1:((3))")
         self.assertTrue(kv["s1_dup"].startswith("ERR:42P07:"), kv["s1_dup"])
+        self.assertTrue(kv["sa_fail_commit"].startswith("ERR:23503:"), kv["sa_fail_commit"])
+        self.assertEqual(kv["a_removed"], "T")
+        self.assertEqual(kv["b_survived"], "T")
+        self.assertEqual(kv["b_val"], "OK:NIL:SELECT 1:((77))")
 
     def test_create_index_key_colls_opclasses_deep_copy_and_s240_matching(self):
         out = _run_lisp(
