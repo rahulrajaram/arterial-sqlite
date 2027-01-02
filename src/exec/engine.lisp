@@ -3717,6 +3717,13 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
       (window-check-misuse (select-item-expr it) "RETURNING")))
   (let ((tname (stmt-update-table stmt)))
     (multiple-value-bind (kind target) (%lookup-dml-target db tname)
+      (%check-delete-hidden-table-ref
+       tname (stmt-update-alias stmt)
+       (stmt-update-where stmt)
+       (stmt-update-returning stmt)
+       (stmt-update-from stmt)
+       (loop for s in (stmt-update-sets stmt)
+             unless (eq (cdr s) :default) collect (cdr s)))
       (when (eq kind :view)
         (return-from exec-update (exec-update-view-instead-of db stmt params target)))
       (let* ((tbl target)
@@ -3750,12 +3757,16 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                (where (stmt-update-where stmt))
                (from (stmt-update-from stmt))
                (returning (stmt-update-returning stmt))
-               (rplan (when returning (returning-plan returning alias cnamev)))
+               (rplan nil)
+               (ret-rows nil)
                (new-rows nil)
                (changed nil)
                (count 0))
           (when (and returning (null from))
+            (setq rplan (returning-plan returning alias cnamev))
             (validate-returning-subqueries returning alias cnamev db))
+          (when (and returning from (not (postgres-dialect-p)))
+            (setq rplan (returning-plan returning alias cnamev)))
           (when (trigger-fire-enabled-p db (asql-table-name tbl) :update
                                         (set-column-names tbl resolved))
             (when (and (postgres-dialect-p) returning from)
@@ -3774,15 +3785,19 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                    (frows (rsource-rows src))
                    (allgroups (append groups fgroups)))
               (when returning
-                (validate-returning-subqueries returning alias cnamev db fgroups))
+                (validate-returning-subqueries returning alias cnamev db fgroups)
+                (when (postgres-dialect-p)
+                  (setq rplan (%returning-plan-groups returning allgroups))))
               (dolist (r (asql-table-rows tbl))
-                (let ((match nil))
+                (let ((match nil)
+                      (match-fr nil))
                   (dolist (fr frows)
                     (unless match
                       (let ((ec (make-ectx :frame (row->frame allgroups (concat-rows r fr))
                                            :outers nil :db db :params params)))
                         (when (or (null where) (sql-truthy-p (eval-expr where ec)))
-                          (setq match ec)))))
+                          (setq match ec
+                                match-fr fr)))))
                   (if match
                       (let ((nr (vec-copy r)))
                         (dolist (s resolved)
@@ -3793,8 +3808,15 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                         (compute-generated-columns tbl nr db params)
                         (incf count)
                         (push nr changed)
-                        (push nr new-rows))
-                      (push r new-rows)))))
+                        (push nr new-rows)
+                        (when (and (postgres-dialect-p) rplan)
+                          (let ((ret-ec (make-ectx
+                                         :frame (row->frame allgroups (concat-rows nr match-fr))
+                                         :outers nil :db db :params params)))
+                            (push (mapcar (lambda (p) (eval-expr (car p) ret-ec)) rplan)
+                                  ret-rows))))
+                      (push r new-rows))))
+              (setq ret-rows (nreverse ret-rows)))
             (dolist (r (asql-table-rows tbl))
               (let* ((frame (row->frame groups r))
                      (ec (make-ectx :frame frame :outers nil :db db :params params)))
@@ -3932,10 +3954,12 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
         (when (> count 0) (db-mark-table-dirty db tname))
         (if rplan
             (make-exec-result :columns (mapcar #'cdr rplan)
-                              :rows (mapcar (lambda (r)
-                                              (returning-eval rplan alias cnamev r
-                                                              db params))
-                                            changed)
+                              :rows (if (and from (postgres-dialect-p))
+                                        ret-rows
+                                        (mapcar (lambda (r)
+                                                  (returning-eval rplan alias cnamev r
+                                                                  db params))
+                                                changed))
                               :command-p t :tag (format nil "UPDATE ~D" count))
             (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count))))))))
 
@@ -4177,11 +4201,12 @@ zero mutation."
             (%collect-from-clause-aliases (asql.sql::join-ref-right from))))
     (t nil)))
 
-(defun %check-delete-hidden-table-ref (tname raw-alias where returning &optional using)
-  "In PostgreSQL dialect, when DELETE declares an alias that hides the base
-table name, reject references to the hidden table name in WHERE or RETURNING
-(outside subqueries) with SQLSTATE 42P01, unless USING exposes that name.
-Uses case-sensitive STRING= so quoted aliases like AS \"T\" stay distinct from unquoted t."
+(defun %check-delete-hidden-table-ref (tname raw-alias where returning &optional using extra-exprs)
+  "In PostgreSQL dialect, when DELETE/UPDATE declares an alias that hides the base
+table name, reject references to the hidden table name in WHERE, RETURNING, or
+EXTRA-EXPRS (outside subqueries) with SQLSTATE 42P01, unless USING/FROM exposes
+that name.  Uses case-sensitive STRING= so quoted aliases like AS \"T\" stay
+distinct from unquoted t."
   (when (and (postgres-dialect-p) raw-alias)
     (multiple-value-bind (schema base) (db-schema-qualifier tname)
       (declare (ignore schema))
@@ -4206,6 +4231,8 @@ Uses case-sensitive STRING= so quoted aliases like AS \"T\" stay distinct from u
                                        (check-table-ref (star-expr-table e)))))
                                   expr))))
               (check-expr where)
+              (dolist (e extra-exprs)
+                (check-expr e))
               (dolist (it returning)
                 (check-expr (select-item-expr it))))))))))
 
