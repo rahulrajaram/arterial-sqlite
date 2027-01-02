@@ -1397,10 +1397,78 @@ not implicit/column 22001). Shorter :bpchar values are right-padded with ASCII s
      (concatenate 'string s (make-string (- max-len (length s)) :initial-element #\Space)))
     (t s)))
 
+(defun pg-coerce-oid-int (val &optional raw-label)
+  "Validate integer VAL for PostgreSQL OID cast (signed 32-bit negative wraps
+mod 2^32, accepting [-2147483648, 4294967295]). Raises SQLSTATE 22003 otherwise."
+  (if (and (>= val -2147483648) (<= val 4294967295))
+      (logand val #xFFFFFFFF)
+      (error 'sql-runtime-error :code "22003"
+             :message (if raw-label
+                          (format nil "value \"~A\" is out of range for type oid" raw-label)
+                          "OID out of range"))))
+
+(defun pg-parse-oid (s)
+  "Strict PostgreSQL OID input parser matching uint32in_subr (C strtoul base 0):
+accepts optional [+-], hex (0x/0X), binary (0b/0B), octal (leading 0), or decimal;
+rejects underscores, 0o prefix, floats, empty/whitespace, and trailing junk with 22P02.
+Accepts [-2147483648, 4294967295] (negatives wrap mod 2^32) and raises 22003 outside."
+  (let* ((trimmed (pg-trim-ws s))
+         (n (length trimmed))
+         (i 0)
+         (neg nil)
+         (base 10)
+         (digits 0)
+         (start-digits 0))
+    (when (= n 0)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "invalid input syntax for type oid: \"~A\"" s)))
+    (let ((c (char trimmed i)))
+      (cond ((char= c #\-) (setq neg t) (incf i))
+            ((char= c #\+) (incf i))))
+    (when (>= i n)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "invalid input syntax for type oid: \"~A\"" s)))
+    (when (char= (char trimmed i) #\0)
+      (cond ((and (< (1+ i) n)
+                  (let ((p (char trimmed (1+ i))))
+                    (or (char= p #\x) (char= p #\X))))
+             (setq base 16 i (+ i 2)))
+            ((and (< (1+ i) n)
+                  (let ((p (char trimmed (1+ i))))
+                    (or (char= p #\b) (char= p #\B))))
+             (setq base 2 i (+ i 2)))
+            ((< (1+ i) n)
+             ;; Leading '0' followed by more characters selects octal (strtoul base 0).
+             (setq base 8 i (1+ i)))))
+    (setq start-digits i)
+    (do () ((>= i n))
+      (let ((ch (char trimmed i)))
+        (if (digit-char-p ch base)
+            (progn (incf digits) (incf i))
+            (error 'sql-runtime-error :code "22P02"
+                   :message (format nil "invalid input syntax for type oid: \"~A\"" s)))))
+    (when (= digits 0)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "invalid input syntax for type oid: \"~A\"" s)))
+    (let* ((mag (parse-integer trimmed :start start-digits :end n :radix base))
+           (val (if neg (- mag) mag)))
+      (pg-coerce-oid-int val s))))
+
 (defun sql-cast-pg (v type)
   "PostgreSQL strict CAST semantics (assumes V is non-NULL)."
   (let ((ty (string-upcase (pg-trim-ws type))))
-    (cond ((member ty '("INTEGER" "INT" "INT2" "INT4" "INT8"
+    (cond ((string= ty "OID")
+           (cond ((integerp v) (pg-coerce-oid-int v))
+                 ((stringp v) (pg-parse-oid v))
+                 ((sql-blob-p v)
+                  (error 'sql-runtime-error :code "42846"
+                         :message "cannot cast type bytea to oid"))
+                 ((or (floatp v) (pg-special-float-kind v))
+                  (error 'sql-runtime-error :code "42846"
+                         :message "cannot cast type double precision to oid"))
+                 (t (error 'sql-runtime-error :code "22P02"
+                           :message (format nil "invalid input syntax for type oid: \"~A\"" v)))))
+          ((member ty '("INTEGER" "INT" "INT2" "INT4" "INT8"
                         "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
                    :test #'string=)
            (cond ((integerp v) (pg-int-cast-result v ty))
