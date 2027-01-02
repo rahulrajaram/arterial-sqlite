@@ -47,83 +47,121 @@
   (u32le-set dst (+ off 8) ov-pid)
   (+ off +heap-overflow-cell-size+))
 
-(defun %overflow-free-chain (pager first-ov-pid &optional visited)
-  "Recycle a linked chain of +PT-OVERFLOW+ pages onto PAGER's free list.
-Guards against cycles, out-of-range page ids, and non-overflow pages."
-  (let ((seen (or visited (make-hash-table :test 'eql)))
-        (n-pages (pg-n-pages pager))
-        (pid (if (and first-ov-pid (integerp first-ov-pid) (> first-ov-pid 0))
-                 first-ov-pid
-                 0))
-        (guard 0)
+(defun %overflow-owner (buf)
+  "Owner (head overflow page id) stored at bytes 8..11 of a +PT-OVERFLOW+ page."
+  (u32le-ref buf 8))
+
+(defun %overflow-set-owner (buf owner-pid)
+  "Record OWNER-PID (head overflow page id) at bytes 8..11 of a +PT-OVERFLOW+ page."
+  (u32le-set buf 8 owner-pid)
+  owner-pid)
+
+(defun %overflow-collect-chain-pids (pager first-ov-pid visited)
+  "Collect page ids belonging to the +PT-OVERFLOW+ chain rooted at FIRST-OV-PID.
+Validates page type, owner-pid == FIRST-OV-PID, sequential page index, chunk
+length, bounds, and cycle freedom using VISITED.  Stops immediately on any
+mismatch so corrupt pointers never free unrelated pages."
+  (let ((n-pages (pg-n-pages pager))
+        (owner (if (and first-ov-pid (integerp first-ov-pid) (> first-ov-pid 0))
+                   first-ov-pid
+                   0))
+        (pid 0)
+        (seq 0)
         (pids nil))
-    (loop while (and pid (> pid 0) (< pid n-pages) (< guard n-pages)
-                     (not (gethash pid seen)))
-          do (incf guard)
-             (let ((f (pager-pin-frame pager pid))
-                   (is-ov nil)
+    (setq pid owner)
+    (loop while (and pid (> pid 0) (< pid n-pages) (< seq n-pages)
+                     (not (gethash pid visited)))
+          do (let ((f (pager-pin-frame pager pid))
+                   (valid nil)
                    (next 0))
                (unwind-protect
-                    (let ((buf (bframe-data f)))
-                      (when (= (page-type buf) +pt-overflow+)
-                        (setq is-ov t
+                    (let* ((buf (bframe-data f))
+                           (chunk (page-nslots buf)))
+                      (when (and (= (page-type buf) +pt-overflow+)
+                                 (= (%overflow-owner buf) owner)
+                                 (= (page-extra buf) seq)
+                                 (> chunk 0)
+                                 (<= chunk +overflow-chunk-size+))
+                        (setq valid t
                               next (page-next buf))))
                  (pager-unpin-frame pager f))
-               (unless is-ov
+               (unless valid
                  (return))
-               (setf (gethash pid seen) t)
+               (setf (gethash pid visited) t)
                (push pid pids)
+               (incf seq)
                (setq pid next)))
+    pids))
+
+(defun %overflow-free-chain (pager first-ov-pid &optional visited)
+  "Recycle a linked chain of +PT-OVERFLOW+ pages onto PAGER's free list.
+Guards against cycles, out-of-range page ids, cross-row splices, and non-overflow pages."
+  (let* ((seen (or visited (make-hash-table :test 'eql)))
+         (pids (%overflow-collect-chain-pids pager first-ov-pid seen)))
     (dolist (p pids)
       (pager-free-page pager p))
     (length pids)))
 
 (defun %overflow-write-chain (pager bytes len)
   "Write LEN octets of BYTES into a linked chain of +PT-OVERFLOW+ pages.
-Returns the first overflow page id; frees any allocated pages on failure."
+Holds at most 1 pinned frame at a time and frees any allocated pages on failure."
   (when (or (not (integerp len)) (<= len 0) (> len #xffffffff))
     (error 'sql-runtime-error
            :message (format nil "row of ~D bytes exceeds maximum overflow row size" len)))
   (let ((first-pid nil)
         (prev-pid nil)
         (allocated nil)
+        (pending-pid nil)
         (pos 0)
         (seq 0)
         (ok nil))
     (unwind-protect
          (progn
            (loop while (< pos len)
-                 do (let ((chunk (min +overflow-chunk-size+ (- len pos))))
-                      (multiple-value-bind (f pid) (%pager-alloc-and-pin pager +pt-overflow+)
-                        (push pid allocated)
-                        (unwind-protect
-                             (let ((buf (bframe-data f)))
+                 do (let ((chunk (min +overflow-chunk-size+ (- len pos)))
+                          (cur-frame nil)
+                          (cur-pid nil))
+                      (unwind-protect
+                           (progn
+                             (multiple-value-setq (cur-frame cur-pid)
+                               (%pager-alloc-and-pin pager +pt-overflow+))
+                             (setq pending-pid cur-pid)
+                             (push cur-pid allocated)
+                             (setq pending-pid nil)
+                             (unless first-pid
+                               (setq first-pid cur-pid))
+                             (let ((buf (bframe-data cur-frame)))
                                (page-set-nslots buf chunk)
                                (page-set-next buf 0)
+                               (%overflow-set-owner buf first-pid)
                                (page-set-extra buf seq)
                                (%copy-octets buf +page-header-size+ bytes pos chunk)
-                               (setf (bframe-dirty f) t))
-                          (pager-unpin-frame pager f))
-                        (if prev-pid
-                            (let ((pf (pager-pin-frame pager prev-pid)))
-                              (unwind-protect
-                                   (progn
-                                     (page-set-next (bframe-data pf) pid)
-                                     (setf (bframe-dirty pf) t))
-                                (pager-unpin-frame pager pf)))
-                            (setq first-pid pid))
-                        (setq prev-pid pid)
-                        (incf pos chunk)
-                        (incf seq))))
+                               (setf (bframe-dirty cur-frame) t)))
+                        (when cur-frame
+                          (pager-unpin-frame pager cur-frame)
+                          (setq cur-frame nil)))
+                      (when prev-pid
+                        (let ((pf (pager-pin-frame pager prev-pid)))
+                          (unwind-protect
+                               (progn
+                                 (page-set-next (bframe-data pf) cur-pid)
+                                 (setf (bframe-dirty pf) t))
+                            (pager-unpin-frame pager pf))))
+                      (setq prev-pid cur-pid)
+                      (incf pos chunk)
+                      (incf seq)))
            (setq ok t)
            first-pid)
       (unless ok
+        (when pending-pid
+          (ignore-errors (pager-free-page pager pending-pid)))
         (dolist (p allocated)
           (ignore-errors (pager-free-page pager p)))))))
 
 (defun %overflow-read-chain (pager first-ov-pid total-len)
   "Reassemble TOTAL-LEN octets from the +PT-OVERFLOW+ chain at FIRST-OV-PID.
-Fails closed with IO-ERROR on invalid, corrupt, spliced, truncated, or cyclic chains."
+Validates the entire chain (type, owner-pid, seq, chunk-len, bounds, cycle freedom,
+and exact final byte count) BEFORE allocating the final TOTAL-LEN output vector."
   (let ((n-pages (pg-n-pages pager)))
     (when (or (not (integerp total-len)) (<= total-len 0))
       (error 'io-error
@@ -135,8 +173,8 @@ Fails closed with IO-ERROR on invalid, corrupt, spliced, truncated, or cyclic ch
       (error 'io-error
              :message (format nil "corrupt overflow cell: total length ~D exceeds database capacity"
                               total-len)))
-    (let ((out (make-octet-vec total-len))
-          (visited (make-hash-table :test 'eql))
+    (let ((visited (make-hash-table :test 'eql))
+          (chunks nil)
           (pid first-ov-pid)
           (pos 0)
           (seq 0))
@@ -153,12 +191,17 @@ Fails closed with IO-ERROR on invalid, corrupt, spliced, truncated, or cyclic ch
                  (unwind-protect
                       (let* ((buf (bframe-data f))
                              (ptype (page-type buf))
+                             (owner (%overflow-owner buf))
                              (pseq (page-extra buf))
                              (chunk (page-nslots buf)))
                         (unless (= ptype +pt-overflow+)
                           (error 'io-error
                                  :message (format nil "corrupt overflow chain: page ~D has type ~D, expected ~D"
                                                   pid ptype +pt-overflow+)))
+                        (unless (= owner first-ov-pid)
+                          (error 'io-error
+                                 :message (format nil "corrupt overflow chain: page ~D owner mismatch (got ~D, expected ~D)"
+                                                  pid owner first-ov-pid)))
                         (unless (= pseq seq)
                           (error 'io-error
                                  :message (format nil "corrupt overflow chain: page ~D sequence mismatch (got ~D, expected ~D)"
@@ -171,7 +214,9 @@ Fails closed with IO-ERROR on invalid, corrupt, spliced, truncated, or cyclic ch
                           (error 'io-error
                                  :message (format nil "corrupt overflow chain: payload exceeds declared length ~D"
                                                   total-len)))
-                        (%copy-octets out pos buf +page-header-size+ chunk)
+                        (let ((copy (make-octet-vec chunk)))
+                          (%copy-octets copy 0 buf +page-header-size+ chunk)
+                          (push copy chunks))
                         (incf pos chunk)
                         (setq next (page-next buf)))
                    (pager-unpin-frame pager f))
@@ -181,7 +226,12 @@ Fails closed with IO-ERROR on invalid, corrupt, spliced, truncated, or cyclic ch
         (error 'io-error
                :message (format nil "corrupt overflow chain: truncated payload (got ~D of ~D bytes)"
                                 pos total-len)))
-      out)))
+      (let ((out (make-octet-vec total-len))
+            (off 0))
+        (dolist (c (nreverse chunks) out)
+          (let ((clen (length c)))
+            (%copy-octets out off c 0 clen)
+            (incf off clen)))))))
 
 (defun %heap-init-page (pager pid prev)
   (let ((f (pager-pin-frame pager pid)))
@@ -251,16 +301,17 @@ Fails closed with IO-ERROR on invalid, corrupt, spliced, truncated, or cyclic ch
          (pager (heap-pager heap)))
     (if (<= len +heap-max-inline-len+)
         (%heap-insert-raw-cell heap bytes len)
-        (let ((ov-pid (%overflow-write-chain pager bytes len))
-              (ov-cell (make-octet-vec +heap-overflow-cell-size+))
+        (let ((ov-cell (make-octet-vec +heap-overflow-cell-size+))
+              (ov-pid nil)
               (installed nil))
           (unwind-protect
                (progn
+                 (setq ov-pid (%overflow-write-chain pager bytes len))
                  (%encode-overflow-cell ov-cell 0 len ov-pid)
                  (let ((rid (%heap-insert-raw-cell heap ov-cell +heap-overflow-cell-size+)))
                    (setq installed t)
                    rid))
-            (unless installed
+            (when (and ov-pid (not installed))
               (ignore-errors (%overflow-free-chain pager ov-pid))))))))
 
 (defun heap-get (heap rowid)
@@ -323,17 +374,18 @@ Fails closed with IO-ERROR on invalid, corrupt, spliced, truncated, or cyclic ch
                 (when old-ov-pid
                   (%overflow-free-chain pager old-ov-pid))
                 rowid)
-              (progn
+              (let ((new-rid (%heap-insert-raw-cell heap bytes len)))
                 (heap-delete heap rowid)
-                (heap-insert heap values))))
-        (let ((ov-pid (%overflow-write-chain pager bytes len))
-              (ov-cell (make-octet-vec +heap-overflow-cell-size+))
+                new-rid)))
+        (let ((ov-cell (make-octet-vec +heap-overflow-cell-size+))
+              (ov-pid nil)
               (ok nil)
               (installed nil)
               (old-ov-pid nil))
-          (%encode-overflow-cell ov-cell 0 len ov-pid)
           (unwind-protect
                (progn
+                 (setq ov-pid (%overflow-write-chain pager bytes len))
+                 (%encode-overflow-cell ov-cell 0 len ov-pid)
                  (when (and (> pid 0) (< pid (pg-n-pages pager)))
                    (let ((f (pager-pin-frame pager pid)))
                      (unwind-protect
@@ -359,7 +411,7 @@ Fails closed with IO-ERROR on invalid, corrupt, spliced, truncated, or cyclic ch
                        (setq installed t)
                        (heap-delete heap rowid)
                        new-rid)))
-            (unless installed
+            (when (and ov-pid (not installed))
               (ignore-errors (%overflow-free-chain pager ov-pid))))))))
 
 (defun heap-delete (heap rowid)
@@ -468,66 +520,91 @@ or per-row header updates."
             (pid-base (* pid 65536))
             (nslots 0)
             (free-start +page-header-size+)
-            (free-end +page-size+))
+            (free-end +page-size+)
+            (built-ov-pids nil)
+            (build-ok nil))
         (unwind-protect
-             (dolist (r rows)
-               (let* ((len (%row-encoded-length r))
-                      (overflow-p (> (+ +slot-size+ len) max-cell))
-                      (cell-len (if overflow-p +heap-overflow-cell-size+ len))
-                      (need (+ +slot-size+ cell-len)))
-                 (when (and overflow-p (> len #xffffffff))
-                   (error 'sql-runtime-error
-                          :message (format nil "row of ~D bytes exceeds maximum overflow row size"
-                                           len)))
-                 (when (> need (- free-end free-start))
-                   ;; Flush current page header, allocate & link next page, switch in place.
-                   (page-set-nslots buf nslots)
-                   (page-set-free-start buf free-start)
-                   (page-set-free-end buf free-end)
-                   (multiple-value-bind (nf npid) (%pager-alloc-and-pin pager +pt-heap+)
-                     (let ((nbuf (bframe-data nf)))
-                       (page-set-next buf npid)
-                       (page-set-extra nbuf pid)
-                       (setf (bframe-dirty f) t)
-                       (pager-unpin-frame pager f)
-                       (setf (heap-last-page h) npid)
-                       (setq f nf pid npid buf nbuf
-                             pid-base (* npid 65536)
-                             nslots 0
-                             free-start +page-header-size+
-                             free-end +page-size+))))
-                 (let ((end (- free-end cell-len)))
-                   (if overflow-p
-                       (let* ((bytes (make-octet-vec len))
-                              (end-pos (%encode-row-into bytes 0 r))
-                              (ov-pid nil)
-                              (installed nil))
-                         (unless (= end-pos len)
-                           (error 'io-error
-                                  :message (format nil "overflow row encoding length mismatch (~D vs ~D)"
-                                                   end-pos len)))
-                         (setq ov-pid (%overflow-write-chain pager bytes len))
-                         (unwind-protect
-                              (progn
-                                (%encode-overflow-cell buf end len ov-pid)
-                                (setq installed t))
-                           (unless installed
-                             (ignore-errors (%overflow-free-chain pager ov-pid)))))
-                       (%encode-row-into buf end r))
-                   (setf (aref buf free-start) (logand end #xff)
-                         (aref buf (+ free-start 1)) (logand (ash end -8) #xff)
-                         (aref buf (+ free-start 2)) (logand cell-len #xff)
-                         (aref buf (+ free-start 3)) (logand (ash cell-len -8) #xff))
-                   (push (+ pid-base nslots) ids)
-                   (incf nslots)
-                   (setq free-end end)
-                   (incf free-start +slot-size+))))
+             (progn
+               (dolist (r rows)
+                 (let* ((len (%row-encoded-length r))
+                        (overflow-p (> (+ +slot-size+ len) max-cell))
+                        (cell-len (if overflow-p +heap-overflow-cell-size+ len))
+                        (need (+ +slot-size+ cell-len)))
+                   (when (and overflow-p (> len #xffffffff))
+                     (error 'sql-runtime-error
+                            :message (format nil "row of ~D bytes exceeds maximum overflow row size"
+                                             len)))
+                   (when (> need (- free-end free-start))
+                     ;; Flush current page header, allocate & link next page, switch in place.
+                     (page-set-nslots buf nslots)
+                     (page-set-free-start buf free-start)
+                     (page-set-free-end buf free-end)
+                     (multiple-value-bind (nf npid) (%pager-alloc-and-pin pager +pt-heap+)
+                       (let ((nbuf (bframe-data nf)))
+                         (page-set-next buf npid)
+                         (page-set-extra nbuf pid)
+                         (setf (bframe-dirty f) t)
+                         (pager-unpin-frame pager f)
+                         (setf (heap-last-page h) npid)
+                         (setq f nf pid npid buf nbuf
+                               pid-base (* npid 65536)
+                               nslots 0
+                               free-start +page-header-size+
+                               free-end +page-size+))))
+                   (let ((end (- free-end cell-len)))
+                     (if overflow-p
+                         (let* ((bytes (make-octet-vec len))
+                                (end-pos (%encode-row-into bytes 0 r))
+                                (ov-pid nil)
+                                (installed nil))
+                           (unless (= end-pos len)
+                             (error 'io-error
+                                    :message (format nil "overflow row encoding length mismatch (~D vs ~D)"
+                                                     end-pos len)))
+                           ;; Flush & unpin the heap page around %overflow-write-chain
+                           ;; so at most 1 frame is pinned at any instant.
+                           (page-set-nslots buf nslots)
+                           (page-set-free-start buf free-start)
+                           (page-set-free-end buf free-end)
+                           (setf (bframe-dirty f) t)
+                           (pager-unpin-frame pager f)
+                           (setq f nil buf nil)
+                           (unwind-protect
+                                (progn
+                                  (setq ov-pid (%overflow-write-chain pager bytes len))
+                                  (setq f (pager-pin-frame pager pid)
+                                        buf (bframe-data f))
+                                  (%encode-overflow-cell buf end len ov-pid)
+                                  (setf (aref buf free-start) (logand end #xff)
+                                        (aref buf (+ free-start 1)) (logand (ash end -8) #xff)
+                                        (aref buf (+ free-start 2)) (logand cell-len #xff)
+                                        (aref buf (+ free-start 3)) (logand (ash cell-len -8) #xff))
+                                  (setf (bframe-dirty f) t)
+                                  (push ov-pid built-ov-pids)
+                                  (setq installed t))
+                             (when (and ov-pid (not installed))
+                               (ignore-errors (%overflow-free-chain pager ov-pid)))))
+                         (progn
+                           (%encode-row-into buf end r)
+                           (setf (aref buf free-start) (logand end #xff)
+                                 (aref buf (+ free-start 1)) (logand (ash end -8) #xff)
+                                 (aref buf (+ free-start 2)) (logand cell-len #xff)
+                                 (aref buf (+ free-start 3)) (logand (ash cell-len -8) #xff))))
+                     (push (+ pid-base nslots) ids)
+                     (incf nslots)
+                     (setq free-end end)
+                     (incf free-start +slot-size+))))
+               (setq build-ok t))
           (when f
             (page-set-nslots buf nslots)
             (page-set-free-start buf free-start)
             (page-set-free-end buf free-end)
             (setf (bframe-dirty f) t)
-            (pager-unpin-frame pager f))))
+            (pager-unpin-frame pager f)
+            (setq f nil))
+          (unless build-ok
+            (dolist (ov built-ov-pids)
+              (ignore-errors (%overflow-free-chain pager ov))))))
       (values h (nreverse ids)))))
 
 (defun heap-free-chain (pager first-page)
@@ -566,28 +643,11 @@ Returns the number of pages released."
                  (pager-unpin-frame pager f))
                (push pid pids)
                (setq pid next)))
-    ;; Collect all reachable overflow pages before freeing anything, sharing
-    ;; VISITED so cycles or duplicate pointers never double-free a page.
+    ;; Collect all reachable overflow pages via the shared validator so cycles,
+    ;; cross-row splices, or corrupt pointers never double-free or touch live rows.
     (dolist (ov ov-heads)
-      (let ((opid (if (and ov (integerp ov) (> ov 0)) ov 0))
-            (oguard 0))
-        (loop while (and opid (> opid 0) (< opid n-pages) (< oguard n-pages)
-                         (not (gethash opid visited)))
-              do (incf oguard)
-                 (let ((f (pager-pin-frame pager opid))
-                       (is-ov nil)
-                       (next 0))
-                   (unwind-protect
-                        (let ((buf (bframe-data f)))
-                          (when (= (page-type buf) +pt-overflow+)
-                            (setq is-ov t
-                                  next (page-next buf))))
-                     (pager-unpin-frame pager f))
-                   (unless is-ov
-                     (return))
-                   (setf (gethash opid visited) t)
-                   (push opid pids)
-                   (setq opid next)))))
+      (dolist (opid (%overflow-collect-chain-pids pager ov visited))
+        (push opid pids)))
     ;; collect the whole chain before releasing anything: freeing a page
     ;; overwrites its NEXT pointer with the free-list link
     (dolist (p pids)

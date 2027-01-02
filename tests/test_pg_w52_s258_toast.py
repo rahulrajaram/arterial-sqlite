@@ -427,6 +427,92 @@ class TestPgW52S258Toast(unittest.TestCase):
              (asql.storage::pager-unpin-frame pager f)))
          (let ((freed (asql.storage::heap-free-chain pager hpid)))
            (assert-true (>= freed 3) "cyclic heap-free-chain terminated and freed pages"))
+
+         ;; 11. Cross-row splice (owner-pid mismatch with matching seq=1):
+         ;;     read must fail closed, and free/delete must NOT touch row B's pages!
+         (let* ((ha (asql.storage::heap-create pager))
+                (hb (asql.storage::heap-create pager))
+                (pay-a (make-str 10000 #\\A))
+                (pay-b (make-str 10000 #\\B))
+                (rid-a (asql.storage::heap-insert ha (vector pay-a)))
+                (rid-b (asql.storage::heap-insert hb (vector pay-b)))
+                (a0 0) (b0 0) (b1 0))
+           (let ((f (asql.storage::pager-pin-frame pager (asql.storage::rowid-page rid-a))))
+             (unwind-protect
+                  (let* ((buf (asql.storage::bframe-data f))
+                         (off (asql.storage::page-slot-offset buf (asql.storage::rowid-slot rid-a))))
+                    (setq a0 (asql.storage::u32le-ref buf (+ off 8))))
+               (asql.storage::pager-unpin-frame pager f)))
+           (let ((f (asql.storage::pager-pin-frame pager (asql.storage::rowid-page rid-b))))
+             (unwind-protect
+                  (let* ((buf (asql.storage::bframe-data f))
+                         (off (asql.storage::page-slot-offset buf (asql.storage::rowid-slot rid-b))))
+                    (setq b0 (asql.storage::u32le-ref buf (+ off 8))))
+               (asql.storage::pager-unpin-frame pager f)))
+           (let ((f (asql.storage::pager-pin-frame pager b0)))
+             (unwind-protect
+                  (let ((buf (asql.storage::bframe-data f)))
+                    (assert-eq (asql.storage::%overflow-owner buf) b0 "b0 owner-pid == b0")
+                    (setq b1 (asql.storage::page-next buf)))
+               (asql.storage::pager-unpin-frame pager f)))
+           ;; Check b1 actually has owner-pid == b0 and seq == 1
+           (let ((f (asql.storage::pager-pin-frame pager b1)))
+             (unwind-protect
+                  (let ((buf (asql.storage::bframe-data f)))
+                    (assert-eq (asql.storage::%overflow-owner buf) b0 "b1 owner-pid == b0")
+                    (assert-eq (asql.storage::page-extra buf) 1 "b1 seq == 1"))
+               (asql.storage::pager-unpin-frame pager f)))
+           ;; Splice a0.next -> b1 (same seq=1, different owner!)
+           (let ((f (asql.storage::pager-pin-frame pager a0)))
+             (unwind-protect
+                  (asql.storage::page-set-next (asql.storage::bframe-data f) b1)
+               (asql.storage::pager-unpin-frame pager f)))
+           (assert-io-err (lambda () (asql.storage::heap-get ha rid-a))
+                          "cross-row spliced chain rejected on read")
+           ;; Freeing heap A must free ONLY a0 and leave row B completely intact!
+           (let ((freed-a (asql.storage::heap-free-chain pager (asql.storage::heap-first-page ha))))
+             (assert-eq freed-a 2 "freed only ha heap page + a0, not row B's b1+"))
+           (assert-eq (asql.storage::heap-get hb rid-b) (vector pay-b)
+                      "row B intact after freeing spliced chain A")
+
+           ;; 12. Inflated total-len (below DB capacity cap, above actual chain) fails closed
+           (assert-io-err
+            (lambda ()
+              (asql.storage::%overflow-read-chain
+               pager b0 (* (asql.storage::pg-n-pages pager) asql.storage::+overflow-chunk-size+)))
+            "inflated total-len within cap still rejected without full allocation")
+
+           ;; 13. Non-destructive failed heap-update leaves original overflow row intact
+           (handler-case
+               (progn
+                 (asql.storage::heap-update hb rid-b (vector :not-encodable))
+                 (error "expected encode error"))
+             (asql.util:sql-runtime-error () t))
+           (assert-eq (asql.storage::heap-get hb rid-b) (vector pay-b)
+                      "original overflow row preserved after failed update")
+
+           ;; 14. Failed heap-build reclaims overflow chains written for earlier rows
+           (let ((free-before (count-free-pages pager))
+                 (np-before (asql.storage::pg-n-pages pager)))
+             (handler-case
+                 (progn
+                   (asql.storage::heap-build
+                    pager
+                    (list (vector (make-str 12000 #\\Z))
+                          (vector :not-encodable)))
+                   (error "expected heap-build error"))
+               (asql.util:sql-runtime-error () t))
+             (let* ((new-pages (- (asql.storage::pg-n-pages pager) np-before))
+                    (free-after (count-free-pages pager))
+                    (expected-min (1- (+ free-before new-pages))))
+               ;; All 3 overflow pages allocated for row 0 must have been freed back
+               ;; (only the 1 heap page remains allocated).
+               (assert-true (>= free-after expected-min)
+                            (format nil "heap-build reclaimed overflow pages (before=~D new=~D after=~D)"
+                                    free-before new-pages free-after))))
+
+           ;; Clean up hb
+           (asql.storage::heap-free-chain pager (asql.storage::heap-first-page hb)))
          (assert-eq (total-pinned pager) 0 "zero leaked pins after corruption tests"))
     (close-db db)))
 ''')
