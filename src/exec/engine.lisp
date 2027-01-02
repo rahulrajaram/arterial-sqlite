@@ -2506,17 +2506,23 @@ array element types to %PG-CAST-ARRAY."
   v)
 
 (defun %pg-normalize-insert-array-row (tbl row idxs)
-  "In PostgreSQL dialect, normalize array-literal values in ROW for columns IDXS."
+  "In PostgreSQL dialect, normalize array-literal values in ROW for columns IDXS
+(or all columns of TBL when IDXS is :ALL)."
   (when (and (postgres-dialect-p) (fboundp '%pg-array-type-name-p))
     (let ((cols (asql-table-columns tbl)))
-      (dolist (i idxs)
-        (let* ((col (aref cols i))
-               (ct (colinfo-type col))
-               (ov (aref row i)))
-          (when (and (stringp ov) (stringp ct) (%pg-array-type-name-p ct))
-            (let ((nv (%pg-normalize-insert-array-val col ov)))
-              (unless (eq nv ov)
-                (setf (aref row i) nv))))))))
+      (flet ((norm-col (i)
+               (let* ((col (aref cols i))
+                      (ct (colinfo-type col))
+                      (ov (aref row i)))
+                 (when (and (stringp ov) (stringp ct) (%pg-array-type-name-p ct))
+                   (let ((nv (%pg-normalize-insert-array-val col ov)))
+                     (unless (eq nv ov)
+                       (setf (aref row i) nv)))))))
+        (if (eq idxs :all)
+            (dotimes (i (length cols))
+              (norm-col i))
+            (dolist (i idxs)
+              (norm-col i))))))
   row)
 
 (defun insert-candidate-rows (db stmt tbl idxs params)
@@ -2531,6 +2537,7 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
     (cond
       ((stmt-insert-default-values stmt)
        (let ((row (%make-insert-default-row tbl db params)))
+         (%pg-normalize-insert-array-row tbl row :all)
          (compute-generated-columns tbl row db params)
          (return-from insert-candidate-rows (list row))))
       ((stmt-insert-rows stmt)
@@ -2595,7 +2602,7 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                    ((null is))
                  (unless (eq (car vs) :default)
                    (setf (aref row (car is)) (car vs))))
-               (%pg-normalize-insert-array-row tbl row idxs)
+               (%pg-normalize-insert-array-row tbl row (if has-def-gen :all idxs))
                (when has-def-gen
                  (compute-generated-columns tbl row db params))
                (push row rows))))))
@@ -2606,19 +2613,20 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
            (error 'sql-runtime-error :code "42601"
                   :message (format nil "INSERT has ~D values for ~D columns"
                                    (length qcols) (length idxs))))
-         (dolist (r qrows)
-           (unless (= (length r) (length idxs))
-             (error 'sql-runtime-error :code "42601"
-                    :message (format nil "INSERT has ~D values for ~D columns"
-                                     (length r) (length idxs))))
-           (let ((row (%make-insert-default-row tbl db params idxs :explicit)))
-             (do ((is idxs (cdr is))
-                  (i 0 (1+ i)))
-                 ((null is))
-               (setf (aref row (car is)) (aref r i)))
-             (%pg-normalize-insert-array-row tbl row idxs)
-             (compute-generated-columns tbl row db params)
-             (push row rows)))))
+         (let ((has-def-gen (%table-has-default-or-gen-p tbl)))
+           (dolist (r qrows)
+             (unless (= (length r) (length idxs))
+               (error 'sql-runtime-error :code "42601"
+                      :message (format nil "INSERT has ~D values for ~D columns"
+                                       (length r) (length idxs))))
+             (let ((row (%make-insert-default-row tbl db params idxs :explicit)))
+               (do ((is idxs (cdr is))
+                    (i 0 (1+ i)))
+                   ((null is))
+                 (setf (aref row (car is)) (aref r i)))
+               (%pg-normalize-insert-array-row tbl row (if has-def-gen :all idxs))
+               (compute-generated-columns tbl row db params)
+               (push row rows))))))
       (t (error 'sql-syntax-error :message "INSERT requires VALUES or SELECT")))
     (nreverse rows)))
 
@@ -4534,7 +4542,10 @@ and drained once by the outermost frame.")
 
 (defun fk-update-key-map (old-rows new-rows pidxs key-changes &optional colls)
   "Hash mapping OLD-KEY -> NEW-VALS-LIST for parent rows whose key columns
-changed value, or NIL when 1-to-1 pairing is unavailable."
+changed value, or NIL when 1-to-1 pairing is unavailable.  In PostgreSQL
+dialect mode, a non-NaN float sign-bit change (e.g. -0.0d0 -> +0.0d0, which
+share SQL-VALUE-KEY) is also recorded so ON UPDATE CASCADE propagates the new
+sign bit."
   (let ((pairs (cond
                  (key-changes key-changes)
                  ((= (length old-rows) (length new-rows))
@@ -4544,14 +4555,21 @@ changed value, or NIL when 1-to-1 pairing is unavailable."
                         ((null os) (nreverse acc))
                       (unless (eq (car os) (car ns))
                         (push (cons (car os) (car ns)) acc)))))
-                 (t :none))))
+                 (t :none)))
+        (pg-p (postgres-dialect-p)))
     (unless (eq pairs :none)
       (let ((ht (make-hash-table :test 'equal)))
         (dolist (p pairs ht)
-          (let ((ok (%fk-tuple-key (car p) pidxs colls))
-                (nk (%fk-tuple-key (cdr p) pidxs colls)))
-            (when (and ok (not (equal ok nk)))
-              (setf (gethash ok ht) (%fk-tuple-vals (cdr p) pidxs)))))))))
+          (let* ((orow (car p))
+                 (nrow (cdr p))
+                 (ok (%fk-tuple-key orow pidxs colls))
+                 (nk (%fk-tuple-key nrow pidxs colls)))
+            (when (and ok
+                       (or (not (equal ok nk))
+                           (and nk pg-p
+                                (fboundp '%fk-float-sign-changed-p)
+                                (%fk-float-sign-changed-p orow nrow pidxs))))
+              (setf (gethash ok ht) (%fk-tuple-vals nrow pidxs)))))))))
 
 (defun %fk-child-default-vals (ctbl cidxs db params)
   "Evaluate the DEFAULT expression (or +SQL-NULL+) for each column in CIDXS."
