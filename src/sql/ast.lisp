@@ -454,7 +454,30 @@
             stmt-drop-role make-stmt-drop-role stmt-drop-role-p
             stmt-drop-role-names stmt-drop-role-if-exists
             stmt-set-role make-stmt-set-role stmt-set-role-p
-            stmt-set-role-name stmt-set-role-kind stmt-set-role-reset-p)
+            stmt-set-role-name stmt-set-role-kind stmt-set-role-reset-p
+            stmt-grant make-stmt-grant stmt-grant-p
+            stmt-grant-privileges stmt-grant-obj-kind stmt-grant-objects
+            stmt-grant-grantees stmt-grant-with-grant-option
+            stmt-revoke make-stmt-revoke stmt-revoke-p
+            stmt-revoke-privileges stmt-revoke-obj-kind stmt-revoke-objects
+            stmt-revoke-grantees stmt-revoke-grant-option-for
+            stmt-revoke-cascade-p
+            stmt-create-aggregate make-stmt-create-aggregate
+            stmt-create-aggregate-p stmt-create-aggregate-name
+            stmt-create-aggregate-args stmt-create-aggregate-options
+            stmt-create-aggregate-or-replace
+            stmt-create-rule make-stmt-create-rule stmt-create-rule-p
+            stmt-create-rule-name stmt-create-rule-table
+            stmt-create-rule-event stmt-create-rule-where-expr
+            stmt-create-rule-instead-p stmt-create-rule-actions
+            stmt-create-rule-or-replace
+            stmt-drop-rule make-stmt-drop-rule stmt-drop-rule-p
+            stmt-drop-rule-name stmt-drop-rule-table
+            stmt-drop-rule-if-exists stmt-drop-rule-cascade-p
+            stmt-create-cast make-stmt-create-cast stmt-create-cast-p
+            stmt-create-cast-src-type stmt-create-cast-dst-type
+            stmt-create-cast-func stmt-create-cast-context
+            stmt-create-cast-inout-p)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -487,6 +510,32 @@
 ;; RESET ROLE | RESET SESSION AUTHORIZATION
 ;; KIND is :role or :session-authorization; RESET-P is T for RESET forms.
 (defstruct stmt-set-role name kind reset-p)
+
+;; GRANT privileges ON [obj-kind] objects TO grantees [WITH GRANT OPTION]
+;; REVOKE [GRANT OPTION FOR] privileges ON [obj-kind] objects FROM grantees [CASCADE | RESTRICT]
+;; PRIVILEGES / OBJECTS / GRANTEES are lists (NIL when absent); OBJ-KIND is a
+;; keyword such as :table, :schema, :sequence, :function, :role, etc.
+(defstruct stmt-grant privileges obj-kind objects grantees with-grant-option)
+(defstruct stmt-revoke privileges obj-kind objects grantees grant-option-for cascade-p)
+
+;; CREATE [OR REPLACE] AGGREGATE name (args) (option = value, ...)
+;; OPTIONS is an alist of aggregate parameter entries (e.g. :sfunc, :stype,
+;; :finalfunc, :initcond), matching stmt-create-role.
+(defstruct stmt-create-aggregate name args options or-replace)
+
+;; CREATE [OR REPLACE] RULE name AS ON event TO table [WHERE expr]
+;;   DO [ALSO | INSTEAD] { NOTHING | command | (command; ...) }
+;; EVENT is a keyword (:select, :insert, :update, :delete); ACTIONS is a list
+;; of parsed statement ASTs (NIL for DO NOTHING).
+(defstruct stmt-create-rule name table event where-expr instead-p actions or-replace)
+
+;; DROP RULE [IF EXISTS] name ON table [CASCADE | RESTRICT]
+(defstruct stmt-drop-rule name table if-exists cascade-p)
+
+;; CREATE CAST (src-type AS dst-type) { WITH FUNCTION func | WITHOUT FUNCTION | WITH INOUT }
+;;   [AS ASSIGNMENT | AS IMPLICIT]
+;; CONTEXT is :explicit, :assignment, or :implicit.
+(defstruct stmt-create-cast src-type dst-type func context inout-p)
 
 ;; SQLite compatibility: EXPLAIN [QUERY PLAN] <statement>.
 ;; PostgreSQL compatibility: EXPLAIN (opt [val], ...) <statement>, where
@@ -547,6 +596,10 @@
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
       (stmt-release-p x) (stmt-set-p x) (stmt-set-constraints-p x)
       (stmt-create-role-p x) (stmt-drop-role-p x) (stmt-set-role-p x)
+      (stmt-grant-p x) (stmt-revoke-p x)
+      (stmt-create-aggregate-p x)
+      (stmt-create-rule-p x) (stmt-drop-rule-p x)
+      (stmt-create-cast-p x)
       (stmt-show-p x) (stmt-reset-p x)
       (stmt-explain-p x) (stmt-vacuum-p x) (stmt-reindex-p x)
       (stmt-analyze-p x) (stmt-attach-p x) (stmt-detach-p x)
