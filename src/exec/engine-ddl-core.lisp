@@ -849,7 +849,11 @@ partitioned parent or a child partition in S151's catalog."
                                                  (lambda (spec) (eq (first spec) tbl))
                                                  (fk-child-specs-referencing db key tbl))))
                                (when other-specs
-                                 (fk-enforce-drop-table db key tbl))))
+                                 (if (postgres-dialect-p)
+                                     (error 'sql-runtime-error :code "2BP01"
+                                            :message (format nil "cannot drop table ~A because other objects depend on it"
+                                                             (second tgt)))
+                                     (fk-enforce-drop-table db key tbl)))))
                         (dolist (ent removed-others)
                           (setf (gethash (second ent) (first ent)) (third ent)))))))
               (error (e)
@@ -1413,9 +1417,10 @@ invalidate automatically.")
                         (db-mark-table-dirty db name))))
                 (if returning
                     (let* ((cnamev (table-col-name-vec tbl))
-                           (plan (returning-plan returning name cnamev)))
+                           (ret-name (or (asql.sql::stmt-insert-alias stmt) name))
+                           (plan (returning-plan returning ret-name cnamev)))
                       (multiple-value-bind (rcnames rrows)
-                          (returning-result plan name cnamev new-rows db params)
+                          (returning-result plan ret-name cnamev new-rows db params)
                         (make-exec-result :columns rcnames :rows rrows :command-p t
                                           :tag (%insert-tag nrows))))
                     (progn
