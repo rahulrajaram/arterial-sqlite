@@ -189,7 +189,8 @@ class TestWave39S186Ops(unittest.TestCase):
         self.assertIn("ERR|5|0A000|", out)
         self.assertIn('OK|6|(("(0,1)"))', out)
         self.assertIn("ERR|7|0A000|", out)
-        self.assertIn("ERR|8|0A000|", out)
+        # SELECT-list json_populate_recordset SRF now returns 0 rows cleanly (Wave 40 S197).
+        self.assertIn("OK|8|NIL", out)
         self.assertIn('OK|9|(("(0,1)"))', out)
         self.assertIn('OK|10|((1 "(10000,20000)") (2 "(10000,20000,30000)") (3 "(10000,20000)"))', out)
 
