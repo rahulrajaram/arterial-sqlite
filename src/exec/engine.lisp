@@ -2416,12 +2416,30 @@ Supports plain (col . expr/:default) and S235 multi-column subquery entries
 
 (defun %validate-multi-col-subqueries (resolved alias cnamev db &optional extra-groups)
   "In PostgreSQL dialect, validate every multi-column SET subquery's table/column
-references and output column count even when 0 rows match the UPDATE."
+references and output column count even when 0 rows match the UPDATE.
+Includes active *TRIGGER-BINDINGS* (NEW/OLD) in an outer frame so references
+like NEW.x / OLD.y inside trigger bodies validate cleanly while FROM aliases
+still shadow them."
   (when (and (postgres-dialect-p) db (fboundp 'prepare-query))
-    (let ((frames (list (cons (cons alias cnamev) extra-groups)))
-          (env (when *cte-env*
-                 (mapcar (lambda (e) (cons (car e) (coerce (cadr e) 'list)))
-                         *cte-env*))))
+    (let* ((tb (and (boundp '*trigger-bindings*) (symbol-value '*trigger-bindings*)))
+           (trig-groups
+             (when (consp tb)
+               (let ((acc nil))
+                 (do ((rem tb (cdr rem)))
+                     ((not (consp rem)) (nreverse acc))
+                   (let ((b (car rem)))
+                     (when (and (consp b)
+                                (stringp (car b))
+                                (consp (cdr b))
+                                (or (vectorp (cadr b)) (listp (cadr b))))
+                       (push (cons (car b) (cadr b)) acc)))))))
+           (inner (cons (cons alias cnamev) extra-groups))
+           (frames (if trig-groups
+                       (list inner trig-groups)
+                       (list inner)))
+           (env (when *cte-env*
+                  (mapcar (lambda (e) (cons (car e) (coerce (cadr e) 'list)))
+                          *cte-env*))))
       (dolist (s resolved)
         (when (%multi-col-set-p s)
           (let* ((expected (length (second s)))
@@ -2483,15 +2501,297 @@ permitted in SQLite mode (the last assignment wins)."
 resolved (STMT-COLS . IDXS) pair for RESOLVE-INSERT-COLUMNS.  ALTER TABLE
 installs a fresh column vector, so entries invalidate automatically.")
 
+(defun %insert-col-subscript-p (entry)
+  "True when INSERT column target ENTRY uses the S245 subscripted form
+(:subscript COL KIND SPEC)."
+  (and (consp entry) (eq (car entry) :subscript)))
+
+(defun %insert-stmt-has-subscript-p (stmt)
+  "True when STMT is an INSERT with any subscripted column target."
+  (and (stmt-insert-p stmt)
+       (some #'%insert-col-subscript-p (stmt-insert-columns stmt))))
+
+(defun %insert-proper-list-p (lst)
+  "Cycle-safe check that LST is a proper list (including NIL)."
+  (do ((slow lst (cdr slow))
+       (fast lst (cddr fast)))
+      (nil)
+    (cond
+      ((null fast) (return t))
+      ((not (consp fast)) (return nil))
+      ((null (cdr fast)) (return t))
+      ((not (consp (cdr fast))) (return nil))
+      ((and (not (eq slow fast)) (eq slow (cdr fast))) (return nil))
+      ((eq slow (cddr fast)) (return nil)))))
+
+(defun %valid-insert-col-subscript-p (entry)
+  "True when ENTRY is a proper 4-element (:subscript COL KIND SPEC) target matching
+S245: COL is a string, KIND is :ARRAY or :JSONB, and SPEC is a non-empty proper list."
+  (and (consp entry)
+       (eq (car entry) :subscript)
+       (consp (cdr entry))
+       (stringp (cadr entry))
+       (consp (cddr entry))
+       (member (caddr entry) '(:array :jsonb) :test #'eq)
+       (consp (cdddr entry))
+       (null (cddddr entry))
+       (consp (cadddr entry))
+       (%insert-proper-list-p (cadddr entry))))
+
+(defun %pg-insert-step-parts (step)
+  "Decode one bracket step from (:subscript COL :array SPEC).
+Accepts S212 %parse-pg-subscript-bracket triples (SLICE-P K-OR-LO HI) (and optional
+4th element STR-K). Returns (values SLICE-P K-OR-LO HI STR-K). Signals 42601 on
+malformed steps."
+  (unless (and (consp step)
+               (consp (cdr step))
+               (consp (cddr step))
+               (or (null (cdddr step))
+                   (and (consp (cdddr step)) (null (cddddr step)))))
+    (error 'sql-runtime-error :code "42601"
+           :message "malformed subscript in INSERT column target"))
+  (let ((slice-p (first step))
+        (k (second step))
+        (hi (third step))
+        (str-k (fourth step)))
+    (unless (or (eq slice-p t) (null slice-p))
+      (error 'sql-runtime-error :code "42601"
+             :message "malformed subscript slice flag in INSERT column target"))
+    (when (null slice-p)
+      (when (null k)
+        (error 'sql-runtime-error :code "42601"
+               :message "missing subscript expression in INSERT column target"))
+      (when hi
+        (error 'sql-runtime-error :code "42601"
+               :message "unexpected upper bound on non-slice subscript in INSERT column target")))
+    (when (and (not str-k)
+               (or (and (not slice-p) (lit-expr-p k) (stringp (lit-expr-value k)))
+                   (and slice-p
+                        (or (and k (lit-expr-p k) (stringp (lit-expr-value k)))
+                            (and hi (lit-expr-p hi) (stringp (lit-expr-value hi)))))))
+      (setq str-k t))
+    (values slice-p k hi str-k)))
+
+(defun %pg-insert-col-array-type-p (ct)
+  "True when column type string CT names a PG array type (including fixed-size int[3])."
+  (and (stringp ct)
+       (let ((s (pg-trim-ws ct)))
+         (or (and (fboundp '%pg-array-type-name-p) (%pg-array-type-name-p s))
+             (and (plusp (length s)) (char= (char s (1- (length s))) #\]))))))
+
+(defun %pg-validate-insert-subscript-type (ct kind spec)
+  "Validate column type CT against S245 subscript KIND (:array/:jsonb) and SPEC."
+  (let ((col-jsonb-p (and (stringp ct) (string-equal (pg-trim-ws ct) "jsonb")))
+        (col-array-p (%pg-insert-col-array-type-p ct)))
+    (when (and (stringp ct)
+               (> (length (pg-trim-ws ct)) 0)
+               (not col-array-p)
+               (not (and (fboundp '%pg-subscriptable-scalar-type-p)
+                         (%pg-subscriptable-scalar-type-p ct))))
+      (error 'sql-runtime-error :code "42804"
+             :message (format nil "cannot subscript type ~A because it does not support subscripting"
+                              (if (fboundp '%pg-pretty-type-name)
+                                  (%pg-pretty-type-name ct)
+                                  (string-downcase ct)))))
+    (if (eq kind :jsonb)
+        (progn
+          (when col-array-p
+            (error 'sql-runtime-error :code "42804"
+                   :message (format nil "cannot subscript type ~A because key is not integer"
+                                    (if (fboundp '%pg-pretty-type-name)
+                                        (%pg-pretty-type-name ct)
+                                        (string-downcase ct)))))
+          (dolist (k spec)
+            (when (null k)
+              (error 'sql-runtime-error :code "42601"
+                     :message "missing subscript key expression in INSERT column target"))
+            (when (and (lit-expr-p k) (floatp (lit-expr-value k)))
+              (error 'sql-runtime-error :code "42804"
+                     :message "cannot subscript type jsonb because key is not integer or text"))))
+        (let ((saw-slice nil)
+              (saw-str-key nil))
+          (dolist (step spec)
+            (multiple-value-bind (slice-p k hi str-k) (%pg-insert-step-parts step)
+              (declare (ignore hi))
+              (when slice-p (setq saw-slice t))
+              (when str-k (setq saw-str-key t))
+              (when (and col-jsonb-p (not slice-p)
+                         (lit-expr-p k) (floatp (lit-expr-value k)))
+                (error 'sql-runtime-error :code "42804"
+                       :message "cannot subscript type jsonb because key is not integer or text"))))
+          (when (and col-array-p saw-str-key)
+            (error 'sql-runtime-error :code "42804"
+                   :message (format nil "cannot subscript type ~A because key is not integer"
+                                    (if (fboundp '%pg-pretty-type-name)
+                                        (%pg-pretty-type-name ct)
+                                        (string-downcase ct)))))
+          (when (and (or col-jsonb-p saw-str-key) saw-slice)
+            (error 'sql-runtime-error :code "42804"
+                   :message "jsonb subscripting does not support slices"))))))
+
+(defun %pg-apply-insert-subscript-target (tbl col-idx kind spec base-val rhs-val ec)
+  "Apply one PG INSERT subscripted target (:subscript COL KIND SPEC) onto
+BASE-VAL with RHS-VAL, reusing S213's %PG-ARRAY-SUB-SET / %PG-ARRAY-SLICE-SET
+(and %FN-PG-JSONB-SUB-SET for JSONB targets).
+Raises 0A000 for DEFAULT RHS, 42804 for JSONB slices, float literal keys, or
+text keys on array columns, and 22004 for NULL keys."
+  (when (eq rhs-val :default)
+    (error 'sql-unsupported-error
+           :message "cannot set an array element to DEFAULT"))
+  (let* ((col (aref (asql-table-columns tbl) col-idx))
+         (ct (colinfo-type col))
+         (col-jsonb-p (and (stringp ct) (string-equal (pg-trim-ws ct) "jsonb"))))
+    (%pg-validate-insert-subscript-type ct kind spec)
+    (if (eq kind :jsonb)
+        (progn
+          (unless (fboundp '%fn-pg-jsonb-sub-set)
+            (error 'sql-unsupported-error
+                   :message "JSONB subscript assignment helper is not available"))
+          (let ((path-elems
+                  (loop for k in spec
+                        for v = (eval-expr k ec)
+                        when (sql-null-p v)
+                          do (error 'sql-runtime-error :code "22004"
+                                    :message "jsonb subscript in assignment must not be null")
+                        collect (%pg-format-array-elem v))))
+            (%fn-pg-jsonb-sub-set
+             (list base-val (%pg-format-array-values path-elems) rhs-val))))
+        (let ((saw-slice nil)
+              (saw-str-key nil)
+              (brackets nil)
+              (keys nil))
+          (dolist (step spec)
+            (multiple-value-bind (slice-p k hi str-k) (%pg-insert-step-parts step)
+              (push (list slice-p k hi) brackets)
+              (if slice-p
+                  (setq saw-slice t)
+                  (progn
+                    (when str-k (setq saw-str-key t))
+                    (push k keys)))))
+          (setq brackets (nreverse brackets)
+                keys (nreverse keys))
+          (cond
+            ((or col-jsonb-p saw-str-key)
+             (unless (fboundp '%fn-pg-jsonb-sub-set)
+               (error 'sql-unsupported-error
+                      :message "JSONB subscript assignment helper is not available"))
+             (let ((path-elems
+                     (loop for k in keys
+                           for v = (eval-expr k ec)
+                           when (sql-null-p v)
+                             do (error 'sql-runtime-error :code "22004"
+                                       :message "jsonb subscript in assignment must not be null")
+                           collect (%pg-format-array-elem v))))
+               (%fn-pg-jsonb-sub-set
+                (list base-val (%pg-format-array-values path-elems) rhs-val))))
+            (saw-slice
+             (let ((bounds nil))
+               (dolist (b brackets)
+                 (destructuring-bind (slice-p lo hi) b
+                   (if slice-p
+                       (let ((lv (if lo (eval-expr lo ec) :__asql_omitted__))
+                             (hv (if hi (eval-expr hi ec) :__asql_omitted__)))
+                         (push lv bounds)
+                         (push hv bounds))
+                       (let ((iv (eval-expr lo ec)))
+                         (push 1 bounds)
+                         (push iv bounds)))))
+               (%pg-array-slice-set (list* base-val rhs-val (nreverse bounds)))))
+            (t
+             (let ((idx-vals (mapcar (lambda (b) (eval-expr (second b) ec)) brackets)))
+               (%pg-array-sub-set (list* base-val rhs-val idx-vals)))))))))
+
+(defun %evict-prepared-insert-cache (stmt)
+  "Drop STMT from *PREPARED-INSERT-CACHE* if present (prevents subscripted INSERTs
+from hitting or lingering in the plain single-row prepared INSERT cache)."
+  (let ((pic (and (boundp '*prepared-insert-cache*)
+                  (symbol-value '*prepared-insert-cache*))))
+    (when pic
+      (remhash stmt pic))))
+
+(defun %exec-stmt-1-checked (db stmt params)
+  "Execute STMT via EXEC-STATEMENT-1, ensuring subscripted INSERTs are never left
+in *PREPARED-INSERT-CACHE*."
+  (if (%insert-stmt-has-subscript-p stmt)
+      (unwind-protect
+           (progn
+             (%evict-prepared-insert-cache stmt)
+             (exec-statement-1 db stmt params))
+        (%evict-prepared-insert-cache stmt))
+      (exec-statement-1 db stmt params)))
+
 (defun resolve-insert-columns (tbl stmt-cols)
   "Column indices of INSERT target STMT-COLS (all columns when NIL), refusing
-unknown or duplicate target columns (shared by execution and EXPLAIN)."
+unknown or duplicate target columns (shared by execution and EXPLAIN).
+In PostgreSQL dialect, also accepts (:subscript COL KIND SPEC) targets, allowing
+multiple subscript targets for the same column while rejecting mixed plain +
+subscripted duplicates with SQLSTATE 42701."
   (let* ((cols (asql-table-columns tbl))
-         (cached (gethash cols *insert-cols-cache*)))
-    (when (and cached
-               (or (eq stmt-cols (car cached))
-                   (and stmt-cols (car cached) (equal stmt-cols (car cached)))))
-      (return-from resolve-insert-columns (cdr cached)))
+         (has-sub (and stmt-cols (some #'%insert-col-subscript-p stmt-cols))))
+    (when has-sub
+      (unless (postgres-dialect-p)
+        (error 'sql-unsupported-error
+               :message "subscripted column target in INSERT is not supported in SQLite mode"))
+      (return-from resolve-insert-columns
+        (let ((ncols (length cols))
+              (seen (make-hash-table :test 'equal))
+              (out nil))
+          (dolist (entry stmt-cols (nreverse out))
+            (if (%insert-col-subscript-p entry)
+                (progn
+                  (unless (%valid-insert-col-subscript-p entry)
+                    (error 'sql-runtime-error :code "42601"
+                           :message "malformed subscripted column target in INSERT"))
+                  (let ((cn (cadr entry))
+                        (kind (caddr entry))
+                        (spec (cadddr entry)))
+                    (let ((prev (gethash cn seen)))
+                      (when (eq prev :plain)
+                        (error 'sql-runtime-error :code "42701"
+                               :message (format nil "multiple assignments to same column ~S" cn)))
+                      (unless prev
+                        (setf (gethash cn seen) :subscript)))
+                    (let ((pos nil))
+                      (dotimes (i ncols)
+                        (when (string= cn (colinfo-name (aref cols i)))
+                          (setq pos i)
+                          (return)))
+                      (unless pos
+                        (error 'sql-runtime-error :code "42703"
+                               :message (format nil "no such column: ~A" cn)))
+                      (when (colinfo-generated-expr (aref cols pos))
+                        (error 'sql-runtime-error :code "42000"
+                               :message (format nil "cannot INSERT into generated column \"~A\"" cn)))
+                      (%pg-validate-insert-subscript-type (colinfo-type (aref cols pos)) kind spec)
+                      (push pos out))))
+                (progn
+                  (unless (stringp entry)
+                    (error 'sql-runtime-error :code "42601"
+                           :message "invalid column target in INSERT"))
+                  (let ((prev (gethash entry seen)))
+                    (when prev
+                      (error 'sql-runtime-error :code "42701"
+                             :message (if (eq prev :subscript)
+                                          (format nil "multiple assignments to same column ~S" entry)
+                                          (format nil "duplicate column name: ~A" entry))))
+                    (setf (gethash entry seen) :plain))
+                  (let ((pos nil))
+                    (dotimes (i ncols)
+                      (when (string= entry (colinfo-name (aref cols i)))
+                        (setq pos i)
+                        (return)))
+                    (unless pos
+                      (error 'sql-runtime-error :code "42703"
+                             :message (format nil "no such column: ~A" entry)))
+                    (when (colinfo-generated-expr (aref cols pos))
+                      (error 'sql-runtime-error :code "42000"
+                             :message (format nil "cannot INSERT into generated column \"~A\"" entry)))
+                    (push pos out))))))))
+    (let ((cached (gethash cols *insert-cols-cache*)))
+      (when (and cached
+                 (or (eq stmt-cols (car cached))
+                     (and stmt-cols (car cached) (equal stmt-cols (car cached)))))
+        (return-from resolve-insert-columns (cdr cached))))
     (let* ((ncols (length cols))
            (resolved
              (if stmt-cols
@@ -2700,7 +3000,9 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                                        (stmt-insert-table stmt))
                                    (table-col-name-vec tbl)
                                    db))
-  (let ((rows nil))
+  (let ((rows nil)
+        (stmt-cols (stmt-insert-columns stmt))
+        (has-sub (some #'%insert-col-subscript-p (stmt-insert-columns stmt))))
     (cond
       ((stmt-insert-default-values stmt)
        (let ((row (%make-insert-default-row tbl db params)))
@@ -2711,9 +3013,9 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
        (let ((srows (stmt-insert-rows stmt))
              (has-def-gen (%table-has-default-or-gen-p tbl))
              (allow-short-p (and (postgres-dialect-p)
-                                 (null (stmt-insert-columns stmt)))))
+                                 (null stmt-cols))))
          ;; Fast path: single-row literal/param VALUES into a table with no DEFAULT/generated cols.
-         (when (and (null (cdr srows)) (not has-def-gen))
+         (when (and (null (cdr srows)) (not has-def-gen) (not has-sub))
            (let* ((rexprs (car srows))
                   (cols (asql-table-columns tbl))
                   (ncols (length cols)))
@@ -2773,14 +3075,39 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                                       rexprs)
                               (eval-row-values rexprs ec)))
                     (row (if has-def-gen
-                             (%make-insert-default-row tbl db params idxs rexprs)
+                             (if has-sub
+                                 ;; Preserve DEFAULT evaluation on subscripted target columns.
+                                 (let ((p-idxs nil) (p-exprs nil))
+                                   (do ((sc stmt-cols (cdr sc))
+                                        (is idxs (cdr is))
+                                        (es rexprs (cdr es)))
+                                       ((or (null sc) (null is) (null es)))
+                                     (unless (%insert-col-subscript-p (car sc))
+                                       (push (car is) p-idxs)
+                                       (push (car es) p-exprs)))
+                                   (%make-insert-default-row tbl db params
+                                                             (nreverse p-idxs)
+                                                             (nreverse p-exprs)))
+                                 (%make-insert-default-row tbl db params idxs rexprs))
                              (make-array (length (asql-table-columns tbl))
                                          :initial-element +sql-null+))))
-               (do ((is idxs (cdr is))
-                    (vs vals (cdr vs)))
-                   ((or (null is) (null vs)))
-                 (unless (eq (car vs) :default)
-                   (setf (aref row (car is)) (car vs))))
+               (if has-sub
+                   (do ((sc stmt-cols (cdr sc))
+                        (is idxs (cdr is))
+                        (vs vals (cdr vs)))
+                       ((or (null is) (null vs)))
+                     (if (and sc (%insert-col-subscript-p (car sc)))
+                         (let ((ci (car is)))
+                           (setf (aref row ci)
+                                 (%pg-apply-insert-subscript-target
+                                  tbl ci (caddr (car sc)) (cadddr (car sc)) (aref row ci) (car vs) ec)))
+                         (unless (eq (car vs) :default)
+                           (setf (aref row (car is)) (car vs)))))
+                   (do ((is idxs (cdr is))
+                        (vs vals (cdr vs)))
+                       ((or (null is) (null vs)))
+                     (unless (eq (car vs) :default)
+                       (setf (aref row (car is)) (car vs)))))
                (%pg-normalize-insert-array-row tbl row (if has-def-gen :all idxs))
                (when has-def-gen
                  (compute-generated-columns tbl row db params))
@@ -2792,17 +3119,39 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
            (error 'sql-runtime-error :code "42601"
                   :message (format nil "INSERT has ~D values for ~D columns"
                                    (length qcols) (length idxs))))
-         (let ((has-def-gen (%table-has-default-or-gen-p tbl)))
+         (let ((has-def-gen (%table-has-default-or-gen-p tbl))
+               (ec (when has-sub
+                     (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
+               (plain-idxs (when has-sub
+                             (let ((acc nil))
+                               (do ((sc stmt-cols (cdr sc))
+                                    (is idxs (cdr is)))
+                                   ((or (null sc) (null is)) (nreverse acc))
+                                 (unless (%insert-col-subscript-p (car sc))
+                                   (push (car is) acc)))))))
            (dolist (r qrows)
              (unless (= (length r) (length idxs))
                (error 'sql-runtime-error :code "42601"
                       :message (format nil "INSERT has ~D values for ~D columns"
                                        (length r) (length idxs))))
-             (let ((row (%make-insert-default-row tbl db params idxs :explicit)))
-               (do ((is idxs (cdr is))
-                    (i 0 (1+ i)))
-                   ((null is))
-                 (setf (aref row (car is)) (aref r i)))
+             (let ((row (if has-sub
+                            (%make-insert-default-row tbl db params plain-idxs :explicit)
+                            (%make-insert-default-row tbl db params idxs :explicit))))
+               (if has-sub
+                   (do ((sc stmt-cols (cdr sc))
+                        (is idxs (cdr is))
+                        (i 0 (1+ i)))
+                       ((null is))
+                     (if (and sc (%insert-col-subscript-p (car sc)))
+                         (let ((ci (car is)))
+                           (setf (aref row ci)
+                                 (%pg-apply-insert-subscript-target
+                                  tbl ci (caddr (car sc)) (cadddr (car sc)) (aref row ci) (aref r i) ec)))
+                         (setf (aref row (car is)) (aref r i))))
+                   (do ((is idxs (cdr is))
+                        (i 0 (1+ i)))
+                       ((null is))
+                     (setf (aref row (car is)) (aref r i))))
                (%pg-normalize-insert-array-row tbl row (if has-def-gen :all idxs))
                (compute-generated-columns tbl row db params)
                (push row rows))))))
@@ -6134,7 +6483,7 @@ refused COMMIT publishes nothing at all."
                 (unless (stmt-declares-temp-p stmt)
                   (unless (stmt-read-only-p stmt)
                     (%ensure-stmt-tables-owned shared stmt))
-                  (exec-statement-1 shared stmt params))))
+                  (%exec-stmt-1-checked shared stmt params))))
           (error (e)
             (ignore-errors (restore-snapshot-in-place shared snap))
             (error e))))))
@@ -6293,7 +6642,9 @@ refused COMMIT publishes nothing at all."
       (stmt-values-p stmt) (stmt-pragma-p stmt)
       (asql.sql::stmt-explain-p stmt)
       (asql.sql::stmt-set-p stmt) (asql.sql::stmt-show-p stmt)
-      (asql.sql::stmt-reset-p stmt)))
+      (asql.sql::stmt-reset-p stmt)
+      (and (fboundp 'asql.sql::stmt-set-constraints-p)
+           (funcall 'asql.sql::stmt-set-constraints-p stmt))))
 
 (defun pragma-base-name (stmt)
   "Lower-cased base name of a possibly schema-qualified PRAGMA statement."
@@ -7454,6 +7805,7 @@ caches, index flags, and dirty tracking on any error)."
                                   (let ((tm (asql-db-txm db)))
                                     (not (and tm (asql.wal::tx-manager-active tm)))))))
             (when (and pure-mem no-active-tx
+                       (not (%insert-stmt-has-subscript-p stmt))
                        (not (%pg-partition-insert-p db stmt)))
               (let ((fast-res (%exec-mem-insert-fast db stmt params)))
                 (when fast-res
@@ -7469,7 +7821,7 @@ caches, index flags, and dirty tracking on any error)."
                               (%pg-exec-partition-insert db stmt params)
                               (progn
                                 (%ensure-stmt-tables-owned db stmt)
-                                (exec-statement-1 db stmt params)))))
+                                (%exec-stmt-1-checked db stmt params)))))
                 (when (asql-db-ssi-tx db)
                   (ssi-record-stmt db stmt))
                 (when (asql-db-shared db)
@@ -7509,7 +7861,7 @@ caches, index flags, and dirty tracking on any error)."
                         (%ensure-stmt-tables-owned db stmt)
                         (or (and (stmt-update-p stmt)
                                  (%try-exec-update-pk-fast-direct db stmt params))
-                            (exec-statement-1 db stmt params)))))
+                            (%exec-stmt-1-checked db stmt params)))))
             (unless *exec-update-pk-fast-hit*
               (if (or (stmt-insert-p stmt) (stmt-update-p stmt))
                   (db-invalidate-dirty-rows db)
@@ -7545,7 +7897,7 @@ caches, index flags, and dirty tracking on any error)."
                                  (%pg-exec-partition-insert db stmt params)
                                  (progn
                                    (%ensure-stmt-tables-owned db stmt)
-                                   (exec-statement-1 db stmt params)))))
+                                   (%exec-stmt-1-checked db stmt params)))))
                    (unless *exec-update-pk-fast-hit*
                      (if (or (stmt-insert-p stmt) (stmt-update-p stmt))
                          (db-invalidate-dirty-rows db)
@@ -7746,7 +8098,7 @@ caches, index flags, and dirty tracking on any error)."
                                               (%try-exec-update-pk-fast-direct db stmt params))
                                          (and (stmt-delete-p stmt)
                                               (%try-exec-delete-pk-fast-direct db stmt params))
-                                         (exec-statement-1 db stmt params))))))
+                                         (%exec-stmt-1-checked db stmt params))))))
                      (when (and (asql-db-ssi-tx db) (not is-tx-ctrl))
                        (ssi-record-stmt db stmt))
                      ;; Any non-fast-path mutating statement invalidates dirty-row tracking
