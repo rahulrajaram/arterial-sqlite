@@ -207,16 +207,84 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
     (execute-sql db "INSERT INTO pt_s240 (a, b) VALUES (1, 'old')")
     (execute-sql db "INSERT INTO pt_s240 (a, b) VALUES (1, 'new') ON CONFLICT (a) WHERE b = 'new' DO UPDATE SET b = excluded.b")
     (format t "KV:pt_rows:~A~%" (fmt-rows (exec-result-rows (execute-sql db "SELECT a, b FROM pt_s240_1"))))
-    ;; Remap preserves :indexes alongside remapped :constraints
-    (let* ((pt (find-table db "pt_s240"))
-           (lt (find-table db "pt_s240_1"))
-           (dummy-ix (make-asql-index :name "dummy_ix" :table "pt_s240" :columns '("a") :unique t))
+    ;; Remap re-resolves leaf indexes (never copies parent asql-index object onto leaf)
+    (exec-pg-create-partitioned-table
+     db (asql.sql:parse-sql "CREATE TABLE pte (a int, b text)") :range '("a"))
+    (execute-sql db "CREATE TABLE pte_1 (b text, a int)")
+    (exec-pg-attach-partition
+     db "pte" "pte_1" (make-asql-partition-bound :kind :range :from '(0) :to '(10)))
+    (execute-sql db "CREATE UNIQUE INDEX pte_expr_ix ON pte (a, lower(b))")
+    (execute-sql db "CREATE UNIQUE INDEX pte_1_expr_ix ON pte_1 (lower(b), a)")
+    (let* ((pt (find-table db "pte"))
+           (lt (find-table db "pte_1"))
+           (resolved (resolve-upsert-target
+                      pt
+                      (asql.sql::stmt-insert-upsert-target
+                       (p1 "INSERT INTO pte VALUES (1, 'X') ON CONFLICT (a, lower(b)) DO NOTHING"))
+                      db :nothing "pte"))
            (remapped (%pg-remap-upsert-clauses
-                      pt lt
-                      (list (list (list :arbiter :constraints '((0)) :indexes (list dummy-ix))
-                                  :nothing nil nil)))))
-      (format t "KV:remap_cs:~S~%" (getf (cdr (first (first remapped))) :constraints))
-      (format t "KV:remap_ix:~{~A~^,~}~%" (mapcar #'asql-index-name (getf (cdr (first (first remapped))) :indexes))))
+                      pt lt (list (list resolved :nothing nil nil)) db))
+           (lixs (getf (cdr (first (first remapped))) :indexes)))
+      (format t "KV:remap_expr_ix:~{~A~^,~}~%" (mapcar #'asql-index-name lixs)))
+    ;; Fail closed when leaf lacks matching expression index (and without db)
+    (execute-sql db "DROP INDEX pte_1_expr_ix")
+    (capture-err "remap_missing_leaf_ix"
+      (lambda ()
+        (let* ((pt (find-table db "pte"))
+               (lt (find-table db "pte_1"))
+               (resolved (resolve-upsert-target
+                          pt
+                          (asql.sql::stmt-insert-upsert-target
+                           (p1 "INSERT INTO pte VALUES (1, 'X') ON CONFLICT (a, lower(b)) DO NOTHING"))
+                          db :nothing "pte")))
+          (%pg-remap-upsert-clauses pt lt (list (list resolved :nothing nil nil)) db))))
+    (capture-err "remap_no_db"
+      (lambda ()
+        (let* ((pt (find-table db "pte"))
+               (lt (find-table db "pte_1"))
+               (resolved (resolve-upsert-target
+                          pt
+                          (asql.sql::stmt-insert-upsert-target
+                           (p1 "INSERT INTO pte VALUES (1, 'X') ON CONFLICT (a, lower(b)) DO NOTHING"))
+                          db :nothing "pte")))
+          (%pg-remap-upsert-clauses pt lt (list (list resolved :nothing nil nil))))))
+    ;; Reordered leaf + partial index: matching predicate ok, weaker predicate fails closed (42P10)
+    (execute-sql db "DROP INDEX pte_expr_ix")
+    (execute-sql db "CREATE UNIQUE INDEX pte_part_ix ON pte (a) WHERE a > 0")
+    (execute-sql db "CREATE UNIQUE INDEX pte_1_part_weak ON pte_1 (a) WHERE a > 10")
+    (capture-err "remap_partial_weak"
+      (lambda ()
+        (let* ((pt (find-table db "pte"))
+               (lt (find-table db "pte_1"))
+               (resolved (resolve-upsert-target
+                          pt
+                          (asql.sql::stmt-insert-upsert-target
+                           (p1 "INSERT INTO pte VALUES (1, 'X') ON CONFLICT (a) WHERE a > 0 DO NOTHING"))
+                          db :nothing "pte")))
+          (%pg-remap-upsert-clauses pt lt (list (list resolved :nothing nil nil)) db))))
+    (execute-sql db "DROP INDEX pte_1_part_weak")
+    (execute-sql db "CREATE UNIQUE INDEX pte_1_part_ok ON pte_1 (a) WHERE a > 0")
+    (let* ((pt (find-table db "pte"))
+           (lt (find-table db "pte_1"))
+           (resolved (resolve-upsert-target
+                      pt
+                      (asql.sql::stmt-insert-upsert-target
+                       (p1 "INSERT INTO pte VALUES (1, 'X') ON CONFLICT (a) WHERE a > 0 DO NOTHING"))
+                      db :nothing "pte"))
+           (remapped (%pg-remap-upsert-clauses
+                      pt lt (list (list resolved :nothing nil nil)) db)))
+      (format t "KV:remap_partial_ok:~{~A~^,~}~%"
+              (mapcar #'asql-index-name (getf (cdr (first (first remapped))) :indexes))))
+    ;; Invalid qualifier in compound WHERE rejected on BOTH non-partial and partial indexes (42P01)
+    (ex "CREATE TABLE qchk (a int PRIMARY KEY, b int)")
+    (capture-err "bad_qual_non_partial"
+      (lambda () (ex "INSERT INTO qchk AS x VALUES (1, 2) ON CONFLICT (a) WHERE x.b > 0 AND qchk.b > 10 DO NOTHING")))
+    (ex "CREATE TABLE qchk_p (a int, b int)")
+    (ex "CREATE UNIQUE INDEX qchk_p_ix ON qchk_p (a) WHERE b > 0")
+    (capture-err "bad_qual_partial"
+      (lambda () (ex "INSERT INTO qchk_p AS x VALUES (1, 2) ON CONFLICT (a) WHERE x.b > 0 AND qchk_p.b > 10 DO NOTHING")))
+    (capture-err "bad_qual_target_elem"
+      (lambda () (ex "INSERT INTO qchk VALUES (1, 2) ON CONFLICT (other.a) DO NOTHING")))
 '''
         kv = _parse_kv(_run_lisp(expr, dialect="pg"))
         self.assertEqual(kv["expr_rows"], "20,quince")
@@ -231,8 +299,8 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
         self.assertTrue(kv["partial_no_where"].startswith("ERR:42P10:"), kv["partial_no_where"])
         self.assertTrue(kv["partial_or_where"].startswith("ERR:42P10:"), kv["partial_or_where"])
         self.assertTrue(kv["partial_wrong_col"].startswith("ERR:42P10:"), kv["partial_wrong_col"])
-        self.assertTrue(kv["partial_wrong_qual"].startswith("ERR:42P10:"), kv["partial_wrong_qual"])
-        self.assertTrue(kv["partial_aliased_away"].startswith("ERR:42P10:"), kv["partial_aliased_away"])
+        self.assertTrue(kv["partial_wrong_qual"].startswith("ERR:42P01:"), kv["partial_wrong_qual"])
+        self.assertTrue(kv["partial_aliased_away"].startswith("ERR:42P01:"), kv["partial_aliased_away"])
         self.assertTrue(kv["partial_missing_col"].startswith("ERR:42703:"), kv["partial_missing_col"])
         self.assertTrue(kv["partial_missing_target_col"].startswith("ERR:42703:"), kv["partial_missing_target_col"])
         self.assertTrue(kv["partial_non_inferred_23505"].startswith("ERR:23505:"), kv["partial_non_inferred_23505"])
@@ -243,8 +311,14 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
         self.assertEqual(kv["np_rows"], "1,new")
         self.assertTrue(kv["non_unique_42p10"].startswith("ERR:42P10:"), kv["non_unique_42p10"])
         self.assertEqual(kv["pt_rows"], "1,new")
-        self.assertEqual(kv["remap_cs"], "((1))")
-        self.assertEqual(kv["remap_ix"], "dummy_ix")
+        self.assertEqual(kv["remap_expr_ix"], "pte_1_expr_ix")
+        self.assertTrue(kv["remap_missing_leaf_ix"].startswith("ERR:42P10:"), kv["remap_missing_leaf_ix"])
+        self.assertTrue(kv["remap_no_db"].startswith("ERR:42P10:"), kv["remap_no_db"])
+        self.assertTrue(kv["remap_partial_weak"].startswith("ERR:42P10:"), kv["remap_partial_weak"])
+        self.assertEqual(kv["remap_partial_ok"], "pte_1_part_ok")
+        self.assertTrue(kv["bad_qual_non_partial"].startswith("ERR:42P01:"), kv["bad_qual_non_partial"])
+        self.assertTrue(kv["bad_qual_partial"].startswith("ERR:42P01:"), kv["bad_qual_partial"])
+        self.assertTrue(kv["bad_qual_target_elem"].startswith("ERR:42P01:"), kv["bad_qual_target_elem"])
 
     def test_collation_opclass_and_cross_match(self) -> None:
         expr = r'''
@@ -347,7 +421,19 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
                                :columns '("key") :unique t))
         (let ((r (row-unique-index-conflict tbl (vector 1 "Apple") (asql-table-rows tbl) db nil
                                             '(:arbiter :constraints nil :indexes nil))))
-          (format t "KV:empty_arbiter_hit:~A~%" (if r "HIT" "NIL")))))
+          (format t "KV:empty_arbiter_hit:~A~%" (if r "HIT" "NIL")))
+        ;; Explicit default btree opclasses inferred from declared PG column types
+        (ex "CREATE TABLE def_op (k int4 PRIMARY KEY, s text UNIQUE, n bigint UNIQUE)")
+        (capture-err "def_op_int4_ok"
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10) ON CONFLICT (k pg_catalog.int4_ops) DO NOTHING")))
+        (capture-err "def_op_int8_fail"
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10) ON CONFLICT (k pg_catalog.int8_ops) DO NOTHING")))
+        (capture-err "def_op_text_ok"
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10) ON CONFLICT (s text_ops) DO NOTHING")))
+        (capture-err "def_op_text_pat_fail"
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10) ON CONFLICT (s text_pattern_ops) DO NOTHING")))
+        (capture-err "def_op_bigint_ok"
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10) ON CONFLICT (n int8_ops) DO NOTHING")))))
 '''
         kv = _parse_kv(_run_lisp(expr, dialect="pg"))
         self.assertEqual(kv["m23"], "both_index_key,collation_index_key,op_index_key")
@@ -369,6 +455,11 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
         self.assertTrue(kv["bad_len_fail"].startswith("ERR:42P10:"), kv["bad_len_fail"])
         self.assertTrue(kv["bad_coll_mismatch_fail"].startswith("ERR:42P10:"), kv["bad_coll_mismatch_fail"])
         self.assertEqual(kv["empty_arbiter_hit"], "NIL")
+        self.assertTrue(kv["def_op_int4_ok"].startswith("OK:"), kv["def_op_int4_ok"])
+        self.assertTrue(kv["def_op_int8_fail"].startswith("ERR:42P10:"), kv["def_op_int8_fail"])
+        self.assertTrue(kv["def_op_text_ok"].startswith("OK:"), kv["def_op_text_ok"])
+        self.assertTrue(kv["def_op_text_pat_fail"].startswith("ERR:42P10:"), kv["def_op_text_pat_fail"])
+        self.assertTrue(kv["def_op_bigint_ok"].startswith("OK:"), kv["def_op_bigint_ok"])
 
     def test_ast_equality_implication_and_sqlite_parity(self) -> None:
         pg_expr = r'''
@@ -393,6 +484,11 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
         (%pg-predicate-implies-p (asql.sql::make-binary-expr :op :gt :left a :right lit-15)
                                  (asql.sql::make-binary-expr :op :gt :left a :right lit-i1)
                                  nil nil))
+      (format t "KV:huge_eq_not_ne:~A~%"
+        (%pg-predicate-implies-p
+         (asql.sql::make-binary-expr :op :eq :left a :right (asql.sql::make-lit-expr :value 9007199254740993))
+         (asql.sql::make-binary-expr :op :ne :left a :right (asql.sql::make-lit-expr :value 9007199254740992))
+         nil nil))
       (format t "KV:ge_not_gt:~A~%"
         (%pg-predicate-implies-p (asql.sql::make-binary-expr :op :ge :left a :right lit-i1)
                                  (asql.sql::make-binary-expr :op :gt :left a :right lit-i1)
@@ -427,6 +523,27 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
         (lambda ()
           (resolve-upsert-target (find-table db "emp_t")
                                  '(:target-elems ((:collation "C")) :where nil) db :nothing)))
+      (capture-err "malformed_coll_type"
+        (lambda ()
+          (resolve-upsert-target (find-table db "emp_t")
+                                 (list :target-elems
+                                       (list (list :expr a :collation 123 :opclass nil))
+                                       :where nil)
+                                 db :nothing)))
+      (capture-err "malformed_op_type"
+        (lambda ()
+          (resolve-upsert-target (find-table db "emp_t")
+                                 (list :target-elems
+                                       (list (list :expr a :collation nil :opclass :bad))
+                                       :where nil)
+                                 db :nothing)))
+      (capture-err "dotted_elem"
+        (lambda ()
+          (resolve-upsert-target (find-table db "emp_t")
+                                 (list :target-elems
+                                       (list (cons :expr (cons a (cons :collation "C"))))
+                                       :where nil)
+                                 db :nothing)))
       (format t "KV:nan_safe:~A~%"
         (multiple-value-bind (v ok)
             (%pg-numeric-literal-value (asql.sql::make-lit-expr :value #+sbcl (sb-int:with-float-traps-masked (:invalid) (/ 0.0d0 0.0d0)) #-sbcl :null))
@@ -438,7 +555,8 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
         self.assertEqual(kv["int_vs_flt"], "NIL")
         self.assertEqual(kv["bool_vs_int"], "NIL")
         self.assertEqual(kv["gt_neg"], "T")
-        self.assertEqual(kv["gt_flt_int"], "T")
+        self.assertEqual(kv["gt_flt_int"], "NIL")
+        self.assertEqual(kv["huge_eq_not_ne"], "NIL")
         self.assertEqual(kv["ge_not_gt"], "NIL")
         self.assertEqual(kv["gt_ne_same"], "T")
         self.assertEqual(kv["gt_not_ne_hi"], "NIL")
@@ -446,6 +564,9 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
         self.assertEqual(kv["or_implies_or"], "T")
         self.assertTrue(kv["empty_elems"].startswith("ERR:42601:"), kv["empty_elems"])
         self.assertTrue(kv["malformed_elem"].startswith("ERR:42P10:"), kv["malformed_elem"])
+        self.assertTrue(kv["malformed_coll_type"].startswith("ERR:42P10:"), kv["malformed_coll_type"])
+        self.assertTrue(kv["malformed_op_type"].startswith("ERR:42P10:"), kv["malformed_op_type"])
+        self.assertTrue(kv["dotted_elem"].startswith("ERR:42P10:"), kv["dotted_elem"])
         self.assertEqual(kv["nan_safe"], "NIL")
 
         sq_expr = r'''

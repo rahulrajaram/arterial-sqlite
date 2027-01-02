@@ -2944,18 +2944,68 @@ respectively.  Fails closed (returns NIL) on unknown or subquery AST nodes."
      (eql (param-expr-index a) (param-expr-index b)))
     (t nil)))
 
+(defconstant +pg-max-safe-implication-int+ 9007199254740992
+  "2^53: largest integer magnitude exactly representable in IEEE-754 double.")
+
+(defun %pg-proper-plist-p (lst)
+  "Return T when LST is a finite, proper (non-dotted, non-cyclic) plist with
+symbol keys and even length."
+  (loop for cur = lst then (cddr cur)
+        for fast = (and (consp lst) (consp (cdr lst)) (cddr lst))
+              then (and (consp fast) (consp (cdr fast))
+                        (let ((n1 (cddr fast)))
+                          (and (consp n1) (consp (cdr n1)) (cddr n1))))
+        while cur
+        do (unless (and (consp cur) (consp (cdr cur)) (symbolp (car cur)))
+             (return nil))
+           (when (and fast (eq cur fast))
+             (return nil))
+        finally (return t)))
+
+(defun %pg-default-btree-opclass (type-name)
+  "Return the default PostgreSQL btree operator class for declared column
+TYPE-NAME, or NIL when unknown (fail closed)."
+  (when (and type-name (stringp type-name))
+    (let* ((s (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) type-name)))
+           (paren (position #\( s))
+           (base (if paren
+                     (string-trim '(#\Space #\Tab #\Newline #\Return) (subseq s 0 paren))
+                     s)))
+      (cond
+        ((member base '("int2" "smallint" "smallserial") :test #'string=) "int2_ops")
+        ((member base '("int4" "int" "integer" "serial") :test #'string=) "int4_ops")
+        ((member base '("int8" "bigint" "bigserial") :test #'string=) "int8_ops")
+        ((member base '("text" "varchar" "character varying" "char" "character" "bpchar")
+                 :test #'string=) "text_ops")
+        ((member base '("float4" "real") :test #'string=) "float4_ops")
+        ((member base '("float8" "double precision") :test #'string=) "float8_ops")
+        ((member base '("numeric" "decimal") :test #'string=) "numeric_ops")
+        ((member base '("bool" "boolean") :test #'string=) "bool_ops")
+        ((string= base "date") "date_ops")
+        ((member base '("timestamp" "timestamp without time zone") :test #'string=)
+         "timestamp_ops")
+        ((member base '("timestamptz" "timestamp with time zone") :test #'string=)
+         "timestamptz_ops")
+        (t nil)))))
+
 (defun %pg-numeric-literal-value (expr)
-  "Return (VALUES RATIONAL T) if EXPR is a finite non-boolean numeric literal
-(allowing unary :NEG/:PLUS wrappers), else (VALUES NIL NIL)."
+  "Return (VALUES INT T) if EXPR is a finite non-boolean exact integer literal
+within +/- 2^53 (allowing unary :NEG/:PLUS wrappers), else (VALUES NIL NIL).
+Rejects floats, ratios, huge integers, booleans, and non-numeric literals so
+IEEE-754 double rounding cannot cause unsound implications."
   (cond
     ((and (lit-expr-p expr)
           (not (lit-expr-bool-p expr))
-          (realp (lit-expr-value expr)))
-     (let ((r (ignore-errors (rational (lit-expr-value expr)))))
-       (if r (values r t) (values nil nil))))
+          (integerp (lit-expr-value expr)))
+     (let ((n (lit-expr-value expr)))
+       (if (<= (abs n) +pg-max-safe-implication-int+)
+           (values n t)
+           (values nil nil))))
     ((and (unary-expr-p expr) (eq (unary-expr-op expr) :neg))
-     (multiple-value-bind (r ok) (%pg-numeric-literal-value (unary-expr-arg expr))
-       (if ok (values (- r) t) (values nil nil))))
+     (multiple-value-bind (n ok) (%pg-numeric-literal-value (unary-expr-arg expr))
+       (if (and ok (<= (abs (- n)) +pg-max-safe-implication-int+))
+           (values (- n) t)
+           (values nil nil))))
     ((and (unary-expr-p expr) (eq (unary-expr-op expr) :plus))
      (%pg-numeric-literal-value (unary-expr-arg expr)))
     (t (values nil nil))))
@@ -3038,25 +3088,39 @@ structurally identical expressions."
     (t nil)))
 
 (defun %pg-validate-arbiter-expr-cols (expr cnames valid-quals)
-  "Raise 42703 if any unqualified or self-qualified column reference in EXPR
-does not exist in CNAMES."
+  "Reject invalid table qualifiers (42P01) and unknown columns (42703) in EXPR."
   (when expr
     (walk-expr (lambda (e)
-                 (when (col-expr-p e)
-                   (let ((q (col-expr-table e))
-                         (nm (col-expr-name e)))
-                     (when (and (or (null q)
-                                    (and valid-quals (member q valid-quals :test #'string=)))
-                                (not (member nm cnames :test #'string=)))
-                       (error 'sql-runtime-error :code "42703"
-                              :message (format nil "no such column: ~A" nm))))))
+                 (cond
+                   ((col-expr-p e)
+                    (let ((q (col-expr-table e))
+                          (nm (col-expr-name e)))
+                      (when (and q
+                                 (not (and valid-quals
+                                           (member q valid-quals :test #'string=))))
+                        (error 'sql-runtime-error :code "42P01"
+                               :message (format nil "invalid reference to FROM-clause entry for table \"~A\"" q)))
+                      (unless (member nm cnames :test #'string=)
+                        (error 'sql-runtime-error :code "42703"
+                               :message (format nil "no such column: ~A" nm)))))
+                   ((star-expr-p e)
+                    (let ((q (star-expr-table e)))
+                      (when (and q
+                                 (not (and valid-quals
+                                           (member q valid-quals :test #'string=))))
+                        (error 'sql-runtime-error :code "42P01"
+                               :message (format nil "invalid reference to FROM-clause entry for table \"~A\"" q)))))))
                expr)))
 
 (defun %pg-valid-arbiter-elem-p (elem)
-  "Return T when ELEM is a well-formed (:expr EXPR :collation C :opclass O) plist."
-  (and (listp elem)
-       (evenp (length elem))
-       (not (null (getf elem :expr)))))
+  "Return T when ELEM is a proper finite (:expr EXPR :collation C :opclass O) plist
+with non-NIL :expr and NIL-or-string :collation and :opclass."
+  (and (%pg-proper-plist-p elem)
+       (not (null (getf elem :expr)))
+       (let ((coll (getf elem :collation))
+             (op (getf elem :opclass)))
+         (and (or (null coll) (stringp coll))
+              (or (null op) (stringp op))))))
 
 (defun %pg-index-effective-keys (ix tbl)
   "Return list of (:expr EXPR :collation NORM-COLL :opclass NORM-OP) for each
@@ -3087,16 +3151,20 @@ key position of index IX on TBL, or NIL if the index metadata is invalid/inconsi
                      ;; Fail closed on inconsistent collation metadata
                      (when (and slot-coll expr-coll (not (string= slot-coll expr-coll)))
                        (return-from %pg-index-effective-keys nil))
-                     (let ((coll (or slot-coll expr-coll
-                                     (when (and (col-expr-p expr)
+                     (let* ((col-pos (when (and (col-expr-p expr)
                                                 (or (null (col-expr-table expr))
                                                     (string= (col-expr-table expr) base-name)))
-                                       (let ((pos (position (col-expr-name expr) cnames :test #'string=)))
-                                         (when pos
-                                           (%pg-normalize-arbiter-collation
-                                            (or (colinfo-collation (aref cols pos)) "BINARY")))))
-                                     "BINARY")))
-                       (push (list :expr expr :collation coll :opclass op) out))))
+                                       (position (col-expr-name expr) cnames :test #'string=)))
+                            (coll (or slot-coll expr-coll
+                                      (when col-pos
+                                        (%pg-normalize-arbiter-collation
+                                         (or (colinfo-collation (aref cols col-pos)) "BINARY")))
+                                      "BINARY"))
+                            (eff-op (or op
+                                        (when col-pos
+                                          (%pg-default-btree-opclass
+                                           (colinfo-type (aref cols col-pos)))))))
+                       (push (list :expr expr :collation coll :opclass eff-op) out))))
           (loop for cn in kcols
                 for i from 0
                 do (let ((pos (position cn cnames :test #'string=)))
@@ -3104,7 +3172,9 @@ key position of index IX on TBL, or NIL if the index metadata is invalid/inconsi
                      (let ((coll (or (%pg-normalize-arbiter-collation (nth i kcolls))
                                      (%pg-normalize-arbiter-collation
                                       (or (colinfo-collation (aref cols pos)) "BINARY"))))
-                           (op (%pg-normalize-arbiter-opclass (nth i kops))))
+                           (op (or (%pg-normalize-arbiter-opclass (nth i kops))
+                                   (%pg-default-btree-opclass
+                                    (colinfo-type (aref cols pos))))))
                        (push (list :expr (make-col-expr :name cn) :collation coll :opclass op) out)))))
       (nreverse out))))
 
@@ -3113,10 +3183,11 @@ key position of index IX on TBL, or NIL if the index metadata is invalid/inconsi
   (let ((cols (asql-table-columns tbl))
         (cnames (table-col-names tbl)))
     (mapcar (lambda (ci)
-              (list :expr (make-col-expr :name (nth ci cnames))
-                    :collation (%pg-normalize-arbiter-collation
-                                (or (colinfo-collation (aref cols ci)) "BINARY"))
-                    :opclass nil))
+              (let ((cinfo (aref cols ci)))
+                (list :expr (make-col-expr :name (nth ci cnames))
+                      :collation (%pg-normalize-arbiter-collation
+                                  (or (colinfo-collation cinfo) "BINARY"))
+                      :opclass (%pg-default-btree-opclass (colinfo-type cinfo)))))
             cs)))
 
 (defun %pg-arbiter-elem-matches-key-p (elem key idx-quals)
@@ -3206,10 +3277,16 @@ unique constraints and cataloged unique indexes.  Returns
           (unless (postgres-dialect-p)
             (error 'sql-runtime-error :code "42601"
                    :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+          (unless (%pg-proper-plist-p target)
+            (error 'sql-runtime-error :code "42P10"
+                   :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
           (let ((elems (getf target :target-elems))
                 (twhere (getf target :where)))
             (when (null elems)
               (error 'sql-runtime-error :code "42601"
+                     :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+            (unless (and (listp elems) (null (cdr (last elems))))
+              (error 'sql-runtime-error :code "42P10"
                      :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
             (return-from resolve-upsert-target
               (%pg-infer-arbiter-spec tbl elems twhere db alias))))
@@ -6947,9 +7024,59 @@ Returns ROW directly when column names match positionally."
            :message (format nil "INSERT triggers on partitioned table \"~A\" are not supported"
                             (asql-table-name tbl)))))
 
-(defun %pg-remap-upsert-clauses (parent-tbl leaf-tbl clauses)
-  "Remap parent-table column indices in resolved ON CONFLICT CLAUSES
-((target-cols action sets where) ...) to LEAF-TBL's column layout."
+(defun %pg-key-exact-equal-p (k1 k2 q1 q2)
+  "Strict bidirectional equality of two effective index key descriptors."
+  (let ((c1 (getf k1 :collation))
+        (c2 (getf k2 :collation))
+        (o1 (getf k1 :opclass))
+        (o2 (getf k2 :opclass)))
+    (and (%pg-arbiter-expr-equal-p (getf k1 :expr) (getf k2 :expr) q1 q2)
+         (or (and (null c1) (null c2))
+             (and (stringp c1) (stringp c2) (string= c1 c2)))
+         (or (and (null o1) (null o2))
+             (and (stringp o1) (stringp o2) (string= o1 o2))))))
+
+(defun %pg-keys-exact-match-p (keys1 keys2 q1 q2)
+  "Order-independent exact bidirectional match of two effective key lists."
+  (and keys1 keys2
+       (every (lambda (k1) (some (lambda (k2) (%pg-key-exact-equal-p k1 k2 q1 q2)) keys2)) keys1)
+       (every (lambda (k2) (some (lambda (k1) (%pg-key-exact-equal-p k1 k2 q1 q2)) keys1)) keys2)))
+
+(defun %pg-remap-parent-index-to-leaf (pix parent-tbl leaf-tbl db)
+  "Re-resolve parent unique index PIX onto LEAF-TBL's own unique indexes or
+constraints.  Never reuses the parent ASQL-INDEX object; signals 42P10 when no
+matching unique index or constraint exists on LEAF-TBL."
+  (let* ((parent-base (base-table-name (asql-table-name parent-tbl)))
+         (leaf-base (base-table-name (asql-table-name leaf-tbl)))
+         (pquals (when parent-base (list parent-base)))
+         (lquals (when leaf-base (list leaf-base)))
+         (pkeys (%pg-index-effective-keys pix parent-tbl))
+         (ppred (asql-index-predicate pix))
+         (matched-lix nil)
+         (matched-cs nil))
+    (unless (and db pkeys)
+      (error 'sql-runtime-error :code "42P10"
+             :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint on partition"))
+    (dolist (lix (table-indexes db leaf-tbl))
+      (when (and (asql-index-unique lix)
+                 (%pg-predicate-implies-p ppred (asql-index-predicate lix) pquals lquals))
+        (let ((lkeys (%pg-index-effective-keys lix leaf-tbl)))
+          (when (and lkeys (%pg-keys-exact-match-p pkeys lkeys pquals lquals))
+            (push lix matched-lix)))))
+    (unless matched-lix
+      (dolist (cs (unique-constraint-columns leaf-tbl))
+        (let ((ckeys (%pg-constraint-effective-keys leaf-tbl cs)))
+          (when (%pg-keys-exact-match-p pkeys ckeys pquals lquals)
+            (push (sort (copy-list cs) #'<) matched-cs)))))
+    (unless (or matched-lix matched-cs)
+      (error 'sql-runtime-error :code "42P10"
+             :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint on partition"))
+    (values (nreverse matched-cs) (nreverse matched-lix))))
+
+(defun %pg-remap-upsert-clauses (parent-tbl leaf-tbl clauses &optional db)
+  "Remap parent-table column indices and re-resolve parent unique indexes in
+resolved ON CONFLICT CLAUSES ((target-cols action sets where) ...) to LEAF-TBL.
+Never copies parent ASQL-INDEX objects onto LEAF-TBL."
   (let* ((pcols (asql-table-columns parent-tbl))
          (lcols (asql-table-columns leaf-tbl))
          (pn (length pcols))
@@ -6957,8 +7084,15 @@ Returns ROW directly when column names match positionally."
          (same-order (and (= pn ln)
                           (loop for i below pn
                                 always (string-equal (colinfo-name (aref pcols i))
-                                                     (colinfo-name (aref lcols i)))))))
-    (if same-order
+                                                     (colinfo-name (aref lcols i))))))
+         (has-parent-indexes
+           (some (lambda (cl)
+                   (let ((tcols (first cl)))
+                     (and (consp tcols)
+                          (eq (car tcols) :arbiter)
+                          (getf (cdr tcols) :indexes))))
+                 clauses)))
+    (if (and same-order (not has-parent-indexes))
         clauses
         (flet ((map-idx (pidx)
                  (let ((pname (colinfo-name (aref pcols pidx))))
@@ -6973,17 +7107,29 @@ Returns ROW directly when column names match positionally."
                              (cond
                                ((eq tcols :any) :any)
                                ((and (consp tcols) (eq (car tcols) :arbiter))
-                                (list :arbiter
-                                      :constraints
-                                      (mapcar (lambda (cs)
-                                                (sort (mapcar #'map-idx cs) #'<))
-                                              (getf (cdr tcols) :constraints))
-                                      :indexes (getf (cdr tcols) :indexes)))
+                                (let ((lcs (mapcar (lambda (cs)
+                                                     (sort (mapcar #'map-idx cs) #'<))
+                                                   (getf (cdr tcols) :constraints)))
+                                      (lix nil))
+                                  (dolist (pix (getf (cdr tcols) :indexes))
+                                    (multiple-value-bind (new-cs new-ix)
+                                        (%pg-remap-parent-index-to-leaf pix parent-tbl leaf-tbl db)
+                                      (dolist (cs new-cs)
+                                        (unless (member cs lcs :test #'equal)
+                                          (push cs lcs)))
+                                      (dolist (ix new-ix)
+                                        (unless (member ix lix :test #'eq)
+                                          (push ix lix)))))
+                                  (list :arbiter
+                                        :constraints lcs
+                                        :indexes (nreverse lix))))
                                (t (sort (mapcar #'map-idx tcols) #'<))))
                            (mapped-sets
-                             (mapcar (lambda (s)
-                                       (cons (map-idx (car s)) (cdr s)))
-                                     (third cl))))
+                             (if same-order
+                                 (third cl)
+                                 (mapcar (lambda (s)
+                                           (cons (map-idx (car s)) (cdr s)))
+                                         (third cl)))))
                       (list mapped-target (second cl) mapped-sets (fourth cl))))
                   clauses)))))
 
@@ -7074,7 +7220,7 @@ caches, index flags, and dirty tracking on any error)."
                              (lst (if entry
                                       (cdr entry)
                                       (let* ((lclauses (%pg-remap-upsert-clauses
-                                                        parent-tbl leaf-tbl resolved-clauses))
+                                                        parent-tbl leaf-tbl resolved-clauses db))
                                              (first-cl (first lclauses))
                                              (lcnames (table-col-name-vec leaf-tbl))
                                              (lrows (copy-list (asql-table-rows leaf-tbl)))
