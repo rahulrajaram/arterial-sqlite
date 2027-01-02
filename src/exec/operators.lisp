@@ -9910,9 +9910,9 @@ type and domain validation."
         (funcall '%pg-jsonb-populate-record-valid
                  nil doc nil :resolve-type resolver))))
 
-(defun %pg-eval-json-populate-record-scalar (fname args ec recordset-p)
-  "Scalar dispatch for PG json_populate_record(base, doc) and
-json_populate_recordset(base, doc)."
+(defun %pg-eval-json-populate-record-scalar (fname args ec recordset-p &optional jsonb-p)
+  "Scalar dispatch for PG json(b)_populate_record(base, doc) and
+json(b)_populate_recordset(base, doc)."
   (unless (= (length args) 2)
     (error 'sql-runtime-error :code "42883"
            :message (format nil "function ~A does not exist for given argument count" fname)))
@@ -9933,9 +9933,10 @@ json_populate_recordset(base, doc)."
                 (error 'sql-runtime-error :code "0A000"
                        :message (format nil "could not determine row type for result of ~A" fname)))
               (values brow (%pg-anon-row-col-specs brow) nil)))
-      (declare (ignore check-fn))
       (if recordset-p
-          (let ((rows (funcall '%pg-json-populate-recordset-rows
+          (let ((rows (funcall (if jsonb-p
+                                   '%pg-jsonb-populate-recordset-rows
+                                   '%pg-json-populate-recordset-rows)
                                base-row doc col-specs :resolve-type resolver)))
             (unless (= (length rows) 1)
               (error 'sql-unsupported-error
@@ -9944,7 +9945,9 @@ json_populate_recordset(base, doc)."
             (let ((formatted (%pg-json-format-composite-row (first rows))))
               (when check-fn (funcall check-fn formatted))
               formatted))
-          (let* ((row (funcall '%pg-json-populate-record-row
+          (let* ((row (funcall (if jsonb-p
+                                   '%pg-jsonb-populate-record-row
+                                   '%pg-json-populate-record-row)
                                base-row doc col-specs :resolve-type resolver))
                  (formatted (%pg-json-format-composite-row row)))
             (when check-fn (funcall check-fn formatted))
@@ -10121,11 +10124,19 @@ Looks up view definition text in the catalog or signals SQLSTATE 42P01."
       ((and (postgres-dialect-p) (string= raw-name "json_populate_record")
             (not (func-expr-over e))
             (fboundp '%pg-json-populate-record-row))
-       (return-from eval-func (%pg-eval-json-populate-record-scalar raw-name (func-expr-args e) ec nil)))
+       (return-from eval-func (%pg-eval-json-populate-record-scalar raw-name (func-expr-args e) ec nil nil)))
       ((and (postgres-dialect-p) (string= raw-name "json_populate_recordset")
             (not (func-expr-over e))
             (fboundp '%pg-json-populate-recordset-rows))
-       (return-from eval-func (%pg-eval-json-populate-record-scalar raw-name (func-expr-args e) ec t)))
+       (return-from eval-func (%pg-eval-json-populate-record-scalar raw-name (func-expr-args e) ec t nil)))
+      ((and (postgres-dialect-p) (string= raw-name "jsonb_populate_record")
+            (not (func-expr-over e))
+            (fboundp '%pg-jsonb-populate-record-row))
+       (return-from eval-func (%pg-eval-json-populate-record-scalar raw-name (func-expr-args e) ec nil t)))
+      ((and (postgres-dialect-p) (string= raw-name "jsonb_populate_recordset")
+            (not (func-expr-over e))
+            (fboundp '%pg-jsonb-populate-recordset-rows))
+       (return-from eval-func (%pg-eval-json-populate-record-scalar raw-name (func-expr-args e) ec t t)))
       ((and (postgres-dialect-p) (string= raw-name "pg_get_viewdef")
             (not (func-expr-over e)))
        (return-from eval-func (%pg-eval-pg-get-viewdef (func-expr-args e) ec)))
