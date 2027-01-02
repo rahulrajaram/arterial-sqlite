@@ -31,6 +31,14 @@ multi-table DROP TABLE, array slices, @@/@?, data-modifying WITH) instead of 0A0
   "When true, `(ident).field' parses as a qualified col-expr (used in domain
 CHECK constraints such as `CHECK((value).x <= (value).y)').")
 
+(defvar *pg-in-select-item-p* nil
+  "When true, allow PG-only lowering of `(json(b)_each[_text](x)).key' to
+`json(b)_object_keys(x)' inside SELECT lists.")
+
+(defvar *pg-select-item-default-alias-node* nil
+  "Cons `(expr . alias)' recorded when a SELECT-item rewrite supplies a default
+output column name.")
+
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(*pg-enable-next-ast*
             parse-pg-tvf-ref
@@ -1677,16 +1685,28 @@ or (when ALLOW-RPAREN-P) directly closed by a matching `)'."
                                 (expect-punct *p-rparen*)
                                 (%parse-pg-postfix-subscripts e)))))))
               (when (and (postgres-dialect-p) (accept-punct *p-dot*))
-                (if (and *pg-allow-composite-field-access*
-                         (col-expr-p res)
-                         (null (col-expr-table res))
-                         (not (punct-p (peek) "*")))
-                    (setq res (make-col-expr :table (col-expr-name res)
-                                             :name (parse-name "field name")))
-                    (progn
-                      (unless (accept-punct *p-star*)
-                        (parse-name "field name"))
-                      (unsupported "composite field access on parenthesized expressions is not supported"))))
+                (cond
+                  ((and *pg-allow-composite-field-access*
+                        (col-expr-p res)
+                        (null (col-expr-table res))
+                        (not (punct-p (peek) "*")))
+                   (setq res (make-col-expr :table (col-expr-name res)
+                                            :name (parse-name "field name"))))
+                  ((and *pg-in-select-item-p*
+                        (not (punct-p (peek) "*"))
+                        (%pg-json-each-key-equiv res))
+                   (let ((field (parse-name "field name")))
+                     (if (string= field "key")
+                         (let* ((equiv (%pg-json-each-key-equiv res))
+                                (new-expr (make-func-expr :name equiv
+                                                          :args (func-expr-args res))))
+                           (setq res new-expr
+                                 *pg-select-item-default-alias-node* (cons new-expr "key")))
+                         (unsupported "composite field access on parenthesized expressions is not supported"))))
+                  (t
+                   (unless (accept-punct *p-star*)
+                     (parse-name "field name"))
+                   (unsupported "composite field access on parenthesized expressions is not supported"))))
               res))
            (t (syntax-err "expected an expression")))))
       ((eq kind :param)
@@ -2680,8 +2700,33 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
 ;;;; SELECT
 ;;;; ---------------------------------------------------------------------------
 
+(defun %pg-json-each-key-equiv (expr)
+  "Return the equivalent `json(b)_object_keys' function name when EXPR is a
+bare 1-argument `json(b)_each[_text](arg)' call, else NIL."
+  (when (and (func-expr-p expr)
+             (not (func-expr-distinct expr))
+             (not (func-expr-star expr))
+             (null (func-expr-filter expr))
+             (null (func-expr-over expr))
+             (= (length (func-expr-args expr)) 1))
+    (let* ((raw (string-downcase (func-expr-name expr)))
+           (nm (cond
+                 ((and (> (length raw) 11) (string= raw "pg_catalog." :end1 11))
+                  (subseq raw 11))
+                 ((and (> (length raw) 7) (string= raw "public." :end1 7))
+                  (subseq raw 7))
+                 (t raw))))
+      (cond
+        ((or (string= nm "jsonb_each") (string= nm "jsonb_each_text"))
+         "jsonb_object_keys")
+        ((or (string= nm "json_each") (string= nm "json_each_text"))
+         "json_object_keys")
+        (t nil)))))
+
 (defun parse-select-item ()
   (let* ((start *tpos*)
+         (*pg-in-select-item-p* (postgres-dialect-p))
+         (*pg-select-item-default-alias-node* nil)
          (expr (if (and (eq (svref *tkinds* start) :punct)
                         (eq (svref *tvals* start) *p-star*))
                    (progn (advance-tok) (make-star-expr :table nil))
@@ -2699,6 +2744,11 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
                (func-expr-p expr)
                (string-equal (func-expr-name expr) "__asql_pg_array_lit"))
       (setq alias "array"))
+    (when (and (postgres-dialect-p)
+               (null alias)
+               *pg-select-item-default-alias-node*
+               (eq expr (car *pg-select-item-default-alias-node*)))
+      (setq alias (cdr *pg-select-item-default-alias-node*)))
     (make-select-item :expr expr :alias alias)))
 
 (defun parse-select-list ()

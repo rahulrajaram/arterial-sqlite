@@ -427,7 +427,11 @@ validating FILTER clauses and deduplicating equivalent nodes."
                                (error 'sql-runtime-error :code "42803"
                                       :message "misuse of aggregate function in FILTER clause")))
                            fil))
-              (when (and distinct (/= (length args) 1))
+              (when (and distinct
+                         (/= (length args) 1)
+                         (not (and (postgres-dialect-p)
+                                   (= (length args) 2)
+                                   (member nm '("json_object_agg" "jsonb_object_agg") :test #'string=))))
                 (error 'sql-runtime-error
                        :message "DISTINCT aggregates must have exactly one argument"))
               (let* ((kind (cond
@@ -746,7 +750,11 @@ returning the hash table mapping AST node -> value."
     (setq rows (aggregate-filter-rows node rows groups db params outers))
     (when (func-expr-order-by node)
       (setq rows (agg-order-rows node rows groups db params outers)))
-    (when (and distinct (/= (length (func-expr-args node)) 1))
+    (when (and distinct
+               (/= (length (func-expr-args node)) 1)
+               (not (and (postgres-dialect-p)
+                         (= (length (func-expr-args node)) 2)
+                         (member nm '("json_object_agg" "jsonb_object_agg") :test #'string=))))
       (error 'sql-runtime-error
              :message "DISTINCT aggregates must have exactly one argument"))
     (cond
@@ -1017,6 +1025,8 @@ returning the hash table mapping AST node -> value."
               (ve (second args))
               (is-jsonb (string= nm "jsonb_object_agg"))
               (base-ec (%make-schema-ectx groups db params outers))
+              (seen (when distinct (make-hash-table :test 'equal)))
+              (entries nil)
               (pairs nil))
          (when (or (%pg-array-ast-p ke base-ec)
                    (member (%pg-json-ast-kind ke base-ec) '(:json :jsonb))
@@ -1033,21 +1043,47 @@ returning the hash table mapping AST node -> value."
                           :message "field name must not be null")
                    (error 'sql-runtime-error :code "22004"
                           :message "null value not allowed for object key")))
-             (let ((key-str (if (%pg-bool-ast-p ke ec)
-                                (if (sql-truthy-p (%pg-coerce-bool-val kv ke ec)) "true" "false")
-                                (sql-to-text kv)))
-                   (val-rep (if is-jsonb
-                                (%pg-jsonb-expr->jnode ve ec)
-                                (%pg-json-build-elem->text ve ec))))
-               (push (cons key-str val-rep) pairs))))
+             (let* ((key-str (if (%pg-bool-ast-p ke ec)
+                                 (if (sql-truthy-p (%pg-coerce-bool-val kv ke ec)) "true" "false")
+                                 (sql-to-text kv)))
+                    (val-rep (if is-jsonb
+                                 (%pg-jsonb-expr->jnode ve ec)
+                                 (%pg-json-build-elem->text ve ec))))
+               (if distinct
+                   (let* ((raw-val (eval-expr ve ec))
+                          (val-key (if is-jsonb
+                                       (%pg-op-jsonb-render val-rep)
+                                       val-rep))
+                          (dk (cons key-str val-key)))
+                     (unless (nth-value 1 (gethash dk seen))
+                       (setf (gethash dk seen) t)
+                       (push (list key-str raw-val val-rep) entries)))
+                   (push (cons key-str val-rep) pairs)))))
+         (when distinct
+           ;; PostgreSQL sorts DISTINCT aggregate inputs ascending (NULLS LAST).
+           (setq entries
+                 (sort entries
+                       (lambda (a b)
+                         (let ((ka (first a)) (kb (first b)))
+                           (cond
+                             ((string< ka kb) t)
+                             ((string> ka kb) nil)
+                             (t
+                              (let ((va (second a)) (vb (second b)))
+                                (cond
+                                  ((sql-null-p va) nil)
+                                  ((sql-null-p vb) t)
+                                  (t (< (sql-value-compare va vb nil) 0))))))))))
+           (setq pairs (mapcar (lambda (e) (cons (first e) (third e))) entries)))
          (if is-jsonb
              (%pg-op-jsonb-render
               (make-jnode :kind :object
-                          :items (%pg-jsonb-dedup-sort-items pairs)))
+                          :items (%pg-jsonb-dedup-sort-items
+                                  (if distinct (nreverse pairs) pairs))))
              (with-output-to-string (out)
                (write-char #\{ out)
                (let ((firstp t))
-                 (dolist (kv (nreverse pairs))
+                 (dolist (kv (if distinct pairs (nreverse pairs)))
                    (if firstp
                        (progn (setq firstp nil) (write-char #\Space out))
                        (write-string ", " out))
@@ -3376,6 +3412,91 @@ Returns (VALUES tree dims has-bounds bounds)."
             (%pg-format-array-values
              (mapcar (lambda (x) (%pg-format-array-elem x)) (nreverse out))))))))))
 
+(defun %pg-shuffle-vector (vec &optional (k (length vec)))
+  "Fisher-Yates shuffle VEC in place up to K positions and return first K as a list."
+  (let ((n (length vec)))
+    (dotimes (i (min k n))
+      (let ((j (+ i (random (- n i)))))
+        (rotatef (aref vec i) (aref vec j))))
+    (loop for i below (min k n) collect (aref vec i))))
+
+(defun %pg-parse-float8-state-arr (val expected-len fn-name)
+  "Parse a 1D PG float8[] transition state array of EXPECTED-LEN elements into a list of double-floats."
+  (multiple-value-bind (tree dims) (%pg-array-parse-with-bounds val)
+    (when (or (null dims) (/= (length dims) 1) (/= (first dims) expected-len))
+      (error 'sql-runtime-error :code "XX000"
+             :message (format nil "~A: expected ~D-element float8 array" fn-name expected-len)))
+    (mapcar (lambda (el)
+              (when (or (null el) (sql-null-p el))
+                (error 'sql-runtime-error :code "22004"
+                       :message (format nil "~A: state array must not contain NULLs" fn-name)))
+              (float (sql-to-float el) 1.0d0))
+            tree)))
+
+(defun %pg-format-float8-state-elem (x)
+  "Format double-float X for PG float8[] state arrays (integers without trailing .0)."
+  (let ((df (float x 1.0d0)))
+    (if (and (= df (truncate df))
+             (>= df -1.0d15)
+             (<= df 1.0d15))
+        (write-to-string (truncate df))
+        (sql-to-text df))))
+
+(defun %pg-format-float8-state-arr (vals)
+  (%pg-format-array-values (mapcar #'%pg-format-float8-state-elem vals)))
+
+(defun %pg-wb-special-rank (v)
+  (case (pg-special-float-kind v)
+    (:neg-inf 0)
+    (:pos-inf 2)
+    (:nan 3)
+    (otherwise 1)))
+
+(defun %pg-wb-num-or-nil (v)
+  (cond
+    ((numberp v) (float v 1.0d0))
+    ((stringp v)
+     (let* ((s (pg-trim-ws v))
+            (len (length s))
+            (i 0)
+            (saw-digit nil))
+       (when (and (> len 0) (or (char= (char s 0) #\+) (char= (char s 0) #\-)))
+         (incf i))
+       (loop while (and (< i len) (digit-char-p (char s i)))
+             do (setq saw-digit t) (incf i))
+       (when (and (< i len) (char= (char s i) #\.))
+         (incf i)
+         (loop while (and (< i len) (digit-char-p (char s i)))
+               do (setq saw-digit t) (incf i)))
+       (when (and saw-digit (< i len) (or (char= (char s i) #\e) (char= (char s i) #\E)))
+         (incf i)
+         (when (and (< i len) (or (char= (char s i) #\+) (char= (char s i) #\-)))
+           (incf i))
+         (let ((edig nil))
+           (loop while (and (< i len) (digit-char-p (char s i)))
+                 do (setq edig t) (incf i))
+           (unless edig (return-from %pg-wb-num-or-nil nil))))
+       (when (and saw-digit (= i len))
+         (float (sql-to-number s) 1.0d0))))
+    (t nil)))
+
+(defun %pg-wb-compare (a b)
+  "Compare two values for PG width_bucket(operand, thresholds) ordering (-Inf < finite < +Inf < NaN)."
+  (let ((ra (%pg-wb-special-rank a))
+        (rb (%pg-wb-special-rank b)))
+    (cond
+      ((< ra rb) -1)
+      ((> ra rb) 1)
+      ((/= ra 1) 0)
+      (t
+       (let ((fa (%pg-wb-num-or-nil a))
+             (fb (%pg-wb-num-or-nil b)))
+         (if (and fa fb)
+             (cond ((< fa fb) -1)
+                   ((> fa fb) 1)
+                   (t 0))
+             (sql-value-compare a b nil)))))))
+
 (defun %pg-array-fill (val dims-arg &optional (lb-arg nil has-lb-p))
   (when (or (sql-null-p dims-arg) (and has-lb-p (sql-null-p lb-arg)))
     (error 'sql-runtime-error :code "22004"
@@ -4228,6 +4349,156 @@ when EXPR is provably boolean-valued."
                              (write-char #\= out)
                              (write-string body out))
                            body)))))))))
+    ((and (postgres-dialect-p) (string= name "array_shuffle"))
+     (require-exact-args name args 1)
+     (let ((v (first args)))
+       (if (sql-null-p v)
+           +sql-null+
+           (multiple-value-bind (tree dims has-bounds bounds) (%pg-array-parse-with-bounds v)
+             (if (null dims)
+                 "{}"
+                 (let* ((shuffled (%pg-shuffle-vector (coerce tree 'vector)))
+                        (body (%pg-render-array-tree shuffled (length dims))))
+                   (if (and has-bounds (some (lambda (b) (/= (car b) 1)) bounds))
+                       (with-output-to-string (out)
+                         (dolist (b bounds)
+                           (format out "[~D:~D]" (car b) (cdr b)))
+                         (write-char #\= out)
+                         (write-string body out))
+                       body)))))))
+    ((and (postgres-dialect-p) (string= name "array_sample"))
+     (require-exact-args name args 2)
+     (let ((v (first args))
+           (n-arg (second args)))
+       (if (or (sql-null-p v) (sql-null-p n-arg))
+           +sql-null+
+           (multiple-value-bind (tree dims has-bounds bounds) (%pg-array-parse-with-bounds v)
+             (let* ((d1 (if (null dims) 0 (first dims)))
+                    (k (sql-to-integer n-arg)))
+               (when (or (< k 0) (> k d1))
+                 (error 'sql-runtime-error :code "22023"
+                        :message (format nil "sample size must be between 0 and ~D" d1)))
+               (if (= k 0)
+                   "{}"
+                   (let* ((sampled (%pg-shuffle-vector (coerce tree 'vector) k))
+                          (body (%pg-render-array-tree sampled (length dims)))
+                          (inner-bounds (cdr bounds)))
+                     (if (and has-bounds (some (lambda (b) (/= (car b) 1)) inner-bounds))
+                         (with-output-to-string (out)
+                           (format out "[1:~D]" k)
+                           (dolist (b inner-bounds)
+                             (format out "[~D:~D]" (car b) (cdr b)))
+                           (write-char #\= out)
+                           (write-string body out))
+                         body))))))))
+    ((and (postgres-dialect-p) (string= name "width_bucket") (= (length args) 2))
+     (let ((op (first args))
+           (thresh (second args)))
+       (if (or (sql-null-p op) (sql-null-p thresh))
+           +sql-null+
+           (multiple-value-bind (tree dims) (%pg-array-parse-with-bounds thresh)
+             (cond
+               ((null dims) 0)
+               ((> (length dims) 1)
+                (error 'sql-runtime-error :code "22023"
+                       :message "thresholds must be one-dimensional array"))
+               (t
+                (let ((count 0))
+                  (dolist (el tree count)
+                    (when (or (null el) (sql-null-p el))
+                      (error 'sql-runtime-error :code "22004"
+                             :message "thresholds array must not contain NULLs"))
+                    (when (>= (%pg-wb-compare op el) 0)
+                      (incf count))))))))))
+    ((and (postgres-dialect-p) (string= name "booland_statefunc"))
+     (require-exact-args name args 2)
+     (let ((a (first args)) (b (second args)))
+       (if (or (sql-null-p a) (sql-null-p b))
+           +sql-null+
+           (if (and (sql-truthy-p a) (sql-truthy-p b)) "t" "f"))))
+    ((and (postgres-dialect-p) (string= name "boolor_statefunc"))
+     (require-exact-args name args 2)
+     (let ((a (first args)) (b (second args)))
+       (if (or (sql-null-p a) (sql-null-p b))
+           +sql-null+
+           (if (or (sql-truthy-p a) (sql-truthy-p b)) "t" "f"))))
+    ((and (postgres-dialect-p) (string= name "float8_accum"))
+     (require-exact-args name args 2)
+     (let ((st-arg (first args)) (x-arg (second args)))
+       (if (or (sql-null-p st-arg) (sql-null-p x-arg))
+           +sql-null+
+           (destructuring-bind (n sx sxx)
+               (%pg-parse-float8-state-arr st-arg 3 "float8_accum")
+             (let ((x (float (sql-to-float x-arg) 1.0d0)))
+               (if (= n 0.0d0)
+                   (%pg-format-float8-state-arr (list 1.0d0 x 0.0d0))
+                   (let* ((nn (+ n 1.0d0))
+                          (nsx (+ sx x))
+                          (tmp (- (* x n) sx))
+                          (nsxx (+ sxx (/ (* tmp tmp) (* n nn)))))
+                     (%pg-format-float8-state-arr (list nn nsx nsxx)))))))))
+    ((and (postgres-dialect-p) (string= name "float8_regr_accum"))
+     (require-exact-args name args 3)
+     (let ((st-arg (first args)) (y-arg (second args)) (x-arg (third args)))
+       (if (or (sql-null-p st-arg) (sql-null-p y-arg) (sql-null-p x-arg))
+           +sql-null+
+           (destructuring-bind (n sx sxx sy syy sxy)
+               (%pg-parse-float8-state-arr st-arg 6 "float8_regr_accum")
+             (let ((y (float (sql-to-float y-arg) 1.0d0))
+                   (x (float (sql-to-float x-arg) 1.0d0)))
+               (if (= n 0.0d0)
+                   (%pg-format-float8-state-arr (list 1.0d0 x 0.0d0 y 0.0d0 0.0d0))
+                   (let* ((nn (+ n 1.0d0))
+                          (nsx (+ sx x))
+                          (nsy (+ sy y))
+                          (tmpx (- (* x n) sx))
+                          (tmpy (- (* y n) sy))
+                          (scale (* n nn))
+                          (nsxx (+ sxx (/ (* tmpx tmpx) scale)))
+                          (nsyy (+ syy (/ (* tmpy tmpy) scale)))
+                          (nsxy (+ sxy (/ (* tmpx tmpy) scale))))
+                     (%pg-format-float8-state-arr (list nn nsx nsxx nsy nsyy nsxy)))))))))
+    ((and (postgres-dialect-p) (string= name "float8_combine"))
+     (require-exact-args name args 2)
+     (let ((s1-arg (first args)) (s2-arg (second args)))
+       (if (or (sql-null-p s1-arg) (sql-null-p s2-arg))
+           +sql-null+
+           (destructuring-bind (n1 sx1 sxx1)
+               (%pg-parse-float8-state-arr s1-arg 3 "float8_combine")
+             (destructuring-bind (n2 sx2 sxx2)
+                 (%pg-parse-float8-state-arr s2-arg 3 "float8_combine")
+               (cond
+                 ((= n2 0.0d0) (%pg-format-float8-state-arr (list n1 sx1 sxx1)))
+                 ((= n1 0.0d0) (%pg-format-float8-state-arr (list n2 sx2 sxx2)))
+                 (t
+                  (let* ((n (+ n1 n2))
+                         (sx (+ sx1 sx2))
+                         (tmp (- (* n2 sx1) (* n1 sx2)))
+                         (sxx (+ sxx1 sxx2 (/ (* tmp tmp) (* n1 n2 n)))))
+                    (%pg-format-float8-state-arr (list n sx sxx))))))))))
+    ((and (postgres-dialect-p) (string= name "float8_regr_combine"))
+     (require-exact-args name args 2)
+     (let ((s1-arg (first args)) (s2-arg (second args)))
+       (if (or (sql-null-p s1-arg) (sql-null-p s2-arg))
+           +sql-null+
+           (destructuring-bind (n1 sx1 sxx1 sy1 syy1 sxy1)
+               (%pg-parse-float8-state-arr s1-arg 6 "float8_regr_combine")
+             (destructuring-bind (n2 sx2 sxx2 sy2 syy2 sxy2)
+                 (%pg-parse-float8-state-arr s2-arg 6 "float8_regr_combine")
+               (cond
+                 ((= n2 0.0d0) (%pg-format-float8-state-arr (list n1 sx1 sxx1 sy1 syy1 sxy1)))
+                 ((= n1 0.0d0) (%pg-format-float8-state-arr (list n2 sx2 sxx2 sy2 syy2 sxy2)))
+                 (t
+                  (let* ((n (+ n1 n2))
+                         (sx (+ sx1 sx2))
+                         (sy (+ sy1 sy2))
+                         (tmpx (- (* n2 sx1) (* n1 sx2)))
+                         (tmpy (- (* n2 sy1) (* n1 sy2)))
+                         (scale (* n1 n2 n))
+                         (sxx (+ sxx1 sxx2 (/ (* tmpx tmpx) scale)))
+                         (syy (+ syy1 syy2 (/ (* tmpy tmpy) scale)))
+                         (sxy (+ sxy1 sxy2 (/ (* tmpx tmpy) scale))))
+                    (%pg-format-float8-state-arr (list n sx sxx sy syy sxy))))))))))
     ((string= name "array_to_string")
      (when (or (< (length args) 2) (> (length args) 3))
        (wrong-arg-count name))
@@ -6701,7 +6972,29 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
          (:string (jnode-val node))
          (t (%pg-op-jsonb-render node)))))))
 
+(defun %pg-array-contains-p (left-val right-val)
+  "Return T when PG array LEFT-VAL contains all elements of PG array RIGHT-VAL (NULL is never contained)."
+  (multiple-value-bind (ltree ldims) (%pg-array-parse-with-bounds left-val)
+    (multiple-value-bind (rtree rdims) (%pg-array-parse-with-bounds right-val)
+      (let ((lflat (if (null ldims) nil (%pg-flatten-array-tree ltree (length ldims))))
+            (rflat (if (null rdims) nil (%pg-flatten-array-tree rtree (length rdims)))))
+        (dolist (rel rflat t)
+          (when (or (null rel) (sql-null-p rel))
+            (return nil))
+          (unless (find rel lflat :test (lambda (a b)
+                                          (and (not (null b))
+                                               (not (sql-null-p b))
+                                               (equal (sql-to-text a) (sql-to-text b)))))
+            (return nil)))))))
+
 (defun %pg-jsonb-eval-contains (le l re r ec)
+  (when (and (or (%pg-array-ast-p le ec) (%pg-array-ast-p re ec))
+             (not (eq (%pg-json-ast-kind le ec) :jsonb))
+             (not (eq (%pg-json-ast-kind re ec) :jsonb)))
+    (when (or (sql-null-p l) (sql-null-p r))
+      (return-from %pg-jsonb-eval-contains +sql-null+))
+    (return-from %pg-jsonb-eval-contains
+      (if (%pg-array-contains-p l r) 1 0)))
   (when (and (%pg-json-untyped-str-lit-p le) (%pg-json-untyped-str-lit-p re))
     (error 'sql-runtime-error :code "42725"
            :message "operator is not unique: unknown @> unknown"))
