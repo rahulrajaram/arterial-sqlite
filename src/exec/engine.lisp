@@ -2543,7 +2543,8 @@ array element types to %PG-CAST-ARRAY."
 proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritten)."
   (when (stmt-insert-returning stmt)
     (validate-returning-subqueries (stmt-insert-returning stmt)
-                                   (stmt-insert-table stmt)
+                                   (or (asql.sql::stmt-insert-alias stmt)
+                                       (stmt-insert-table stmt))
                                    (table-col-name-vec tbl)
                                    db))
   (let ((rows nil))
@@ -2953,6 +2954,7 @@ matching clause (including when DO UPDATE's WHERE evaluates false or DO NOTHING)
 changes the row set the next row sees.  The statement is atomic: an error
 restores the pre-statement rows."
   (let* ((tkey (asql-table-name tbl))
+         (alias (or (asql.sql::stmt-insert-alias stmt) name))
          (cnames (table-col-name-vec tbl))
          (or-clause (stmt-insert-or-clause stmt))
          (action (stmt-insert-upsert-action stmt))
@@ -2972,7 +2974,7 @@ restores the pre-statement rows."
              (c-sets (resolve-assignment-columns tbl (third cl)))
              (c-where (fourth cl)))
         (when (eq c-action :update)
-          (%check-pg-excluded-ambiguity name c-sets c-where)
+          (%check-pg-excluded-ambiguity alias c-sets c-where)
           (push (set-column-names tbl c-sets) update-setcols-list))
         (push (list c-target c-action c-sets c-where) resolved-clauses)))
     (setq resolved-clauses (nreverse resolved-clauses)
@@ -2985,7 +2987,7 @@ restores the pre-statement rows."
                    (snapshot-trigger-state db)))
            (orig (asql-table-rows tbl))
            (rows (copy-list orig))
-           (st (make-ins-state :db db :tbl tbl :name name :alias name :cnames cnames
+           (st (make-ins-state :db db :tbl tbl :name name :alias alias :cnames cnames
                                :params params
                                :or-clause or-clause
                                :upsert-action action
@@ -2998,7 +3000,7 @@ restores the pre-statement rows."
                                                                resolved-clauses))
                                                 (make-hash-table :test 'eq))
                                :ret-plan (when returning
-                                           (returning-plan returning name cnames))
+                                           (returning-plan returning alias cnames))
                                :rows rows
                                :tail (last rows)
                                :tally 0)))
@@ -3070,8 +3072,9 @@ Signals 42P01 when neither exists."
 (defun exec-insert-view-instead-of (db stmt params view)
   "Handle INSERT into VIEW via INSTEAD OF INSERT triggers.
 Callable from EXEC-INSERT when target is a view."
-  (let ((vname (asql-view-name view))
-        (tname (stmt-insert-table stmt)))
+  (let* ((vname (asql-view-name view))
+         (tname (stmt-insert-table stmt))
+         (alias (or (asql.sql::stmt-insert-alias stmt) tname)))
     (unless (%instead-of-triggers-ready-p db vname :insert)
       (error 'sql-runtime-error :code "42809"
              :message (format nil "cannot modify view ~A" tname)))
@@ -3081,7 +3084,7 @@ Callable from EXEC-INSERT when target is a view."
            (probe (make-asql-table :name vname :columns colinfos :rows nil))
            (idxs (resolve-insert-columns probe (stmt-insert-columns stmt)))
            (returning (stmt-insert-returning stmt))
-           (rplan (when returning (returning-plan returning tname cnamev)))
+           (rplan (when returning (returning-plan returning alias cnamev)))
            (ret-rows nil))
       (validate-insert-values-arity stmt (length idxs))
       (let ((cands (insert-candidate-rows db stmt probe idxs params))
@@ -3090,7 +3093,7 @@ Callable from EXEC-INSERT when target is a view."
             (dolist (r cands)
               (when (funcall 'exec-instead-of-triggers db vname :insert params nil r nil)
                 (when rplan
-                  (push (returning-eval rplan tname cnamev r db params) ret-rows))))
+                  (push (returning-eval rplan alias cnamev r db params) ret-rows))))
           (error (e)
             (unless (restore-trigger-error db snap e)
               (restore-trigger-state snap))
@@ -6311,6 +6314,7 @@ raising 23514 if none matches), rejects INSERT triggers explicitly (0A000), and
 inserts + evaluates RETURNING atomically (rolling back independent row copies,
 caches, index flags, and dirty tracking on any error)."
   (let* ((parent-name (stmt-insert-table stmt))
+         (alias (or (asql.sql::stmt-insert-alias stmt) parent-name))
          (parent-tbl (or (find-table-for-query db parent-name)
                          (find-table db parent-name)
                          (require-table db parent-name)))
@@ -6332,7 +6336,7 @@ caches, index flags, and dirty tracking on any error)."
                  (c-sets (resolve-assignment-columns parent-tbl (third cl)))
                  (c-where (fourth cl)))
             (when (eq c-action :update)
-              (%check-pg-excluded-ambiguity parent-name c-sets c-where))
+              (%check-pg-excluded-ambiguity alias c-sets c-where))
             (push (list c-target c-action c-sets c-where) resolved-clauses)))
         (setq resolved-clauses (nreverse resolved-clauses))))
     (validate-insert-values-arity stmt nidxs)
@@ -6343,7 +6347,7 @@ caches, index flags, and dirty tracking on any error)."
         (return-from %pg-exec-partition-insert
           (if returning
               (let* ((cnamev (table-col-name-vec parent-tbl))
-                     (plan (returning-plan returning parent-name cnamev)))
+                     (plan (returning-plan returning alias cnamev)))
                 (make-exec-result :columns (mapcar #'cdr plan) :rows nil
                                   :command-p t :tag "INSERT 0 0"))
               (make-exec-result :command-p t :tag "INSERT 0 0"))))
@@ -6369,7 +6373,7 @@ caches, index flags, and dirty tracking on any error)."
                                                 resolved-clauses)
                                       (make-hash-table :test 'eq)))
                    (parent-ret-plan (when returning
-                                      (returning-plan returning parent-name
+                                      (returning-plan returning alias
                                                       (table-col-name-vec parent-tbl))))
                    (ret-cols (when parent-ret-plan
                                (mapcar #'cdr parent-ret-plan)))
@@ -6391,7 +6395,7 @@ caches, index flags, and dirty tracking on any error)."
                                              (lrows (copy-list (asql-table-rows leaf-tbl)))
                                              (new-st (make-ins-state
                                                       :db db :tbl leaf-tbl
-                                                      :name leaf-name :alias parent-name
+                                                      :name leaf-name :alias alias
                                                       :cnames lcnames :params params
                                                       :or-clause (stmt-insert-or-clause stmt)
                                                       :upsert-action upsert-action
@@ -6457,9 +6461,9 @@ caches, index flags, and dirty tracking on any error)."
                     (setq result
                           (if returning
                               (let* ((cnamev (table-col-name-vec parent-tbl))
-                                     (plan (returning-plan returning parent-name cnamev)))
+                                     (plan (returning-plan returning alias cnamev)))
                                 (multiple-value-bind (rcnames rrows)
-                                    (returning-result plan parent-name cnamev cand-rows db params)
+                                    (returning-result plan alias cnamev cand-rows db params)
                                   (make-exec-result :columns rcnames :rows rrows :command-p t
                                                     :tag (%insert-tag nrows))))
                               (if (= nrows 1)
