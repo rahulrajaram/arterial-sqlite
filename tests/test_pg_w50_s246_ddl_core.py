@@ -54,7 +54,9 @@ S249_SHIM = r'''
     (gethash stmt *test-idx-opclasses*))
   (export '(stmt-create-index-key-opclasses)))
 (defun %test-set-idx-opclasses (stmt val)
-  (setf (gethash stmt *test-idx-opclasses*) val))
+  (if (fboundp '(setf stmt-create-index-key-opclasses))
+      (setf (stmt-create-index-key-opclasses stmt) val)
+      (setf (gethash stmt *test-idx-opclasses*) val)))
 (in-package #:asql.exec)
 '''
 

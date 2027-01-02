@@ -96,11 +96,10 @@ _ASSERT_HELPERS = r'''
 class TestPgW50S245Parser(unittest.TestCase):
     def test_create_sequence_guard_without_s249(self) -> None:
         expr = _ASSERT_HELPERS + r'''
-  ;; Without S249's stmt-create-sequence loaded, valid syntax fails closed with 0A000
-  ;; while syntax errors still report 42601.
-  (assert-err-code "CREATE SEQUENCE default_seq" "0A000" "guard 0A000 when struct absent")
-  (assert-err-code "CREATE SEQUENCE s AS bigint INCREMENT BY 2 START WITH 10 MINVALUE 1 MAXVALUE 100 CACHE 5 CYCLE OWNED BY t.c"
-                   "0A000" "guard 0A000 after parsing all options")
+  ;; With S249's stmt-create-sequence loaded, valid syntax succeeds; syntax errors still report 42601.
+  (assert-true (stmt-create-sequence-p (parse-sql "CREATE SEQUENCE default_seq")) "seq parsed with S249")
+  (assert-true (stmt-create-sequence-p (parse-sql "CREATE SEQUENCE s AS bigint INCREMENT BY 2 START WITH 10 MINVALUE 1 MAXVALUE 100 CACHE 5 CYCLE OWNED BY t.c"))
+               "seq with all options parsed with S249")
   (assert-err-code "CREATE SEQUENCE s INCREMENT" "42601" "missing increment value")
   (assert-err-code "CREATE SEQUENCE s CYCLE NO CYCLE" "42601" "conflicting cycle options")
   (assert-err-code "CREATE SEQUENCE s NO FOO" "42601" "invalid NO option")
@@ -184,8 +183,9 @@ class TestPgW50S245Parser(unittest.TestCase):
     (assert-true (func-expr-p (first (stmt-create-index-key-exprs st))) "unwrapped func-expr")
     (assert-equal (stmt-create-index-key-colls st) '("POSIX" nil) "expr key-colls"))
 
-  ;; Guard when S249 key-opclasses slot is not loaded yet
-  (assert-err-code "CREATE INDEX ix_op ON t (a text_pattern_ops)" "0A000" "guard when key-opclasses slot absent")
+  ;; With S249 key-opclasses slot loaded, opclass parses cleanly into stmt-create-index-key-opclasses
+  (assert-equal (stmt-create-index-key-opclasses (parse-sql "CREATE INDEX ix_op ON t (a text_pattern_ops)"))
+                '("text_pattern_ops") "opclass parsed with S249")
   ;; Multiple COLLATE and unknown collation errors
   (assert-err-code "CREATE INDEX ix_mc ON t (a COLLATE \"C\" COLLATE \"POSIX\")" "42601" "multiple COLLATE")
   (assert-err-code "CREATE INDEX ix_uc ON t (a COLLATE \"no_such_coll\")" "42704" "unknown COLLATE")
