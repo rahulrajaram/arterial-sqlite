@@ -121,13 +121,20 @@ class TestW42S205MultiAlterParser(unittest.TestCase):
     (assert-true (stmt-alter-add-p s-add) "single add unwrapped")
     (assert-true (stmt-alter-drop-column-p s-drop) "single drop unwrapped")
     (assert-true (stmt-alter-add-constraint-p s-con) "single con unwrapped"))
-  ;; 6. Unsupported subsequent action raises 0A000
+  ;; 6. DROP CONSTRAINT and ALTER COLUMN SET NOT NULL now parse inside :alter-multi (Wave 43 S209)
+  (let ((s-dc (parse-sql "ALTER TABLE t DROP COLUMN a, DROP CONSTRAINT c1"))
+        (s-nn (parse-sql "ALTER TABLE t ADD COLUMN a int, ALTER COLUMN b SET NOT NULL")))
+    (assert-true (and (consp s-dc) (eq (car s-dc) :alter-multi)
+                      (consp (second (cdr s-dc)))
+                      (eq (car (second (cdr s-dc))) :alter-drop-constraint))
+                 "multi with DROP CONSTRAINT -> :alter-drop-constraint")
+    (assert-true (and (consp s-nn) (eq (car s-nn) :alter-multi)
+                      (consp (second (cdr s-nn)))
+                      (eq (car (second (cdr s-nn))) :alter-col-set-not-null))
+                 "multi with ALTER COLUMN SET NOT NULL -> :alter-col-set-not-null"))
   (assert-unsupported
-   "ALTER TABLE t DROP COLUMN a, DROP CONSTRAINT c1"
-   "multi with DROP CONSTRAINT -> 0A000")
-  (assert-unsupported
-   "ALTER TABLE t ADD COLUMN a int, ALTER COLUMN b SET NOT NULL"
-   "multi with ALTER COLUMN -> 0A000")
+   "ALTER TABLE t DROP COLUMN a, ALTER COLUMN b TYPE text"
+   "multi with unsupported ALTER COLUMN TYPE -> 0A000")
   ;; 7. Feature flag off preserves legacy 0A000
   (let ((*pg-enable-next-ast* nil))
     (assert-unsupported
