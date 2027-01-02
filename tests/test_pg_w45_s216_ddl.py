@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
 """Wave 45 S216 tests: PostgreSQL table inheritance catalog helpers.
 
-Covers src/exec/ddl.lisp:
-1. *db-inherits* / *db-temp-inherits* weak maps & immutable register-inherits
-   - schema scoping (42501/3F000/42601), duplicate parent (42710), view parent (42809)
-   - cross-persistence rules (permanent cannot inherit temp -> 42P16; temp can inherit perm)
+Covers src/exec/ddl.lisp (including all Astra audit hardening fixes):
+1. *db-inherits* / *db-temp-inherits* weak maps & atomic immutable register-inherits
+   - schema scoping (42501/3F000/42601), missing parent (42P01)
+   - non-table view parent & partitioned parent (42809), temp view shadows perm table (42809)
+   - duplicate parent (42710), cross-persistence (perm->temp 42P16; temp->perm allowed)
    - self-inheritance & multi-hop cycle rejection (42P17)
+   - atomic rollback-free failure when a later parent in list fails validation
    - db-mark-schema-dirty set for permanent entries, untouched for temp entries
-2. find-inherits-parents (immutable copy) and collect-inherits-descendants
-   - returns (lower-name . temp-p) conses, cycle-safe DFS, excludes root
-   - diamond inheritance deduplication & cross-persistence children
+2. find-inherits-parents & collect-inherits-descendants
+   - deep-copy immutability (mutating returned conses and string chars does not alias)
+   - returns (lower-name . temp-p) conses, excludes root, cycle-safe DFS
+   - strict topological post-order on diamonds (descendant strictly before all ancestors)
+     tested under both parent registration orders
 3. merge-inherited-columns
    - accepts list OR vector of colinfo; returns (VALUES merged-colinfo-list inherited-checks)
+   - rejects NIL parents (42P01) and non-table parents (42809)
    - parent columns before child's own columns (PG 17.12 ordering)
-   - NOT NULL OR'd, DEFAULT preserved when child has none / child overrides parent
-   - incompatible declared type families -> 42804; compatible aliases accepted
-   - PK/UNIQUE/FK not inherited; table & column CHECKs merged without duplicates
+   - strict PG 17.12 canonical type + typmod matching (42804) & collation matching (42P21)
+   - genuine PG aliases accepted (int/int4/integer, int8/bigint, varchar/character varying, etc.)
+   - NOT NULL OR'd, conflicting inherited defaults -> 42P16 unless child overrides
+   - generated-column rules & invariants (no default+generated combo, conflicts -> 42P16)
+   - PK/UNIQUE/FK/identity (autoincrement) not inherited; CHECKs merged without duplicates
    - duplicate child column -> 42701; parent colinfo immutability
 4. cleanup-inherits-on-drop
    - rejects dropping parent with children without CASCADE -> 2BP01 (atomic)
    - removes child entry on drop without CASCADE
    - removes descendant entries and returns (lower-name . temp-p) conses with CASCADE
 5. Transaction ROLLBACK, SAVEPOINT / ROLLBACK TO SAVEPOINT / COMMIT atomicity
-   - 10-element snapshot when inherits entries exist
+   - 10-element snapshot deep-copy isolation when inherits entries exist
    - backwards compatibility restoring dotted pair and 2/4/6/8-element snapshots
 6. SQLite dialect parity (sql-unsupported-error on mutators; NIL on lookups)
 """
@@ -90,9 +97,20 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
              (unless (and got (string= got expected))
                (error "ASSERT-FAIL: ~A (expected ~A got ~S)" msg expected got))))
          (exec-sql (db sql)
-           (exec-statement-1 db (asql.sql:parse-sql sql) nil)))
+           (exec-statement-1 db (asql.sql:parse-sql sql) nil))
+         (idx-of (spec list)
+           (position spec list :test #'equal)))
   (let ((db (open-db ":memory:")))
-    ;; 1. Schema / argument validation
+    ;; Physical tables for inheritance tests
+    (dolist (tbl '("p" "base" "mid_a" "mid_b" "leaf" "perm_ok" "shadow_tbl" "part_p"))
+      (exec-sql db (format nil "CREATE TABLE ~A (id INT)" tbl)))
+    (exec-sql db "CREATE TEMP TABLE temp_child (id INT)")
+    (exec-sql db "CREATE TEMP TABLE tparent (id INT)")
+    (exec-sql db "CREATE VIEW v_parent AS SELECT 1 AS id")
+    (exec-sql db "CREATE TEMP VIEW shadow_tbl AS SELECT 1 AS id")
+    (register-partitioned-table db "part_p" :range '("id"))
+
+    ;; 1. Schema / argument / existence validation
     (assert-sqlstate
      (lambda () (register-inherits db "pg_catalog.c" '("p")))
      "42501" "pg_catalog child denied")
@@ -118,23 +136,48 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
      (lambda () (register-inherits db "c" '("")))
      "42601" "empty parent name denied")
     (assert-sqlstate
+     (lambda () (register-inherits db "c" '("missing_parent")))
+     "42P01" "missing parent rejected with 42P01")
+    (assert-sqlstate
+     (lambda () (register-inherits db "c" '("pg_temp.missing_temp")))
+     "42P01" "missing temp parent rejected with 42P01")
+    (assert-sqlstate
+     (lambda () (register-inherits db "c_view" '("v_parent")))
+     "42809" "cannot inherit from view")
+    (assert-sqlstate
+     (lambda () (register-inherits db "c_shadow" '("shadow_tbl")))
+     "42809" "temp view shadows perm table on unqualified parent")
+    (assert-sqlstate
+     (lambda () (register-inherits db "c_part" '("part_p")))
+     "42809" "cannot inherit from partitioned table")
+    (assert-sqlstate
      (lambda () (register-inherits db "c" '("p" "P")))
      "42710" "duplicate parent rejected")
     (assert-sqlstate
-     (lambda () (register-inherits db "c" '("c")))
+     (lambda () (register-inherits db "p" '("p")))
      "42P17" "self-inheritance rejected")
+    (assert-sqlstate
+     (lambda () (register-inherits db "nonexistent_self" '("nonexistent_self")))
+     "42P01" "missing self parent rejected with 42P01")
+
+    ;; Atomicity: valid first parent + invalid second parent leaves catalog untouched
+    (setf (asql-db-schema-dirty db) nil)
+    (assert-sqlstate
+     (lambda () (register-inherits db "atomic_c" '("p" "missing_second")))
+     "42P01" "second parent missing fails")
+    (assert-true (null (find-inherits-parents db "atomic_c")) "atomic_c not stored")
+    (assert-true (null (asql-db-schema-dirty db)) "schema not dirtied on failure")
 
     ;; Empty parent list is a safe no-op
     (assert-true (null (register-inherits db "noop" nil)) "empty parent list no-op")
     (assert-true (null (find-inherits-parents db "noop")) "noop not stored")
 
-    ;; 2. View parent rejected with 42809
-    (exec-sql db "CREATE VIEW v_parent AS SELECT 1 AS id")
-    (assert-sqlstate
-     (lambda () (register-inherits db "c_view" '("v_parent")))
-     "42809" "cannot inherit from view")
+    ;; Explicit public. bypasses temp view shadow
+    (register-inherits db "perm_ok" '("public.shadow_tbl"))
+    (assert-true (equal (find-inherits-parents db "perm_ok") '(("shadow_tbl" . nil)))
+                 "explicit public. selects perm table over temp view")
 
-    ;; 3. Permanent entries mark schema dirty; temp entries do not
+    ;; 2. Permanent entries mark schema dirty; temp entries do not
     (setf (asql-db-schema-dirty db) nil)
     (register-inherits db "TEMP_CHILD" '("BASE") :temp t)
     (assert-true (null (asql-db-schema-dirty db)) "temp inherits does not dirty schema")
@@ -142,33 +185,34 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
                         '(("base" . nil)))
                  "temp child can inherit perm parent")
 
-    (register-inherits db "Mid_A" '("BASE"))
-    (assert-true (asql-db-schema-dirty db) "perm inherits marks schema dirty")
+    (let ((ret (register-inherits db "Mid_A" '("BASE"))))
+      (assert-true (asql-db-schema-dirty db) "perm inherits marks schema dirty")
+      ;; Deep-copy immutability on register-inherits return value (cons + string char)
+      (setf (char (car (first ret)) 0) #\Z)
+      (setf (cdr (first ret)) t))
     (assert-true (equal (find-inherits-parents db "mid_a") '(("base" . nil)))
-                 "perm parent stored lowercased")
+                 "mutating register-inherits return does not corrupt catalog")
 
-    ;; Immutability check: mutating returned list must not corrupt catalog
+    ;; Deep-copy immutability on find-inherits-parents return value (cons + string char)
     (let ((ps (find-inherits-parents db "mid_a")))
-      (setf (car (first ps)) "CORRUPTED")
+      (setf (char (car (first ps)) 0) #\X)
       (setf (cdr ps) '(("junk" . t))))
     (assert-true (equal (find-inherits-parents db "mid_a") '(("base" . nil)))
-                 "find-inherits-parents returns immutable copy")
+                 "mutating find-inherits-parents return does not corrupt catalog")
 
-    ;; 4. Cross-persistence checks
-    (exec-sql db "CREATE TEMP TABLE tparent (id INT)")
+    ;; 3. Cross-persistence checks
     (assert-sqlstate
      (lambda () (register-inherits db "perm_bad" '("pg_temp.tparent")))
      "42P16" "perm cannot inherit explicit pg_temp parent")
     (assert-sqlstate
      (lambda () (register-inherits db "perm_bad" '("tparent")))
      "42P16" "perm cannot inherit resolved temp parent")
-    ;; Same name exists in public and pg_temp: explicit public. qualifies perm
     (exec-sql db "CREATE TABLE tparent (id INT)")
-    (register-inherits db "perm_ok" '("public.tparent"))
-    (assert-true (equal (find-inherits-parents db "perm_ok") '(("tparent" . nil)))
+    (register-inherits db "perm_bad" '("public.tparent"))
+    (assert-true (equal (find-inherits-parents db "perm_bad") '(("tparent" . nil)))
                  "explicit public. selects perm over temp shadow")
 
-    ;; 5. Multi-hop cycles rejected with 42P17
+    ;; 4. Multi-hop cycles rejected with 42P17
     (register-inherits db "mid_b" '("base"))
     (register-inherits db "leaf" '("mid_a" "mid_b"))
     (assert-sqlstate
@@ -178,16 +222,33 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
      (lambda () (register-inherits db "mid_a" '("leaf")))
      "42P17" "2-hop cycle rejected")
 
-    ;; 6. Diamond & cross-persistence collect-inherits-descendants (excludes root)
+    ;; 5. Diamond & cross-persistence collect-inherits-descendants (topological order!)
     (let ((desc (collect-inherits-descendants db "base")))
       (assert-true (not (member '("base" . nil) desc :test #'equal)) "root excluded")
       (assert-true (= (length desc) 4) "4 unique descendants across perm+temp")
-      (assert-true (member '("mid_a" . nil) desc :test #'equal) "mid_a present")
-      (assert-true (member '("mid_b" . nil) desc :test #'equal) "mid_b present")
-      (assert-true (member '("leaf" . nil) desc :test #'equal) "leaf deduplicated")
-      (assert-true (member '("temp_child" . t) desc :test #'equal) "temp_child present"))
+      (assert-true (member '("temp_child" . t) desc :test #'equal) "temp_child present")
+      (let ((i-leaf (idx-of '("leaf" . nil) desc))
+            (i-a (idx-of '("mid_a" . nil) desc))
+            (i-b (idx-of '("mid_b" . nil) desc)))
+        (assert-true (and i-leaf i-a i-b (< i-leaf i-a) (< i-leaf i-b))
+                     "diamond order: leaf strictly precedes mid_a and mid_b")))
 
-    ;; 7. Cycle-safe DFS even if catalog contains a pre-existing cycle
+    ;; Test diamond under BOTH parent registration orders in fresh DBs
+    (dolist (parent-order '(("d_b" "d_c") ("d_c" "d_b")))
+      (let ((d2 (open-db ":memory:")))
+        (dolist (n '("d_a" "d_b" "d_c" "d_d"))
+          (exec-sql d2 (format nil "CREATE TABLE ~A (id INT)" n)))
+        (register-inherits d2 (first parent-order) '("d_a"))
+        (register-inherits d2 (second parent-order) '("d_a"))
+        (register-inherits d2 "d_d" parent-order)
+        (let* ((desc (collect-inherits-descendants d2 "d_a"))
+               (i-d (idx-of '("d_d" . nil) desc))
+               (i-b (idx-of '("d_b" . nil) desc))
+               (i-c (idx-of '("d_c" . nil) desc)))
+          (assert-true (and (= (length desc) 3) i-d i-b i-c (< i-d i-b) (< i-d i-c))
+                       (format nil "diamond topo order failed for ~S: ~S" parent-order desc)))))
+
+    ;; 6. Cycle-safe DFS even if catalog contains a pre-existing cycle
     (let ((mht (db-main-inherits db)))
       (setf (gethash "cyc_a" mht) '(("cyc_b" . nil)))
       (setf (gethash "cyc_b" mht) '(("cyc_a" . nil))))
@@ -199,7 +260,7 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
         out = _run_lisp(expr, dialect="pg")
         self.assertIn("INHERITS_REG_LOOKUP_OK", out)
 
-    def test_merge_inherited_columns(self) -> None:
+    def test_merge_inherited_columns_strict_pg17(self) -> None:
         expr = r'''
 (labels ((assert-true (cond msg)
            (unless cond (error "ASSERT-FAIL: ~A" msg)))
@@ -210,110 +271,206 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
                  (setq got (asql.util:asql-error-code e))))
              (unless (and got (string= got expected))
                (error "ASSERT-FAIL: ~A (expected ~A got ~S)" msg expected got)))))
-  (let* ((db (open-db ":memory:"))
-         (p1 (make-asql-table
-              :name "p1"
-              :columns (vector
-                        (make-colinfo :name "id" :type "INT" :type-given t
-                                      :primary-key t :pk-ordinal 1 :unique t :not-null t)
-                        (make-colinfo :name "label" :type "TEXT" :type-given t
-                                      :default "anon" :default-text "'anon'"
-                                      :checks '((chk-p1-label)))
-                        (make-colinfo :name "tags" :type "INT[]" :type-given t))
-              :checks '((tbl-chk-shared) (tbl-chk-p1))))
-         (p2 (make-asql-table
-              :name "p2"
-              :columns (vector
-                        (make-colinfo :name "LABEL" :type "VARCHAR(40)" :type-given t
-                                      :not-null t :default "p2def" :default-text "'p2def'"
-                                      :checks '((chk-p1-label) (chk-p2-label)))
-                        (make-colinfo :name "score" :type "BIGINT" :type-given t
-                                      :default 10 :default-text "10")
-                        (make-colinfo :name "ts" :type "TIMESTAMPTZ" :type-given t))
-              :checks '((tbl-chk-shared) (tbl-chk-p2))))
-         ;; Pass child-cols as a vector to verify vector+list support.
-         (child-vec (vector
-                     (make-colinfo :name "label" :type "TEXT" :type-given t
-                                   :not-null nil :checks '((chk-child-label)))
-                     (make-colinfo :name "score" :type "INT4" :type-given t
-                                   :default 42 :default-text "42")
-                     (make-colinfo :name "tags" :type "_int4" :type-given t)
-                     (make-colinfo :name "ts" :type "timestamp with time zone" :type-given t)
-                     (make-colinfo :name "own_col" :type "BOOL" :type-given t :unique t))))
-    (multiple-value-bind (merged checks)
-        (merge-inherited-columns db child-vec (list p1 p2))
-      ;; Ordering: p1(id, label, tags), p2(score, ts), child(own_col)
-      (assert-true (equal (mapcar #'colinfo-name merged)
-                          '("id" "label" "tags" "score" "ts" "own_col"))
-                   "PG 17.12 column ordering")
-      ;; Deduped table-level checks
-      (assert-true (equal checks '((tbl-chk-shared) (tbl-chk-p1) (tbl-chk-p2)))
-                   "deduplicated inherited table checks")
-      ;; PK / UNIQUE not inherited on id; child unique preserved on own_col
-      (let ((cid (first merged))
-            (clabel (second merged))
-            (cscore (fourth merged))
-            (cown (sixth merged)))
-        (assert-true (null (colinfo-primary-key cid)) "PK not inherited")
-        (assert-true (null (colinfo-unique cid)) "UNIQUE not inherited")
-        (assert-true (colinfo-not-null cid) "NOT NULL inherited on id")
-        ;; NOT NULL OR'd across p1(nil), p2(t), child(nil) -> t
-        (assert-true (colinfo-not-null clabel) "NOT NULL OR'd")
-        ;; Child has no default -> preserves first parent's default ('anon')
-        (assert-true (equal (colinfo-default clabel) "anon") "parent default preserved")
-        (assert-true (equal (colinfo-checks clabel)
-                            '((chk-p1-label) (chk-p2-label) (chk-child-label)))
-                     "column checks merged without duplicates")
-        ;; Child default overrides parent default (42 beats 10)
-        (assert-true (eql (colinfo-default cscore) 42) "child default overrides parent")
-        (assert-true (colinfo-unique cown) "child unique preserved"))
-      ;; Parent colinfo must not be mutated
-      (let ((orig-label (aref (asql-table-columns p1) 1)))
-        (assert-true (null (colinfo-not-null orig-label)) "p1 colinfo not mutated")
-        (assert-true (equal (colinfo-checks orig-label) '((chk-p1-label)))
-                     "p1 checks not mutated")))
+  (let ((db (open-db ":memory:")))
+    ;; 1. NIL / non-table parents rejected
+    (assert-sqlstate
+     (lambda () (merge-inherited-columns db nil (list nil)))
+     "42P01" "NIL parent rejected")
+    (assert-sqlstate
+     (lambda () (merge-inherited-columns db nil (list "not-a-table")))
+     "42809" "non-table parent rejected")
 
-    ;; Incompatible type families -> 42804
-    (let ((p-int (make-asql-table
-                  :name "p_int"
-                  :columns (vector (make-colinfo :name "x" :type "INT"))))
-          (p-arr (make-asql-table
-                  :name "p_arr"
-                  :columns (vector (make-colinfo :name "x" :type "INT[]"))))
-          (p-enum (make-asql-table
-                   :name "p_enum"
-                   :columns (vector (make-colinfo :name "x" :type "my_enum")))))
+    ;; 2. Full merge with aliases, PG 17 ordering, checks, PK/UNIQUE/identity cleared
+    (let* ((p1 (make-asql-table
+                :name "p1"
+                :columns (vector
+                          (make-colinfo :name "id" :type "INT" :type-given t
+                                        :primary-key t :pk-ordinal 1 :unique t
+                                        :autoincrement t :not-null t)
+                          (make-colinfo :name "label" :type "VARCHAR(40)" :type-given t
+                                        :default "anon" :default-text "'anon'"
+                                        :checks '((chk-p1-label)))
+                          (make-colinfo :name "tags" :type "INT[]" :type-given t)
+                          (make-colinfo :name "amt" :type "NUMERIC(10, 2)" :type-given t)
+                          (make-colinfo :name "flag" :type "CHAR" :type-given t))
+                :checks '((tbl-chk-shared) (tbl-chk-p1))))
+           (p2 (make-asql-table
+                :name "p2"
+                :columns (vector
+                          (make-colinfo :name "LABEL" :type "character varying(40)" :type-given t
+                                        :not-null t :default "anon" :default-text "'anon'"
+                                        :checks '((chk-p1-label) (chk-p2-label)))
+                          (make-colinfo :name "score" :type "INTEGER" :type-given t
+                                        :default 10 :default-text "10")
+                          (make-colinfo :name "ts" :type "TIMESTAMPTZ" :type-given t))
+                :checks '((tbl-chk-shared) (tbl-chk-p2))))
+           (child-vec (vector
+                       (make-colinfo :name "label" :type "varchar(40)" :type-given t
+                                     :not-null nil :checks '((chk-child-label)))
+                       (make-colinfo :name "score" :type "INT4" :type-given t
+                                     :default 42 :default-text "42")
+                       (make-colinfo :name "tags" :type "_int4" :type-given t)
+                       (make-colinfo :name "amt" :type "decimal(10,2)" :type-given t)
+                       (make-colinfo :name "flag" :type "character(1)" :type-given t)
+                       (make-colinfo :name "ts" :type "timestamp with time zone" :type-given t)
+                       (make-colinfo :name "own_col" :type "BOOL" :type-given t :unique t))))
+      (multiple-value-bind (merged checks)
+          (merge-inherited-columns db child-vec (list p1 p2))
+        (assert-true (equal (mapcar #'colinfo-name merged)
+                            '("id" "label" "tags" "amt" "flag" "score" "ts" "own_col"))
+                     "PG 17.12 column ordering")
+        (assert-true (equal checks '((tbl-chk-shared) (tbl-chk-p1) (tbl-chk-p2)))
+                     "deduplicated inherited table checks")
+        (let ((cid (first merged))
+              (clabel (second merged))
+              (cscore (sixth merged))
+              (cown (eighth merged)))
+          (assert-true (null (colinfo-primary-key cid)) "PK not inherited")
+          (assert-true (null (colinfo-unique cid)) "UNIQUE not inherited")
+          (assert-true (null (colinfo-autoincrement cid)) "identity not inherited")
+          (assert-true (colinfo-not-null cid) "NOT NULL inherited on id")
+          (assert-true (colinfo-not-null clabel) "NOT NULL OR'd")
+          (assert-true (equal (colinfo-default clabel) "anon") "matching parent default preserved")
+          (assert-true (equal (colinfo-checks clabel)
+                              '((chk-p1-label) (chk-p2-label) (chk-child-label)))
+                       "column checks merged without duplicates")
+          (assert-true (eql (colinfo-default cscore) 42) "child default overrides parent")
+          (assert-true (colinfo-unique cown) "child unique preserved"))
+        (let ((orig-label (aref (asql-table-columns p1) 1)))
+          (assert-true (null (colinfo-not-null orig-label)) "p1 colinfo not mutated")
+          (assert-true (equal (colinfo-checks orig-label) '((chk-p1-label)))
+                       "p1 checks not mutated"))))
+
+    ;; 3. Strict PG 17.12 type & typmod mismatches -> 42804
+    (flet ((check-mismatch (t1 t2 msg)
+             (assert-sqlstate
+              (lambda ()
+                (merge-inherited-columns
+                 db
+                 (list (make-colinfo :name "x" :type t2))
+                 (list (make-asql-table :name "pt"
+                                        :columns (vector (make-colinfo :name "x" :type t1))))))
+              "42804" msg)))
+      (check-mismatch "integer" "bigint" "integer vs bigint")
+      (check-mismatch "smallint" "integer" "smallint vs integer")
+      (check-mismatch "text" "varchar" "text vs varchar")
+      (check-mismatch "real" "double precision" "real vs double precision")
+      (check-mismatch "timestamp" "timestamptz" "timestamp vs timestamptz")
+      (check-mismatch "macaddr" "macaddr8" "macaddr vs macaddr8")
+      (check-mismatch "varchar(10)" "varchar(20)" "varchar(10) vs varchar(20)")
+      (check-mismatch "varchar" "varchar(10)" "varchar vs varchar(10)")
+      (check-mismatch "char" "char(5)" "char vs char(5)")
+      (check-mismatch "numeric(10,2)" "numeric(12,2)" "numeric typmod mismatch")
+      (check-mismatch "timestamp(3)" "timestamp(6)" "timestamp precision mismatch")
+      (check-mismatch "int[]" "bigint[]" "int[] vs bigint[]")
+      (check-mismatch "int[]" "int" "int[] vs int")
+      (check-mismatch "my_enum" "other_enum" "custom enum mismatch"))
+
+    ;; Collation mismatch -> 42P21
+    (assert-sqlstate
+     (lambda ()
+       (merge-inherited-columns
+        db
+        (list (make-colinfo :name "s" :type "TEXT" :collation "NOCASE"))
+        (list (make-asql-table :name "pc"
+                               :columns (vector (make-colinfo :name "s" :type "TEXT"
+                                                              :collation "BINARY"))))))
+     "42P21" "collation mismatch")
+
+    ;; 4. Conflicting inherited defaults -> 42P16 unless child overrides
+    (let ((pd1 (make-asql-table :name "pd1"
+                                :columns (vector (make-colinfo :name "d" :type "INT"
+                                                               :default 1 :default-text "1"))))
+          (pd2 (make-asql-table :name "pd2"
+                                :columns (vector (make-colinfo :name "d" :type "INT"
+                                                               :default 2 :default-text "2")))))
       (assert-sqlstate
-       (lambda () (merge-inherited-columns db (list (make-colinfo :name "x" :type "TEXT")) (list p-int)))
-       "42804" "int vs text")
+       (lambda () (merge-inherited-columns db nil (list pd1 pd2)))
+       "42P16" "conflicting inherited defaults without child default")
+      (multiple-value-bind (merged _)
+          (merge-inherited-columns
+           db
+           (list (make-colinfo :name "d" :type "INT" :default 3 :default-text "3"))
+           (list pd1 pd2))
+        (declare (ignore _))
+        (assert-true (eql (colinfo-default (first merged)) 3)
+                     "child default resolves conflicting parent defaults")))
+
+    ;; 5. Generated column inheritance rules & invariants
+    (let ((pg1 (make-asql-table
+                :name "pg1"
+                :columns (vector (make-colinfo :name "g" :type "INT"
+                                               :generated-expr '(+ a 1)
+                                               :generated-text "a + 1"
+                                               :generated-stored-p t))))
+          (pg2 (make-asql-table
+                :name "pg2"
+                :columns (vector (make-colinfo :name "g" :type "INT"
+                                               :generated-expr '(+ a 2)
+                                               :generated-text "a + 2"
+                                               :generated-stored-p t))))
+          (pd1 (make-asql-table
+                :name "pd1"
+                :columns (vector (make-colinfo :name "g" :type "INT"
+                                               :default 9 :default-text "9"))))
+          (pr1 (make-asql-table
+                :name "pr1"
+                :columns (vector (make-colinfo :name "g" :type "INT")))))
+      ;; Conflicting parent generation expressions -> 42P16 unless child overrides
       (assert-sqlstate
-       (lambda () (merge-inherited-columns db (list (make-colinfo :name "x" :type "NUMERIC")) (list p-int)))
-       "42804" "int vs numeric")
+       (lambda () (merge-inherited-columns db nil (list pg1 pg2)))
+       "42P16" "conflicting parent gen exprs")
+      ;; Parent generated + other parent default -> 42P16
       (assert-sqlstate
-       (lambda () (merge-inherited-columns db (list (make-colinfo :name "x" :type "BOOL")) (list p-int)))
-       "42804" "int vs bool")
+       (lambda () (merge-inherited-columns db nil (list pg1 pd1)))
+       "42P16" "generated parent mixed with default parent")
+      ;; Parent generated + child default -> 42P16
       (assert-sqlstate
-       (lambda () (merge-inherited-columns db (list (make-colinfo :name "x" :type "TEXT[]")) (list p-arr)))
-       "42804" "int[] vs text[]")
+       (lambda ()
+         (merge-inherited-columns
+          db
+          (list (make-colinfo :name "g" :type "INT" :default 5 :default-text "5"))
+          (list pg1)))
+       "42P16" "child default cannot override generated parent")
+      ;; Child generated overrides parent default cleanly (no stale default left behind)
+      (multiple-value-bind (merged _)
+          (merge-inherited-columns
+           db
+           (list (make-colinfo :name "g" :type "INT"
+                               :generated-expr '(+ a 3)
+                               :generated-text "a + 3"
+                               :generated-stored-p t))
+           (list pd1))
+        (declare (ignore _))
+        (let ((cg (first merged)))
+          (assert-true (string= (colinfo-generated-text cg) "a + 3") "child gen expr kept")
+          (assert-true (null (colinfo-default cg)) "parent default cleared")
+          (assert-true (null (colinfo-default-text cg)) "parent default-text cleared")))
+      ;; Regular parent (no default) + generated parent -> generated preserved, no default
+      (multiple-value-bind (merged _)
+          (merge-inherited-columns db nil (list pr1 pg1))
+        (declare (ignore _))
+        (let ((cg (first merged)))
+          (assert-true (string= (colinfo-generated-text cg) "a + 1") "gen expr inherited")
+          (assert-true (null (colinfo-default cg)) "no default on inherited gen col")))
+      ;; Single child col with both default and generated -> 42P16
       (assert-sqlstate
-       (lambda () (merge-inherited-columns db (list (make-colinfo :name "x" :type "INT")) (list p-arr)))
-       "42804" "int[] vs int")
-      (assert-sqlstate
-       (lambda () (merge-inherited-columns db (list (make-colinfo :name "x" :type "other_enum")) (list p-enum)))
-       "42804" "custom enum mismatch")
-      ;; Parent vs parent mismatch
-      (assert-sqlstate
-       (lambda () (merge-inherited-columns db nil (list p-int (make-asql-table
-                                                               :name "p_txt"
-                                                               :columns (vector (make-colinfo :name "x" :type "TEXT"))))))
-       "42804" "parent-parent conflict")
-      ;; Duplicate child column -> 42701
-      (assert-sqlstate
-       (lambda () (merge-inherited-columns db
-                                           (list (make-colinfo :name "dup" :type "INT")
-                                                 (make-colinfo :name "DUP" :type "INT"))
-                                           nil))
-       "42701" "duplicate child column"))
+       (lambda ()
+         (merge-inherited-columns
+          db
+          (list (make-colinfo :name "g" :type "INT"
+                              :default 1 :default-text "1"
+                              :generated-expr '(+ a 1) :generated-text "a + 1"))
+          nil))
+       "42P16" "col cannot have both default and generated"))
+
+    ;; 6. Duplicate child column -> 42701
+    (assert-sqlstate
+     (lambda () (merge-inherited-columns db
+                                         (list (make-colinfo :name "dup" :type "INT")
+                                               (make-colinfo :name "DUP" :type "INT"))
+                                         nil))
+     "42701" "duplicate child column")
 
     (format t "INHERITS_MERGE_COLS_OK~%")))
 '''
@@ -334,13 +491,19 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
          (exec-sql (db sql)
            (exec-statement-1 db (asql.sql:parse-sql sql) nil)))
   (let ((db (open-db ":memory:")))
+    (dolist (tbl '("p" "other_p" "c1" "c2" "gc" "solo_child" "other_child"
+                   "tx_p" "tx_c" "sp_p" "sp_c" "sp_gc"))
+      (exec-sql db (format nil "CREATE TABLE ~A (id INT)" tbl)))
+    (exec-sql db "CREATE TEMP TABLE tc (id INT)")
+    (exec-sql db "CREATE TEMP TABLE sp_tc (id INT)")
+    (exec-sql db "CREATE TEMP TABLE snap_tc (id INT)")
+
     ;; 1. cleanup-inherits-on-drop semantics
     (register-inherits db "c1" '("p"))
     (register-inherits db "c2" '("p" "other_p"))
     (register-inherits db "gc" '("c1"))
     (register-inherits db "tc" '("p") :temp t)
 
-    ;; Rejects dropping parent with children without CASCADE (atomic)
     (assert-sqlstate
      (lambda () (cleanup-inherits-on-drop db "p"))
      "2BP01" "drop parent without cascade rejected")
@@ -349,20 +512,20 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
     (assert-true (equal (find-inherits-parents db "tc" :temp t) '(("p" . nil)))
                  "tc intact after failed drop")
 
-    ;; Dropping leaf child removes its own entry without CASCADE
     (register-inherits db "solo_child" '("other_p"))
     (assert-true (null (cleanup-inherits-on-drop db "solo_child")) "leaf drop returns nil")
     (assert-true (null (find-inherits-parents db "solo_child")) "solo_child removed")
 
-    ;; Dropping parent with CASCADE removes all descendants & leaves unrelated intact
     (register-inherits db "other_child" '("other_p"))
     (setf (asql-db-schema-dirty db) nil)
     (let ((dropped (cleanup-inherits-on-drop db "p" :cascade t)))
       (assert-true (asql-db-schema-dirty db) "cascade drop marks schema dirty")
       (assert-true (= (length dropped) 4) "4 descendants returned")
-      (assert-true (member '("c1" . nil) dropped :test #'equal) "c1 returned")
+      (let ((i-gc (position '("gc" . nil) dropped :test #'equal))
+            (i-c1 (position '("c1" . nil) dropped :test #'equal)))
+        (assert-true (and i-gc i-c1 (< i-gc i-c1))
+                     "cascade drop returns gc before c1"))
       (assert-true (member '("c2" . nil) dropped :test #'equal) "c2 returned")
-      (assert-true (member '("gc" . nil) dropped :test #'equal) "gc returned")
       (assert-true (member '("tc" . t) dropped :test #'equal) "tc returned"))
     (assert-true (null (find-inherits-parents db "c1")) "c1 removed")
     (assert-true (null (find-inherits-parents db "c2")) "c2 removed")
@@ -402,10 +565,14 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
     (assert-true (equal (find-inherits-parents db "sp_c") '(("sp_p" . nil)))
                  "sp_c persists after commit")
 
-    ;; 4. 10-element snapshot & backwards compatibility (dotted pair, 2/4/6/8-element lists)
+    ;; 4. 10-element snapshot deep-copy isolation & backwards compatibility
     (register-inherits db "snap_tc" '("sp_p") :temp t)
     (let ((snap10 (%type-catalog-snapshot db)))
       (assert-true (= (length snap10) 10) "10-element snapshot when inherits non-empty")
+      ;; Mutate live catalog string directly and verify snapshot stays isolated
+      (let* ((im (gethash db *db-inherits*))
+             (ps (gethash "sp_c" im)))
+        (setf (char (car (first ps)) 0) #\Q))
       (%type-catalog-restore db (cons nil nil))
       (assert-true (null (find-inherits-parents db "sp_c")) "dotted pair clears inherits")
       (assert-true (null (find-inherits-parents db "snap_tc" :temp t)) "dotted pair clears temp inherits")
@@ -419,9 +586,16 @@ class TestW45S216InheritsCatalog(unittest.TestCase):
       (assert-true (null (find-inherits-parents db "sp_c")) "8-elem list safe")
       (%type-catalog-restore db snap10)
       (assert-true (equal (find-inherits-parents db "sp_c") '(("sp_p" . nil)))
-                   "10-elem snapshot restores perm inherits")
+                   "10-elem snapshot restores uncorrupted perm inherits")
       (assert-true (equal (find-inherits-parents db "snap_tc" :temp t) '(("sp_p" . nil)))
-                   "10-elem snapshot restores temp inherits"))
+                   "10-elem snapshot restores temp inherits")
+      ;; Mutate live catalog after restore and verify snap10 itself is still clean
+      (let* ((im (gethash db *db-inherits*))
+             (ps (gethash "sp_c" im)))
+        (setf (char (car (first ps)) 0) #\W))
+      (%type-catalog-restore db snap10)
+      (assert-true (equal (find-inherits-parents db "sp_c") '(("sp_p" . nil)))
+                   "restore deep-copies snapshot contents"))
 
     (format t "INHERITS_TX_COMPAT_OK~%")))
 '''

@@ -254,6 +254,26 @@ Returns (VALUES base-type array-p)."
       (maphash (lambda (k v) (setf (gethash k copy) v)) ht)
       copy)))
 
+(defun %copy-inherits-parents (parents)
+  "Deep-copy an inheritance parent-spec list, duplicating every cons and string."
+  (when parents
+    (mapcar (lambda (pspec)
+              (cons (if (stringp (car pspec))
+                        (copy-seq (car pspec))
+                        (car pspec))
+                    (not (null (cdr pspec)))))
+            parents)))
+
+(defun %copy-inherits-ht (ht)
+  "Deep-copy an inheritance catalog hash table (keys, parent-spec conses, and strings)."
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal :size (hash-table-count ht))))
+      (maphash (lambda (k v)
+                 (setf (gethash (if (stringp k) (copy-seq k) k) copy)
+                       (%copy-inherits-parents v)))
+               ht)
+      copy)))
+
 (defun %type-catalog-snapshot-locked (db)
   "Return a lightweight snapshot of DB's composite type, domain, partition,
 function, and table-inheritance catalogs, or NIL if all are empty. Caller holds
@@ -267,8 +287,8 @@ or an 8-element list otherwise for backwards compatibility."
         (ptp (%copy-type-ht (gethash db *db-temp-partitions*)))
         (fm (%copy-type-ht (gethash db *db-functions*)))
         (ftp (%copy-type-ht (gethash db *db-temp-functions*)))
-        (im (%copy-type-ht (gethash db *db-inherits*)))
-        (itp (%copy-type-ht (gethash db *db-temp-inherits*))))
+        (im (%copy-inherits-ht (gethash db *db-inherits*)))
+        (itp (%copy-inherits-ht (gethash db *db-temp-inherits*))))
     (cond
       ((or im itp)
        (list m tp dm dtp pm ptp fm ftp im itp))
@@ -322,10 +342,10 @@ with 2/4/6/8/10-element snapshots and legacy dotted pairs."
         (setf (gethash db *db-temp-functions*) (%copy-type-ht ftp))
         (remhash db *db-temp-functions*))
     (if im
-        (setf (gethash db *db-inherits*) (%copy-type-ht im))
+        (setf (gethash db *db-inherits*) (%copy-inherits-ht im))
         (remhash db *db-inherits*))
     (if itp
-        (setf (gethash db *db-temp-inherits*) (%copy-type-ht itp))
+        (setf (gethash db *db-temp-inherits*) (%copy-inherits-ht itp))
         (remhash db *db-temp-inherits*))))
 
 (defun %type-catalog-restore (db snap)
@@ -2551,7 +2571,8 @@ Signals 42883 when missing unless IF-EXISTS is true."
   "Resolve REL-NAME to (VALUES local-lc temp-p skind raw-schema) for the table
 inheritance catalog. Caller holds *DB-TYPE-CATALOG-LOCK*. When TEMP-P-SUPPLIED-P
 is true, honors TEMP for unqualified names; otherwise follows PostgreSQL search
-order (pg_temp shadows public when a temp table or temp inheritance entry exists)."
+order (pg_temp shadows public when a temp table, temp view, or temp inheritance
+entry exists)."
   (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name rel-name)
     (case skind
       (:temp (values local-lc t skind raw-schema))
@@ -2562,8 +2583,10 @@ order (pg_temp shadows public when a temp table or temp inheritance entry exists
        (if temp-p-supplied-p
            (values local-lc (not (null temp)) skind raw-schema)
            (let ((tht (asql-db-temp-tables db))
+                 (tvht (asql-db-temp-views db))
                  (tiht (gethash db *db-temp-inherits*)))
              (if (or (and tht (gethash local-lc tht))
+                     (and tvht (gethash local-lc tvht))
                      (and tiht (gethash local-lc tiht)))
                  (values local-lc t skind raw-schema)
                  (values local-lc nil skind raw-schema))))))))
@@ -2589,44 +2612,51 @@ ancestor of (START-LC . START-TEMP-P). Cycle-safe. Caller holds
                                               (car pspec) (cdr pspec) seen)
           (return-from %pg-inherits-ancestor-p-locked t))))))
 
-(defun %pg-collect-inherits-descendants-locked (db rel-lc rel-temp-p &optional visited)
+(defun %pg-collect-inherits-descendants-locked (db rel-lc rel-temp-p)
   "Collect all descendant relation specs (CHILD-LC . CHILD-TEMP-P) below
-(REL-LC . REL-TEMP-P) in post-order (deepest descendants first, excluding the
-root itself). Cycle-safe and handles cross-persistence (temp inheriting from
-permanent). Caller holds *DB-TYPE-CATALOG-LOCK*."
-  (let* ((tp (not (null rel-temp-p)))
-         (root-key (cons rel-lc tp))
-         (seen (or visited (make-hash-table :test 'equal)))
-         (direct-children nil)
-         (acc nil))
-    (when (gethash root-key seen)
-      (return-from %pg-collect-inherits-descendants-locked nil))
-    (setf (gethash root-key seen) t)
-    (flet ((scan-cat (cat ctp)
-             (when cat
-               (maphash (lambda (child-lc parents)
-                          (when (some (lambda (pspec)
-                                        (and (string= (car pspec) rel-lc)
-                                             (eq (not (null (cdr pspec))) tp)))
-                                      parents)
-                            (push (cons child-lc ctp) direct-children)))
-                        cat))))
-      (scan-cat (gethash db *db-inherits*) nil)
-      (scan-cat (gethash db *db-temp-inherits*) t))
-    (dolist (ckey direct-children)
-      (unless (gethash ckey seen)
-        (setq acc (nconc (%pg-collect-inherits-descendants-locked db (car ckey) (cdr ckey) seen)
-                         (list ckey)
-                         acc))))
-    acc))
+(REL-LC . REL-TEMP-P) in strict topological post-order (every descendant strictly
+precedes all of its ancestors; root excluded). Cycle-safe and handles
+cross-persistence (temp inheriting from permanent). Caller holds
+*DB-TYPE-CATALOG-LOCK*. Returned specs use freshly copied name strings."
+  (let ((seen (make-hash-table :test 'equal))
+        (result nil)
+        (root-key (cons (copy-seq rel-lc) (not (null rel-temp-p)))))
+    (labels ((direct-children-of (plc ptp)
+               (let ((children nil))
+                 (flet ((scan-cat (cat ctp)
+                          (when cat
+                            (maphash (lambda (child-lc parents)
+                                       (when (some (lambda (pspec)
+                                                     (and (string= (car pspec) plc)
+                                                          (eq (not (null (cdr pspec))) ptp)))
+                                                   parents)
+                                         (push (cons (copy-seq child-lc) ctp) children)))
+                                     cat))))
+                   (scan-cat (gethash db *db-inherits*) nil)
+                   (scan-cat (gethash db *db-temp-inherits*) t))
+                 children))
+             (dfs (lc tp)
+               (let ((key (cons lc tp)))
+                 (unless (gethash key seen)
+                   (setf (gethash key seen) t)
+                   (dolist (ckey (direct-children-of lc tp))
+                     (dfs (car ckey) (cdr ckey)))
+                   (unless (equal key root-key)
+                     (push key result))))))
+      (dfs (car root-key) (cdr root-key)))
+    (nreverse result)))
 
 (defun register-inherits (db child-name parent-names &key (temp nil temp-p-supplied-p))
   "Register inheritance edges for CHILD-NAME inheriting from PARENT-NAMES in DB.
-Validates schema scoping (42501/3F000/42601), duplicate parents (42710),
-non-table view parents (42809), cross-persistence (permanent cannot inherit from
-temp -> 42P16), and self-inheritance/cycles (42P17). Stores an immutable copy of
-the parent-spec list (PARENT-LC . PARENT-TEMP-P) and marks schema dirty for
-permanent entries. Returns the stored parent-spec list."
+All validation completes before any catalog mutation (atomic):
+- schema scoping (42501/3F000/42601)
+- missing parent relation (42P01)
+- non-table parent (views, partitioned tables -> 42809)
+- cross-persistence (permanent cannot inherit from temp -> 42P16)
+- duplicate parent (42710)
+- self-inheritance / multi-hop cycles (42P17)
+Stores a deep-copied parent-spec list (PARENT-LC . PARENT-TEMP-P), marks schema
+dirty for permanent entries, and returns a fresh deep copy."
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "table inheritance is only supported in PostgreSQL dialect"))
@@ -2644,7 +2674,7 @@ permanent entries. Returns the stored parent-spec list."
       (cond
         ((eq cskind :pg-catalog)
          (error 'sql-runtime-error :code "42501"
-                :message (format nil "permission denied for schema \"pg_catalog\"")))
+                :message "permission denied for schema \"pg_catalog\""))
         ((eq cskind :unknown)
          (error 'sql-runtime-error :code "3F000"
                 :message (format nil "schema \"~A\" does not exist" craw-schema)))
@@ -2676,20 +2706,29 @@ permanent entries. Returns the stored parent-spec list."
               ((zerop (length plc))
                (error 'sql-runtime-error :code "42601"
                       :message "parent table name must be non-empty")))
-            ;; Reject inheriting from a view when no table of that name exists.
+            ;; Parent relation must exist and be a regular (non-partitioned) table.
             (let* ((ptbl-ht (if ptemp-p tht mht))
                    (pview-ht (if ptemp-p tvht mvht))
                    (ptbl (and ptbl-ht (gethash plc ptbl-ht)))
-                   (pview (and pview-ht (gethash plc pview-ht))))
-              (when (and (null ptbl) pview)
-                (error 'sql-runtime-error :code "42809"
-                       :message (format nil "\"~A\" is not a table" plc))))
+                   (pview (and pview-ht (gethash plc pview-ht)))
+                   (part-ht (gethash db (if ptemp-p *db-temp-partitions* *db-partitions*)))
+                   (pdef (and part-ht (gethash plc part-ht))))
+              (cond
+                ((and (null ptbl) pview)
+                 (error 'sql-runtime-error :code "42809"
+                        :message (format nil "\"~A\" is not a table" plc)))
+                ((null ptbl)
+                 (error 'sql-runtime-error :code "42P01"
+                        :message (format nil "relation \"~A\" does not exist" plc)))
+                (pdef
+                 (error 'sql-runtime-error :code "42809"
+                        :message (format nil "cannot inherit from partitioned table \"~A\"" plc)))))
             ;; Permanent relations may not inherit from temporary relations.
             (when (and (not child-temp-p) ptemp-p)
               (error 'sql-runtime-error :code "42P16"
                      :message (format nil "permanent relation \"~A\" cannot inherit from temporary relation \"~A\""
                                       child-lc plc)))
-            (let ((pspec (cons plc ptemp-p)))
+            (let ((pspec (cons (copy-seq plc) (not (null ptemp-p)))))
               (when (member pspec parent-specs :test #'equal)
                 (error 'sql-runtime-error :code "42710"
                        :message (format nil "relation \"~A\" appears more than once in inheritance list"
@@ -2703,19 +2742,19 @@ permanent entries. Returns the stored parent-spec list."
                        :message (format nil "circular inheritance involving \"~A\" and \"~A\""
                                         child-lc plc)))
               (push pspec parent-specs))))
-        (let* ((immutable (nreverse parent-specs))
+        (let* ((immutable (%copy-inherits-parents (nreverse parent-specs)))
                (catalog (if child-temp-p *db-temp-inherits* *db-inherits*))
                (target-ht (or (gethash db catalog)
                               (setf (gethash db catalog)
                                     (make-hash-table :test 'equal)))))
           ;; Copy-on-write replacement keeps tx snapshots isolated.
-          (setf (gethash child-lc target-ht) immutable)
+          (setf (gethash (copy-seq child-lc) target-ht) immutable)
           (unless child-temp-p
             (db-mark-schema-dirty db))
-          (copy-list immutable))))))
+          (%copy-inherits-parents immutable))))))
 
 (defun find-inherits-parents (db rel-name &key (temp nil temp-p-supplied-p))
-  "Return an immutable copy of the parent-spec list ((PARENT-LC . PARENT-TEMP-P) ...)
+  "Return a deep-copied parent-spec list ((PARENT-LC . PARENT-TEMP-P) ...)
 for REL-NAME in DB, or NIL if none or non-PG dialect."
   (unless (postgres-dialect-p)
     (return-from find-inherits-parents nil))
@@ -2727,13 +2766,12 @@ for REL-NAME in DB, or NIL if none or non-PG dialect."
       (when (and rel-lc (not (member skind '(:unknown :pg-catalog))))
         (let ((cat (gethash db (if rel-temp-p *db-temp-inherits* *db-inherits*))))
           (when cat
-            (let ((parents (gethash rel-lc cat)))
-              (when parents
-                (mapcar (lambda (p) (cons (car p) (cdr p))) parents)))))))))
+            (%copy-inherits-parents (gethash rel-lc cat))))))))
 
 (defun collect-inherits-descendants (db rel-name &key (temp nil temp-p-supplied-p))
   "Return all descendant relation specs (CHILD-LC . CHILD-TEMP-P) for REL-NAME
-in DB via cycle-safe DFS (post-order, excluding root), or NIL if none or non-PG dialect."
+in DB via cycle-safe topological post-order DFS (every descendant precedes all
+ancestors; root excluded), or NIL if none or non-PG dialect."
   (unless (postgres-dialect-p)
     (return-from collect-inherits-descendants nil))
   (unless (and (stringp rel-name) (> (length (pg-trim-ws rel-name)) 0))
@@ -2757,43 +2795,74 @@ in DB via cycle-safe DFS (post-order, excluding root), or NIL if none or non-PG 
                 (write-char ch out)
                 (setq in-ws nil))))))))
 
-(defun %pg-inherits-type-family-name (base)
-  "Map an uppercase PG base type name BASE to its inheritance compatibility family
-keyword (or uppercase string for custom/unknown types), or NIL if empty."
+(defun %pg-split-type-typmod (s)
+  "Split S (trimmed, uppercased) into (VALUES base-no-typmod typmod-or-nil).
+Handles trailing `VARCHAR(10)' and infix `TIMESTAMP(3) WITH TIME ZONE'."
+  (let* ((lp (position #\( s))
+         (rp (and lp (position #\) s :start lp))))
+    (if (and lp rp (> rp lp))
+        (let* ((prefix (pg-trim-ws (subseq s 0 lp)))
+               (inner-raw (subseq s (1+ lp) rp))
+               (suffix (pg-trim-ws (subseq s (1+ rp))))
+               (base (%pg-inherits-collapse-ws
+                      (if (> (length suffix) 0)
+                          (concatenate 'string prefix " " suffix)
+                          prefix)))
+               (typmod (with-output-to-string (out)
+                         (let ((in-ws nil)
+                               (seen-char nil)
+                               (after-comma nil))
+                           (dotimes (i (length inner-raw))
+                             (let ((ch (char inner-raw i)))
+                               (cond
+                                 ((sql-ws-p ch)
+                                  (when (and seen-char (not after-comma))
+                                    (setq in-ws t)))
+                                 ((char= ch #\,)
+                                  (write-char #\, out)
+                                  (setq in-ws nil seen-char t after-comma t))
+                                 (t
+                                  (when in-ws (write-char #\Space out))
+                                  (write-char ch out)
+                                  (setq in-ws nil seen-char t after-comma nil)))))))))
+          (values base (if (> (length typmod) 0) typmod nil)))
+        (values (%pg-inherits-collapse-ws s) nil))))
+
+(defun %pg-inherits-canonical-base (base)
+  "Map an uppercase PG base type name BASE to its canonical PG 17.12 type keyword
+(or uppercase string for custom/unknown types), or NIL if empty."
   (cond
     ((zerop (length base)) nil)
-    ((member base '("INT" "INTEGER" "INT2" "INT4" "INT8"
-                    "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
-             :test #'string=)
-     :int)
+    ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=) :int4)
+    ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=) :int2)
+    ((member base '("INT8" "BIGINT" "BIGSERIAL") :test #'string=) :int8)
     ((member base '("NUMERIC" "DECIMAL") :test #'string=) :numeric)
-    ((member base '("REAL" "FLOAT4" "DOUBLE PRECISION" "FLOAT8" "FLOAT")
-             :test #'string=)
-     :float)
-    ((member base '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER" "BPCHAR" "NAME")
-             :test #'string=)
-     :text)
+    ((member base '("REAL" "FLOAT4") :test #'string=) :float4)
+    ((member base '("DOUBLE PRECISION" "FLOAT8" "FLOAT") :test #'string=) :float8)
+    ((string= base "TEXT") :text)
+    ((member base '("VARCHAR" "CHARACTER VARYING") :test #'string=) :varchar)
+    ((member base '("CHAR" "CHARACTER" "BPCHAR") :test #'string=) :bpchar)
+    ((string= base "NAME") :name)
     ((member base '("BOOL" "BOOLEAN") :test #'string=) :bool)
     ((string= base "INET") :inet)
     ((string= base "CIDR") :cidr)
-    ((member base '("MACADDR" "MACADDR8") :test #'string=) :macaddr)
+    ((string= base "MACADDR") :macaddr)
+    ((string= base "MACADDR8") :macaddr8)
     ((string= base "UUID") :uuid)
     ((string= base "BYTEA") :bytea)
     ((string= base "JSONB") :jsonb)
     ((string= base "JSON") :json)
     ((string= base "DATE") :date)
-    ((member base '("TIMESTAMP" "TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE"
-                    "TIMESTAMP WITHOUT TIME ZONE")
-             :test #'string=)
-     :timestamp)
-    ((member base '("TIME" "TIMETZ" "TIME WITH TIME ZONE" "TIME WITHOUT TIME ZONE")
-             :test #'string=)
-     :time)
+    ((member base '("TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE") :test #'string=) :timestamp)
+    ((member base '("TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE") :test #'string=) :timestamptz)
+    ((member base '("TIME" "TIME WITHOUT TIME ZONE") :test #'string=) :time)
+    ((member base '("TIMETZ" "TIME WITH TIME ZONE") :test #'string=) :timetz)
     ((string= base "INTERVAL") :interval)
     (t base)))
 
-(defun %pg-inherits-type-family (ci)
-  "Return canonical declared type family for COLINFO CI, or NIL if untyped."
+(defun %pg-inherits-type-key (ci)
+  "Return strict canonical PG 17.12 type key (base . typmod) or (:array base . typmod)
+for COLINFO CI, or NIL if untyped."
   (when (and ci (stringp (colinfo-type ci)))
     (let ((trimmed (pg-trim-ws (colinfo-type ci))))
       (when (> (length trimmed) 0)
@@ -2803,18 +2872,45 @@ keyword (or uppercase string for custom/unknown types), or NIL if empty."
                    (schema (and dot (string-downcase (pg-trim-ws (subseq elem 0 dot)))))
                    (unqual (if (and dot (string= schema "pg_catalog"))
                                (pg-trim-ws (subseq elem (1+ dot)))
-                               elem))
-                   (collapsed (%pg-inherits-collapse-ws (%pg-base-type-name unqual)))
-                   (fam (%pg-inherits-type-family-name collapsed)))
-              (cond
-                ((null fam) nil)
-                (arr-p (cons :array fam))
-                (t fam)))))))))
+                               elem)))
+              (multiple-value-bind (base typmod)
+                  (%pg-split-type-typmod (string-upcase (pg-trim-ws unqual)))
+                (let* ((canon (%pg-inherits-canonical-base base))
+                       (eff-typmod (if (and (eq canon :bpchar) (null typmod))
+                                       "1"
+                                       typmod)))
+                  (cond
+                    ((null canon) nil)
+                    (arr-p (list* :array canon eff-typmod))
+                    (t (cons canon eff-typmod))))))))))))
 
 (defun %pg-colinfo-has-default-p (ci)
   (or (not (null (colinfo-default ci)))
       (and (stringp (colinfo-default-text ci))
            (> (length (pg-trim-ws (colinfo-default-text ci))) 0))))
+
+(defun %pg-colinfo-generated-p (ci)
+  (or (not (null (colinfo-generated-expr ci)))
+      (and (stringp (colinfo-generated-text ci))
+           (> (length (pg-trim-ws (colinfo-generated-text ci))) 0))))
+
+(defun %pg-colinfo-defaults-equal-p (a b)
+  (let ((ta (and (stringp (colinfo-default-text a)) (pg-trim-ws (colinfo-default-text a))))
+        (tb (and (stringp (colinfo-default-text b)) (pg-trim-ws (colinfo-default-text b)))))
+    (if (and ta (> (length ta) 0) tb (> (length tb) 0))
+        (string= ta tb)
+        (equal (colinfo-default a) (colinfo-default b)))))
+
+(defun %pg-colinfo-gen-equal-p (a b)
+  (and (eq (not (null (colinfo-generated-stored-p a)))
+           (not (null (colinfo-generated-stored-p b))))
+       (let ((ta (and (stringp (colinfo-generated-text a))
+                      (pg-trim-ws (colinfo-generated-text a))))
+             (tb (and (stringp (colinfo-generated-text b))
+                      (pg-trim-ws (colinfo-generated-text b)))))
+         (if (and ta (> (length ta) 0) tb (> (length tb) 0))
+             (string= ta tb)
+             (equal (colinfo-generated-expr a) (colinfo-generated-expr b))))))
 
 (defun %pg-merge-checks (existing-checks new-checks)
   "Return a new list combining EXISTING-CHECKS and NEW-CHECKS without EQUAL duplicates."
@@ -2824,17 +2920,23 @@ keyword (or uppercase string for custom/unknown types), or NIL if empty."
         (setq acc (nconc acc (list chk)))))))
 
 (defun %pg-check-inherits-col-compat (existing incoming)
-  (let ((ef (%pg-inherits-type-family existing))
-        (inf (%pg-inherits-type-family incoming)))
-    (when (and ef inf (not (equal ef inf)))
+  (let ((ek (%pg-inherits-type-key existing))
+        (ik (%pg-inherits-type-key incoming)))
+    (when (and ek ik (not (equal ek ik)))
       (error 'sql-runtime-error :code "42804"
              :message (format nil "column \"~A\" has a type conflict (~A versus ~A)"
                               (colinfo-name existing)
                               (or (colinfo-type existing) "")
-                              (or (colinfo-type incoming) ""))))))
+                              (or (colinfo-type incoming) "")))))
+  (let ((ec (string-upcase (or (colinfo-collation existing) "BINARY")))
+        (ic (string-upcase (or (colinfo-collation incoming) "BINARY"))))
+    (unless (string= ec ic)
+      (error 'sql-runtime-error :code "42P21"
+             :message (format nil "column \"~A\" has a collation conflict (~A versus ~A)"
+                              (colinfo-name existing) ec ic)))))
 
 (defun %pg-copy-inherited-colinfo (pc)
-  "Copy parent COLINFO for inheritance without inheriting PK/UNIQUE/FK constraints."
+  "Copy parent COLINFO for inheritance without inheriting PK/UNIQUE/FK/identity constraints."
   (let ((c (copy-colinfo pc)))
     (setf (colinfo-primary-key c) nil
           (colinfo-pk-ordinal c) 0
@@ -2843,23 +2945,33 @@ keyword (or uppercase string for custom/unknown types), or NIL if empty."
           (colinfo-unique c) nil
           (colinfo-fks c) nil
           (colinfo-checks c) (copy-list (colinfo-checks pc)))
+    (when (%pg-colinfo-generated-p c)
+      (setf (colinfo-default c) nil
+            (colinfo-default-text c) nil))
     c))
 
 (defun %pg-copy-own-colinfo (cc)
   (let ((c (copy-colinfo cc)))
     (setf (colinfo-checks c) (copy-list (colinfo-checks cc))
           (colinfo-fks c) (copy-list (colinfo-fks cc)))
+    (when (and (%pg-colinfo-generated-p c) (%pg-colinfo-has-default-p c))
+      (error 'sql-runtime-error :code "42P16"
+             :message (format nil "column \"~A\" cannot have both a DEFAULT and a GENERATED expression"
+                              (colinfo-name c))))
     c))
 
 (defun merge-inherited-columns (db child-cols parent-tbls)
   "Merge parent columns (from PARENT-TBLS) with CHILD-COLS (list or vector of
 COLINFO) following PostgreSQL 17.12 inheritance rules:
+- Rejects NIL parent entries (42P01) and non-table parent entries (42809).
 - Parent columns appear before child's own new columns.
 - Matching column names (case-insensitive) across parents or parent+child are
-  merged: declared type families are checked for compatibility (42804), NOT NULL
-  is OR'd, column CHECKs are merged without duplicates, and parent DEFAULT is
-  preserved when the child specifies none (child DEFAULT overrides parent).
-- Parent PK/UNIQUE/FK constraints are not inherited; child declarations apply.
+  merged: canonical types and typmods must match (42804), collations must match
+  (42P21), NOT NULL is OR'd, and column CHECKs are merged without duplicates.
+- Conflicting inherited DEFAULTs or generation expressions raise 42P16 unless
+  explicitly overridden by the child column.
+- Generated columns and DEFAULTs cannot be combined on the same column (42P16).
+- Parent PK/UNIQUE/FK/identity metadata are not inherited; child declarations apply.
 Returns (VALUES merged-colinfo-list inherited-check-exprs)."
   (declare (ignore db))
   (unless (postgres-dialect-p)
@@ -2867,6 +2979,8 @@ Returns (VALUES merged-colinfo-list inherited-check-exprs)."
            :message "table inheritance is only supported in PostgreSQL dialect"))
   (let ((col-map (make-hash-table :test 'equal))
         (seen-child (make-hash-table :test 'equal))
+        (default-conflicts (make-hash-table :test 'equal))
+        (gen-conflicts (make-hash-table :test 'equal))
         (order nil)
         (inherited-checks nil)
         (child-list (if (vectorp child-cols)
@@ -2877,42 +2991,66 @@ Returns (VALUES merged-colinfo-list inherited-check-exprs)."
                          parent-tbls)))
     ;; 1. Walk parent tables in declared INHERITS order.
     (dolist (ptbl parent-list)
-      (when ptbl
-        (setq inherited-checks
-              (%pg-merge-checks inherited-checks (asql-table-checks ptbl)))
-        (let ((pcols (asql-table-columns ptbl)))
-          (dotimes (i (length pcols))
-            (let* ((pc (aref pcols i))
-                   (ckey (string-downcase (colinfo-name pc)))
-                   (existing (gethash ckey col-map)))
-              (if (null existing)
-                  (progn
-                    (setf (gethash ckey col-map) (%pg-copy-inherited-colinfo pc))
-                    (push ckey order))
-                  (progn
-                    (%pg-check-inherits-col-compat existing pc)
-                    (setf (colinfo-not-null existing)
-                          (or (colinfo-not-null existing) (colinfo-not-null pc))
-                          (colinfo-not-null-declared existing)
-                          (or (colinfo-not-null-declared existing)
-                              (colinfo-not-null-declared pc))
-                          (colinfo-checks existing)
-                          (%pg-merge-checks (colinfo-checks existing)
-                                            (colinfo-checks pc)))
-                    (when (and (not (%pg-colinfo-has-default-p existing))
-                               (%pg-colinfo-has-default-p pc))
-                      (setf (colinfo-default existing) (colinfo-default pc)
-                            (colinfo-default-text existing) (colinfo-default-text pc)))
-                    (when (and (not (colinfo-type-given existing))
-                               (colinfo-type-given pc))
-                      (setf (colinfo-type existing) (colinfo-type pc)
-                            (colinfo-type-given existing) t))
-                    (when (and (null (colinfo-generated-expr existing))
-                               (colinfo-generated-expr pc))
-                      (setf (colinfo-generated-expr existing) (colinfo-generated-expr pc)
-                            (colinfo-generated-text existing) (colinfo-generated-text pc)
-                            (colinfo-generated-stored-p existing)
-                            (colinfo-generated-stored-p pc))))))))))
+      (when (null ptbl)
+        (error 'sql-runtime-error :code "42P01"
+               :message "inherited parent relation does not exist"))
+      (unless (asql-table-p ptbl)
+        (error 'sql-runtime-error :code "42809"
+               :message "inherited parent is not a table"))
+      (setq inherited-checks
+            (%pg-merge-checks inherited-checks (asql-table-checks ptbl)))
+      (let ((pcols (asql-table-columns ptbl)))
+        (dotimes (i (length pcols))
+          (let* ((pc (aref pcols i))
+                 (ckey (string-downcase (colinfo-name pc)))
+                 (existing (gethash ckey col-map)))
+            (if (null existing)
+                (progn
+                  (when (and (%pg-colinfo-generated-p pc)
+                             (%pg-colinfo-has-default-p pc))
+                    (error 'sql-runtime-error :code "42P16"
+                           :message (format nil "column \"~A\" cannot have both a DEFAULT and a GENERATED expression"
+                                            (colinfo-name pc))))
+                  (setf (gethash ckey col-map) (%pg-copy-inherited-colinfo pc))
+                  (push ckey order))
+                (let ((ex-gen-p (%pg-colinfo-generated-p existing))
+                      (pc-gen-p (%pg-colinfo-generated-p pc))
+                      (ex-def-p (%pg-colinfo-has-default-p existing))
+                      (pc-def-p (%pg-colinfo-has-default-p pc)))
+                  (%pg-check-inherits-col-compat existing pc)
+                  (setf (colinfo-not-null existing)
+                        (or (colinfo-not-null existing) (colinfo-not-null pc))
+                        (colinfo-not-null-declared existing)
+                        (or (colinfo-not-null-declared existing)
+                            (colinfo-not-null-declared pc))
+                        (colinfo-checks existing)
+                        (%pg-merge-checks (colinfo-checks existing)
+                                          (colinfo-checks pc)))
+                  (when (and (not (colinfo-type-given existing))
+                             (colinfo-type-given pc))
+                    (setf (colinfo-type existing) (colinfo-type pc)
+                          (colinfo-type-given existing) t))
+                  (cond
+                    ((and ex-gen-p pc-gen-p)
+                     (unless (%pg-colinfo-gen-equal-p existing pc)
+                       (setf (gethash ckey gen-conflicts) t)))
+                    ((or (and ex-gen-p pc-def-p)
+                         (and pc-gen-p ex-def-p))
+                     (error 'sql-runtime-error :code "42P16"
+                            :message (format nil "column \"~A\" mixes generated and default inheritance"
+                                             (colinfo-name existing))))
+                    (pc-gen-p
+                     (setf (colinfo-generated-expr existing) (colinfo-generated-expr pc)
+                           (colinfo-generated-text existing) (colinfo-generated-text pc)
+                           (colinfo-generated-stored-p existing) (colinfo-generated-stored-p pc)
+                           (colinfo-default existing) nil
+                           (colinfo-default-text existing) nil))
+                    ((and ex-def-p pc-def-p)
+                     (unless (%pg-colinfo-defaults-equal-p existing pc)
+                       (setf (gethash ckey default-conflicts) t)))
+                    ((and (not ex-def-p) pc-def-p (not ex-gen-p))
+                     (setf (colinfo-default existing) (colinfo-default pc)
+                           (colinfo-default-text existing) (colinfo-default-text pc))))))))))
     ;; 2. Walk child's own columns, merging with inherited columns or appending.
     (dolist (cc child-list)
       (let ((ckey (string-downcase (colinfo-name cc))))
@@ -2925,7 +3063,13 @@ Returns (VALUES merged-colinfo-list inherited-check-exprs)."
               (progn
                 (setf (gethash ckey col-map) (%pg-copy-own-colinfo cc))
                 (push ckey order))
-              (progn
+              (let ((ex-gen-p (%pg-colinfo-generated-p existing))
+                    (cc-gen-p (%pg-colinfo-generated-p cc))
+                    (cc-def-p (%pg-colinfo-has-default-p cc)))
+                (when (and cc-gen-p cc-def-p)
+                  (error 'sql-runtime-error :code "42P16"
+                         :message (format nil "column \"~A\" cannot have both a DEFAULT and a GENERATED expression"
+                                          (colinfo-name cc))))
                 (%pg-check-inherits-col-compat existing cc)
                 (setf (colinfo-not-null existing)
                       (or (colinfo-not-null existing) (colinfo-not-null cc))
@@ -2941,19 +3085,45 @@ Returns (VALUES merged-colinfo-list inherited-check-exprs)."
                       (colinfo-autoincrement existing) (colinfo-autoincrement cc)
                       (colinfo-unique existing) (colinfo-unique cc)
                       (colinfo-fks existing) (copy-list (colinfo-fks cc)))
-                (when (%pg-colinfo-has-default-p cc)
-                  (setf (colinfo-default existing) (colinfo-default cc)
-                        (colinfo-default-text existing) (colinfo-default-text cc)))
                 (when (colinfo-type-given cc)
                   (setf (colinfo-type existing) (colinfo-type cc)
                         (colinfo-type-given existing) t))
-                (when (colinfo-generated-expr cc)
-                  (setf (colinfo-generated-expr existing) (colinfo-generated-expr cc)
-                        (colinfo-generated-text existing) (colinfo-generated-text cc)
-                        (colinfo-generated-stored-p existing)
-                        (colinfo-generated-stored-p cc))))))))
-    (values (mapcar (lambda (ckey) (gethash ckey col-map)) (nreverse order))
-            inherited-checks)))
+                (cond
+                  (cc-gen-p
+                   (setf (colinfo-generated-expr existing) (colinfo-generated-expr cc)
+                         (colinfo-generated-text existing) (colinfo-generated-text cc)
+                         (colinfo-generated-stored-p existing) (colinfo-generated-stored-p cc)
+                         (colinfo-default existing) nil
+                         (colinfo-default-text existing) nil)
+                   (remhash ckey default-conflicts)
+                   (remhash ckey gen-conflicts))
+                  (cc-def-p
+                   (when ex-gen-p
+                     (error 'sql-runtime-error :code "42P16"
+                            :message (format nil "column \"~A\" inherits from generated column but specifies default"
+                                             (colinfo-name existing))))
+                   (setf (colinfo-default existing) (colinfo-default cc)
+                         (colinfo-default-text existing) (colinfo-default-text cc))
+                   (remhash ckey default-conflicts))))))))
+    ;; 3. Enforce unresolved parent conflicts and final invariants.
+    (let ((merged (mapcar (lambda (ckey)
+                            (let ((col (gethash ckey col-map)))
+                              (when (gethash ckey default-conflicts)
+                                (error 'sql-runtime-error :code "42P16"
+                                       :message (format nil "column \"~A\" inherits conflicting default values"
+                                                        (colinfo-name col))))
+                              (when (gethash ckey gen-conflicts)
+                                (error 'sql-runtime-error :code "42P16"
+                                       :message (format nil "column \"~A\" inherits conflicting generation expressions"
+                                                        (colinfo-name col))))
+                              (when (and (%pg-colinfo-generated-p col)
+                                         (%pg-colinfo-has-default-p col))
+                                (error 'sql-runtime-error :code "42P16"
+                                       :message (format nil "column \"~A\" cannot have both a DEFAULT and a GENERATED expression"
+                                                        (colinfo-name col))))
+                              col))
+                          (nreverse order))))
+      (values merged inherited-checks))))
 
 (defun cleanup-inherits-on-drop (db rel-name &key (temp nil temp-p-supplied-p) cascade)
   "Clean up table inheritance catalog entries when REL-NAME is dropped in DB.
