@@ -1756,6 +1756,17 @@ SQLSTATE 23514 if no partition matches."
 ;;;; PostgreSQL Transactional Partition DDL Execution Helpers (Wave 38 S182)
 ;;;; ---------------------------------------------------------------------------
 
+(defvar *pg-partition-create-lock*
+  #+sbcl (sb-thread:make-mutex :name "asql-pg-partition-create-lock")
+  #-sbcl nil
+  "Serializes EXEC-PG-CREATE-PARTITIONED-TABLE's pre-check, CREATE TABLE,
+registration, and rollback. Always acquired outside *DB-TYPE-CATALOG-LOCK*
+to preserve a strict lock order.")
+
+(defmacro with-pg-partition-create-lock (&body body)
+  #+sbcl `(sb-thread:with-mutex (*pg-partition-create-lock*) ,@body)
+  #-sbcl `(progn ,@body))
+
 (defun %pg-assert-partitioned-parent-locked (db parent)
   "Verify PARENT exists (42P01) and is a partitioned table (42809).
 Caller must hold *DB-TYPE-CATALOG-LOCK*.
@@ -1833,35 +1844,35 @@ by this call is removed (never a concurrent creator's table). Respects IF NOT EX
              (cat-key (if is-temp local-lc (db-catalog-key db local-lc)))
              (lookup-name (if is-temp
                               (concatenate 'string "pg_temp." local-lc)
-                              (concatenate 'string "public." local-lc)))
-             (pre-tbl (with-type-catalog-lock
-                        (and cat-ht (gethash cat-key cat-ht)))))
-        (when (and pre-tbl if-not-exists)
-          (return-from exec-pg-create-partitioned-table
-            (values (make-exec-result :command-p t :tag "CREATE TABLE")
-                    (find-partition-def db lookup-name))))
-        ;; Note: exec-create-table may invoke find-composite-type/find-domain
-        ;; which acquire *db-type-catalog-lock*, so run it outside the lock.
-        ;; Track the exact created table object via EQ check under lock on rollback
-        ;; so we never delete another concurrent creator's table.
-        (let ((res (exec-create-table db stmt))
-              (created-tbl nil)
-              (ok nil))
-          (setq created-tbl
-                (with-type-catalog-lock
-                  (let ((post-tbl (and cat-ht (gethash cat-key cat-ht))))
-                    (when (and (null pre-tbl) post-tbl)
-                      post-tbl))))
-          (unwind-protect
-               (let ((pdef (register-partitioned-table db lookup-name strategy key-cols
-                                                       :temp is-temp)))
-                 (setq ok t)
-                 (values res pdef))
-            (when (and (not ok) created-tbl)
-              (with-type-catalog-lock
-                (let ((ht (if is-temp (asql-db-temp-tables db) (asql-db-tables db))))
-                  (when (and ht (eq (gethash cat-key ht) created-tbl))
-                    (remhash cat-key ht)))))))))))
+                              (concatenate 'string "public." local-lc))))
+        ;; Serialize pre-tbl -> exec-create-table -> register -> rollback outside
+        ;; *db-type-catalog-lock* so exec-create-table can acquire the catalog lock
+        ;; freely while preventing a concurrent creator from racing post-tbl.
+        (with-pg-partition-create-lock
+          (let ((pre-tbl (with-type-catalog-lock
+                           (and cat-ht (gethash cat-key cat-ht)))))
+            (when (and pre-tbl if-not-exists)
+              (return-from exec-pg-create-partitioned-table
+                (values (make-exec-result :command-p t :tag "CREATE TABLE")
+                        (find-partition-def db lookup-name))))
+            (let ((res (exec-create-table db stmt))
+                  (created-tbl nil)
+                  (ok nil))
+              (setq created-tbl
+                    (with-type-catalog-lock
+                      (let ((post-tbl (and cat-ht (gethash cat-key cat-ht))))
+                        (when (and (null pre-tbl) post-tbl)
+                          post-tbl))))
+              (unwind-protect
+                   (let ((pdef (register-partitioned-table db lookup-name strategy key-cols
+                                                           :temp is-temp)))
+                     (setq ok t)
+                     (values res pdef))
+                (when (and (not ok) created-tbl)
+                  (with-type-catalog-lock
+                    (let ((ht (if is-temp (asql-db-temp-tables db) (asql-db-tables db))))
+                      (when (and ht (eq (gethash cat-key ht) created-tbl))
+                        (remhash cat-key ht)))))))))))))
 
 (defun exec-pg-create-partition-of (db name parent bound &key temp if-not-exists)
   "Atomically execute CREATE TABLE NAME PARTITION OF PARENT FOR VALUES BOUND.
