@@ -3862,7 +3862,11 @@ table factor starting at the LATERAL keyword."
                                                   (stmt-values-p inner)
                                                   (stmt-setop-p inner)
                                                   (stmt-with-p inner)
-                                                  (%pg-for-lock-p inner)))
+                                                  (%pg-for-lock-p inner)
+                                                  (and (postgres-dialect-p)
+                                                       *pg-enable-next-ast*
+                                                       (join-ref-p inner)
+                                                       (punct-at-p 0 *p-lparen*))))
                                (parse-opt-col-alias-list))))
            (if (or (stmt-select-p inner) (stmt-values-p inner)
                    (stmt-setop-p inner) (stmt-with-p inner)
@@ -3870,7 +3874,15 @@ table factor starting at the LATERAL keyword."
                (%pg-wrap-subquery-col-aliases inner alias col-aliases)
                (progn
                  (when alias
-                   (unsupported "alias on a parenthesized join is not supported"))
+                   (cond
+                     ((and (postgres-dialect-p) *pg-enable-next-ast* (join-ref-p inner))
+                      (when col-aliases
+                        (unsupported "column alias list on a parenthesized join is not supported"))
+                      (when (join-ref-using-alias inner)
+                        (unsupported "alias on a parenthesized join is not supported"))
+                      (setf (join-ref-using-alias inner) alias))
+                     (t
+                      (unsupported "alias on a parenthesized join is not supported"))))
                  inner)))))
       ((and (postgres-dialect-p)
             (eq kind :ident)
@@ -4253,6 +4265,8 @@ Returns (list TARGET ACTION SETS WHERE).
 
 TARGET is:
   - :any when no conflict target list was given;
+  - (:constraint NAME) in PostgreSQL dialect when `ON CONSTRAINT NAME' is given
+    (under `*pg-enable-next-ast*`);
   - a list of column-name strings for plain column-only targets without WHERE;
   - (list :target-elems ELEMS :where TARGET-WHERE) in PostgreSQL dialect when
     any target element uses an expression, COLLATE, or operator class, or when
@@ -4260,11 +4274,14 @@ TARGET is:
     (list :expr EXPR :collation COLLATION :opclass OPCLASS)."
   (let ((target nil) (action nil) (sets nil) (where nil))
     (expect-kw "conflict")
-    (when (and (postgres-dialect-p) (accept-kw "on"))
-      (expect-kw "constraint")
-      (parse-name "constraint name")
-      (unsupported "ON CONFLICT ON CONSTRAINT is not supported"))
-    (if (accept-punct "(")
+    (cond
+      ((and (postgres-dialect-p) (accept-kw "on"))
+       (expect-kw "constraint")
+       (let ((cname (parse-name "constraint name")))
+         (unless *pg-enable-next-ast*
+           (unsupported "ON CONFLICT ON CONSTRAINT is not supported"))
+         (setq target (list :constraint cname))))
+      ((accept-punct "(")
         (if (postgres-dialect-p)
             (let ((cols nil)
                   (elems nil)
@@ -4314,13 +4331,16 @@ TARGET is:
                         (nreverse cols))))
             (progn
               (setq target (parse-name-list))
-              (expect-punct ")")))
-        (setq target :any))
+              (expect-punct ")"))))
+      (t (setq target :any)))
     ;; In PostgreSQL mode, target-list WHERE is parsed above; reject bare
-    ;; `ON CONFLICT WHERE ...' (no target) with 42601, and keep SQLite's 0A000.
+    ;; `ON CONFLICT WHERE ...' (no target) and `ON CONSTRAINT ... WHERE' with
+    ;; 42601, and keep SQLite's 0A000.
     (when (kw-p (peek) "where")
       (if (postgres-dialect-p)
-          (syntax-err "ON CONFLICT without a target cannot have a WHERE clause")
+          (if (and (consp target) (eq (car target) :constraint))
+              (syntax-err "ON CONFLICT ON CONSTRAINT cannot have a WHERE clause")
+              (syntax-err "ON CONFLICT without a target cannot have a WHERE clause"))
           (unsupported "ON CONFLICT ... WHERE (partial index target) is not supported")))
     (expect-kw "do")
     (cond
@@ -8323,6 +8343,94 @@ raises 0A000."
         (when binary-p (setq opts (list* :binary t opts)))
         (make-stmt-declare-cursor :name name :options opts :query query)))))
 
+(defun %parse-pg-cursor-count (what)
+  "Parse a signed integer count `[+ | -] int' for PG FETCH/MOVE."
+  (let ((tok (peek)))
+    (cond
+      ((eq (token-kind tok) :int)
+       (token-val (next-tok)))
+      ((or (punct-p tok "-") (punct-p tok "+"))
+       (let ((neg (punct-p tok "-")))
+         (advance-tok)
+         (let ((ntok (peek)))
+           (unless (eq (token-kind ntok) :int)
+             (syntax-err "expected integer count after sign in ~A" what))
+           (let ((v (token-val (next-tok))))
+             (if neg (- v) v)))))
+      (t
+       (syntax-err "expected integer count in ~A" what)))))
+
+(defun %parse-pg-cursor-move-or-fetch (op)
+  "Parse PG `FETCH|MOVE [direction] [FROM | IN] <cursor_name>' into
+`(:fetch dir count cursor-name)' or `(:move dir count cursor-name)'."
+  (let ((what (if (eq op :fetch) "FETCH" "MOVE"))
+        (dir :next)
+        (count 1))
+    (cond
+      ((or (kw-at-p 0 "from") (kw-at-p 0 "in"))
+       (advance-tok))
+      ((accept-kw "next")
+       (setq dir :next count 1)
+       (when (or (kw-at-p 0 "from") (kw-at-p 0 "in"))
+         (advance-tok)))
+      ((accept-kw "prior")
+       (setq dir :prior count 1)
+       (when (or (kw-at-p 0 "from") (kw-at-p 0 "in"))
+         (advance-tok)))
+      ((accept-kw "first")
+       (setq dir :first count 1)
+       (when (or (kw-at-p 0 "from") (kw-at-p 0 "in"))
+         (advance-tok)))
+      ((accept-kw "last")
+       (setq dir :last count 1)
+       (when (or (kw-at-p 0 "from") (kw-at-p 0 "in"))
+         (advance-tok)))
+      ((accept-kw "absolute")
+       (setq dir :absolute
+             count (%parse-pg-cursor-count what))
+       (when (or (kw-at-p 0 "from") (kw-at-p 0 "in"))
+         (advance-tok)))
+      ((accept-kw "relative")
+       (setq dir :relative
+             count (%parse-pg-cursor-count what))
+       (when (or (kw-at-p 0 "from") (kw-at-p 0 "in"))
+         (advance-tok)))
+      ((accept-kw "all")
+       (setq dir :forward count :all)
+       (when (or (kw-at-p 0 "from") (kw-at-p 0 "in"))
+         (advance-tok)))
+      ((accept-kw "forward")
+       (setq dir :forward)
+       (cond
+         ((accept-kw "all") (setq count :all))
+         ((or (eq (svref *tkinds* *tpos*) :int)
+              (punct-at-p 0 "-")
+              (punct-at-p 0 "+"))
+          (setq count (%parse-pg-cursor-count what)))
+         (t (setq count 1)))
+       (when (or (kw-at-p 0 "from") (kw-at-p 0 "in"))
+         (advance-tok)))
+      ((accept-kw "backward")
+       (setq dir :backward)
+       (cond
+         ((accept-kw "all") (setq count :all))
+         ((or (eq (svref *tkinds* *tpos*) :int)
+              (punct-at-p 0 "-")
+              (punct-at-p 0 "+"))
+          (setq count (%parse-pg-cursor-count what)))
+         (t (setq count 1)))
+       (when (or (kw-at-p 0 "from") (kw-at-p 0 "in"))
+         (advance-tok)))
+      ((or (eq (svref *tkinds* *tpos*) :int)
+           (punct-at-p 0 "-")
+           (punct-at-p 0 "+"))
+       (setq dir :forward
+             count (%parse-pg-cursor-count what))
+       (when (or (kw-at-p 0 "from") (kw-at-p 0 "in"))
+         (advance-tok))))
+    (let ((cursor-name (parse-name "cursor name")))
+      (list op dir count cursor-name))))
+
 (defun parse-statement ()
   (let* ((pos *tpos*)
          (kind (svref *tkinds* pos))
@@ -8352,6 +8460,17 @@ raises 0A000."
               (parse-tx))
              ((and (postgres-dialect-p) (kw-at-p 0 "declare"))
               (parse-pg-declare-cursor))
+             ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "fetch"))
+              (advance-tok)
+              (%parse-pg-cursor-move-or-fetch :fetch))
+             ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "move"))
+              (advance-tok)
+              (%parse-pg-cursor-move-or-fetch :move))
+             ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "close"))
+              (advance-tok)
+              (if (accept-kw "all")
+                  (list :close :all)
+                  (list :close (parse-name "cursor name"))))
              ((and (postgres-dialect-p) (kw-at-p 0 "comment") (kw-at-p 1 "on"))
               (if *pg-enable-next-ast*
                   (parse-pg-comment-on)
