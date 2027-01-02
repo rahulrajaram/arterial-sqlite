@@ -3381,7 +3381,12 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
       (asql.sql::stmt-create-aggregate-p stmt)
       (asql.sql::stmt-create-rule-p stmt)
       (asql.sql::stmt-drop-rule-p stmt)
-      (asql.sql::stmt-create-cast-p stmt)
+      (asql.sql:stmt-create-cast-p stmt)
+      (asql.sql:stmt-create-enum-p stmt)
+      (asql.sql:stmt-create-operator-p stmt)
+      (asql.sql:stmt-alter-index-p stmt)
+      (asql.sql:stmt-declare-cursor-p stmt)
+      (asql.sql:stmt-merge-p stmt)
       (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
@@ -3425,7 +3430,12 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
       (asql.sql::stmt-create-aggregate-p stmt)
       (asql.sql::stmt-create-rule-p stmt)
       (asql.sql::stmt-drop-rule-p stmt)
-      (asql.sql::stmt-create-cast-p stmt)
+      (asql.sql:stmt-create-cast-p stmt)
+      (asql.sql:stmt-create-enum-p stmt)
+      (asql.sql:stmt-create-operator-p stmt)
+      (asql.sql:stmt-alter-index-p stmt)
+      (asql.sql:stmt-declare-cursor-p stmt)
+      (asql.sql:stmt-merge-p stmt)
       (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)
       (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
       (stmt-drop-table-p stmt)
@@ -3513,6 +3523,17 @@ during tx-replay-into-shared regardless of later shadowing)."
     ((stmt-alter-rename-table-p stmt) (%stmt-target-temp-p db (stmt-alter-rename-table-table stmt)))
     ((stmt-create-index-p stmt) (%stmt-target-temp-p db (stmt-create-index-table stmt)))
     ((stmt-drop-index-p stmt) (and (gethash (stmt-drop-index-name stmt) (db-temp-indexes db)) t))
+    ((asql.sql:stmt-alter-index-p stmt)
+     (let ((iname (asql.sql:stmt-alter-index-name stmt)))
+       (and (stringp iname)
+            (let ((base (nth-value 1 (db-schema-qualifier (pg-trim-ws iname)))))
+              (and (gethash base (db-temp-indexes db)) t)))))
+    ((asql.sql:stmt-create-enum-p stmt)
+     (let ((nm (asql.sql:stmt-create-enum-name stmt)))
+       (and (stringp nm) (%type-name-temp-p db nm))))
+    ((asql.sql:stmt-merge-p stmt)
+     (let ((tn (%pg-w56-merge-target-name (asql.sql:stmt-merge-target stmt))))
+       (and tn (%stmt-target-temp-p db tn))))
     ((stmt-drop-table-p stmt)
      (let ((names (cons (stmt-drop-table-name stmt)
                         (asql.sql::stmt-drop-table-extra-names stmt))))
@@ -4019,24 +4040,7 @@ containing only resolved permanent target names when mixed."
                          :if-not-exists (and (fboundp 'asql.sql::stmt-create-type-if-not-exists)
                                              (funcall 'asql.sql::stmt-create-type-if-not-exists stmt)))))
                      ((%stmt-drop-type-p stmt)
-                      (let* ((names (funcall 'asql.sql::stmt-drop-type-names stmt))
-                             (isolated-tx-p (and (db-isolated-p db) (asql-db-tx-active db)))
-                             (perm-names (when isolated-tx-p
-                                           (with-type-catalog-lock
-                                             (remhash db *tx-drop-type-perm-names*))
-                                           (remove-if (lambda (tn) (%type-name-temp-p db tn)) names)))
-                             (res (exec-drop-types-multi
-                                   db
-                                   names
-                                   :if-exists (and (fboundp 'asql.sql::stmt-drop-type-if-exists)
-                                                   (funcall 'asql.sql::stmt-drop-type-if-exists stmt))
-                                   :cascade (and (fboundp 'asql.sql::stmt-drop-type-cascade)
-                                                 (funcall 'asql.sql::stmt-drop-type-cascade stmt)))))
-                        (when (and isolated-tx-p (< (length perm-names) (length names)))
-                          (with-type-catalog-lock
-                            (setf (gethash db *tx-drop-type-perm-names*)
-                                  (cons stmt perm-names))))
-                        res))
+                      (%exec-drop-types-with-enums db stmt))
                      ((%stmt-create-domain-p stmt)
                       (unless (postgres-dialect-p)
                         (error 'sql-unsupported-error
@@ -4291,6 +4295,12 @@ containing only resolved permanent target names when mixed."
                      ((asql.sql::stmt-create-rule-p stmt) (exec-create-rule db stmt))
                      ((asql.sql::stmt-drop-rule-p stmt) (exec-drop-rule db stmt))
                      ((asql.sql::stmt-create-cast-p stmt) (exec-create-cast db stmt))
+                     ((asql.sql:stmt-create-enum-p stmt) (exec-create-enum db stmt))
+                     ((asql.sql:stmt-create-operator-p stmt) (exec-create-operator db stmt))
+                     ((asql.sql:stmt-alter-index-p stmt)
+                      (unwind-protect (exec-alter-index db stmt) (%invalidate-index-flags-cache)))
+                     ((asql.sql:stmt-declare-cursor-p stmt) (exec-declare-cursor db stmt))
+                     ((asql.sql:stmt-merge-p stmt) (exec-merge db stmt))
                      ((%create-policy-stmt-p stmt) (exec-create-policy db stmt))
                      ((%drop-policy-stmt-p stmt) (exec-drop-policy db stmt))
                      ((%comment-on-stmt-p stmt) (exec-comment-on db stmt))
@@ -4298,7 +4308,19 @@ containing only resolved permanent target names when mixed."
                      ((and (consp stmt) (eq (car stmt) :create-index-on-only))
                       (exec-statement-1 db (second stmt) params))
                      ((and (consp stmt) (eq (car stmt) :for-lock))
-                      (exec-statement-1 db (second stmt) params))
+                      (let ((inner (second stmt))
+                            (locks (third stmt)))
+                        (when (and (stmt-select-p inner) locks)
+                          (dolist (lc locks)
+                            (dolist (tn (second lc))
+                              (when (some (lambda (fr)
+                                            (and (asql.sql::join-ref-p fr)
+                                                 (let ((al (asql.sql::join-ref-using-alias fr)))
+                                                   (and al (string-equal al tn)))))
+                                          (asql.sql::stmt-select-from inner))
+                                (error 'sql-unsupported-error
+                                       :message "FOR UPDATE cannot be applied to a join")))))
+                        (exec-statement-1 db inner params)))
                      ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
                      ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
                      (t (error 'sql-unsupported-error
@@ -5536,6 +5558,22 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
   (using-expr nil)
   (with-check-expr nil))
 
+(defstruct pg-enum-def
+  (name "" :type string)
+  (labels nil))
+
+(defstruct pg-operator-def
+  (name "" :type string)
+  (function nil)
+  (leftarg nil)
+  (rightarg nil)
+  (options nil))
+
+(defstruct pg-cursor-def
+  (name "" :type string)
+  (options nil)
+  (query nil))
+
 (defvar *db-pg-acls* (%make-weak-db-table)
   "Weak map ASQL-DB -> hash-table((obj-kind . canon-obj-key) -> list of PG-ACL-ENTRY).")
 
@@ -5553,6 +5591,15 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
 
 (defvar *db-pg-comments* (%make-weak-db-table)
   "Weak map ASQL-DB -> hash-table((obj-kind . canon-target) -> comment-text).")
+
+(defvar *db-pg-enums* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(canon-type-key -> PG-ENUM-DEF).")
+
+(defvar *db-pg-operators* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table((canon-op-name leftarg rightarg) -> PG-OPERATOR-DEF).")
+
+(defvar *db-pg-cursors* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(canon-cursor-name -> PG-CURSOR-DEF).")
 
 (defun %copy-acl-ht (ht)
   (when (and ht (> (hash-table-count ht) 0))
@@ -5655,6 +5702,63 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
                ht)
       copy)))
 
+(defun %copy-enum-def (def)
+  (let ((c (copy-pg-enum-def def)))
+    (setf (pg-enum-def-name c) (copy-seq (pg-enum-def-name def))
+          (pg-enum-def-labels c)
+          (mapcar (lambda (l) (if (stringp l) (copy-seq l) l))
+                  (pg-enum-def-labels def)))
+    c))
+
+(defun %copy-enums-ht (ht)
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (k v)
+                 (setf (gethash (if (stringp k) (copy-seq k) k) copy)
+                       (%copy-enum-def v)))
+               ht)
+      copy)))
+
+(defun %copy-operator-def (def)
+  (let ((c (copy-pg-operator-def def)))
+    (setf (pg-operator-def-name c) (copy-seq (pg-operator-def-name def))
+          (pg-operator-def-function c) (if (stringp (pg-operator-def-function def))
+                                           (copy-seq (pg-operator-def-function def))
+                                           (pg-operator-def-function def))
+          (pg-operator-def-leftarg c) (if (stringp (pg-operator-def-leftarg def))
+                                          (copy-seq (pg-operator-def-leftarg def))
+                                          (pg-operator-def-leftarg def))
+          (pg-operator-def-rightarg c) (if (stringp (pg-operator-def-rightarg def))
+                                           (copy-seq (pg-operator-def-rightarg def))
+                                           (pg-operator-def-rightarg def))
+          (pg-operator-def-options c) (%pg-w55-deep-copy-value (pg-operator-def-options def)))
+    c))
+
+(defun %copy-operators-ht (ht)
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (k v)
+                 (setf (gethash (%pg-w55-deep-copy-value k) copy)
+                       (%copy-operator-def v)))
+               ht)
+      copy)))
+
+(defun %copy-cursor-def (def)
+  (let ((c (copy-pg-cursor-def def)))
+    (setf (pg-cursor-def-name c) (copy-seq (pg-cursor-def-name def))
+          (pg-cursor-def-options c) (%pg-w55-deep-copy-value (pg-cursor-def-options def))
+          (pg-cursor-def-query c) (%pg-w55-deep-copy-value (pg-cursor-def-query def)))
+    c))
+
+(defun %copy-cursors-ht (ht)
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (k v)
+                 (setf (gethash (if (stringp k) (copy-seq k) k) copy)
+                       (%copy-cursor-def v)))
+               ht)
+      copy)))
+
 (defstruct pg-ddl-side-tx-state
   (nnd-snap nil)
   (storage-snap nil)
@@ -5664,10 +5768,13 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
   (cast-snap nil)
   (policy-snap nil)
   (comment-snap nil)
+  (enum-snap nil)
+  (operator-snap nil)
+  (cursor-snap nil)
   (savepoints nil))
 
 (defvar *db-pg-ddl-side-tx-state* (%make-weak-db-table)
-  "Weak map DB -> PG-DDL-SIDE-TX-STATE snapshotting NND, column storage, ACL, aggregate, rule, cast, policy, and comment catalogs.")
+  "Weak map DB -> PG-DDL-SIDE-TX-STATE snapshotting NND, column storage, ACL, aggregate, rule, cast, policy, comment, enum, operator, and cursor catalogs.")
 
 (defun %copy-list-map-ht (ht)
   "Return a fresh shallow copy of HT (copying each list value), or NIL when HT is NIL/empty."
@@ -5696,7 +5803,8 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
         (setf (gethash db *db-col-storage*) (%copy-list-map-ht snap))
         (remhash db *db-col-storage*))))
 
-(defun %restore-pg-ddl-side-maps-locked (db nnd-s st-s acl-s agg-s rule-s cast-s policy-s comment-s)
+(defun %restore-pg-ddl-side-maps-locked (db nnd-s st-s acl-s agg-s rule-s cast-s policy-s comment-s
+                                            &optional enum-s op-s cur-s)
   (if nnd-s
       (setf (gethash db *db-unique-nnd*) (%copy-list-map-ht nnd-s))
       (remhash db *db-unique-nnd*))
@@ -5720,7 +5828,16 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
       (remhash db *db-pg-policies*))
   (if comment-s
       (setf (gethash db *db-pg-comments*) (%copy-comments-ht comment-s))
-      (remhash db *db-pg-comments*)))
+      (remhash db *db-pg-comments*))
+  (if enum-s
+      (setf (gethash db *db-pg-enums*) (%copy-enums-ht enum-s))
+      (remhash db *db-pg-enums*))
+  (if op-s
+      (setf (gethash db *db-pg-operators*) (%copy-operators-ht op-s))
+      (remhash db *db-pg-operators*))
+  (if cur-s
+      (setf (gethash db *db-pg-cursors*) (%copy-cursors-ht cur-s))
+      (remhash db *db-pg-cursors*)))
 
 (defun %pg-ddl-side-tx-begin (db)
   (when db
@@ -5734,11 +5851,34 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
              :rule-snap (%copy-rules-ht (gethash db *db-pg-rules*))
              :cast-snap (%copy-casts-ht (gethash db *db-pg-casts*))
              :policy-snap (%copy-policies-ht (gethash db *db-pg-policies*))
-             :comment-snap (%copy-comments-ht (gethash db *db-pg-comments*)))))))
+             :comment-snap (%copy-comments-ht (gethash db *db-pg-comments*))
+             :enum-snap (%copy-enums-ht (gethash db *db-pg-enums*))
+             :operator-snap (%copy-operators-ht (gethash db *db-pg-operators*))
+             :cursor-snap (%copy-cursors-ht (gethash db *db-pg-cursors*)))))))
+
+(defun %pg-w56-cursor-hold-p (options)
+  "Return T when cursor OPTIONS plist specifies WITH HOLD (and not WITHOUT HOLD)."
+  (and (consp options)
+       (evenp (length options))
+       (let ((hold (getf options :hold))
+             (no-hold (getf options :without-hold)))
+         (and hold (not no-hold) t))))
 
 (defun %pg-ddl-side-tx-commit (db)
   (when db
     (with-type-catalog-lock
+      (let ((cur (gethash db *db-pg-cursors*)))
+        (when cur
+          (let ((kept nil))
+            (maphash (lambda (k v)
+                       (when (%pg-w56-cursor-hold-p (pg-cursor-def-options v))
+                         (unless kept (setq kept (make-hash-table :test 'equal)))
+                         (setf (gethash (if (stringp k) (copy-seq k) k) kept)
+                               (%copy-cursor-def v))))
+                     cur)
+            (if kept
+                (setf (gethash db *db-pg-cursors*) kept)
+                (remhash db *db-pg-cursors*)))))
       (remhash db *db-pg-ddl-side-tx-state*))))
 
 (defun %pg-ddl-side-tx-rollback (db)
@@ -5755,7 +5895,10 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
            (pg-ddl-side-tx-state-rule-snap st)
            (pg-ddl-side-tx-state-cast-snap st)
            (pg-ddl-side-tx-state-policy-snap st)
-           (pg-ddl-side-tx-state-comment-snap st)))
+           (pg-ddl-side-tx-state-comment-snap st)
+           (pg-ddl-side-tx-state-enum-snap st)
+           (pg-ddl-side-tx-state-operator-snap st)
+           (pg-ddl-side-tx-state-cursor-snap st)))
         (remhash db *db-pg-ddl-side-tx-state*)))))
 
 (defun %pg-ddl-side-tx-savepoint (db name)
@@ -5769,6 +5912,9 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
              (cast-s (%copy-casts-ht (gethash db *db-pg-casts*)))
              (policy-s (%copy-policies-ht (gethash db *db-pg-policies*)))
              (comment-s (%copy-comments-ht (gethash db *db-pg-comments*)))
+             (enum-s (%copy-enums-ht (gethash db *db-pg-enums*)))
+             (op-s (%copy-operators-ht (gethash db *db-pg-operators*)))
+             (cur-s (%copy-cursors-ht (gethash db *db-pg-cursors*)))
              (st (or (gethash db *db-pg-ddl-side-tx-state*)
                      (setf (gethash db *db-pg-ddl-side-tx-state*)
                            (make-pg-ddl-side-tx-state :nnd-snap nnd-s
@@ -5778,8 +5924,12 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
                                                       :rule-snap rule-s
                                                       :cast-snap cast-s
                                                       :policy-snap policy-s
-                                                      :comment-snap comment-s)))))
-        (push (cons name (list nnd-s st-s acl-s agg-s rule-s cast-s policy-s comment-s))
+                                                      :comment-snap comment-s
+                                                      :enum-snap enum-s
+                                                      :operator-snap op-s
+                                                      :cursor-snap cur-s)))))
+        (push (cons name (list nnd-s st-s acl-s agg-s rule-s cast-s policy-s comment-s
+                               enum-s op-s cur-s))
               (pg-ddl-side-tx-state-savepoints st))))))
 
 (defun %pg-ddl-side-tx-release (db name)
@@ -6282,7 +6432,7 @@ and :table/:column/:policy entries in *DB-PG-COMMENTS*) from OLD-TKEY to NEW-TKE
                                             v)
                                       moves)
                                 (setq changed t)))
-                             ((and (eq (car k) :policy)
+                             ((and (member (car k) '(:policy :constraint) :test #'eq)
                                    (stringp (cdr k))
                                    (> (length (cdr k)) (length on-suffix))
                                    (let ((start (- (length (cdr k)) (length on-suffix))))
@@ -6290,7 +6440,7 @@ and :table/:column/:policy entries in *DB-PG-COMMENTS*) from OLD-TKEY to NEW-TKE
                               (let* ((start (- (length (cdr k)) (length on-suffix)))
                                      (pname (subseq (cdr k) 0 start)))
                                 (push (list k
-                                            (cons :policy (concatenate 'string pname " ON " new-canon))
+                                            (cons (car k) (concatenate 'string pname " ON " new-canon))
                                             v)
                                       moves)
                                 (setq changed t)))))
@@ -7035,7 +7185,7 @@ and map temp. -> pg_temp.  Returns canonical lowercase string or NIL."
              (string= nm prefix :end1 (length prefix))
              (not (position #\. nm :start (length prefix))))
         (and (eq obj-kind :table)
-             (eq ok :policy)
+             (member ok '(:policy :constraint) :test #'eq)
              (stringp nm)
              (let ((on-suffix (concatenate 'string " ON " canon)))
                (and (> (length nm) (length on-suffix))
@@ -7289,6 +7439,34 @@ keys for dropped roles).  Caller holds *DB-TYPE-CATALOG-LOCK*."
               (if (> (hash-table-count pol-ht) 0)
                   (setf (gethash db *db-pg-policies*) pol-ht)
                   (remhash db *db-pg-policies*))))))
+      (let ((enum-ht (%copy-enums-ht (gethash db *db-pg-enums*))))
+        (when enum-ht
+          (let ((dead nil))
+            (maphash (lambda (k v)
+                       (declare (ignore v))
+                       (when (%pg-w54-key-in-any-schema-p k schemas)
+                         (push k dead)))
+                     enum-ht)
+            (when dead
+              (dolist (k dead) (remhash k enum-ht))
+              (if (> (hash-table-count enum-ht) 0)
+                  (setf (gethash db *db-pg-enums*) enum-ht)
+                  (remhash db *db-pg-enums*))))))
+      (let ((op-ht (%copy-operators-ht (gethash db *db-pg-operators*))))
+        (when op-ht
+          (let ((dead nil))
+            (maphash (lambda (k v)
+                       (declare (ignore v))
+                       (when (and (consp k)
+                                  (stringp (first k))
+                                  (%pg-w54-key-in-any-schema-p (first k) schemas))
+                         (push k dead)))
+                     op-ht)
+            (when dead
+              (dolist (k dead) (remhash k op-ht))
+              (if (> (hash-table-count op-ht) 0)
+                  (setf (gethash db *db-pg-operators*) op-ht)
+                  (remhash db *db-pg-operators*))))))
       (let ((cmt-ht (%copy-comments-ht (gethash db *db-pg-comments*))))
         (when cmt-ht
           (let ((dead nil))
@@ -7308,11 +7486,16 @@ keys for dropped roles).  Caller holds *DB-TYPE-CATALOG-LOCK*."
                                    (let ((dot (position #\. nm :from-end t)))
                                      (and dot (%pg-w54-key-in-any-schema-p (subseq nm 0 dot) schemas))))
                               (push k dead))
-                             ((and (eq ok :policy)
-                                   (let ((pos (search " ON " nm :from-end t)))
-                                     (and pos
-                                          (< (+ pos 4) (length nm))
-                                          (%pg-w54-key-in-any-schema-p (subseq nm (+ pos 4)) schemas))))
+                             ((and (member ok '(:policy :constraint) :test #'eq)
+                                   (let ((pos-dom (and (eq ok :constraint)
+                                                       (search " ON DOMAIN " nm :from-end t)))
+                                         (pos (search " ON " nm :from-end t)))
+                                     (cond
+                                       ((and pos-dom (< (+ pos-dom 11) (length nm)))
+                                        (%pg-w54-key-in-any-schema-p (subseq nm (+ pos-dom 11)) schemas))
+                                       ((and pos (< (+ pos 4) (length nm)))
+                                        (%pg-w54-key-in-any-schema-p (subseq nm (+ pos 4)) schemas))
+                                       (t nil))))
                               (push k dead))))))
                      cmt-ht)
             (when dead
@@ -8356,6 +8539,22 @@ Returns (values BEFORE AFTER) or NIL."
              (and rk ck
                   (>= (length ck) 8)
                   (string= ck "pg_temp." :end1 8))))))
+      ((eq kind :constraint)
+       (multiple-value-bind (cname rhs) (%pg-w55-split-ws-kw (pg-trim-ws target) "ON")
+         (declare (ignore cname))
+         (when (and rhs (> (length rhs) 0))
+           (let ((rt (pg-trim-ws rhs)))
+             (cond
+               ((and (>= (length rt) 7)
+                     (string-equal rt "DOMAIN" :end1 6)
+                     (member (char rt 6) '(#\Space #\Tab #\Newline #\Return)))
+                (%domain-name-temp-p db (pg-trim-ws (subseq rt 7))))
+               (t
+                (multiple-value-bind (rk obj ck) (%pg-w54-resolve-rel db rt)
+                  (declare (ignore obj))
+                  (and rk ck
+                       (>= (length ck) 8)
+                       (string= ck "pg_temp." :end1 8)))))))))
       (t nil))))
 
 (defun %pg-w55-canon-comment-key (db obj-kind raw-target &optional error-p)
@@ -8475,6 +8674,8 @@ Returns (values BEFORE AFTER) or NIL."
                (error 'sql-runtime-error :code "42704"
                       :message (format nil "policy \"~A\" does not exist" trimmed)))))
          (values :policy pk)))
+      (:constraint
+       (values :constraint (%pg-w56-norm-constraint-comment-key db trimmed error-p)))
       ((:database :extension :language :tablespace)
        (values obj-kind (string-downcase trimmed)))
       (otherwise
@@ -8576,6 +8777,624 @@ safe). Missing cast without IF EXISTS raises 42704."
                        (setf (gethash db *db-pg-comments*) cmt-ht)
                        (remhash db *db-pg-comments*))))))))))
     (make-exec-result :command-p t :tag "DROP CAST")))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Wave 56 S271: CREATE ENUM, CREATE OPERATOR, ALTER INDEX, DECLARE CURSOR,
+;;;; MERGE, and COMMENT ON CONSTRAINT validation
+;;;; ---------------------------------------------------------------------------
+
+(defun %pg-w56-table-constraint-exists-p (db tbl cname)
+  "Return T when named or default constraint CNAME exists on TBL (case-insensitive)."
+  (when (and db tbl (stringp cname) (> (length cname) 0))
+    (let ((lc (string-downcase cname)))
+      (or (%lookup-table-constraint db tbl cname)
+          (%lookup-table-constraint db tbl lc)
+          (%find-default-constraint db tbl cname)
+          (%find-default-constraint db tbl lc)
+          (%find-unnamed-table-level-default-constraint db tbl cname)
+          (%find-unnamed-table-level-default-constraint db tbl lc)
+          (with-type-catalog-lock
+            (let* ((ht (gethash db *db-table-constraints*))
+                   (entries (and ht (gethash (%table-constraint-key db tbl) ht))))
+              (some (lambda (e) (and (stringp (first e)) (string-equal (first e) cname)))
+                    entries)))))))
+
+(defun %pg-w56-named-domain-check-name (ck)
+  "Return the constraint name string if CK is a named domain check entry, else NIL."
+  (cond
+    ((and (consp ck) (stringp (car ck))) (car ck))
+    ((and (consp ck) (eq (car ck) :named) (stringp (second ck))) (second ck))
+    (t nil)))
+
+(defun %pg-w56-domain-constraint-exists-p (dom cname)
+  "Return T when constraint CNAME exists on domain DOM (case-insensitive)."
+  (when (and dom (stringp cname) (> (length cname) 0))
+    (let* ((dname (string-downcase (asql-domain-name dom)))
+           (lc (string-downcase cname))
+           (checks (asql-domain-checks dom)))
+      (or (and (asql-domain-not-null dom)
+               (string= lc (concatenate 'string dname "_not_null")))
+          (and (some (lambda (ck) (null (%pg-w56-named-domain-check-name ck))) checks)
+               (string= lc (concatenate 'string dname "_check")))
+          (some (lambda (ck)
+                  (let ((nm (%pg-w56-named-domain-check-name ck)))
+                    (and nm (string-equal nm cname))))
+                checks)))))
+
+(defun %pg-w56-norm-constraint-comment-key (db raw-target &optional error-p)
+  "Validate and canonicalize `<cname> ON [DOMAIN] <target>' for COMMENT ON CONSTRAINT.
+Signals 42P01 for missing table, 42809 for non-table relation, and 42704 for
+missing domain or missing constraint when ERROR-P is true."
+  (multiple-value-bind (cname rhs) (%pg-w55-split-ws-kw (pg-trim-ws raw-target) "ON")
+    (unless (and cname rhs (> (length cname) 0) (> (length rhs) 0))
+      (if error-p
+          (error 'sql-runtime-error :code "42601"
+                 :message (format nil "COMMENT ON CONSTRAINT requires constraint ON [DOMAIN] target, got ~S"
+                                  raw-target))
+          (return-from %pg-w56-norm-constraint-comment-key
+            (string-downcase (pg-trim-ws raw-target)))))
+    (let* ((rt (pg-trim-ws rhs))
+           (dom-p (and (>= (length rt) 7)
+                       (string-equal rt "DOMAIN" :end1 6)
+                       (member (char rt 6) '(#\Space #\Tab #\Newline #\Return)))))
+      (cond
+        (dom-p
+         (let ((dname (pg-trim-ws (subseq rt 7))))
+           (unless (> (length dname) 0)
+             (if error-p
+                 (error 'sql-runtime-error :code "42601"
+                        :message "COMMENT ON CONSTRAINT ON DOMAIN requires a domain name")
+                 (return-from %pg-w56-norm-constraint-comment-key
+                   (string-downcase (pg-trim-ws raw-target)))))
+           (let ((dom (find-domain db dname)))
+             (when error-p
+               (unless dom
+                 (error 'sql-runtime-error :code "42704"
+                        :message (format nil "type \"~A\" does not exist" dname)))
+               (unless (%pg-w56-domain-constraint-exists-p dom cname)
+                 (error 'sql-runtime-error :code "42704"
+                        :message (format nil "constraint \"~A\" for domain \"~A\" does not exist"
+                                         cname dname))))
+             (let ((dcanon (if dom
+                               (let ((sc (asql-domain-schema dom))
+                                     (bn (asql-domain-name dom)))
+                                 (cond
+                                   ((asql-domain-temp dom) (concatenate 'string "pg_temp." bn))
+                                   ((or (null sc) (string= sc "public")) bn)
+                                   (t (concatenate 'string sc "." bn))))
+                               (or (%pg-w54-norm-ident-key dname) (string-downcase dname)))))
+               (concatenate 'string (string-downcase cname) " ON DOMAIN " dcanon)))))
+        (t
+         (multiple-value-bind (kind obj tcanon) (%pg-w54-resolve-rel db rt)
+           (when error-p
+             (unless kind
+               (if (string-equal rt "DOMAIN")
+                   (error 'sql-runtime-error :code "42601"
+                          :message "COMMENT ON CONSTRAINT ON DOMAIN requires a domain name")
+                   (error 'sql-runtime-error :code "42P01"
+                          :message (format nil "relation \"~A\" does not exist" rt))))
+             (unless (eq kind :table)
+               (error 'sql-runtime-error :code "42809"
+                      :message (format nil "\"~A\" is not a table" rt)))
+             (unless (%pg-w56-table-constraint-exists-p db obj cname)
+               (error 'sql-runtime-error :code "42704"
+                      :message (format nil "constraint \"~A\" for table \"~A\" does not exist"
+                                       (string-downcase cname) (or tcanon (string-downcase rt))))))
+           (concatenate 'string (string-downcase cname) " ON "
+                        (or tcanon (%pg-w54-norm-ident-key rt) (string-downcase rt)))))))))
+
+(defun %pg-w56-parse-kv-options (raw-options label)
+  "Normalize an alist or plist RAW-OPTIONS into a list of (KEYWORD . VALUE) pairs."
+  (let ((pairs nil))
+    (cond
+      ((null raw-options) nil)
+      ((and (consp raw-options) (consp (car raw-options)))
+       (dolist (cell raw-options)
+         (unless (and (consp cell) (or (symbolp (car cell)) (stringp (car cell))))
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "malformed ~A option: ~S" label cell)))
+         (let ((k (intern (string-upcase (if (symbolp (car cell))
+                                             (symbol-name (car cell))
+                                             (pg-trim-ws (car cell))))
+                          :keyword)))
+           (push (cons k (cdr cell)) pairs))))
+      ((consp raw-options)
+       (let ((cur raw-options))
+         (loop while cur do
+           (let ((kraw (pop cur)))
+             (unless (or (symbolp kraw) (stringp kraw))
+               (error 'sql-runtime-error :code "42601"
+                      :message (format nil "malformed ~A option key: ~S" label kraw)))
+             (unless cur
+               (error 'sql-runtime-error :code "42601"
+                      :message (format nil "missing value for ~A option: ~S" label kraw)))
+             (let ((k (intern (string-upcase (if (symbolp kraw)
+                                                 (symbol-name kraw)
+                                                 (pg-trim-ws kraw)))
+                              :keyword))
+                   (v (pop cur)))
+               (push (cons k v) pairs))))))
+      (t
+       (error 'sql-runtime-error :code "42601"
+              :message (format nil "invalid ~A options: ~S" label raw-options))))
+    (nreverse pairs)))
+
+(defun %pg-w56-norm-op-name (raw)
+  "Normalize operator name preserving symbol characters while folding schema prefix."
+  (when (and (stringp raw) (> (length (pg-trim-ws raw)) 0))
+    (let* ((tr (pg-trim-ws raw))
+           (dot (position #\. tr :from-end t)))
+      (if dot
+          (let ((sc (string-downcase (pg-trim-ws (subseq tr 0 dot))))
+                (op (pg-trim-ws (subseq tr (1+ dot)))))
+            (when (> (length op) 0)
+              (cond
+                ((or (string= sc "public") (string= sc "main")) op)
+                ((or (string= sc "temp") (string= sc "pg_temp"))
+                 (concatenate 'string "pg_temp." op))
+                (t (concatenate 'string sc "." op)))))
+          tr))))
+
+(defun exec-create-enum (db stmt)
+  "Execute PostgreSQL CREATE TYPE [schema.]name AS ENUM ('label' [, ...]).
+Validates non-empty name (42601), schema existence (3F000), unique labels (42710),
+and duplicate type name (42710). Stores copy-on-write in *DB-PG-ENUMS*."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE TYPE ... AS ENUM is only supported in PostgreSQL dialect"))
+  (let* ((raw-name (asql.sql:stmt-create-enum-name stmt))
+         (raw-labels (asql.sql:stmt-create-enum-labels stmt)))
+    (unless (and (stringp raw-name) (> (length (pg-trim-ws raw-name)) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message "CREATE TYPE AS ENUM requires a non-empty type name"))
+    (unless (%drop-schema-proper-list-p raw-labels)
+      (error 'sql-runtime-error :code "42601"
+             :message "CREATE TYPE AS ENUM labels must be a proper list"))
+    (let ((seen (make-hash-table :test 'equal))
+          (labels-copy nil)
+          (temp-p nil))
+      (dolist (lbl raw-labels)
+        (unless (stringp lbl)
+          (error 'sql-runtime-error :code "42601"
+                 :message (format nil "enum label must be a string, got ~S" lbl)))
+        (when (nth-value 1 (gethash lbl seen))
+          (error 'sql-runtime-error :code "42710"
+                 :message (format nil "enum label \"~A\" specified more than once" lbl)))
+        (setf (gethash lbl seen) t)
+        (push (copy-seq lbl) labels-copy))
+      (setq labels-copy (nreverse labels-copy))
+      (with-type-catalog-lock
+        (multiple-value-bind (skind key-lc local-lc raw-schema)
+            (%pg-parse-relation-schema-locked db raw-name)
+          (when (= (length local-lc) 0)
+            (error 'sql-runtime-error :code "42601"
+                   :message "CREATE TYPE AS ENUM requires a non-empty type name"))
+          (when (eq skind :pg-catalog)
+            (error 'sql-runtime-error :code "42501"
+                   :message (format nil "permission denied to create \"pg_catalog.~A\"" local-lc)))
+          (when (eq skind :unknown)
+            (error 'sql-runtime-error :code "3F000"
+                   :message (format nil "schema \"~A\" does not exist" raw-schema)))
+          (when (eq skind :temp)
+            (setq temp-p t))
+          (let* ((store-key (if temp-p
+                                (concatenate 'string "pg_temp." local-lc)
+                                key-lc))
+                 (cur (gethash db *db-pg-enums*))
+                 (comp-ht (gethash db (if temp-p *db-temp-composite-types* *db-composite-types*)))
+                 (dom-ht (gethash db (if temp-p *db-temp-domains* *db-domains*)))
+                 (cmp-key (if temp-p local-lc key-lc)))
+            (when (or (and cur (nth-value 1 (gethash store-key cur)))
+                      (and comp-ht (nth-value 1 (gethash cmp-key comp-ht)))
+                      (and dom-ht (nth-value 1 (gethash cmp-key dom-ht))))
+              (error 'sql-runtime-error :code "42710"
+                     :message (format nil "type \"~A\" already exists" store-key)))
+            (let ((ht (or (%copy-enums-ht cur)
+                          (make-hash-table :test 'equal)))
+                  (def (make-pg-enum-def :name (copy-seq store-key)
+                                         :labels labels-copy)))
+              (setf (gethash store-key ht) def
+                    (gethash db *db-pg-enums*) ht)))))
+      (unless temp-p
+        (db-mark-schema-dirty db)))
+    (make-exec-result :command-p t :tag "CREATE TYPE")))
+
+(defun pg-lookup-enum (db name)
+  "Return a fresh copy of PG-ENUM-DEF for NAME on DB, or NIL."
+  (when (and db (stringp name) (> (length (pg-trim-ws name)) 0))
+    (let ((canon (%pg-w54-norm-ident-key name)))
+      (when canon
+        (with-type-catalog-lock
+          (let* ((ht (gethash db *db-pg-enums*))
+                 (def (and ht (gethash canon ht))))
+            (when def (%copy-enum-def def))))))))
+
+(defun %exec-drop-types-with-enums (db stmt)
+  "Handle DROP TYPE for both composite types (delegating to EXEC-DROP-TYPES-MULTI)
+and enum types stored in *DB-PG-ENUMS*."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DROP TYPE is only supported in PostgreSQL dialect"))
+  (let* ((names (funcall 'asql.sql::stmt-drop-type-names stmt))
+         (if-exists (and (fboundp 'asql.sql::stmt-drop-type-if-exists)
+                         (funcall 'asql.sql::stmt-drop-type-if-exists stmt)))
+         (cascade (and (fboundp 'asql.sql::stmt-drop-type-cascade)
+                       (funcall 'asql.sql::stmt-drop-type-cascade stmt)))
+         (enum-keys nil)
+         (other-names nil))
+    (with-type-catalog-lock
+      (let ((eht (gethash db *db-pg-enums*)))
+        (dolist (nm names)
+          (let ((ck (and (stringp nm) (%pg-w54-norm-ident-key nm))))
+            (if (and eht ck (nth-value 1 (gethash ck eht)))
+                (pushnew ck enum-keys :test #'string=)
+                (push nm other-names))))))
+    (setq other-names (nreverse other-names)
+          enum-keys (nreverse enum-keys))
+    (let* ((isolated-tx-p (and (db-isolated-p db) (asql-db-tx-active db)))
+           (perm-names (when isolated-tx-p
+                         (with-type-catalog-lock
+                           (remhash db *tx-drop-type-perm-names*))
+                         (remove-if (lambda (tn) (%type-name-temp-p db tn)) names)))
+           (res (if other-names
+                    (exec-drop-types-multi db other-names :if-exists if-exists :cascade cascade)
+                    (make-exec-result :command-p t :tag "DROP TYPE"))))
+      (when (and isolated-tx-p (< (length perm-names) (length names)))
+        (with-type-catalog-lock
+          (setf (gethash db *tx-drop-type-perm-names*)
+                (cons stmt perm-names))))
+      (when enum-keys
+        (with-type-catalog-lock
+          (let ((cur (gethash db *db-pg-enums*)))
+            (when cur
+              (let ((ht (%copy-enums-ht cur)))
+                (dolist (ek enum-keys) (remhash ek ht))
+                (if (> (hash-table-count ht) 0)
+                    (setf (gethash db *db-pg-enums*) ht)
+                    (remhash db *db-pg-enums*)))))
+          (let ((cmt-cur (gethash db *db-pg-comments*)))
+            (when cmt-cur
+              (let ((cmt-ht (%copy-comments-ht cmt-cur))
+                    (changed nil))
+                (dolist (ek enum-keys)
+                  (let ((ck (cons :type ek)))
+                    (when (nth-value 1 (gethash ck cmt-ht))
+                      (remhash ck cmt-ht)
+                      (setq changed t))))
+                (when changed
+                  (if (> (hash-table-count cmt-ht) 0)
+                      (setf (gethash db *db-pg-comments*) cmt-ht)
+                      (remhash db *db-pg-comments*)))))))
+        (db-mark-schema-dirty db))
+      res)))
+
+(defun exec-create-operator (db stmt)
+  "Execute PostgreSQL CREATE OPERATOR [schema.]name (option = value [, ...]).
+Requires non-empty name (42601), existing schema when qualified (3F000; 42501 for
+pg_catalog), and :function/:procedure option (42P17); rejects duplicate operator
+signature (42723). Copy-on-write in *DB-PG-OPERATORS*."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE OPERATOR is only supported in PostgreSQL dialect"))
+  (let* ((raw-name (asql.sql:stmt-create-operator-name stmt))
+         (norm-name (%pg-w56-norm-op-name raw-name)))
+    (unless norm-name
+      (error 'sql-runtime-error :code "42601"
+             :message "CREATE OPERATOR requires a non-empty operator name"))
+    (let* ((pairs (%pg-w56-parse-kv-options (asql.sql:stmt-create-operator-options stmt)
+                                            "operator"))
+           (fn (or (cdr (assoc :function pairs :test #'eq))
+                   (cdr (assoc :procedure pairs :test #'eq))))
+           (raw-left (cdr (assoc :leftarg pairs :test #'eq)))
+           (raw-right (cdr (assoc :rightarg pairs :test #'eq))))
+      (unless (and (stringp fn) (> (length (pg-trim-ws fn)) 0))
+        (error 'sql-runtime-error :code "42P17"
+               :message "operator function must be specified"))
+      (let* ((tr (pg-trim-ws raw-name))
+             (dot (position #\. tr :from-end t))
+             (sc-lc (when dot (string-downcase (pg-trim-ws (subseq tr 0 dot)))))
+             (op-part (if dot (pg-trim-ws (subseq tr (1+ dot))) tr))
+             (temp-p (and sc-lc (or (string= sc-lc "temp") (string= sc-lc "pg_temp"))))
+             (fn-clean (copy-seq (pg-trim-ws fn)))
+             (left-norm (when (and (stringp raw-left) (> (length (pg-trim-ws raw-left)) 0)
+                                   (not (string-equal (pg-trim-ws raw-left) "NONE")))
+                          (%pg-normalize-func-type raw-left)))
+             (right-norm (when (and (stringp raw-right) (> (length (pg-trim-ws raw-right)) 0)
+                                    (not (string-equal (pg-trim-ws raw-right) "NONE")))
+                           (%pg-normalize-func-type raw-right)))
+             (key (list norm-name left-norm right-norm))
+             (def (make-pg-operator-def :name (copy-seq norm-name)
+                                        :function fn-clean
+                                        :leftarg (and left-norm (copy-seq left-norm))
+                                        :rightarg (and right-norm (copy-seq right-norm))
+                                        :options (%pg-w55-deep-copy-value pairs))))
+        (with-type-catalog-lock
+          (when sc-lc
+            (cond
+              ((string= sc-lc "pg_catalog")
+               (error 'sql-runtime-error :code "42501"
+                      :message (format nil "permission denied to create \"pg_catalog.~A\"" op-part)))
+              ((or temp-p (string= sc-lc "main")) nil)
+              ((not (%pg-schema-known-locked-p db sc-lc))
+               (error 'sql-runtime-error :code "3F000"
+                      :message (format nil "schema \"~A\" does not exist" sc-lc)))))
+          (let ((cur (gethash db *db-pg-operators*)))
+            (when (and cur (nth-value 1 (gethash key cur)))
+              (error 'sql-runtime-error :code "42723"
+                     :message (format nil "operator \"~A\" already exists" norm-name)))
+            (let ((ht (or (%copy-operators-ht cur)
+                          (make-hash-table :test 'equal))))
+              (setf (gethash key ht) def
+                    (gethash db *db-pg-operators*) ht))))
+        (unless temp-p
+          (db-mark-schema-dirty db))))
+    (make-exec-result :command-p t :tag "CREATE OPERATOR")))
+
+(defun pg-lookup-operator (db name &optional leftarg rightarg)
+  "Return a fresh copy of PG-OPERATOR-DEF for (NAME LEFTARG RIGHTARG) on DB, or NIL."
+  (when (and db (stringp name) (> (length (pg-trim-ws name)) 0))
+    (let ((norm-name (%pg-w56-norm-op-name name))
+          (ln (when (and (stringp leftarg) (> (length (pg-trim-ws leftarg)) 0))
+                (%pg-normalize-func-type leftarg)))
+          (rn (when (and (stringp rightarg) (> (length (pg-trim-ws rightarg)) 0))
+                (%pg-normalize-func-type rightarg))))
+      (when norm-name
+        (with-type-catalog-lock
+          (let* ((ht (gethash db *db-pg-operators*))
+                 (def (and ht (gethash (list norm-name ln rn) ht))))
+            (when def (%copy-operator-def def))))))))
+
+(defun %pg-w56-resolve-index (db raw-name)
+  "Resolve index RAW-NAME to (values INDEX-HASH KEY INDEX TEMP-P) or (values NIL NIL NIL NIL)."
+  (when (and db (stringp raw-name) (> (length (pg-trim-ws raw-name)) 0))
+    (let ((trimmed (pg-trim-ws raw-name)))
+      (multiple-value-bind (sc base) (db-schema-qualifier trimmed)
+        (let* ((tht (db-temp-indexes db))
+               (mht (asql-db-indexes db))
+               (temp-qual (and sc (or (string-equal sc "temp") (string-equal sc "pg_temp"))))
+               (main-qual (and sc (or (string-equal sc "public") (string-equal sc "main")))))
+          (cond
+            (temp-qual
+             (let ((ix (and tht (gethash base tht))))
+               (when ix (values tht base ix t))))
+            ((and (null sc) tht (nth-value 1 (gethash base tht)))
+             (values tht base (gethash base tht) t))
+            (main-qual
+             (let ((ix (and mht (gethash base mht))))
+               (when ix (values mht base ix nil))))
+            ((and sc
+                  (not (and (asql-db-attached db) (attached-schema db (string-downcase sc))))
+                  (schema-exists-p db (string-downcase sc)))
+             (let ((ix (and mht (gethash trimmed mht))))
+               (when ix (values mht trimmed ix nil))))
+            (t
+             (multiple-value-bind (ih key) (index-location db trimmed)
+               (let ((ix (and ih (gethash key ih))))
+                 (when ix (values ih key ix nil)))))))))))
+
+(defun %pg-w56-norm-alter-index-action (raw)
+  (cond
+    ((keywordp raw) raw)
+    ((symbolp raw) (when raw (intern (string-upcase (symbol-name raw)) :keyword)))
+    ((stringp raw)
+     (let ((s (pg-trim-ws raw)))
+       (when (> (length s) 0)
+         (intern (string-upcase (substitute #\- #\Space (substitute #\- #\Tab s))) :keyword))))
+    (t nil)))
+
+(defun %pg-w56-first-str-arg (args)
+  (cond
+    ((stringp args) (pg-trim-ws args))
+    ((and (consp args) (stringp (car args))) (pg-trim-ws (car args)))
+    (t nil)))
+
+(defun exec-alter-index (db stmt)
+  "Execute PostgreSQL ALTER INDEX [IF EXISTS] name action [args ...].
+Missing index raises 42P01 unless IF EXISTS is set. Implements :rename-to
+preserving schema prefix and atomically migrating :index comments; validates
+args and refuses unimplemented actions loudly with SQL-UNSUPPORTED-ERROR (0A000)."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "ALTER INDEX is only supported in PostgreSQL dialect"))
+  (let ((raw-name (asql.sql:stmt-alter-index-name stmt))
+        (raw-action (asql.sql:stmt-alter-index-action stmt))
+        (args (asql.sql:stmt-alter-index-args stmt))
+        (if-exists (asql.sql:stmt-alter-index-if-exists stmt)))
+    (unless (and (stringp raw-name) (> (length (pg-trim-ws raw-name)) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message "ALTER INDEX requires a non-empty index name"))
+    (multiple-value-bind (ih old-key ix temp-p)
+        (%pg-w56-resolve-index db raw-name)
+      (unless ix
+        (if if-exists
+            (return-from exec-alter-index
+              (make-exec-result :command-p t :tag "ALTER INDEX"))
+            (error 'sql-runtime-error :code "42P01"
+                   :message (format nil "relation \"~A\" does not exist" raw-name))))
+      (let ((action (%pg-w56-norm-alter-index-action raw-action)))
+        (unless action
+          (error 'sql-runtime-error :code "42601"
+                 :message "ALTER INDEX requires an action"))
+        (case action
+          (:rename-to
+           (let ((new-name (%pg-w56-first-str-arg args)))
+             (unless (and new-name (> (length new-name) 0))
+               (error 'sql-runtime-error :code "42601"
+                      :message "ALTER INDEX RENAME TO requires a non-empty new name"))
+             (when (position #\. new-name)
+               (error 'sql-runtime-error :code "42601"
+                      :message "ALTER INDEX RENAME TO new name must not be schema-qualified"))
+             (let* ((dot (position #\. old-key :from-end t))
+                    (new-key (if dot
+                                 (concatenate 'string (subseq old-key 0 (1+ dot)) new-name)
+                                 new-name)))
+               (when (nth-value 1 (gethash new-key ih))
+                 (error 'sql-runtime-error :code "42P07"
+                        :message (format nil "relation \"~A\" already exists" new-key)))
+               (let* ((new-ix (copy-asql-index ix))
+                      (old-ck (cons :index (if temp-p
+                                               (concatenate 'string "pg_temp." (string-downcase old-key))
+                                               (%pg-w54-norm-ident-key old-key))))
+                      (new-ck (cons :index (if temp-p
+                                               (concatenate 'string "pg_temp." (string-downcase new-key))
+                                               (%pg-w54-norm-ident-key new-key))))
+                      (committed nil))
+                 (setf (asql-index-name new-ix) (copy-seq new-key))
+                 (unwind-protect
+                      (progn
+                        (remhash old-key ih)
+                        (setf (gethash new-key ih) new-ix)
+                        (with-type-catalog-lock
+                          (let ((cur (gethash db *db-pg-comments*)))
+                            (when cur
+                              (multiple-value-bind (v f) (gethash old-ck cur)
+                                (when f
+                                  (let ((ht (%copy-comments-ht cur)))
+                                    (remhash old-ck ht)
+                                    (setf (gethash new-ck ht) (if (stringp v) (copy-seq v) v))
+                                    (setf (gethash db *db-pg-comments*) ht)))))))
+                        (setq committed t))
+                   (unless committed
+                     (remhash new-key ih)
+                     (setf (gethash old-key ih) ix)))
+                 (%invalidate-index-flags-cache)
+                 (unless temp-p (db-mark-schema-dirty db))))))
+          (:attach-partition
+           (let ((part-name (%pg-w56-first-str-arg args)))
+             (unless (and part-name (> (length part-name) 0))
+               (error 'sql-runtime-error :code "42601"
+                      :message "ALTER INDEX ATTACH PARTITION requires a partition index name"))
+             (multiple-value-bind (pih pkey pix ptemp)
+                 (%pg-w56-resolve-index db part-name)
+               (declare (ignore pih pkey ptemp))
+               (unless pix
+                 (error 'sql-runtime-error :code "42P01"
+                        :message (format nil "relation \"~A\" does not exist" part-name)))))
+           (error 'sql-unsupported-error
+                  :message "ALTER INDEX ATTACH PARTITION is not supported"))
+          ((:set :reset)
+           (unless args
+             (error 'sql-runtime-error :code "42601"
+                    :message (format nil "ALTER INDEX ~A requires parameter arguments" action)))
+           (error 'sql-unsupported-error
+                  :message (format nil "ALTER INDEX ~A is not supported" action)))
+          (:set-tablespace
+           (let ((ts (%pg-w56-first-str-arg args)))
+             (unless (and ts (> (length ts) 0))
+               (error 'sql-runtime-error :code "42601"
+                      :message "ALTER INDEX SET TABLESPACE requires a tablespace name")))
+           (error 'sql-unsupported-error
+                  :message "ALTER INDEX SET TABLESPACE is not supported"))
+          (:set-schema
+           (let ((sc (%pg-w56-first-str-arg args)))
+             (unless (and sc (> (length sc) 0))
+               (error 'sql-runtime-error :code "42601"
+                      :message "ALTER INDEX SET SCHEMA requires a schema name"))
+             (unless (schema-exists-p db (string-downcase sc))
+               (error 'sql-runtime-error :code "3F000"
+                      :message (format nil "schema \"~A\" does not exist" sc))))
+           (error 'sql-unsupported-error
+                  :message "ALTER INDEX SET SCHEMA is not supported"))
+          ((:owner-to :depends-on-extension :no-depends-on-extension)
+           (let ((arg (%pg-w56-first-str-arg args)))
+             (unless (and arg (> (length arg) 0))
+               (error 'sql-runtime-error :code "42601"
+                      :message (format nil "ALTER INDEX ~A requires an argument" action))))
+           (error 'sql-unsupported-error
+                  :message (format nil "ALTER INDEX ~A is not supported" action)))
+          (otherwise
+           (error 'sql-unsupported-error
+                  :message (format nil "ALTER INDEX action ~S is not supported" action))))))
+    (make-exec-result :command-p t :tag "ALTER INDEX")))
+
+(defun exec-declare-cursor (db stmt)
+  "Execute PostgreSQL DECLARE name [options] CURSOR [WITH|WITHOUT HOLD] FOR query.
+Validates non-empty name & query (42601), requires an active transaction for
+non-HOLD cursors (25P01), and rejects duplicate cursor name (42P03).
+Stores copy-on-write in *DB-PG-CURSORS*."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DECLARE CURSOR is only supported in PostgreSQL dialect"))
+  (let* ((raw-name (asql.sql:stmt-declare-cursor-name stmt))
+         (options (asql.sql:stmt-declare-cursor-options stmt))
+         (query (asql.sql:stmt-declare-cursor-query stmt)))
+    (unless (and (stringp raw-name) (> (length (pg-trim-ws raw-name)) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message "DECLARE CURSOR requires a non-empty cursor name"))
+    (unless query
+      (error 'sql-runtime-error :code "42601"
+             :message "DECLARE CURSOR requires a query"))
+    (unless (or (%pg-w56-cursor-hold-p options) (asql-db-tx-active db))
+      (error 'sql-runtime-error :code "25P01"
+             :message "DECLARE CURSOR can only be used in transaction blocks"))
+    (let ((key (string-downcase (pg-trim-ws raw-name))))
+      (with-type-catalog-lock
+        (let ((cur (gethash db *db-pg-cursors*)))
+          (when (and cur (nth-value 1 (gethash key cur)))
+            (error 'sql-runtime-error :code "42P03"
+                   :message (format nil "cursor \"~A\" already exists" key)))
+          (let ((ht (or (%copy-cursors-ht cur)
+                        (make-hash-table :test 'equal)))
+                (def (make-pg-cursor-def :name (copy-seq key)
+                                         :options (%pg-w55-deep-copy-value options)
+                                         :query (%pg-w55-deep-copy-value query))))
+            (setf (gethash key ht) def
+                  (gethash db *db-pg-cursors*) ht)))))
+    (make-exec-result :command-p t :tag "DECLARE CURSOR")))
+
+(defun pg-lookup-cursor (db name)
+  "Return a fresh copy of PG-CURSOR-DEF for NAME on DB, or NIL."
+  (when (and db (stringp name) (> (length (pg-trim-ws name)) 0))
+    (let ((key (string-downcase (pg-trim-ws name))))
+      (with-type-catalog-lock
+        (let* ((ht (gethash db *db-pg-cursors*))
+               (def (and ht (gethash key ht))))
+          (when def (%copy-cursor-def def)))))))
+
+(defun %pg-w56-merge-target-name (raw)
+  "Unwrap MERGE target string or (:only \"[schema.]table\") form; return trimmed string or NIL."
+  (let ((name (cond
+                ((stringp raw) raw)
+                ((and (consp raw) (eq (car raw) :only) (stringp (second raw)) (null (cddr raw)))
+                 (second raw))
+                (t nil))))
+    (when (and name (> (length (pg-trim-ws name)) 0))
+      (pg-trim-ws name))))
+
+(defun exec-merge (db stmt)
+  "Validate MERGE INTO [ONLY] target USING source ON cond WHEN ... and report 0A000.
+Validates non-empty target (42601), target table exists (42P01; 42809 for non-table),
+non-nil source (42601), and string source relation exists (42P01)."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "MERGE is only supported in PostgreSQL dialect"))
+  (let ((target (%pg-w56-merge-target-name (asql.sql:stmt-merge-target stmt)))
+        (source (asql.sql:stmt-merge-source stmt)))
+    (unless target
+      (error 'sql-runtime-error :code "42601"
+             :message "MERGE requires a non-empty target table name"))
+    (multiple-value-bind (kind obj canon) (%pg-w54-resolve-rel db target)
+      (declare (ignore obj canon))
+      (unless kind
+        (error 'sql-runtime-error :code "42P01"
+               :message (format nil "relation \"~A\" does not exist" target)))
+      (unless (eq kind :table)
+        (error 'sql-runtime-error :code "42809"
+               :message (format nil "\"~A\" is not a table" target))))
+    (unless source
+      (error 'sql-runtime-error :code "42601"
+             :message "MERGE requires a USING source"))
+    (when (stringp source)
+      (unless (> (length (pg-trim-ws source)) 0)
+        (error 'sql-runtime-error :code "42601"
+               :message "MERGE requires a non-empty USING source"))
+      (multiple-value-bind (skind sobj scanon) (%pg-w54-resolve-rel db source)
+        (declare (ignore sobj scanon))
+        (unless skind
+          (error 'sql-runtime-error :code "42P01"
+                 :message (format nil "relation \"~A\" does not exist" source)))))
+    (error 'sql-runtime-error :code "0A000"
+           :message "MERGE statement is not supported")))
 
 (defun %table-constraint-key (db tbl)
   "Stable key for TBL inside *DB-TABLE-CONSTRAINTS*, isolating TEMP tables."
@@ -10690,9 +11509,10 @@ Returns (VALUES updated-infos clean-uniques)."
                               :collation (string-upcase
                                           (or (asql.sql::col-def-collation cd) "BINARY"))
                               :generated-expr (let ((ge (asql.sql::col-def-generated-expr cd)))
-                                                (if (and (consp ge) (eq (car ge) :identity))
-                                                    nil
-                                                    ge))
+                                                (when (and (consp ge) (eq (car ge) :identity))
+                                                  (error 'sql-unsupported-error
+                                                         :message "GENERATED AS IDENTITY columns are not supported"))
+                                                ge)
                               :generated-text (asql.sql::col-def-generated-text cd)
                               :generated-stored-p (asql.sql::col-def-generated-stored-p cd)
                               :checks (mapcar (lambda (c)
