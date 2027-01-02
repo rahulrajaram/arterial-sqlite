@@ -39,6 +39,12 @@ CHECK constraints such as `CHECK((value).x <= (value).y)').")
   "Cons `(expr . alias)' recorded when a SELECT-item rewrite supplies a default
 output column name.")
 
+(defvar *pg-order-using-custom-ops* nil
+  "Set to T during `parse-statement' when any ORDER BY ... USING clause uses a
+non-standard operator (anything other than `<', `>', `pg_catalog.<', or
+`pg_catalog.>'), causing `parse-statement' to wrap the statement in
+`(:order-by-using <stmt>)' so executors cannot silently treat it as `:asc'.")
+
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(*pg-enable-next-ast*
             parse-pg-tvf-ref
@@ -1907,6 +1913,17 @@ or (when ALLOW-RPAREN-P) directly closed by a matching `)'."
                         (not (punct-p (peek) "*")))
                    (setq res (make-col-expr :table (col-expr-name res)
                                             :name (parse-name "field name"))))
+                  ((and *pg-enable-next-ast*
+                        (star-expr-p res)
+                        (stringp (star-expr-table res)))
+                   (if (punct-p (peek) "*")
+                       (if *pg-in-select-item-p*
+                           (advance-tok)
+                           (progn
+                             (advance-tok)
+                             (unsupported "composite field access on parenthesized expressions is not supported")))
+                       (setq res (make-col-expr :table (star-expr-table res)
+                                                :name (parse-name "field name")))))
                   ((and *pg-in-select-item-p*
                         (not (punct-p (peek) "*"))
                         (%pg-json-each-key-equiv res))
@@ -3022,6 +3039,42 @@ bare 1-argument `json(b)_each[_text](arg)' call, else NIL."
 (defun parse-select-list ()
   (parse-comma-list #'parse-select-item))
 
+(defun %parse-pg-order-using-op ()
+  "Parse the operator following PostgreSQL `ORDER BY ... USING'.
+Returns a normalized operator string (e.g. \"<\", \">\", \"pg_catalog.<\",
+\"~<~\", \"*<\").  Signals `sql-syntax-error' (42601) when malformed."
+  (if (accept-kw "operator")
+      (let ((schema nil))
+        (expect-punct *p-lparen*)
+        (when (and (name-at-p 0) (punct-at-p 1 *p-dot*))
+          (setq schema (string-downcase (parse-name "schema name")))
+          (advance-tok))
+        (unless (and (eq (svref *tkinds* *tpos*) :punct)
+                     (not (punct-at-p 0 *p-rparen*)))
+          (syntax-err "expected operator symbol in USING OPERATOR(...)"))
+        (let ((op-str
+                (with-output-to-string (out)
+                  (loop while (and (eq (svref *tkinds* *tpos*) :punct)
+                                   (not (punct-at-p 0 *p-rparen*)))
+                        do (princ (svref *tvals* *tpos*) out)
+                           (advance-tok)))))
+          (expect-punct *p-rparen*)
+          (if schema
+              (concatenate 'string schema "." op-str)
+              op-str)))
+      (let ((op-str
+              (with-output-to-string (out)
+                (loop while (and (eq (svref *tkinds* *tpos*) :punct)
+                                 (let ((pv (svref *tvals* *tpos*)))
+                                   (not (or (string= pv ",") (string= pv ")")
+                                            (string= pv "(") (string= pv ";")
+                                            (string= pv "[") (string= pv "]")))))
+                      do (princ (svref *tvals* *tpos*) out)
+                         (advance-tok)))))
+        (when (= (length op-str) 0)
+          (syntax-err "expected operator after USING"))
+        op-str)))
+
 (defun parse-order-item ()
   (let ((e (parse-expr))
         (dir :asc)
@@ -3029,33 +3082,23 @@ bare 1-argument `json(b)_each[_text](arg)' call, else NIL."
     (cond ((accept-kw *kw-asc*) (setq dir :asc))
           ((accept-kw *kw-desc*) (setq dir :desc))
           ((and (postgres-dialect-p) (accept-kw "using"))
-           (if (accept-kw "operator")
+           (if *pg-enable-next-ast*
+               (let ((op-str (%parse-pg-order-using-op)))
+                 (cond
+                   ((or (string= op-str "<") (string= op-str "pg_catalog.<"))
+                    (setq dir :asc))
+                   ((or (string= op-str ">") (string= op-str "pg_catalog.>"))
+                    (setq dir :desc))
+                   (t
+                    (setq dir (list :using-op op-str)
+                          *pg-order-using-custom-ops* t))))
                (progn
-                 (expect-punct *p-lparen*)
-                 (when (and (name-at-p 0) (punct-at-p 1 *p-dot*))
-                   (advance-tok)
-                   (advance-tok))
-                 (unless (eq (svref *tkinds* *tpos*) :punct)
-                   (syntax-err "expected operator symbol in USING OPERATOR(...)"))
-                 (loop while (and (eq (svref *tkinds* *tpos*) :punct)
-                                  (not (eq (svref *tkinds* *tpos*) :eof))
-                                  (not (punct-at-p 0 *p-rparen*)))
-                       do (advance-tok))
-                 (expect-punct *p-rparen*))
-               (let ((saw-op nil))
-                 (loop while (and (eq (svref *tkinds* *tpos*) :punct)
-                                  (let ((pv (svref *tvals* *tpos*)))
-                                    (not (or (eq pv *p-comma*) (eq pv *p-rparen*)
-                                             (eq pv *p-lparen*) (eq pv *p-semi*)
-                                             (equal pv "[") (equal pv "]")))))
-                       do (setq saw-op t) (advance-tok))
-                 (unless saw-op
-                   (syntax-err "expected operator after USING"))))
-           (when (accept-kw *kw-nulls*)
-             (cond ((accept-kw *kw-first*) nil)
-                   ((accept-kw *kw-last*) nil)
-                   (t (syntax-err "expected FIRST or LAST after NULLS"))))
-           (unsupported "ORDER BY ... USING operator is not supported")))
+                 (%parse-pg-order-using-op)
+                 (when (accept-kw *kw-nulls*)
+                   (cond ((accept-kw *kw-first*) nil)
+                         ((accept-kw *kw-last*) nil)
+                         (t (syntax-err "expected FIRST or LAST after NULLS"))))
+                 (unsupported "ORDER BY ... USING operator is not supported")))))
     (when (accept-kw *kw-nulls*)
       (cond ((accept-kw *kw-first*) (setq nulls :first))
             ((accept-kw *kw-last*) (setq nulls :last))
@@ -8499,7 +8542,8 @@ raises 0A000."
       (list op dir count cursor-name))))
 
 (defun parse-statement ()
-  (let* ((pos *tpos*)
+  (let* ((*pg-order-using-custom-ops* nil)
+         (pos *tpos*)
          (kind (svref *tkinds* pos))
          (stmt
            (cond
@@ -8577,7 +8621,9 @@ raises 0A000."
                         ((eq tag :unsupported)
                          (unsupported "statement ~A is not supported" (string-upcase (svref *tvals* pos))))
                         (t (syntax-err "expected a SQL statement"))))))))))
-    stmt))
+    (if *pg-order-using-custom-ops*
+        (list :order-by-using stmt)
+        stmt)))
 
 (defun skip-semicolons ()
   (do () ((not (accept-cpunct *p-semi*)))))
