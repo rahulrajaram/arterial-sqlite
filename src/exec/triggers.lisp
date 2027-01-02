@@ -956,22 +956,28 @@ per inserted row with autoincrement values already assigned."
             (where (stmt-update-where stmt))
             (from (stmt-update-from stmt))
             (returning (stmt-update-returning stmt))
-            (rplan (when returning (returning-plan returning alias cnamev)))
             (tkey (asql-table-name tbl))
             (orig (copy-list (asql-table-rows tbl)))
             (src (when from (build-from from db params nil)))
             (fgroups (when src (rsource-groups src)))
             (frows (when src (rsource-rows src)))
             (allgroups (when src (append groups fgroups)))
+            (pg-ret-from (and (postgres-dialect-p) returning from))
+            (rplan (when returning
+                     (if pg-ret-from
+                         (%returning-plan-groups returning allgroups)
+                         (returning-plan returning alias cnamev))))
             (count 0)
-            (changed nil))
+            (changed nil)
+            (ret-rows nil))
        (validate-active-triggers db tbl :update setcols)
        (let ((*validated-trigger-key* (list tkey :update (or setcols t)))
              (before-trs (collect-triggers db tkey :update :before setcols))
              (after-trs (collect-triggers db tkey :update :after setcols)))
        (dolist (r orig)
          (let ((matched nil)
-               (newrow nil))
+               (newrow nil)
+               (match-fr nil))
            (if from
                (dolist (fr frows)
                  (unless matched
@@ -982,7 +988,7 @@ per inserted row with autoincrement values already assigned."
                          (dolist (s resolved)
                            (setf (aref nr (car s)) (eval-expr (cdr s) ec)))
                          (compute-generated-columns tbl nr db params)
-                         (setq matched t newrow nr))))))
+                         (setq matched t newrow nr match-fr fr))))))
                (let ((ec (make-ectx :frame (row->frame groups r)
                                     :outers nil :db db :params params)))
                  (when (or (null where) (sql-truthy-p (eval-expr where ec)))
@@ -1005,6 +1011,12 @@ per inserted row with autoincrement values already assigned."
                (validate-row-set tbl (asql-table-rows tbl) (list newrow) db params)
                (incf count)
                (push newrow changed)
+               (when (and pg-ret-from rplan)
+                 (let ((ret-ec (make-ectx
+                                :frame (row->frame allgroups (concat-rows newrow match-fr))
+                                :outers nil :db db :params params)))
+                   (push (mapcar (lambda (p) (eval-expr (car p) ret-ec)) rplan)
+                         ret-rows)))
                (%fire-trigger-list db after-trs tkey :update setcols params
                                    r newrow)))))
        (when (> count 0)
@@ -1012,13 +1024,16 @@ per inserted row with autoincrement values already assigned."
          (when (fboundp 'sort-without-rowid-rows)
            (funcall 'sort-without-rowid-rows tbl))
          (db-mark-table-dirty db tname))
-       (let ((changed (nreverse changed)))
+       (let ((changed (nreverse changed))
+             (ret-rows (nreverse ret-rows)))
          (if rplan
              (make-exec-result :columns (mapcar #'cdr rplan)
-                               :rows (mapcar (lambda (r)
-                                               (returning-eval rplan alias cnamev r
-                                                               db params))
-                                             changed)
+                               :rows (if pg-ret-from
+                                         ret-rows
+                                         (mapcar (lambda (r)
+                                                   (returning-eval rplan alias cnamev r
+                                                                   db params))
+                                                 changed))
                                :command-p t :tag (format nil "UPDATE ~D" count))
              (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count)))))))))
 
