@@ -3999,16 +3999,15 @@ dimension mixed with a slice."
       (make-func-expr :name "__asql_pg_array_sub_set"
                       :args (list* base-expr rhs (mapcar #'second brackets)))))
 
-(defun %parse-pg-subscript-assignment (col tbl-qual)
-  "Parse `[s1]...[sn] = rhs' after consuming COL[.].
-Returns (values KIND SPEC RHS BASE-COL-EXPR) where:
+(defun %parse-pg-subscript-target ()
+  "Parse one or more `[s1]...[sn]' subscript/slice brackets starting at `['.
+Returns (values KIND SPEC) where:
   - KIND is `:jsonb' and SPEC is the list of key exprs for string-keyed JSONB
-    subscript assignments (routed to `__asql_pg_jsonb_sub_set'), or
+    subscripts (routed to `__asql_pg_jsonb_sub_set'), or
   - KIND is `:array' and SPEC is the list of `(SLICE-P LO-OR-IDX HI)' triples
-    for array/integer/expr/slice assignments (routed to
+    for array/integer/expr/slice subscripts (routed to
     `__asql_pg_array_sub_set' or `__asql_pg_array_slice_set').
-Raises SQLSTATE 42804 for JSONB slices or float literal keys, and 0A000 for
-DEFAULT RHS."
+Raises SQLSTATE 42804 for JSONB slices or float literal keys."
   (let ((keys nil)
         (brackets nil)
         (saw-str-key nil)
@@ -4025,22 +4024,35 @@ DEFAULT RHS."
             (progn
               (when str-k (setq saw-str-key t))
               (push k keys)))))
+    (when (and saw-slice (or slice-str-key saw-str-key))
+      (error 'sql-runtime-error :code "42804"
+             :message "jsonb subscripting does not support slices"))
+    (if saw-str-key
+        (progn
+          (setq keys (nreverse keys))
+          (dolist (k keys)
+            (when (and (lit-expr-p k) (floatp (lit-expr-value k)))
+              (error 'sql-runtime-error :code "42804"
+                     :message "cannot subscript type jsonb because key is not integer or text")))
+          (values :jsonb keys))
+        (values :array (nreverse brackets)))))
+
+(defun %parse-pg-subscript-assignment (col tbl-qual)
+  "Parse `[s1]...[sn] = rhs' after consuming COL[.].
+Returns (values KIND SPEC RHS BASE-COL-EXPR) where:
+  - KIND is `:jsonb' and SPEC is the list of key exprs for string-keyed JSONB
+    subscript assignments (routed to `__asql_pg_jsonb_sub_set'), or
+  - KIND is `:array' and SPEC is the list of `(SLICE-P LO-OR-IDX HI)' triples
+    for array/integer/expr/slice assignments (routed to
+    `__asql_pg_array_sub_set' or `__asql_pg_array_slice_set').
+Raises SQLSTATE 42804 for JSONB slices or float literal keys, and 0A000 for
+DEFAULT RHS."
+  (multiple-value-bind (kind spec) (%parse-pg-subscript-target)
     (expect-punct "=")
     (let ((rhs (%parse-pg-set-rhs-expr)))
       (when (eq rhs :default)
         (unsupported "cannot set an array element to DEFAULT"))
-      (when (and saw-slice (or slice-str-key saw-str-key))
-        (error 'sql-runtime-error :code "42804"
-               :message "jsonb subscripting does not support slices"))
-      (if saw-str-key
-          (progn
-            (setq keys (nreverse keys))
-            (dolist (k keys)
-              (when (and (lit-expr-p k) (floatp (lit-expr-value k)))
-                (error 'sql-runtime-error :code "42804"
-                       :message "cannot subscript type jsonb because key is not integer or text")))
-            (values :jsonb keys rhs (make-col-expr :table tbl-qual :name col)))
-          (values :array (nreverse brackets) rhs (make-col-expr :table tbl-qual :name col))))))
+      (values kind spec rhs (make-col-expr :table tbl-qual :name col)))))
 
 (defun parse-assignment-list (&optional target-table)
   "Parse `col = expr [, col = expr ...]' (and PG `(col1, col2) = [ROW](e1, e2)')
@@ -4322,28 +4334,31 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
                          (let ((nv (svref vals (1+ pos))))
                            (or (eq nv *kw-select*) (eq nv *kw-with*))))))
       (when (< pos max-pos) (incf pos))
-      (let ((cols nil)
-            (saw-subscript nil))
+      (let ((cols nil))
         (loop
           (let ((ck (svref kinds pos)))
             (unless (or (eq ck :ident) (eq ck :qident))
               (setq *tpos* pos)
               (syntax-err "expected identifier"))
-            (push (svref vals pos) cols)
-            (when (< pos max-pos) (incf pos)))
-          (when (and (postgres-dialect-p)
-                     (eq (svref kinds pos) :punct)
-                     (or (string= (svref vals pos) "[")
-                         (eq (svref vals pos) *p-dot*)))
-            (setq *tpos* pos
-                  saw-subscript t)
-            (loop while (or (punct-at-p 0 "[") (punct-at-p 0 *p-dot*)) do
+            (let ((col (svref vals pos)))
+              (when (< pos max-pos) (incf pos))
               (cond
-                ((accept-punct "[")
-                 (%parse-pg-subscript-bracket))
-                ((accept-punct *p-dot*)
-                 (parse-name "field name"))))
-            (setq pos *tpos*))
+                ((and (postgres-dialect-p)
+                      (eq (svref kinds pos) :punct)
+                      (string= (svref vals pos) "["))
+                 (setq *tpos* pos)
+                 (multiple-value-bind (kind spec) (%parse-pg-subscript-target)
+                   (when (punct-at-p 0 *p-dot*)
+                     (unsupported "composite field target in INSERT is not supported"))
+                   (push (list :subscript col kind spec) cols))
+                 (setq pos *tpos*))
+                ((and (postgres-dialect-p)
+                      (eq (svref kinds pos) :punct)
+                      (eq (svref vals pos) *p-dot*))
+                 (setq *tpos* pos)
+                 (unsupported "composite field target in INSERT is not supported"))
+                (t
+                 (push col cols)))))
           (if (and (eq (svref kinds pos) :punct)
                    (eq (svref vals pos) *p-comma*))
               (when (< pos max-pos) (incf pos))
@@ -4353,9 +4368,6 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
           (setq *tpos* pos)
           (syntax-err "expected \")\""))
         (when (< pos max-pos) (incf pos))
-        (when saw-subscript
-          (setq *tpos* pos)
-          (unsupported "subscripted column target in INSERT is not supported"))
         (setq columns (nreverse cols))))
     (setq *tpos* pos)
     (cond
@@ -5170,41 +5182,60 @@ explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
   "T while parsing the key list of CREATE INDEX (see PARSE-PREFIX).")
 
 (defun parse-index-key ()
-  "Parse one CREATE INDEX key: an expression optionally followed by ASC/DESC.
-Returns (values EXPRESSION SOURCE-TEXT)."
+  "Parse one CREATE INDEX key: an expression optionally followed by
+COLLATE c, operator class, ASC/DESC (and NULLS FIRST/LAST rejected in PG).
+Returns (values EXPRESSION SOURCE-TEXT COLLATION OPCLASS)."
   (let* ((start *tpos*)
          (e (let ((*index-key-context* t)) (parse-expr)))
-         (txt (token-span-full-text start)))
+         (txt (token-span-full-text start))
+         (coll nil)
+         (opclass nil))
     (when (postgres-dialect-p)
-      (when (accept-kw "collate")
-        (parse-name "collation name")
-        (unsupported "COLLATE in CREATE INDEX is not supported"))
+      (when (collate-expr-p e)
+        (when (collate-expr-p (collate-expr-arg e))
+          (syntax-err "multiple COLLATE clauses in CREATE INDEX key"))
+        (setq coll (collate-expr-collation e)
+              e (collate-expr-arg e)))
+      (when (and (null coll) (accept-kw "collate"))
+        (setq coll (parse-collation-name)))
       (when (and (name-at-p 0)
+                 (not (kw-at-p 0 "collate"))
                  (not (kw-at-p 0 "asc"))
                  (not (kw-at-p 0 "desc"))
-                 (not (kw-at-p 0 "nulls")))
-        (parse-name "operator class")
-        (unsupported "operator class in CREATE INDEX is not supported")))
+                 (not (kw-at-p 0 "nulls"))
+                 (not (punct-at-p 0 *p-comma*))
+                 (not (punct-at-p 0 *p-rparen*)))
+        (setq opclass (parse-table-name "operator class"))))
     (cond ((accept-kw "asc") nil)
           ((accept-kw "desc") nil))
     (when (and (postgres-dialect-p) (accept-kw "nulls"))
       (unless (or (accept-kw "first") (accept-kw "last"))
         (syntax-err "expected FIRST or LAST after NULLS"))
       (unsupported "NULLS FIRST/LAST in CREATE INDEX is not supported"))
-    (values e txt)))
+    (values e txt coll opclass)))
 
 (defun parse-index-key-list ()
-  "Parse the comma separated key list of CREATE INDEX into (EXPRS . TEXTS)."
+  "Parse the comma separated key list of CREATE INDEX.
+Returns (values (EXPRS . TEXTS) KEY-COLLS KEY-OPCLASSES) where KEY-COLLS and
+KEY-OPCLASSES are NIL when all entries are omitted, else positional lists."
   (let ((exprs nil)
         (texts nil)
+        (colls nil)
+        (opclasses nil)
         (go-on t))
     (do ()
         ((not go-on))
-      (multiple-value-bind (e txt) (parse-index-key)
+      (multiple-value-bind (e txt coll opclass) (parse-index-key)
         (push e exprs)
-        (push txt texts))
+        (push txt texts)
+        (push coll colls)
+        (push opclass opclasses))
       (setq go-on (accept-punct ",")))
-    (cons (nreverse exprs) (nreverse texts))))
+    (let ((rcolls (nreverse colls))
+          (rops (nreverse opclasses)))
+      (values (cons (nreverse exprs) (nreverse texts))
+              (when (some #'identity rcolls) rcolls)
+              (when (some #'identity rops) rops)))))
 
 (defun parse-create-view (temp &optional or-replace)
   "Parse `VIEW [IF NOT EXISTS] name [(cols)] AS <select>' after CREATE [OR REPLACE] [TEMP] VIEW."
@@ -5656,6 +5687,89 @@ after DROP."
                              :if-exists ie
                              :cascade cascade)))
 
+(defun %parse-pg-seq-int (what)
+  "Parse an optional-sign integer literal for PostgreSQL CREATE SEQUENCE options."
+  (let ((neg nil))
+    (cond ((accept-punct "-") (setq neg t))
+          ((accept-punct "+") nil))
+    (let ((tok (peek)))
+      (unless (eq (token-kind tok) :int)
+        (syntax-err "expected integer value after ~A" what))
+      (let ((v (token-val tok)))
+        (next-tok)
+        (if neg (- v) v)))))
+
+(defun %make-stmt-create-sequence-compat (name temp if-not-exists options)
+  "Construct S249's `stmt-create-sequence' when loaded, else fail closed with 0A000."
+  (let ((ctor (find-symbol "MAKE-STMT-CREATE-SEQUENCE" "ASQL.SQL")))
+    (if (and ctor (fboundp ctor))
+        (funcall ctor :name name :temp temp
+                      :if-not-exists if-not-exists
+                      :options options)
+        (unsupported "CREATE SEQUENCE AST struct is not loaded"))))
+
+(defun parse-create-sequence (temp)
+  "Parse PostgreSQL `SEQUENCE [IF NOT EXISTS] [schema.]name [options...]'
+after CREATE [TEMP|TEMPORARY].
+Options plist keys (in source order; omitted keys are absent):
+  :as <type-str>, :increment <int>, :minvalue <int|:none>,
+  :maxvalue <int|:none>, :start <int>, :cache <int>,
+  :cycle <t|nil>, :owned-by <\"tbl.col\"|\"schema.tbl.col\"|:none>."
+  (let ((ine (parse-if-not-exists))
+        (name (parse-table-name "sequence name"))
+        (seen nil)
+        (opt-pairs nil))
+    (flet ((add-opt (key val)
+             (when (member key seen :test #'eq)
+               (syntax-err "conflicting or redundant options"))
+             (push key seen)
+             (push (cons key val) opt-pairs)))
+      (loop while (not (or (eof-now-p) (punct-p (peek) ";"))) do
+        (cond
+          ((accept-kw "as")
+           (unless (name-token-p (peek))
+             (syntax-err "expected type name after AS"))
+           (add-opt :as (parse-type-name-raw)))
+          ((accept-kw "increment")
+           (accept-kw "by")
+           (add-opt :increment (%parse-pg-seq-int "INCREMENT")))
+          ((accept-kw "minvalue")
+           (add-opt :minvalue (%parse-pg-seq-int "MINVALUE")))
+          ((accept-kw "maxvalue")
+           (add-opt :maxvalue (%parse-pg-seq-int "MAXVALUE")))
+          ((accept-kw "start")
+           (accept-kw "with")
+           (add-opt :start (%parse-pg-seq-int "START")))
+          ((accept-kw "cache")
+           (add-opt :cache (%parse-pg-seq-int "CACHE")))
+          ((accept-kw "cycle")
+           (add-opt :cycle t))
+          ((accept-kw "no")
+           (cond
+             ((accept-kw "minvalue") (add-opt :minvalue :none))
+             ((accept-kw "maxvalue") (add-opt :maxvalue :none))
+             ((accept-kw "cycle") (add-opt :cycle nil))
+             (t (syntax-err "expected MINVALUE, MAXVALUE, or CYCLE after NO"))))
+          ((accept-kw "owned")
+           (expect-kw "by")
+           (if (accept-kw "none")
+               (add-opt :owned-by :none)
+               (let ((p1 (parse-name "table or column name")))
+                 (expect-punct ".")
+                 (let ((p2 (parse-name "column or table name")))
+                   (if (accept-punct ".")
+                       (add-opt :owned-by
+                                (concatenate 'string p1 "." p2 "."
+                                             (parse-name "column name")))
+                       (add-opt :owned-by
+                                (concatenate 'string p1 "." p2)))))))
+          (t
+           (syntax-err "unrecognized CREATE SEQUENCE option: ~A"
+                       (token-val (peek)))))))
+    (let ((options (loop for (k . v) in (nreverse opt-pairs)
+                         nconc (list k v))))
+      (%make-stmt-create-sequence-compat name temp ine options))))
+
 (defun parse-create-schema ()
   "Parse PostgreSQL `CREATE SCHEMA [IF NOT EXISTS]
 {schema_name [AUTHORIZATION role_spec] | AUTHORIZATION role_spec}
@@ -5716,7 +5830,8 @@ after DROP."
          (let ((ine (parse-if-not-exists))
                (name nil) (table nil) (cols nil)
                (pred nil) (ptext nil)
-               (key-exprs nil) (key-texts nil))
+               (key-exprs nil) (key-texts nil)
+               (key-colls nil) (key-opclasses nil))
            (unless (and (postgres-dialect-p) (kw-at-p 0 *kw-on*))
              (setq name (parse-name "index name")))
            (expect-kw "on")
@@ -5730,8 +5845,11 @@ after DROP."
                (unless (string-equal method "btree")
                  (unsupported "index access method ~A is not supported" method))))
            (expect-punct "(")
-           (let ((kl (parse-index-key-list)))
-             (setq key-exprs (car kl) key-texts (cdr kl)))
+           (multiple-value-bind (kl kcolls kops) (parse-index-key-list)
+             (setq key-exprs (car kl)
+                   key-texts (cdr kl)
+                   key-colls kcolls
+                   key-opclasses kops))
            (expect-punct ")")
            (when (accept-kw "where")
              (let ((start *tpos*))
@@ -5745,11 +5863,18 @@ after DROP."
                      key-exprs nil
                      key-texts nil)
                (setq cols nil))
-           (make-stmt-create-index :name name :table table :columns cols
-                                   :unique unique :if-not-exists ine
-                                   :predicate pred :predicate-text ptext
-                                   :key-exprs key-exprs
-                                   :key-texts key-texts)))
+           (let ((stmt (make-stmt-create-index :name name :table table :columns cols
+                                               :unique unique :if-not-exists ine
+                                               :predicate pred :predicate-text ptext
+                                               :key-exprs key-exprs
+                                               :key-colls key-colls
+                                               :key-texts key-texts)))
+             (when key-opclasses
+               (let ((acc (find-symbol "STMT-CREATE-INDEX-KEY-OPCLASSES" "ASQL.SQL")))
+                 (if (and acc (fboundp (list 'setf acc)))
+                     (funcall (fdefinition (list 'setf acc)) key-opclasses stmt)
+                     (unsupported "operator class in CREATE INDEX requires stmt-create-index-key-opclasses slot"))))
+             stmt)))
         ((accept-kw "view")
          (when unique (unsupported "UNIQUE is not valid for VIEW"))
          (when recursive (unsupported "CREATE RECURSIVE VIEW is not supported"))
@@ -5786,10 +5911,15 @@ after DROP."
          (when unique (syntax-err "UNIQUE is not valid before SCHEMA"))
          (when temp (syntax-err "TEMPORARY is not valid for SCHEMA"))
          (parse-create-schema))
+        ((and (postgres-dialect-p) (accept-kw "sequence"))
+         (when or-replace (syntax-err "OR REPLACE is not valid for SEQUENCE"))
+         (when recursive (syntax-err "RECURSIVE is not valid for SEQUENCE"))
+         (when unique (syntax-err "UNIQUE is not valid before SEQUENCE"))
+         (parse-create-sequence temp))
         ((and (postgres-dialect-p)
               (eq (svref *tkinds* *tpos*) :ident)
               (member (svref *tvals* *tpos*)
-                      '("rule" "sequence" "role" "user"
+                      '("rule" "role" "user"
                         "cast" "policy" "operator" "procedure" "aggregate"
                         "extension" "collation" "conversion" "publication"
                         "subscription" "server" "tablespace" "statistics"
