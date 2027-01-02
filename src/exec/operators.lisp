@@ -2444,6 +2444,85 @@ Returns (VALUES rounded-kind rounded-sign rounded-mag-int target-scale msb-exp).
                     (%pg-float-only-array-type-p (colinfo-type (aref tcols ci))))))))))
     (t nil)))
 
+(defun %pg-int-cast-type-name-p (ty)
+  "True when TY denotes a PostgreSQL signed integer cast target."
+  (and (stringp ty)
+       (member (string-upcase (pg-trim-ws ty))
+               '("INTEGER" "INT" "INT2" "INT4" "INT8"
+                 "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
+               :test #'string=)))
+
+(defun %pg-numeric-ast-p (e ec)
+  "True when AST expression E is provably PostgreSQL NUMERIC/DECIMAL (not float4/float8)."
+  (cond
+    ((null e) nil)
+    ((cast-expr-p e)
+     (and (%pg-parse-numeric-cast-type (cast-expr-type e)) t))
+    ((and (unary-expr-p e) (member (unary-expr-op e) '(:neg :pos :plus :abs)))
+     (%pg-numeric-ast-p (unary-expr-arg e) ec))
+    ((func-expr-p e)
+     (let ((fn (string-downcase (func-expr-name e)))
+           (args (func-expr-args e)))
+       (cond
+         ((string= fn "nullif")
+          (and args (%pg-numeric-ast-p (first args) ec)))
+         ((member fn '("coalesce" "ifnull") :test #'string=)
+          (and (some (lambda (a) (%pg-numeric-ast-p a ec)) args)
+               (not (some (lambda (a) (%pg-float-only-ast-p a ec)) args))))
+         (t nil))))
+    ((case-expr-p e)
+     (let ((branches (append (mapcar #'cdr (case-expr-whens e))
+                             (when (case-expr-else e) (list (case-expr-else e))))))
+       (and (some (lambda (b) (%pg-numeric-ast-p b ec)) branches)
+            (not (some (lambda (b) (%pg-float-only-ast-p b ec)) branches)))))
+    ((case-node-p e)
+     (let* ((has-op (not (null (case-node-operand e))))
+            (branches (append (mapcar (lambda (w) (if has-op (second w) (cdr w)))
+                                      (case-node-whens e))
+                              (when (case-node-else e) (list (case-node-else e))))))
+       (and (some (lambda (b) (%pg-numeric-ast-p b ec)) branches)
+            (not (some (lambda (b) (%pg-float-only-ast-p b ec)) branches)))))
+    ((subquery-expr-p e)
+     (let ((fe (%pg-subquery-first-expr (subquery-expr-query e))))
+       (and fe (%pg-numeric-ast-p fe ec))))
+    ((and ec (col-expr-p e) (ectx-db ec))
+     (multiple-value-bind (ci ok)
+         (%resolve-colinfo-scoped (ectx-db ec) (col-expr-table e) (col-expr-name e) nil ec)
+       (and ok ci (colinfo-type ci) (%pg-parse-numeric-cast-type (colinfo-type ci)) t)))
+    ((and ec (colref-node-p e) (ectx-db ec) (ectx-frame ec))
+     (let* ((gs (rowframe-groups (ectx-frame ec)))
+            (gi (colref-node-gi e))
+            (g (if (= gi 0) (car gs) (nth gi gs))))
+       (when g
+         (let ((tbl (%cvec-owner-table (ectx-db ec) (colgroup-alias g) (colgroup-names g)))
+               (ci (colref-node-ci e)))
+           (when tbl
+             (let ((tcols (asql-table-columns tbl)))
+               (and (< ci (length tcols))
+                    (colinfo-type (aref tcols ci))
+                    (%pg-parse-numeric-cast-type (colinfo-type (aref tcols ci)))
+                    t)))))))
+    (t nil)))
+
+(defun %pg-cast-numeric-to-int (v ty)
+  "Cast PostgreSQL NUMERIC value V to integer type TY with half-away-from-zero rounding."
+  (when (sql-null-p v)
+    (return-from %pg-cast-numeric-to-int +sql-null+))
+  (let* ((u (string-upcase (pg-trim-ws ty)))
+         (pg-ty (pg-int-type-name u)))
+    (multiple-value-bind (kind sign sig dec-exp) (%pg-number-to-decimal-parts v)
+      (when (eq kind :nan)
+        (error 'sql-runtime-error :code "0A000"
+               :message (format nil "cannot convert NaN to ~A" pg-ty)))
+      (when (or (eq kind :pos-inf) (eq kind :neg-inf))
+        (error 'sql-runtime-error :code "0A000"
+               :message (format nil "cannot convert infinity to ~A" pg-ty)))
+      (multiple-value-bind (rk rs rmag rscale msb-exp)
+          (%pg-round-decimal-parts kind sign sig dec-exp 0)
+        (declare (ignore rscale msb-exp))
+        (let ((iv (if (eq rk :zero) 0 (* rs rmag))))
+          (pg-int-cast-result iv u))))))
+
 (defun %pg-eval-pg-round (args ec)
   "Evaluate PostgreSQL ROUND(x) or ROUND(x, n) matching PG 17.12 semantics."
   (when (or (< (length args) 1) (> (length args) 2))
@@ -8540,15 +8619,36 @@ Raises SQLSTATE 22023 on invalid syntax."
     ((cast-expr-p e)
      (let* ((inner (cast-expr-arg e))
             (ty (cast-expr-type e))
-            (v (if (and (postgres-dialect-p)
-                        (or (%pg-array-type-name-p ty)
-                            (%pg-vector-type-name-p ty))
-                        (func-expr-p inner)
-                        (string-equal (func-expr-name inner) "__asql_pg_array_lit")
-                        (null (func-expr-args inner)))
-                   "{}"
-                   (eval-expr inner ec))))
+            (regclass->oid-p (and (postgres-dialect-p)
+                                  (%pg-oid-type-name-p ty)
+                                  (cast-expr-p inner)
+                                  (%pg-regclass-type-name-p (cast-expr-type inner))))
+            (num-cast-int-p (and (postgres-dialect-p)
+                                 (%pg-int-cast-type-name-p ty)
+                                 (%pg-numeric-ast-p inner ec)))
+            (raw-num-lit-p (and num-cast-int-p
+                                (cast-expr-p inner)
+                                (not (nth-value 1 (%pg-parse-numeric-cast-type (cast-expr-type inner))))
+                                (lit-expr-p (cast-expr-arg inner))
+                                (stringp (lit-expr-value (cast-expr-arg inner)))))
+            (v (cond
+                 (regclass->oid-p
+                  (eval-expr (cast-expr-arg inner) ec))
+                 (raw-num-lit-p
+                  (lit-expr-value (cast-expr-arg inner)))
+                 ((and (postgres-dialect-p)
+                       (or (%pg-array-type-name-p ty)
+                           (%pg-vector-type-name-p ty))
+                       (func-expr-p inner)
+                       (string-equal (func-expr-name inner) "__asql_pg_array_lit")
+                       (null (func-expr-args inner)))
+                  "{}")
+                 (t (eval-expr inner ec)))))
        (cond
+         (regclass->oid-p
+          (%pg-regclass->oid v (ectx-db ec)))
+         (num-cast-int-p
+          (%pg-cast-numeric-to-int v ty))
          ((and (postgres-dialect-p) (%pg-vector-type-name-p ty))
           (%pg-cast-vector inner v ty ec))
          ((and (postgres-dialect-p)
@@ -8610,7 +8710,7 @@ Raises SQLSTATE 22023 on invalid syntax."
                (%row-like-p inner))
           v)
          ((and (postgres-dialect-p)
-               (string-equal (pg-trim-ws ty) "regclass"))
+               (%pg-regclass-type-name-p ty))
           (%pg-oid->regclass v (ectx-db ec)))
          ((and (postgres-dialect-p) (%pg-json-or-jsonb-type-name-p ty))
           (%pg-cast-to-json-or-jsonb inner v ty ec))
@@ -12315,20 +12415,199 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
       (setf h (logand #xffffffff (* h 16777619))))
     (+ 16384 (mod h (- 2147483647 16384)))))
 
+(defparameter *pg-catalog-relname-oids*
+  '(("pg_class" . 1259)
+    ("pg_type" . 1247)
+    ("pg_attribute" . 1249)
+    ("pg_namespace" . 2615)
+    ("pg_constraint" . 2606)
+    ("pg_index" . 2610)
+    ("pg_attrdef" . 2604)
+    ("pg_trigger" . 2620)
+    ("pg_inherits" . 2611)
+    ("pg_proc" . 1255)
+    ("pg_database" . 1262)
+    ("pg_am" . 2601)
+    ("pg_collation" . 3456)
+    ("pg_policy" . 3256)
+    ("pg_statistic_ext" . 3381)
+    ("pg_publication" . 6104)
+    ("pg_publication_rel" . 6106)
+    ("pg_publication_namespace" . 6237))
+  "Canonical PostgreSQL 17.12 pg_catalog relation OIDs.")
+
+(defun %pg-regclass-type-name-p (ty)
+  (and (stringp ty)
+       (let ((s (pg-trim-ws ty)))
+         (or (string-equal s "regclass")
+             (string-equal s "pg_catalog.regclass")))))
+
+(defun %pg-oid-type-name-p (ty)
+  (and (stringp ty)
+       (let ((s (pg-trim-ws ty)))
+         (or (string-equal s "oid")
+             (string-equal s "pg_catalog.oid")))))
+
+(defun %pg-regclass-unquote-part (raw)
+  "Normalize one identifier part for regclass parsing (case-folds unquoted names)."
+  (let* ((s (pg-trim-ws raw))
+         (n (length s)))
+    (when (= n 0)
+      (error 'sql-runtime-error :code "42602" :message "invalid name syntax"))
+    (if (and (>= n 2) (char= (char s 0) #\") (char= (char s (1- n)) #\"))
+        (let ((out nil)
+              (i 1)
+              (end (1- n)))
+          (loop while (< i end) do
+            (let ((ch (char s i)))
+              (cond
+                ((char= ch #\")
+                 (when (or (>= (1+ i) end) (char/= (char s (1+ i)) #\"))
+                   (error 'sql-runtime-error :code "42602" :message "invalid name syntax"))
+                 (push #\" out)
+                 (incf i 2))
+                (t (push ch out) (incf i)))))
+          (when (null out)
+            (error 'sql-runtime-error :code "42602" :message "invalid name syntax"))
+          (coerce (nreverse out) 'string))
+        (string-downcase s))))
+
+(defun %pg-parse-regclass-ident (raw)
+  "Parse optional schema-qualified relation name RAW into (VALUES schema relname)."
+  (let* ((s (pg-trim-ws raw))
+         (n (length s))
+         (parts nil)
+         (start 0)
+         (in-q nil)
+         (i 0))
+    (when (= n 0)
+      (error 'sql-runtime-error :code "42602" :message "invalid name syntax"))
+    (loop while (< i n) do
+      (let ((ch (char s i)))
+        (cond
+          ((char= ch #\")
+           (if (and in-q (< (1+ i) n) (char= (char s (1+ i)) #\"))
+               (incf i 2)
+               (progn (setq in-q (not in-q)) (incf i))))
+          ((and (not in-q) (char= ch #\.))
+           (push (subseq s start i) parts)
+           (setq start (1+ i))
+           (incf i))
+          (t (incf i)))))
+    (when in-q
+      (error 'sql-runtime-error :code "42602" :message "invalid name syntax"))
+    (push (subseq s start n) parts)
+    (let ((plist (nreverse parts)))
+      (cond
+        ((= (length plist) 1)
+         (values nil (%pg-regclass-unquote-part (first plist))))
+        ((= (length plist) 2)
+         (values (%pg-regclass-unquote-part (first plist))
+                 (%pg-regclass-unquote-part (second plist))))
+        (t
+         (error 'sql-runtime-error :code "42602" :message "invalid name syntax"))))))
+
+(defun %pg-lookup-ht-relname (ht relkind name)
+  (when ht
+    (multiple-value-bind (val found) (gethash name ht)
+      (declare (ignore val))
+      (if found
+          (values (pg-class-oid relkind name) name)
+          (let ((hit nil))
+            (maphash (lambda (k v)
+                       (declare (ignore v))
+                       (when (and (null hit) (string-equal k name))
+                         (setq hit k)))
+                     ht)
+            (when hit
+              (values (pg-class-oid relkind hit) hit)))))))
+
+(defun %pg-resolve-regclass-name (raw db)
+  "Resolve PostgreSQL relation name RAW to (VALUES oid canonical-name), raising 42P01/42602."
+  (multiple-value-bind (schema name) (%pg-parse-regclass-ident raw)
+    (flet ((find-catalog ()
+             (let ((hit (assoc name *pg-catalog-relname-oids* :test #'string=)))
+               (when hit
+                 (return-from %pg-resolve-regclass-name
+                   (values (cdr hit) (car hit))))))
+           (find-temp ()
+             (when db
+               (multiple-value-bind (oid nm)
+                   (%pg-lookup-ht-relname (asql-db-temp-tables db) "r" name)
+                 (when oid
+                   (return-from %pg-resolve-regclass-name (values oid nm))))
+               (when (fboundp 'asql-db-temp-views)
+                 (multiple-value-bind (oid nm)
+                     (%pg-lookup-ht-relname (asql-db-temp-views db) "v" name)
+                   (when oid
+                     (return-from %pg-resolve-regclass-name (values oid nm)))))))
+           (find-main ()
+             (when db
+               (multiple-value-bind (oid nm)
+                   (%pg-lookup-ht-relname (asql-db-tables db) "r" name)
+                 (when oid
+                   (return-from %pg-resolve-regclass-name (values oid nm))))
+               (multiple-value-bind (oid nm)
+                   (%pg-lookup-ht-relname (asql-db-indexes db) "i" name)
+                 (when oid
+                   (return-from %pg-resolve-regclass-name (values oid nm))))
+               (multiple-value-bind (oid nm)
+                   (%pg-lookup-ht-relname (db-main-views db) "v" name)
+                 (when oid
+                   (return-from %pg-resolve-regclass-name (values oid nm)))))))
+      (cond
+        ((and schema (string= schema "pg_catalog")) (find-catalog))
+        ((and schema (string= schema "pg_temp")) (find-temp))
+        ((and schema (string= schema "public")) (find-main))
+        (schema nil)
+        (t (find-temp)
+           (find-main)
+           (find-catalog)))
+      (error 'sql-runtime-error :code "42P01"
+             :message (format nil "relation \"~A\" does not exist"
+                              (pg-trim-ws raw))))))
+
+(defun %pg-regclass-numeric-str-p (s)
+  "True when trimmed string S is a decimal integer literal suitable for regclass OID input."
+  (let* ((n (length s))
+         (start (if (and (> n 0) (or (char= (char s 0) #\-) (char= (char s 0) #\+))) 1 0)))
+    (and (> n start)
+         (every #'digit-char-p (subseq s start)))))
+
+(defun %pg-regclass->oid (v db)
+  "Resolve PostgreSQL regclass input V to its numeric OID, raising 42P01/42602 as needed."
+  (cond
+    ((sql-null-p v) +sql-null+)
+    ((integerp v) (pg-coerce-oid-int v))
+    ((stringp v)
+     (let ((trimmed (pg-trim-ws v)))
+       (cond
+         ((= (length trimmed) 0)
+          (error 'sql-runtime-error :code "42602" :message "invalid name syntax"))
+         ((%pg-regclass-numeric-str-p trimmed)
+          (pg-parse-oid trimmed))
+         (t
+          (nth-value 0 (%pg-resolve-regclass-name trimmed db))))))
+    (t (sql-cast-pg v "OID"))))
+
 (defun %pg-oid->regclass (v db)
-  "Resolve a PostgreSQL relation OID (or text value) to a regclass name."
+  "Resolve a PostgreSQL relation OID (or text relation name) to a regclass name."
   (cond
     ((sql-null-p v) +sql-null+)
     (t
-     (let ((oid (cond ((integerp v) v)
-                      ((and (stringp v) (> (length v) 0) (every #'digit-char-p v))
-                       (parse-integer v))
-                      (t nil))))
+     (let* ((trimmed (when (stringp v) (pg-trim-ws v)))
+            (oid (cond ((integerp v) (pg-coerce-oid-int v))
+                       ((and trimmed (%pg-regclass-numeric-str-p trimmed))
+                        (pg-parse-oid trimmed))
+                       (t nil))))
        (cond
+         ((and (null oid) (stringp v))
+          (nth-value 1 (%pg-resolve-regclass-name v db)))
          ((null oid) (sql-to-text v))
-         ((= oid 1259) "pg_class")
+         ((= oid 0) "-")
          (t
-          (or (and db
+          (or (car (rassoc oid *pg-catalog-relname-oids*))
+              (and db
                    (or (dolist (n (pg-sorted-table-names db))
                          (when (= (pg-class-oid "r" n) oid) (return n)))
                        (let ((tt (asql-db-temp-tables db))
@@ -12344,7 +12623,7 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
                          (when (= (pg-class-oid "i" n) oid) (return n)))
                        (dolist (n (pg-sorted-view-names db))
                          (when (= (pg-class-oid "v" n) oid) (return n)))))
-              (sql-to-text v))))))))
+              (sql-to-text oid))))))))
 
 (defun pg-format-type-name (typname)
   "Format a pg_type.typname the way PostgreSQL's format_type(oid, -1) does."
