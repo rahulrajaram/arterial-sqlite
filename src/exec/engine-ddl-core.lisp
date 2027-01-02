@@ -4216,10 +4216,26 @@ SQLite by refusing non-constant DEFAULT expressions on non-empty tables."
         (setf (gethash db *db-table-constraints*) snap)
         (remhash db *db-table-constraints*))))
 
+(defvar *db-alter-multi-lock*
+  #+sbcl (sb-thread:make-mutex :name "asql-alter-multi-lock")
+  #-sbcl nil
+  "Outer lock serializing ALTER constraint/multi-action DDL (strictly outside *DB-TYPE-CATALOG-LOCK*).")
+
+(defvar *in-alter-multi-lock* nil)
+
+(defun %call-with-alter-multi-lock (fn)
+  (if *in-alter-multi-lock*
+      (funcall fn)
+      (let ((*in-alter-multi-lock* t))
+        #+sbcl (sb-thread:with-mutex (*db-alter-multi-lock*) (funcall fn))
+        #-sbcl (funcall fn))))
+
 (defun exec-alter-add-constraint (db stmt)
   "ALTER TABLE tbl ADD [CONSTRAINT cname] (PRIMARY KEY | UNIQUE | CHECK | FOREIGN KEY) ...
 Validates existing rows (unless NOT VALID), updates catalog metadata, and clears caches."
-  (let* ((tname (asql.sql::stmt-alter-add-constraint-table stmt))
+  (%call-with-alter-multi-lock
+   (lambda ()
+     (let* ((tname (asql.sql::stmt-alter-add-constraint-table stmt))
          (cname (asql.sql::stmt-alter-add-constraint-cname stmt))
          (kind (asql.sql::stmt-alter-add-constraint-kind stmt))
          (req-cols (asql.sql::stmt-alter-add-constraint-columns stmt))
@@ -4379,7 +4395,7 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
       (clear-table-row-caches tbl)
       (db-mark-table-dirty db tname)
       (db-mark-schema-dirty db)
-      (make-exec-result :command-p t :tag "ALTER TABLE"))))
+      (make-exec-result :command-p t :tag "ALTER TABLE"))))))
 
 (defun %clone-table-columns (cols)
   "Return a fresh vector of copied COLINFO structs."
@@ -4434,11 +4450,16 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
   (and (= (length cols-a) (length cols-b))
        (every (lambda (c) (member c cols-b :test #'string=)) cols-a)))
 
-(defun %fk-def-matches-parent-pk-p (db pkey ctbl fk-def pk-cols)
-  "T when FK-DEF on CTBL references PKEY's exact PK-COLS column set."
-  (when (and fk-def (string= (db-catalog-key db (asql.sql::fk-def-parent fk-def)) pkey))
-    (let ((pcols (or (asql.sql::fk-def-cols fk-def) pk-cols)))
-      (%same-col-set-p pk-cols pcols))))
+(defun %fk-def-matches-parent-pk-p (db ptbl ctbl fk-def pk-cols)
+  "T when FK-DEF on CTBL resolves directly to PTBL and matches its exact PK-COLS set."
+  (when fk-def
+    (let* ((pname (asql.sql::fk-def-parent fk-def))
+           (resolved (if (table-temp-p db ctbl)
+                         (find-table-for-query db pname)
+                         (find-table db pname))))
+      (when (eq resolved ptbl)
+        (let ((pcols (or (asql.sql::fk-def-cols fk-def) pk-cols)))
+          (%same-col-set-p pk-cols pcols))))))
 
 (defun %drop-dependent-pk-fks (db pkey ptbl pk-cols)
   "Remove all FOREIGN KEY constraints (including self-references) referencing
@@ -4457,17 +4478,19 @@ PKEY/PTBL's exact PK-COLS set.  Marks modified child tables dirty."
           (let* ((ci (aref newcols i))
                  (fks (colinfo-fks ci)))
             (when fks
-              (let ((kept (remove-if
-                           (lambda (fk) (%fk-def-matches-parent-pk-p db pkey ctbl fk pk-cols))
-                           fks)))
-                (when (/= (length kept) (length fks))
-                  (setf (colinfo-fks ci) kept
-                        changed t))))))
+              (let ((kept nil))
+                (dolist (fk fks)
+                  (if (%fk-def-matches-parent-pk-p db ptbl ctbl fk pk-cols)
+                      (progn
+                        (push fk removed-fks)
+                        (setq changed t))
+                      (push fk kept)))
+                (setf (colinfo-fks ci) (nreverse kept))))))
         (let ((tfks (asql-table-foreign-keys ctbl)))
           (when tfks
             (let ((kept nil))
               (dolist (entry tfks)
-                (if (%fk-def-matches-parent-pk-p db pkey ctbl (second entry) pk-cols)
+                (if (%fk-def-matches-parent-pk-p db ptbl ctbl (second entry) pk-cols)
                     (progn
                       (push entry removed-fks)
                       (setq changed t))
@@ -4481,7 +4504,9 @@ PKEY/PTBL's exact PK-COLS set.  Marks modified child tables dirty."
              db ctbl
              (lambda (ent)
                (and (eq (second ent) :foreign-key)
-                    (member (third ent) removed-fks :test #'eq)))))
+                    (or (member (third ent) removed-fks :test #'eq)
+                        (and (consp (third ent))
+                             (member (second (third ent)) removed-fks :test #'eq)))))))
           (setf (asql-table-col-hash ctbl) nil
                 (asql-table-col-names-cache ctbl) nil)
           (clear-table-row-caches ctbl)
@@ -4491,81 +4516,83 @@ PKEY/PTBL's exact PK-COLS set.  Marks modified child tables dirty."
   "ALTER TABLE tname DROP CONSTRAINT [IF EXISTS] cname [CASCADE | RESTRICT].
 Removes named constraints (or PG default *_pkey / *_key / *_fkey names),
 clearing caches and marking the table and schema dirty."
-  (let* ((tbl (require-table db tname))
-         (entry (or (%lookup-table-constraint db tbl cname)
-                    (%find-default-constraint db tbl cname))))
-    (unless entry
-      (when if-exists
-        (return-from exec-alter-drop-constraint
-          (make-exec-result :command-p t :tag "ALTER TABLE")))
-      (error 'sql-runtime-error :code "42704"
-             :message (format nil "constraint \"~A\" of relation \"~A\" does not exist"
-                              cname tname)))
-    (let ((kind (second entry))
-          (payload (third entry))
-          (cols (asql-table-columns tbl)))
-      (ecase kind
-        (:primary-key
-         (when (postgres-dialect-p)
-           (let ((pkey (if (table-temp-p db tbl) tname (db-catalog-key db tname)))
-                 (pk-cols (loop for i below (length cols)
-                                when (colinfo-primary-key (aref cols i))
-                                  collect (colinfo-name (aref cols i)))))
-             (if cascade
-                 (%drop-dependent-pk-fks db pkey tbl pk-cols)
-                 (dolist (spec (fk-child-specs-referencing db pkey tbl))
-                   (let* ((ctbl (first spec))
-                          (pcols (fk-parent-col-names db (third spec) (asql-table-name ctbl))))
-                     (when (%same-col-set-p pk-cols pcols)
-                       (error 'sql-runtime-error :code "2BP01"
-                              :message (format nil "cannot drop constraint ~A on table ~A because other objects depend on it"
-                                               cname tname))))))))
-         (let ((newcols (%clone-table-columns (asql-table-columns tbl))))
-           (dotimes (i (length newcols))
-             (let ((ci (aref newcols i)))
-               (when (colinfo-primary-key ci)
-                 (setf (colinfo-primary-key ci) nil
-                       (colinfo-pk-ordinal ci) 0
-                       (colinfo-pk-desc ci) nil
-                       (colinfo-autoincrement ci) nil))))
-           (setf (asql-table-columns tbl) newcols)))
-        (:unique
-         (cond
-           ((and (consp payload) (eq (car payload) :col-unique))
-            (let ((newcols (%clone-table-columns cols)))
-              (setf (colinfo-unique (aref newcols (cdr payload))) nil)
+  (%call-with-alter-multi-lock
+   (lambda ()
+     (let* ((tbl (require-table db tname))
+            (entry (or (%lookup-table-constraint db tbl cname)
+                       (%find-default-constraint db tbl cname))))
+       (unless entry
+         (when if-exists
+           (return-from exec-alter-drop-constraint
+             (make-exec-result :command-p t :tag "ALTER TABLE")))
+         (error 'sql-runtime-error :code "42704"
+                :message (format nil "constraint \"~A\" of relation \"~A\" does not exist"
+                                 cname tname)))
+       (let ((kind (second entry))
+             (payload (third entry))
+             (cols (asql-table-columns tbl)))
+         (ecase kind
+           (:primary-key
+            (when (postgres-dialect-p)
+              (let ((pkey (if (table-temp-p db tbl) tname (db-catalog-key db tname)))
+                    (pk-cols (loop for i below (length cols)
+                                   when (colinfo-primary-key (aref cols i))
+                                     collect (colinfo-name (aref cols i)))))
+                (if cascade
+                    (%drop-dependent-pk-fks db pkey tbl pk-cols)
+                    (dolist (spec (fk-child-specs-referencing db pkey tbl))
+                      (let* ((ctbl (first spec))
+                             (pcols (fk-parent-col-names db (third spec) (asql-table-name ctbl))))
+                        (when (%same-col-set-p pk-cols pcols)
+                          (error 'sql-runtime-error :code "2BP01"
+                                 :message (format nil "cannot drop constraint ~A on table ~A because other objects depend on it"
+                                                  cname tname))))))))
+            (let ((newcols (%clone-table-columns (asql-table-columns tbl))))
+              (dotimes (i (length newcols))
+                (let ((ci (aref newcols i)))
+                  (when (colinfo-primary-key ci)
+                    (setf (colinfo-primary-key ci) nil
+                          (colinfo-pk-ordinal ci) 0
+                          (colinfo-pk-desc ci) nil
+                          (colinfo-autoincrement ci) nil))))
               (setf (asql-table-columns tbl) newcols)))
-           (t
-            (let* ((us (asql-table-uniques tbl))
-                   (target (or (find payload us :test #'eq)
-                               (find payload us :test #'equal))))
+           (:unique
+            (cond
+              ((and (consp payload) (eq (car payload) :col-unique))
+               (let ((newcols (%clone-table-columns cols)))
+                 (setf (colinfo-unique (aref newcols (cdr payload))) nil)
+                 (setf (asql-table-columns tbl) newcols)))
+              (t
+               (let* ((us (asql-table-uniques tbl))
+                      (target (or (find payload us :test #'eq)
+                                  (find payload us :test #'equal))))
+                 (when target
+                   (setf (asql-table-uniques tbl) (remove target us :test #'eq :count 1)))))))
+           (:check
+            (let* ((cks (asql-table-checks tbl))
+                   (target (or (find payload cks :test #'eq)
+                               (find payload cks :test #'equal))))
               (when target
-                (setf (asql-table-uniques tbl) (remove target us :test #'eq :count 1)))))))
-        (:check
-         (let* ((cks (asql-table-checks tbl))
-                (target (or (find payload cks :test #'eq)
-                            (find payload cks :test #'equal))))
-           (when target
-             (setf (asql-table-checks tbl) (remove target cks :test #'eq :count 1)))))
-        (:foreign-key
-         (cond
-           ((and (consp payload) (eq (car payload) :col-fk))
-            (let ((newcols (%clone-table-columns cols)))
-              (setf (colinfo-fks (aref newcols (cdr payload))) nil)
-              (setf (asql-table-columns tbl) newcols)))
-           (t
-            (let* ((fks (asql-table-foreign-keys tbl))
-                   (target (or (find payload fks :test #'eq)
-                               (find payload fks :test #'equal))))
-              (when target
-                (setf (asql-table-foreign-keys tbl) (remove target fks :test #'eq :count 1))))))))
-      (%unregister-table-constraint db tbl cname)
-      (setf (asql-table-col-hash tbl) nil
-            (asql-table-col-names-cache tbl) nil)
-      (clear-table-row-caches tbl)
-      (db-mark-table-dirty db tname)
-      (db-mark-schema-dirty db)
-      (make-exec-result :command-p t :tag "ALTER TABLE"))))
+                (setf (asql-table-checks tbl) (remove target cks :test #'eq :count 1)))))
+           (:foreign-key
+            (cond
+              ((and (consp payload) (eq (car payload) :col-fk))
+               (let ((newcols (%clone-table-columns cols)))
+                 (setf (colinfo-fks (aref newcols (cdr payload))) nil)
+                 (setf (asql-table-columns tbl) newcols)))
+              (t
+               (let* ((fks (asql-table-foreign-keys tbl))
+                      (target (or (find payload fks :test #'eq)
+                                  (find payload fks :test #'equal))))
+                 (when target
+                   (setf (asql-table-foreign-keys tbl) (remove target fks :test #'eq :count 1))))))))
+         (%unregister-table-constraint db tbl cname)
+         (setf (asql-table-col-hash tbl) nil
+               (asql-table-col-names-cache tbl) nil)
+         (clear-table-row-caches tbl)
+         (db-mark-table-dirty db tname)
+         (db-mark-schema-dirty db)
+         (make-exec-result :command-p t :tag "ALTER TABLE"))))))
 
 (defun exec-alter-column-set-not-null (db tname cname)
   "ALTER TABLE tname ALTER COLUMN cname SET NOT NULL.
@@ -4616,20 +4643,6 @@ Refuses with SQLSTATE 42P16 if CNAME belongs to a PRIMARY KEY."
     (db-mark-table-dirty db tname)
     (db-mark-schema-dirty db)
     (make-exec-result :command-p t :tag "ALTER TABLE")))
-
-(defvar *db-alter-multi-lock*
-  #+sbcl (sb-thread:make-mutex :name "asql-alter-multi-lock")
-  #-sbcl nil
-  "Outer lock serializing EXEC-ALTER-TABLE-ACTIONS (strictly outside *DB-TYPE-CATALOG-LOCK*).")
-
-(defvar *in-alter-multi-lock* nil)
-
-(defun %call-with-alter-multi-lock (fn)
-  (if *in-alter-multi-lock*
-      (funcall fn)
-      (let ((*in-alter-multi-lock* t))
-        #+sbcl (sb-thread:with-mutex (*db-alter-multi-lock*) (funcall fn))
-        #-sbcl (funcall fn))))
 
 (defun exec-alter-table-actions (db actions &optional params)
   "Execute a sequence of ALTER TABLE ACTIONS atomically.
