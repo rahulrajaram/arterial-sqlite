@@ -435,17 +435,26 @@ Caller holds *DB-TYPE-CATALOG-LOCK*."
 Caller holds *DB-TYPE-CATALOG-LOCK*.
 Returns (VALUES skind key-lc local-lc raw-schema), where SKIND is one of
 :unqualified, :temp, :main, :pg-catalog, :user, or :unknown; KEY-LC is
-`local-lc' for unqualified/public/temp and `<schema>.<local>' for :user."
+`local-lc' for unqualified/public/temp and `<schema>.<local>' for :user.
+When `public' carries a `:dropped t' tombstone, `public.<rel>' resolves to
+:unknown (while `main.<rel>' remains :main)."
   (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name name)
-    (if (and (eq skind :unknown)
-             raw-schema
-             (not (string= raw-schema "information_schema"))
-             (%pg-schema-known-locked-p db raw-schema))
-        (values :user
-                (concatenate 'string raw-schema "." local-lc)
-                local-lc
-                raw-schema)
-        (values skind local-lc local-lc raw-schema))))
+    (cond
+      ((and (eq skind :main)
+            raw-schema
+            (string= raw-schema "public")
+            (not (%pg-schema-known-locked-p db "public")))
+       (values :unknown local-lc local-lc raw-schema))
+      ((and (eq skind :unknown)
+            raw-schema
+            (not (string= raw-schema "information_schema"))
+            (%pg-schema-known-locked-p db raw-schema))
+       (values :user
+               (concatenate 'string raw-schema "." local-lc)
+               local-lc
+               raw-schema))
+      (t
+       (values skind local-lc local-lc raw-schema)))))
 
 (defun %pg-parse-relation-schema (db name)
   "Locked wrapper around %PG-PARSE-RELATION-SCHEMA-LOCKED."
@@ -1669,10 +1678,8 @@ all descendant partitions in the partition catalogs. Caller holds
     (when (gethash key seen)
       (return-from %pg-collect-partition-rows-locked nil))
     (setf (gethash key seen) t)
-    (let* ((qual (if tp
-                     (concatenate 'string "pg_temp." rel-lc)
-                     (%pg-qualify-perm-key rel-lc)))
-           (tbl (%pg-lookup-part-table-locked db qual))
+    (let* ((ht (if tp (asql-db-temp-tables db) (asql-db-tables db)))
+           (tbl (and ht (gethash rel-lc ht)))
            (acc nil))
       (when tbl
         (dolist (row (asql-table-rows tbl))
@@ -1780,12 +1787,9 @@ STRATEGY is :RANGE, :LIST, or :HASH; KEY-COLS is a non-empty list of column name
     (unless pdef
       (error 'sql-runtime-error :code "42P17"
              :message (format nil "\"~A\" is not partitioned" pl-lc)))
-    (let ((target-ht (gethash db (if parent-temp-p *db-temp-partitions* *db-partitions*))))
-      (multiple-value-bind (ptbl p-tbl-temp)
-          (%pg-lookup-part-table-locked db (if parent-temp-p
-                                               (concatenate 'string "pg_temp." pl-lc)
-                                               (%pg-qualify-perm-key pl-lc)))
-        (declare (ignore p-tbl-temp))
+    (let ((target-ht (gethash db (if parent-temp-p *db-temp-partitions* *db-partitions*)))
+          (pht (if parent-temp-p (asql-db-temp-tables db) (asql-db-tables db))))
+      (let ((ptbl (and pht (gethash pl-lc pht))))
         (unless ptbl
           (error 'sql-runtime-error :code "42P01"
                  :message (format nil "relation \"~A\" does not exist" pl-lc)))
@@ -2055,7 +2059,7 @@ Caller holds *DB-TYPE-CATALOG-LOCK*. Returns (VALUES schema-kind key-lc local-lc
 
 (defun %pg-validate-part-child-schema-locked (db child &optional temp-p)
   "Validate CHILD schema prefix (3F000 unknown, 42501 pg_catalog, 42601 temp in non-temp schema).
-Caller holds *DB-TYPE-CATALOG-LOCK*. Returns (VALUES schema-kind key-lc local-lc)."
+Caller holds *DB-TYPE-CATALOG-LOCK*. Returns (VALUES schema-kind key-lc local-lc raw-schema)."
   (multiple-value-bind (cskind ckey clocal raw-cschema)
       (%pg-parse-relation-schema-locked db child)
     (when (eq cskind :unknown)
@@ -2067,7 +2071,7 @@ Caller holds *DB-TYPE-CATALOG-LOCK*. Returns (VALUES schema-kind key-lc local-lc
     (when (and temp-p (member cskind '(:main :user) :test #'eq))
       (error 'sql-runtime-error :code "42601"
              :message "cannot create temporary partition in non-temporary schema"))
-    (values cskind ckey clocal)))
+    (values cskind ckey clocal raw-cschema)))
 
 (defun %pg-validate-part-child-schema (db child &optional temp-p)
   "Validate CHILD schema prefix (3F000 unknown, 42501 pg_catalog, 42601 temp in non-temp schema)."
@@ -2116,6 +2120,7 @@ by this call is removed (never a concurrent creator's table). Respects IF NOT EX
              (lookup-name (cond
                             (is-temp (concatenate 'string "pg_temp." local-lc))
                             ((eq skind :user) key-lc)
+                            ((eq skind :main) (concatenate 'string raw-schema "." local-lc))
                             (t (concatenate 'string "public." local-lc)))))
         ;; Serialize pre-tbl -> exec-create-table -> register -> rollback outside
         ;; *db-type-catalog-lock* so exec-create-table can acquire the catalog lock
@@ -2159,22 +2164,23 @@ and 42P17 (bound/persistence)."
   (unless (asql-partition-bound-p bound)
     (error 'sql-runtime-error :code "42P17"
            :message "partition bound must be an ASQL-PARTITION-BOUND struct"))
-  (multiple-value-bind (cskind ckey clocal)
-      (%pg-validate-part-child-schema db name temp)
-    (when (= (length clocal) 0)
-      (error 'sql-runtime-error :code "42601"
-             :message "partition table name must be non-empty"))
-    (let* ((child-temp-p (or (eq cskind :temp) (not (null temp))))
-           (cat-ht (if child-temp-p (asql-db-temp-tables db) (asql-db-tables db)))
-           (cat-key (cond
-                      (child-temp-p clocal)
-                      ((eq cskind :user) ckey)
-                      (t (db-catalog-key db clocal))))
-           (lookup-child (cond
-                           (child-temp-p (concatenate 'string "pg_temp." clocal))
-                           ((eq cskind :user) ckey)
-                           (t (concatenate 'string "public." clocal)))))
-      (with-type-catalog-lock
+  (with-type-catalog-lock
+    (multiple-value-bind (cskind ckey clocal raw-cschema)
+        (%pg-validate-part-child-schema-locked db name temp)
+      (when (= (length clocal) 0)
+        (error 'sql-runtime-error :code "42601"
+               :message "partition table name must be non-empty"))
+      (let* ((child-temp-p (or (eq cskind :temp) (not (null temp))))
+             (cat-ht (if child-temp-p (asql-db-temp-tables db) (asql-db-tables db)))
+             (cat-key (cond
+                        (child-temp-p clocal)
+                        ((eq cskind :user) ckey)
+                        (t (db-catalog-key db clocal))))
+             (lookup-child (cond
+                             (child-temp-p (concatenate 'string "pg_temp." clocal))
+                             ((eq cskind :user) ckey)
+                             ((eq cskind :main) (concatenate 'string raw-cschema "." clocal))
+                             (t (concatenate 'string "public." clocal)))))
         ;; Check destination existence FIRST for IF NOT EXISTS so an existing
         ;; relation succeeds as a no-op even if parent is missing/unpartitioned.
         (when (and cat-ht (gethash cat-key cat-ht))
