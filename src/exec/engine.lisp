@@ -43,7 +43,9 @@
   (predicate nil) (predicate-text nil)
   (seq 0)                                    ; creation order (PRAGMA index_list ordering)
   (key-exprs nil)                            ; expression keys (NIL = a plain column index)
-  (key-texts nil))                           ; source text of each expression key (catalog)
+  (key-texts nil)                            ; source text of each expression key (catalog)
+  (key-colls nil)                            ; per-key collation name (NIL = col/expr default)
+  (key-opclasses nil))                       ; per-key operator class name (NIL = default)
 (defstruct asql-view name query-text (temp nil) (columns nil))
 (defstruct exec-result columns rows tag command-p)
 (defstruct snapshot tables indexes (user-version 0) (attached-versions nil)
@@ -2807,12 +2809,389 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
       (t (error 'sql-syntax-error :message "INSERT requires VALUES or SELECT")))
     (nreverse rows)))
 
-(defun resolve-upsert-target (tbl target &optional db action)
-  "Conflict target columns of an ON CONFLICT clause: :ANY when the target was
-omitted, else the sorted column indexes of the matching PRIMARY KEY / UNIQUE
-constraint (or non-expression UNIQUE index when DB is supplied).  A target that
-names no unique constraint is refused like SQLite.  In PostgreSQL dialect,
-ON CONFLICT DO UPDATE without a target is refused with SQLSTATE 42601."
+(defun %pg-strip-catalog-prefix (name)
+  "Strip a leading case-insensitive pg_catalog. prefix from NAME, preserving
+the case of the remainder.  Other schema qualifiers are preserved verbatim."
+  (when (stringp name)
+    (let ((plen 11)) ; (length "pg_catalog.")
+      (if (and (> (length name) plen)
+               (string-equal name "pg_catalog." :end1 plen))
+          (subseq name plen)
+          name))))
+
+(defun %pg-normalize-arbiter-collation (coll)
+  "Normalize a collation name for PG ON CONFLICT arbiter matching.
+Strips pg_catalog. prefix and maps DEFAULT to BINARY; preserves exact case."
+  (when (and coll (stringp coll))
+    (let ((s (%pg-strip-catalog-prefix coll)))
+      (if (string-equal s "DEFAULT") "BINARY" s))))
+
+(defun %pg-normalize-arbiter-opclass (opclass)
+  "Normalize an operator class name for PG ON CONFLICT arbiter matching.
+Strips pg_catalog. prefix while keeping other schema qualifiers and case."
+  (when (and opclass (stringp opclass))
+    (%pg-strip-catalog-prefix opclass)))
+
+(defun %pg-arbiter-expr-equal-p (a b &optional a-quals b-quals)
+  "Case-sensitive structural equality for PG ON CONFLICT arbiter expressions
+and partial-index predicates.  A-QUALS and B-QUALS are lists of self-table
+qualifier strings treated as equivalent to unqualified references for A and B
+respectively.  Fails closed (returns NIL) on unknown or subquery AST nodes."
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((stringp a) (and (stringp b) (string= a b)))
+    ((characterp a) (and (characterp b) (char= a b)))
+    ((numberp a) (and (numberp b) (eql a b)))
+    ((symbolp a) (eq a b))
+    ((consp a)
+     (and (consp b)
+          (%pg-arbiter-expr-equal-p (car a) (car b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (cdr a) (cdr b) a-quals b-quals)))
+    ((vectorp a)
+     (and (vectorp b)
+          (not (stringp b))
+          (= (length a) (length b))
+          (dotimes (i (length a) t)
+            (unless (%pg-arbiter-expr-equal-p (aref a i) (aref b i) a-quals b-quals)
+              (return nil)))))
+    ((not (eq (type-of a) (type-of b))) nil)
+    ((lit-expr-p a)
+     (and (eq (not (null (lit-expr-bool-p a)))
+              (not (null (lit-expr-bool-p b))))
+          (%pg-arbiter-expr-equal-p (lit-expr-value a) (lit-expr-value b) nil nil)))
+    ((col-expr-p a)
+     (let ((ta (let ((q (col-expr-table a)))
+                 (if (and q a-quals (member q a-quals :test #'string=)) nil q)))
+           (tb (let ((q (col-expr-table b)))
+                 (if (and q b-quals (member q b-quals :test #'string=)) nil q))))
+       (and (%pg-arbiter-expr-equal-p ta tb nil nil)
+            (%pg-arbiter-expr-equal-p (col-expr-name a) (col-expr-name b) nil nil))))
+    ((star-expr-p a)
+     (let ((ta (let ((q (star-expr-table a)))
+                 (if (and q a-quals (member q a-quals :test #'string=)) nil q)))
+           (tb (let ((q (star-expr-table b)))
+                 (if (and q b-quals (member q b-quals :test #'string=)) nil q))))
+       (%pg-arbiter-expr-equal-p ta tb nil nil)))
+    ((unary-expr-p a)
+     (and (eq (unary-expr-op a) (unary-expr-op b))
+          (%pg-arbiter-expr-equal-p (unary-expr-arg a) (unary-expr-arg b) a-quals b-quals)))
+    ((binary-expr-p a)
+     (and (eq (binary-expr-op a) (binary-expr-op b))
+          (%pg-arbiter-expr-equal-p (binary-expr-left a) (binary-expr-left b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (binary-expr-right a) (binary-expr-right b) a-quals b-quals)))
+    ((func-expr-p a)
+     (and (%pg-arbiter-expr-equal-p (func-expr-name a) (func-expr-name b) nil nil)
+          (eq (not (null (func-expr-distinct a)))
+              (not (null (func-expr-distinct b))))
+          (eq (not (null (func-expr-star a)))
+              (not (null (func-expr-star b))))
+          (null (func-expr-filter a)) (null (func-expr-filter b))
+          (null (func-expr-over a)) (null (func-expr-over b))
+          (null (func-expr-order-by a)) (null (func-expr-order-by b))
+          (null (func-expr-within-group a)) (null (func-expr-within-group b))
+          (%pg-arbiter-expr-equal-p (func-expr-args a) (func-expr-args b) a-quals b-quals)))
+    ((case-expr-p a)
+     (and (%pg-arbiter-expr-equal-p (case-expr-operand a) (case-expr-operand b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (case-expr-whens a) (case-expr-whens b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (case-expr-else a) (case-expr-else b) a-quals b-quals)))
+    ((cast-expr-p a)
+     (and (%pg-arbiter-expr-equal-p (cast-expr-arg a) (cast-expr-arg b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (cast-expr-type a) (cast-expr-type b) nil nil)))
+    ((between-expr-p a)
+     (and (eq (not (null (between-expr-not-p a)))
+              (not (null (between-expr-not-p b))))
+          (%pg-arbiter-expr-equal-p (between-expr-arg a) (between-expr-arg b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (between-expr-low a) (between-expr-low b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (between-expr-high a) (between-expr-high b) a-quals b-quals)))
+    ((in-expr-p a)
+     (and (eq (not (null (in-expr-not-p a)))
+              (not (null (in-expr-not-p b))))
+          (null (in-expr-query a))
+          (null (in-expr-query b))
+          (%pg-arbiter-expr-equal-p (in-expr-arg a) (in-expr-arg b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (in-expr-items a) (in-expr-items b) a-quals b-quals)))
+    ((like-expr-p a)
+     (and (eq (not (null (like-expr-not-p a)))
+              (not (null (like-expr-not-p b))))
+          (eq (not (null (like-expr-glob-p a)))
+              (not (null (like-expr-glob-p b))))
+          (eq (not (null (like-expr-ilike-p a)))
+              (not (null (like-expr-ilike-p b))))
+          (%pg-arbiter-expr-equal-p (like-expr-arg a) (like-expr-arg b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (like-expr-pattern a) (like-expr-pattern b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (like-expr-escape a) (like-expr-escape b) a-quals b-quals)))
+    ((match-expr-p a)
+     (and (%pg-arbiter-expr-equal-p (match-expr-left a) (match-expr-left b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (match-expr-right a) (match-expr-right b) a-quals b-quals)))
+    ((is-null-expr-p a)
+     (and (eq (not (null (is-null-expr-not-p a)))
+              (not (null (is-null-expr-not-p b))))
+          (%pg-arbiter-expr-equal-p (is-null-expr-arg a) (is-null-expr-arg b) a-quals b-quals)))
+    ((is-distinct-expr-p a)
+     (and (eq (not (null (is-distinct-expr-not-p a)))
+              (not (null (is-distinct-expr-not-p b))))
+          (%pg-arbiter-expr-equal-p (is-distinct-expr-left a) (is-distinct-expr-left b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (is-distinct-expr-right a) (is-distinct-expr-right b) a-quals b-quals)))
+    ((row-expr-p a)
+     (%pg-arbiter-expr-equal-p (row-expr-items a) (row-expr-items b) a-quals b-quals))
+    ((collate-expr-p a)
+     (and (%pg-arbiter-expr-equal-p (collate-expr-arg a) (collate-expr-arg b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (%pg-normalize-arbiter-collation (collate-expr-collation a))
+                                    (%pg-normalize-arbiter-collation (collate-expr-collation b))
+                                    nil nil)))
+    ((param-expr-p a)
+     (eql (param-expr-index a) (param-expr-index b)))
+    (t nil)))
+
+(defun %pg-numeric-literal-value (expr)
+  "Return (VALUES RATIONAL T) if EXPR is a finite non-boolean numeric literal
+(allowing unary :NEG/:PLUS wrappers), else (VALUES NIL NIL)."
+  (cond
+    ((and (lit-expr-p expr)
+          (not (lit-expr-bool-p expr))
+          (realp (lit-expr-value expr)))
+     (let ((r (ignore-errors (rational (lit-expr-value expr)))))
+       (if r (values r t) (values nil nil))))
+    ((and (unary-expr-p expr) (eq (unary-expr-op expr) :neg))
+     (multiple-value-bind (r ok) (%pg-numeric-literal-value (unary-expr-arg expr))
+       (if ok (values (- r) t) (values nil nil))))
+    ((and (unary-expr-p expr) (eq (unary-expr-op expr) :plus))
+     (%pg-numeric-literal-value (unary-expr-arg expr)))
+    (t (values nil nil))))
+
+(defun %pg-extract-numeric-cmp (expr)
+  "Normalize EXPR of form (expr op const) or (const op expr) into
+(VALUES NORM-OP LHS-EXPR RATIONAL-CONST), or NIL if not a numeric comparison."
+  (when (binary-expr-p expr)
+    (let ((op (binary-expr-op expr)))
+      (when (member op '(:eq :ne :lt :le :gt :ge))
+        (let ((l (binary-expr-left expr))
+              (r (binary-expr-right expr)))
+          (multiple-value-bind (rv rok) (%pg-numeric-literal-value r)
+            (if rok
+                (values op l rv)
+                (multiple-value-bind (lv lok) (%pg-numeric-literal-value l)
+                  (when lok
+                    (values (case op
+                              (:eq :eq) (:ne :ne)
+                              (:lt :gt) (:le :ge)
+                              (:gt :lt) (:ge :le))
+                            r lv))))))))))
+
+(defun %pg-atomic-cmp-implies-p (target-where idx-pred target-quals idx-quals)
+  "Conservative implication check for two atomic numeric comparisons over
+structurally identical expressions."
+  (multiple-value-bind (w-op w-lhs w-val) (%pg-extract-numeric-cmp target-where)
+    (when w-op
+      (multiple-value-bind (p-op p-lhs p-val) (%pg-extract-numeric-cmp idx-pred)
+        (when (and p-op
+                   (%pg-arbiter-expr-equal-p w-lhs p-lhs target-quals idx-quals))
+          (case w-op
+            (:eq (case p-op
+                   (:eq (= w-val p-val))
+                   (:ne (/= w-val p-val))
+                   (:gt (> w-val p-val))
+                   (:ge (>= w-val p-val))
+                   (:lt (< w-val p-val))
+                   (:le (<= w-val p-val))
+                   (t nil)))
+            (:gt (case p-op
+                   ((:gt :ge :ne) (>= w-val p-val))
+                   (t nil)))
+            (:ge (case p-op
+                   (:ge (>= w-val p-val))
+                   ((:gt :ne) (> w-val p-val))
+                   (t nil)))
+            (:lt (case p-op
+                   ((:lt :le :ne) (<= w-val p-val))
+                   (t nil)))
+            (:le (case p-op
+                   (:le (<= w-val p-val))
+                   ((:lt :ne) (< w-val p-val))
+                   (t nil)))
+            (:ne (case p-op
+                   (:ne (= w-val p-val))
+                   (t nil)))
+            (t nil)))))))
+
+(defun %pg-predicate-implies-p (target-where idx-pred target-quals idx-quals)
+  "Return T when TARGET-WHERE provably implies IDX-PRED under SQL truth
+(non-NULL, non-FALSE) semantics.  Always fails closed (NIL) when unsure."
+  (cond
+    ((null idx-pred) t)
+    ((null target-where) nil)
+    ((%pg-arbiter-expr-equal-p target-where idx-pred target-quals idx-quals) t)
+    ((and (binary-expr-p idx-pred) (eq (binary-expr-op idx-pred) :and))
+     (and (%pg-predicate-implies-p target-where (binary-expr-left idx-pred) target-quals idx-quals)
+          (%pg-predicate-implies-p target-where (binary-expr-right idx-pred) target-quals idx-quals)))
+    ((and (binary-expr-p target-where) (eq (binary-expr-op target-where) :and))
+     (or (%pg-predicate-implies-p (binary-expr-left target-where) idx-pred target-quals idx-quals)
+         (%pg-predicate-implies-p (binary-expr-right target-where) idx-pred target-quals idx-quals)))
+    ((and (binary-expr-p target-where) (eq (binary-expr-op target-where) :or))
+     (and (%pg-predicate-implies-p (binary-expr-left target-where) idx-pred target-quals idx-quals)
+          (%pg-predicate-implies-p (binary-expr-right target-where) idx-pred target-quals idx-quals)))
+    ((and (binary-expr-p idx-pred) (eq (binary-expr-op idx-pred) :or))
+     (or (%pg-predicate-implies-p target-where (binary-expr-left idx-pred) target-quals idx-quals)
+         (%pg-predicate-implies-p target-where (binary-expr-right idx-pred) target-quals idx-quals)))
+    ((%pg-atomic-cmp-implies-p target-where idx-pred target-quals idx-quals) t)
+    (t nil)))
+
+(defun %pg-validate-arbiter-expr-cols (expr cnames valid-quals)
+  "Raise 42703 if any unqualified or self-qualified column reference in EXPR
+does not exist in CNAMES."
+  (when expr
+    (walk-expr (lambda (e)
+                 (when (col-expr-p e)
+                   (let ((q (col-expr-table e))
+                         (nm (col-expr-name e)))
+                     (when (and (or (null q)
+                                    (and valid-quals (member q valid-quals :test #'string=)))
+                                (not (member nm cnames :test #'string=)))
+                       (error 'sql-runtime-error :code "42703"
+                              :message (format nil "no such column: ~A" nm))))))
+               expr)))
+
+(defun %pg-valid-arbiter-elem-p (elem)
+  "Return T when ELEM is a well-formed (:expr EXPR :collation C :opclass O) plist."
+  (and (listp elem)
+       (evenp (length elem))
+       (not (null (getf elem :expr)))))
+
+(defun %pg-index-effective-keys (ix tbl)
+  "Return list of (:expr EXPR :collation NORM-COLL :opclass NORM-OP) for each
+key position of index IX on TBL, or NIL if the index metadata is invalid/inconsistent."
+  (let* ((cols (asql-table-columns tbl))
+         (cnames (table-col-names tbl))
+         (base-name (base-table-name (asql-table-name tbl)))
+         (kexprs (asql-index-key-exprs ix))
+         (kcols (asql-index-columns ix))
+         (kcolls (asql-index-key-colls ix))
+         (kops (asql-index-key-opclasses ix))
+         (nkeys (if kexprs (length kexprs) (length kcols))))
+    (when (or (= nkeys 0)
+              (and kcolls (/= (length kcolls) nkeys))
+              (and kops (/= (length kops) nkeys)))
+      (return-from %pg-index-effective-keys nil))
+    (let ((out nil))
+      (if kexprs
+          (loop for e in kexprs
+                for i from 0
+                do (let* ((expr e)
+                          (slot-coll (%pg-normalize-arbiter-collation (nth i kcolls)))
+                          (expr-coll nil)
+                          (op (%pg-normalize-arbiter-opclass (nth i kops))))
+                     (when (collate-expr-p expr)
+                       (setq expr-coll (%pg-normalize-arbiter-collation (collate-expr-collation expr))
+                             expr (collate-expr-arg expr)))
+                     ;; Fail closed on inconsistent collation metadata
+                     (when (and slot-coll expr-coll (not (string= slot-coll expr-coll)))
+                       (return-from %pg-index-effective-keys nil))
+                     (let ((coll (or slot-coll expr-coll
+                                     (when (and (col-expr-p expr)
+                                                (or (null (col-expr-table expr))
+                                                    (string= (col-expr-table expr) base-name)))
+                                       (let ((pos (position (col-expr-name expr) cnames :test #'string=)))
+                                         (when pos
+                                           (%pg-normalize-arbiter-collation
+                                            (or (colinfo-collation (aref cols pos)) "BINARY")))))
+                                     "BINARY")))
+                       (push (list :expr expr :collation coll :opclass op) out))))
+          (loop for cn in kcols
+                for i from 0
+                do (let ((pos (position cn cnames :test #'string=)))
+                     (unless pos (return-from %pg-index-effective-keys nil))
+                     (let ((coll (or (%pg-normalize-arbiter-collation (nth i kcolls))
+                                     (%pg-normalize-arbiter-collation
+                                      (or (colinfo-collation (aref cols pos)) "BINARY"))))
+                           (op (%pg-normalize-arbiter-opclass (nth i kops))))
+                       (push (list :expr (make-col-expr :name cn) :collation coll :opclass op) out)))))
+      (nreverse out))))
+
+(defun %pg-constraint-effective-keys (tbl cs)
+  "Return effective key descriptors for table UNIQUE/PRIMARY KEY column index list CS."
+  (let ((cols (asql-table-columns tbl))
+        (cnames (table-col-names tbl)))
+    (mapcar (lambda (ci)
+              (list :expr (make-col-expr :name (nth ci cnames))
+                    :collation (%pg-normalize-arbiter-collation
+                                (or (colinfo-collation (aref cols ci)) "BINARY"))
+                    :opclass nil))
+            cs)))
+
+(defun %pg-arbiter-elem-matches-key-p (elem key idx-quals)
+  "Return T if arbiter element ELEM matches single index key descriptor KEY.
+Omitted :collation / :opclass in ELEM match any index collation / opclass;
+explicit specifiers must match KEY jointly (never cross-matching across keys)."
+  (let ((e-expr (getf elem :expr))
+        (e-coll (%pg-normalize-arbiter-collation (getf elem :collation)))
+        (e-op (%pg-normalize-arbiter-opclass (getf elem :opclass)))
+        (k-expr (getf key :expr))
+        (k-coll (getf key :collation))
+        (k-op (getf key :opclass)))
+    (and (%pg-arbiter-expr-equal-p e-expr k-expr nil idx-quals)
+         (or (null e-coll)
+             (and (not (null k-coll)) (string= e-coll k-coll)))
+         (or (null e-op)
+             (and (not (null k-op)) (string= e-op k-op))))))
+
+(defun %pg-arbiter-matches-keys-p (elems keys idx-quals)
+  "Order-independent, duplicate-tolerant bidirectional coverage check:
+every arbiter element in ELEMS must match some key in KEYS, and every key
+in KEYS must be matched by some element in ELEMS."
+  (and elems keys
+       (every (lambda (el)
+                (some (lambda (k) (%pg-arbiter-elem-matches-key-p el k idx-quals)) keys))
+              elems)
+       (every (lambda (k)
+                (some (lambda (el) (%pg-arbiter-elem-matches-key-p el k idx-quals)) elems))
+              keys)))
+
+(defun %pg-infer-arbiter-spec (tbl elems twhere db alias)
+  "Match PG ON CONFLICT arbiter specification (ELEMS, TWHERE) against TBL's
+unique constraints and cataloged unique indexes.  Returns
+(:ARBITER :CONSTRAINTS CS-LIST :INDEXES IX-LIST) or signals 42P10."
+  (let* ((cnames (table-col-names tbl))
+         (base-name (base-table-name (asql-table-name tbl)))
+         (eff-alias (or alias base-name))
+         (target-quals (when eff-alias (list eff-alias)))
+         (idx-quals (when base-name (list base-name)))
+         (matched-constraints nil)
+         (matched-indexes nil))
+    (dolist (el elems)
+      (unless (%pg-valid-arbiter-elem-p el)
+        (error 'sql-runtime-error :code "42P10"
+               :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+      (%pg-validate-arbiter-expr-cols (getf el :expr) cnames nil))
+    (when twhere
+      (%pg-validate-arbiter-expr-cols twhere cnames target-quals))
+    ;; Constraints are always non-partial, so any TWHERE is trivially implied.
+    (dolist (cs (unique-constraint-columns tbl))
+      (when (%pg-arbiter-matches-keys-p elems (%pg-constraint-effective-keys tbl cs) idx-quals)
+        (push (sort (copy-list cs) #'<) matched-constraints)))
+    (when db
+      (dolist (ix (table-indexes db tbl))
+        (when (and (asql-index-unique ix)
+                   (%pg-predicate-implies-p twhere (asql-index-predicate ix)
+                                            target-quals idx-quals))
+          (let ((keys (%pg-index-effective-keys ix tbl)))
+            (when (and keys (%pg-arbiter-matches-keys-p elems keys idx-quals))
+              (push ix matched-indexes))))))
+    (unless (or matched-constraints matched-indexes)
+      (error 'sql-runtime-error :code "42P10"
+             :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+    (list :arbiter
+          :constraints (nreverse matched-constraints)
+          :indexes (nreverse matched-indexes))))
+
+(defun resolve-upsert-target (tbl target &optional db action alias)
+  "Conflict target specification of an ON CONFLICT clause:
+  - :ANY when the target was omitted (refused with 42601 in PG DO UPDATE);
+  - in PostgreSQL dialect, (:ARBITER :CONSTRAINTS CS-LIST :INDEXES IX-LIST)
+    holding the exact matched PK/UNIQUE constraints and cataloged unique indexes
+    (42P10 when none matches);
+  - in SQLite dialect, the sorted column indexes of the matching PRIMARY KEY /
+    UNIQUE constraint or non-expression non-partial UNIQUE index (42601 when none)."
   (if (eq target :any)
       (progn
         (when (and (eq action :update) (postgres-dialect-p))
@@ -2824,9 +3203,16 @@ ON CONFLICT DO UPDATE without a target is refused with SQLSTATE 42601."
           (error 'sql-runtime-error :code "42601"
                  :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
         (when (and (consp target) (eq (car target) :target-elems))
-          (error 'sql-runtime-error
-                 :code (if (postgres-dialect-p) "42P10" "42601")
-                 :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+          (unless (postgres-dialect-p)
+            (error 'sql-runtime-error :code "42601"
+                   :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+          (let ((elems (getf target :target-elems))
+                (twhere (getf target :where)))
+            (when (null elems)
+              (error 'sql-runtime-error :code "42601"
+                     :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+            (return-from resolve-upsert-target
+              (%pg-infer-arbiter-spec tbl elems twhere db alias))))
         (let ((cnames (table-col-names tbl))
               (idxs nil))
           (dolist (cname target)
@@ -2835,6 +3221,14 @@ ON CONFLICT DO UPDATE without a target is refused with SQLSTATE 42601."
                 (error 'sql-runtime-error :code "42703"
                        :message (format nil "no such column: ~A" cname)))
               (push idx idxs)))
+          (when (postgres-dialect-p)
+            (let ((elems (mapcar (lambda (cn)
+                                   (list :expr (make-col-expr :name cn)
+                                         :collation nil
+                                         :opclass nil))
+                                 target)))
+              (return-from resolve-upsert-target
+                (%pg-infer-arbiter-spec tbl elems nil db alias))))
           (setq idxs (sort (remove-duplicates idxs) #'<))
           (unless (or (some (lambda (cs) (equal (sort (copy-list cs) #'<) idxs))
                             (unique-constraint-columns tbl))
@@ -2849,34 +3243,47 @@ ON CONFLICT DO UPDATE without a target is refused with SQLSTATE 42601."
                                           (and (every #'identity ixidxs)
                                                (equal (sort (remove-duplicates ixidxs) #'<) idxs)))))
                                  (table-indexes db tbl))))
-            (error 'sql-runtime-error
-                   :code (if (postgres-dialect-p) "42P10" "42601")
+            (error 'sql-runtime-error :code "42601"
                    :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
           idxs))))
 
 (defun row-unique-index-conflict (tbl row others db params &optional tcols)
-  "First existing row of OTHERS colliding with ROW on a UNIQUE index of TBL
-(restricted to column index list TCOLS when TCOLS is a list), or NIL."
+  "First existing row of OTHERS colliding with ROW on a UNIQUE index of TBL.
+TCOLS may be :ANY / NIL (all unique indexes), an (:ARBITER :CONSTRAINTS ...
+:INDEXES ...) spec returned by RESOLVE-UPSERT-TARGET (checks only those exact
+inferred unique indexes), or a sorted column index list (checks matching plain
+non-partial unique indexes)."
   (when db
-    (let ((cnames (when (listp tcols) (table-col-names tbl))))
-      (dolist (ix (table-indexes db tbl) nil)
-        (when (and (asql-index-unique ix)
-                   (or (not (listp tcols))
-                       (and (null (asql-index-predicate ix))
-                            (null (asql-index-key-exprs ix))
-                            (let ((ixidxs (mapcar (lambda (cn)
-                                                    (position cn cnames :test #'string=))
-                                                  (asql-index-columns ix))))
-                              (and (every #'identity ixidxs)
-                                   (equal (sort (remove-duplicates ixidxs) #'<) tcols)))))
-                   (index-predicate-matches-p ix tbl row db params))
-          (let ((k (index-eval-key-tuple ix tbl row db params)))
-            (unless (eq k :null)
-              (dolist (r others)
-                (when (and (not (eq r row))
-                           (index-predicate-matches-p ix tbl r db params)
-                           (equal k (index-eval-key-tuple ix tbl r db params)))
-                  (return-from row-unique-index-conflict r))))))))))
+    (if (and (consp tcols) (eq (car tcols) :arbiter))
+        (dolist (ix (getf (cdr tcols) :indexes) nil)
+          (when (and (asql-index-unique ix)
+                     (index-predicate-matches-p ix tbl row db params))
+            (let ((k (index-eval-key-tuple ix tbl row db params)))
+              (unless (eq k :null)
+                (dolist (r others)
+                  (when (and (not (eq r row))
+                             (index-predicate-matches-p ix tbl r db params)
+                             (equal k (index-eval-key-tuple ix tbl r db params)))
+                    (return-from row-unique-index-conflict r)))))))
+        (let ((cnames (when (listp tcols) (table-col-names tbl))))
+          (dolist (ix (table-indexes db tbl) nil)
+            (when (and (asql-index-unique ix)
+                       (or (not (listp tcols))
+                           (and (null (asql-index-predicate ix))
+                                (null (asql-index-key-exprs ix))
+                                (let ((ixidxs (mapcar (lambda (cn)
+                                                        (position cn cnames :test #'string=))
+                                                      (asql-index-columns ix))))
+                                  (and (every #'identity ixidxs)
+                                       (equal (sort (remove-duplicates ixidxs) #'<) tcols)))))
+                       (index-predicate-matches-p ix tbl row db params))
+              (let ((k (index-eval-key-tuple ix tbl row db params)))
+                (unless (eq k :null)
+                  (dolist (r others)
+                    (when (and (not (eq r row))
+                               (index-predicate-matches-p ix tbl r db params)
+                               (equal k (index-eval-key-tuple ix tbl r db params)))
+                      (return-from row-unique-index-conflict r)))))))))))
 
 (defstruct ins-state
   db tbl name alias cnames params or-clause upsert-action target-cols sets uwhere
@@ -3043,13 +3450,20 @@ UPDATE SET/WHERE when the target table's base name/alias is \"excluded\"."
 
 (defun %find-upsert-conflict (tbl cand rows db params tcols)
   "First existing row of ROWS colliding with CAND on conflict target TCOLS."
-  (if (eq tcols :any)
-      (or (dolist (cs (unique-constraint-columns tbl) nil)
-            (let ((r (row-conflict-on-cols tbl cand rows cs)))
-              (when r (return r))))
-          (row-unique-index-conflict tbl cand rows db params :any))
-      (or (row-conflict-on-cols tbl cand rows tcols)
-          (row-unique-index-conflict tbl cand rows db params tcols))))
+  (cond
+    ((eq tcols :any)
+     (or (dolist (cs (unique-constraint-columns tbl) nil)
+           (let ((r (row-conflict-on-cols tbl cand rows cs)))
+             (when r (return r))))
+         (row-unique-index-conflict tbl cand rows db params :any)))
+    ((and (consp tcols) (eq (car tcols) :arbiter))
+     (or (dolist (cs (getf (cdr tcols) :constraints) nil)
+           (let ((r (row-conflict-on-cols tbl cand rows cs)))
+             (when r (return r))))
+         (row-unique-index-conflict tbl cand rows db params tcols)))
+    (t
+     (or (row-conflict-on-cols tbl cand rows tcols)
+         (row-unique-index-conflict tbl cand rows db params tcols)))))
 
 (defun insert-upsert-row (st cand)
   "One row of an INSERT ... ON CONFLICT statement (single or chained clauses).
@@ -3121,7 +3535,7 @@ restores the pre-statement rows."
          (resolved-clauses nil)
          (update-setcols-list nil))
     (dolist (cl raw-clauses)
-      (let* ((c-target (resolve-upsert-target tbl (first cl) db (second cl)))
+      (let* ((c-target (resolve-upsert-target tbl (first cl) db (second cl) alias))
              (c-action (second cl))
              (c-sets (resolve-assignment-columns tbl (third cl)))
              (c-where (fourth cl)))
@@ -6556,9 +6970,16 @@ Returns ROW directly when column names match positionally."
           (mapcar (lambda (cl)
                     (let* ((tcols (first cl))
                            (mapped-target
-                             (if (eq tcols :any)
-                                 :any
-                                 (sort (mapcar #'map-idx tcols) #'<)))
+                             (cond
+                               ((eq tcols :any) :any)
+                               ((and (consp tcols) (eq (car tcols) :arbiter))
+                                (list :arbiter
+                                      :constraints
+                                      (mapcar (lambda (cs)
+                                                (sort (mapcar #'map-idx cs) #'<))
+                                              (getf (cdr tcols) :constraints))
+                                      :indexes (getf (cdr tcols) :indexes)))
+                               (t (sort (mapcar #'map-idx tcols) #'<))))
                            (mapped-sets
                              (mapcar (lambda (s)
                                        (cons (map-idx (car s)) (cdr s)))
@@ -6591,7 +7012,7 @@ caches, index flags, and dirty tracking on any error)."
                                      (stmt-insert-upsert-where stmt))
                                (stmt-insert-extra-conflicts stmt))))
         (dolist (cl raw-clauses)
-          (let* ((c-target (resolve-upsert-target parent-tbl (first cl) db (second cl)))
+          (let* ((c-target (resolve-upsert-target parent-tbl (first cl) db (second cl) alias))
                  (c-action (second cl))
                  (c-sets (resolve-assignment-columns parent-tbl (third cl)))
                  (c-where (fourth cl)))
