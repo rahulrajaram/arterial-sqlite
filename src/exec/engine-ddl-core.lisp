@@ -5618,14 +5618,26 @@ all current rows, treating NULL values as equal (SQLSTATE 23505 on duplicate)."
                   (sql-collate-key v coll))))
           idxs colls))
 
+(defun %nnd-ordinary-row-key (row idxs colls)
+  "Return collation-normalized key list for ordinary UNIQUE/PK, or :NULL if any part is NULL."
+  (let ((out nil))
+    (loop for i in idxs
+          for coll in colls
+          do (let ((v (aref row i)))
+               (when (sql-null-p v)
+                 (return-from %nnd-ordinary-row-key :null))
+               (push (sql-collate-key v coll) out)))
+    (nreverse out)))
+
 (defun %nnd-matching-do-nothing-entries (db tbl stmt nnd-entries)
-  "Partition NND-ENTRIES on TBL into (VALUES covered-entries uncovered-entries)
+  "Partition NND-ENTRIES on TBL into
+(VALUES covered-nnd uncovered-nnd cover-all-p cs-list ix-list)
 for an INSERT ... ON CONFLICT DO NOTHING statement STMT."
   (let* ((target (asql.sql::stmt-insert-upsert-target stmt))
          (alias (or (asql.sql::stmt-insert-alias stmt) (asql.sql::stmt-insert-table stmt)))
          (cnames (table-col-names tbl)))
     (if (or (null target) (eq target :any))
-        (values nnd-entries nil)
+        (values nnd-entries nil t nil nil)
         (let* ((resolved (resolve-upsert-target tbl target db :nothing alias))
                (cs-list (cond
                           ((and (consp resolved) (eq (first resolved) :arbiter))
@@ -5634,9 +5646,11 @@ for an INSERT ... ON CONFLICT DO NOTHING statement STMT."
                           ((and (consp resolved) (every #'integerp resolved))
                            (list (sort (copy-list resolved) #'<)))
                           (t nil)))
+               (ix-list (when (and (consp resolved) (eq (first resolved) :arbiter))
+                          (getf (cdr resolved) :indexes)))
                (covered nil)
                (uncovered nil))
-          (dolist (uc nnd-entries (values (nreverse covered) (nreverse uncovered)))
+          (dolist (uc nnd-entries (values (nreverse covered) (nreverse uncovered) nil cs-list ix-list))
             (let* ((idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) uc))
                    (sorted (when (every #'integerp idxs) (sort (copy-list idxs) #'<))))
               (if (and sorted (member sorted cs-list :test #'equal))
@@ -5645,10 +5659,11 @@ for an INSERT ... ON CONFLICT DO NOTHING statement STMT."
 
 (defun %exec-insert-nnd-do-nothing (db tbl stmt params nnd-entries thunk)
   "Handle INSERT ... ON CONFLICT DO NOTHING when active UNIQUE NULLS NOT DISTINCT
-constraints exist on TBL. Filters rows colliding on covered NND constraints
-(treating NULL as equal) before invoking THUNK, then validates any uncovered
-NND constraints atomically."
-  (multiple-value-bind (covered uncovered)
+constraints exist on TBL. Resolves each candidate row atomically against all
+covered NND constraints, ordinary PK/UNIQUE constraints, and unique indexes
+before reserving any key (preventing premature NND key reservation when a row
+conflicts on another constraint)."
+  (multiple-value-bind (covered uncovered cover-all-p cs-list ix-list)
       (%nnd-matching-do-nothing-entries db tbl stmt nnd-entries)
     (when (null covered)
       (return-from %exec-insert-nnd-do-nothing
@@ -5669,27 +5684,70 @@ NND constraints atomically."
               (error e))))))
     (let* ((cols (asql-table-columns tbl))
            (cnames (table-col-names tbl))
+           (existing-rows (asql-table-rows tbl))
            (stmt-idxs (resolve-insert-columns tbl (asql.sql::stmt-insert-columns stmt)))
            (cand-rows (insert-candidate-rows db stmt tbl stmt-idxs params))
+           (nnd-sorted-sets nil)
            (check-specs nil)
            (kept nil))
+      ;; 1. Covered NND constraints (NULL == :sql-null).
       (dolist (uc covered)
         (let ((idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) uc)))
           (when (every #'integerp idxs)
+            (push (sort (copy-list idxs) #'<) nnd-sorted-sets)
             (let ((colls (mapcar (lambda (i) (colinfo-collation (aref cols i))) idxs))
                   (ht (make-hash-table :test 'equal)))
-              (dolist (r (asql-table-rows tbl))
+              (dolist (r existing-rows)
                 (setf (gethash (%nnd-row-key r idxs colls) ht) t))
-              (push (list idxs colls ht) check-specs)))))
+              (push (list :nnd idxs colls ht) check-specs)))))
+      (dolist (uc uncovered)
+        (let ((idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) uc)))
+          (when (every #'integerp idxs)
+            (push (sort (copy-list idxs) #'<) nnd-sorted-sets))))
+      ;; 2. Covered ordinary PK / UNIQUE constraints (NULLs ignored).
+      (dolist (cs (unique-constraint-columns tbl))
+        (let ((sorted (sort (copy-list cs) #'<)))
+          (when (and (not (member sorted nnd-sorted-sets :test #'equal))
+                     (or cover-all-p (member sorted cs-list :test #'equal)))
+            (let ((colls (mapcar (lambda (i) (colinfo-collation (aref cols i))) cs))
+                  (ht (make-hash-table :test 'equal)))
+              (dolist (r existing-rows)
+                (let ((k (%nnd-ordinary-row-key r cs colls)))
+                  (unless (eq k :null)
+                    (setf (gethash k ht) t))))
+              (push (list :ord cs colls ht) check-specs)))))
+      ;; 3. Covered unique indexes (respecting partial predicates & expression keys).
+      (dolist (ix (table-indexes db tbl))
+        (when (and (asql-index-unique ix)
+                   (or cover-all-p (member ix ix-list :test #'eq)))
+          (let ((ht (make-hash-table :test 'equal)))
+            (dolist (r existing-rows)
+              (when (index-predicate-matches-p ix tbl r db params)
+                (let ((k (index-eval-key-tuple ix tbl r db params)))
+                  (unless (eq k :null)
+                    (setf (gethash k ht) t)))))
+            (push (list :idx ix nil ht) check-specs))))
+      ;; 4. Check each candidate row atomically: only reserve keys for surviving rows.
       (dolist (r cand-rows)
-        (let ((dup nil))
+        (let ((dup nil)
+              (row-keys nil))
           (dolist (sp check-specs)
-            (when (nth-value 1 (gethash (%nnd-row-key r (first sp) (second sp)) (third sp)))
-              (setq dup t)
-              (return)))
+            (let* ((kind (first sp))
+                   (k (ecase kind
+                        (:nnd (%nnd-row-key r (second sp) (third sp)))
+                        (:ord (%nnd-ordinary-row-key r (second sp) (third sp)))
+                        (:idx (if (index-predicate-matches-p (second sp) tbl r db params)
+                                  (index-eval-key-tuple (second sp) tbl r db params)
+                                  :null)))))
+              (when (and (not (eq k :null))
+                         (nth-value 1 (gethash k (fourth sp))))
+                (setq dup t)
+                (return))
+              (push (cons (fourth sp) k) row-keys)))
           (unless dup
-            (dolist (sp check-specs)
-              (setf (gethash (%nnd-row-key r (first sp) (second sp)) (third sp)) t))
+            (dolist (hk row-keys)
+              (unless (eq (cdr hk) :null)
+                (setf (gethash (cdr hk) (car hk)) t)))
             (push r kept))))
       (setq kept (nreverse kept))
       (when (null kept)
@@ -6035,23 +6093,26 @@ Caller must hold *DB-TYPE-CATALOG-LOCK*."
     (t (error 'sql-runtime-error :code "42601"
               :message (format nil "invalid role option key: ~S" raw)))))
 
-(defun %role-set-membership-locked (ht target-name member-name admin-p)
-  "Grant MEMBER-NAME membership in TARGET-NAME (upgrading ADMIN-P with OR).
-Replaces TARGET-NAME's entry with a fresh copy and fresh alist spine so
+(defun %role-set-membership-locked (ht target-name member-name admin-p set-p)
+  "Grant MEMBER-NAME membership in TARGET-NAME (upgrading ADMIN-P and SET-P with OR).
+Entries are immutable lists (member-name admin-p set-p).
+Replaces TARGET-NAME's entry with a fresh copy and fresh list spine so
 %COPY-ROLE-CATALOG-HT snapshots stay immutable. Caller holds *DB-TYPE-CATALOG-LOCK*."
   (let ((target (gethash target-name ht)))
     (when target
       (let* ((old-m (pg-role-entry-memberships target))
              (existing (assoc member-name old-m :test #'string=))
-             (eff-admin (or (and existing (cdr existing)) (not (null admin-p))))
-             (new-m (cons (cons member-name eff-admin)
-                          (remove member-name old-m :key #'car :test #'string=)))
+             (eff-admin (or (and existing (second existing)) (not (null admin-p))))
+             (eff-set (or (and existing (third existing)) (not (null set-p))))
+             (new-m (cons (list member-name eff-admin eff-set)
+                          (remove member-name old-m :key #'first :test #'string=)))
              (new-entry (copy-pg-role-entry target)))
         (setf (pg-role-entry-memberships new-entry) new-m
               (gethash target-name ht) new-entry)))))
 
-(defun %role-is-member-p-locked (ht member target)
+(defun %role-is-member-p-locked (ht member target &optional require-set-p)
   "True when MEMBER equals TARGET or is directly/transitively a member of TARGET.
+When REQUIRE-SET-P is true (for SET ROLE), only follows edges where SET-P is true.
 Cycle-safe. Caller holds *DB-TYPE-CATALOG-LOCK*."
   (when (and (stringp member) (stringp target))
     (when (string= member target)
@@ -6064,12 +6125,13 @@ Cycle-safe. Caller holds *DB-TYPE-CATALOG-LOCK*."
                (entry (gethash cur ht)))
           (when entry
             (dolist (m (pg-role-entry-memberships entry))
-              (let ((mn (car m)))
-                (when (string= mn member)
-                  (return-from %role-is-member-p-locked t))
-                (unless (gethash mn visited)
-                  (setf (gethash mn visited) t)
-                  (push mn queue)))))))))
+              (when (or (not require-set-p) (third m))
+                (let ((mn (first m)))
+                  (when (string= mn member)
+                    (return-from %role-is-member-p-locked t))
+                  (unless (gethash mn visited)
+                    (setf (gethash mn visited) t)
+                    (push mn queue))))))))))
   nil)
 
 (defun %role-has-admin-p-locked (ht role target)
@@ -6081,7 +6143,7 @@ Caller holds *DB-TYPE-CATALOG-LOCK*."
     (let ((target-entry (gethash target ht)))
       (when target-entry
         (dolist (m (pg-role-entry-memberships target-entry))
-          (when (and (cdr m) (%role-is-member-p-locked ht role (car m)))
+          (when (and (second m) (%role-is-member-p-locked ht role (first m) nil))
             (return-from %role-has-admin-p-locked t))))))
   nil)
 
@@ -6092,12 +6154,12 @@ Caller holds *DB-TYPE-CATALOG-LOCK*."
     (let ((updates nil))
       (maphash (lambda (k entry)
                  (let ((old-m (pg-role-entry-memberships entry)))
-                   (when (some (lambda (m) (member (car m) dropped-names :test #'string=))
+                   (when (some (lambda (m) (member (first m) dropped-names :test #'string=))
                                old-m)
                      (let ((ne (copy-pg-role-entry entry)))
                        (setf (pg-role-entry-memberships ne)
                              (remove-if (lambda (m)
-                                          (member (car m) dropped-names :test #'string=))
+                                          (member (first m) dropped-names :test #'string=))
                                         old-m))
                        (push (cons k ne) updates)))))
                ht)
@@ -6105,12 +6167,12 @@ Caller holds *DB-TYPE-CATALOG-LOCK*."
         (setf (gethash (car u) ht) (cdr u))))))
 
 (defun pg-role-members (db name)
-  "Return a copy of the membership alist ((member . admin-p) ...) for role NAME on DB."
+  "Return a copy of the membership list ((member admin-p set-p) ...) for role NAME on DB."
   (when (and db (stringp name))
     (with-type-catalog-lock
       (let* ((ht (%pg-roles-ensure-ht-locked db))
              (entry (gethash name ht)))
-        (when entry (copy-alist (pg-role-entry-memberships entry)))))))
+        (when entry (mapcar #'copy-list (pg-role-entry-memberships entry)))))))
 
 (defun pg-role-admin-p (db role target)
   "True when ROLE is superuser or holds ADMIN OPTION on TARGET on DB."
@@ -6314,16 +6376,31 @@ the newly created role."
             (unless (gethash ref ht)
               (error 'sql-runtime-error :code "42704"
                      :message (format nil "role \"~A\" does not exist" ref))))
-          (setf (gethash name ht) entry)
-          ;; Non-superuser creator automatically holds ADMIN OPTION on new role (PG 17).
+          ;; Non-superuser callers must hold ADMIN OPTION on every IN ROLE target
+          ;; and may never grant membership in a superuser role (PG 17: 42501).
           (unless caller-super-p
-            (%role-set-membership-locked ht name cur-role t))
+            (dolist (g in-role-names)
+              (let ((g-entry (gethash g ht)))
+                (when (or (pg-role-entry-superuser-p g-entry)
+                          (not (%role-has-admin-p-locked ht cur-role g)))
+                  (error 'sql-runtime-error :code "42501"
+                         :message (format nil "permission denied to grant role \"~A\"" g))))))
+          ;; Reject circular role memberships (PG 17: 0LP01).
           (dolist (g in-role-names)
-            (%role-set-membership-locked ht g name nil))
+            (dolist (m (append member-names admin-names))
+              (when (%role-is-member-p-locked ht g m nil)
+                (error 'sql-runtime-error :code "0LP01"
+                       :message (format nil "role \"~A\" is a member of role \"~A\"" name g)))))
+          (setf (gethash name ht) entry)
+          ;; Non-superuser creator automatically holds ADMIN OPTION with SET FALSE (PG 17).
+          (unless caller-super-p
+            (%role-set-membership-locked ht name cur-role t nil))
+          (dolist (g in-role-names)
+            (%role-set-membership-locked ht g name nil t))
           (dolist (m member-names)
-            (%role-set-membership-locked ht name m nil))
+            (%role-set-membership-locked ht name m nil t))
           (dolist (m admin-names)
-            (%role-set-membership-locked ht name m t))))
+            (%role-set-membership-locked ht name m t t))))
       (make-exec-result :command-p t :tag "CREATE ROLE"))))
 
 (defun exec-drop-role (db stmt)
@@ -6427,7 +6504,7 @@ invalid syntax/kind 42601."
               (error 'sql-runtime-error :code "22023"
                      :message (format nil "role \"~A\" does not exist" name)))
              ((not (or sess-super-p
-                       (%role-is-member-p-locked ht sess-user name)))
+                       (%role-is-member-p-locked ht sess-user name t)))
               (error 'sql-runtime-error :code "42501"
                      :message (format nil "permission denied to set role \"~A\"" name)))
              (t

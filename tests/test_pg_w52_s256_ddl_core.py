@@ -313,6 +313,42 @@ class TestPgW52S256DdlCore(unittest.TestCase):
             (ex-ast (asql.sql:make-stmt-drop-role :names '("managed")))
             (assert-true (not (pg-role-exists-p db "managed")) "managed dropped by transitive admin")
             (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :role :reset-p t))
+            ;; Creator auto-grant has ADMIN TRUE, SET FALSE (PG 17): can DROP, cannot SET ROLE
+            (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :role :reset-p t))
+            (ex-ast (asql.sql:make-stmt-set-role :name "mgr" :kind :role))
+            (ex-ast (asql.sql:make-stmt-create-role :name "child_no_set"))
+            (assert-true (pg-role-admin-p db "mgr" "child_no_set") "creator holds ADMIN on child_no_set")
+            ;; Non-superuser CREATEROLE cannot grant IN ROLE postgres or unadministered role -> 42501
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-create-role :name "evil_pg" :options '((:in-role . ("postgres"))))))
+             "42501" "createrole cannot IN ROLE postgres")
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-create-role :name "evil_v" :options '((:in-role . ("victim"))))))
+             "42501" "createrole without ADMIN cannot IN ROLE victim")
+            ;; Creator can drop child_no_set, cannot SET ROLE into it without explicit SET grant
+            (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :role :reset-p t))
+            (ex-ast (asql.sql:make-stmt-set-role :name "mgr" :kind :session-authorization))
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-set-role :name "child_no_set" :kind :role)))
+             "42501" "creator cannot SET ROLE auto-created role (SET FALSE)")
+            (ex-ast (asql.sql:make-stmt-drop-role :names '("child_no_set")))
+            (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :session-authorization :reset-p t))
+
+            ;; Circular membership grants rejected atomically with 0LP01 (PG 17)
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-create-role
+                                 :name "x_cyc"
+                                 :options '((:in-role . ("grp")) (:role . ("grp"))))))
+             "0LP01" "direct circular IN ROLE g ROLE g")
+            (assert-true (not (pg-role-exists-p db "x_cyc")) "x_cyc not created")
+            (ex-ast (asql.sql:make-stmt-create-role :name "g2" :options '((:in-role . ("grp")))))
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-create-role
+                                 :name "x_cyc2"
+                                 :options '((:in-role . ("g2")) (:role . ("grp"))))))
+             "0LP01" "transitive circular IN ROLE g2 ROLE grp")
+            (assert-true (not (pg-role-exists-p db "x_cyc2")) "x_cyc2 not created")
+
             ;; Dropping mem1 prunes it from grp memberships
             (ex-ast (asql.sql:make-stmt-drop-role :names '("mem1")))
             (assert-true (not (assoc "mem1" (pg-role-members db "grp") :test #'string=)) "mem1 pruned from grp")
@@ -496,6 +532,21 @@ class TestPgW52S256DdlCore(unittest.TestCase):
             (assert-err
              (lambda () (ex "INSERT INTO nnd_ct1 (k, t) VALUES (NULL, 'fresh') ON CONFLICT (t) DO NOTHING"))
              "23505" "mismatched conflict target still raises 23505")
+
+            ;; No premature NND key reservation: UNIQUE(a) + NND(b), existing (1,9),
+            ;; inserting (1,NULL),(2,NULL) ON CONFLICT DO NOTHING skips (1,NULL) on UNIQUE(a)
+            ;; without reserving b=NULL, so (2,NULL) IS inserted!
+            (let ((ct-mix (asql.sql::make-stmt-create-table
+                           :name "t_mix"
+                           :columns (list (asql.sql::make-col-def :name "a" :type "INT" :type-given t :unique t)
+                                          (asql.sql::make-col-def :name "b" :type "INT" :type-given t :unique t))
+                           :uniques '((:unique-nnd ("b"))))))
+              (ex-ast ct-mix))
+            (ex "INSERT INTO t_mix VALUES (1, 9)")
+            (let ((r (ex "INSERT INTO t_mix VALUES (1, NULL), (2, NULL), (3, NULL) ON CONFLICT DO NOTHING")))
+              (assert-eq (exec-result-tag r) "INSERT 0 1" "t_mix inserted exactly (2,NULL)"))
+            (assert-eq (q "SELECT a, b FROM t_mix ORDER BY a")
+                       '((1 9) (2 :sql-null)) "t_mix rows match PG 17")
             """
         )
         self.assertIn("OK", out)
