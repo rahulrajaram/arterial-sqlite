@@ -252,13 +252,13 @@ for user-defined schemas (and internal :dropped t tombstones for dropped built-i
           (setf (gethash db *db-temp-inherits*)
                 (make-hash-table :test 'equal))))))
 
-(defun db-main-schemas (db &optional (create-p t))
-  "Return the main schema catalog hash table for DB."
-  (with-type-catalog-lock
-    (or (gethash db *db-schemas*)
-        (when create-p
-          (setf (gethash db *db-schemas*)
-                (make-hash-table :test 'equal))))))
+(defun %db-main-schemas-locked (db &optional (create-p t))
+  "Return the main schema catalog hash table for DB.
+Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (or (gethash db *db-schemas*)
+      (when create-p
+        (setf (gethash db *db-schemas*)
+              (make-hash-table :test 'equal)))))
 
 (defun %copy-type-ht (ht)
   (when (and ht (> (hash-table-count ht) 0))
@@ -344,7 +344,8 @@ function, table-inheritance, and schema catalogs, or NIL if empty."
 (defun %type-catalog-restore-locked (db snap)
   "Restore DB's composite type, domain, partition, function, table-inheritance,
 and schema catalogs from SNAP (caller holds *DB-TYPE-CATALOG-LOCK*). Backwards
-compatible with 2/4/6/8/10/11/12-element snapshots and legacy dotted pairs."
+compatible with 2/4/6/8/10/11-element snapshots (ignoring any trailing elements
+beyond slot 11) and legacy dotted pairs."
   (let* ((list4-p (and (consp snap) (consp (cdr snap))))
          (m (and snap (car snap)))
          (tp (and snap (if list4-p (second snap) (cdr snap))))
@@ -3384,6 +3385,22 @@ unqualified keys (no `.' separator)."
                (string-equal key schema-lc :end1 dot))
           (string= schema-lc "public")))))
 
+(defun %pg-proper-list-p (obj)
+  "Return T if OBJ is a finite proper list (NIL or non-circular cons chain ending in NIL)."
+  (cond
+    ((null obj) t)
+    ((not (consp obj)) nil)
+    (t
+     (loop for slow = obj then (cdr slow)
+           for fast = (cdr obj) then (cddr fast)
+           do (cond
+                ((null fast) (return t))
+                ((not (consp fast)) (return nil))
+                ((null (cdr fast)) (return t))
+                ((not (consp (cdr fast))) (return nil))
+                ((eq slow fast) (return nil))
+                ((eq slow (cdr fast)) (return nil)))))))
+
 (defun %pg-collect-schema-dependents-locked (db schema-lc)
   "Collect dependent (KIND . NAME) specs belonging to SCHEMA-LC in DB across
 main tables, views, composite types, domains, partitions, functions, and
@@ -3442,15 +3459,25 @@ DB-MARK-SCHEMA-DIRTY, and returns a fresh deep copy."
             (return-from register-schema nil)
             (error 'sql-runtime-error :code "42P06"
                    :message (format nil "schema \"~A\" already exists" lower))))
-      (let ((ht (or (gethash db *db-schemas*)
-                    (setf (gethash db *db-schemas*)
-                          (make-hash-table :test 'equal))))
+      (let ((snap (%type-catalog-snapshot-locked db))
+            (ht (%db-main-schemas-locked db nil))
+            (key-copy (copy-seq lower))
             (entry (list :name (copy-seq lower)
-                         :authorization auth-copy)))
-        ;; Copy-on-write entry keeps transaction snapshots isolated.
-        (setf (gethash (copy-seq lower) ht) entry)
-        (db-mark-schema-dirty db)
-        (%copy-schema-entry entry)))))
+                         :authorization auth-copy))
+            (ret (list :name (copy-seq lower)
+                       :authorization (when auth-copy (copy-seq auth-copy))))
+            (committed nil))
+        (unwind-protect
+             (progn
+               (unless ht
+                 (setq ht (%db-main-schemas-locked db t)))
+               ;; Copy-on-write entry keeps transaction snapshots isolated.
+               (setf (gethash key-copy ht) entry)
+               (db-mark-schema-dirty db)
+               (setq committed t))
+          (unless committed
+            (%type-catalog-restore-locked db snap)))
+        ret))))
 
 (defun schema-exists-p (db name)
   "Return T if NAME names an active built-in or registered schema in DB.
@@ -3506,9 +3533,9 @@ and returns the list of dependent (KIND . NAME) specs (freshly copied strings)."
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "DROP SCHEMA is only supported in PostgreSQL dialect"))
-  (unless (listp names)
+  (unless (%pg-proper-list-p names)
     (error 'sql-runtime-error :code "42601"
-           :message "schema names must be a list"))
+           :message "schema names must be a proper list"))
   (when (null names)
     (return-from drop-schema nil))
   (let ((normalized nil))
@@ -3551,35 +3578,43 @@ and returns the list of dependent (KIND . NAME) specs (freshly copied strings)."
                                         lower)))
               (when deps
                 (setq all-deps (nconc all-deps deps)))))
-          ;; Phase 3: remove catalog-owned dependent entries and schema entries.
-          (when cascade
-            (dolist (dep all-deps)
-              (let ((kind (car dep))
-                    (key (cdr dep)))
-                (let ((cat-var (case kind
-                                 (:type *db-composite-types*)
-                                 (:domain *db-domains*)
-                                 (:partition *db-partitions*)
-                                 (:function *db-functions*)
-                                 (:inherits *db-inherits*)
-                                 (otherwise nil))))
-                  (when cat-var
-                    (let ((ht (gethash db cat-var)))
-                      (when ht
-                        (remhash key ht))))))))
-          (let ((ht (gethash db *db-schemas*)))
-            (dolist (lower targets)
-              (if (string= lower "public")
-                  (let ((target-ht (or ht
-                                       (setq ht (setf (gethash db *db-schemas*)
-                                                      (make-hash-table :test 'equal))))))
-                    (setf (gethash (copy-seq "public") target-ht)
-                          (list :name (copy-seq "public")
-                                :authorization nil
-                                :dropped t)))
-                  (when ht
-                    (remhash lower ht)))))
-          (db-mark-schema-dirty db)
+          ;; Phase 3: remove catalog-owned dependent entries and schema entries atomically.
+          (let* ((snap (%type-catalog-snapshot-locked db))
+                 (has-public (and (member "public" targets :test #'string=) t))
+                 (public-key (when has-public (copy-seq "public")))
+                 (public-tombstone (when has-public
+                                     (list :name (copy-seq "public")
+                                           :authorization nil
+                                           :dropped t)))
+                 (committed nil))
+            (unwind-protect
+                 (progn
+                   (when cascade
+                     (dolist (dep all-deps)
+                       (let ((kind (car dep))
+                             (key (cdr dep)))
+                         (let ((cat-var (case kind
+                                          (:type *db-composite-types*)
+                                          (:domain *db-domains*)
+                                          (:partition *db-partitions*)
+                                          (:function *db-functions*)
+                                          (:inherits *db-inherits*)
+                                          (otherwise nil))))
+                           (when cat-var
+                             (let ((ht (gethash db cat-var)))
+                               (when ht
+                                 (remhash key ht))))))))
+                   (let ((ht (%db-main-schemas-locked db nil)))
+                     (dolist (lower targets)
+                       (if (string= lower "public")
+                           (let ((target-ht (or ht (setq ht (%db-main-schemas-locked db t)))))
+                             (setf (gethash public-key target-ht) public-tombstone))
+                           (when ht
+                             (remhash lower ht)))))
+                   (db-mark-schema-dirty db)
+                   (setq committed t))
+              (unless committed
+                (%type-catalog-restore-locked db snap))))
           all-deps)))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)

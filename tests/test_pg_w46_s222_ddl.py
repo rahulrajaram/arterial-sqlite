@@ -190,6 +190,13 @@ class TestW46S222SchemaCatalog(unittest.TestCase):
   (let ((db (open-db ":memory:")))
     ;; Validation errors
     (assert-err-code (lambda () (drop-schema db "s1")) "42601" "non-list names")
+    (assert-err-code (lambda () (drop-schema db '("s1" . 42))) "42601" "dotted improper list")
+    (let ((cyc (list "s1")))
+      (setf (cdr cyc) cyc)
+      (assert-err-code (lambda () (drop-schema db cyc)) "42601" "1-node circular list"))
+    (let ((cyc2 (list "s1" "s2")))
+      (setf (cddr cyc2) cyc2)
+      (assert-err-code (lambda () (drop-schema db cyc2)) "42601" "2-node circular list"))
     (assert-err-code (lambda () (drop-schema db '(""))) "42601" "empty name")
     (assert-err-code (lambda () (drop-schema db '("a.b"))) "42601" "dotted name")
     (setf (asql-db-schema-dirty db) nil)
@@ -389,6 +396,40 @@ class TestW46S222SchemaCatalog(unittest.TestCase):
     (assert-true (null (schema-exists-p db "public")) "public dropped")
     (%type-catalog-restore db nil)
     (assert-true (schema-exists-p db "public") "older/nil snapshot restores builtin public")
+
+    ;; 7. Phase 3 failure atomicity on injected db-mark-schema-dirty error
+    (register-schema db "atom_s" :authorization "alice")
+    (setf (gethash "atom_s.ty" (db-main-types db)) (make-asql-type :name "ty" :schema "atom_s"))
+    (let ((orig-dirty (symbol-function 'db-mark-schema-dirty)))
+      (unwind-protect
+           (progn
+             (setf (fdefinition 'db-mark-schema-dirty)
+                   (lambda (d)
+                     (declare (ignore d))
+                     (error "injected failure")))
+             ;; register-schema failure leaves catalog unchanged
+             (let ((caught nil))
+               (handler-case (register-schema db "atom_new" :authorization "bob")
+                 (error () (setq caught t)))
+               (assert-true caught "register-schema propagated injected error")
+               (assert-true (null (schema-exists-p db "atom_new"))
+                            "atom_new rolled back on injected failure"))
+             ;; drop-schema cascade failure leaves schema and catalog entries intact
+             (let ((caught nil))
+               (handler-case (drop-schema db '("atom_s" "public") :cascade t)
+                 (error () (setq caught t)))
+               (assert-true caught "drop-schema propagated injected error")
+               (assert-true (schema-exists-p db "atom_s")
+                            "atom_s restored on injected failure")
+               (assert-true (schema-exists-p db "public")
+                            "public restored on injected failure")
+               (assert-true (gethash "atom_s.ty" (db-main-types db))
+                            "atom_s.ty restored on injected failure")))
+        (setf (fdefinition 'db-mark-schema-dirty) orig-dirty)))
+
+    ;; 8. Confirm db-main-schemas mutable getter is not present/exported
+    (assert-true (null (find-symbol "DB-MAIN-SCHEMAS" '#:asql.exec))
+                 "mutable db-main-schemas getter removed")
     (format t "SCHEMA_TX_COMPAT_OK~%")))
 '''
         out = _run_lisp(expr, dialect="pg")
