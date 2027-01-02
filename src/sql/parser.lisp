@@ -739,6 +739,10 @@ out of the alias position).")
                                        (and (or (kw-at-p 1 "cascaded") (kw-at-p 1 "local"))
                                             (kw-at-p 2 "check")))))
                          (not (and (postgres-dialect-p)
+                                   (string= val "tablesample")
+                                   (name-at-p 1)
+                                   (punct-at-p 2 *p-lparen*)))
+                         (not (and (postgres-dialect-p)
                                    (string= val "for")
                                    (or (kw-at-p 1 "update")
                                        (kw-at-p 1 "share")
@@ -1619,7 +1623,7 @@ Otherwise returns regex-string anchored as ^(...)$."
     "bool" "boolean"
     "int" "int2" "int4" "int8" "integer" "smallint" "bigint"
     "numeric" "decimal" "real" "float" "float4" "float8" "double"
-    "bytea" "oid" "uuid" "inet" "cidr" "xml" "regclass" "regproc" "regtype")
+    "bytea" "oid" "uuid" "inet" "cidr" "xml" "point" "regclass" "regproc" "regtype")
   "Type names accepted as `TYPE ''literal''' in PostgreSQL dialect mode.")
 
 (defun %pg-typed-literal-str-pos (start-pos)
@@ -2237,7 +2241,11 @@ parsing FILTER as an alias."
   "Parse one bound of an explicit window frame:
 UNBOUNDED PRECEDING | N PRECEDING | CURRENT ROW | N FOLLOWING | UNBOUNDED FOLLOWING."
   (cond
-    ((accept-kw "unbounded")
+    ((and (kw-p (peek) "unbounded")
+          (or (not (postgres-dialect-p))
+              (kw-at-p 1 "preceding")
+              (kw-at-p 1 "following")))
+     (next-tok)
      (cond ((accept-kw "preceding")
             (make-window-bound :kind :unbounded-preceding))
            ((accept-kw "following")
@@ -2445,8 +2453,11 @@ return the resolved (name . window-spec) alist."
       (let ((name (car entry))
             (spec (cdr entry)))
         (when (assoc name resolved :test #'string-equal)
-          (error 'sql-syntax-error
-                 :message (format nil "window ~A is already defined" name)))
+          (if (postgres-dialect-p)
+              (error 'sql-runtime-error :code "42P20"
+                     :message (format nil "window ~S is already defined" name))
+              (error 'sql-syntax-error
+                     :message (format nil "window ~A is already defined" name))))
         (reject-nested-window-exprs spec)
         (let ((base-name (window-spec-base-name spec)))
           (if base-name
@@ -4066,6 +4077,17 @@ table factor starting at the LATERAL keyword."
                                           alias
                                           (punct-at-p 0 *p-lparen*))
                                  (parse-opt-col-alias-list))))
+             ;; PostgreSQL TABLESAMPLE sampling_method (arg [, ...]) [REPEATABLE (seed)]
+             (when (and (postgres-dialect-p) (accept-kw "tablesample"))
+               (parse-name "sampling method")
+               (expect-punct *p-lparen*)
+               (parse-expr-list)
+               (expect-punct *p-rparen*)
+               (when (accept-kw "repeatable")
+                 (expect-punct *p-lparen*)
+                 (parse-expr)
+                 (expect-punct *p-rparen*))
+               (unsupported "TABLESAMPLE is not supported"))
              ;; SQLite optional table-scan hint: NOT INDEXED
              (when (and (not col-aliases)
                         (eq (svref *tkinds* *tpos*) :ident)
@@ -4213,6 +4235,16 @@ Returns (values KIND SPEC RHS BASE-COL-EXPR) where:
 Raises SQLSTATE 42804 for JSONB slices or float literal keys, and 0A000 for
 DEFAULT RHS."
   (multiple-value-bind (kind spec) (%parse-pg-subscript-target)
+    (when (punct-at-p 0 *p-dot*)
+      (when (eq kind :jsonb)
+        (syntax-err "expected \"=\""))
+      (loop while (or (punct-at-p 0 *p-dot*) (punct-at-p 0 "[")) do
+        (if (accept-punct *p-dot*)
+            (parse-name "field name")
+            (%parse-pg-subscript-target)))
+      (expect-punct "=")
+      (%parse-pg-set-rhs-expr)
+      (unsupported "composite field target in UPDATE is not supported"))
     (expect-punct "=")
     (let ((rhs (%parse-pg-set-rhs-expr)))
       (when (eq rhs :default)
@@ -6031,6 +6063,30 @@ after CREATE [OR REPLACE] [TEMP|TEMPORARY]."
          (expect-kw "null")
          (expect-kw "input")
          (setq strict-p nil))
+        ((accept-kw "set")
+         (parse-name "configuration parameter name")
+         (loop while (accept-punct ".") do
+           (parse-name "configuration parameter name"))
+         (cond
+           ((accept-kw "from")
+            (expect-kw "current"))
+           ((or (accept-punct "=") (accept-kw "to"))
+            (unless (accept-kw "default")
+              (loop
+                (let ((tok (peek)))
+                  (cond
+                    ((member (token-kind tok) '(:str :int :float :ident :qident) :test #'eq)
+                     (next-tok))
+                    ((and (or (punct-p tok "-") (punct-p tok "+"))
+                          (member (token-kind (peek 1)) '(:int :float) :test #'eq))
+                     (next-tok)
+                     (next-tok))
+                    (t
+                     (syntax-err "expected configuration parameter value after SET"))))
+                (unless (accept-punct ",") (return)))))
+           (t
+            (syntax-err "expected \"=\", TO, or FROM CURRENT after SET parameter")))
+         (unsupported "SET clause in CREATE FUNCTION is not supported"))
         (t (return))))
     (unless return-type
       (syntax-err "CREATE FUNCTION requires RETURNS clause"))
@@ -6064,6 +6120,20 @@ after DROP."
             (push (getf arg :type) arg-types))
           (unless (accept-punct ",") (return))))
       (expect-punct ")"))
+    (when (accept-punct ",")
+      (loop
+        (parse-table-name "function name")
+        (when (accept-punct "(")
+          (unless (punct-p (peek) ")")
+            (loop
+              (parse-pg-func-arg)
+              (unless (accept-punct ",") (return))))
+          (expect-punct ")"))
+        (unless (accept-punct ",") (return)))
+      (or (accept-kw "cascade") (accept-kw "restrict"))
+      (unless (or (eof-now-p) (punct-p (peek) ";"))
+        (syntax-err "expected \";\" or end of input"))
+      (unsupported "DROP FUNCTION with multiple functions is not supported"))
     (cond
       ((accept-kw "cascade") (setq cascade t))
       ((accept-kw "restrict") (setq cascade nil)))
@@ -8274,6 +8344,33 @@ statement is refused exactly as it would be on its own."
       (when (accept-punct *p-lparen*)
         (parse-name-list)
         (expect-punct *p-rparen*)))
+    (unsupported "PostgreSQL VACUUM options are not supported"))
+  (when (and (postgres-dialect-p)
+             (or (kw-at-p 0 "full")
+                 (kw-at-p 0 "freeze")
+                 (kw-at-p 0 "verbose")
+                 (kw-at-p 0 "analyze")))
+    (accept-kw "full")
+    (accept-kw "freeze")
+    (accept-kw "verbose")
+    (accept-kw "analyze")
+    (when (and (not (eof-now-p))
+               (not (punct-p (peek) ";"))
+               (name-token-p (peek)))
+      (loop
+        (accept-kw "only")
+        (when (and (eq (svref *tkinds* *tpos*) :ident)
+                   (member (svref *tvals* *tpos*)
+                           '("full" "freeze" "verbose" "analyze")
+                           :test #'string=))
+          (syntax-err "unexpected VACUUM option ~A" (string-upcase (svref *tvals* *tpos*))))
+        (parse-table-name "table name")
+        (when (accept-punct *p-lparen*)
+          (parse-name-list)
+          (expect-punct *p-rparen*))
+        (unless (accept-punct *p-comma*) (return))))
+    (unless (or (eof-now-p) (punct-p (peek) ";"))
+      (syntax-err "expected \";\" or end of input"))
     (unsupported "PostgreSQL VACUUM options are not supported"))
   (let ((schema nil)
         (into nil))
