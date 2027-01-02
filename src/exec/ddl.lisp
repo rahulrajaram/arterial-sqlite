@@ -913,6 +913,99 @@ Returns (VALUES dep-dom-specs dep-type-specs dep-table-refs)."
         (scan-tbl-ht (asql-db-temp-tables db) t))
       (values (nreverse dep-doms) (nreverse dep-types) (nreverse dep-tables)))))
 
+(defun %domain-ast-check-p (ck)
+  "True when CK is a parsed SQL AST expression struct rather than legacy metadata."
+  (and ck (not (consp ck)) (not (stringp ck)) (not (numberp ck)) (not (symbolp ck))))
+
+(defun %resolve-domain-composite-fields (db base-dep)
+  "Follow BASE-DEP transitively through domains and return the underlying
+composite type's field alist ((name . type) ...), or NIL if not composite."
+  (let ((dmht (db-main-domains db nil))
+        (dtht (db-temp-domains db nil))
+        (tmht (db-main-types db nil))
+        (ttht (db-temp-types db nil))
+        (visited (make-hash-table :test 'equal))
+        (cur base-dep))
+    (loop while cur do
+      (let ((kind (first cur))
+            (local-lc (second cur))
+            (temp-p (third cur)))
+        (cond
+          ((eq kind :composite)
+           (let* ((ht (if temp-p ttht tmht))
+                  (ty (and ht (gethash local-lc ht))))
+             (return (and ty (asql-type-fields ty)))))
+          ((eq kind :domain)
+           (let ((key (cons local-lc temp-p)))
+             (when (gethash key visited) (return nil))
+             (setf (gethash key visited) t)
+             (let* ((ht (if temp-p dtht dmht))
+                    (d (and ht (gethash local-lc ht))))
+               (setq cur (and d (asql-domain-base-dep d))))))
+          (t (return nil)))))))
+
+(defun %domain-coerce-composite-values (fields val)
+  "Extract a vector of coerced field values matching composite FIELDS from VAL.
+VAL may be a PG composite literal string, a sequence/vector, or SQL NULL."
+  (let* ((n (length fields))
+         (out (make-array n :initial-element +sql-null+))
+         (raw-elems
+           (cond
+             ((sql-null-p val) nil)
+             ((stringp val)
+              (when (fboundp '%pg-json-parse-composite-literal)
+                (funcall '%pg-json-parse-composite-literal val)))
+             ((and (vectorp val) (not (sql-blob-p val)))
+              (coerce val 'list))
+             ((listp val) val)
+             (t nil))))
+    (loop for i from 0 below n
+          for f in fields
+          for raw = (if raw-elems (pop raw-elems) nil)
+          do (setf (aref out i)
+                   (cond
+                     ((or (null raw) (sql-null-p raw)) +sql-null+)
+                     ((and (stringp raw) (fboundp '%pg-json-coerce-scalar-text))
+                      (let ((ftype (cdr f)))
+                        (if (and (stringp ftype) (> (length ftype) 0))
+                            (funcall '%pg-json-coerce-scalar-text raw ftype)
+                            raw)))
+                     (t raw))))
+    out))
+
+(defun %domain-compile-check-fn (db local-lc base-dep checks)
+  "Compile declarative AST CHECK constraints on domain LOCAL-LC into a
+`(lambda (val) ...)' predicate signaling SQLSTATE 23514 on violation, or NIL
+when CHECKS contains no AST expressions."
+  (let ((ast-checks (remove-if-not #'%domain-ast-check-p checks)))
+    (when ast-checks
+      (let* ((comp-fields (%resolve-domain-composite-fields db base-dep))
+             (comp-names (when comp-fields
+                           (map 'vector (lambda (f) (string-downcase (car f)))
+                                comp-fields))))
+        (lambda (val)
+          (let* ((groups
+                   (if comp-fields
+                       (let ((fvals (%domain-coerce-composite-values comp-fields val)))
+                         (list (make-colgroup :alias "value"
+                                              :names comp-names
+                                              :values fvals)
+                               (make-colgroup :alias nil
+                                              :names #("value")
+                                              :values (vector val))))
+                       (list (make-colgroup :alias nil
+                                            :names #("value")
+                                            :values (vector val)))))
+                 (ec (make-ectx :frame (make-rowframe :groups groups)
+                                :db db)))
+            (dolist (ck ast-checks)
+              (let ((v (eval-expr ck ec)))
+                (when (and (not (sql-null-p v)) (not (sql-truthy-p v)))
+                  (error 'sql-runtime-error :code "23514"
+                         :message (format nil
+                                          "value for domain ~A violates check constraint \"~A_check\""
+                                          local-lc local-lc)))))))))))
+
 (defun exec-create-domain (db name base-type &key temp if-not-exists not-null
                                               default default-text checks check-fn)
   "Create a PostgreSQL domain:
@@ -970,18 +1063,22 @@ Returns (VALUES dep-dom-specs dep-type-specs dep-table-refs)."
             (error 'sql-runtime-error :code "42704"
                    :message (format nil "type \"~A\" does not exist"
                                     (string-downcase ct)))))
-        (with-type-catalog-lock
-          (setf (gethash local-lc target-ht)
-                (make-asql-domain :name local-lc
-                                  :schema schema-name
-                                  :temp temp-p
-                                  :base-type ct
-                                  :base-dep base-dep
-                                  :not-null (not (null not-null))
-                                  :default default
-                                  :default-text default-text
-                                  :checks checks
-                                  :check-fn check-fn)))
+        (let ((effective-check-fn
+                (or check-fn
+                    (and checks
+                         (%domain-compile-check-fn db local-lc base-dep checks)))))
+          (with-type-catalog-lock
+            (setf (gethash local-lc target-ht)
+                  (make-asql-domain :name local-lc
+                                    :schema schema-name
+                                    :temp temp-p
+                                    :base-type ct
+                                    :base-dep base-dep
+                                    :not-null (not (null not-null))
+                                    :default default
+                                    :default-text default-text
+                                    :checks checks
+                                    :check-fn effective-check-fn))))
         (unless temp-p
           (db-mark-schema-dirty db))
         (make-exec-result :command-p t :tag "CREATE DOMAIN")))))
