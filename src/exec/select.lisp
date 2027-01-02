@@ -5992,7 +5992,9 @@ json(b)_to_record* calls."
                      (elem-ty (when arr-ty (%pg-array-elem-type arr-ty)))
                      (elems (multiple-value-bind (tree dims)
                                 (%pg-array-parse-with-bounds val)
-                              (%pg-flatten-array-tree tree (length dims))))
+                              (if (null dims)
+                                  nil
+                                  (%pg-flatten-array-tree tree (length dims)))))
                      (converted
                        (mapcar (lambda (el)
                                  (cond
@@ -7005,13 +7007,33 @@ output column aliases only as bare top-level COL-EXPRs."
               (or (string-equal nm "generate_series")
                   (string-equal nm "pg_catalog.generate_series"))))))
 
+(defun %pg-unnest-func-node-p (e)
+  "True when E is a plain unnest(...) or pg_catalog.unnest(...) call."
+  (and (func-expr-p e)
+       (not (func-expr-distinct e))
+       (not (func-expr-star e))
+       (not (func-expr-filter e))
+       (not (func-expr-over e))
+       (not (func-expr-order-by e))
+       (let ((nm (func-expr-name e)))
+         (and (stringp nm)
+              (or (string-equal nm "unnest")
+                  (string-equal nm "pg_catalog.unnest"))))))
+
+(defun %pg-srf-func-kind (e)
+  "Return :GENERATE-SERIES or :UNNEST when E is a supported SELECT-list SRF call, else NIL."
+  (cond
+    ((%pg-gs-func-node-p e) :generate-series)
+    ((%pg-unnest-func-node-p e) :unnest)
+    (t nil)))
+
 (defun %pg-expr-has-gs-p (expr)
-  "True when EXPR contains a generate_series(...) call outside nested subqueries."
+  "True when EXPR contains a generate_series(...) or unnest(...) call outside nested subqueries."
   (let ((found nil))
     (labels ((rec (e)
                (unless (or found (null e)
                            (subquery-expr-p e) (exists-expr-p e))
-                 (if (%pg-gs-func-node-p e)
+                 (if (%pg-srf-func-kind e)
                      (setq found t)
                      (dolist (ch (expr-subexprs e))
                        (rec ch))))))
@@ -7112,25 +7134,39 @@ replaced by its current-step LIT-EXPR.  Does not descend into nested subqueries.
 
 (defun %pg-compile-select-gs-plan (proj groups db)
   "Build a lockstep ProjectSet plan for SELECT projection PROJ containing
-generate_series(...) calls.  Returns (values col-specs srf-specs)."
+generate_series(...) or unnest(...) calls.  Returns (values col-specs srf-specs)."
   (let ((srf-list nil)
         (srf-idx 0)
         (col-specs (make-array (length proj)))
         (ci 0))
     (labels ((register-srf (node)
-               (let ((args (func-expr-args node)))
-                 (unless (or (= (length args) 2) (= (length args) 3))
-                   (error 'sql-runtime-error :code "42883"
-                          :message (format nil "function generate_series() with ~D arguments does not exist"
-                                           (length args))))
-                 (dolist (a args)
-                   (when (%pg-expr-has-gs-p a)
-                     (error 'sql-unsupported-error :code "0A000"
-                            :message "set-returning functions cannot be nested inside generate_series arguments")))
+               (let ((kind (%pg-srf-func-kind node))
+                     (args (func-expr-args node)))
+                 (cond
+                   ((eq kind :generate-series)
+                    (unless (or (= (length args) 2) (= (length args) 3))
+                      (error 'sql-runtime-error :code "42883"
+                             :message (format nil "function generate_series() with ~D arguments does not exist"
+                                              (length args))))
+                    (dolist (a args)
+                      (when (%pg-expr-has-gs-p a)
+                        (error 'sql-unsupported-error :code "0A000"
+                               :message "set-returning functions cannot be nested inside generate_series arguments"))))
+                   ((eq kind :unnest)
+                    (when (zerop (length args))
+                      (error 'sql-runtime-error :code "42883"
+                             :message "function unnest() does not exist"))
+                    (unless (= (length args) 1)
+                      (error 'sql-runtime-error :code "42883"
+                             :message (format nil "function unnest() with ~D arguments does not exist"
+                                              (length args))))
+                    (when (%pg-expr-has-gs-p (first args))
+                      (error 'sql-unsupported-error :code "0A000"
+                             :message "set-returning functions cannot be nested inside unnest arguments"))))
                  (let ((idx srf-idx)
                        (cargs (mapcar (lambda (a) (compile-query-expr a groups db)) args)))
                    (incf srf-idx)
-                   (push (list idx node cargs) srf-list)
+                   (push (list idx node cargs kind) srf-list)
                    idx)))
              (collect-srfs (e acc)
                (cond
@@ -7153,7 +7189,7 @@ generate_series(...) calls.  Returns (values col-specs srf-specs)."
                     (error 'sql-unsupported-error :code "0A000"
                            :message "set-returning functions are not allowed in CASE"))
                   acc)
-                 ((%pg-gs-func-node-p e)
+                 ((%pg-srf-func-kind e)
                   (let ((idx (register-srf e)))
                     (cons (cons idx e) acc)))
                  (t
@@ -7162,7 +7198,7 @@ generate_series(...) calls.  Returns (values col-specs srf-specs)."
       (dolist (p proj)
         (let ((expr (car p)))
           (cond
-            ((%pg-gs-func-node-p expr)
+            ((%pg-srf-func-kind expr)
              (setf (aref col-specs ci) (list :direct (register-srf expr))))
             ((%pg-expr-has-gs-p expr)
              (let ((local-srfs (nreverse (collect-srfs expr nil))))
@@ -7200,6 +7236,37 @@ vector of generated integer values (empty vector on NULL arg or empty range)."
           (setf (aref out i) cur)
           (incf cur step))))))
 
+(defun %pg-eval-unnest-vec (cargs ec)
+  "Evaluate compiled single-argument unnest(arr) under EC and return a vector
+of flattened element values (empty vector on NULL or empty array)."
+  (let* ((arg (first cargs))
+         (val (eval-expr arg ec)))
+    (when (sql-null-p val)
+      (return-from %pg-eval-unnest-vec #()))
+    (let* ((arr-ty (%pg-array-declared-type arg ec))
+           (elem-ty (when arr-ty (%pg-array-elem-type arr-ty)))
+           (elems (multiple-value-bind (tree dims)
+                      (%pg-array-parse-with-bounds val)
+                    (if (null dims)
+                        nil
+                        (%pg-flatten-array-tree tree (length dims))))))
+      (when (null elems)
+        (return-from %pg-eval-unnest-vec #()))
+      (let ((out (make-array (length elems)))
+            (i 0))
+        (dolist (el elems out)
+          (setf (aref out i)
+                (cond
+                  ((or (null el) (eq el :null) (sql-null-p el))
+                   +sql-null+)
+                  (elem-ty
+                   (eval-expr (make-cast-expr
+                               :arg (make-lit-expr :value el)
+                               :type elem-ty)
+                              ec))
+                  (t el)))
+          (incf i))))))
+
 (defun %pg-gs-static-limit-cap (limit-expr offset-expr params)
   "Return non-negative (+ OFFSET LIMIT) when LIMIT-EXPR (and optional OFFSET-EXPR)
 are static integer literals or bound parameters, else NIL."
@@ -7236,7 +7303,9 @@ Returns the number of emitted rows; stops once REMAINING-CAP rows are emitted."
          (emitted 0))
     (dotimes (si nsrf)
       (let* ((s (aref srf-specs si))
-             (vec (%pg-eval-gs-vec (third s) ec))
+             (vec (if (eq (fourth s) :unnest)
+                      (%pg-eval-unnest-vec (third s) ec)
+                      (%pg-eval-gs-vec (third s) ec)))
              (len (length vec)))
         (setf (aref srf-vecs si) vec)
         (when (> len max-len) (setq max-len len))))

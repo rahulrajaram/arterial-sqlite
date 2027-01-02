@@ -1448,7 +1448,7 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
      (let ((op (unary-expr-op e)))
        (cond
          ((eq op :not) "bool")
-         ((member op '(:neg :pos :plus))
+         ((member op '(:neg :pos :plus :abs))
           (%pg-infer-scalar-type (unary-expr-arg e) ec))
          (t nil))))
     ((binary-expr-p e)
@@ -1465,6 +1465,7 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
          ((member op '(:add :sub :mul :div :mod))
           (%pg-merge-elem-types (%pg-infer-scalar-type (binary-expr-left e) ec)
                                 (%pg-infer-scalar-type (binary-expr-right e) ec)))
+         ((eq op :pow) "float8")
          (t nil))))
     ((func-expr-p e)
      (let ((fn (string-downcase (func-expr-name e))))
@@ -6254,7 +6255,7 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
          ((and (eq op :sub)
                (eq (%pg-json-ast-kind (binary-expr-left e) ec) :jsonb))
           :jsonb)
-         ((member op '(:add :sub :mul :div :mod :lshift :rshift))
+         ((member op '(:add :sub :mul :div :mod :pow :lshift :rshift))
           '(:disallowed "numeric"))
          (t :unknown))))
     ((%row-like-p e) '(:disallowed "record"))
@@ -6345,8 +6346,9 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
     (unless (stringp v)
       (error 'sql-runtime-error :code "42846"
              :message (format nil "cannot cast non-text value to ~A" tname)))
-    (let ((node (%pg-json-parse-doc v jsonb-p)))
-      (if jsonb-p
+    (let* ((canon-p (or jsonb-p (eq src-kind :jsonb)))
+           (node (%pg-json-parse-doc v canon-p)))
+      (if canon-p
           (%pg-op-jsonb-render node)
           v))))
 
@@ -7338,6 +7340,46 @@ Raises SQLSTATE 22023 on invalid syntax."
          (error 'sql-runtime-error :code "42883"
                 :message "operator does not exist for jsonb -"))))))
 
+(defun %pg-eval-abs (v arg ec)
+  "Evaluate PostgreSQL unary @ (abs) operator on value V with AST ARG."
+  (when (sql-null-p v)
+    (return-from %pg-eval-abs +sql-null+))
+  (let ((sk (pg-special-float-kind v)))
+    (case sk
+      (:nan (return-from %pg-eval-abs "NaN"))
+      ((:pos-inf :neg-inf) (return-from %pg-eval-abs "Infinity"))))
+  (cond
+    ((integerp v)
+     (let* ((ty (and arg (%pg-infer-scalar-type arg ec)))
+            (u (and ty (string-upcase (pg-trim-ws ty)))))
+       (cond
+         ((and (member u '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=)
+               (= v -32768))
+          (error 'sql-runtime-error :code "22003"
+                 :message "smallint out of range"))
+         ((and (member u '("INT4" "INT" "INTEGER" "SERIAL") :test #'string=)
+               (= v -2147483648))
+          (error 'sql-runtime-error :code "22003"
+                 :message "integer out of range"))
+         ((= v -9223372036854775808)
+          (error 'sql-runtime-error :code "22003"
+                 :message "bigint out of range"))
+         (t (abs v)))))
+    ((floatp v)
+     (if (= v 0.0d0) 0.0d0 (abs v)))
+    ((stringp v)
+     (let* ((ty (and arg (%pg-infer-scalar-type arg ec)))
+            (fmt (%pg-format-array-numeric v (or ty "numeric"))))
+       (cond
+         ((string= fmt "NaN") "NaN")
+         ((or (string= fmt "Infinity") (string= fmt "-Infinity")) "Infinity")
+         ((and (> (length fmt) 0) (char= (char fmt 0) #\-))
+          (subseq fmt 1))
+         (t fmt))))
+    (t
+     (error 'sql-runtime-error :code "42883"
+            :message "operator does not exist: @"))))
+
 (defun eval-expr (e ec)
   (cond
     ((lit-expr-p e)
@@ -7464,6 +7506,10 @@ Raises SQLSTATE 22023 on invalid syntax."
          (:neg (sql-negate v))
          (:plus (if (sql-null-p v) +sql-null+ (sql-to-number v)))
          (:not (sql-not (%pg-coerce-bool-val v arg ec)))
+         (:abs (if (postgres-dialect-p)
+                   (%pg-eval-abs v arg ec)
+                   (error 'sql-runtime-error
+                          :message (format nil "unknown unary operator ~S" (unary-expr-op e)))))
          (t (error 'sql-runtime-error
                    :message (format nil "unknown unary operator ~S" (unary-expr-op e)))))))
     ((binary-expr-p e)
@@ -7579,6 +7625,8 @@ Raises SQLSTATE 22023 on invalid syntax."
                         (eq (%pg-json-ast-kind le ec) :jsonb))
                    (%pg-jsonb-eval-sub l re r ec))
                   ((member op '(:add :sub :mul :div :mod)) (sql-arith op l r))
+                  ((and (postgres-dialect-p) (eq op :pow))
+                   (%extra-pg-power (list l r)))
                   ((member op '(:lshift :rshift))
                    (if (or (sql-null-p l) (sql-null-p r))
                        +sql-null+
@@ -8199,7 +8247,7 @@ Raises SQLSTATE 22023 on invalid syntax."
     ((cast-expr-p e)
      (%pg-int8-type-name-p (cast-expr-type e)))
     ((unary-expr-p e)
-     (and (member (unary-expr-op e) '(:neg :pos :plus :bitnot))
+     (and (member (unary-expr-op e) '(:neg :pos :plus :abs :bitnot))
           (%pg-int8-expr-p (unary-expr-arg e) ec)))
     ((binary-expr-p e)
      (and (member (binary-expr-op e) '(:add :sub :mul :div :mod :lshift :rshift))

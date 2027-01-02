@@ -1115,6 +1115,9 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
        (if (pg-quantified-tail-p)
            (parse-pg-quantified-array-tail left :concat nil)
            (make-binary-expr :op :concat :left left :right (parse-expr prec))))
+      ((and (postgres-dialect-p) (eq class :pow))
+       (advance-tok)
+       (make-func-expr :name "power" :args (list left (parse-expr prec))))
       ((eq class :json-arrow) (advance-tok)
        (if (pg-quantified-tail-p)
            (parse-pg-quantified-array-tail left :json-arrow nil)
@@ -1633,6 +1636,10 @@ or (when ALLOW-RPAREN-P) directly closed by a matching `)'."
             (advance-tok)
             (advance-tok)
             (make-func-expr :name "cbrt" :args (list (parse-expr *unary-prec*))))
+           ((and (postgres-dialect-p) (eq v *p-at*))
+            (advance-tok)
+            ;; In PostgreSQL, prefix @ has operator precedence between comparisons (40) and +/- (60).
+            (make-func-expr :name "abs" :args (list (parse-expr 55))))
            ((eq v *p-lparen*)
             (advance-tok)
             (let ((res
@@ -2812,12 +2819,12 @@ the whole query."
                    (cond ((eq word *kw-intersect*)
                           (when (postgres-dialect-p) (accept-kw *kw-distinct*))
                           (if (and (postgres-dialect-p) (accept-kw *kw-all*))
-                              (unsupported "INTERSECT ALL is not supported")
+                              :intersect-all
                               :intersect))
                          ((eq word *kw-except*)
                           (when (postgres-dialect-p) (accept-kw *kw-distinct*))
                           (if (and (postgres-dialect-p) (accept-kw *kw-all*))
-                              (unsupported "EXCEPT ALL is not supported")
+                              :except-all
                               :except))
                          ((accept-kw *kw-all*) :union-all)
                          (t
@@ -5392,12 +5399,14 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
           ((accept-kw "materialized") nil))
     (expect-punct "(")
     (let ((q (cond
-               ((and (postgres-dialect-p)
-                     (or (kw-at-p 0 *kw-insert*)
-                         (kw-at-p 0 *kw-update*)
-                         (kw-at-p 0 *kw-delete*)
-                         (kw-at-p 0 "merge")))
-                (unsupported "data-modifying statements in WITH are not supported"))
+               ((and (postgres-dialect-p) (kw-at-p 0 *kw-insert*))
+                (parse-insert))
+               ((and (postgres-dialect-p) (kw-at-p 0 *kw-update*))
+                (parse-update))
+               ((and (postgres-dialect-p) (kw-at-p 0 *kw-delete*))
+                (parse-delete))
+               ((and (postgres-dialect-p) (kw-at-p 0 "merge"))
+                (unsupported "MERGE statement is not supported"))
                ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 *kw-with*))
                 (parse-with t))
                (t (parse-select)))))
@@ -5444,6 +5453,15 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
          (unsupported (if (kw-p (peek) "merge")
                           "MERGE statement is not supported"
                           "data-modifying statements in WITH are not supported")))
+        ((and (postgres-dialect-p)
+              (not allow-dml)
+              (some (lambda (c)
+                      (let ((cq (cte-def-query c)))
+                        (or (stmt-insert-p cq)
+                            (stmt-update-p cq)
+                            (stmt-delete-p cq))))
+                    cte-list))
+         (unsupported "WITH clause containing a data-modifying statement must be at the top level"))
         (t
          (make-stmt-with :ctes cte-list :query (parse-select)))))))
 
