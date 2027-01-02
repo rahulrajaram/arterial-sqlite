@@ -23,6 +23,14 @@ legal inside a trigger program.")
   "When non-NIL, emit Wave 28 AST nodes (tvf-ref, LATERAL, ALTER ADD CONSTRAINT,
 multi-table DROP TABLE, array slices, @@/@?, data-modifying WITH) instead of 0A000.")
 
+(defvar *disallow-postfix-not-null* nil
+  "When true, NOT NULL is not treated as an infix/postfix expression operator
+(used when parsing domain DEFAULT clauses so `DEFAULT 42 NOT NULL' splits cleanly).")
+
+(defvar *pg-allow-composite-field-access* nil
+  "When true, `(ident).field' parses as a qualified col-expr (used in domain
+CHECK constraints such as `CHECK((value).x <= (value).y)').")
+
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(*pg-enable-next-ast*
             parse-pg-tvf-ref
@@ -1009,11 +1017,13 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
                            (let ((cls (car res)))
                              (cond
                                ((postgres-dialect-p)
-                                (if (eq cls :operator)
-                                    (let ((idx2 (if (< (1+ idx) *tlen*) (1+ idx) (1- *tlen*))))
-                                      (and (eq (svref *tkinds* idx2) :punct)
-                                           (eq (svref *tvals* idx2) *p-lparen*)))
-                                    t))
+                                (cond
+                                  ((and *disallow-postfix-not-null* (eq cls :not-null)) nil)
+                                  ((eq cls :operator)
+                                   (let ((idx2 (if (< (1+ idx) *tlen*) (1+ idx) (1- *tlen*))))
+                                     (and (eq (svref *tkinds* idx2) :punct)
+                                          (eq (svref *tvals* idx2) *p-lparen*))))
+                                  (t t)))
                                (t
                                 (and (not (eq cls :ilike))
                                      (not (eq cls :not-ilike))
@@ -1667,9 +1677,16 @@ or (when ALLOW-RPAREN-P) directly closed by a matching `)'."
                                 (expect-punct *p-rparen*)
                                 (%parse-pg-postfix-subscripts e)))))))
               (when (and (postgres-dialect-p) (accept-punct *p-dot*))
-                (unless (accept-punct *p-star*)
-                  (parse-name "field name"))
-                (unsupported "composite field access on parenthesized expressions is not supported"))
+                (if (and *pg-allow-composite-field-access*
+                         (col-expr-p res)
+                         (null (col-expr-table res))
+                         (not (punct-p (peek) "*")))
+                    (setq res (make-col-expr :table (col-expr-name res)
+                                             :name (parse-name "field name")))
+                    (progn
+                      (unless (accept-punct *p-star*)
+                        (parse-name "field name"))
+                      (unsupported "composite field access on parenthesized expressions is not supported"))))
               res))
            (t (syntax-err "expected an expression")))))
       ((eq kind :param)
@@ -3690,6 +3707,13 @@ and JSONB subscripted assignments `col['k']... = expr' are rewritten."
              (when (accept-punct ".")
                (setq tbl-qual col
                      col (parse-name "column name")))
+             (when (and (postgres-dialect-p) tbl-qual)
+               (error 'sql-runtime-error :code "42703"
+                      :message (if target-table
+                                   (format nil "column ~S of relation ~S does not exist"
+                                           tbl-qual target-table)
+                                   (format nil "column ~S does not exist"
+                                           tbl-qual))))
              (if (and (postgres-dialect-p) (punct-at-p 0 "["))
                  (multiple-value-bind (keys rhs base-col-expr)
                      (%parse-pg-subscript-assignment col tbl-qual)
@@ -3707,13 +3731,6 @@ and JSONB subscripted assignments `col['k']... = expr' are rewritten."
                                        (%build-pg-jsonb-subscript-expr base-col-expr keys rhs))
                                  out)))))
                  (progn
-                   (when (and (postgres-dialect-p) tbl-qual)
-                     (error 'sql-runtime-error :code "42703"
-                            :message (if target-table
-                                         (format nil "column ~S of relation ~S does not exist"
-                                                 tbl-qual target-table)
-                                         (format nil "column ~S does not exist"
-                                                 tbl-qual))))
                    (record-plain-col col)
                    (expect-punct "=")
                    (push (cons col (%parse-pg-set-rhs-expr)) out))))))
@@ -4779,6 +4796,56 @@ base types, shell types) signal unsupported (0A000)."
       (t
        (unsupported "CREATE TYPE (shell/base type) is not supported")))))
 
+(defun parse-create-domain (temp)
+  "Parse PostgreSQL `DOMAIN [schema.]name [AS] base_type [DEFAULT expr]
+[NOT NULL | NULL | [CONSTRAINT cname] CHECK (expr)]*' after CREATE [TEMP|TEMPORARY]."
+  (let ((name (parse-table-name "domain name"))
+        (base-type nil)
+        (not-null nil)
+        (default nil)
+        (default-text nil)
+        (checks nil))
+    (accept-kw "as")
+    (setq base-type (parse-type-name-raw))
+    (do ((more t))
+        ((not more))
+      (cond
+        ((accept-kw "default")
+         (let ((start *tpos*))
+           (setq default (let ((*disallow-postfix-not-null* t))
+                           (parse-expr))
+                 default-text (token-span-full-text start))))
+        ((accept-kw "not")
+         (expect-kw "null")
+         (setq not-null t))
+        ((accept-kw "null")
+         nil)
+        ((accept-kw "constraint")
+         (parse-name "constraint name")
+         (cond
+           ((accept-kw "check")
+            (push (let ((*pg-allow-composite-field-access* t))
+                    (parse-check-expr))
+                  checks))
+           ((accept-kw "not")
+            (expect-kw "null")
+            (setq not-null t))
+           ((accept-kw "null")
+            nil)
+           (t (syntax-err "expected CHECK, NOT NULL, or NULL after CONSTRAINT"))))
+        ((accept-kw "check")
+         (push (let ((*pg-allow-composite-field-access* t))
+                 (parse-check-expr))
+               checks))
+        (t (setq more nil))))
+    (make-stmt-create-domain :name name
+                             :base-type base-type
+                             :temp temp
+                             :not-null not-null
+                             :default default
+                             :default-text default-text
+                             :checks (nreverse checks))))
+
 (defun parse-create ()
   (let ((start (progn (expect-kw "create") (1- *tpos*)))
         (or-replace nil)
@@ -4864,10 +4931,15 @@ base types, shell types) signal unsupported (0A000)."
          (when recursive (syntax-err "RECURSIVE is not valid for TYPE"))
          (when unique (syntax-err "UNIQUE is not valid before TYPE"))
          (parse-create-type temp))
+        ((and (postgres-dialect-p) (accept-kw "domain"))
+         (when or-replace (unsupported "CREATE OR REPLACE DOMAIN is not supported"))
+         (when recursive (syntax-err "RECURSIVE is not valid for DOMAIN"))
+         (when unique (syntax-err "UNIQUE is not valid before DOMAIN"))
+         (parse-create-domain temp))
         ((and (postgres-dialect-p)
               (eq (svref *tkinds* *tpos*) :ident)
               (member (svref *tvals* *tpos*)
-                      '("rule" "sequence" "domain" "role" "user" "schema"
+                      '("rule" "sequence" "role" "user" "schema"
                         "cast" "policy" "operator" "function" "procedure" "aggregate"
                         "extension" "collation" "conversion" "publication"
                         "subscription" "server" "tablespace" "statistics"
@@ -5133,10 +5205,23 @@ after `ALTER TABLE [ONLY] <table> ADD' into a `stmt-alter-add-constraint' AST."
        (make-stmt-drop-type :names (nreverse names)
                             :if-exists ie
                             :cascade cascade)))
+    ((and (postgres-dialect-p) (accept-kw "domain"))
+     (let ((ie (parse-if-exists))
+           (names nil)
+           (cascade nil))
+       (loop
+         (push (parse-table-name "domain name") names)
+         (unless (accept-punct ",") (return)))
+       (cond
+         ((accept-kw "cascade") (setq cascade t))
+         ((accept-kw "restrict") (setq cascade nil)))
+       (make-stmt-drop-domain :names (nreverse names)
+                              :if-exists ie
+                              :cascade cascade)))
     ((and (postgres-dialect-p)
           (eq (svref *tkinds* *tpos*) :ident)
           (member (svref *tvals* *tpos*)
-                  '("rule" "sequence" "domain" "role" "user" "schema"
+                  '("rule" "sequence" "role" "user" "schema"
                     "cast" "policy" "operator" "function" "procedure" "aggregate"
                     "extension" "collation" "conversion" "publication"
                     "subscription" "server" "tablespace" "statistics"
