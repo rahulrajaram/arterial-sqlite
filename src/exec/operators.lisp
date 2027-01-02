@@ -4009,7 +4009,8 @@ rules and explicit array lower bounds:
                       (some (lambda (a) (%pg-bool-ast-p a ec)) (func-expr-args e)))
                  (and (string= fn "iif")
                       (or (%pg-bool-ast-p (second (func-expr-args e)) ec)
-                          (%pg-bool-ast-p (third (func-expr-args e)) ec))))))))
+                          (%pg-bool-ast-p (third (func-expr-args e)) ec)))
+                 (member fn '("booleq" "boolne") :test #'string=))))))
 
 (defun %pg-coerce-bool-val (v expr ec)
   "Normalize PG boolean string values (\"t\"/\"f\"/\"true\"/\"false\") to 1/0
@@ -4029,6 +4030,21 @@ when EXPR is provably boolean-valued."
     ((and (postgres-dialect-p) (string= name "random"))
      (require-exact-args name args 0)
      (/ (float (random (ash 1 53)) 1.0d0) (float (ash 1 53) 1.0d0)))
+    ((and (postgres-dialect-p) (member name '("booleq" "boolne") :test #'string=))
+     (require-exact-args name args 2)
+     (let ((a (first args))
+           (b (second args)))
+       (if (or (sql-null-p a) (sql-null-p b))
+           +sql-null+
+           (flet ((coerce-bool (v)
+                    (cond ((integerp v) (not (zerop v)))
+                          ((stringp v) (not (zerop (pg-parse-boolean v))))
+                          (t (error 'sql-runtime-error :code "22P02"
+                                    :message (format nil "invalid input syntax for type boolean: ~S" v))))))
+             (let ((eq-p (eq (coerce-bool a) (coerce-bool b))))
+               (if (string= name "booleq")
+                   (if eq-p 1 0)
+                   (if eq-p 0 1)))))))
     ((and (postgres-dialect-p) (string= name "__asql_gs_step"))
      (let ((sv (first args))
            (ev (second args))
@@ -10112,7 +10128,64 @@ Looks up view definition text in the catalog or signals SQLSTATE 42P01."
        (return-from eval-func (%pg-eval-json-populate-record-scalar raw-name (func-expr-args e) ec t)))
       ((and (postgres-dialect-p) (string= raw-name "pg_get_viewdef")
             (not (func-expr-over e)))
-       (return-from eval-func (%pg-eval-pg-get-viewdef (func-expr-args e) ec)))))
+       (return-from eval-func (%pg-eval-pg-get-viewdef (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (member raw-name '("nextval" "currval") :test #'string=)
+            (not (func-expr-over e)))
+       (let ((args (func-expr-args e)))
+         (unless (= (length args) 1)
+           (error 'sql-runtime-error :code "42883"
+                  :message (format nil "function ~A() with ~D arguments does not exist"
+                                   raw-name (length args))))
+         (let ((arg (eval-expr (first args) ec)))
+           (if (sql-null-p arg)
+               (return-from eval-func +sql-null+)
+               (error 'sql-runtime-error :code "42P01"
+                      :message (format nil "relation \"~A\" does not exist"
+                                       (sql-to-text arg)))))))
+      ((and (postgres-dialect-p) (string= raw-name "lastval")
+            (not (func-expr-over e)))
+       (let ((args (func-expr-args e)))
+         (unless (null args)
+           (error 'sql-runtime-error :code "42883"
+                  :message (format nil "function lastval() with ~D arguments does not exist"
+                                   (length args))))
+         (error 'sql-runtime-error :code "55000"
+                :message "lastval is not yet defined in this session")))
+      ((and (postgres-dialect-p) (string= raw-name "pg_relation_size")
+            (not (func-expr-over e)))
+       (let ((args (func-expr-args e)))
+         (unless (member (length args) '(1 2))
+           (error 'sql-runtime-error :code "42883"
+                  :message (format nil "function pg_relation_size() with ~D arguments does not exist"
+                                   (length args))))
+         (let* ((rel-arg (eval-expr (first args) ec))
+                (fork-arg (when (= (length args) 2) (eval-expr (second args) ec)))
+                (db (ectx-db ec)))
+           (when (or (sql-null-p rel-arg) (and (= (length args) 2) (sql-null-p fork-arg)))
+             (return-from eval-func +sql-null+))
+           (let ((oid (cond ((integerp rel-arg) rel-arg)
+                            ((stringp rel-arg)
+                             (let ((trimmed (pg-trim-ws rel-arg)))
+                               (handler-case (parse-integer trimmed)
+                                 (error ()
+                                   (let ((lc (string-downcase trimmed)))
+                                     (cond ((and db (gethash lc (asql-db-tables db)))
+                                            (pg-class-oid "r" lc))
+                                           ((and db (gethash lc (asql-db-indexes db)))
+                                            (pg-class-oid "i" lc))
+                                           (t 0)))))))
+                            (t 0))))
+             (when (or (null db) (<= oid 0))
+               (return-from eval-func +sql-null+))
+             (dolist (n (pg-sorted-table-names db))
+               (when (= (pg-class-oid "r" n) oid)
+                 (let* ((tbl (gethash n (asql-db-tables db)))
+                        (pages (ceiling (length (asql-table-rows tbl)) 100)))
+                   (return-from eval-func (* pages 8192)))))
+             (dolist (n (pg-sorted-index-names db))
+               (when (= (pg-class-oid "i" n) oid)
+                 (return-from eval-func 8192)))
+             (return-from eval-func +sql-null+)))))))
   (if (func-expr-over e)
       ;; A window call is only ever evaluated from the precomputed per-row table
       ;; the window engine attaches to the projection context.  Anywhere else
@@ -11660,7 +11733,7 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
       ((string= lc "pg_constraint")
        (values '("oid" "conname" "connamespace" "contype" "condeferrable" "condeferred"
                  "convalidated" "conrelid" "contypid" "conindid" "conparentid" "confrelid"
-                 "conkey" "confkey" "consrc")
+                 "conkey" "confkey" "consrc" "conislocal" "coninhcount")
                nil))
       ((string= lc "pg_trigger")
        (values '("oid" "tgrelid" "tgname" "tgfoid" "tgtype" "tgenabled" "tgisinternal" "tgconstrrelid")
