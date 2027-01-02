@@ -3304,7 +3304,8 @@ containing only resolved permanent target names when mixed."
                       (unwind-protect (exec-drop-index db stmt) (%invalidate-index-flags-cache)))
                      ((stmt-begin-p stmt)
                       (prog1 (exec-begin db)
-                        (%type-tx-begin db)))
+                        (%type-tx-begin db)
+                        (%deferred-constraints-tx-begin db)))
                      ((stmt-commit-p stmt)
                       ;; Persist attached dirty DBs BEFORE exec-commit clears tx-active /
                       ;; tx-snapshot, so a 40001/55P03/I/O failure on aux leaves main
@@ -3313,24 +3314,30 @@ containing only resolved permanent target names when mixed."
                                  (fboundp 'attach-persist-attached-dbs))
                         (funcall 'attach-persist-attached-dbs db))
                       (prog1 (exec-commit db)
-                        (%type-tx-commit db)))
+                        (%type-tx-commit db)
+                        (%deferred-constraints-tx-commit db)))
                      ((stmt-rollback-p stmt)
                       (unwind-protect
                            (prog1 (exec-rollback db)
-                             (%type-tx-rollback db))
+                             (%type-tx-rollback db)
+                             (%deferred-constraints-tx-rollback db))
                         (%invalidate-index-flags-cache)))
                      ((stmt-rollback-to-p stmt)
                       (unwind-protect
                            (prog1 (exec-rollback-to db (stmt-rollback-to-name stmt))
-                             (%type-tx-rollback-to db (stmt-rollback-to-name stmt)))
+                             (%type-tx-rollback-to db (stmt-rollback-to-name stmt))
+                             (%deferred-constraints-tx-rollback-to db (stmt-rollback-to-name stmt)))
                         (%invalidate-index-flags-cache)))
                      ((stmt-savepoint-p stmt)
                       (prog1 (exec-savepoint db (stmt-savepoint-name stmt))
-                        (%type-tx-savepoint db (stmt-savepoint-name stmt))))
+                        (%type-tx-savepoint db (stmt-savepoint-name stmt))
+                        (%deferred-constraints-tx-savepoint db (stmt-savepoint-name stmt))))
                      ((stmt-release-p stmt)
                       (prog1 (exec-release db (stmt-release-name stmt))
-                        (%type-tx-release db (stmt-release-name stmt))))
+                        (%type-tx-release db (stmt-release-name stmt))
+                        (%deferred-constraints-tx-release db (stmt-release-name stmt))))
                      ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
+                     ((asql.sql::stmt-set-constraints-p stmt) (exec-set-constraints db stmt))
                      ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
                      ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
                      (t (error 'sql-unsupported-error
@@ -4562,6 +4569,266 @@ SQLite by refusing non-constant DEFAULT expressions on non-empty tables."
     (if snap
         (setf (gethash db *db-table-constraints*) snap)
         (remhash db *db-table-constraints*))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL SET CONSTRAINTS (Wave 49 S243)
+;;;; ---------------------------------------------------------------------------
+
+(defstruct deferred-constraints-state
+  (all-mode nil)      ; NIL, :deferred, or :immediate
+  (modes nil)         ; NIL or hash-table (equal): (table-key . cname) -> :deferred/:immediate
+  (savepoints nil))   ; alist: ((sp-name all-mode . modes-copy) ...)
+
+(defvar *db-deferred-constraints* (%make-weak-db-table)
+  "Weak map ASQL-DB -> DEFERRED-CONSTRAINTS-STATE holding tx-scoped SET CONSTRAINTS modes.")
+
+(defun %copy-deferred-modes-ht (ht)
+  "Return a fresh shallow copy of HT, or NIL if HT is NIL or empty."
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (k v) (setf (gethash k copy) v)) ht)
+      copy)))
+
+(defun %deferred-constraints-tx-begin (db)
+  (with-type-catalog-lock
+    (remhash db *db-deferred-constraints*)))
+
+(defun %deferred-constraints-tx-commit (db)
+  (with-type-catalog-lock
+    (remhash db *db-deferred-constraints*)))
+
+(defun %deferred-constraints-tx-rollback (db)
+  (with-type-catalog-lock
+    (remhash db *db-deferred-constraints*)))
+
+(defun %deferred-constraints-tx-savepoint (db name)
+  (with-type-catalog-lock
+    (let* ((st (or (gethash db *db-deferred-constraints*)
+                   (setf (gethash db *db-deferred-constraints*)
+                         (make-deferred-constraints-state))))
+           (snap (cons (deferred-constraints-state-all-mode st)
+                       (%copy-deferred-modes-ht (deferred-constraints-state-modes st)))))
+      (push (cons name snap) (deferred-constraints-state-savepoints st)))))
+
+(defun %deferred-constraints-tx-release (db name)
+  (with-type-catalog-lock
+    (let ((st (gethash db *db-deferred-constraints*)))
+      (when st
+        (let ((tail (member name (deferred-constraints-state-savepoints st)
+                            :key #'car :test #'string=)))
+          (when tail
+            (setf (deferred-constraints-state-savepoints st) (cdr tail))))))))
+
+(defun %deferred-constraints-tx-rollback-to (db name)
+  (with-type-catalog-lock
+    (let ((st (gethash db *db-deferred-constraints*)))
+      (when st
+        (let ((tail (member name (deferred-constraints-state-savepoints st)
+                            :key #'car :test #'string=)))
+          (when tail
+            (let ((snap (cdar tail)))
+              (setf (deferred-constraints-state-savepoints st) tail
+                    (deferred-constraints-state-all-mode st) (car snap)
+                    (deferred-constraints-state-modes st) (%copy-deferred-modes-ht (cdr snap))))))))))
+
+(defun %deferred-constraint-mode (db constraint-key)
+  "Return the active tx-scoped SET CONSTRAINTS mode (:deferred or :immediate)
+for CONSTRAINT-KEY on DB, falling back to the tx-scoped ALL mode, or NIL if unset."
+  (when db
+    (with-type-catalog-lock
+      (let ((st (gethash db *db-deferred-constraints*)))
+        (when st
+          (or (let ((ht (deferred-constraints-state-modes st)))
+                (and ht constraint-key (gethash constraint-key ht)))
+              (deferred-constraints-state-all-mode st)))))))
+
+(defun %find-table-level-default-constraint (tbl cname)
+  "Infer (CNAME KIND PAYLOAD) for table-level composite UNIQUE / FOREIGN KEY
+constraints on TBL using PostgreSQL's default <table>_<c1>_..._key / _fkey names."
+  (let ((base (base-table-name (asql-table-name tbl))))
+    (dolist (uc (asql-table-uniques tbl))
+      (when (and (consp uc) (every #'stringp uc)
+                 (string= cname (format nil "~A~{_~A~}_key" base uc)))
+        (return-from %find-table-level-default-constraint
+          (list cname :unique uc))))
+    (dolist (entry (asql-table-foreign-keys tbl))
+      (when (and (consp entry) (consp (first entry)) (every #'stringp (first entry))
+                 (string= cname (format nil "~A~{_~A~}_fkey" base (first entry))))
+        (return-from %find-table-level-default-constraint
+          (list cname :foreign-key entry))))
+    nil))
+
+(defun %table-matches-constraint-schema-p (is-temp-p tkey req-schema)
+  "T when a table with key TKEY (temp if IS-TEMP-P) belongs to REQ-SCHEMA.
+REQ-SCHEMA is NIL (match any schema), \"temp\"/\"pg_temp\", \"main\"/\"public\",
+or a lowercased user schema name."
+  (cond
+    ((null req-schema) t)
+    ((or (string= req-schema "temp") (string= req-schema "pg_temp")) is-temp-p)
+    ((or (string= req-schema "main") (string= req-schema "public"))
+     (and (not is-temp-p)
+          (null (db-normal-schema-name (db-schema-qualifier tkey)))))
+    (t
+     (and (not is-temp-p)
+          (let ((ts (db-normal-schema-name (db-schema-qualifier tkey))))
+            (and ts (string= ts req-schema)))))))
+
+(defun %find-matching-constraints (db raw-name)
+  "Return a list of (TBL . ENTRY) matching constraint RAW-NAME (optionally
+schema-qualified as schema.constraint).  Checks registered constraints first,
+then column-level and table-level PostgreSQL default constraint names."
+  (unless (and (stringp raw-name) (> (length raw-name) 0))
+    (return-from %find-matching-constraints nil))
+  (multiple-value-bind (raw-schema req-cname) (db-schema-qualifier raw-name)
+    (let ((req-schema (and raw-schema (string-downcase raw-schema)))
+          (matches nil))
+      (flet ((scan-ht (ht is-temp-p)
+               (when ht
+                 (maphash (lambda (tkey tbl)
+                            (when (%table-matches-constraint-schema-p is-temp-p tkey req-schema)
+                              (let ((entry (or (%lookup-table-constraint db tbl req-cname)
+                                               (%find-default-constraint db tbl req-cname)
+                                               (%find-table-level-default-constraint tbl req-cname))))
+                                (when entry
+                                  (push (cons tbl entry) matches)))))
+                          ht))))
+        (scan-ht (db-temp-tables db) t)
+        (scan-ht (asql-db-tables db) nil))
+      (nreverse matches))))
+
+(defun %constraint-check-deferrable (tbl entry raw-name)
+  "Verify ENTRY on TBL is deferrable for SET CONSTRAINTS ... DEFERRED.
+Signals SQLSTATE 55000 for non-deferrable FOREIGN KEY and CHECK constraints.
+PRIMARY KEY and UNIQUE constraints are accepted because parse-col-def,
+parse-table-constraint, and exec-alter-add-constraint currently discard their
+DEFERRABLE flag rather than storing it on colinfo/asql-table."
+  (let ((kind (second entry))
+        (payload (third entry)))
+    (ecase kind
+      (:check
+       (error 'sql-runtime-error :code "55000"
+              :message (format nil "constraint \"~A\" is not deferrable" raw-name)))
+      (:foreign-key
+       (let ((deferrable-p
+               (cond
+                 ((and (consp payload) (eq (car payload) :col-fk) (integerp (cdr payload)))
+                  (let ((idx (cdr payload))
+                        (cols (asql-table-columns tbl)))
+                    (and (>= idx 0) (< idx (length cols))
+                         (let ((fks (colinfo-fks (aref cols idx))))
+                           (and fks (some #'fk-def-deferrable fks))))))
+                 ((and (consp payload) (consp (cdr payload)) (fk-def-p (second payload)))
+                  (fk-def-deferrable (second payload)))
+                 ((fk-def-p payload)
+                  (fk-def-deferrable payload))
+                 (t nil))))
+         (unless deferrable-p
+           (error 'sql-runtime-error :code "55000"
+                  :message (format nil "constraint \"~A\" is not deferrable" raw-name)))))
+      ((:primary-key :unique)
+       ;; Do not raise false 55000 until DEFERRABLE is preserved on PK/UNIQUE catalog structs.
+       t))))
+
+(defun %validate-single-fk-immediate (db tbl entry)
+  "Validate a single :foreign-key ENTRY on TBL immediately (with force-deferred=T).
+For permanent tables, validates against a probe struct so unrelated still-deferred
+FKs on TBL are not prematurely checked.  For session-private TEMP tables,
+temporarily scopes TBL's FK slots under UNWIND-PROTECT so TABLE-TEMP-P stays true."
+  (let ((rows (asql-table-rows tbl))
+        (payload (third entry)))
+    (when (and rows (asql-db-foreign-keys db))
+      (let* ((cols (asql-table-columns tbl))
+             (bare-cols (make-array (length cols)))
+             (single-tfks nil))
+        (dotimes (i (length cols))
+          (let ((nc (copy-colinfo (aref cols i))))
+            (setf (colinfo-fks nc) nil)
+            (setf (aref bare-cols i) nc)))
+        (cond
+          ((and (consp payload) (eq (car payload) :col-fk) (integerp (cdr payload)))
+           (let ((idx (cdr payload)))
+             (when (and (>= idx 0) (< idx (length cols)))
+               (setf (colinfo-fks (aref bare-cols idx))
+                     (colinfo-fks (aref cols idx))))))
+          ((and (consp payload) (consp (cdr payload)) (fk-def-p (second payload)))
+           (setq single-tfks (list payload)))
+          (t
+           (return-from %validate-single-fk-immediate nil)))
+        (if (table-temp-p db tbl)
+            (let ((orig-cols cols)
+                  (orig-tfks (asql-table-foreign-keys tbl)))
+              (unwind-protect
+                   (progn
+                     (setf (asql-table-columns tbl) bare-cols
+                           (asql-table-foreign-keys tbl) single-tfks)
+                     (validate-foreign-keys tbl rows db t))
+                (setf (asql-table-columns tbl) orig-cols
+                      (asql-table-foreign-keys tbl) orig-tfks)))
+            (let ((probe (make-asql-table :name (asql-table-name tbl)
+                                          :columns bare-cols
+                                          :rows rows
+                                          :foreign-keys single-tfks)))
+              (validate-foreign-keys probe rows db t)))))))
+
+(defun exec-set-constraints (db stmt)
+  "Execute PostgreSQL SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }.
+Rejects non-PG dialects with SQL-UNSUPPORTED-ERROR.  Validates named constraints
+exist (42704) and, for DEFERRED, rejects known non-deferrable constraints (55000)
+atomically before updating transaction-scoped state.  Outside a transaction block,
+validates names/deferrability as PostgreSQL does and returns without persisting state."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "SET CONSTRAINTS is only supported in PostgreSQL dialect"))
+  (let* ((all-p (asql.sql::stmt-set-constraints-all-p stmt))
+         (names (asql.sql::stmt-set-constraints-names stmt))
+         (deferred-p (asql.sql::stmt-set-constraints-deferred-p stmt))
+         (mode (if deferred-p :deferred :immediate))
+         (resolved nil))
+    (when (and (not all-p) (null names))
+      (error 'sql-syntax-error
+             :message "SET CONSTRAINTS requires ALL or at least one constraint name"))
+    ;; Phase 1: validate every named constraint atomically before checking rows or mutating state.
+    (unless all-p
+      (dolist (raw-name names)
+        (let ((matches (%find-matching-constraints db raw-name)))
+          (unless matches
+            (error 'sql-runtime-error :code "42704"
+                   :message (format nil "constraint \"~A\" does not exist" raw-name)))
+          (dolist (m matches)
+            (when deferred-p
+              (%constraint-check-deferrable (car m) (cdr m) raw-name))
+            (push m resolved))))
+      (setq resolved (nreverse resolved)))
+    ;; Phase 2: inside an active tx, switching to IMMEDIATE retroactively validates deferred FKs.
+    (when (and (asql-db-tx-active db) (not deferred-p))
+      (if all-p
+          (fk-deferred-commit db)
+          (when (and (asql-db-deferred-fk-pending db) (asql-db-foreign-keys db))
+            (dolist (m resolved)
+              (when (eq (second (cdr m)) :foreign-key)
+                (%validate-single-fk-immediate db (car m) (cdr m)))))))
+    ;; Phase 3: record tx-scoped mode only inside an active transaction block.
+    (when (asql-db-tx-active db)
+      (let ((keys (unless all-p
+                    (mapcar (lambda (m)
+                              (cons (%table-constraint-key db (car m))
+                                    (first (cdr m))))
+                            resolved))))
+        (with-type-catalog-lock
+          (let ((st (or (gethash db *db-deferred-constraints*)
+                        (setf (gethash db *db-deferred-constraints*)
+                              (make-deferred-constraints-state)))))
+            (if all-p
+                (progn
+                  (setf (deferred-constraints-state-all-mode st) mode)
+                  (when (deferred-constraints-state-modes st)
+                    (clrhash (deferred-constraints-state-modes st))))
+                (let ((ht (or (deferred-constraints-state-modes st)
+                              (setf (deferred-constraints-state-modes st)
+                                    (make-hash-table :test 'equal)))))
+                  (dolist (k keys)
+                    (setf (gethash k ht) mode))))))))
+    (make-exec-result :command-p t :tag "SET CONSTRAINTS")))
 
 (defvar *db-alter-multi-lock*
   #+sbcl (sb-thread:make-mutex :name "asql-alter-multi-lock")
