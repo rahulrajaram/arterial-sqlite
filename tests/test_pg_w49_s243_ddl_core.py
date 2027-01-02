@@ -166,7 +166,7 @@ class TestPgW49S243SetConstraints(unittest.TestCase):
 '''
         )
         kv = _parse_kv(out)
-        self.assertTrue(kv["empty"].startswith("SYNTAX:"), kv["empty"])
+        self.assertTrue(kv["empty"].startswith("ERR:42601:"), kv["empty"])
         self.assertTrue(kv["non_str"].startswith("ERR:42704:"), kv["non_str"])
         self.assertTrue(kv["missing_out"].startswith("ERR:42704:"), kv["missing_out"])
         self.assertTrue(kv["nondef_out"].startswith("ERR:55000:"), kv["nondef_out"])
@@ -325,6 +325,114 @@ class TestPgW49S243SetConstraints(unittest.TestCase):
         self.assertEqual(kv["still_deferred"], "DEFERRED")
         self.assertEqual(kv["commit_ok"], "OK:T:COMMIT")
         self.assertEqual(kv["cleared"], "NIL")
+
+    def test_proper_list_validation_42601(self):
+        out = _run_lisp(
+            '''
+(capture "nil_names" (lambda () (sc :names nil :all-p nil :deferred-p t)))
+(capture "atom" (lambda () (sc :names "foo" :all-p nil :deferred-p t)))
+(capture "dotted" (lambda () (sc :names '("a" . "b") :all-p nil :deferred-p t)))
+(capture "circular"
+         (lambda ()
+           (let ((c (list "a")))
+             (setf (cdr c) c)
+             (sc :names c :all-p nil :deferred-p t))))
+'''
+        )
+        kv = _parse_kv(out)
+        for key in ("nil_names", "atom", "dotted", "circular"):
+            self.assertTrue(kv[key].startswith("ERR:42601:"), f"{key}: {kv[key]}")
+
+    def test_two_fks_same_column_exact_identity(self):
+        out = _run_lisp(
+            '''
+(ex "CREATE TABLE p1 (id int PRIMARY KEY)")
+(ex "CREATE TABLE p2 (id int PRIMARY KEY)")
+;; fk0 (p1) is non-deferrable; fk1 (p2) is deferrable.
+(ex "CREATE TABLE m (id int PRIMARY KEY, a int REFERENCES p1 REFERENCES p2 DEFERRABLE)")
+(let* ((tbl (find-table db "m"))
+       (fk1 (second (colinfo-fks (aref (asql-table-columns tbl) 1)))))
+  (%register-table-constraint db tbl "m_a_fk1" :foreign-key fk1)
+  (ex "BEGIN")
+  ;; c_a_fkey is fk0 (non-deferrable) -> must raise 55000 despite deferrable sibling fk1.
+  (capture "fk0_def" (lambda () (sc :names '("m_a_fkey") :all-p nil :deferred-p t)))
+  ;; m_a_fk1 is bare fk-def pointing to fk1 (deferrable) -> must succeed.
+  (capture "fk1_def" (lambda () (sc :names '("m_a_fk1") :all-p nil :deferred-p t)))
+
+  ;; Case A: fk0 (p1=1) valid, fk1 (p2=1 missing) violated.
+  (ex "INSERT INTO p1 VALUES (1)")
+  (setf (asql-table-rows tbl) (list (vector 1 1)))
+  (setf (asql-db-deferred-fk-pending db) t)
+  (capture "caseA_fk0_imm" (lambda () (sc :names '("m_a_fkey") :all-p nil :deferred-p nil)))
+  (capture "caseA_fk1_imm" (lambda () (sc :names '("m_a_fk1") :all-p nil :deferred-p nil)))
+
+  ;; Case B: fk0 (p1=2 missing) violated, fk1 (p2=2) valid.
+  (ex "INSERT INTO p2 VALUES (2)")
+  (setf (asql-table-rows tbl) (list (vector 2 2)))
+  (setf (asql-db-deferred-fk-pending db) t)
+  (capture "caseB_fk1_imm" (lambda () (sc :names '("m_a_fk1") :all-p nil :deferred-p nil)))
+  (capture "caseB_fk0_imm" (lambda () (sc :names '("m_a_fkey") :all-p nil :deferred-p nil)))
+  (ex "ROLLBACK"))
+'''
+        )
+        kv = _parse_kv(out)
+        self.assertTrue(kv["fk0_def"].startswith("ERR:55000:"), kv["fk0_def"])
+        self.assertEqual(kv["fk1_def"], "OK:T:SET CONSTRAINTS")
+        self.assertEqual(kv["caseA_fk0_imm"], "OK:T:SET CONSTRAINTS")
+        self.assertTrue(kv["caseA_fk1_imm"].startswith("ERR:23503:"), kv["caseA_fk1_imm"])
+        self.assertEqual(kv["caseB_fk1_imm"], "OK:T:SET CONSTRAINTS")
+        self.assertTrue(kv["caseB_fk0_imm"].startswith("ERR:23503:"), kv["caseB_fk0_imm"])
+
+    def test_unqualified_schema_precedence_temp_then_public(self):
+        out = _run_lisp(
+            '''
+(ex "CREATE SCHEMA u1")
+(ex "CREATE TABLE p (id int PRIMARY KEY)")
+(ex "CREATE TABLE u1.p (id int PRIMARY KEY)")
+(ex "CREATE TEMP TABLE tp (id int PRIMARY KEY)")
+
+;; dup_fk exists in pg_temp, public, and u1.
+(ex "CREATE TEMP TABLE tc (a int REFERENCES tp DEFERRABLE)")
+(%register-table-constraint db (gethash "tc" (db-temp-tables db)) "dup_fk" :foreign-key (cons :col-fk 0))
+(ex "CREATE TABLE pc (a int)")
+(ex "ALTER TABLE pc ADD CONSTRAINT dup_fk FOREIGN KEY (a) REFERENCES p DEFERRABLE")
+(ex "CREATE TABLE u1.uc (a int)")
+(ex "ALTER TABLE u1.uc ADD CONSTRAINT dup_fk FOREIGN KEY (a) REFERENCES u1.p DEFERRABLE")
+
+;; dup_fk2 exists only in public and u1.
+(ex "ALTER TABLE pc ADD CONSTRAINT dup_fk2 FOREIGN KEY (a) REFERENCES p DEFERRABLE")
+(ex "ALTER TABLE u1.uc ADD CONSTRAINT dup_fk2 FOREIGN KEY (a) REFERENCES u1.p DEFERRABLE")
+
+;; u1_only_fk exists only in user schema u1.
+(ex "ALTER TABLE u1.uc ADD CONSTRAINT u1_only_fk FOREIGN KEY (a) REFERENCES u1.p DEFERRABLE")
+
+(ex "BEGIN")
+(capture "dup_unqual" (lambda () (sc :names '("dup_fk") :all-p nil :deferred-p t)))
+(format t "KV:dup_tmp:~A~%" (mode-of "pg_temp.tc" "dup_fk"))
+(format t "KV:dup_pub:~A~%" (mode-of "pc" "dup_fk"))
+(format t "KV:dup_u1:~A~%" (mode-of "u1.uc" "dup_fk"))
+
+(capture "dup2_unqual" (lambda () (sc :names '("dup_fk2") :all-p nil :deferred-p t)))
+(format t "KV:dup2_pub:~A~%" (mode-of "pc" "dup_fk2"))
+(format t "KV:dup2_u1:~A~%" (mode-of "u1.uc" "dup_fk2"))
+
+(capture "u1_unqual" (lambda () (sc :names '("u1_only_fk") :all-p nil :deferred-p t)))
+(capture "u1_qual" (lambda () (sc :names '("u1.u1_only_fk") :all-p nil :deferred-p t)))
+(format t "KV:u1_qual_mode:~A~%" (mode-of "u1.uc" "u1_only_fk"))
+(ex "ROLLBACK")
+'''
+        )
+        kv = _parse_kv(out)
+        self.assertEqual(kv["dup_unqual"], "OK:T:SET CONSTRAINTS")
+        self.assertEqual(kv["dup_tmp"], "DEFERRED")
+        self.assertEqual(kv["dup_pub"], "NIL")
+        self.assertEqual(kv["dup_u1"], "NIL")
+        self.assertEqual(kv["dup2_unqual"], "OK:T:SET CONSTRAINTS")
+        self.assertEqual(kv["dup2_pub"], "DEFERRED")
+        self.assertEqual(kv["dup2_u1"], "NIL")
+        self.assertTrue(kv["u1_unqual"].startswith("ERR:42704:"), kv["u1_unqual"])
+        self.assertEqual(kv["u1_qual"], "OK:T:SET CONSTRAINTS")
+        self.assertEqual(kv["u1_qual_mode"], "DEFERRED")
 
 
 if __name__ == "__main__":

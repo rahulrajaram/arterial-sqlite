@@ -4676,25 +4676,65 @@ or a lowercased user schema name."
 (defun %find-matching-constraints (db raw-name)
   "Return a list of (TBL . ENTRY) matching constraint RAW-NAME (optionally
 schema-qualified as schema.constraint).  Checks registered constraints first,
-then column-level and table-level PostgreSQL default constraint names."
+then column-level and table-level PostgreSQL default constraint names.
+For unqualified names, checks pg_temp first and returns only pg_temp matches if
+any exist; otherwise checks only public/main (never merging unrelated user schemas)."
   (unless (and (stringp raw-name) (> (length raw-name) 0))
     (return-from %find-matching-constraints nil))
   (multiple-value-bind (raw-schema req-cname) (db-schema-qualifier raw-name)
-    (let ((req-schema (and raw-schema (string-downcase raw-schema)))
-          (matches nil))
-      (flet ((scan-ht (ht is-temp-p)
-               (when ht
-                 (maphash (lambda (tkey tbl)
-                            (when (%table-matches-constraint-schema-p is-temp-p tkey req-schema)
-                              (let ((entry (or (%lookup-table-constraint db tbl req-cname)
-                                               (%find-default-constraint db tbl req-cname)
-                                               (%find-table-level-default-constraint tbl req-cname))))
-                                (when entry
-                                  (push (cons tbl entry) matches)))))
-                          ht))))
-        (scan-ht (db-temp-tables db) t)
-        (scan-ht (asql-db-tables db) nil))
-      (nreverse matches))))
+    (let ((req-schema (and raw-schema (string-downcase raw-schema))))
+      (flet ((collect-from (ht is-temp-p match-schema)
+               (let ((out nil))
+                 (when ht
+                   (maphash (lambda (tkey tbl)
+                              (when (%table-matches-constraint-schema-p is-temp-p tkey match-schema)
+                                (let ((entry (or (%lookup-table-constraint db tbl req-cname)
+                                                 (%find-default-constraint db tbl req-cname)
+                                                 (%find-table-level-default-constraint tbl req-cname))))
+                                  (when entry
+                                    (push (cons tbl entry) out)))))
+                            ht))
+                 (nreverse out))))
+        (cond
+          ((null req-schema)
+           (or (collect-from (db-temp-tables db) t "pg_temp")
+               (collect-from (asql-db-tables db) nil "public")))
+          ((or (string= req-schema "temp") (string= req-schema "pg_temp"))
+           (collect-from (db-temp-tables db) t req-schema))
+          (t
+           (collect-from (asql-db-tables db) nil req-schema)))))))
+
+(defun %resolve-single-fk-binding (tbl payload)
+  "Resolve a :foreign-key constraint PAYLOAD on TBL to (values FK-DEF COL-IDX TFK-ENTRY).
+Always identifies exactly one FK-DEF object (never aggregates across multiple FKs
+on the same column):
+  - (:col-fk . idx)    -> first FK-DEF on column IDX (values fk idx nil)
+  - (col-names fk-def) -> table-level FK entry (values fk-def nil payload)
+  - bare fk-def        -> located by EQ in colinfo-fks or asql-table-foreign-keys
+                          (values fk-def col-idx-or-nil tfk-entry-or-nil).
+Returns (values NIL NIL NIL) when PAYLOAD does not identify a single FK-DEF."
+  (let ((cols (asql-table-columns tbl)))
+    (cond
+      ((and (consp payload) (eq (car payload) :col-fk) (integerp (cdr payload)))
+       (let ((idx (cdr payload)))
+         (if (and (>= idx 0) (< idx (length cols)))
+             (let ((fk (first (colinfo-fks (aref cols idx)))))
+               (if (fk-def-p fk)
+                   (values fk idx nil)
+                   (values nil nil nil)))
+             (values nil nil nil))))
+      ((and (consp payload) (consp (cdr payload)) (fk-def-p (second payload)))
+       (values (second payload) nil payload))
+      ((fk-def-p payload)
+       (dotimes (i (length cols))
+         (when (member payload (colinfo-fks (aref cols i)) :test #'eq)
+           (return-from %resolve-single-fk-binding (values payload i nil))))
+       (dolist (tfk (asql-table-foreign-keys tbl))
+         (when (and (consp tfk) (consp (cdr tfk)) (eq (second tfk) payload))
+           (return-from %resolve-single-fk-binding (values payload nil tfk))))
+       (values payload nil nil))
+      (t
+       (values nil nil nil)))))
 
 (defun %constraint-check-deferrable (tbl entry raw-name)
   "Verify ENTRY on TBL is deferrable for SET CONSTRAINTS ... DEFERRED.
@@ -4709,20 +4749,8 @@ DEFERRABLE flag rather than storing it on colinfo/asql-table."
        (error 'sql-runtime-error :code "55000"
               :message (format nil "constraint \"~A\" is not deferrable" raw-name)))
       (:foreign-key
-       (let ((deferrable-p
-               (cond
-                 ((and (consp payload) (eq (car payload) :col-fk) (integerp (cdr payload)))
-                  (let ((idx (cdr payload))
-                        (cols (asql-table-columns tbl)))
-                    (and (>= idx 0) (< idx (length cols))
-                         (let ((fks (colinfo-fks (aref cols idx))))
-                           (and fks (some #'fk-def-deferrable fks))))))
-                 ((and (consp payload) (consp (cdr payload)) (fk-def-p (second payload)))
-                  (fk-def-deferrable (second payload)))
-                 ((fk-def-p payload)
-                  (fk-def-deferrable payload))
-                 (t nil))))
-         (unless deferrable-p
+       (let ((fk (nth-value 0 (%resolve-single-fk-binding tbl payload))))
+         (unless (and fk (fk-def-deferrable fk))
            (error 'sql-runtime-error :code "55000"
                   :message (format nil "constraint \"~A\" is not deferrable" raw-name)))))
       ((:primary-key :unique)
@@ -4730,45 +4758,41 @@ DEFERRABLE flag rather than storing it on colinfo/asql-table."
        t))))
 
 (defun %validate-single-fk-immediate (db tbl entry)
-  "Validate a single :foreign-key ENTRY on TBL immediately (with force-deferred=T).
-For permanent tables, validates against a probe struct so unrelated still-deferred
-FKs on TBL are not prematurely checked.  For session-private TEMP tables,
-temporarily scopes TBL's FK slots under UNWIND-PROTECT so TABLE-TEMP-P stays true."
+  "Validate the single :foreign-key ENTRY on TBL immediately (with force-deferred=T).
+Resolves the exact FK-DEF via %RESOLVE-SINGLE-FK-BINDING so sibling FKs on the same
+column or table are never validated prematurely.  For permanent tables, validates
+against a probe struct; for session-private TEMP tables, temporarily scopes TBL's
+FK slots under UNWIND-PROTECT so TABLE-TEMP-P stays true."
   (let ((rows (asql-table-rows tbl))
         (payload (third entry)))
     (when (and rows (asql-db-foreign-keys db))
-      (let* ((cols (asql-table-columns tbl))
-             (bare-cols (make-array (length cols)))
-             (single-tfks nil))
-        (dotimes (i (length cols))
-          (let ((nc (copy-colinfo (aref cols i))))
-            (setf (colinfo-fks nc) nil)
-            (setf (aref bare-cols i) nc)))
-        (cond
-          ((and (consp payload) (eq (car payload) :col-fk) (integerp (cdr payload)))
-           (let ((idx (cdr payload)))
-             (when (and (>= idx 0) (< idx (length cols)))
-               (setf (colinfo-fks (aref bare-cols idx))
-                     (colinfo-fks (aref cols idx))))))
-          ((and (consp payload) (consp (cdr payload)) (fk-def-p (second payload)))
-           (setq single-tfks (list payload)))
-          (t
-           (return-from %validate-single-fk-immediate nil)))
-        (if (table-temp-p db tbl)
-            (let ((orig-cols cols)
-                  (orig-tfks (asql-table-foreign-keys tbl)))
-              (unwind-protect
-                   (progn
-                     (setf (asql-table-columns tbl) bare-cols
-                           (asql-table-foreign-keys tbl) single-tfks)
-                     (validate-foreign-keys tbl rows db t))
-                (setf (asql-table-columns tbl) orig-cols
-                      (asql-table-foreign-keys tbl) orig-tfks)))
-            (let ((probe (make-asql-table :name (asql-table-name tbl)
-                                          :columns bare-cols
-                                          :rows rows
-                                          :foreign-keys single-tfks)))
-              (validate-foreign-keys probe rows db t)))))))
+      (multiple-value-bind (fk col-idx tfk-entry)
+          (%resolve-single-fk-binding tbl payload)
+        (when (and fk (or col-idx tfk-entry))
+          (let* ((cols (asql-table-columns tbl))
+                 (bare-cols (make-array (length cols)))
+                 (single-tfks (when tfk-entry (list tfk-entry))))
+            (dotimes (i (length cols))
+              (let ((nc (copy-colinfo (aref cols i))))
+                (setf (colinfo-fks nc) nil)
+                (setf (aref bare-cols i) nc)))
+            (when col-idx
+              (setf (colinfo-fks (aref bare-cols col-idx)) (list fk)))
+            (if (table-temp-p db tbl)
+                (let ((orig-cols cols)
+                      (orig-tfks (asql-table-foreign-keys tbl)))
+                  (unwind-protect
+                       (progn
+                         (setf (asql-table-columns tbl) bare-cols
+                               (asql-table-foreign-keys tbl) single-tfks)
+                         (validate-foreign-keys tbl rows db t))
+                    (setf (asql-table-columns tbl) orig-cols
+                          (asql-table-foreign-keys tbl) orig-tfks)))
+                (let ((probe (make-asql-table :name (asql-table-name tbl)
+                                              :columns bare-cols
+                                              :rows rows
+                                              :foreign-keys single-tfks)))
+                  (validate-foreign-keys probe rows db t)))))))))
 
 (defun exec-set-constraints (db stmt)
   "Execute PostgreSQL SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }.
@@ -4784,9 +4808,10 @@ validates names/deferrability as PostgreSQL does and returns without persisting 
          (deferred-p (asql.sql::stmt-set-constraints-deferred-p stmt))
          (mode (if deferred-p :deferred :immediate))
          (resolved nil))
-    (when (and (not all-p) (null names))
-      (error 'sql-syntax-error
-             :message "SET CONSTRAINTS requires ALL or at least one constraint name"))
+    (unless all-p
+      (unless (and (%drop-schema-proper-list-p names) (consp names))
+        (error 'sql-runtime-error :code "42601"
+               :message "SET CONSTRAINTS requires ALL or a proper list of constraint names")))
     ;; Phase 1: validate every named constraint atomically before checking rows or mutating state.
     (unless all-p
       (dolist (raw-name names)
