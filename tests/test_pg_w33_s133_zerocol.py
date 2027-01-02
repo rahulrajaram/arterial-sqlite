@@ -154,7 +154,7 @@ def _probe_arterial_frames() -> dict[str, list[tuple]]:
     (hex-bytes (asql.pgwire::pg-session-outbuf sess)
                (asql.pgwire::pg-session-outtotal sess))))
 
-(defun capture-extended (res)
+(defun capture-extended (res &optional describe-portal-p)
   (let* ((asql.util::*sql-dialect* :postgres)
          (stmt (asql.pgwire::make-pg-stmt :sql "SELECT FROM (VALUES (1), (2)) v"))
          (portal (asql.pgwire::make-pg-portal :stmt stmt :result res :executed-p t))
@@ -163,9 +163,10 @@ def _probe_arterial_frames() -> dict[str, list[tuple]]:
                 :outbuf (make-array 4096 :element-type '(unsigned-byte 8) :initial-element 0)
                 :outtotal 0)))
     (setf (gethash "" (asql.pgwire::pg-session-portals sess)) portal)
-    ;; Describe portal ('P' = 80, name = "")
-    (asql.pgwire::pg-handle-describe sess (make-array 2 :element-type '(unsigned-byte 8)
-                                                      :initial-contents '(80 0)))
+    (when describe-portal-p
+      ;; Describe portal ('P' = 80, name = "")
+      (asql.pgwire::pg-handle-describe sess (make-array 2 :element-type '(unsigned-byte 8)
+                                                        :initial-contents '(80 0))))
     ;; Execute portal (name = "", max_rows = 0)
     (asql.pgwire::pg-handle-execute sess (make-array 5 :element-type '(unsigned-byte 8)
                                                      :initial-contents '(0 0 0 0 0)))
@@ -206,7 +207,8 @@ def _probe_arterial_frames() -> dict[str, list[tuple]]:
     (format t "FRAME:notag=~A~%" (capture-emit :postgres r-notag))
     (format t "FRAME:sqlite=~A~%" (capture-emit :sqlite r2))
     (format t "FRAME:sqlite_notag=~A~%" (capture-emit :sqlite r-notag))
-    (format t "FRAME:ext_values2=~A~%" (capture-extended r2))))
+    (format t "FRAME:ext_values2=~A~%" (capture-extended r2 t))
+    (format t "FRAME:ext_values2_nodesc=~A~%" (capture-extended r2 nil))))
 """
     out = _eval_lisp(body)
     results: dict[str, list[tuple]] = {}
@@ -265,6 +267,11 @@ class TestPgW33S133ZeroCol(unittest.TestCase):
             self.art_frames["ext_values2"],
             [("T", 0, 2), ("D", 0, 2), ("D", 0, 2), ("C", "SELECT 2")],
         )
+        # Execute without Describe 'P' must NOT emit an unsolicited RowDescription(0).
+        self.assertEqual(
+            self.art_frames["ext_values2_nodesc"],
+            [("D", 0, 2), ("D", 0, 2), ("C", "SELECT 2")],
+        )
 
     @unittest.skipUnless(
         os.path.isfile(os.path.join(PG_BIN, "initdb")),
@@ -309,6 +316,27 @@ class TestPgW33S133ZeroCol(unittest.TestCase):
                             pg_frames,
                             f"wire frame mismatch vs PG 17.12 for {sql!r}",
                         )
+                    # Verify extended-protocol Execute without Describe 'P' vs live PG 17.12
+                    sql_ext = "SELECT FROM (VALUES (1), (2)) v"
+                    client._send_msg(b"P", b"\x00" + sql_ext.encode("utf-8") + b"\x00" + struct.pack(">H", 0))
+                    client._send_msg(b"B", b"\x00\x00" + struct.pack(">HH", 0, 0) + struct.pack(">H", 0))
+                    client._send_msg(b"E", b"\x00" + struct.pack(">I", 0))
+                    client._send_msg(b"S", b"")
+                    ext_pg_frames: list[tuple] = []
+                    while True:
+                        tag, payload = client._recv_msg()
+                        if tag in (b"T", b"D"):
+                            fc = struct.unpack(">H", payload[:2])[0]
+                            ext_pg_frames.append((tag.decode("ascii"), fc, len(payload)))
+                        elif tag == b"C":
+                            ext_pg_frames.append(("C", payload.rstrip(b"\x00").decode("utf-8")))
+                        elif tag == b"Z":
+                            break
+                    self.assertEqual(
+                        self.art_frames["ext_values2_nodesc"],
+                        ext_pg_frames,
+                        "extended Execute without Describe 'P' mismatch vs PG 17.12",
+                    )
                 finally:
                     client.close()
             finally:

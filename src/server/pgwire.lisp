@@ -4745,11 +4745,6 @@ Returns (values hh mm ss frac-us) or (values NIL NIL NIL NIL)."
       (let* ((res (pg-portal-result portal))
              (cols (and (not (eq res :empty-query)) res (result-columns res)))
              (rows (and (not (eq res :empty-query)) res (result-rows res)))
-             (zero-col-query-p (and (postgres-dialect-p)
-                                    (not (eq res :empty-query))
-                                    res
-                                    (null cols)
-                                    (not (result-command-p res))))
              (offset (pg-portal-row-offset portal)))
         (cond
           ((eq res :empty-query)
@@ -4758,7 +4753,7 @@ Returns (values hh mm ss frac-us) or (values NIL NIL NIL NIL)."
            (let* ((col-oids (and cols (pg-portal-ensure-col-oids portal cols rows (pg-session-db sess))))
                   (col-scales (and cols (pg-portal-ensure-col-scales portal (pg-session-db sess))))
                   (rfmts (pg-portal-result-formats portal)))
-             (when (and (or cols zero-col-query-p) (not (pg-portal-described-p portal)))
+             (when (and cols (not (pg-portal-described-p portal)))
                (pg-out-row-description sess cols col-oids rfmts)
                (setf (pg-portal-described-p portal) t))
              (let* ((ncols (if cols (length cols) 0))
