@@ -2947,6 +2947,16 @@ respectively.  Fails closed (returns NIL) on unknown or subquery AST nodes."
 (defconstant +pg-max-safe-implication-int+ 9007199254740992
   "2^53: largest integer magnitude exactly representable in IEEE-754 double.")
 
+(defun %pg-proper-list-p (lst)
+  "Return T when LST is a finite, proper (non-dotted, non-cyclic) list."
+  (loop for slow = lst then (cdr slow)
+        for fast = (and (consp lst) (cdr lst))
+              then (and (consp fast) (consp (cdr fast)) (cddr fast))
+        while slow
+        do (unless (consp slow) (return nil))
+           (when (and fast (eq slow fast)) (return nil))
+        finally (return t)))
+
 (defun %pg-proper-plist-p (lst)
   "Return T when LST is a finite, proper (non-dotted, non-cyclic) plist with
 symbol keys and even length."
@@ -2975,8 +2985,10 @@ TYPE-NAME, or NIL when unknown (fail closed)."
         ((member base '("int2" "smallint" "smallserial") :test #'string=) "int2_ops")
         ((member base '("int4" "int" "integer" "serial") :test #'string=) "int4_ops")
         ((member base '("int8" "bigint" "bigserial") :test #'string=) "int8_ops")
-        ((member base '("text" "varchar" "character varying" "char" "character" "bpchar")
+        ((member base '("text" "varchar" "character varying")
                  :test #'string=) "text_ops")
+        ((member base '("char" "character" "bpchar")
+                 :test #'string=) "bpchar_ops")
         ((member base '("float4" "real") :test #'string=) "float4_ops")
         ((member base '("float8" "double precision") :test #'string=) "float8_ops")
         ((member base '("numeric" "decimal") :test #'string=) "numeric_ops")
@@ -3285,7 +3297,7 @@ unique constraints and cataloged unique indexes.  Returns
             (when (null elems)
               (error 'sql-runtime-error :code "42601"
                      :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
-            (unless (and (listp elems) (null (cdr (last elems))))
+            (unless (%pg-proper-list-p elems)
               (error 'sql-runtime-error :code "42P10"
                      :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
             (return-from resolve-upsert-target

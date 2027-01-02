@@ -423,17 +423,21 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
                                             '(:arbiter :constraints nil :indexes nil))))
           (format t "KV:empty_arbiter_hit:~A~%" (if r "HIT" "NIL")))
         ;; Explicit default btree opclasses inferred from declared PG column types
-        (ex "CREATE TABLE def_op (k int4 PRIMARY KEY, s text UNIQUE, n bigint UNIQUE)")
+        (ex "CREATE TABLE def_op (k int4 PRIMARY KEY, s text UNIQUE, n bigint UNIQUE, c char(4) UNIQUE)")
         (capture-err "def_op_int4_ok"
-          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10) ON CONFLICT (k pg_catalog.int4_ops) DO NOTHING")))
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10, 'abcd') ON CONFLICT (k pg_catalog.int4_ops) DO NOTHING")))
         (capture-err "def_op_int8_fail"
-          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10) ON CONFLICT (k pg_catalog.int8_ops) DO NOTHING")))
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10, 'abcd') ON CONFLICT (k pg_catalog.int8_ops) DO NOTHING")))
         (capture-err "def_op_text_ok"
-          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10) ON CONFLICT (s text_ops) DO NOTHING")))
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10, 'abcd') ON CONFLICT (s text_ops) DO NOTHING")))
         (capture-err "def_op_text_pat_fail"
-          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10) ON CONFLICT (s text_pattern_ops) DO NOTHING")))
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10, 'abcd') ON CONFLICT (s text_pattern_ops) DO NOTHING")))
         (capture-err "def_op_bigint_ok"
-          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10) ON CONFLICT (n int8_ops) DO NOTHING")))))
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10, 'abcd') ON CONFLICT (n int8_ops) DO NOTHING")))
+        (capture-err "def_op_bpchar_ok"
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10, 'abcd') ON CONFLICT (c pg_catalog.bpchar_ops) DO NOTHING")))
+        (capture-err "def_op_char_text_fail"
+          (lambda () (ex "INSERT INTO def_op VALUES (1, 'a', 10, 'abcd') ON CONFLICT (c text_ops) DO NOTHING")))))
 '''
         kv = _parse_kv(_run_lisp(expr, dialect="pg"))
         self.assertEqual(kv["m23"], "both_index_key,collation_index_key,op_index_key")
@@ -460,6 +464,8 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
         self.assertTrue(kv["def_op_text_ok"].startswith("OK:"), kv["def_op_text_ok"])
         self.assertTrue(kv["def_op_text_pat_fail"].startswith("ERR:42P10:"), kv["def_op_text_pat_fail"])
         self.assertTrue(kv["def_op_bigint_ok"].startswith("OK:"), kv["def_op_bigint_ok"])
+        self.assertTrue(kv["def_op_bpchar_ok"].startswith("OK:"), kv["def_op_bpchar_ok"])
+        self.assertTrue(kv["def_op_char_text_fail"].startswith("ERR:42P10:"), kv["def_op_char_text_fail"])
 
     def test_ast_equality_implication_and_sqlite_parity(self) -> None:
         pg_expr = r'''
@@ -544,6 +550,13 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
                                        (list (cons :expr (cons a (cons :collation "C"))))
                                        :where nil)
                                  db :nothing)))
+      (capture-err "circular_elems"
+        (lambda ()
+          (let ((cyc (list (list :expr a :collation nil :opclass nil))))
+            (setf (cdr cyc) cyc)
+            (resolve-upsert-target (find-table db "emp_t")
+                                   (list :target-elems cyc :where nil)
+                                   db :nothing))))
       (format t "KV:nan_safe:~A~%"
         (multiple-value-bind (v ok)
             (%pg-numeric-literal-value (asql.sql::make-lit-expr :value #+sbcl (sb-int:with-float-traps-masked (:invalid) (/ 0.0d0 0.0d0)) #-sbcl :null))
@@ -567,6 +580,7 @@ class TestPgW49S240ArbiterMatching(unittest.TestCase):
         self.assertTrue(kv["malformed_coll_type"].startswith("ERR:42P10:"), kv["malformed_coll_type"])
         self.assertTrue(kv["malformed_op_type"].startswith("ERR:42P10:"), kv["malformed_op_type"])
         self.assertTrue(kv["dotted_elem"].startswith("ERR:42P10:"), kv["dotted_elem"])
+        self.assertTrue(kv["circular_elems"].startswith("ERR:42P10:"), kv["circular_elems"])
         self.assertEqual(kv["nan_safe"], "NIL")
 
         sq_expr = r'''
