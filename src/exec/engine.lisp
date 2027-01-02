@@ -2811,6 +2811,27 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
     (signal-violation (row-unique-violation tbl row (ins-state-rows st) db params))
     (insert-install-row st row)))
 
+(defun %check-pg-excluded-ambiguity (alias sets where)
+  "In PostgreSQL dialect, reject referencing excluded.<col> in ON CONFLICT DO
+UPDATE SET/WHERE when the target table's base name/alias is \"excluded\"."
+  (when (postgres-dialect-p)
+    (let* ((dot (position #\. alias :from-end t))
+           (base (if dot (subseq alias (1+ dot)) alias)))
+      (when (string-equal base "excluded")
+        (flet ((expr-refs-excluded-p (expr)
+                 (when expr
+                   (walk-expr (lambda (e)
+                                (when (and (col-expr-p e)
+                                           (col-expr-table e)
+                                           (string-equal (col-expr-table e) "excluded"))
+                                  (error 'sql-runtime-error :code "42P09"
+                                         :message "table reference \"excluded\" is ambiguous")))
+                              expr))))
+          (expr-refs-excluded-p where)
+          (dolist (s sets)
+            (unless (eq (cdr s) :default)
+              (expr-refs-excluded-p (cdr s)))))))))
+
 (defun upsert-do-update (st cand existing &optional (sets nil sets-p) (uwhere nil uwhere-p))
   "ON CONFLICT DO UPDATE: rewrite the conflicting row EXISTING from CAND."
   (let* ((tbl (ins-state-tbl st))
@@ -2832,23 +2853,6 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
     (when (and affected (gethash existing affected))
       (error 'sql-runtime-error :code "21000"
              :message "ON CONFLICT DO UPDATE command cannot affect row a second time"))
-    (when (postgres-dialect-p)
-      (let* ((dot (position #\. alias :from-end t))
-             (base (if dot (subseq alias (1+ dot)) alias)))
-        (when (string-equal base "excluded")
-          (flet ((expr-refs-excluded-p (expr)
-                   (when expr
-                     (walk-expr (lambda (e)
-                                  (when (and (col-expr-p e)
-                                             (col-expr-table e)
-                                             (string-equal (col-expr-table e) "excluded"))
-                                    (error 'sql-runtime-error :code "42P09"
-                                           :message "table reference \"excluded\" is ambiguous")))
-                                expr))))
-            (expr-refs-excluded-p eff-where)
-            (dolist (s eff-sets)
-              (unless (eq (cdr s) :default)
-                (expr-refs-excluded-p (cdr s))))))))
     ;; the WHERE and every SET expression read the *existing* row (the SETs are
     ;; all evaluated against the pre-update row); the proposed row is visible as
     ;; excluded.<col>
@@ -2968,6 +2972,7 @@ restores the pre-statement rows."
              (c-sets (resolve-assignment-columns tbl (third cl)))
              (c-where (fourth cl)))
         (when (eq c-action :update)
+          (%check-pg-excluded-ambiguity name c-sets c-where)
           (push (set-column-names tbl c-sets) update-setcols-list))
         (push (list c-target c-action c-sets c-where) resolved-clauses)))
     (setq resolved-clauses (nreverse resolved-clauses)
@@ -6326,6 +6331,8 @@ caches, index flags, and dirty tracking on any error)."
                  (c-action (second cl))
                  (c-sets (resolve-assignment-columns parent-tbl (third cl)))
                  (c-where (fourth cl)))
+            (when (eq c-action :update)
+              (%check-pg-excluded-ambiguity parent-name c-sets c-where))
             (push (list c-target c-action c-sets c-where) resolved-clauses)))
         (setq resolved-clauses (nreverse resolved-clauses))))
     (validate-insert-values-arity stmt nidxs)
@@ -6361,9 +6368,11 @@ caches, index flags, and dirty tracking on any error)."
                    (shared-affected (when (some (lambda (cl) (eq (second cl) :update))
                                                 resolved-clauses)
                                       (make-hash-table :test 'eq)))
-                   (ret-cols (when returning
-                               (mapcar #'cdr (returning-plan returning parent-name
-                                                             (table-col-name-vec parent-tbl)))))
+                   (parent-ret-plan (when returning
+                                      (returning-plan returning parent-name
+                                                      (table-col-name-vec parent-tbl))))
+                   (ret-cols (when parent-ret-plan
+                               (mapcar #'cdr parent-ret-plan)))
                    (ret-rows nil)
                    (total-tally 0))
               (handler-case
@@ -6391,22 +6400,16 @@ caches, index flags, and dirty tracking on any error)."
                                                       :uwhere (fourth first-cl)
                                                       :upsert-clauses lclauses
                                                       :affected-rows shared-affected
-                                                      :ret-plan (when returning
-                                                                  (returning-plan returning
-                                                                                  parent-name
-                                                                                  lcnames))
+                                                      :ret-plan parent-ret-plan
                                                       :rows lrows
                                                       :tail (last lrows)
                                                       :tally 0)))
                                         (%ensure-table-rows-owned leaf-tbl db)
                                         (push (cons leaf-tbl new-st) leaf-states)
                                         new-st)))
-                             (prev-ret-count (if returning
-                                                 (length (ins-state-ret-rows lst))
-                                                 0)))
+                             (prev-tally (ins-state-tally lst)))
                         (insert-upsert-row lst leaf-row)
-                        (when (and returning
-                                   (> (length (ins-state-ret-rows lst)) prev-ret-count))
+                        (when (and returning (> (ins-state-tally lst) prev-tally))
                           (push (first (ins-state-ret-rows lst)) ret-rows))))
                     (dolist (entry leaf-states)
                       (let ((ltbl (car entry))

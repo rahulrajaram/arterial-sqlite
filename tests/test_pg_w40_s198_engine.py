@@ -124,6 +124,12 @@ class TestPgW40S198EngineOnConflict(unittest.TestCase):
         (q-err "INSERT INTO excluded VALUES (1, '2') ON CONFLICT (key) DO UPDATE SET data = excluded.data"))
     (kv "ambig_where"
         (q-err "INSERT INTO excluded VALUES (1, '2') ON CONFLICT (key) DO UPDATE SET data = 'fixed' WHERE excluded.data = '2'"))
+    ;; Referencing excluded.<col> on a non-conflicting row still raises 42P09
+    (kv "ambig_nonconflict"
+        (q-err "INSERT INTO excluded VALUES (99, 'new') ON CONFLICT (key) DO UPDATE SET data = excluded.data"))
+    ;; Empty input SELECT still raises 42P09
+    (kv "ambig_empty"
+        (q-err "INSERT INTO excluded SELECT 99, 'new' WHERE false ON CONFLICT (key) DO UPDATE SET data = excluded.data"))
     ;; Without referencing excluded.<col>, DO UPDATE succeeds
     (kv "unambig_set"
         (q-err "INSERT INTO excluded VALUES (1, '2') ON CONFLICT (key) DO UPDATE SET data = 'fixed'"))
@@ -131,6 +137,8 @@ class TestPgW40S198EngineOnConflict(unittest.TestCase):
         kv = _parse_kv_lines(_run_lisp(body, dialect="pg"))
         self.assertEqual(kv["ambig_set"], '"42P09"')
         self.assertEqual(kv["ambig_where"], '"42P09"')
+        self.assertEqual(kv["ambig_nonconflict"], '"42P09"')
+        self.assertEqual(kv["ambig_empty"], '"42P09"')
         self.assertEqual(kv["unambig_set"], '"OK"')
         self.assertEqual(kv["rows_after"], '((1 "fixed"))')
 
@@ -191,7 +199,9 @@ class TestPgW40S198EngineOnConflict(unittest.TestCase):
     (exec-pg-attach-partition
      db "rp" "rp_1" (make-asql-partition-bound :kind :range :from '(0) :to '(10)))
     (q "INSERT INTO rp (a, b) VALUES (5, 'old')")
-    (q "INSERT INTO rp (a, b) VALUES (5, 'new') ON CONFLICT (a) DO UPDATE SET b = excluded.b")
+    (let ((r (q "INSERT INTO rp (a, b) VALUES (5, 'new') ON CONFLICT (a) DO UPDATE SET b = excluded.b RETURNING *")))
+      (kv "rp_ret_cols" (exec-result-columns r))
+      (kv "rp_ret_rows" (exec-result-rows r)))
     (kv "rp_1_rows" (rows "SELECT a, b FROM rp_1 ORDER BY a"))))'''
         kv = _parse_kv_lines(_run_lisp(body, dialect="pg"))
         self.assertEqual(kv["dn_tag"], '"INSERT 0 0"')
@@ -204,6 +214,8 @@ class TestPgW40S198EngineOnConflict(unittest.TestCase):
         self.assertEqual(kv["pct_1_rows"], '((1 "b") (2 "new"))')
         self.assertEqual(kv["pct_2_rows"], '((3 "a"))')
         self.assertEqual(kv["pct_3_rows"], '((4 "b"))')
+        self.assertEqual(kv["rp_ret_cols"], '("a" "b")')
+        self.assertEqual(kv["rp_ret_rows"], '((5 "new"))')
         self.assertEqual(kv["rp_1_rows"], '((5 "new"))')
 
     def test_sqlite_dialect_parity(self) -> None:
