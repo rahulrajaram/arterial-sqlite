@@ -7483,6 +7483,20 @@ output column aliases only as bare top-level COL-EXPRs."
               (or (string-equal nm "unnest")
                   (string-equal nm "pg_catalog.unnest"))))))
 
+(defun %pg-regexp-matches-func-node-p (e)
+  "True when E is a plain regexp_matches(...) or pg_catalog.regexp_matches(...) call."
+  (and (postgres-dialect-p)
+       (func-expr-p e)
+       (not (func-expr-distinct e))
+       (not (func-expr-star e))
+       (not (func-expr-filter e))
+       (not (func-expr-over e))
+       (not (func-expr-order-by e))
+       (let ((nm (func-expr-name e)))
+         (and (stringp nm)
+              (or (string-equal nm "regexp_matches")
+                  (string-equal nm "pg_catalog.regexp_matches"))))))
+
 (defun %pg-json-srf-func-kind (e)
   "Return the keyword kind when E is a supported PG JSON/JSONB SELECT-list SRF call, else NIL."
   (when (and (postgres-dialect-p)
@@ -7551,11 +7565,12 @@ and return a vector of single-column values."
      'vector)))
 
 (defun %pg-srf-func-kind (e)
-  "Return :GENERATE-SERIES, :UNNEST, or a JSON SRF keyword when E is a supported
-SELECT-list SRF call, else NIL."
+  "Return :GENERATE-SERIES, :UNNEST, :REGEXP-MATCHES, or a JSON SRF keyword
+when E is a supported SELECT-list SRF call, else NIL."
   (cond
     ((%pg-gs-func-node-p e) :generate-series)
     ((%pg-unnest-func-node-p e) :unnest)
+    ((%pg-regexp-matches-func-node-p e) :regexp-matches)
     (t (%pg-json-srf-func-kind e))))
 
 (defun %pg-expr-has-gs-p (expr)
@@ -7694,6 +7709,15 @@ generate_series(...) or unnest(...) calls.  Returns (values col-specs srf-specs)
                     (when (%pg-expr-has-gs-p (first args))
                       (error 'sql-unsupported-error :code "0A000"
                              :message "set-returning functions cannot be nested inside unnest arguments")))
+                   ((eq kind :regexp-matches)
+                    (unless (or (= (length args) 2) (= (length args) 3))
+                      (error 'sql-runtime-error :code "42883"
+                             :message (format nil "function regexp_matches() with ~D arguments does not exist"
+                                              (length args))))
+                    (dolist (a args)
+                      (when (%pg-expr-has-gs-p a)
+                        (error 'sql-unsupported-error :code "0A000"
+                               :message "set-returning functions cannot be nested inside regexp_matches arguments"))))
                    ((member kind '(:json-object-keys :jsonb-object-keys
                                    :json-array-elements :json-array-elements-text
                                    :jsonb-array-elements :jsonb-array-elements-text
@@ -7780,28 +7804,53 @@ vector of generated integer values (empty vector on NULL arg or empty range)."
           (setf (aref out i) cur)
           (incf cur step))))))
 
+(defun %pg-eval-regexp-matches-vec (cargs ec)
+  "Evaluate compiled regexp_matches(text, pattern [, flags]) under EC and return
+a vector of text[] match strings (empty vector on NULL arg or no match)."
+  (let* ((n (length cargs))
+         (eval-args (mapcar (lambda (a) (eval-expr a ec)) cargs)))
+    (when (some #'sql-null-p eval-args)
+      (return-from %pg-eval-regexp-matches-vec #()))
+    (let* ((text (sql-to-text (first eval-args)))
+           (pat (sql-to-text (second eval-args)))
+           (flags-str (if (= n 3) (sql-to-text (third eval-args)) ""))
+           (fl (%rx-parse-flags flags-str t "regexp_matches")))
+      (multiple-value-bind (ast ncaps) (%rx-compile pat fl)
+        (let ((matches (%rx-find-all ast ncaps text 0 fl
+                                     (if (rx-flags-global-p fl) nil 1))))
+          (if (null matches)
+              #()
+              (coerce (mapcar (lambda (m)
+                                (%pg-format-rx-matches-array text ncaps m))
+                              matches)
+                      'vector)))))))
+
 (defun %pg-eval-unnest-vec (cargs ec &optional raw-args from)
-  "Evaluate compiled single-argument unnest(arr) under EC and return a vector
-of flattened element values (empty vector on NULL or empty array)."
+  "Evaluate compiled single-argument unnest(arr) under EC and return
+(values vec preserved-elem-ty) where VEC is a vector of flattened element
+values (empty vector on NULL or empty array) and PRESERVED-ELEM-TY is the
+element type name for vector types (int2vector/oidvector), else NIL."
   (let* ((arg (first cargs))
          (raw-arg (first raw-args))
-         (val (eval-expr arg ec)))
+         (val (eval-expr arg ec))
+         (arr-ty (or (%pg-array-declared-type arg ec)
+                     (and raw-arg from
+                          (%pg-expr-array-type-in-from raw-arg from ec))))
+         (elem-ty (when arr-ty (%pg-array-elem-type arr-ty)))
+         (preserved-ty (when (and elem-ty (%pg-vector-type-name-p elem-ty))
+                         elem-ty)))
     (when (sql-null-p val)
-      (return-from %pg-eval-unnest-vec #()))
-    (let* ((arr-ty (or (%pg-array-declared-type arg ec)
-                       (and raw-arg from
-                            (%pg-expr-array-type-in-from raw-arg from ec))))
-           (elem-ty (when arr-ty (%pg-array-elem-type arr-ty)))
-           (elems (multiple-value-bind (tree dims)
-                      (%pg-array-parse-with-bounds val)
-                    (if (null dims)
-                        nil
-                        (%pg-flatten-array-tree tree (length dims))))))
+      (return-from %pg-eval-unnest-vec (values #() preserved-ty)))
+    (let ((elems (multiple-value-bind (tree dims)
+                     (%pg-array-parse-with-bounds val)
+                   (if (null dims)
+                       nil
+                       (%pg-flatten-array-tree tree (length dims))))))
       (when (null elems)
-        (return-from %pg-eval-unnest-vec #()))
+        (return-from %pg-eval-unnest-vec (values #() preserved-ty)))
       (let ((out (make-array (length elems)))
             (i 0))
-        (dolist (el elems out)
+        (dolist (el elems (values out preserved-ty))
           (setf (aref out i)
                 (cond
                   ((or (null el) (eq el :null) (sql-null-p el))
@@ -7846,21 +7895,26 @@ Returns the number of emitted rows; stops once REMAINING-CAP rows are emitted."
   (let* ((ncols (length col-specs))
          (nsrf (length srf-specs))
          (srf-vecs (make-array nsrf))
+         (srf-elem-types (make-array nsrf :initial-element nil))
          (max-len 0)
          (emitted 0))
     (dotimes (si nsrf)
       (let* ((s (aref srf-specs si))
-             (kind (fourth s))
-             (vec (cond
-                    ((eq kind :unnest)
-                     (%pg-eval-unnest-vec (third s) ec (fifth s) from))
-                    ((eq kind :generate-series)
-                     (%pg-eval-gs-vec (third s) ec))
-                    (t
-                     (%pg-eval-json-srf-vec kind (third s) ec))))
-             (len (length vec)))
-        (setf (aref srf-vecs si) vec)
-        (when (> len max-len) (setq max-len len))))
+             (kind (fourth s)))
+        (multiple-value-bind (vec elem-ty)
+            (cond
+              ((eq kind :unnest)
+               (%pg-eval-unnest-vec (third s) ec (fifth s) from))
+              ((eq kind :generate-series)
+               (%pg-eval-gs-vec (third s) ec))
+              ((eq kind :regexp-matches)
+               (%pg-eval-regexp-matches-vec (third s) ec))
+              (t
+               (%pg-eval-json-srf-vec kind (third s) ec)))
+          (let ((len (length vec)))
+            (setf (aref srf-vecs si) vec)
+            (setf (aref srf-elem-types si) elem-ty)
+            (when (> len max-len) (setq max-len len))))))
     (when (and remaining-cap (> max-len remaining-cap))
       (setq max-len remaining-cap))
     (when (> max-len 0)
@@ -7879,11 +7933,16 @@ Returns the number of emitted rows; stops once REMAINING-CAP rows are emitted."
                   (:compound
                    (clrhash gs-map)
                    (dolist (pair (third spec))
-                     (let ((vec (aref srf-vecs (car pair))))
+                     (let* ((si (car pair))
+                            (vec (aref srf-vecs si))
+                            (elem-ty (aref srf-elem-types si))
+                            (lit (make-lit-expr :value (if (< k (length vec))
+                                                           (aref vec k)
+                                                           +sql-null+))))
                        (setf (gethash (cdr pair) gs-map)
-                             (make-lit-expr :value (if (< k (length vec))
-                                                       (aref vec k)
-                                                       +sql-null+)))))
+                             (if elem-ty
+                                 (make-cast-expr :arg lit :type elem-ty)
+                                 lit))))
                    (let ((rewritten (%pg-subst-gs-expr (second spec) gs-map)))
                      (setf (aref vals i)
                            (eval-expr (compile-query-expr rewritten groups db) ec)))))))

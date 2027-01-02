@@ -1315,18 +1315,22 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
   (let ((first (parse-name "collation name")))
     (if (and (postgres-dialect-p) (accept-punct *p-dot*))
         (let ((name (string-upcase (parse-name "collation name"))))
-          (unless (member name '("DEFAULT" "BINARY" "NOCASE" "RTRIM") :test #'string=)
+          (unless (member name '("DEFAULT" "BINARY" "NOCASE" "RTRIM" "C" "POSIX") :test #'string=)
             (error 'sql-runtime-error :code "42704"
                    :message (format nil "no such collation sequence: ~A" name)))
           (if (string= name "DEFAULT") "BINARY" name))
         (let ((name (string-upcase first)))
-          (if (and (postgres-dialect-p) (string= name "DEFAULT"))
-              "BINARY"
-              (progn
-                (unless (member name '("BINARY" "NOCASE" "RTRIM") :test #'string=)
-                  (error 'sql-runtime-error :code "42704"
-                         :message (format nil "no such collation sequence: ~A" name)))
-                name))))))
+          (cond
+            ((and (postgres-dialect-p) (string= name "DEFAULT"))
+             "BINARY")
+            ((member name (if (postgres-dialect-p)
+                              '("BINARY" "NOCASE" "RTRIM" "C" "POSIX")
+                              '("BINARY" "NOCASE" "RTRIM"))
+                     :test #'string=)
+             name)
+            (t
+             (error 'sql-runtime-error :code "42704"
+                    :message (format nil "no such collation sequence: ~A" name))))))))
 
 (defun parse-between-tail (left notp min-prec)
   (let ((low (parse-expr min-prec)))
@@ -4476,6 +4480,107 @@ after the FOREIGN keyword; return (list child-column-names FK-DEF)."
                             "number of columns in foreign key does not match the number of columns in the referenced table")))
       (list fcols ref))))
 
+(defun parse-partition-bound-value ()
+  "Parse one literal value inside a PostgreSQL partition bound specification.
+Returns :SQL-NULL for NULL, :MINVALUE for MINVALUE, :MAXVALUE for MAXVALUE,
+1/0 for TRUE/FALSE, or the literal string/integer/float value."
+  (cond
+    ((accept-kw "null") :sql-null)
+    ((accept-kw "minvalue") :minvalue)
+    ((accept-kw "maxvalue") :maxvalue)
+    ((accept-kw "true") 1)
+    ((accept-kw "false") 0)
+    ((eq (token-kind (peek)) :str)
+     (token-val (next-tok)))
+    ((or (punct-p (peek) "-") (punct-p (peek) "+"))
+     (let ((neg (accept-punct "-")))
+       (unless neg (accept-punct "+"))
+       (let ((tok (peek)))
+         (cond
+           ((eq (token-kind tok) :int)
+            (let ((v (token-val (next-tok))))
+              (if neg (- v) v)))
+           ((eq (token-kind tok) :float)
+            (let ((v (token-val (next-tok))))
+              (if neg (- v) v)))
+           (t (syntax-err "expected numeric literal after sign in partition bound"))))))
+    ((eq (token-kind (peek)) :int)
+     (token-val (next-tok)))
+    ((eq (token-kind (peek)) :float)
+     (token-val (next-tok)))
+    (t (syntax-err "expected partition bound value"))))
+
+(defun parse-partition-bound-value-list ()
+  "Parse a non-empty comma-separated list of partition bound values inside parens."
+  (expect-punct "(")
+  (when (punct-p (peek) ")")
+    (syntax-err "partition bound value list cannot be empty"))
+  (let ((vals nil))
+    (loop
+      (push (parse-partition-bound-value) vals)
+      (unless (accept-punct ",") (return)))
+    (expect-punct ")")
+    (nreverse vals)))
+
+(defun parse-partition-bound-spec ()
+  "Parse PostgreSQL partition bound spec: DEFAULT or
+FOR VALUES {IN (...) | FROM (...) TO (...) | WITH (MODULUS m, REMAINDER r)}."
+  (cond
+    ((accept-kw "default")
+     (list :kind :default))
+    ((accept-kw "for")
+     (expect-kw "values")
+     (cond
+       ((accept-kw "in")
+        (list :kind :in :values (parse-partition-bound-value-list)))
+       ((accept-kw "from")
+        (let ((from-vals (parse-partition-bound-value-list)))
+          (expect-kw "to")
+          (let ((to-vals (parse-partition-bound-value-list)))
+            (list :kind :from-to :from from-vals :to to-vals))))
+       ((accept-kw "with")
+        (expect-punct "(")
+        (let ((modulus nil) (remainder nil))
+          (loop
+            (let ((opt (string-downcase (parse-name "hash partition bound option"))))
+              (cond
+                ((string= opt "modulus")
+                 (when modulus (syntax-err "duplicate MODULUS in partition bound"))
+                 (unless (eq (token-kind (peek)) :int)
+                   (syntax-err "expected integer after MODULUS"))
+                 (setq modulus (token-val (next-tok))))
+                ((string= opt "remainder")
+                 (when remainder (syntax-err "duplicate REMAINDER in partition bound"))
+                 (unless (eq (token-kind (peek)) :int)
+                   (syntax-err "expected integer after REMAINDER"))
+                 (setq remainder (token-val (next-tok))))
+                (t (syntax-err "unrecognized hash partition bound option ~S" opt))))
+            (unless (accept-punct ",") (return)))
+          (expect-punct ")")
+          (unless (and modulus remainder)
+            (syntax-err "FOR VALUES WITH requires both MODULUS and REMAINDER"))
+          (list :kind :modulus-remainder :modulus modulus :remainder remainder)))
+       (t (syntax-err "expected IN, FROM, or WITH after FOR VALUES"))))
+    (t (syntax-err "expected FOR VALUES or DEFAULT for partition bound"))))
+
+(defun parse-partition-by-clause ()
+  "Parse PostgreSQL `BY {RANGE|LIST|HASH} (col [, ...])' after PARTITION."
+  (expect-kw "by")
+  (let* ((raw-strat (string-downcase (parse-name "partitioning strategy")))
+         (strategy (cond ((string= raw-strat "range") :range)
+                         ((string= raw-strat "list") :list)
+                         ((string= raw-strat "hash") :hash)
+                         (t (syntax-err "unrecognized partitioning strategy ~S" raw-strat)))))
+    (expect-punct "(")
+    (when (punct-p (peek) ")")
+      (syntax-err "expected partition key"))
+    (let ((keys nil))
+      (loop
+        (push (parse-name "partition key column") keys)
+        (unless (accept-punct ",") (return)))
+      (expect-punct ")")
+      (list :strategy strategy :keys (nreverse keys)))))
+
 (defun parse-create-table (temp)
   (let ((ine (parse-if-not-exists))
         (name nil)
@@ -4486,14 +4591,28 @@ after the FOREIGN keyword; return (list child-column-names FK-DEF)."
         (table-checks nil)
         (table-fks nil)
         (strict nil)
-        (without-rowid nil))
+        (without-rowid nil)
+        (partition-by nil))
     (setq name (parse-table-name "table name"))
     (when (and temp (position #\. name))
       (unsupported "schema-qualified temporary table names are not supported"))
     (when (and (postgres-dialect-p) (accept-kw "partition"))
       (expect-kw "of")
-      (parse-table-name "parent table name")
-      (unsupported "declarative partitioning (PARTITION OF) is not supported"))
+      (let ((parent (parse-table-name "parent table name")))
+        (when (accept-punct "(")
+          (let ((depth 1))
+            (loop while (> depth 0) do
+              (when (eof-now-p)
+                (syntax-err "expected \")\""))
+              (cond ((accept-punct "(") (incf depth))
+                    ((accept-punct ")") (decf depth))
+                    (t (advance-tok))))))
+        (let ((bound (parse-partition-bound-spec)))
+          (return-from parse-create-table
+            (make-stmt-create-table :name name :columns nil :if-not-exists ine
+                                    :temp temp
+                                    :partition-of parent
+                                    :partition-bound bound)))))
     (when (accept-kw "as")
       ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
       (return-from parse-create-table
@@ -4553,21 +4672,9 @@ after the FOREIGN keyword; return (list child-column-names FK-DEF)."
            (expect-punct ")")
            (unsupported "table inheritance (INHERITS) is not supported"))
           ((accept-kw "partition")
-           (expect-kw "by")
-           (let ((strat (parse-name "partitioning strategy")))
-             (unless (member (string-downcase strat) '("range" "list" "hash") :test #'string=)
-               (syntax-err "unrecognized partitioning strategy ~S" strat)))
-           (expect-punct "(")
-           (when (punct-p (peek) ")")
-             (syntax-err "expected partition key"))
-           (let ((depth 1))
-             (loop while (> depth 0) do
-               (when (eof-now-p)
-                 (syntax-err "expected \")\""))
-               (cond ((accept-punct "(") (incf depth))
-                     ((accept-punct ")") (decf depth))
-                     (t (advance-tok)))))
-           (unsupported "declarative partitioning (PARTITION BY) is not supported"))
+           (when partition-by
+             (syntax-err "multiple PARTITION BY clauses are not allowed"))
+           (setq partition-by (parse-partition-by-clause)))
           (t (return)))))
     ;; table options after the column list: STRICT / WITHOUT ROWID, comma
     ;; separated in either order
@@ -4655,7 +4762,8 @@ after the FOREIGN keyword; return (list child-column-names FK-DEF)."
                               :checks (nreverse table-checks)
                               :strict strict
                               :without-rowid without-rowid
-                              :foreign-keys (nreverse composite-fks)))))
+                              :foreign-keys (nreverse composite-fks)
+                              :partition-by partition-by))))
 
 (defvar *index-key-context* nil
   "T while parsing the key list of CREATE INDEX (see PARSE-PREFIX).")
@@ -4945,6 +5053,147 @@ base types, shell types) signal unsupported (0A000)."
                              :default-text default-text
                              :checks (nreverse checks))))
 
+(defun %pg-func-type-starter-p (name)
+  "True if lowercased NAME can begin a multi-word PostgreSQL SQL type name."
+  (member name '("double" "character" "char" "bit" "national"
+                 "time" "timestamp" "interval" "varying"
+                 "without" "with")
+          :test #'string=))
+
+(defun parse-pg-func-arg ()
+  "Parse one argument in CREATE FUNCTION f(args):
+[IN|OUT|INOUT|VARIADIC] [name] type [DEFAULT expr | = expr].
+Returns plist (:mode mode :name name :type type-str :default default-expr)."
+  (let ((mode nil)
+        (arg-name nil)
+        (arg-type nil)
+        (default-expr nil))
+    (cond
+      ((accept-kw "inout") (setq mode :inout))
+      ((accept-kw "variadic") (setq mode :variadic))
+      ((and (kw-at-p 0 "in")
+            (name-at-p 1)
+            (not (kw-at-p 1 "default")))
+       (advance-tok)
+       (setq mode :in))
+      ((and (kw-at-p 0 "out")
+            (name-at-p 1)
+            (not (kw-at-p 1 "default")))
+       (advance-tok)
+       (setq mode :out)))
+    (unless (name-token-p (peek))
+      (syntax-err "expected function parameter name or type"))
+    (let* ((tok0 (peek))
+           (tok1 (peek 1))
+           (tok0-lc (string-downcase (token-val tok0))))
+      (if (and (name-token-p tok1)
+               (not (kw-p tok1 "default"))
+               (not (punct-p tok1 "."))
+               (not (punct-p tok1 ","))
+               (not (punct-p tok1 ")"))
+               (not (%pg-func-type-starter-p tok0-lc)))
+          (progn
+            (setq arg-name (token-val (next-tok)))
+            (setq arg-type (parse-type-name-raw)))
+          (setq arg-type (parse-type-name-raw))))
+    (when (or (accept-kw "default") (accept-punct "="))
+      (setq default-expr (parse-expr)))
+    (list :mode mode :name arg-name :type arg-type :default default-expr)))
+
+(defun parse-create-function (temp or-replace)
+  "Parse PostgreSQL `FUNCTION [schema.]name([args]) RETURNS type ...'
+after CREATE [OR REPLACE] [TEMP|TEMPORARY]."
+  (let ((name (parse-table-name "function name"))
+        (args nil)
+        (return-type nil)
+        (language nil)
+        (body nil)
+        (volatility nil)
+        (strict-p nil))
+    (expect-punct "(")
+    (unless (punct-p (peek) ")")
+      (loop
+        (push (parse-pg-func-arg) args)
+        (unless (accept-punct ",") (return))))
+    (expect-punct ")")
+    (setq args (nreverse args))
+    (when (accept-kw "returns")
+      (setq return-type (parse-type-name-raw)))
+    (loop
+      (cond
+        ((accept-kw "language")
+         (let ((tok (peek)))
+           (cond
+             ((eq (token-kind tok) :str)
+              (setq language (string-downcase (token-val (next-tok)))))
+             ((name-token-p tok)
+              (setq language (string-downcase (token-val (next-tok)))))
+             (t (syntax-err "expected language name after LANGUAGE")))))
+        ((accept-kw "as")
+         (unless (eq (token-kind (peek)) :str)
+           (syntax-err "expected function body string after AS"))
+         (setq body (token-val (next-tok))))
+        ((accept-kw "immutable")
+         (setq volatility :immutable))
+        ((accept-kw "stable")
+         (setq volatility :stable))
+        ((accept-kw "volatile")
+         (setq volatility :volatile))
+        ((accept-kw "strict")
+         (setq strict-p t))
+        ((and (kw-at-p 0 "returns") (kw-at-p 1 "null"))
+         (advance-tok) (advance-tok)
+         (expect-kw "on")
+         (expect-kw "null")
+         (expect-kw "input")
+         (setq strict-p t))
+        ((and (kw-at-p 0 "called") (kw-at-p 1 "on"))
+         (advance-tok) (advance-tok)
+         (expect-kw "null")
+         (expect-kw "input")
+         (setq strict-p nil))
+        (t (return))))
+    (unless return-type
+      (syntax-err "CREATE FUNCTION requires RETURNS clause"))
+    (unless language
+      (syntax-err "CREATE FUNCTION requires LANGUAGE clause"))
+    (unless body
+      (syntax-err "CREATE FUNCTION requires AS body clause"))
+    (make-stmt-create-function :name name
+                               :args args
+                               :return-type return-type
+                               :language language
+                               :body body
+                               :volatility volatility
+                               :strict-p strict-p
+                               :or-replace-p or-replace
+                               :temp-p temp)))
+
+(defun parse-drop-function ()
+  "Parse PostgreSQL `FUNCTION [IF EXISTS] [schema.]name[(arg-types)] [CASCADE|RESTRICT]'
+after DROP."
+  (let ((ie (parse-if-exists))
+        (name (parse-table-name "function name"))
+        (arg-types nil)
+        (arg-types-p nil)
+        (cascade nil))
+    (when (accept-punct "(")
+      (setq arg-types-p t)
+      (unless (punct-p (peek) ")")
+        (loop
+          (let ((arg (parse-pg-func-arg)))
+            (push (getf arg :type) arg-types))
+          (unless (accept-punct ",") (return))))
+      (expect-punct ")"))
+    (cond
+      ((accept-kw "cascade") (setq cascade t))
+      ((accept-kw "restrict") (setq cascade nil)))
+    (make-stmt-drop-function :name name
+                             :arg-types (nreverse arg-types)
+                             :arg-types-p arg-types-p
+                             :if-exists ie
+                             :cascade cascade)))
+
 (defun parse-create ()
   (let ((start (progn (expect-kw "create") (1- *tpos*)))
         (or-replace nil)
@@ -5035,11 +5284,15 @@ base types, shell types) signal unsupported (0A000)."
          (when recursive (syntax-err "RECURSIVE is not valid for DOMAIN"))
          (when unique (syntax-err "UNIQUE is not valid before DOMAIN"))
          (parse-create-domain temp))
+        ((and (postgres-dialect-p) (accept-kw "function"))
+         (when recursive (syntax-err "RECURSIVE is not valid for FUNCTION"))
+         (when unique (syntax-err "UNIQUE is not valid before FUNCTION"))
+         (parse-create-function temp or-replace))
         ((and (postgres-dialect-p)
               (eq (svref *tkinds* *tpos*) :ident)
               (member (svref *tvals* *tpos*)
                       '("rule" "sequence" "role" "user" "schema"
-                        "cast" "policy" "operator" "function" "procedure" "aggregate"
+                        "cast" "policy" "operator" "procedure" "aggregate"
                         "extension" "collation" "conversion" "publication"
                         "subscription" "server" "tablespace" "statistics"
                         "transform" "language" "event" "foreign" "text" "access")
@@ -5198,10 +5451,23 @@ after `ALTER TABLE [ONLY] <table> ADD' into a `stmt-alter-add-constraint' AST."
             st))))
       ((and (postgres-dialect-p) (accept-kw "alter"))
        (unsupported "ALTER TABLE ... ALTER COLUMN/CONSTRAINT is not supported"))
+      ((and (postgres-dialect-p) (accept-kw "attach"))
+       (expect-kw "partition")
+       (let* ((child (parse-table-name "partition table name"))
+              (bound (parse-partition-bound-spec)))
+         (make-stmt-attach-partition :parent table :child child :bound bound)))
+      ((and (postgres-dialect-p) (accept-kw "detach"))
+       (expect-kw "partition")
+       (let ((child (parse-table-name "partition table name"))
+             (concurrently nil)
+             (finalize nil))
+         (cond ((accept-kw "concurrently") (setq concurrently t))
+               ((accept-kw "finalize") (setq finalize t)))
+         (make-stmt-detach-partition :parent table :child child
+                                     :concurrently concurrently
+                                     :finalize finalize)))
       ((and (postgres-dialect-p)
-            (or (and (or (kw-at-p 0 "attach") (kw-at-p 0 "detach"))
-                     (kw-at-p 1 "partition"))
-                (kw-at-p 0 "enable")
+            (or (kw-at-p 0 "enable")
                 (kw-at-p 0 "disable")
                 (and (kw-at-p 0 "set")
                      (or (punct-at-p 1 "(") (kw-at-p 1 "schema")
@@ -5317,11 +5583,13 @@ after `ALTER TABLE [ONLY] <table> ADD' into a `stmt-alter-add-constraint' AST."
        (make-stmt-drop-domain :names (nreverse names)
                               :if-exists ie
                               :cascade cascade)))
+    ((and (postgres-dialect-p) (accept-kw "function"))
+     (parse-drop-function))
     ((and (postgres-dialect-p)
           (eq (svref *tkinds* *tpos*) :ident)
           (member (svref *tvals* *tpos*)
                   '("rule" "sequence" "role" "user" "schema"
-                    "cast" "policy" "operator" "function" "procedure" "aggregate"
+                    "cast" "policy" "operator" "procedure" "aggregate"
                     "extension" "collation" "conversion" "publication"
                     "subscription" "server" "tablespace" "statistics"
                     "transform" "language" "event" "foreign" "text" "access"

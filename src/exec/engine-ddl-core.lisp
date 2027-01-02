@@ -2226,6 +2226,10 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
+      (asql.sql::stmt-attach-partition-p stmt)
+      (asql.sql::stmt-detach-partition-p stmt)
+      (asql.sql::stmt-create-function-p stmt)
+      (asql.sql::stmt-drop-function-p stmt)
       (stmt-create-trigger-p stmt) (stmt-drop-trigger-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
       (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)
@@ -2243,6 +2247,10 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
+      (asql.sql::stmt-attach-partition-p stmt)
+      (asql.sql::stmt-detach-partition-p stmt)
+      (asql.sql::stmt-create-function-p stmt)
+      (asql.sql::stmt-drop-function-p stmt)
       (stmt-create-trigger-p stmt) (stmt-drop-trigger-p stmt)
       (stmt-create-virtual-table-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
@@ -2263,6 +2271,8 @@ during tx-replay-into-shared regardless of later shadowing)."
            (fboundp 'asql.sql::stmt-create-domain-temp)
            (funcall 'asql.sql::stmt-create-domain-temp stmt))
       (and (stmt-create-trigger-p stmt) (stmt-create-trigger-temp stmt))
+      (and (asql.sql::stmt-create-function-p stmt)
+           (asql.sql::stmt-create-function-temp-p stmt))
       (and (stmt-create-virtual-table-p stmt) (stmt-create-virtual-table-temp stmt))))
 
 (defun %stmt-target-temp-p (db name)
@@ -2278,6 +2288,10 @@ during tx-replay-into-shared regardless of later shadowing)."
     ((stmt-alter-add-p stmt) (%stmt-target-temp-p db (stmt-alter-add-table stmt)))
     ((asql.sql::stmt-alter-add-constraint-p stmt)
      (%stmt-target-temp-p db (asql.sql::stmt-alter-add-constraint-table stmt)))
+    ((asql.sql::stmt-attach-partition-p stmt)
+     (%stmt-target-temp-p db (asql.sql::stmt-attach-partition-parent stmt)))
+    ((asql.sql::stmt-detach-partition-p stmt)
+     (%stmt-target-temp-p db (asql.sql::stmt-detach-partition-parent stmt)))
     ((stmt-alter-drop-column-p stmt) (%stmt-target-temp-p db (stmt-alter-drop-column-table stmt)))
     ((stmt-alter-rename-column-p stmt) (%stmt-target-temp-p db (stmt-alter-rename-column-table stmt)))
     ((stmt-alter-rename-table-p stmt) (%stmt-target-temp-p db (stmt-alter-rename-table-table stmt)))
@@ -2838,6 +2852,43 @@ containing only resolved permanent target names when mixed."
                       (unwind-protect (exec-alter-add-column db stmt) (%invalidate-index-flags-cache)))
                      ((asql.sql::stmt-alter-add-constraint-p stmt)
                       (unwind-protect (exec-alter-add-constraint db stmt) (%invalidate-index-flags-cache)))
+                     ((asql.sql::stmt-attach-partition-p stmt)
+                      (let* ((parent (asql.sql::stmt-attach-partition-parent stmt))
+                             (child (asql.sql::stmt-attach-partition-child stmt))
+                             (bound (%ast-partition-bound->asql-bound
+                                     (asql.sql::stmt-attach-partition-bound stmt)
+                                     child parent)))
+                        (exec-pg-attach-partition db parent child bound)))
+                     ((asql.sql::stmt-detach-partition-p stmt)
+                      (exec-pg-detach-partition db
+                                                (asql.sql::stmt-detach-partition-parent stmt)
+                                                (asql.sql::stmt-detach-partition-child stmt)))
+                     ((asql.sql::stmt-create-function-p stmt)
+                      (let ((lang (asql.sql::stmt-create-function-language stmt))
+                            (body (asql.sql::stmt-create-function-body stmt))
+                            (vol (asql.sql::stmt-create-function-volatility stmt)))
+                        (exec-create-function db
+                                              (asql.sql::stmt-create-function-name stmt)
+                                              (%ast-func-arg-types
+                                               (asql.sql::stmt-create-function-args stmt))
+                                              (asql.sql::stmt-create-function-return-type stmt)
+                                              :language (or lang "sql")
+                                              :body (or body "")
+                                              :volatility (or vol :volatile)
+                                              :strict-p (asql.sql::stmt-create-function-strict-p stmt)
+                                              :or-replace-p (asql.sql::stmt-create-function-or-replace-p stmt)
+                                              :temp-p (asql.sql::stmt-create-function-temp-p stmt))))
+                     ((asql.sql::stmt-drop-function-p stmt)
+                      (if (asql.sql::stmt-drop-function-arg-types-p stmt)
+                          (exec-drop-function db
+                                              (asql.sql::stmt-drop-function-name stmt)
+                                              :arg-types (asql.sql::stmt-drop-function-arg-types stmt)
+                                              :if-exists (asql.sql::stmt-drop-function-if-exists stmt)
+                                              :cascade (asql.sql::stmt-drop-function-cascade stmt))
+                          (exec-drop-function db
+                                              (asql.sql::stmt-drop-function-name stmt)
+                                              :if-exists (asql.sql::stmt-drop-function-if-exists stmt)
+                                              :cascade (asql.sql::stmt-drop-function-cascade stmt))))
                      ((stmt-alter-drop-column-p stmt)
                       (unwind-protect (exec-alter-drop-column db stmt) (%invalidate-index-flags-cache)))
                      ((stmt-pragma-p stmt) (exec-pragma db stmt))
@@ -3451,7 +3502,43 @@ return (values INNER-QUERY COL-ALIASES T); otherwise (values Q NIL NIL)."
     (t (error 'sql-unsupported-error
               :message (format nil "unsupported FROM item ~S" ref)))))
 
-(defun prepare-from (ref db env frames)
+(defun %prepare-gs-lateral-subquery-p (q)
+  "True only when Q matches the exact parser-synthesized generate_series()
+WITH-CTE shape (__asql_gs_p calling __asql_gs_step, recursive __asql_gs_r
+UNION ALL using __asql_gs_in_range/__asql_gs_can_step, selecting from
+__asql_gs_r). Avoids granting implicit LATERAL scope to user CTEs that happen
+to be named __asql_gs_p. (Follow-up: have parser.lisp emit :LATERAL T directly
+in Wave 40 so this recognizer can be removed.)"
+  (when (asql.sql::stmt-with-p q)
+    (let ((ctes (asql.sql::stmt-with-ctes q))
+          (main (asql.sql::stmt-with-query q)))
+      (when (and (= (length ctes) 2)
+                 (asql.sql::stmt-select-p main))
+        (let ((c1 (first ctes))
+              (c2 (second ctes)))
+          (let ((q1 (asql.sql::cte-def-query c1))
+                (q2 (asql.sql::cte-def-query c2))
+                (mfrom (asql.sql::stmt-select-from main)))
+            (and (not (asql.sql::cte-def-recursive c1))
+                 (asql.sql::cte-def-recursive c2)
+                 (string= (asql.sql::cte-def-name c1) "__asql_gs_p")
+                 (string= (asql.sql::cte-def-name c2) "__asql_gs_r")
+                 (equal (asql.sql::cte-def-columns c1) '("s" "e" "st"))
+                 (equal (asql.sql::cte-def-columns c2) '("v" "e" "st"))
+                 (asql.sql::stmt-select-p q1)
+                 (null (asql.sql::stmt-select-from q1))
+                 (let ((items (asql.sql::stmt-select-columns q1)))
+                   (and (= (length items) 3)
+                        (let ((e3 (asql.sql::select-item-expr (third items))))
+                          (and (asql.sql::func-expr-p e3)
+                               (string= (asql.sql::func-expr-name e3) "__asql_gs_step")))))
+                 (asql.sql::stmt-setop-p q2)
+                 (eq (asql.sql::stmt-setop-op q2) :union-all)
+                 (asql.sql::table-ref-p mfrom)
+                 (string= (asql.sql::table-ref-name mfrom) "__asql_gs_r")
+                 t)))))))
+
+(defun prepare-from (ref db env frames &optional lateral-frames)
   (cond
     ((null ref) nil)
     ((asql.sql::table-ref-p ref)
@@ -3497,15 +3584,29 @@ return (values INNER-QUERY COL-ALIASES T); otherwise (values Q NIL NIL)."
     ((asql.sql::subquery-ref-p ref)
      (multiple-value-bind (subq col-aliases wrapped-p)
          (%pg-unwrap-col-alias-subquery (asql.sql::subquery-ref-query ref))
-       (let* ((cols (prepare-query subq db env frames))
+       (let* ((lat-p (or (asql.sql::subquery-ref-lateral ref)
+                         (%prepare-gs-lateral-subquery-p subq)))
+              (sub-frames (if (and lat-p lateral-frames)
+                              (append lateral-frames frames)
+                              frames))
+              (cols (prepare-query subq db env sub-frames))
               (cv (list-to-vec cols))
               (out-cols (if wrapped-p
                             (%pg-apply-subquery-col-aliases cv col-aliases (asql.sql::subquery-ref-alias ref))
                             cv)))
          (list (cons (asql.sql::subquery-ref-alias ref) out-cols)))))
+    ((asql.sql::tvf-ref-p ref)
+     (let ((arg-frames (if lateral-frames
+                           (append lateral-frames frames)
+                           frames)))
+       (dolist (a (asql.sql::tvf-ref-args ref))
+         (prepare-expr a arg-frames env db)))
+     (%tvf-static-out-groups ref db))
     ((asql.sql::join-ref-p ref)
-     (let* ((l (prepare-from (asql.sql::join-ref-left ref) db env frames))
-            (r (prepare-from (asql.sql::join-ref-right ref) db env frames))
+     (let* ((l (prepare-from (asql.sql::join-ref-left ref) db env frames lateral-frames))
+            (rref (asql.sql::join-ref-right ref))
+            (r-lateral-frames (if l (cons l lateral-frames) lateral-frames))
+            (r (prepare-from rref db env frames r-lateral-frames))
             (combined (append l r))
             (on (asql.sql::join-ref-on ref))
             (using (asql.sql::join-ref-using ref))
@@ -4481,7 +4582,95 @@ Preserves SQLite dialect behavior untouched."
                                     :message (format nil "foreign key constraint \"~A_~{~A~^_~}_fkey\" cannot be implemented"
                                                      tname child-cols)))))))))))))
 
+(defun %ast-bound-value->asql-value (v)
+  "Normalize a parsed S183 partition bound element (:SQL-NULL -> +SQL-NULL+)."
+  (if (eq v :sql-null) +sql-null+ v))
+
+(defun %ast-partition-bound->asql-bound (raw-bound child parent &optional child-temp-p)
+  "Convert an S171/S183 partition-bound plist (or existing ASQL-PARTITION-BOUND)
+into an ASQL-PARTITION-BOUND struct for S182/S151 partition DDL helpers."
+  (cond
+    ((asql-partition-bound-p raw-bound) raw-bound)
+    ((null raw-bound)
+     (error 'sql-runtime-error :code "42P17"
+            :message "partition bound specification is required"))
+    ((listp raw-bound)
+     (let ((kind (getf raw-bound :kind)))
+       (case kind
+         (:default
+          (make-asql-partition-bound :child child
+                                     :child-temp-p (not (null child-temp-p))
+                                     :parent parent
+                                     :kind :default))
+         ((:in :values)
+          (make-asql-partition-bound :child child
+                                     :child-temp-p (not (null child-temp-p))
+                                     :parent parent
+                                     :kind :values
+                                     :values (mapcar #'%ast-bound-value->asql-value
+                                                     (getf raw-bound :values))))
+         ((:from-to :range)
+          (make-asql-partition-bound :child child
+                                     :child-temp-p (not (null child-temp-p))
+                                     :parent parent
+                                     :kind :range
+                                     :from (mapcar #'%ast-bound-value->asql-value
+                                                   (getf raw-bound :from))
+                                     :to (mapcar #'%ast-bound-value->asql-value
+                                                 (getf raw-bound :to))))
+         ((:modulus-remainder :hash)
+          (make-asql-partition-bound :child child
+                                     :child-temp-p (not (null child-temp-p))
+                                     :parent parent
+                                     :kind :hash
+                                     :modulus (getf raw-bound :modulus)
+                                     :remainder (getf raw-bound :remainder)))
+         (t
+          (error 'sql-runtime-error :code "42P17"
+                 :message (format nil "unrecognized partition bound kind ~S" kind))))))
+    (t
+     (error 'sql-runtime-error :code "42P17"
+            :message (format nil "invalid partition bound specification ~S" raw-bound)))))
+
+(defun %ast-func-arg-types (args)
+  "Extract type name strings from STMT-CREATE-FUNCTION-ARGS entries.
+Accepts S183 plists (:mode ... :name ... :type str :default ...),
+bare type strings, (name . type) conses, or (name type ...) lists."
+  (if (not (listp args))
+      args
+      (mapcar (lambda (a)
+                (cond
+                  ((stringp a) a)
+                  ((and (consp a) (keywordp (first a)))
+                   (or (getf a :type) a))
+                  ((and (consp a) (stringp (cdr a))) (cdr a))
+                  ((and (consp a) (consp (cdr a)) (stringp (second a))) (second a))
+                  (t a)))
+              args)))
+
 (defun exec-create-table (db stmt)
+  (let ((pby (asql.sql::stmt-create-table-partition-by stmt))
+        (pof (asql.sql::stmt-create-table-partition-of stmt)))
+    (when (and pby pof)
+      (error 'sql-runtime-error :code "42601"
+             :message "cannot specify both PARTITION BY and PARTITION OF"))
+    (when pof
+      (let* ((name (stmt-create-table-name stmt))
+             (temp (stmt-create-table-temp stmt))
+             (bound (%ast-partition-bound->asql-bound
+                     (asql.sql::stmt-create-table-partition-bound stmt)
+                     name pof temp)))
+        (return-from exec-create-table
+          (exec-pg-create-partition-of db name pof bound
+                                       :temp temp
+                                       :if-not-exists (stmt-create-table-if-not-exists stmt)))))
+    (when pby
+      (let ((plain (asql.sql::copy-stmt-create-table stmt)))
+        (setf (asql.sql::stmt-create-table-partition-by plain) nil)
+        (return-from exec-create-table
+          (exec-pg-create-partitioned-table db plain
+                                            (getf pby :strategy)
+                                            (getf pby :keys))))))
   (let* ((name (stmt-create-table-name stmt))
          (temp (stmt-create-table-temp stmt))
          (key (if temp name (db-catalog-key db name)))
