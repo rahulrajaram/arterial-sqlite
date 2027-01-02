@@ -695,6 +695,78 @@ class TestPgW46S223DdlCore(unittest.TestCase):
   (assert-true (not (null (find-table db "GHOST_SCH.t")))
                "registered schema uses normalized-key fallback"))
 
+;; 6. Astra r2: CTAS empty local-names returns query unchanged (not NIL)
+(let ((q (parse-one "SELECT id FROM pub_src"))
+      (empty-lns (make-hash-table :test 'equal)))
+  (assert-true (eq (%schema-qualify-query-ast "s_r2" empty-lns q) q)
+               "empty local-names returns query unchanged")
+  (assert-true (eq (%schema-qualify-query-ast "public" empty-lns q) q)
+               "public schema returns query unchanged"))
+
+;; 7. Astra r2: non-recursive CTE qualifies its own body ref, shadows outer ref;
+;;    ON/USING followed by comma join still qualifies the trailing table
+(let ((lns (make-hash-table :test 'equal)))
+  (setf (gethash "t" lns) t
+        (gethash "a" lns) t
+        (gethash "b" lns) t
+        (gethash "c" lns) t)
+  (assert-eq (%schema-qualify-view-sql "s_r2" lns
+               "WITH t AS (SELECT * FROM t) SELECT * FROM t")
+             "WITH t AS (SELECT * FROM s_r2.t) SELECT * FROM t"
+             "non-recursive CTE qualifies body ref, shadows outer ref")
+  (assert-eq (%schema-qualify-view-sql "s_r2" lns
+               "WITH RECURSIVE t AS (SELECT 1 UNION ALL SELECT * FROM t) SELECT * FROM t")
+             "WITH RECURSIVE t AS (SELECT 1 UNION ALL SELECT * FROM t) SELECT * FROM t"
+             "recursive CTE shadows both body and outer ref")
+  (assert-eq (%schema-qualify-view-sql "s_r2" lns
+               "SELECT * FROM a JOIN b ON a.id = b.id, c")
+             "SELECT * FROM s_r2.a JOIN s_r2.b ON a.id = b.id, s_r2.c"
+             "comma join after ON qualifies trailing table c")
+  (assert-eq (%schema-qualify-view-sql "s_r2" lns
+               "SELECT * FROM a JOIN b USING (id), c")
+             "SELECT * FROM s_r2.a JOIN s_r2.b USING (id), s_r2.c"
+             "comma join after USING qualifies trailing table c"))
+
+;; 8. Astra r2: preflight rejects attached prefixes on TEMP targets, trigger tables, and partition parents
+(let ((db (open-db ":memory:")))
+  (exec-sql db "ATTACH DATABASE ':memory:' AS aux")
+  (let ((calls-before (length *mock-register-calls*)))
+    (assert-sqlstate
+     (lambda ()
+       (exec-create-schema db
+         (make-stmt-create-schema
+          :name "r2_tmp_tbl"
+          :elements (list (make-stmt-create-table
+                           :name "aux.tt" :temp t
+                           :columns (list (make-col-def :name "x" :type "integer" :type-given t)))))))
+     "0A000" "reject attached temp table target")
+    (assert-sqlstate
+     (lambda ()
+       (exec-create-schema db
+         (make-stmt-create-schema
+          :name "r2_part_p"
+          :elements (list (make-stmt-create-table
+                           :name "p1" :temp t :partition-of "aux.parent_p"
+                           :partition-bound '(:kind :in :values (1)))))))
+     "0A000" "reject attached partition parent on temp table")
+    (assert-sqlstate
+     (lambda ()
+       (exec-create-schema db
+         (make-stmt-create-schema
+          :name "r2_tmp_trig"
+          :elements (list (make-stmt-create-trigger
+                           :name "tr1" :table "aux.t1" :temp t
+                           :timing :after :event :insert :body-stmts nil :body-text "")))))
+     "0A000" "reject attached trigger table on temp trigger")
+    (assert-sqlstate
+     (lambda ()
+       (exec-create-schema db
+         (make-stmt-create-schema
+          :name "r2_tmp_vw"
+          :elements (list (make-stmt-create-view :name "aux.tv" :temp t :query-text "SELECT 1")))))
+     "0A000" "reject attached temp view target")
+    (assert-eq (length *mock-register-calls*) calls-before "no register-schema call on preflight reject")))
+
 (format t "OK-ASTRA-FIXES~%")
 ''',
             prelude=MOCK_S222,

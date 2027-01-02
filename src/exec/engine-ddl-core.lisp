@@ -5821,27 +5821,24 @@ CREATE SCHEMA rollback covers main/temp catalogs only (not attached DBs)."
 (defun %schema-preflight-elements (db elements)
   "Validate all CREATE SCHEMA ELEMENTS before registering the schema or
 mutating any catalog state: reject unsupported element kinds (42601) and any
-target referencing an ATTACHed database (0A000)."
+target (including TEMP elements, trigger tables, and partition parents)
+referencing an ATTACHed database (0A000)."
   (dolist (el elements)
     (cond
       ((stmt-create-table-p el)
-       (unless (stmt-create-table-temp el)
-         (%schema-reject-attached-target db (stmt-create-table-name el))
-         (when (asql.sql::stmt-create-table-partition-of el)
-           (%schema-reject-attached-target db (asql.sql::stmt-create-table-partition-of el)))))
+       (%schema-reject-attached-target db (stmt-create-table-name el))
+       (when (asql.sql::stmt-create-table-partition-of el)
+         (%schema-reject-attached-target db (asql.sql::stmt-create-table-partition-of el))))
       ((stmt-create-table-as-p el)
-       (unless (stmt-create-table-as-temp el)
-         (%schema-reject-attached-target db (stmt-create-table-as-name el))))
+       (%schema-reject-attached-target db (stmt-create-table-as-name el)))
       ((stmt-create-view-p el)
-       (unless (stmt-create-view-temp el)
-         (%schema-reject-attached-target db (stmt-create-view-name el))))
+       (%schema-reject-attached-target db (stmt-create-view-name el)))
       ((stmt-create-index-p el)
        (%schema-reject-attached-target db (stmt-create-index-name el))
        (%schema-reject-attached-target db (stmt-create-index-table el)))
       ((stmt-create-trigger-p el)
-       (unless (stmt-create-trigger-temp el)
-         (%schema-reject-attached-target db (stmt-create-trigger-name el))
-         (%schema-reject-attached-target db (stmt-create-trigger-table el))))
+       (%schema-reject-attached-target db (stmt-create-trigger-name el))
+       (%schema-reject-attached-target db (stmt-create-trigger-table el)))
       (t
        (error 'sql-runtime-error :code "42601"
               :message (format nil "unsupported element in CREATE SCHEMA: ~S" el))))))
@@ -6071,10 +6068,12 @@ table-refs matching LOCAL-NAMES (and not shadowed by CTES) qualified to SCHEMA-L
 
 (defun %schema-qualify-query-ast (schema-lc local-names q &optional ctes)
   "Return a non-mutating copy of query AST Q with unqualified table-refs
-matching LOCAL-NAMES (and not shadowed by CTES) qualified to SCHEMA-LC."
-  (when (and q local-names (> (hash-table-count local-names) 0)
-             (db-normal-schema-name schema-lc))
-    (cond
+matching LOCAL-NAMES (and not shadowed by CTES) qualified to SCHEMA-LC.
+Returns Q unchanged when rewriting does not apply."
+  (if (not (and q local-names (> (hash-table-count local-names) 0)
+                (db-normal-schema-name schema-lc)))
+      q
+      (cond
       ((stmt-select-p q)
        (let ((nq (asql.sql::copy-stmt-select q)))
          (setf (stmt-select-columns nq)
@@ -6173,7 +6172,8 @@ FROM clauses) are prefixed with `SCHEMA-LC.'."
              (frames (list (list nil nil nil)))
              ;; CTE names active at or inside their defining depth: (depth . name-lc)
              (ctes nil)
-             ;; Depth -> :expect-name | :after-name | :expect-body | :after-body
+             ;; Depth -> (list state recursive-p pending-cte-name)
+             ;; state: :expect-name | :after-name | :expect-body | :in-body | :after-body
              (with-states (make-hash-table :test 'eql))
              (depth 0))
         (flet ((active-cte-p (nm)
@@ -6193,13 +6193,15 @@ FROM clauses) are prefixed with `SCHEMA-LC.'."
                    (prev (and (> i 0) (svref toks (1- i))))
                    (next (and (< (1+ i) n) (svref toks (1+ i))))
                    (frame (first frames))
-                   (wstate (gethash depth with-states)))
+                   (winfo (gethash depth with-states))
+                   (wstate (first winfo)))
               (when (eq kind :eof) (return))
               (cond
                 ;; Track WITH [RECURSIVE] name [(cols)] AS (...) [, ...]
+                ;; Non-recursive CTE names become active only after their own body closes.
                 ((tok-punct-p tok "(")
                  (when (eq wstate :expect-body)
-                   (setf (gethash depth with-states) :in-body))
+                   (setf (first winfo) :in-body))
                  (let ((fn-from-p (and prev (eq (asql.sql::token-kind prev) :ident)
                                        (member (asql.sql::token-val prev)
                                                '("extract" "substring" "trim" "position" "overlay")
@@ -6213,30 +6215,38 @@ FROM clauses) are prefixed with `SCHEMA-LC.'."
                    (remhash depth with-states)
                    (setq ctes (remove-if (lambda (pair) (> (car pair) (1- depth))) ctes))
                    (decf depth)
-                   (when (eq (gethash depth with-states) :in-body)
-                     (setf (gethash depth with-states) :after-body))))
+                   (let ((pw (gethash depth with-states)))
+                     (when (and pw (eq (first pw) :in-body))
+                       (when (third pw)
+                         (push (cons depth (third pw)) ctes)
+                         (setf (third pw) nil))
+                       (setf (first pw) :after-body)))))
                 ((eq wstate :expect-name)
                  (cond
-                   ((tok-kw-p tok "recursive") nil)
+                   ((tok-kw-p tok "recursive")
+                    (setf (second winfo) t))
                    ((tok-ident-like-p tok)
-                    (push (cons depth (string-downcase val)) ctes)
-                    (setf (gethash depth with-states) :after-name))))
+                    (let ((lc (string-downcase val)))
+                      (if (second winfo)
+                          (push (cons depth lc) ctes)
+                          (setf (third winfo) lc)))
+                    (setf (first winfo) :after-name))))
                 ((eq wstate :after-name)
                  (when (tok-kw-p tok "as")
-                   (setf (gethash depth with-states) :expect-body)))
+                   (setf (first winfo) :expect-body)))
                 ((eq wstate :after-body)
                  (cond
                    ((tok-punct-p tok ",")
-                    (setf (gethash depth with-states) :expect-name))
+                    (setf (first winfo) :expect-name))
                    ((tok-kw-p tok "with")
-                    (setf (gethash depth with-states) :expect-name))
+                    (setf (gethash depth with-states) (list :expect-name nil nil)))
                    (t
                     (remhash depth with-states)
                     ;; Re-evaluate this token as main query (handles SELECT/VALUES)
                     (when (tok-kw-p tok "from")
                       (setf (first frame) t (second frame) t)))))
                 ((and (null wstate) (tok-kw-p tok "with"))
-                 (setf (gethash depth with-states) :expect-name))
+                 (setf (gethash depth with-states) (list :expect-name nil nil)))
                 ((and (not (third frame))
                       (or (tok-kw-p tok "from") (tok-kw-p tok "join")))
                  (setf (first frame) t (second frame) t))
@@ -6260,8 +6270,7 @@ FROM clauses) are prefixed with `SCHEMA-LC.'."
                  (cond
                    ((tok-punct-p tok ",")
                     (setf (second frame) t))
-                   ((or (tok-kw-p tok "on") (tok-kw-p tok "using")
-                        (tok-kw-p tok "where") (tok-kw-p tok "group")
+                   ((or (tok-kw-p tok "where") (tok-kw-p tok "group")
                         (tok-kw-p tok "having") (tok-kw-p tok "order")
                         (tok-kw-p tok "limit") (tok-kw-p tok "offset")
                         (tok-kw-p tok "union") (tok-kw-p tok "intersect")
