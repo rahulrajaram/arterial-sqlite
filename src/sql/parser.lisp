@@ -5143,7 +5143,7 @@ explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
             (if inherits
                 (setq all-local nil)
                 (unsupported "UNIQUE constraint names unknown column ~A" nm))))
-        (if (and all-local (= (length ucols) 1))
+        (if (and all-local (not nnd-p) (= (length ucols) 1))
             (progn
               (setf (col-def-unique (find (first ucols) cols
                                           :key #'col-def-name :test #'string=))
