@@ -1519,6 +1519,26 @@ rather than heuristically parsing \"{...}\" strings (which would corrupt to_json
              (write-char #\} out)))))))
 
 (defun %pg-json-build-render (node)
+  "Render NODE for PostgreSQL row_to_json(..., true) pretty-print output:
+compact colons and nested values, with \",\\n \" between top-level members."
+  (if (and (eq (jnode-kind node) :object) (jnode-items node))
+      (with-output-to-string (out)
+        (write-char #\{ out)
+        (let ((firstp t))
+          (dolist (kv (jnode-items node))
+            (unless firstp
+              (write-char #\, out)
+              (write-char #\Newline out)
+              (write-char #\Space out))
+            (setq firstp nil)
+            (%json-write-string (car kv) out)
+            (write-char #\: out)
+            (%json-write-node (cdr kv) out nil 0)))
+        (write-char #\} out))
+      (%json-render node)))
+
+(defun %pg-json-build-render-spaced (node)
+  "Render NODE using PG json_build_object / json_build_array spacing."
   (with-output-to-string (out)
     (%pg-json-build-write-node node out)))
 
@@ -1536,11 +1556,11 @@ rather than heuristically parsing \"{...}\" strings (which would corrupt to_json
                  :message "null value not allowed for object key"))
         (push (cons (sql-to-text k) (%pg-json-sql->jnode v)) pairs)
         (setq cur (cddr cur))))
-    (%pg-json-build-render
+    (%pg-json-build-render-spaced
      (make-jnode :kind :object :items (nreverse pairs)))))
 
 (defun %fn-json-build-array-pg (args)
-  (%pg-json-build-render
+  (%pg-json-build-render-spaced
    (make-jnode :kind :array
                :items (mapcar #'%pg-json-sql->jnode args))))
 
@@ -1743,11 +1763,27 @@ rather than heuristically parsing \"{...}\" strings (which would corrupt to_json
                  (values (list :scalars (nreverse elems)) (1+ i))))
               (t (%json-pg-array-fail orig))))))))
 
-(defun %pg-json-array-tree->jnode (tree orig &optional elem-type)
+(defun %pg-json-array-tree->jnode (tree orig &optional elem-type resolve-type)
   "Validate rectangular PG array TREE and convert to (values jnode dims).
 When ELEM-TYPE is non-NIL, convert scalars according to PG element type; otherwise
-preserve unquoted RFC 8259 numbers as :raw-num and quoted/other values as :string."
-  (let ((u (and elem-type (string-upcase (pg-trim-ws elem-type)))))
+preserve unquoted RFC 8259 numbers as :raw-num and quoted/other values as :string.
+When RESOLVE-TYPE resolves ELEM-TYPE to a registered composite type, serialize
+non-NULL elements as JSON objects."
+  (let* ((u (and elem-type (string-upcase (pg-trim-ws elem-type))))
+         (composite-fields
+           (when (and u
+                      resolve-type
+                      (not (member u '("BOOL" "BOOLEAN"
+                                       "INT" "INT2" "INT4" "INT8" "INTEGER"
+                                       "SMALLINT" "BIGINT" "SERIAL" "SMALLSERIAL" "BIGSERIAL"
+                                       "FLOAT4" "REAL" "FLOAT8" "DOUBLE PRECISION" "FLOAT"
+                                       "NUMERIC" "DECIMAL" "JSON" "JSONB"
+                                       "DATE" "TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE"
+                                       "TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE")
+                                   :test #'string=)))
+             (let ((resolved (funcall resolve-type elem-type)))
+               (when (and (consp resolved) (eq (car resolved) :composite))
+                 (second resolved))))))
     (labels ((shape-only (tr)
                (case (first tr)
                  (:empty (values 0 nil))
@@ -1798,6 +1834,9 @@ preserve unquoted RFC 8259 numbers as :raw-num and quoted/other values as :strin
                           :test #'string=)
                   (let ((inf (%pg-json-canonical-temporal-infinity val)))
                     (make-jnode :kind :string :val (or inf val))))
+                 (composite-fields
+                  (%pg-json-parse (%pg-json-composite-literal->json-text val composite-fields)
+                                  "array_to_json"))
                  (t (make-jnode :kind :string :val val))))
              (build (tr)
                (case (first tr)
@@ -1850,22 +1889,25 @@ preserve unquoted RFC 8259 numbers as :raw-num and quoted/other values as :strin
               (emit node)))
           (%json-render node))))
 
-(defun %pg-json-array->json-text (arr-str elem-type &optional pretty-p)
+(defun %pg-json-array->json-text (arr-str elem-type &optional pretty-p resolve-type)
   "Convert PG array literal ARR-STR with optional ELEM-TYPE into JSON text,
-verifying any `[lb:ub]=' dimension prefix against the parsed shape."
+verifying any `[lb:ub]=' dimension prefix against the parsed shape.
+Uses RESOLVE-TYPE (or the effective PG composite catalog resolver) to serialize
+registered composite array elements as JSON objects."
   (when (sql-null-p arr-str)
     (return-from %pg-json-array->json-text +sql-null+))
   (unless (stringp arr-str)
     (error 'sql-runtime-error :code "42883"
            :message "function array_to_json expects array argument"))
   (let* ((trimmed (pg-trim-ws arr-str))
-         (len (length trimmed)))
+         (len (length trimmed))
+         (resolver (%pg-json-effective-resolve-type resolve-type)))
     (multiple-value-bind (expected-dims start) (%json-pg-parse-array-dims trimmed arr-str)
       (multiple-value-bind (tree next)
           (%pg-json-array-parse-brace trimmed start len arr-str 0)
         (unless (= next len) (%json-pg-array-fail arr-str))
         (multiple-value-bind (node actual-dims)
-            (%pg-json-array-tree->jnode tree arr-str elem-type)
+            (%pg-json-array-tree->jnode tree arr-str elem-type resolver)
           (when (and expected-dims (not (equal expected-dims actual-dims)))
             (%json-pg-array-fail arr-str))
           (%pg-json-render-array-jnode node pretty-p))))))
@@ -1948,7 +1990,9 @@ return canonical \"infinity\" or \"-infinity\"; otherwise NIL."
   (let ((ty (if type-name (pg-trim-ws (sql-to-text type-name)) "")))
     (multiple-value-bind (elem-ty array-p) (%pg-json-strip-array-suffix ty)
       (when array-p
-        (return-from %pg-to-json-typed (%pg-json-array->json-text (sql-to-text val) elem-ty nil)))
+        (return-from %pg-to-json-typed
+          (%pg-json-array->json-text (sql-to-text val) elem-ty nil
+                                     (%pg-json-effective-resolve-type nil))))
       (let ((u (string-upcase ty)))
         (cond
           ((string= u "JSON")
@@ -1963,6 +2007,10 @@ return canonical \"infinity\" or \"-infinity\"; otherwise NIL."
                           ((stringp val) (not (zerop (pg-parse-boolean val))))
                           (t (sql-truthy-p val)))))
              (if b "true" "false")))
+          ((member u '("INT" "INT2" "INT4" "INT8" "INTEGER" "SMALLINT" "BIGINT"
+                       "SERIAL" "SMALLSERIAL" "BIGSERIAL")
+                   :test #'string=)
+           (format nil "~D" (if (integerp val) val (pg-parse-integer (sql-to-text val) u))))
           ((member u '("DATE" "TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE"
                        "TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE")
                    :test #'string=)
