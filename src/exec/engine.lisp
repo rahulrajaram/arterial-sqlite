@@ -2655,7 +2655,8 @@ names no unique constraint is refused like SQLite."
       :any
       (progn
         (when (null target)
-          (error 'sql-runtime-error :code "42601"
+          (error 'sql-runtime-error
+                 :code (if (postgres-dialect-p) "42P10" "42601")
                  :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
         (let ((cnames (table-col-names tbl))
               (idxs nil))
@@ -2679,7 +2680,8 @@ names no unique constraint is refused like SQLite."
                                           (and (every #'identity ixidxs)
                                                (equal (sort (remove-duplicates ixidxs) #'<) idxs)))))
                                  (table-indexes db tbl))))
-            (error 'sql-runtime-error :code "42601"
+            (error 'sql-runtime-error
+                   :code (if (postgres-dialect-p) "42P10" "42601")
                    :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
           idxs))))
 

@@ -191,6 +191,15 @@ class TestPgW38S173EngineInsertPad(unittest.TestCase):
         self.assertEqual(kv["q6"], "ERR:42601")
         self.assertEqual(kv["q7"], "ERR:42601")
 
+    def test_on_conflict_invalid_target_sqlstate_pg(self) -> None:
+        queries = [
+            "CREATE TABLE ct (a int, b text)",
+            "INSERT INTO ct VALUES (1, 'x') ON CONFLICT (a) DO NOTHING",
+        ]
+        kv = self._eval_queries(queries, dialect="pg")
+        self.assertTrue(kv["q0"].startswith("OK:"))
+        self.assertEqual(kv["q1"], "ERR:42P10")
+
     def test_sqlite_strict_column_count_preserved(self) -> None:
         queries = [
             "CREATE TABLE dflt (i int, x text DEFAULT 'def', f float DEFAULT 123.456)",
