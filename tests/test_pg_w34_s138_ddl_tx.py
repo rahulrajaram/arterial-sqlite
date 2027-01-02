@@ -8,8 +8,9 @@ Covers src/exec/engine-ddl-core.lisp:
      (including when shadowing a permanent public.foo)
    - public.foo returns NIL even when a TEMP type of the same name exists
    - unqualified permanent type returns NIL
-   - mixed DROP TYPE (one temp, one perm) returns T so COMMIT does not fail
-     with 42704 or drop a permanent type on the shared DB
+   - mixed DROP TYPE (one temp, one perm) returns NIL from stmt-touches-temp-p
+     (matching DROP TABLE / TRUNCATE `every` semantics) and is rewritten by
+     %tx-rewrite-drop-type-perm so only the permanent target is logged/replayed
    - nonexistent unqualified type returns NIL
 2. Isolated transaction BEGIN -> CREATE TEMP TYPE -> DROP TYPE -> COMMIT:
    - Shadowing a permanent type with a TEMP type and dropping the unqualified
@@ -18,6 +19,10 @@ Covers src/exec/engine-ddl-core.lisp:
    - Dropping pg_temp.<name> in an isolated TX commits cleanly without 42704
    - Dropping public.<name> in an isolated TX replays and drops the permanent
      type on the shared DB
+   - Mixed DROP TYPE pg_temp.t, public.p drops pg_temp.t locally AND replays
+     only DROP TYPE public.p on shared (without 42704)
+   - Mixed DROP TYPE t, p (unqualified shadowing temp t + perm p) drops temp t
+     locally, preserves permanent t on shared, AND replays DROP TYPE p on shared
 3. Architectural 0A000 gate for s12_25 (INSERT INTO perm_view SELECT FROM v_tmp
    inside an isolated TX) remains enforced.
 """
@@ -129,8 +134,8 @@ class TestW34S138DdlTx(unittest.TestCase):
       (assert-true (stmt-touches-temp-p db st-shadowed-unqual) "shadowed unqualified")
       (assert-false (stmt-touches-temp-p db st-shadowed-public) "public.shadowed_t")
       (assert-false (stmt-touches-temp-p db st-perm-only) "perm_only")
-      (assert-true (stmt-touches-temp-p db st-mixed) "mixed pg_temp + perm")
-      (assert-true (stmt-touches-temp-p db st-mixed-unqual) "mixed unqual temp + perm")
+      (assert-false (stmt-touches-temp-p db st-mixed) "mixed pg_temp + perm uses every")
+      (assert-false (stmt-touches-temp-p db st-mixed-unqual) "mixed unqual temp + perm uses every")
       (assert-false (stmt-touches-temp-p db st-nonexistent) "nonexistent unqualified"))
     (format t "TOUCHES_TEMP_DROP_TYPE_OK~%")))
 '''
@@ -174,6 +179,42 @@ class TestW34S138DdlTx(unittest.TestCase):
     (exec-sql sess "COMMIT")
     (assert-false (find-composite-type shared "drop_me")
                   "permanent drop_me dropped on shared after COMMIT")
+
+    ;; Case 3: Mixed DROP TYPE pg_temp.mix_tmp, public.mix_perm inside isolated TX.
+    (exec-sql shared "CREATE TYPE mix_perm AS (a INT)")
+    (setf (gethash "mix_perm" (db-main-types sess))
+          (gethash "mix_perm" (db-main-types shared)))
+    (exec-sql sess "BEGIN")
+    (exec-sql sess "CREATE TEMP TYPE mix_tmp AS (x INT)")
+    (exec-sql sess "DROP TYPE pg_temp.mix_tmp, public.mix_perm")
+    (let ((dt-entries (remove-if-not (lambda (e) (%stmt-drop-type-p (first e)))
+                                     (asql-db-txlog sess))))
+      (assert-true (= (length dt-entries) 1) "mixed DROP TYPE logs 1 entry")
+      (assert-true (equal (asql.sql::stmt-drop-type-names (first (first dt-entries)))
+                          '("public.mix_perm"))
+                   "mixed qualified DROP TYPE logs only public.mix_perm"))
+    (exec-sql sess "COMMIT")
+    (assert-false (find-composite-type shared "mix_perm")
+                  "mix_perm dropped on shared after mixed qualified DROP TYPE COMMIT")
+
+    ;; Case 4: Mixed unqualified DROP TYPE shared_t, mix_perm2 (shared_t shadowed by TEMP).
+    (exec-sql shared "CREATE TYPE mix_perm2 AS (a INT)")
+    (setf (gethash "mix_perm2" (db-main-types sess))
+          (gethash "mix_perm2" (db-main-types shared)))
+    (exec-sql sess "BEGIN")
+    (exec-sql sess "CREATE TEMP TYPE shared_t AS (x INT)")
+    (exec-sql sess "DROP TYPE shared_t, mix_perm2")
+    (let ((dt-entries (remove-if-not (lambda (e) (%stmt-drop-type-p (first e)))
+                                     (asql-db-txlog sess))))
+      (assert-true (= (length dt-entries) 1) "mixed unqualified DROP TYPE logs 1 entry")
+      (assert-true (equal (asql.sql::stmt-drop-type-names (first (first dt-entries)))
+                          '("mix_perm2"))
+                   "mixed unqualified DROP TYPE logs only mix_perm2"))
+    (exec-sql sess "COMMIT")
+    (assert-true (find-composite-type shared "shared_t")
+                 "permanent shared_t preserved after mixed unqualified DROP TYPE COMMIT")
+    (assert-false (find-composite-type shared "mix_perm2")
+                  "mix_perm2 dropped on shared after mixed unqualified DROP TYPE COMMIT")
 
     (format t "ISOLATED_TX_DROP_TYPE_OK~%")))
 '''
