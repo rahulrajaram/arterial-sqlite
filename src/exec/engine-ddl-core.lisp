@@ -8461,8 +8461,17 @@ Returns (values BEFORE AFTER) or NIL."
       (:policy
        (let ((pk (%pg-w55-norm-policy-comment-key db trimmed error-p)))
          (when error-p
-           (let ((sep (search " ON " pk)))
-             (unless (and sep (pg-lookup-policies db (subseq pk (+ sep 4)) (subseq pk 0 sep)))
+           (let* ((sep (search " ON " pk))
+                  (pname (and sep (subseq pk 0 sep)))
+                  (tcanon (and sep (subseq pk (+ sep 4))))
+                  (found (and sep
+                              (with-type-catalog-lock
+                                (let* ((ht (gethash db *db-pg-policies*))
+                                       (defs (and ht (gethash tcanon ht))))
+                                  (some (lambda (d)
+                                          (string-equal (pg-policy-def-name d) pname))
+                                        defs))))))
+             (unless found
                (error 'sql-runtime-error :code "42704"
                       :message (format nil "policy \"~A\" does not exist" trimmed)))))
          (values :policy pk)))

@@ -284,6 +284,7 @@ class TestPgW55S268DdlCore(unittest.TestCase):
             (assert-eq (pg-lookup-comment db :schema "app") "app schema" "schema comment")
             (ex-ast '(:comment-on :sequence "public.s1" "seq note"))
             (assert-eq (pg-lookup-comment db :sequence "s1") "seq note" "seq comment")
+            (ex-ast (asql.sql:make-stmt-create-cast :src-type "integer" :dst-type "text" :context :explicit))
             (ex-ast '(:comment-on :cast "(integer AS text)" "cast note"))
             (assert-eq (pg-lookup-comment db :cast "(int4 as TEXT)") "cast note" "cast comment alias normalized")
             (ex-ast '(:comment-on :role "AdminRole" "role note"))
