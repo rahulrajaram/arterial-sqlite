@@ -43,6 +43,7 @@
    (:file "src/exec/explain")
    (:file "src/exec/engine-ddl-core")
    (:file "src/exec/pg-cursors")
+   (:file "src/exec/pg-identity")
    (:file "src/exec/attach")
    (:file "src/server/pgwire")
    #+arterial (:file "src/server/uring-server")

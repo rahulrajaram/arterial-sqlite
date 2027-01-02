@@ -6589,27 +6589,57 @@ NIL on COMMIT (where TX-REPLAY-INTO-SHARED already replayed DDL verbatim)."
         (setf (asql-db-schema-dirty shared) t))))
   (values))
 
-(defun tx-replay-into-shared (db shared &optional existing-snap)
+(defun tx-replay-into-shared (db shared &optional existing-snap defer-fk-p)
   "Replay the statements DB recorded during its isolated transaction against
 SHARED's latest committed catalog.  SHARED is restored (without replacing its
 hash tables, so other sessions keep sharing it) when any statement fails, so a
-refused COMMIT publishes nothing at all."
+refused COMMIT publishes nothing at all.
+When DEFER-FK-P is true (or DB has defer-fk-all, deferred-fk-pending, or an
+active PostgreSQL SET CONSTRAINTS mode), replay runs with SHARED's defer-fk-all
+enabled (saved and restored via UNWIND-PROTECT) so DEFERRABLE constraints do
+not fire before later statements in the same transaction replay, while ON
+DELETE/UPDATE RESTRICT still fires immediately via FK-DEFERRED-P.
+FK-DEFERRED-COMMIT runs on SHARED inside the rollback-protected block right
+after replay so any violation against concurrent SHARED state is rejected with
+23503 and rolls back SHARED cleanly."
   (let ((log (reverse (asql-db-txlog db))))
     (when log
-      (let ((snap (or existing-snap (take-snapshot shared))))
-        (handler-case
-            (dolist (entry log)
-              (let* ((stmt (first entry))
-                     (params (second entry))
-                     (serials (third entry))
-                     (*tx-serial-replay* (when serials (cons :replay (copy-list serials)))))
-                (unless (stmt-declares-temp-p stmt)
-                  (unless (stmt-read-only-p stmt)
-                    (%ensure-stmt-tables-owned shared stmt))
-                  (%exec-stmt-1-checked shared stmt params))))
-          (error (e)
-            (ignore-errors (restore-snapshot-in-place shared snap))
-            (error e))))))
+      (let* ((snap (or existing-snap (take-snapshot shared)))
+             (sc-mode (and (postgres-dialect-p)
+                           (fboundp '%deferred-constraint-mode)
+                           (funcall '%deferred-constraint-mode db nil)))
+             (replay-defer-p
+               (or defer-fk-p
+                   (asql-db-defer-fk-all db)
+                   (asql-db-deferred-fk-pending db)
+                   (eq sc-mode :deferred)
+                   (eq sc-mode :immediate)))
+             (orig-defer-all (asql-db-defer-fk-all shared))
+             (orig-pending (asql-db-deferred-fk-pending shared)))
+        (unwind-protect
+             (progn
+               (when replay-defer-p
+                 (setf (asql-db-defer-fk-all shared) t
+                       (asql-db-deferred-fk-pending shared) nil))
+               (handler-case
+                   (progn
+                     (dolist (entry log)
+                       (let* ((stmt (first entry))
+                              (params (second entry))
+                              (serials (third entry))
+                              (*tx-serial-replay* (when serials (cons :replay (copy-list serials)))))
+                         (unless (stmt-declares-temp-p stmt)
+                           (unless (stmt-read-only-p stmt)
+                             (%ensure-stmt-tables-owned shared stmt))
+                           (%exec-stmt-1-checked shared stmt params))))
+                     (when (or replay-defer-p
+                               (asql-db-deferred-fk-pending shared))
+                       (fk-deferred-commit shared)))
+                 (error (e)
+                   (ignore-errors (restore-snapshot-in-place shared snap))
+                   (error e))))
+          (setf (asql-db-defer-fk-all shared) orig-defer-all
+                (asql-db-deferred-fk-pending shared) orig-pending)))))
   (values))
 
 (defun exec-commit (db)
@@ -6627,7 +6657,7 @@ refused COMMIT publishes nothing at all."
           ;; if SSI aborts, so a replay failure never leaves a phantom SSI commit)
           (let ((shared-snap (and shared (asql-db-ssi-tx db) (take-snapshot shared))))
             (when shared
-              (tx-replay-into-shared db shared shared-snap))
+              (tx-replay-into-shared db shared shared-snap pending))
             (when (asql-db-ssi-tx db)
               (handler-case
                   (asql.wal:ssi-validate-and-commit (db-ssi-tracker db) (asql-db-ssi-tx db))
@@ -6653,6 +6683,9 @@ refused COMMIT publishes nothing at all."
                            "read committed"))
           (setting-set db "transaction_read_only"
                        (or (setting-get db "default_transaction_read_only")
+                           "off"))
+          (setting-set db "transaction_deferrable"
+                       (or (setting-get db "default_transaction_deferrable")
                            "off"))
           (when shared
             (%prune-dead-serial-seqs shared)
@@ -6766,6 +6799,7 @@ refused COMMIT publishes nothing at all."
       (asql.sql::stmt-explain-p stmt)
       (asql.sql::stmt-set-p stmt) (asql.sql::stmt-show-p stmt)
       (asql.sql::stmt-reset-p stmt)
+      (and (consp stmt) (eq (car stmt) :set-transaction))
       (and (fboundp 'asql.sql::stmt-set-constraints-p)
            (funcall 'asql.sql::stmt-set-constraints-p stmt))))
 
@@ -6796,7 +6830,9 @@ refused COMMIT publishes nothing at all."
       (not (or (stmt-read-only-p stmt)
                (stmt-begin-p stmt)
                (stmt-commit-p stmt)
+               (and (consp stmt) (eq (car stmt) :commit-chain))
                (stmt-rollback-p stmt)
+               (and (consp stmt) (eq (car stmt) :rollback-chain))
                (stmt-rollback-to-p stmt)
                (stmt-savepoint-p stmt)
                (stmt-release-p stmt)
@@ -8061,8 +8097,10 @@ caches, index flags, and dirty tracking on any error)."
              (is-busy-pragma (and is-pragma (string= pname "busy_timeout")))
              (is-wal-ckpt-pragma (and is-pragma (string= pname "wal_checkpoint")))
              (is-locking-mode-pragma (and is-pragma (string= pname "locking_mode")))
-             (is-commit (stmt-commit-p stmt))
-             (is-rollback (stmt-rollback-p stmt))
+             (is-commit (or (stmt-commit-p stmt)
+                            (and (consp stmt) (eq (car stmt) :commit-chain))))
+             (is-rollback (or (stmt-rollback-p stmt)
+                              (and (consp stmt) (eq (car stmt) :rollback-chain))))
              (is-tx-ctrl (or (stmt-begin-p stmt) is-commit is-rollback
                              (stmt-rollback-to-p stmt) (stmt-savepoint-p stmt)
                              (stmt-release-p stmt)))
@@ -8298,6 +8336,7 @@ caches, index flags, and dirty tracking on any error)."
     ("datestyle" . "ISO, MDY")
     ("default_transaction_isolation" . "read committed")
     ("default_transaction_read_only" . "off")
+    ("default_transaction_deferrable" . "off")
     ("extra_float_digits" . "1")
     ("integer_datetimes" . "on")
     ("intervalstyle" . "postgres")
@@ -8313,7 +8352,8 @@ caches, index flags, and dirty tracking on any error)."
     ("standard_conforming_strings" . "on")
     ("timezone" . "UTC")
     ("transaction_isolation" . "read committed")
-    ("transaction_read_only" . "off"))
+    ("transaction_read_only" . "off")
+    ("transaction_deferrable" . "off"))
   "Default session settings: (name . text-value) pairs.")
 
 (defun db-settings (db)
@@ -8336,6 +8376,23 @@ caches, index flags, and dirty tracking on any error)."
 (defun setting-reset (db name)
   (remhash name (db-settings db))
   (values))
+
+(defun exec-set-transaction (db stmt)
+  "Apply combined (:set-transaction :isolation ... :read-only ... :deferrable ...)."
+  (let* ((opts (cdr stmt))
+         (iso (getf opts :isolation))
+         (ro (getf opts :read-only))
+         (def (getf opts :deferrable)))
+    (when iso
+      (exec-set db (asql.sql::make-stmt-set :name "transaction_isolation" :value iso)))
+    (when ro
+      (exec-set db (asql.sql::make-stmt-set
+                    :name "transaction_read_only"
+                    :value (if (eq ro :read-only) "on" "off"))))
+    (when def
+      (setting-set db "transaction_deferrable"
+                   (if (eq def :deferrable) "on" "off"))))
+  (make-exec-result :command-p t :tag "SET"))
 
 (defun exec-set (db stmt)
   "SET name = value / SET name TO value / SET name TO DEFAULT."

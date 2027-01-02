@@ -4225,7 +4225,15 @@ containing only resolved permanent target names when mixed."
                         (%pg-seq-tx-begin db)
                         (%pg-role-tx-begin db)
                         (%pg-ddl-side-tx-begin db)))
-                     ((stmt-commit-p stmt)
+                     ((or (stmt-commit-p stmt)
+                          (and (consp stmt) (eq (car stmt) :commit-chain)))
+                      (let ((chain-p (and (consp stmt) (eq (car stmt) :commit-chain)))
+                            (saved-iso (when (and (consp stmt) (eq (car stmt) :commit-chain))
+                                         (setting-get db "transaction_isolation")))
+                            (saved-ro (when (and (consp stmt) (eq (car stmt) :commit-chain))
+                                        (setting-get db "transaction_read_only")))
+                            (saved-def (when (and (consp stmt) (eq (car stmt) :commit-chain))
+                                         (setting-get db "transaction_deferrable"))))
                       ;; Persist attached dirty DBs BEFORE exec-commit clears tx-active /
                       ;; tx-snapshot, so a 40001/55P03/I/O failure on aux leaves main
                       ;; rollbackable (no 2PC super-journal if main later fails).
@@ -4236,35 +4244,75 @@ containing only resolved permanent target names when mixed."
                              (*pg-seq-commit-added* (when (and shared was-tx-active)
                                                       (cons shared nil)))
                              (committed-p nil))
-                        (unwind-protect
-                             (prog1 (exec-commit db)
-                               (setq committed-p t)
-                               (%type-tx-commit db)
-                               (%deferred-constraints-tx-commit db)
-                               (%pg-seq-tx-commit db)
-                               (%pg-role-tx-commit db)
-                               (%pg-ddl-side-tx-commit db)
-                               (when (fboundp 'pg-cursor-on-tx-commit)
-                                 (funcall 'pg-cursor-on-tx-commit db)))
-                          (when (and *pg-seq-commit-added*
-                                     (not committed-p)
-                                     (cdr *pg-seq-commit-added*))
-                            (with-type-catalog-lock
-                              (dolist (entry (cdr *pg-seq-commit-added*))
-                                (destructuring-bind (ht key seq-obj) entry
-                                  (when (eq (gethash key ht) seq-obj)
-                                    (remhash key ht)))))))))
-                     ((stmt-rollback-p stmt)
-                      (unwind-protect
-                           (prog1 (exec-rollback db)
-                             (%type-tx-rollback db)
-                             (%deferred-constraints-tx-rollback db)
-                             (%pg-seq-tx-rollback db)
-                             (%pg-role-tx-rollback db)
-                             (%pg-ddl-side-tx-rollback db)
-                             (when (fboundp 'pg-cursor-on-tx-rollback)
-                               (funcall 'pg-cursor-on-tx-rollback db)))
-                        (%invalidate-index-flags-cache)))
+                        (prog1
+                            (unwind-protect
+                                 (prog1 (exec-commit db)
+                                   (setq committed-p t)
+                                   (%type-tx-commit db)
+                                   (%deferred-constraints-tx-commit db)
+                                   (%pg-seq-tx-commit db)
+                                   (%pg-role-tx-commit db)
+                                   (%pg-ddl-side-tx-commit db)
+                                   (when (fboundp 'pg-cursor-on-tx-commit)
+                                     (funcall 'pg-cursor-on-tx-commit db)))
+                              (when (and *pg-seq-commit-added*
+                                         (not committed-p)
+                                         (cdr *pg-seq-commit-added*))
+                                (with-type-catalog-lock
+                                  (dolist (entry (cdr *pg-seq-commit-added*))
+                                    (destructuring-bind (ht key seq-obj) entry
+                                      (when (eq (gethash key ht) seq-obj)
+                                        (remhash key ht)))))))
+                          (when (and chain-p committed-p)
+                            (exec-begin db)
+                            (when saved-iso
+                              (setting-set db "transaction_isolation" saved-iso)
+                              (setf (asql-db-tx-isolation db) saved-iso))
+                            (when saved-ro
+                              (setting-set db "transaction_read_only" saved-ro)
+                              (setf (asql-db-query-only db) (string-equal saved-ro "on")))
+                            (when saved-def
+                              (setting-set db "transaction_deferrable" saved-def))
+                            (%type-tx-begin db)
+                            (%deferred-constraints-tx-begin db)
+                            (%pg-seq-tx-begin db)
+                            (%pg-role-tx-begin db)
+                            (%pg-ddl-side-tx-begin db))))))
+                     ((or (stmt-rollback-p stmt)
+                          (and (consp stmt) (eq (car stmt) :rollback-chain)))
+                      (let ((chain-p (and (consp stmt) (eq (car stmt) :rollback-chain)))
+                            (saved-iso (when (and (consp stmt) (eq (car stmt) :rollback-chain))
+                                         (setting-get db "transaction_isolation")))
+                            (saved-ro (when (and (consp stmt) (eq (car stmt) :rollback-chain))
+                                        (setting-get db "transaction_read_only")))
+                            (saved-def (when (and (consp stmt) (eq (car stmt) :rollback-chain))
+                                         (setting-get db "transaction_deferrable"))))
+                      (prog1
+                          (unwind-protect
+                               (prog1 (exec-rollback db)
+                                 (%type-tx-rollback db)
+                                 (%deferred-constraints-tx-rollback db)
+                                 (%pg-seq-tx-rollback db)
+                                 (%pg-role-tx-rollback db)
+                                 (%pg-ddl-side-tx-rollback db)
+                                 (when (fboundp 'pg-cursor-on-tx-rollback)
+                                   (funcall 'pg-cursor-on-tx-rollback db)))
+                            (%invalidate-index-flags-cache))
+                        (when chain-p
+                          (exec-begin db)
+                          (when saved-iso
+                            (setting-set db "transaction_isolation" saved-iso)
+                            (setf (asql-db-tx-isolation db) saved-iso))
+                          (when saved-ro
+                            (setting-set db "transaction_read_only" saved-ro)
+                            (setf (asql-db-query-only db) (string-equal saved-ro "on")))
+                          (when saved-def
+                            (setting-set db "transaction_deferrable" saved-def))
+                          (%type-tx-begin db)
+                          (%deferred-constraints-tx-begin db)
+                          (%pg-seq-tx-begin db)
+                          (%pg-role-tx-begin db)
+                          (%pg-ddl-side-tx-begin db)))))
                      ((stmt-rollback-to-p stmt)
                       (unwind-protect
                            (prog1 (exec-rollback-to db (stmt-rollback-to-name stmt))
@@ -4295,6 +4343,8 @@ containing only resolved permanent target names when mixed."
                         (when (fboundp 'pg-cursor-on-release-savepoint)
                           (funcall 'pg-cursor-on-release-savepoint db (stmt-release-name stmt)))))
                      ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
+                     ((and (consp stmt) (eq (car stmt) :set-transaction))
+                      (exec-set-transaction db stmt))
                      ((asql.sql::stmt-set-constraints-p stmt) (exec-set-constraints db stmt))
                      ((asql.sql::stmt-create-role-p stmt) (exec-create-role db stmt))
                      ((asql.sql::stmt-drop-role-p stmt) (exec-drop-role db stmt))

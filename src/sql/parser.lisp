@@ -2662,6 +2662,24 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
           (dotimes (i (1+ last-set) (nreverse out))
             (push (aref slots i) out)))))))
 
+(defun %pg-known-non-agg-func-p (name)
+  "True for known PostgreSQL scalar/special functions where in-call ORDER BY
+is invalid at parse time (preserving 42601 for e.g. UPPER/COALESCE while
+allowing user-defined or unknown functions like aggfns() to resolve at runtime)."
+  (member name '("upper" "lower" "abs" "coalesce" "nullif" "greatest" "least"
+                 "length" "char_length" "character_length" "octet_length"
+                 "bit_length" "substr" "substring" "btrim" "ltrim" "rtrim" "trim"
+                 "replace" "position" "strpos" "left" "right" "repeat" "reverse"
+                 "initcap" "concat" "concat_ws" "translate" "md5"
+                 "round" "ceil" "ceiling" "floor" "trunc" "sqrt" "cbrt"
+                 "power" "pow" "mod" "sign" "ln" "log" "exp"
+                 "sin" "cos" "tan" "asin" "acos" "atan" "atan2" "pi" "random"
+                 "to_char" "to_number" "to_date" "to_timestamp"
+                 "date_part" "date_trunc" "extract" "age"
+                 "now" "current_date" "current_time" "current_timestamp"
+                 "pg_typeof" "typeof")
+          :test #'string=))
+
 (defun parse-func-call (name)
   (expect-punct "(")
   (when (postgres-dialect-p)
@@ -2863,7 +2881,9 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
                         pos-args)))
        (when (and (postgres-dialect-p) (accept-kw *kw-order*))
          (expect-kw *kw-by*)
-         (unless (filter-applicable-p name args star)
+         (unless (or (filter-applicable-p name args star)
+                     (and *pg-enable-next-ast*
+                          (not (%pg-known-non-agg-func-p name))))
            (syntax-err "ORDER BY inside function call is not valid on ~A()" name))
          (setq order-by (parse-order-list)))))
     (expect-punct ")")
@@ -7598,9 +7618,10 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
 
 (defun parse-tx-modes ()
   "Parse optional PostgreSQL transaction modes (ISOLATION LEVEL ..., READ ONLY/WRITE, [NOT] DEFERRABLE).
-Returns (values isolation read-only saw-any)."
+Returns (values isolation read-only saw-any deferrable)."
   (let ((isolation nil)
         (read-only nil)
+        (deferrable nil)
         (saw-any nil))
     (loop
       (cond
@@ -7616,20 +7637,25 @@ Returns (values isolation read-only saw-any)."
         ((and (postgres-dialect-p) (kw-at-p 0 "not") (kw-at-p 1 "deferrable"))
          (advance-tok)
          (advance-tok)
-         (setq saw-any t))
+         (setq deferrable :not-deferrable
+               saw-any t))
         ((and (postgres-dialect-p) (accept-kw "deferrable"))
-         (setq saw-any t))
+         (setq deferrable :deferrable
+               saw-any t))
         (t (return)))
       (accept-punct ","))
-    (values isolation read-only saw-any)))
+    (values isolation read-only saw-any deferrable)))
 
 (defun %parse-pg-tx-chain (verb)
-  "Consume optional `[AND [NO] CHAIN]' after COMMIT/END/ROLLBACK/ABORT."
+  "Consume optional `[AND [NO] CHAIN]' after COMMIT/END/ROLLBACK/ABORT.
+Returns T when `AND CHAIN' was present, NIL otherwise (including `AND NO CHAIN')."
   (when (and (postgres-dialect-p) (accept-kw "and"))
     (let ((no-p (accept-kw "no")))
       (expect-kw "chain")
       (unless no-p
-        (unsupported "~A AND CHAIN is not supported" verb)))))
+        (if *pg-enable-next-ast*
+            (return-from %parse-pg-tx-chain t)
+            (unsupported "~A AND CHAIN is not supported" verb))))))
 
 (defun parse-tx ()
   (cond
@@ -7648,32 +7674,40 @@ Returns (values isolation read-only saw-any)."
              ((accept-kw "deferred") (setq mode :deferred))
              ((accept-kw "immediate") (setq mode :immediate))
              ((accept-kw "exclusive") (setq mode :exclusive)))))
-       (multiple-value-bind (isolation read-only saw-modes) (parse-tx-modes)
+       (multiple-value-bind (isolation read-only saw-modes deferrable) (parse-tx-modes)
          (if saw-modes
-             (make-stmt-begin :mode (list :lock (or mode :deferred)
-                                          :isolation isolation
-                                          :read-only read-only))
+             (make-stmt-begin :mode (if (and (postgres-dialect-p) *pg-enable-next-ast* deferrable)
+                                        (list :lock (or mode :deferred)
+                                              :isolation isolation
+                                              :read-only read-only
+                                              :deferrable deferrable)
+                                        (list :lock (or mode :deferred)
+                                              :isolation isolation
+                                              :read-only read-only)))
              (make-stmt-begin :mode (or mode :deferred))))))
     ((accept-kw "commit")
      (or (accept-kw "work") (accept-kw "transaction"))
-     (%parse-pg-tx-chain "COMMIT")
-     (make-stmt-commit))
+     (if (%parse-pg-tx-chain "COMMIT")
+         (list :commit-chain)
+         (make-stmt-commit)))
     ((and (postgres-dialect-p) (accept-kw "end"))
      (or (accept-kw "work") (accept-kw "transaction"))
-     (%parse-pg-tx-chain "END")
-     (make-stmt-commit))
+     (if (%parse-pg-tx-chain "END")
+         (list :commit-chain)
+         (make-stmt-commit)))
     ((accept-kw "rollback")
      (or (accept-kw "work") (accept-kw "transaction"))
      (if (accept-kw "to")
          (progn (accept-kw "savepoint")
                 (make-stmt-rollback-to :name (parse-name "savepoint name")))
-         (progn
-           (%parse-pg-tx-chain "ROLLBACK")
-           (make-stmt-rollback))))
+         (if (%parse-pg-tx-chain "ROLLBACK")
+             (list :rollback-chain)
+             (make-stmt-rollback))))
     ((and (postgres-dialect-p) (accept-kw "abort"))
      (or (accept-kw "work") (accept-kw "transaction"))
-     (%parse-pg-tx-chain "ABORT")
-     (make-stmt-rollback))
+     (if (%parse-pg-tx-chain "ABORT")
+         (list :rollback-chain)
+         (make-stmt-rollback)))
     ((accept-kw "savepoint")
      (make-stmt-savepoint :name (parse-name "savepoint name")))
     ((accept-kw "release")
@@ -7827,17 +7861,25 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
     (when (and (postgres-dialect-p) (accept-kw "snapshot"))
       (parse-expr)
       (unsupported "SET TRANSACTION SNAPSHOT is not supported"))
-    (multiple-value-bind (isolation read-only saw-modes) (parse-tx-modes)
+    (multiple-value-bind (isolation read-only saw-modes deferrable) (parse-tx-modes)
       (unless saw-modes
         (syntax-err "expected transaction mode after SET TRANSACTION"))
-      (when (or (and isolation read-only)
-                (and (null isolation) (null read-only)))
-        (unsupported "combining ISOLATION LEVEL / READ ONLY / DEFERRABLE in SET TRANSACTION is not supported"))
-      (return-from parse-set
-        (if isolation
-            (make-stmt-set :name "transaction_isolation" :value isolation)
-            (make-stmt-set :name "transaction_read_only"
-                           :value (if (eq read-only :read-only) "on" "off"))))))
+      (cond
+        ((and isolation (null read-only) (null deferrable))
+         (return-from parse-set
+           (make-stmt-set :name "transaction_isolation" :value isolation)))
+        ((and read-only (null isolation) (null deferrable))
+         (return-from parse-set
+           (make-stmt-set :name "transaction_read_only"
+                          :value (if (eq read-only :read-only) "on" "off"))))
+        ((and (postgres-dialect-p) *pg-enable-next-ast*)
+         (return-from parse-set
+           (list :set-transaction
+                 :isolation isolation
+                 :read-only read-only
+                 :deferrable deferrable)))
+        (t
+         (unsupported "combining ISOLATION LEVEL / READ ONLY / DEFERRABLE in SET TRANSACTION is not supported")))))
   (when (and (postgres-dialect-p)
              (kw-p (peek) "time")
              (kw-p (peek 1) "zone"))
