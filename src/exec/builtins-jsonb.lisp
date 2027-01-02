@@ -2267,6 +2267,22 @@ is performed by %PG-JSONB-POPULATE-RECORD-VALID when called with COL-SPECS."
       (let ((root (%pg-jsonb-parse doc "jsonb_object_keys")))
         (%pg-json-object-keys-rows-from-node root "jsonb_object_keys"))))
 
+(defun %fn-pg-column-size-pg (args)
+  "Approximate PostgreSQL pg_column_size(any) -> integer byte size.
+Preserves structural equality for canonical JSONB values (e.g., jsonb || and
+jsonb - comparisons in PG regress jsonb.sql)."
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message "function pg_column_size does not exist for given argument count"))
+  (let ((v (first args)))
+    (cond
+      ((sql-null-p v) +sql-null+)
+      ((integerp v) (if (<= -2147483648 v 2147483647) 4 8))
+      ((floatp v) 8)
+      ((typep v '(vector (unsigned-byte 8))) (length v))
+      ((stringp v) (+ 4 (length (string-to-utf8 v))))
+      (t (+ 4 (length (string-to-utf8 (sql-to-text v))))))))
+
 ;;; --- Public dispatcher for Wave 3 wiring -----------------------------------
 
 (defun jsonb-scalar-func (name args)
@@ -2306,4 +2322,6 @@ Returns (values result handled-p)."
       ((string= nm "jsonb_concat")            (values (%fn-jsonb-concat-pg args) t))
       ((string= nm "jsonb_populate_record_valid")
        (values (%fn-jsonb-populate-record-valid-pg args) t))
+      ((string= nm "pg_column_size")
+       (values (%fn-pg-column-size-pg args) t))
       (t (values nil nil)))))
