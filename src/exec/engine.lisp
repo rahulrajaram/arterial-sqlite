@@ -3648,11 +3648,13 @@ of column indexes, or NIL if the payload cannot be mapped to columns."
       (t nil))))
 
 (defun %pg-resolve-constraint-target (tbl cname db)
-  "Resolve PG ON CONFLICT ON CONSTRAINT CNAME against TBL's named/default
-constraints and cataloged unique indexes.  Returns
-(:ARBITER :CONSTRAINTS CS-LIST :INDEXES IX-LIST), signals 42809 for
-constraints without an associated unique index (CHECK/FK/EXCLUDE), or 42704
-when no matching constraint or unique index exists on TBL."
+  "Resolve PG ON CONFLICT ON CONSTRAINT CNAME against TBL's named and default
+constraints (matching PG's pg_constraint catalog; standalone CREATE UNIQUE INDEX
+names are NOT accepted and raise 42704).  Returns
+(:ARBITER :CONSTRAINTS CS-LIST :INDEXES NIL :NND-CONSTRAINTS NND-LIST :EXPLICIT-NND T),
+signals 42809 for constraints without an associated unique index (CHECK/FK;
+EXCLUDE constraints are outside the supported catalog), or 42704 when no
+matching constraint exists on TBL."
   (let ((entry (and db
                     (or (and (fboundp '%lookup-table-constraint)
                              (funcall '%lookup-table-constraint db tbl cname))
@@ -3670,20 +3672,15 @@ when no matching constraint or unique index exists on TBL."
           (unless idxs
             (error 'sql-runtime-error :code "42809"
                    :message "constraint in ON CONFLICT clause has no associated index"))
-          (return-from %pg-resolve-constraint-target
-            (list :arbiter :constraints (list idxs) :indexes nil)))))
-    (when db
-      (let ((matched-indexes nil))
-        (dolist (ix (table-indexes db tbl))
-          (let ((iname (asql-index-name ix)))
-            (when (and (stringp iname)
-                       (or (string= iname cname)
-                           (string= (base-table-name iname) cname))
-                       (asql-index-unique ix))
-              (push ix matched-indexes))))
-        (when matched-indexes
-          (return-from %pg-resolve-constraint-target
-            (list :arbiter :constraints nil :indexes (nreverse matched-indexes))))))
+          (let ((is-nnd (and (eq kind :unique)
+                             (fboundp '%unique-nnd-p)
+                             (funcall '%unique-nnd-p db tbl payload))))
+            (return-from %pg-resolve-constraint-target
+              (list :arbiter
+                    :constraints (list idxs)
+                    :indexes nil
+                    :nnd-constraints (when is-nnd (list idxs))
+                    :explicit-nnd t))))))
     (error 'sql-runtime-error :code "42704"
            :message (format nil "constraint \"~A\" for table \"~A\" does not exist"
                             cname (base-table-name (asql-table-name tbl))))))
@@ -3691,9 +3688,11 @@ when no matching constraint or unique index exists on TBL."
 (defun resolve-upsert-target (tbl target &optional db action alias)
   "Conflict target specification of an ON CONFLICT clause:
   - :ANY when the target was omitted (refused with 42601 in PG DO UPDATE);
-  - in PostgreSQL dialect, (:ARBITER :CONSTRAINTS CS-LIST :INDEXES IX-LIST)
+  - in PostgreSQL dialect, (:ARBITER :CONSTRAINTS CS-LIST :INDEXES IX-LIST ...)
     holding the exact matched PK/UNIQUE constraints and cataloged unique indexes
-    (42P10 when none matches; 42704 / 42809 for (:CONSTRAINT name));
+    (42P10 when none matches; 42704 / 42809 for (:CONSTRAINT name), which also
+    carries :EXPLICIT-NND T and :NND-CONSTRAINTS to preserve exact constraint
+    NULLS NOT DISTINCT identity);
   - in SQLite dialect, the sorted column indexes of the matching PRIMARY KEY /
     UNIQUE constraint or non-expression non-partial UNIQUE index (42601 when none)."
   (if (eq target :any)
@@ -3998,8 +3997,16 @@ Unlike ROW-CONFLICT-ON-COLS, NULL values compare equal to NULL values."
             (return-from %pg-row-conflict-on-cols-nnd r)))))))
 
 (defun %find-upsert-conflict (tbl cand rows db params tcols)
-  "First existing row of ROWS colliding with CAND on conflict target TCOLS."
-  (let ((nnd-sets (%pg-unique-nnd-col-sets db tbl)))
+  "First existing row of ROWS colliding with CAND on conflict target TCOLS.
+When TCOLS is an :ARBITER carrying :EXPLICIT-NND T (from ON CONFLICT ON
+CONSTRAINT), honors that exact constraint's :NND-CONSTRAINTS instead of
+table-wide column-set NND lookup."
+  (let* ((explicit-nnd-p (and (consp tcols)
+                              (eq (car tcols) :arbiter)
+                              (getf (cdr tcols) :explicit-nnd)))
+         (nnd-sets (if explicit-nnd-p
+                       (getf (cdr tcols) :nnd-constraints)
+                       (%pg-unique-nnd-col-sets db tbl))))
     (flet ((check-cs (cs)
              (if (and nnd-sets (member (sort (copy-list cs) #'<) nnd-sets :test #'equal))
                  (%pg-row-conflict-on-cols-nnd tbl cand rows cs)
@@ -7599,9 +7606,18 @@ Never copies parent ASQL-INDEX objects onto LEAF-TBL."
                                       (dolist (ix new-ix)
                                         (unless (member ix lix :test #'eq)
                                           (push ix lix)))))
-                                  (list :arbiter
-                                        :constraints lcs
-                                        :indexes (nreverse lix))))
+                                  (if (getf (cdr tcols) :explicit-nnd)
+                                      (let ((lnnd (mapcar (lambda (cs)
+                                                            (sort (mapcar #'map-idx cs) #'<))
+                                                          (getf (cdr tcols) :nnd-constraints))))
+                                        (list :arbiter
+                                              :constraints lcs
+                                              :indexes (nreverse lix)
+                                              :nnd-constraints lnnd
+                                              :explicit-nnd t))
+                                      (list :arbiter
+                                            :constraints lcs
+                                            :indexes (nreverse lix)))))
                                (t (sort (mapcar #'map-idx tcols) #'<))))
                            (mapped-sets
                              (if same-order

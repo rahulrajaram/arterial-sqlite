@@ -81,7 +81,7 @@ class TestPgW57S275OnConflict(unittest.TestCase):
     def test_named_and_default_pk_and_unique_constraints(self) -> None:
         out = _run_test(
             """
-            ;; Explicit named PK + explicit named composite UNIQUE + explicit single UNIQUE
+            ;; Explicit named PK + explicit named composite UNIQUE
             (ex "CREATE TABLE t1 (id INT, a INT, b INT, v TEXT)")
             (ex "ALTER TABLE t1 ADD CONSTRAINT pk_t1 PRIMARY KEY (id)")
             (ex "ALTER TABLE t1 ADD CONSTRAINT uq_t1_ab UNIQUE (a, b)")
@@ -93,6 +93,12 @@ class TestPgW57S275OnConflict(unittest.TestCase):
             (let ((r (ins-con "INSERT INTO t1 VALUES (1, 10, 20, 'upd') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v" "pk_t1")))
               (assert-eq (result-tag r) "INSERT 0 1" "pk_t1 do update tag"))
             (assert-eq (rows "SELECT id, a, b, v FROM t1") '((1 10 20 "upd")) "after pk_t1 update")
+
+            ;; Fabricated default names are rejected after explicitly naming constraints
+            (assert-err (lambda () (ins-con "INSERT INTO t1 VALUES (1, 99, 99, 'x') ON CONFLICT DO NOTHING" "t1_pkey"))
+                        "42704" "fabricated t1_pkey rejected after explicit pk_t1")
+            (assert-err (lambda () (ins-con "INSERT INTO t1 VALUES (2, 10, 20, 'x') ON CONFLICT DO NOTHING" "t1_a_b_key"))
+                        "42704" "fabricated t1_a_b_key rejected after explicit uq_t1_ab")
 
             ;; Named composite UNIQUE: DO NOTHING and DO UPDATE
             (let ((r (ins-con "INSERT INTO t1 VALUES (2, 10, 20, 'skip2') ON CONFLICT DO NOTHING" "uq_t1_ab")))
@@ -111,20 +117,38 @@ class TestPgW57S275OnConflict(unittest.TestCase):
             (ins-con "INSERT INTO t2 VALUES (9, 99, 2, 3, 'ab') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v" "t2_a_b_key")
             (assert-eq (rows "SELECT v FROM t2 WHERE id = 1") '(("ab")) "default t2_a_b_key")
 
-            ;; Canonical constraint name match is exact (ALTER TABLE parser currently
-            ;; lowercases :qident to "mixedcase"; exact mismatch raises 42704)
+            ;; Exact case sensitivity at the catalog/resolver level (matching PG 17.12).
+            ;; Register directly because the parser/lexer currently lowercases :qident
+            ;; ("MixedCase" -> "mixedcase") on ALTER TABLE ADD CONSTRAINT.
             (ex "CREATE TABLE t3 (id INT, v TEXT)")
-            (ex "ALTER TABLE t3 ADD CONSTRAINT \\"MixedCase\\" UNIQUE (id)")
-            (ex "INSERT INTO t3 VALUES (1, 'a')")
-            (ins-con "INSERT INTO t3 VALUES (1, 'b') ON CONFLICT DO NOTHING" "mixedcase")
-            (assert-eq (rows "SELECT v FROM t3") '(("a")) "exact canonical mixedcase matched")
-            (assert-err (lambda () (ins-con "INSERT INTO t3 VALUES (1, 'c') ON CONFLICT DO NOTHING" "MixedCase"))
-                        "42704" "case mismatch rejected")
+            (let ((t3 (require-table db "t3")))
+              (push (list "id") (asql-table-uniques t3))
+              (%register-table-constraint db t3 "MixedCase" :unique (first (asql-table-uniques t3)))
+              (ex "INSERT INTO t3 VALUES (1, 'a')")
+              (ins-con "INSERT INTO t3 VALUES (1, 'b') ON CONFLICT DO NOTHING" "MixedCase")
+              (assert-eq (rows "SELECT v FROM t3") '(("a")) "exact MixedCase matched")
+              (assert-err (lambda () (ins-con "INSERT INTO t3 VALUES (1, 'c') ON CONFLICT DO NOTHING" "mixedcase"))
+                          "42704" "wrong-case mixedcase rejected against MixedCase"))
+
+            ;; Schema isolation: same base table name in two schemas
+            (ex "CREATE SCHEMA s1")
+            (ex "CREATE SCHEMA s2")
+            (ex "CREATE TABLE s1.dup (id INT, v TEXT)")
+            (ex "CREATE TABLE s2.dup (id INT, v TEXT)")
+            (ex "ALTER TABLE s1.dup ADD CONSTRAINT uq_s1_dup UNIQUE (id)")
+            (ex "ALTER TABLE s2.dup ADD CONSTRAINT uq_s2_dup UNIQUE (id)")
+            (ex "INSERT INTO s1.dup VALUES (1, 'one')")
+            (ex "INSERT INTO s2.dup VALUES (1, 'two')")
+            (ins-con "INSERT INTO s1.dup VALUES (1, 'one-u') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v" "uq_s1_dup")
+            (assert-eq (rows "SELECT v FROM s1.dup") '(("one-u")) "s1.dup updated via uq_s1_dup")
+            (assert-eq (rows "SELECT v FROM s2.dup") '(("two")) "s2.dup untouched")
+            (assert-err (lambda () (ins-con "INSERT INTO s2.dup VALUES (1, 'x') ON CONFLICT DO NOTHING" "uq_s1_dup"))
+                        "42704" "s1 constraint not visible on s2.dup")
             """
         )
         self.assertIn("OK", out)
 
-    def test_named_unique_indexes_and_returning(self) -> None:
+    def test_standalone_unique_indexes_rejected_for_on_constraint(self) -> None:
         out = _run_test(
             """
             (ex "CREATE TABLE tix (id INT PRIMARY KEY, k INT, s TEXT, v TEXT)")
@@ -133,20 +157,33 @@ class TestPgW57S275OnConflict(unittest.TestCase):
             (ex "CREATE UNIQUE INDEX ix_expr ON tix (lower(s))")
             (ex "INSERT INTO tix VALUES (1, 10, 'Foo', 'init')")
 
-            ;; Plain unique index
-            (let ((r (ins-con "INSERT INTO tix VALUES (2, 10, 'Bar', 'skip') ON CONFLICT DO NOTHING" "ix_plain")))
-              (assert-eq (result-tag r) "INSERT 0 0" "ix_plain do nothing"))
-            (let ((r (ins-con "INSERT INTO tix VALUES (2, 10, 'Bar', 'upd1') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v" "ix_plain")))
-              (assert-eq (result-rows r) '((1 "upd1")) "ix_plain do update returning"))
+            ;; PG 17.12: ON CONFLICT ON CONSTRAINT resolves only pg_constraint, never standalone indexes
+            (dolist (ixname '("ix_plain" "ix_partial" "ix_expr"))
+              (handler-case
+                  (progn
+                    (ins-con "INSERT INTO tix VALUES (2, 10, 'Foo', 'skip') ON CONFLICT DO NOTHING" ixname)
+                    (error "expected 42704 for standalone index ~A" ixname))
+                (sql-runtime-error (e)
+                  (assert-eq (asql-error-code e) "42704" ixname)
+                  (assert-true (search (format nil "constraint \\"~A\\" for table \\"tix\\" does not exist" ixname)
+                                       (asql-error-message e))
+                               (format nil "42704 message for ~A" ixname)))))
 
-            ;; Partial unique index: matches when predicate holds, inserts when predicate false
-            (let ((r (ins-con "INSERT INTO tix VALUES (3, 5, 'Foo', 'skip-p') ON CONFLICT DO NOTHING" "ix_partial")))
-              (assert-eq (result-tag r) "INSERT 0 0" "ix_partial conflict"))
-
-            ;; Expression unique index: lower('FOO') collides with lower('Foo')
-            (let ((r (ins-con "INSERT INTO tix VALUES (4, -1, 'FOO', 'expr-upd') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v" "ix_expr")))
-              (assert-eq (result-tag r) "INSERT 0 1" "ix_expr conflict update"))
-            (assert-eq (rows "SELECT id, v FROM tix WHERE id = 1") '((1 "expr-upd")) "ix_expr row updated")
+            ;; Positive control: standalone unique indexes still infer via :target-elems
+            (let ((st (p1 "INSERT INTO tix VALUES (2, 10, 'Bar', 'upd-k') ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v RETURNING id, v")))
+              (let ((r (exec-statement-1 db st nil)))
+                (assert-eq (result-rows r) '((1 "upd-k")) "column inference still matches ix_plain")))
+            (let ((st (p1 "INSERT INTO tix VALUES (3, -1, 'FOO', 'upd-expr') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v")))
+              (setf (asql.sql::stmt-insert-upsert-target st)
+                    (list :target-elems
+                          (list (list :expr (asql.sql::make-func-expr
+                                             :name "lower"
+                                             :args (list (asql.sql::make-col-expr :name "s")))
+                                      :collation nil
+                                      :opclass nil))
+                          :where nil))
+              (let ((r (exec-statement-1 db st nil)))
+                (assert-eq (result-rows r) '((1 "upd-expr")) ":target-elems still matches ix_expr")))
             """
         )
         self.assertIn("OK", out)
@@ -166,16 +203,45 @@ class TestPgW57S275OnConflict(unittest.TestCase):
               (assert-eq (result-rows r) '((1 :sql-null "upd")) "nnd on constraint do update returning"))
             (assert-eq (rows "SELECT id, n, v FROM tnnd") '((1 :sql-null "upd")) "nnd single row updated")
 
-            ;; DO UPDATE WHERE false skips the conflicting NULL row (does not insert duplicate)
-            (let ((r (ins-con "INSERT INTO tnnd VALUES (3, NULL, 'where-skip') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE tnnd.v = 'nope'" "uq_tnnd")))
-              (assert-eq (result-tag r) "INSERT 0 0" "nnd do update where false tag"))
+            ;; DO UPDATE WHERE false RETURNING yields 0 rows and leaves existing row unchanged
+            (let ((r (ins-con "INSERT INTO tnnd VALUES (3, NULL, 'where-skip') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE tnnd.v = 'nope' RETURNING id, n, v" "uq_tnnd")))
+              (assert-eq (result-tag r) "INSERT 0 0" "nnd do update where false tag")
+              (assert-eq (result-rows r) nil "nnd do update where false returning 0 rows"))
             (assert-eq (rows "SELECT id, n, v FROM tnnd") '((1 :sql-null "upd")) "nnd unchanged after where false")
 
-            ;; Self-conflict on NULL in one DO UPDATE statement raises 21000
+            ;; Self-conflict on NULL in one DO UPDATE statement raises 21000 and preserves original row
             (assert-err
              (lambda ()
                (ins-con "INSERT INTO tnnd VALUES (4, NULL, 'a'), (5, NULL, 'b') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v" "uq_tnnd"))
              "21000" "nnd self-conflict in DO UPDATE")
+            (assert-eq (rows "SELECT id, n, v FROM tnnd") '((1 :sql-null "upd")) "original row preserved after 21000")
+
+            ;; Two conflicting NULL candidates against an initially empty table raise 21000 and roll back
+            (ex "CREATE TABLE tnnd_empty (id INT, n INT, v TEXT)")
+            (ex "ALTER TABLE tnnd_empty ADD CONSTRAINT uq_tnnd_empty UNIQUE NULLS NOT DISTINCT (n)")
+            (assert-err
+             (lambda ()
+               (ins-con "INSERT INTO tnnd_empty VALUES (1, NULL, 'a'), (2, NULL, 'b') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v" "uq_tnnd_empty"))
+             "21000" "two conflicting NULL candidates on empty table")
+            (assert-eq (rows "SELECT id, n, v FROM tnnd_empty") nil "empty table stays empty after 21000")
+
+            ;; Composite UNIQUE NULLS NOT DISTINCT
+            (ex "CREATE TABLE tnnd_comp (a INT, b INT, v TEXT)")
+            (ex "ALTER TABLE tnnd_comp ADD CONSTRAINT uq_tnnd_comp UNIQUE NULLS NOT DISTINCT (a, b)")
+            (ex "INSERT INTO tnnd_comp VALUES (1, NULL, 'orig')")
+            ;; (1, NULL) conflicts with (1, NULL)
+            (let ((r (ins-con "INSERT INTO tnnd_comp VALUES (1, NULL, 'upd') ON CONFLICT (a) DO UPDATE SET v = EXCLUDED.v" "uq_tnnd_comp")))
+              (assert-eq (result-tag r) "INSERT 0 1" "composite NND (1, NULL) updates"))
+            ;; (2, NULL), (1, 5), (NULL, NULL) do NOT conflict with (1, NULL)
+            (ins-con "INSERT INTO tnnd_comp VALUES (2, NULL, 'two') ON CONFLICT (a) DO UPDATE SET v = EXCLUDED.v" "uq_tnnd_comp")
+            (ins-con "INSERT INTO tnnd_comp VALUES (1, 5, 'five') ON CONFLICT (a) DO UPDATE SET v = EXCLUDED.v" "uq_tnnd_comp")
+            (ins-con "INSERT INTO tnnd_comp VALUES (NULL, NULL, 'both-null') ON CONFLICT (a) DO UPDATE SET v = EXCLUDED.v" "uq_tnnd_comp")
+            (assert-eq (rows "SELECT a, b, v FROM tnnd_comp ORDER BY v")
+                       '((:sql-null :sql-null "both-null")
+                         (1 5 "five")
+                         (2 :sql-null "two")
+                         (1 :sql-null "upd"))
+                       "composite NND rows")
 
             ;; Column inference ON CONFLICT (n) DO UPDATE against CREATE TABLE UNIQUE NULLS NOT DISTINCT
             (ex "CREATE TABLE tnnd2 (n INT, v INT, UNIQUE NULLS NOT DISTINCT (n))")
@@ -184,11 +250,27 @@ class TestPgW57S275OnConflict(unittest.TestCase):
               (assert-eq (result-rows r) '((:sql-null 2)) "nnd column target do update"))
             (assert-eq (rows "SELECT n, v FROM tnnd2") '((:sql-null 2)) "nnd2 updated")
 
+            ;; Mixed constraints sharing columns: uq_plain (NULLS DISTINCT) + uq_nnd (NULLS NOT DISTINCT)
+            (ex "CREATE TABLE tmix (k INT, v INT)")
+            (ex "ALTER TABLE tmix ADD CONSTRAINT uq_plain UNIQUE (k)")
+            (ex "ALTER TABLE tmix ADD CONSTRAINT uq_nnd UNIQUE NULLS NOT DISTINCT (k)")
+            (ex "INSERT INTO tmix VALUES (NULL, 1)")
+            ;; Targeting uq_plain must NOT match NULL via uq_nnd; post-insert NND check raises 23505
+            (assert-err
+             (lambda ()
+               (ins-con "INSERT INTO tmix VALUES (NULL, 2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v" "uq_plain"))
+             "23505" "uq_plain must not absorb uq_nnd NULL conflict")
+            (assert-eq (rows "SELECT k, v FROM tmix") '((:sql-null 1)) "tmix unchanged after uq_plain 23505")
+            ;; Targeting uq_nnd DOES match NULL and updates the existing row
+            (let ((r (ins-con "INSERT INTO tmix VALUES (NULL, 2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v RETURNING k, v" "uq_nnd")))
+              (assert-eq (result-rows r) '((:sql-null 2)) "uq_nnd updates NULL conflict"))
+            (assert-eq (rows "SELECT k, v FROM tmix") '((:sql-null 2)) "tmix updated via uq_nnd")
+
             ;; Negative control: plain UNIQUE (NULLS DISTINCT) does NOT treat NULL as conflicting
             (ex "CREATE TABLE tplain (id INT, n INT, v TEXT)")
-            (ex "ALTER TABLE tplain ADD CONSTRAINT uq_plain UNIQUE (n)")
+            (ex "ALTER TABLE tplain ADD CONSTRAINT uq_plain_only UNIQUE (n)")
             (ex "INSERT INTO tplain VALUES (1, NULL, 'a')")
-            (ins-con "INSERT INTO tplain VALUES (2, NULL, 'b') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v" "uq_plain")
+            (ins-con "INSERT INTO tplain VALUES (2, NULL, 'b') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v" "uq_plain_only")
             (assert-eq (rows "SELECT id, n, v FROM tplain ORDER BY id") '((1 :sql-null "a") (2 :sql-null "b")) "plain unique keeps both NULL rows")
             """
         )
@@ -253,7 +335,7 @@ class TestPgW57S275OnConflict(unittest.TestCase):
             (assert-err (lambda () (ins-con "INSERT INTO neg VALUES (2, 6, 1) ON CONFLICT DO NOTHING" ""))
                         "42704" "empty constraint name")
 
-            ;; Non-null-safe target resolver with db = NIL -> 42704
+            ;; Null-safe target resolver with db = NIL -> 42704
             (let ((tbl (require-table db "neg")))
               (assert-err (lambda () (resolve-upsert-target tbl (list :constraint "neg_pkey") nil :nothing "neg"))
                           "42704" "nil db"))
