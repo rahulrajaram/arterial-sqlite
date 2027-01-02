@@ -81,10 +81,13 @@ class TestPgW55S268DdlCore(unittest.TestCase):
             """
             (ex "CREATE TABLE t1 (id INT, owner TEXT)")
             (ex "CREATE VIEW v1 AS SELECT id FROM t1")
+            (ex-ast (asql.sql:make-stmt-create-role :name "app_user"))
 
-            ;; Predicates
-            (let ((cp '(:create-policy "P_Sel" "public.t1" t :select ("public" "app_user") (:expr-using) (:expr-check)))
-                  (dp '(:drop-policy "p_sel" "t1" nil)))
+            ;; Predicates & deep-copy safety on nested expr trees/strings/vectors
+            (let* ((uexpr (list :eq (copy-seq "owner") (vector (copy-seq "alice"))))
+                   (cexpr (list :gt (copy-seq "id") 0))
+                   (cp (list :create-policy "P_Sel" "public.t1" t :select '("public" "app_user") uexpr cexpr))
+                   (dp '(:drop-policy "p_sel" "t1" nil)))
               (assert-true (stmt-schema-mutating-p cp) "create-policy schema mutating")
               (assert-true (tx-replayable-p cp) "create-policy tx replayable")
               (assert-eq (stmt-touches-temp-p db cp) nil "create-policy perm not temp")
@@ -94,9 +97,14 @@ class TestPgW55S268DdlCore(unittest.TestCase):
 
               ;; Happy create
               (let ((res (ex-ast cp)))
-                (assert-eq (exec-result-tag res) "CREATE POLICY" "create policy tag")))
+                (assert-eq (exec-result-tag res) "CREATE POLICY" "create policy tag"))
 
-            ;; Lookup & copy isolation
+              ;; Mutating input AST after CREATE POLICY must not corrupt catalog
+              (setf (char (second uexpr) 0) #\\Z
+                    (char (aref (third uexpr) 0) 0) #\\Z
+                    (char (second cexpr) 0) #\\Z))
+
+            ;; Lookup & deep copy isolation
             (let ((pols (pg-lookup-policies db "t1" "P_SEL")))
               (assert-eq (length pols) 1 "one policy found case-insensitive")
               (let ((p (first pols)))
@@ -105,13 +113,20 @@ class TestPgW55S268DdlCore(unittest.TestCase):
                 (assert-eq (pg-policy-def-permissive-p p) t "permissive t")
                 (assert-eq (pg-policy-def-cmd p) :select "cmd :select")
                 (assert-eq (pg-policy-def-roles p) '("PUBLIC" "app_user") "roles normalized")
-                (assert-eq (pg-policy-def-using-expr p) '(:expr-using) "using expr kept")
-                (assert-eq (pg-policy-def-with-check-expr p) '(:expr-check) "check expr kept")
+                (assert-eq (pg-policy-def-using-expr p) '(:eq "owner" #("alice")) "using expr intact after input mutation")
+                (assert-eq (pg-policy-def-with-check-expr p) '(:gt "id" 0) "check expr intact after input mutation")
                 (setf (pg-policy-def-permissive-p p) nil)
-                (setf (char (first (pg-policy-def-roles p)) 0) #\\X)))
+                (setf (char (pg-policy-def-name p) 0) #\\X)
+                (setf (char (first (pg-policy-def-roles p)) 0) #\\X)
+                (setf (char (second (pg-policy-def-using-expr p)) 0) #\\X)
+                (setf (char (aref (third (pg-policy-def-using-expr p)) 0) 0) #\\X)
+                (setf (char (second (pg-policy-def-with-check-expr p)) 0) #\\X)))
             (let ((p2 (first (pg-lookup-policies db "t1" "p_sel"))))
               (assert-eq (pg-policy-def-permissive-p p2) t "struct copy isolated")
-              (assert-eq (first (pg-policy-def-roles p2)) "PUBLIC" "roles copy isolated"))
+              (assert-eq (pg-policy-def-name p2) "p_sel" "name string copy isolated")
+              (assert-eq (first (pg-policy-def-roles p2)) "PUBLIC" "roles copy isolated")
+              (assert-eq (pg-policy-def-using-expr p2) '(:eq "owner" #("alice")) "using-expr deep copy isolated")
+              (assert-eq (pg-policy-def-with-check-expr p2) '(:gt "id" 0) "with-check-expr deep copy isolated"))
 
             ;; Defaults (restrictive, nil cmd -> :all, nil roles -> PUBLIC)
             (ex-ast '(:create-policy "p_rest" "t1" nil nil nil nil nil))
@@ -119,6 +134,14 @@ class TestPgW55S268DdlCore(unittest.TestCase):
               (assert-eq (pg-policy-def-permissive-p p) nil "restrictive policy")
               (assert-eq (pg-policy-def-cmd p) :all "default cmd :all")
               (assert-eq (pg-policy-def-roles p) '("PUBLIC") "default role PUBLIC"))
+
+            ;; Pseudo-roles resolve cleanly; missing role -> 42704
+            (ex-ast '(:create-policy "p_cur" "t1" t :update ("current_user" "session_user") nil nil))
+            (assert-eq (pg-policy-def-roles (first (pg-lookup-policies db "t1" "p_cur")))
+                       '("postgres" "postgres") "pseudo-roles resolved")
+            (assert-err
+             (lambda () (ex-ast '(:create-policy "p_norole" "t1" t :all ("ghost_role") nil nil)))
+             "42704" "create policy missing role")
 
             ;; Duplicate policy -> 42710
             (assert-err
@@ -155,30 +178,65 @@ class TestPgW55S268DdlCore(unittest.TestCase):
             (assert-err (lambda () (ex-ast '(:create-policy "p_bad" "t1" t :all ("") nil nil))) "42601" "empty role name")
             (assert-err (lambda () (ex-ast '(:drop-policy "p1"))) "42601" "short drop policy")
 
-            ;; Drop one policy leaves the other
+            ;; Comment on policy is cleaned up on DROP POLICY and moved on RENAME TABLE
+            (ex-ast '(:comment-on :policy "P_SEL ON public.t1" "sel policy note"))
+            (ex-ast '(:comment-on :policy "p_rest ON t1" "rest policy note"))
+            (assert-eq (pg-lookup-comment db :policy "p_sel ON t1") "sel policy note" "policy comment stored")
             (assert-eq (exec-result-tag (ex-ast '(:drop-policy "P_SEL" "t1" nil)))
                        "DROP POLICY" "drop policy tag")
             (assert-eq (pg-lookup-policies db "t1" "p_sel") nil "p_sel dropped")
-            (assert-eq (length (pg-lookup-policies db "t1")) 1 "p_rest remains")
+            (assert-eq (pg-lookup-comment db :policy "p_sel ON t1") nil "p_sel comment removed on DROP POLICY")
+            (assert-eq (length (pg-lookup-policies db "t1")) 2 "p_rest and p_cur remain")
 
-            ;; Rename table moves policies and updates policy-def-table
+            ;; Rename table moves policies, updates policy-def-table, and moves :policy comments
             (ex "ALTER TABLE t1 RENAME TO t2")
             (assert-eq (pg-lookup-policies db "t1") nil "old table policies cleared on rename")
-            (let ((moved (pg-lookup-policies db "t2")))
+            (let ((moved (pg-lookup-policies db "t2" "p_rest")))
               (assert-eq (length moved) 1 "policy moved to t2")
               (assert-eq (pg-policy-def-table (first moved)) "t2" "policy table updated"))
+            (assert-eq (pg-lookup-comment db :policy "p_rest ON t1") nil "old policy comment cleared on rename")
+            (assert-eq (pg-lookup-comment db :policy "p_rest ON t2") "rest policy note" "policy comment moved on rename")
             """
         )
         self.assertIn("OK", out)
 
-    def test_comment_on_happy_null_errors_and_rename(self) -> None:
+    def test_role_policy_dependency_and_role_comment_cleanup(self) -> None:
         out = _run_test(
             """
-            (ex "CREATE TABLE t1 (id INT, note TEXT)")
+            (ex "CREATE TABLE t1 (id INT)")
+            (ex-ast (asql.sql:make-stmt-create-role :name "r_dep"))
+            (ex-ast (asql.sql:make-stmt-create-role :name "r_free"))
+            (ex-ast '(:create-policy "p_dep" "t1" t :select ("r_dep") nil nil))
+            (ex-ast '(:comment-on :role "r_dep" "dependent role"))
+            (ex-ast '(:comment-on :role "r_free" "free role"))
+
+            ;; DROP ROLE fails with 2BP01 if referenced by an active policy (atomic!)
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-drop-role :names '("r_free" "r_dep"))))
+             "2BP01" "drop role referenced by policy")
+            (assert-true (pg-role-exists-p db "r_free") "r_free survives atomic DROP ROLE failure")
+            (assert-true (pg-role-exists-p db "r_dep") "r_dep survives DROP ROLE failure")
+            (assert-eq (pg-lookup-comment db :role "r_dep") "dependent role" "r_dep comment survives")
+
+            ;; After dropping the policy, DROP ROLE succeeds and prunes :role comment
+            (ex-ast '(:drop-policy "p_dep" "t1" nil))
+            (ex-ast (asql.sql:make-stmt-drop-role :names '("r_dep")))
+            (assert-eq (pg-role-exists-p db "r_dep") nil "r_dep dropped")
+            (assert-eq (pg-lookup-comment db :role "r_dep") nil "r_dep comment pruned on DROP ROLE")
+            (assert-eq (pg-lookup-comment db :role "r_free") "free role" "r_free comment untouched")
+            """
+        )
+        self.assertIn("OK", out)
+
+    def test_comment_on_validation_col_lifecycle_and_rename(self) -> None:
+        out = _run_test(
+            """
+            (ex "CREATE TABLE t1 (id INT, note TEXT, extra INT)")
             (ex "CREATE TABLE t10 (id INT)")
             (ex "CREATE VIEW v1 AS SELECT id FROM t1")
             (ex "CREATE SEQUENCE s1")
             (ex "CREATE SCHEMA app")
+            (ex-ast (asql.sql:make-stmt-create-role :name "AdminRole"))
 
             ;; Predicates
             (let ((cm '(:comment-on :table "t1" "orders table")))
@@ -186,22 +244,48 @@ class TestPgW55S268DdlCore(unittest.TestCase):
               (assert-true (tx-replayable-p cm) "comment-on tx replayable")
               (assert-eq (stmt-touches-temp-p db cm) nil "comment-on perm not temp"))
 
-            ;; Table, column, view, schema, sequence, cast, role, materialized view
+            ;; Strict validation errors (Astra finding 4)
+            (assert-err (lambda () (ex-ast '(:comment-on :table "no_such_tbl" "x")))
+                        "42P01" "comment on missing table")
+            (assert-err (lambda () (ex-ast '(:comment-on :table "v1" "x")))
+                        "42809" "comment on table rejects view")
+            (assert-err (lambda () (ex-ast '(:comment-on :view "no_such_view" "x")))
+                        "42P01" "comment on missing view")
+            (assert-err (lambda () (ex-ast '(:comment-on :view "t1" "x")))
+                        "42809" "comment on view rejects table")
+            (assert-err (lambda () (ex-ast '(:comment-on :column "no_such_tbl.a" "x")))
+                        "42P01" "comment on column missing table")
+            (assert-err (lambda () (ex-ast '(:comment-on :column "t1.no_such_col" "x")))
+                        "42703" "comment on missing table column")
+            (assert-err (lambda () (ex-ast '(:comment-on :column "v1.no_such_col" "x")))
+                        "42703" "comment on missing view column")
+            (assert-err (lambda () (ex-ast '(:comment-on :sequence "no_such_seq" "x")))
+                        "42P01" "comment on missing sequence")
+            (assert-err (lambda () (ex-ast '(:comment-on :schema "no_such_sc" "x")))
+                        "42P01" "comment on missing schema")
+            (assert-err (lambda () (ex-ast '(:comment-on :role "no_such_role" "x")))
+                        "42704" "comment on missing role")
+            (assert-err (lambda () (ex-ast '(:comment-on :table "no_such_tbl" nil)))
+                        "42P01" "comment IS NULL on missing table")
+
+            ;; Happy path across object kinds
             (assert-eq (exec-result-tag (ex-ast '(:comment-on :table "public.t1" "table note")))
                        "COMMENT" "comment table tag")
             (assert-eq (pg-lookup-comment db :table "t1") "table note" "table comment")
             (ex-ast '(:comment-on :column "public.t1.NOTE" "note col"))
+            (ex-ast '(:comment-on :column "t1.extra" "extra col"))
             (assert-eq (pg-lookup-comment db :column "t1.note") "note col" "col comment canonicalized")
             (ex-ast '(:comment-on :column "t10.id" "other col"))
-            (ex-ast '(:comment-on :table "v1" "view via table"))
-            (assert-eq (pg-lookup-comment db :view "v1") "view via table" "view comment via :view")
-            (assert-eq (pg-lookup-comment db :table "v1") "view via table" "view comment via :table")
+            (ex-ast '(:comment-on :view "v1" "view note"))
+            (assert-eq (pg-lookup-comment db :view "v1") "view note" "view comment")
+            (ex-ast '(:comment-on :column "v1.id" "view col note"))
+            (assert-eq (pg-lookup-comment db :column "v1.id") "view col note" "view col comment")
             (ex-ast '(:comment-on :schema "APP" "app schema"))
             (assert-eq (pg-lookup-comment db :schema "app") "app schema" "schema comment")
             (ex-ast '(:comment-on :sequence "public.s1" "seq note"))
             (assert-eq (pg-lookup-comment db :sequence "s1") "seq note" "seq comment")
             (ex-ast '(:comment-on :cast "(integer AS text)" "cast note"))
-            (assert-eq (pg-lookup-comment db :cast "(INTEGER as TEXT)") "cast note" "cast comment")
+            (assert-eq (pg-lookup-comment db :cast "(int4 as TEXT)") "cast note" "cast comment alias normalized")
             (ex-ast '(:comment-on :role "AdminRole" "role note"))
             (assert-eq (pg-lookup-comment db :role "AdminRole") "role note" "role comment case-sensitive")
             (assert-eq (pg-lookup-comment db :role "adminrole") nil "role comment case mismatch")
@@ -219,16 +303,24 @@ class TestPgW55S268DdlCore(unittest.TestCase):
             (assert-eq (exec-result-tag (ex-ast '(:comment-on :table "t1" nil)))
                        "COMMENT" "delete comment tag")
             (assert-eq (pg-lookup-comment db :table "t1") nil "comment deleted by nil")
-            (assert-eq (exec-result-tag (ex-ast '(:comment-on :table "missing_comment_tbl" nil)))
-                       "COMMENT" "delete absent comment is no-op")
+            (assert-eq (exec-result-tag (ex-ast '(:comment-on :table "t10" nil)))
+                       "COMMENT" "delete absent comment on existing table is no-op")
 
-            ;; Rename moves table & column comments, leaves t10.id untouched
+            ;; RENAME COLUMN moves :column comment; DROP COLUMN removes it (Astra finding 1)
+            (ex "ALTER TABLE t1 RENAME COLUMN note TO memo")
+            (assert-eq (pg-lookup-comment db :column "t1.note") nil "old col comment gone on rename col")
+            (assert-eq (pg-lookup-comment db :column "t1.memo") "note col" "col comment moved on rename col")
+            (ex "ALTER TABLE t1 DROP COLUMN extra")
+            (assert-eq (pg-lookup-comment db :column "t1.extra") nil "dropped col comment removed")
+            (assert-eq (pg-lookup-comment db :column "t1.memo") "note col" "surviving col comment untouched")
+
+            ;; RENAME TABLE moves table & column comments, leaves t10.id untouched
             (ex-ast '(:comment-on :table "t1" "renamed table note"))
             (ex "ALTER TABLE t1 RENAME TO t2")
             (assert-eq (pg-lookup-comment db :table "t1") nil "old table comment cleared")
             (assert-eq (pg-lookup-comment db :table "t2") "renamed table note" "table comment moved")
-            (assert-eq (pg-lookup-comment db :column "t1.note") nil "old col comment cleared")
-            (assert-eq (pg-lookup-comment db :column "t2.note") "note col" "col comment moved")
+            (assert-eq (pg-lookup-comment db :column "t1.memo") nil "old col comment cleared")
+            (assert-eq (pg-lookup-comment db :column "t2.memo") "note col" "col comment moved")
             (assert-eq (pg-lookup-comment db :column "t10.id") "other col" "t10 col untouched")
 
             ;; Malformed forms -> 42601
@@ -241,7 +333,38 @@ class TestPgW55S268DdlCore(unittest.TestCase):
         )
         self.assertIn("OK", out)
 
-    def test_drop_cast_happy_alias_and_errors(self) -> None:
+    def test_alter_table_actions_atomicity_for_policies_and_comments(self) -> None:
+        out = _run_test(
+            """
+            (ex "CREATE TABLE t1 (id INT, note TEXT)")
+            (ex-ast '(:create-policy "p_orig" "t1" t :select nil nil nil))
+            (ex-ast '(:comment-on :table "t1" "orig table"))
+            (ex-ast '(:comment-on :column "t1.note" "orig note"))
+
+            ;; Multi-action ALTER TABLE that mutates policies & comments then fails must roll back all
+            (assert-err
+             (lambda ()
+               (exec-statement-1
+                db
+                (list :alter-multi
+                      '(:create-policy "p_new" "t1" t :insert nil nil nil)
+                      '(:drop-policy "p_orig" "t1" nil)
+                      '(:comment-on :table "t1" "mutated table")
+                      (p1 "ALTER TABLE t1 RENAME COLUMN note TO memo")
+                      '(:comment-on :column "t1.no_such_col" "boom"))
+                nil))
+             "42703" "alter-multi failure propagates")
+
+            (assert-eq (length (pg-lookup-policies db "t1" "p_orig")) 1 "p_orig restored on alter-multi fail")
+            (assert-eq (pg-lookup-policies db "t1" "p_new") nil "p_new rolled back on alter-multi fail")
+            (assert-eq (pg-lookup-comment db :table "t1") "orig table" "table comment restored on alter-multi fail")
+            (assert-eq (pg-lookup-comment db :column "t1.note") "orig note" "col comment restored on alter-multi fail")
+            (assert-eq (pg-lookup-comment db :column "t1.memo") nil "renamed col comment rolled back on alter-multi fail")
+            """
+        )
+        self.assertIn("OK", out)
+
+    def test_drop_cast_happy_alias_comment_cleanup_and_errors(self) -> None:
         out = _run_test(
             """
             (let ((dc '(:drop-cast "int4" "character varying" nil nil)))
@@ -255,16 +378,20 @@ class TestPgW55S268DdlCore(unittest.TestCase):
             (assert-eq (exec-result-tag (ex-ast '(:drop-cast "integer" "varchar" t nil)))
                        "DROP CAST" "drop missing cast if exists")
 
-            ;; Create cast then drop via normalized type aliases
+            ;; Create cast, add comment, then drop via normalized type aliases (Astra finding 5)
             (ex-ast (asql.sql:make-stmt-create-cast
                      :src-type "integer"
                      :dst-type "varchar"
                      :inout-p t
                      :context :explicit))
+            (ex-ast '(:comment-on :cast "(integer AS varchar)" "int to varchar cast"))
+            (assert-eq (pg-lookup-comment db :cast "(int4 AS character varying)")
+                       "int to varchar cast" "cast comment matches via alias")
             (assert-true (pg-lookup-cast db "int4" "character varying") "cast present before drop")
             (assert-eq (exec-result-tag (ex-ast '(:drop-cast "int4" "character varying" nil t)))
                        "DROP CAST" "drop cast tag")
             (assert-eq (pg-lookup-cast db "integer" "varchar") nil "cast removed")
+            (assert-eq (pg-lookup-comment db :cast "(integer AS varchar)") nil "cast comment removed on DROP CAST")
 
             ;; Second drop without IF EXISTS -> 42704
             (assert-err
@@ -295,13 +422,17 @@ class TestPgW55S268DdlCore(unittest.TestCase):
                          "shadowed temp comment table touches temp")
             (assert-true (stmt-touches-temp-p db '(:comment-on :column "t1.a" "temp col"))
                          "shadowed temp comment col touches temp")
+            (assert-true (stmt-touches-temp-p db '(:comment-on :policy "p_tmp ON t1" "temp pol"))
+                         "shadowed temp comment policy touches temp")
 
             (ex-ast '(:create-policy "p_tmp" "t1" t :select nil nil nil))
             (ex-ast '(:create-policy "p_perm" "public.t1" t :insert nil nil nil))
             (ex-ast '(:comment-on :table "t1" "temp tbl note"))
             (ex-ast '(:comment-on :column "t1.a" "temp col note"))
+            (ex-ast '(:comment-on :policy "p_tmp ON t1" "temp pol note"))
             (ex-ast '(:comment-on :table "public.t1" "perm tbl note"))
             (ex-ast '(:comment-on :column "public.t1.a" "perm col note"))
+            (ex-ast '(:comment-on :policy "p_perm ON public.t1" "perm pol note"))
             (ex-ast '(:comment-on :table "t10" "t10 note"))
             (ex-ast '(:comment-on :column "t10.id" "t10 col note"))
             (ex-ast '(:comment-on :view "v1" "v1 note"))
@@ -313,8 +444,10 @@ class TestPgW55S268DdlCore(unittest.TestCase):
             (assert-eq (pg-lookup-policies db "pg_temp.t1") nil "temp t1 policies gone")
             (assert-eq (pg-lookup-comment db :table "pg_temp.t1") nil "temp t1 comment gone")
             (assert-eq (pg-lookup-comment db :column "pg_temp.t1.a") nil "temp t1 col comment gone")
+            (assert-eq (pg-lookup-comment db :policy "p_tmp ON pg_temp.t1") nil "temp t1 pol comment gone")
             (assert-eq (pg-lookup-comment db :table "t1") "perm tbl note" "perm t1 comment intact after temp drop")
             (assert-eq (pg-lookup-comment db :column "t1.a") "perm col note" "perm t1 col comment intact after temp drop")
+            (assert-eq (pg-lookup-comment db :policy "p_perm ON t1") "perm pol note" "perm t1 pol comment intact")
             (assert-eq (length (pg-lookup-policies db "t1")) 1 "perm t1 policy intact via unqualified t1")
             (assert-eq (length (pg-lookup-policies db "public.t1")) 1 "perm t1 policy intact")
 
@@ -323,6 +456,7 @@ class TestPgW55S268DdlCore(unittest.TestCase):
             (assert-eq (pg-lookup-policies db "t1") nil "perm t1 policies removed")
             (assert-eq (pg-lookup-comment db :table "t1") nil "perm t1 comment removed")
             (assert-eq (pg-lookup-comment db :column "t1.a") nil "perm t1 col comment removed")
+            (assert-eq (pg-lookup-comment db :policy "p_perm ON t1") nil "perm t1 pol comment removed")
             (assert-eq (pg-lookup-comment db :view "v1") nil "dep v1 comment removed")
             (assert-eq (pg-lookup-comment db :column "v1.id") nil "dep v1 col comment removed")
             (assert-eq (pg-lookup-comment db :table "t10") "t10 note" "t10 comment untouched")
@@ -339,6 +473,7 @@ class TestPgW55S268DdlCore(unittest.TestCase):
             (ex-ast '(:comment-on :schema "s_meta" "schema note"))
             (ex-ast '(:comment-on :table "s_meta.mt" "mt note"))
             (ex-ast '(:comment-on :column "s_meta.mt.x" "mt col note"))
+            (ex-ast '(:comment-on :policy "mp ON s_meta.mt" "mp note"))
             (ex-ast '(:comment-on :index "s_meta.mi" "mi note"))
             (ex-ast '(:comment-on :type "s_meta.mty" "mty note"))
             (assert-err (lambda () (ex "DROP SCHEMA s_meta RESTRICT")) "2BP01" "drop schema restrict")
@@ -351,6 +486,7 @@ class TestPgW55S268DdlCore(unittest.TestCase):
             (assert-eq (pg-lookup-comment db :schema "s_meta") nil "s_meta comment cleaned")
             (assert-eq (pg-lookup-comment db :table "s_meta.mt") nil "s_meta.mt comment cleaned")
             (assert-eq (pg-lookup-comment db :column "s_meta.mt.x") nil "s_meta.mt.x comment cleaned")
+            (assert-eq (pg-lookup-comment db :policy "mp ON s_meta.mt") nil "mp comment cleaned")
             (assert-eq (pg-lookup-comment db :index "s_meta.mi") nil "s_meta.mi comment cleaned")
             (assert-eq (pg-lookup-comment db :type "s_meta.mty") nil "s_meta.mty comment cleaned")
             """
@@ -361,6 +497,7 @@ class TestPgW55S268DdlCore(unittest.TestCase):
         out = _run_test(
             """
             (ex "CREATE TABLE t1 (id INT)")
+            (ex-ast (asql.sql:make-stmt-create-role :name "r1"))
             (ex-ast '(:create-policy "p_base" "t1" t :select nil nil nil))
             (ex-ast '(:comment-on :table "t1" "base comment"))
             (ex-ast (asql.sql:make-stmt-create-cast :src-type "int4" :dst-type "text" :inout-p t :context :explicit))
