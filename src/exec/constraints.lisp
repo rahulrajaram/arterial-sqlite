@@ -708,9 +708,31 @@ the implicit commit of an autocommit statement."
     (and (> (length base) 0)
          (not (null (member base *pg-strict-types* :test #'string=))))))
 
+(defun %pg-check-int-range (base val)
+  "Verify integer VAL fits in PostgreSQL integer column type BASE.
+Signals SQLSTATE 22003 on overflow; returns VAL otherwise."
+  (cond
+    ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=)
+     (when (or (< val -32768) (> val 32767))
+       (error 'sql-runtime-error :code "22003"
+              :message "smallint out of range"))
+     val)
+    ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=)
+     (when (or (< val -2147483648) (> val 2147483647))
+       (error 'sql-runtime-error :code "22003"
+              :message "integer out of range"))
+     val)
+    ((member base '("INT8" "BIGINT" "BIGSERIAL") :test #'string=)
+     (when (or (< val -9223372036854775808) (> val 9223372036854775807))
+       (error 'sql-runtime-error :code "22003"
+              :message "bigint out of range"))
+     val)
+    (t (sql-clamp-int64 val))))
+
 (defun pg-check-column-value (tname c v)
   "Enforce PostgreSQL strict column typing for column C of table TNAME on value V.
-Bypasses SQLite manifest affinity coercion and raises SQLSTATE 22P02 on incompatible values."
+Bypasses SQLite manifest affinity coercion and raises SQLSTATE 22P02 on incompatible values
+and SQLSTATE 22003 on out-of-range integer values."
   (when (sql-null-p v)
     (return-from pg-check-column-value v))
   (let ((base (%pg-base-type-name (colinfo-type c))))
@@ -720,15 +742,29 @@ Bypasses SQLite manifest affinity coercion and raises SQLSTATE 22P02 on incompat
       ((member base '("INT" "INTEGER" "INT2" "INT4" "INT8"
                       "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
                :test #'string=)
-       (cond ((integerp v) (sql-clamp-int64 v))
+       (cond ((integerp v) (%pg-check-int-range base v))
              ((floatp v)
-              (if (and (= v v) (<= (abs v) 9007199254740992d0)
-                       (= v (float (truncate v) 1.0d0)))
-                  (truncate v)
-                  (error 'sql-runtime-error :code "22P02"
-                         :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
-                                          base tname (colinfo-name c) v))))
-             ((stringp v) (pg-parse-integer v))
+              (cond ((and (= v v) (<= (abs v) 9007199254740992d0)
+                          (= v (float (truncate v) 1.0d0)))
+                     (%pg-check-int-range base (truncate v)))
+                    ((and (= v v)
+                          (or (< v -9223372036854775808d0)
+                              (>= v 9223372036854775808d0)))
+                     (error 'sql-runtime-error :code "22003"
+                            :message (cond ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=)
+                                            "smallint out of range")
+                                           ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=)
+                                            "integer out of range")
+                                           (t "bigint out of range"))))
+                    (t
+                     (error 'sql-runtime-error :code "22P02"
+                            :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
+                                             base tname (colinfo-name c) v)))))
+             ((stringp v)
+              (let ((pg-type (cond ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=) "smallint")
+                                   ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=) "integer")
+                                   (t "bigint"))))
+                (%pg-check-int-range base (pg-parse-integer v pg-type))))
              (t (error 'sql-runtime-error :code "22P02"
                        :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
                                         base tname (colinfo-name c) v)))))
