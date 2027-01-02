@@ -4273,3 +4273,182 @@ referenced by a constraint, generated column, index, trigger, or view."
     (db-mark-table-dirty db tname)
     (db-mark-schema-dirty db)
     (make-exec-result :command-p t :tag "ALTER TABLE")))
+
+(defun %pg-system-col-name-p (name)
+  "T when NAME is a PostgreSQL system column that cannot appear in a foreign key."
+  (and (stringp name)
+       (member (string-downcase name)
+               '("tableoid" "ctid" "xmin" "cmin" "xmax" "cmax")
+               :test #'string=)))
+
+(defun %pg-validate-create-table-fks (db new-tbl temp)
+  "Validate FOREIGN KEY definitions at CREATE TABLE time in PostgreSQL dialect.
+Checks parent relation existence (42P01), system columns (0A000), child and
+parent column existence (42703), omitted parent column list requires PRIMARY KEY
+(42704), matching column counts (42830), and parent PRIMARY KEY / UNIQUE
+constraint coverage (42830).  Handles self-referencing FKs against NEW-TBL
+before catalog registration.  Preserves SQLite dialect behavior untouched."
+  (when (postgres-dialect-p)
+    (let* ((cols (asql-table-columns new-tbl))
+           (child-cnames (table-col-names new-tbl))
+           (tname (asql-table-name new-tbl))
+           (entries nil))
+      (dotimes (i (length cols))
+        (let* ((c (aref cols i))
+               (cn (colinfo-name c)))
+          (dolist (fk (colinfo-fks c))
+            (when (fk-def-p fk)
+              (push (cons (list cn) fk) entries)))))
+      (dolist (tfk (asql-table-foreign-keys new-tbl))
+        (when (and (consp tfk) (fk-def-p (second tfk)))
+          (push (cons (first tfk) (second tfk)) entries)))
+      (dolist (pair (nreverse entries))
+        (let* ((child-cols (car pair))
+               (fk-def (cdr pair))
+               (ptname (asql.sql::fk-def-parent fk-def))
+               (pcols-req (asql.sql::fk-def-cols fk-def))
+               (dot (and (stringp ptname) (position #\. ptname)))
+               (schema (and dot (string-downcase (subseq ptname 0 dot))))
+               (base (if dot (subseq ptname (1+ dot)) ptname))
+               (is-temp-schema (and schema
+                                    (or (string= schema "temp")
+                                        (string= schema "pg_temp"))))
+               (is-self (if temp
+                            (and (or (null schema) is-temp-schema)
+                                 (string= base tname))
+                            (and (not is-temp-schema)
+                                 (string= (db-catalog-key db ptname) tname))))
+               (ptbl (cond
+                       (is-self new-tbl)
+                       (temp (find-table-for-query db ptname))
+                       (t (find-table db ptname)))))
+          (if (null ptbl)
+              ;; Preserve existing S67 test contract: a permanent child referencing
+              ;; a TEMP-only table defers to INSERT-time XX000 rather than failing
+              ;; at CREATE TABLE time.
+              (unless (and (not temp)
+                           (not dot)
+                           (gethash base (db-temp-tables db)))
+                (error 'sql-runtime-error :code "42P01"
+                       :message (format nil "relation \"~A\" does not exist" ptname)))
+              (progn
+                (dolist (cc child-cols)
+                  (when (%pg-system-col-name-p cc)
+                    (error 'sql-runtime-error :code "0A000"
+                           :message "system columns cannot be used in foreign keys"))
+                  (unless (member cc child-cnames :test #'string=)
+                    (error 'sql-runtime-error :code "42703"
+                           :message (format nil "column \"~A\" referenced in foreign key constraint does not exist"
+                                            cc))))
+                (let* ((pcnames (table-col-names ptbl))
+                       (pcols-eff
+                         (if pcols-req
+                             (progn
+                               (dolist (pc pcols-req)
+                                 (when (%pg-system-col-name-p pc)
+                                   (error 'sql-runtime-error :code "0A000"
+                                          :message "system columns cannot be used in foreign keys"))
+                                 (unless (member pc pcnames :test #'string=)
+                                   (error 'sql-runtime-error :code "42703"
+                                          :message (format nil "column \"~A\" referenced in foreign key constraint does not exist"
+                                                           pc))))
+                               pcols-req)
+                             (let ((pk (%fk-parent-pk-cols ptbl)))
+                               (unless pk
+                                 (error 'sql-runtime-error :code "42704"
+                                        :message (format nil "there is no primary key for referenced table \"~A\""
+                                                         ptname)))
+                               pk))))
+                  (unless (= (length child-cols) (length pcols-eff))
+                    (error 'sql-runtime-error :code "42830"
+                           :message "number of referencing and referenced columns for foreign key disagree"))
+                  (let ((positions (mapcar (lambda (cn) (position cn pcnames :test #'string=))
+                                           pcols-eff)))
+                    (unless (fk-parent-key-ok-p (if (eq ptbl new-tbl) nil db) ptbl positions)
+                      (error 'sql-runtime-error :code "42830"
+                             :message (format nil "there is no unique constraint matching given keys for referenced table \"~A\""
+                                              ptname))))))))))))
+
+(defun exec-create-table (db stmt)
+  (let* ((name (stmt-create-table-name stmt))
+         (temp (stmt-create-table-temp stmt))
+         (key (if temp name (db-catalog-key db name)))
+         (strict (asql.sql::stmt-create-table-strict stmt))
+         (without-rowid (asql.sql::stmt-create-table-without-rowid stmt))
+         (existing (if temp
+                       (or (gethash key (db-temp-tables db))
+                           (gethash key (db-temp-views db)))
+                       (or (gethash key (db-tables-for db name))
+                           (gethash key (db-main-views db))))))
+    (when existing
+      (if (stmt-create-table-if-not-exists stmt)
+          (return-from exec-create-table
+            (make-exec-result :command-p t :tag "CREATE TABLE"))
+          (error 'sql-runtime-error :code "42P07"
+                 :message (format nil "table ~A already exists" name))))
+    (let ((defs (stmt-create-table-columns stmt))
+          (infos nil)
+          (seen (make-hash-table :test 'equal)))
+      ;; WITHOUT ROWID requires an explicit PRIMARY KEY and forbids AUTOINCREMENT
+      (when (and without-rowid
+                 (not (some (lambda (cd) (col-def-primary-key cd)) defs)))
+        (error 'sql-runtime-error :code "42000"
+               :message (format nil "PRIMARY KEY missing on table ~A" name)))
+      (when (and without-rowid
+                 (some (lambda (cd) (asql.sql::col-def-autoincrement cd)) defs))
+        (error 'sql-runtime-error :code "42000"
+               :message "AUTOINCREMENT not allowed on WITHOUT ROWID tables"))
+      (dolist (cd defs)
+        (let ((cn (col-def-name cd)))
+          (when (nth-value 1 (gethash cn seen))
+            (error 'sql-runtime-error :code "42701"
+                   :message (format nil "duplicate column name: ~A" cn)))
+          (setf (gethash cn seen) t)
+          (when (asql.sql::col-def-type-given cd)
+            (%pg-validate-column-array-type db (col-def-type cd)))
+          ;; STRICT: every column must declare one of the six legal datatypes
+          ;; (in PG dialect mode, also accept PG declared type names).
+          (when strict
+            (let ((raw (if (asql.sql::col-def-type-given cd) (col-def-type cd) "")))
+              (unless (if (postgres-dialect-p)
+                          (pg-allowed-type-p raw)
+                          (member (string-upcase raw) *strict-types* :test #'string=))
+                (error 'sql-runtime-error :code "42000"
+                       :message (format nil "unknown datatype for ~A.~A: ~S"
+                                        name cn raw)))))
+          (push (make-colinfo :name cn
+                              :type (col-def-type cd)
+                              :not-null (col-def-not-null cd)
+                              :primary-key (col-def-primary-key cd)
+                              :pk-ordinal (or (asql.sql::col-def-pk-ordinal cd)
+                                              (if (col-def-primary-key cd) 1 0))
+                              :pk-desc (asql.sql::col-def-pk-desc cd)
+                              :autoincrement (asql.sql::col-def-autoincrement cd)
+                              :unique (col-def-unique cd)
+                              :default (col-def-default cd)
+                              :default-text (asql.sql::col-def-default-text cd)
+                              :not-null-declared (asql.sql::col-def-not-null-declared cd)
+                              :type-given (asql.sql::col-def-type-given cd)
+                              :collation (string-upcase
+                                          (or (asql.sql::col-def-collation cd) "BINARY"))
+                              :generated-expr (asql.sql::col-def-generated-expr cd)
+                              :generated-text (asql.sql::col-def-generated-text cd)
+                              :generated-stored-p (asql.sql::col-def-generated-stored-p cd)
+                              :checks (col-def-checks cd)
+                              :fks (col-def-references cd))
+                infos)))
+      (setq infos (nreverse infos))
+      (validate-generated-columns name infos)
+      (let ((new-tbl (make-asql-table :name key
+                                      :columns (coerce infos 'vector)
+                                      :rows nil
+                                      :uniques (stmt-create-table-uniques stmt)
+                                      :checks (stmt-create-table-checks stmt)
+                                      :foreign-keys (asql.sql::stmt-create-table-foreign-keys stmt)
+                                      :strict strict
+                                      :without-rowid without-rowid)))
+        (%pg-validate-create-table-fks db new-tbl temp)
+        (setf (gethash key (if temp (db-temp-tables db) (db-tables-for db name)))
+              new-tbl))
+      (unless temp (db-mark-schema-dirty db))
+      (make-exec-result :command-p t :tag "CREATE TABLE"))))
