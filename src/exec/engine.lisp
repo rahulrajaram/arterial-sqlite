@@ -2405,10 +2405,15 @@ receive their DEFAULT expression or NULL."
         (return-from validate-insert-values-arity t)
         (error 'sql-runtime-error :code "42601"
                :message (format nil "INSERT has 0 values for ~D columns" nidxs))))
-  (let ((allow-short-p (and (postgres-dialect-p)
-                            (null (stmt-insert-columns stmt)))))
-    (dolist (rexprs (stmt-insert-rows stmt))
+  (let* ((allow-short-p (and (postgres-dialect-p)
+                             (null (stmt-insert-columns stmt))))
+         (srows (stmt-insert-rows stmt))
+         (first-len (when srows (length (car srows)))))
+    (dolist (rexprs srows)
       (let ((nvals (length rexprs)))
+        (when (and allow-short-p (/= nvals first-len))
+          (error 'sql-runtime-error :code "42601"
+                 :message "VALUES lists must all be the same length"))
         (unless (if allow-short-p
                     (and (> nvals 0) (<= nvals nidxs))
                     (= nvals nidxs))
@@ -2591,10 +2596,14 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                                            (length rexprs) (length idxs))))
                  (%pg-normalize-insert-array-row tbl row idxs)
                  (return-from insert-candidate-rows (list row))))))
-         (let ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
+         (let ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params))
+               (first-len (length (car srows))))
            (dolist (rexprs srows)
              (let ((nvals (length rexprs))
                    (nidxs (length idxs)))
+               (when (and allow-short-p (/= nvals first-len))
+                 (error 'sql-runtime-error :code "42601"
+                        :message "VALUES lists must all be the same length"))
                (unless (if allow-short-p
                            (and (> nvals 0) (<= nvals nidxs))
                            (= nvals nidxs))

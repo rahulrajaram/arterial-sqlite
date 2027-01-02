@@ -134,8 +134,10 @@ class TestPgW38S173EngineInsertPad(unittest.TestCase):
       ;; Single-row short literal without DEFAULTs (fast path)
       (check-cand "plain_1" "INSERT INTO plain VALUES (1)" plain-tbl)
       (check-cand "plain_2" "INSERT INTO plain VALUES (1, 2)" plain-tbl)
-      ;; Multi-row short literals with DEFAULTs
-      (check-cand "dflt_multi" "INSERT INTO dflt VALUES (1, 'a'), (2)" dflt-tbl)
+      ;; Multi-row equal-width short literals with DEFAULTs
+      (check-cand "dflt_multi" "INSERT INTO dflt VALUES (1, 'a'), (2, 'b')" dflt-tbl)
+      ;; Multi-row mixed-width short literals MUST fail 42601
+      (check-cand "dflt_mixed" "INSERT INTO dflt VALUES (1), (2, 'b')" dflt-tbl)
       ;; Explicit column list with fewer values MUST fail 42601
       (check-cand "explicit_short" "INSERT INTO dflt (i, x, f) VALUES (1, 'bruce')" dflt-tbl)
       ;; More values than columns MUST fail 42601
@@ -150,7 +152,8 @@ class TestPgW38S173EngineInsertPad(unittest.TestCase):
         self.assertEqual(kv["dflt_1"], 'OK:((7 "def" 123.456d0))')
         self.assertEqual(kv["plain_1"], "OK:((1 :NULL :NULL :NULL))")
         self.assertEqual(kv["plain_2"], "OK:((1 2 :NULL :NULL))")
-        self.assertEqual(kv["dflt_multi"], 'OK:((1 "a" 123.456d0) (2 "def" 123.456d0))')
+        self.assertEqual(kv["dflt_multi"], 'OK:((1 "a" 123.456d0) (2 "b" 123.456d0))')
+        self.assertEqual(kv["dflt_mixed"], "ERR:42601")
         self.assertEqual(kv["explicit_short"], "ERR:42601")
         self.assertEqual(kv["too_many"], "ERR:42601")
         self.assertEqual(kv["plain_too_many"], "ERR:42601")
@@ -175,10 +178,11 @@ class TestPgW38S173EngineInsertPad(unittest.TestCase):
             "INSERT INTO fk_np VALUES (500, 501), (1500, 1501), (2500, 2502), (2501, 2503)",
             "SELECT a, b, c, d FROM fk_np ORDER BY a",
             "CREATE TABLE dflt (i int, x text DEFAULT 'def', f float DEFAULT 123.456)",
-            "INSERT INTO dflt VALUES (1, 'bruce'), (2)",
+            "INSERT INTO dflt VALUES (1, 'bruce'), (2, 'alice')",
             "SELECT i, x, f FROM dflt ORDER BY i",
             "INSERT INTO dflt (i, x, f) VALUES (3, 'c'), (4, 'd')",
             "INSERT INTO dflt VALUES (5, 'e', 1.0, 99), (6, 'f', 2.0, 99)",
+            "INSERT INTO dflt VALUES (1), (2, 'b')",
         ]
         kv = self._eval_queries(queries, dialect="pg")
         self.assertTrue(kv["q0"].startswith("OK:"))
@@ -187,9 +191,10 @@ class TestPgW38S173EngineInsertPad(unittest.TestCase):
         self.assertIn("2501 2503", kv["q2"])
         self.assertTrue(kv["q3"].startswith("OK:"))
         self.assertTrue(kv["q4"].startswith("OK:"))
-        self.assertEqual(kv["q5"], 'OK:((1 "bruce" 123.456d0) (2 "def" 123.456d0))')
+        self.assertEqual(kv["q5"], 'OK:((1 "bruce" 123.456d0) (2 "alice" 123.456d0))')
         self.assertEqual(kv["q6"], "ERR:42601")
         self.assertEqual(kv["q7"], "ERR:42601")
+        self.assertEqual(kv["q8"], "ERR:42601")
 
     def test_on_conflict_invalid_target_sqlstate_pg(self) -> None:
         queries = [
