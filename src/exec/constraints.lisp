@@ -151,7 +151,21 @@ permanent tables return NIL so a permanent child never binds to a shadowing
 TEMP parent."
   (cond
     ((asql-table-p child)
-     (table-temp-p db child))
+     (or (table-temp-p db child)
+         ;; Synthetic validation probe (e.g. ALTER TABLE ADD CONSTRAINT) or CoW clone
+         ;; is not EQ to any live catalog entry; resolve TEMP when a TEMP table of
+         ;; that name exists and CHILD is not a permanent table (or its row set).
+         (let* ((name (asql-table-name child))
+                (tt (and (stringp name) (gethash name (db-temp-tables db))))
+                (pt (and (stringp name) (find-table db name))))
+           (and tt
+                (not (eq child pt))
+                (not (and pt (asql-table-rows pt)
+                          (eq (asql-table-rows child) (asql-table-rows pt))))
+                (or (null pt)
+                    (and (asql-table-rows tt)
+                         (eq (asql-table-rows child) (asql-table-rows tt)))
+                    (equal (table-col-names child) (table-col-names tt)))))))
     ((stringp child)
      (let* ((dot (position #\. child))
             (ws '(#\Space #\Tab #\Newline #\Return))
@@ -273,10 +287,37 @@ mismatch message."
 
 (defun fk-resolve-parent-cols (db child-name spec)
   "Resolve SPEC's referenced parent key for a foreign key of CHILD-NAME.
-Returns (values PARENT-TABLE PARENT-COLUMN-NAME-LIST); signals a clean
-foreign key mismatch error when the parent table or key cannot be resolved."
+Returns (values PARENT-TABLE PARENT-COLUMN-NAME-LIST).  In PostgreSQL dialect,
+signals 42704 when omitted referenced columns have no parent PRIMARY KEY and
+42830 when referenced columns disagree in count or lack a matching PRIMARY KEY
+or UNIQUE constraint; preserves XX000 when the parent table cannot be found
+(including S67's permanent-to-TEMP contract) and in SQLite dialect."
   (let ((err (fk-parent-target-error db child-name spec)))
     (when err
+      (when (postgres-dialect-p)
+        (let ((ptbl (%fk-find-parent-table db child-name (second spec))))
+          (when ptbl
+            (let* ((cidxs (fk-spec-child-col-idxs spec))
+                   (pcols (fk-parent-col-names db spec child-name))
+                   (cnames (table-col-names ptbl))
+                   (positions (and pcols
+                                   (= (length pcols) (length cidxs))
+                                   (mapcar (lambda (cn) (position cn cnames :test #'string=))
+                                           pcols))))
+              (cond
+                ((and (null (third spec)) (null (%fk-parent-pk-cols ptbl)))
+                 (error 'sql-runtime-error :code "42704"
+                        :message (format nil "there is no primary key for referenced table \"~A\""
+                                         (asql-table-name ptbl))))
+                ((and pcols (not (= (length pcols) (length cidxs))))
+                 (error 'sql-runtime-error :code "42830"
+                        :message "number of referencing and referenced columns for foreign key disagrees"))
+                ((and positions
+                      (every #'identity positions)
+                      (not (fk-parent-key-ok-p db ptbl positions)))
+                 (error 'sql-runtime-error :code "42830"
+                        :message (format nil "there is no unique constraint matching given keys for referenced table \"~A\""
+                                         (asql-table-name ptbl)))))))))
       (error 'sql-runtime-error :code "XX000" :message err))
     (let* ((ptbl (%fk-find-parent-table db child-name (second spec)))
            (cnames (table-col-names ptbl))
@@ -602,6 +643,25 @@ to the caller's post-cascade validation pass."
                      (is-self-p (or (eq (%fk-find-parent-table db tbl (second spec)) tbl)
                                     (and (not (table-temp-p db tbl))
                                          (string= ptable tname)))))
+                (when (and (postgres-dialect-p)
+                           (fboundp '%pg-fk-types-compatible-p))
+                  (let* ((ptbl (%fk-find-parent-table db tbl (second spec)))
+                         (pcnames (and ptbl (table-col-names ptbl)))
+                         (pcol-vec (and ptbl (asql-table-columns ptbl))))
+                    (when ptbl
+                      (loop for cidx in cidxs
+                            for pn in pcols
+                            for pidx = (position pn pcnames :test #'string=)
+                            when (and pidx
+                                      (not (funcall '%pg-fk-types-compatible-p
+                                                    (aref cols cidx)
+                                                    (aref pcol-vec pidx))))
+                            do (let ((child-names (mapcar (lambda (ci)
+                                                            (colinfo-name (aref cols ci)))
+                                                          cidxs)))
+                                 (error 'sql-runtime-error :code "42804"
+                                        :message (format nil "foreign key constraint \"~A_~{~A~^_~}_fkey\" cannot be implemented"
+                                                         tname child-names)))))))
                 (unless (and skip-self-fk is-self-p)
                   (let* ((self-p (and self-mode is-self-p))
                          (match-full-p (and (eq (fk-spec-match-type spec) :full)
