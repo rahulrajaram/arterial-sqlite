@@ -780,6 +780,9 @@ out of the alias position).")
     ("bigint" . "BIGINT")
     ("varchar" . "VARCHAR")
     ("character varying" . "CHARACTER VARYING")
+    ("char" . "CHAR")
+    ("character" . "CHARACTER")
+    ("bpchar" . "BPCHAR")
     ("bytea" . "BYTEA")
     ("timestamptz" . "TIMESTAMPTZ")
     ("timestamp with time zone" . "TIMESTAMPTZ")
@@ -822,7 +825,10 @@ out of the alias position).")
   "True for PostgreSQL types whose `(p[,s])' typmod is preserved on normalized
 type names for CAST execution and pgwire scale inference."
   (and (postgres-dialect-p)
-       (member norm-base '("NUMERIC" "DECIMAL" "TIMETZ") :test #'string=)))
+       (member norm-base
+               '("NUMERIC" "DECIMAL" "TIMETZ"
+                 "CHAR" "CHARACTER" "BPCHAR" "VARCHAR" "CHARACTER VARYING")
+               :test #'string=)))
 
 (defun parse-type-name ()
   (unless (name-token-p (peek)) (syntax-err "expected a type name"))
@@ -1321,8 +1327,24 @@ Otherwise returns regex-string anchored as ^(...)$."
          (class-start nil)
          (class-negated nil)
          (parts (list (make-string-output-stream)))
+         (p0-lazy (when substring-p (make-string-output-stream)))
          (sep-count 0))
     (labels ((cur () (car parts))
+             (prefix-lazy-p () (and substring-p (= sep-count 0)))
+             (emit-ch (c)
+               (write-char c (cur))
+               (when (prefix-lazy-p) (write-char c p0-lazy)))
+             (emit-str (s)
+               (write-string s (cur))
+               (when (prefix-lazy-p) (write-string s p0-lazy)))
+             (emit-slice (start end)
+               (write-string pattern (cur) :start start :end end)
+               (when (prefix-lazy-p)
+                 (write-string pattern p0-lazy :start start :end end)))
+             (emit-lazy-q (next-i)
+               (when (and (prefix-lazy-p)
+                          (not (and (< next-i len) (char= (char pattern next-i) #\?))))
+                 (write-char #\? p0-lazy)))
              (braced-quant-end (start)
                (let ((j (1+ start))
                      (saw-digit nil)
@@ -1345,35 +1367,35 @@ Otherwise returns regex-string anchored as ^(...)$."
                ((and escape-char (char= ch escape-char) (< (1+ i) len))
                 (let ((nxt (char pattern (1+ i))))
                   (when (find nxt "]\\-^")
-                    (write-char #\\ (cur)))
-                  (write-char nxt (cur))
+                    (emit-ch #\\))
+                  (emit-ch nxt)
                   (incf i 2)))
                ((and (char= ch #\[) (< (1+ i) len) (char= (char pattern (1+ i)) #\:))
                 ;; Copy POSIX character class [:name:] verbatim
                 (let ((close (search ":]" pattern :start2 (+ i 2))))
                   (if close
                       (progn
-                        (write-string pattern (cur) :start i :end (+ close 2))
+                        (emit-slice i (+ close 2))
                         (setq i (+ close 2)))
                       (progn
-                        (write-char ch (cur))
+                        (emit-ch ch)
                         (incf i)))))
                ((and (char= ch #\^) (eql i class-start))
                 (setq class-negated t)
-                (write-char ch (cur))
+                (emit-ch ch)
                 (incf i))
                ((and (char= ch #\])
                      (not (eql i class-start))
                      (not (and class-negated (eql i (1+ class-start)))))
-                (write-char ch (cur))
+                (emit-ch ch)
                 (setq in-class nil)
                 (incf i))
                ((char= ch #\\)
                 ;; When backslash is not the escape char, it is literal inside [...]
-                (write-string "\\\\" (cur))
+                (emit-str "\\\\")
                 (incf i))
                (t
-                (write-char ch (cur))
+                (emit-ch ch)
                 (incf i))))
             ((and escape-char (char= ch escape-char))
              (when (>= (1+ i) len)
@@ -1390,37 +1412,45 @@ Otherwise returns regex-string anchored as ^(...)$."
                   (incf i 2))
                  (t
                   (%pg-similar-regex-escape-char nxt (cur))
+                  (when (prefix-lazy-p)
+                    (%pg-similar-regex-escape-char nxt p0-lazy))
                   (incf i 2)))))
             ((char= ch #\%)
-             (write-string ".*" (cur))
+             (emit-str ".*")
+             (emit-lazy-q (1+ i))
              (incf i))
             ((char= ch #\_)
-             (write-char #\. (cur))
+             (emit-ch #\.)
              (incf i))
             ((char= ch #\[)
              (setq in-class t
                    class-start (1+ i)
                    class-negated nil)
-             (write-char #\[ (cur))
+             (emit-ch #\[)
              (incf i))
-            ((find ch "()|*+?")
-             (write-char ch (cur))
+            ((find ch "*+?")
+             (emit-ch ch)
+             (emit-lazy-q (1+ i))
+             (incf i))
+            ((find ch "()|")
+             (emit-ch ch)
              (incf i))
             ((char= ch #\{)
              (let ((qend (braced-quant-end i)))
                (if qend
                    (progn
-                     (write-string pattern (cur) :start i :end qend)
+                     (emit-slice i qend)
+                     (emit-lazy-q qend)
                      (setq i qend))
                    (progn
-                     (write-string "\\{" (cur))
+                     (emit-str "\\{")
                      (incf i)))))
             ((find ch ".^$\\")
-             (write-char #\\ (cur))
-             (write-char ch (cur))
+             (emit-ch #\\)
+             (emit-ch ch)
              (incf i))
             (t
-             (write-char ch (cur))
+             (emit-ch ch)
              (incf i)))))
       (let ((strs (mapcar #'get-output-stream-string (nreverse parts))))
         (if substring-p
@@ -1428,9 +1458,9 @@ Otherwise returns regex-string anchored as ^(...)$."
               ((= sep-count 0)
                (values (concatenate 'string "^(?:" (first strs) ")$") 0))
               ((= sep-count 1)
-               (values (concatenate 'string "^(?:" (first strs) ")(" (second strs) ")$") 1))
+               (values (concatenate 'string "^(?:" (get-output-stream-string p0-lazy) ")(" (second strs) ")$") 1))
               (t
-               (values (concatenate 'string "^(?:" (first strs) ")(" (second strs) ")(?:" (third strs) ")$") 1)))
+               (values (concatenate 'string "^(?:" (get-output-stream-string p0-lazy) ")(" (second strs) ")(?:" (third strs) ")$") 1)))
             (concatenate 'string "^(" (first strs) ")$"))))))
 
 (defun parse-pg-jsonpath-op (left class prec)
@@ -2150,7 +2180,7 @@ The scalar two-argument form of MIN/MAX and every non-aggregate function
            (= n 2))
           (t nil))))
 
-(defun parse-filter-clause (name args star)
+(defun parse-filter-clause (name args star &optional within-group)
   "Parse the optional `FILTER (WHERE expr)' that may follow a call's closing
 parenthesis, returning the predicate expression or NIL.  FILTER is not a
 reserved word: it is only the clause introducer when the next token is `filter'
@@ -2160,7 +2190,7 @@ parsing FILTER as an alias."
                (eq (svref *tvals* *tpos*) *kw-filter*)
                (punct-at-p 1 *p-lparen*))
     (return-from parse-filter-clause nil))
-  (unless (filter-applicable-p name args star)
+  (unless (or within-group (filter-applicable-p name args star))
     (error 'sql-unsupported-error
            :message (format nil "FILTER clause is not valid on ~A()" name)))
   (advance-tok)                              ; filter
@@ -2821,29 +2851,32 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
            (syntax-err "ORDER BY inside function call is not valid on ~A()" name))
          (setq order-by (parse-order-list)))))
     (expect-punct ")")
-    (when (and (postgres-dialect-p)
-               (kw-at-p 0 "within")
-               (kw-at-p 1 "group"))
-      (advance-tok)
-      (advance-tok)
-      (expect-punct "(")
-      (expect-kw "order")
-      (expect-kw "by")
-      (parse-order-list)
-      (expect-punct ")")
-      (unsupported "WITHIN GROUP ordered-set aggregates are not supported"))
-    (when variadic-null-p
-      (let ((lc (string-downcase name)))
-        (return-from parse-func-call
-          (pg-make-cast-expr (make-lit-expr :value :null)
-                             (if (or (string= lc "jsonb_build_array")
-                                     (string= lc "jsonb_build_object"))
-                                 "jsonb"
-                                 "json")))))
-    (let* ((filter (parse-filter-clause name args star))
-           (over (parse-over-clause)))
-      (make-func-expr :name name :args args :distinct distinct :star star
-                      :filter filter :over over :order-by order-by))))
+    (let ((within-group nil))
+      (when (and (postgres-dialect-p)
+                 (kw-at-p 0 "within")
+                 (kw-at-p 1 "group"))
+        (advance-tok)
+        (advance-tok)
+        (expect-punct "(")
+        (expect-kw "order")
+        (expect-kw "by")
+        (when (or distinct order-by)
+          (syntax-err "WITHIN GROUP cannot be combined with DISTINCT or in-aggregate ORDER BY"))
+        (setq within-group (parse-order-list))
+        (expect-punct ")"))
+      (when variadic-null-p
+        (let ((lc (string-downcase name)))
+          (return-from parse-func-call
+            (pg-make-cast-expr (make-lit-expr :value :null)
+                               (if (or (string= lc "jsonb_build_array")
+                                       (string= lc "jsonb_build_object"))
+                                   "jsonb"
+                                   "json")))))
+      (let* ((filter (parse-filter-clause name args star within-group))
+             (over (parse-over-clause)))
+        (make-func-expr :name name :args args :distinct distinct :star star
+                        :filter filter :over over :order-by order-by
+                        :within-group within-group)))))
 
 (defun parse-case ()
   (expect-kw "case")
@@ -6050,12 +6083,25 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
        (make-stmt-drop-domain :names (nreverse names)
                               :if-exists ie
                               :cascade cascade)))
+    ((and (postgres-dialect-p) (accept-kw "schema"))
+     (let ((ie (parse-if-exists))
+           (names nil)
+           (cascade nil))
+       (loop
+         (push (parse-name "schema name") names)
+         (unless (accept-punct ",") (return)))
+       (cond
+         ((accept-kw "cascade") (setq cascade t))
+         ((accept-kw "restrict") (setq cascade nil)))
+       (make-stmt-drop-schema :names (nreverse names)
+                              :if-exists ie
+                              :cascade cascade)))
     ((and (postgres-dialect-p) (accept-kw "function"))
      (parse-drop-function))
     ((and (postgres-dialect-p)
           (eq (svref *tkinds* *tpos*) :ident)
           (member (svref *tvals* *tpos*)
-                  '("rule" "sequence" "role" "user" "schema"
+                  '("rule" "sequence" "role" "user"
                     "cast" "policy" "operator" "procedure" "aggregate"
                     "extension" "collation" "conversion" "publication"
                     "subscription" "server" "tablespace" "statistics"
