@@ -16,6 +16,8 @@
   "T while executing a SELECT that references implicit rowid/_rowid_/oid.")
 (defvar *implicit-rowid-orig-cols* nil
   "EQ hash table mapping augmented column-name vector -> original vector.")
+(defvar *implicit-tableoid-active* nil
+  "T while executing a PG SELECT that references tableoid on an INHERITS scan.")
 
 (defun pg-cast-outname (type-name &optional arg)
   "Map a PostgreSQL CAST target type name (and optional inner expression ARG)
@@ -2260,6 +2262,182 @@ recorded in ORIG-MAP, never synthetic rowid/_rowid_/oid columns."
                                      out))))))))
                   (incf gidx))))
             (push (cons e (select-item-outname it)) out))))))
+
+(defun %expr-uses-tableoid-p (expr)
+  "True when EXPR references PostgreSQL system column tableoid."
+  (cond
+    ((null expr) nil)
+    ((col-expr-p expr)
+     (string-equal (col-expr-name expr) "tableoid"))
+    ((subquery-expr-p expr)
+     (%stmt-uses-tableoid-p (subquery-expr-query expr)))
+    ((exists-expr-p expr)
+     (%stmt-uses-tableoid-p (exists-expr-query expr)))
+    ((and (in-expr-p expr) (in-expr-query expr))
+     (or (%expr-uses-tableoid-p (in-expr-arg expr))
+         (%stmt-uses-tableoid-p (in-expr-query expr))))
+    ((and (quantified-expr-p expr) (quantified-expr-query expr))
+     (or (%expr-uses-tableoid-p (quantified-expr-left expr))
+         (%stmt-uses-tableoid-p (quantified-expr-query expr))))
+    (t (some #'%expr-uses-tableoid-p (expr-subexprs expr)))))
+
+(defun %from-uses-tableoid-p (ref)
+  "True when any JOIN ON expression in FROM item REF references tableoid."
+  (cond
+    ((null ref) nil)
+    ((join-ref-p ref)
+     (or (%from-uses-tableoid-p (join-ref-left ref))
+         (%from-uses-tableoid-p (join-ref-right ref))
+         (and (join-ref-on ref) (%expr-uses-tableoid-p (join-ref-on ref)))))
+    (t nil)))
+
+(defun %stmt-uses-tableoid-p (stmt)
+  "True when query STMT references PostgreSQL system column tableoid."
+  (cond
+    ((null stmt) nil)
+    ((stmt-select-p stmt)
+     (or (some (lambda (it) (%expr-uses-tableoid-p (select-item-expr it)))
+               (stmt-select-columns stmt))
+         (%from-uses-tableoid-p (stmt-select-from stmt))
+         (and (stmt-select-where stmt)
+              (%expr-uses-tableoid-p (stmt-select-where stmt)))
+         (some #'%expr-uses-tableoid-p (stmt-select-group-by stmt))
+         (and (stmt-select-having stmt)
+              (%expr-uses-tableoid-p (stmt-select-having stmt)))
+         (some (lambda (oi) (%expr-uses-tableoid-p (order-item-expr oi)))
+               (stmt-select-order-by stmt))
+         (and (stmt-select-limit stmt)
+              (%expr-uses-tableoid-p (stmt-select-limit stmt)))
+         (and (stmt-select-offset stmt)
+              (%expr-uses-tableoid-p (stmt-select-offset stmt)))))
+    ((stmt-setop-p stmt)
+     (or (%stmt-uses-tableoid-p (stmt-setop-left stmt))
+         (%stmt-uses-tableoid-p (stmt-setop-right stmt))))
+    ((stmt-with-p stmt)
+     (or (some (lambda (c) (%stmt-uses-tableoid-p (cte-def-query c)))
+               (stmt-with-ctes stmt))
+         (%stmt-uses-tableoid-p (stmt-with-query stmt))))
+    (t nil)))
+
+(defun %select-inherits-catalog-nonempty-p (db)
+  "O(1) lock-free check for whether DB has any registered INHERITS edges."
+  (or (and (boundp '*db-inherits*)
+           (let ((ht (gethash db (symbol-value '*db-inherits*))))
+             (and ht (> (hash-table-count ht) 0))))
+      (and (boundp '*db-temp-inherits*)
+           (let ((ht (gethash db (symbol-value '*db-temp-inherits*))))
+             (and ht (> (hash-table-count ht) 0))))))
+
+(defun %select-table-ref-inherits-info (db ref)
+  "When REF is a non-ONLY PG base table with INHERITS descendants, return
+(values PARENT-TBL PARENT-LC DESCENDANTS). Otherwise return NIL."
+  (when (and (postgres-dialect-p)
+             (%select-inherits-catalog-nonempty-p db)
+             (fboundp 'collect-inherits-descendants)
+             (table-ref-p ref)
+             (not (and (fboundp 'asql.sql::table-ref-only-p)
+                       (funcall 'asql.sql::table-ref-only-p ref))))
+    (let* ((name (table-ref-name ref))
+           (schema (asql.sql::table-ref-schema ref))
+           (s (and schema (string-downcase schema))))
+      (unless (and (pg-real-schema-name-p schema) (cte-lookup name))
+        (multiple-value-bind (kind obj) (relation-resolve db schema name)
+          (when (eq kind :table)
+            (let* ((allow-temp (or (null s) (string= s "temp") (string= s "pg_temp")))
+                   (parent-temp-p (and allow-temp
+                                       (not (null (gethash name (db-temp-tables db))))))
+                   (rel-name (if (and s (not allow-temp)
+                                      (not (member s '("main" "public") :test #'string=)))
+                                 (concatenate 'string s "." name)
+                                 name))
+                   (descs (funcall 'collect-inherits-descendants db rel-name :temp parent-temp-p)))
+              (when descs
+                (values obj (string-downcase rel-name) descs)))))))))
+
+(defun %inherits-from-has-descendants-p (db ref)
+  "True when FROM subtree REF contains any non-ONLY base table with INHERITS descendants."
+  (when (and (postgres-dialect-p)
+             (%select-inherits-catalog-nonempty-p db)
+             (fboundp 'collect-inherits-descendants))
+    (cond
+      ((null ref) nil)
+      ((table-ref-p ref)
+       (not (null (%select-table-ref-inherits-info db ref))))
+      ((join-ref-p ref)
+       (or (%inherits-from-has-descendants-p db (join-ref-left ref))
+           (%inherits-from-has-descendants-p db (join-ref-right ref))))
+      (t nil))))
+
+(defun %select-maybe-union-inherits (ref rs db)
+  "When REF is a non-ONLY PG base table with INHERITS descendants, append all
+descendants' rows aligned to the parent's column names (and populate per-row
+tableoid when *IMPLICIT-TABLEOID-ACTIVE* is true)."
+  (multiple-value-bind (parent-tbl parent-lc descs)
+      (%select-table-ref-inherits-info db ref)
+    (if (null descs)
+        rs
+        (let* ((g (first (rsource-groups rs)))
+               (alias (car g))
+               (pcols (cdr g))
+               (orig-pcols (or (and *implicit-rowid-orig-cols*
+                                    (gethash pcols *implicit-rowid-orig-cols*))
+                               pcols))
+               (plen (length pcols))
+               (need-tableoid (and *implicit-tableoid-active*
+                                   *implicit-rowid-orig-cols*
+                                   (null (position "tableoid" pcols :test #'string-equal))))
+               (out-cols (if need-tableoid
+                             (let ((v (make-array (1+ plen))))
+                               (replace v pcols)
+                               (setf (aref v plen) "tableoid")
+                               (setf (gethash v *implicit-rowid-orig-cols*) orig-pcols)
+                               v)
+                             pcols))
+               (parent-oid (when need-tableoid (pg-class-oid "r" parent-lc)))
+               (acc nil))
+          ;; Parent rows first (preserving parent scan order).
+          (dolist (prow (rsource-rows rs))
+            (if need-tableoid
+                (let ((nv (make-array (1+ plen))))
+                  (replace nv prow)
+                  (setf (aref nv plen) parent-oid)
+                  (push nv acc))
+                (push prow acc)))
+          ;; Descendant rows aligned by parent column names.
+          (dolist (spec descs)
+            (let* ((dname-lc (string-downcase (car spec)))
+                   (dtemp-p (not (null (cdr spec))))
+                   (desc-tbl (if dtemp-p
+                                 (gethash dname-lc (db-temp-tables db))
+                                 (find-table db dname-lc))))
+              (when desc-tbl
+                (let* ((dcols (table-col-name-vec desc-tbl))
+                       (didx-vec (make-array plen))
+                       (same-layout t)
+                       (desc-oid (when need-tableoid (pg-class-oid "r" dname-lc))))
+                  (dotimes (i plen)
+                    (let ((di (position (aref pcols i) dcols :test #'string=)))
+                      (setf (aref didx-vec i) di)
+                      (unless (eql di i)
+                        (setq same-layout nil))))
+                  (let ((exact-reuse (and same-layout
+                                          (not need-tableoid)
+                                          (= (length dcols) plen))))
+                    (dolist (drow (asql-table-rows desc-tbl))
+                      (if exact-reuse
+                          (push drow acc)
+                          (let ((nv (make-array (if need-tableoid (1+ plen) plen))))
+                            (dotimes (i plen)
+                              (let ((di (aref didx-vec i)))
+                                (setf (aref nv i)
+                                      (if (and di (< di (length drow)))
+                                          (aref drow di)
+                                          +sql-null+))))
+                            (when need-tableoid
+                              (setf (aref nv plen) desc-oid))
+                            (push nv acc)))))))))
+          (make-rsource :groups (list (cons alias out-cols))
+                        :rows (nreverse acc))))))
 
 (defun %resolve-simple-proj-cols (items cnames alias)
   "Resolve plain column-ref SELECT items to (values CIS OUTNAMES), or (values NIL NIL)."
@@ -6857,6 +7035,43 @@ json(b)_to_record* calls."
                              (return))))))))))
         (values (list "string_to_table") (nreverse rows))))))
 
+(defun %tvf-eval-regexp-split-to-table (args ec)
+  "Execute regexp_split_to_table(str, pattern [, flags]) as a FROM TVF (PG 17)."
+  (let ((n (length args)))
+    (unless (or (= n 2) (= n 3))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function regexp_split_to_table with ~D arguments does not exist" n)))
+    (let ((eval-args (mapcar (lambda (a) (eval-expr a ec)) args)))
+      (when (some #'sql-null-p eval-args)
+        (return-from %tvf-eval-regexp-split-to-table
+          (values (list "regexp_split_to_table") nil)))
+      (let* ((text (sql-to-text (first eval-args)))
+             (pat (sql-to-text (second eval-args)))
+             (flags-str (if (= n 3) (sql-to-text (third eval-args)) ""))
+             (fl (%rx-parse-flags flags-str nil "regexp_split_to_table")))
+        (multiple-value-bind (ast ncaps) (%rx-compile pat fl)
+          (let ((slen (length text))
+                (search-pos 0)
+                (last-end 0)
+                (rows nil))
+            (loop while (<= search-pos slen) do
+              (multiple-value-bind (ms me caps) (%rx-find-next ast ncaps text search-pos fl)
+                (declare (ignore caps))
+                (unless ms (return))
+                (if (= ms me)
+                    (progn
+                      (when (= me slen) (return))
+                      (when (> ms last-end)
+                        (push (vector (subseq text last-end ms)) rows)
+                        (setq last-end me))
+                      (setq search-pos (1+ me)))
+                    (progn
+                      (push (vector (subseq text last-end ms)) rows)
+                      (setq last-end me
+                            search-pos me)))))
+            (push (vector (subseq text last-end slen)) rows)
+            (values (list "regexp_split_to_table") (nreverse rows))))))))
+
 (defun %tvf-apply-ordinality-and-aliases (ref base-cols rows)
   "Apply optional WITH ORDINALITY and AS alias(col1, ...) to TVF output."
   (let* ((ord-p (tvf-ref-ordinality ref))
@@ -6878,15 +7093,21 @@ json(b)_to_record* calls."
          (col-vec (coerce cols 'vector))
          (alias (or (tvf-ref-alias ref)
                     (string-downcase (tvf-ref-name ref)))))
-    (when col-aliases
-      (when (> (length col-aliases) (length col-vec))
-        (error 'sql-runtime-error :code "42P10"
-               :message (format nil "table \"~A\" has ~D columns available but ~D columns specified"
-                                alias (length col-vec) (length col-aliases))))
-      (let ((i 0))
-        (dolist (ca col-aliases)
-          (setf (aref col-vec i) ca)
-          (incf i))))
+    (cond
+      (col-aliases
+       (when (> (length col-aliases) (length col-vec))
+         (error 'sql-runtime-error :code "42P10"
+                :message (format nil "table \"~A\" has ~D columns available but ~D columns specified"
+                                 alias (length col-vec) (length col-aliases))))
+       (let ((i 0))
+         (dolist (ca col-aliases)
+           (setf (aref col-vec i) ca)
+           (incf i))))
+      ((and (postgres-dialect-p)
+            (tvf-ref-alias ref)
+            (string-equal (tvf-ref-name ref) "regexp_split_to_table")
+            (= (length base-cols) 1))
+       (setf (aref col-vec 0) (tvf-ref-alias ref))))
     (make-rsource :groups (list (cons alias col-vec))
                   :rows out-rows)))
 
@@ -6921,11 +7142,129 @@ after %tvf-resolve-record-specs has already validated the target type."
      (let ((base-val (eval-expr base-arg ec)))
        (unless (sql-null-p base-val) base-val)))))
 
+(defun %pg-json-input-ended-unexpectedly-p (s)
+  "True when JSON text S fails with an unexpected EOF (matching PG 17.12
+jsonapi.c detail \"The input string ended unexpectedly.\") rather than a
+syntax error before end-of-input."
+  (let ((n (length s))
+        (i 0))
+    (labels ((ws ()
+               (loop while (and (< i n)
+                                (let ((c (char s i)))
+                                  (or (char= c #\Space) (char= c #\Tab)
+                                      (char= c #\Newline) (char= c #\Return))))
+                     do (incf i)))
+             (eof-fail () (throw 'json-eof t))
+             (syn-fail () (throw 'json-eof nil))
+             (parse-str ()
+               (when (>= i n) (eof-fail))
+               (unless (char= (char s i) #\") (syn-fail))
+               (incf i)
+               (loop
+                 (when (>= i n) (eof-fail))
+                 (let ((c (char s i)))
+                   (cond
+                     ((char= c #\") (incf i) (return))
+                     ((char= c #\\)
+                      (incf i)
+                      (when (>= i n) (eof-fail))
+                      (let ((ec (char s i)))
+                        (cond
+                          ((member ec '(#\" #\\ #\/ #\b #\f #\n #\r #\t))
+                           (incf i))
+                          ((char= ec #\u)
+                           (incf i)
+                           (dotimes (k 4)
+                             (when (>= i n) (eof-fail))
+                             (unless (digit-char-p (char s i) 16) (syn-fail))
+                             (incf i)))
+                          (t (syn-fail)))))
+                     ((< (char-code c) 32) (syn-fail))
+                     (t (incf i))))))
+             (parse-lit (lit)
+               (dotimes (k (length lit))
+                 (when (>= i n) (syn-fail))
+                 (unless (char= (char s i) (char lit k)) (syn-fail))
+                 (incf i)))
+             (parse-num ()
+               (when (and (< i n) (char= (char s i) #\-)) (incf i))
+               (when (>= i n) (syn-fail))
+               (cond
+                 ((char= (char s i) #\0) (incf i))
+                 ((and (char>= (char s i) #\1) (char<= (char s i) #\9))
+                  (incf i)
+                  (loop while (and (< i n) (digit-char-p (char s i))) do (incf i)))
+                 (t (syn-fail)))
+               (when (and (< i n) (char= (char s i) #\.))
+                 (incf i)
+                 (let ((ds i))
+                   (loop while (and (< i n) (digit-char-p (char s i))) do (incf i))
+                   (when (= i ds) (syn-fail))))
+               (when (and (< i n) (let ((c (char s i))) (or (char= c #\e) (char= c #\E))))
+                 (incf i)
+                 (when (and (< i n) (let ((c (char s i))) (or (char= c #\+) (char= c #\-))))
+                   (incf i))
+                 (let ((ds i))
+                   (loop while (and (< i n) (digit-char-p (char s i))) do (incf i))
+                   (when (= i ds) (syn-fail)))))
+             (parse-val (depth)
+               (when (> depth 500) (syn-fail))
+               (ws)
+               (when (>= i n) (eof-fail))
+               (let ((c (char s i)))
+                 (cond
+                   ((char= c #\{)
+                    (incf i) (ws)
+                    (when (>= i n) (eof-fail))
+                    (if (char= (char s i) #\})
+                        (incf i)
+                        (loop
+                          (ws)
+                          (when (>= i n) (eof-fail))
+                          (parse-str)
+                          (ws)
+                          (when (>= i n) (eof-fail))
+                          (unless (char= (char s i) #\:) (syn-fail))
+                          (incf i)
+                          (parse-val (1+ depth))
+                          (ws)
+                          (when (>= i n) (eof-fail))
+                          (cond
+                            ((char= (char s i) #\,) (incf i))
+                            ((char= (char s i) #\}) (incf i) (return))
+                            (t (syn-fail))))))
+                   ((char= c #\[)
+                    (incf i) (ws)
+                    (when (>= i n) (eof-fail))
+                    (if (char= (char s i) #\])
+                        (incf i)
+                        (loop
+                          (parse-val (1+ depth))
+                          (ws)
+                          (when (>= i n) (eof-fail))
+                          (cond
+                            ((char= (char s i) #\,) (incf i))
+                            ((char= (char s i) #\]) (incf i) (return))
+                            (t (syn-fail))))))
+                   ((char= c #\") (parse-str))
+                   ((char= c #\t) (parse-lit "true"))
+                   ((char= c #\f) (parse-lit "false"))
+                   ((char= c #\n) (parse-lit "null"))
+                   (t (parse-num))))))
+      (catch 'json-eof
+        (parse-val 0)
+        nil))))
+
+(defun %pg-json-error-detail (s code)
+  (when (and code (string= code "22P02")
+             (%pg-json-input-ended-unexpectedly-p s))
+    "The input string ended unexpectedly."))
+
 (defun %pg-validate-input-error-info (s raw-ty)
   "Validate S against PostgreSQL type string RAW-TY using Arterial's own type
-parsers/validators.  Returns (VALUES NIL NIL) when valid, or
-(VALUES SQLSTATE MESSAGE) when input parsing fails.  Invalid type names and
-invalid type modifiers signal SQL-RUNTIME-ERROR directly, matching PG 17."
+parsers/validators.  Returns (VALUES NIL NIL NIL) when valid, or
+(VALUES SQLSTATE MESSAGE DETAIL) when input parsing fails.  Invalid type names
+and invalid type modifiers signal SQL-RUNTIME-ERROR directly, matching PG 17."
   (multiple-value-bind (norm typmods arr-suffix)
       (%extra-pg-parse-type-typmod raw-ty)
     (when arr-suffix
@@ -7044,15 +7383,19 @@ invalid type modifiers signal SQL-RUNTIME-ERROR directly, matching PG 17."
          (when typmods
            (error 'sql-runtime-error :code "42601"
                   :message "type modifier is not allowed for type \"json\""))
-         (catch-err
-           (lambda ()
-             (let ((*json-pg-strict-unicode* nil))
-               (json-parse-document s)))))
+         (multiple-value-bind (code msg)
+             (catch-err
+               (lambda ()
+                 (let ((*json-pg-strict-unicode* nil))
+                   (json-parse-document s))))
+           (values code msg (%pg-json-error-detail s code))))
         ((string= norm "jsonb")
          (when typmods
            (error 'sql-runtime-error :code "42601"
                   :message "type modifier is not allowed for type \"jsonb\""))
-         (catch-err (lambda () (%pg-jsonb-parse s "jsonb"))))
+         (multiple-value-bind (code msg)
+             (catch-err (lambda () (%pg-jsonb-parse s "jsonb")))
+           (values code msg (%pg-json-error-detail s code))))
         ((member norm '("timetz" "time with time zone") :test #'string=)
          (when typmods
            (when (or (> (length typmods) 1) (< (first typmods) 0))
@@ -7095,12 +7438,12 @@ Returns one row with PG 17 columns (message, detail, hint, sql_error_code)."
         (ty-arg (eval-expr (second args) ec)))
     (if (or (sql-null-p val-arg) (sql-null-p ty-arg))
         (values cols (list (vector +sql-null+ +sql-null+ +sql-null+ +sql-null+)))
-        (multiple-value-bind (code msg)
+        (multiple-value-bind (code msg detail)
             (%pg-validate-input-error-info (sql-to-text val-arg) (sql-to-text ty-arg))
           (if (null code)
               (values cols (list (vector +sql-null+ +sql-null+ +sql-null+ +sql-null+)))
               (values cols (list (vector (or msg +sql-null+)
-                                         +sql-null+
+                                         (or detail +sql-null+)
                                          +sql-null+
                                          code))))))))
 
@@ -7123,6 +7466,8 @@ Returns one row with PG 17 columns (message, detail, hint, sql_error_code)."
            (%tvf-eval-unnest args ec))
           ((string= fname "string_to_table")
            (%tvf-eval-string-to-table args ec))
+          ((and (postgres-dialect-p) (string= fname "regexp_split_to_table"))
+           (%tvf-eval-regexp-split-to-table args ec))
           ((and (postgres-dialect-p) (string= fname "pg_input_error_info"))
            (%tvf-eval-pg-input-error-info args ec))
           ;; json_* record helpers
@@ -7306,6 +7651,11 @@ expressions (used for empty-left LATERAL schema discovery)."
                     (error 'sql-runtime-error :code "42883"
                            :message (format nil "function string_to_table with ~D arguments does not exist" (length args))))
                   '("string_to_table"))
+                 ((and (postgres-dialect-p) (string= fname "regexp_split_to_table"))
+                  (unless (or (= (length args) 2) (= (length args) 3))
+                    (error 'sql-runtime-error :code "42883"
+                           :message (format nil "function regexp_split_to_table with ~D arguments does not exist" (length args))))
+                  '("regexp_split_to_table"))
                  ((and (postgres-dialect-p) (string= fname "pg_input_error_info"))
                   (%tvf-expect-arity fname args 2)
                   '("message" "detail" "hint" "sql_error_code"))
@@ -7455,7 +7805,9 @@ Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
   (cond
     ((tvf-ref-p ref)
      (%select-exec-tvf ref db params outers))
-    ((and (join-ref-p ref) (%from-has-tvf-or-lateral-p ref))
+    ((and (join-ref-p ref)
+          (or (%from-has-tvf-or-lateral-p ref)
+              (%inherits-from-has-descendants-p db ref)))
      (let* ((lref (join-ref-left ref))
             (rref (join-ref-right ref))
             (jtype (join-ref-type ref))
@@ -7496,12 +7848,12 @@ Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
                    (add-using-group rows lwidth lgroups rgroups using ukeys))))
              (make-rsource :groups groups :rows rows)))))
     ((null *cte-env*)
-     (build-from ref db params outers))
+     (%select-maybe-union-inherits ref (build-from ref db params outers) db))
     ((table-ref-p ref)
      (if (%table-ref-schema-qualified-p ref)
          (let ((*cte-env* nil))
-           (build-from ref db params outers))
-         (build-from ref db params outers)))
+           (%select-maybe-union-inherits ref (build-from ref db params outers) db))
+         (%select-maybe-union-inherits ref (build-from ref db params outers) db)))
     ((join-ref-p ref)
      (multiple-value-bind (q u) (%from-collect-schema-cte-names ref)
        (cond
@@ -8842,55 +9194,62 @@ renders that group's row as a compact JSON object.  Otherwise return NIL."
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
-  ;; Fast path for plain single-table point lookup `SELECT c1, ... FROM t WHERE k = lit`.
-  (when (null outer-ectx)
-    (multiple-value-bind (pcols prows phit)
-        (%exec-simple-point-lookup stmt db params)
-      (when phit
-        (return-from exec-select-simple (values pcols prows)))))
-  (let* ((outers (if outer-ectx
-                     (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
-                     nil))
-         (use-rowid (%stmt-uses-implicit-rowid-p stmt))
-         ;; a MATCH evaluated anywhere in this statement records itself here,
-         ;; which is what bm25()/rank/highlight()/snippet() read back.
-         ;; Hash tables are allocated lazily on first use.
-         (*fts5-match-context* nil)
-         (*fts5-match-ctx-cache* :lazy)
-         (*in-subquery-cache* :lazy)
-         (*query-collation-cache* (cons db nil))
-         (*implicit-rowid-active* use-rowid)
-         (*implicit-rowid-orig-cols* (when use-rowid (make-hash-table :test 'eq))))
-    (multiple-value-bind (fcols frows fused)
-        (if use-rowid
-            (values nil nil nil)
-            (%fused-join-aggregate-fast stmt db params outers))
-      (when (and (not fused) (not use-rowid) (null outer-ectx))
-        (multiple-value-setq (fcols frows fused)
-          (%exec-fused-join-group-by-cond stmt db params outers)))
-      (when (and (not fused) (not use-rowid) (null outer-ectx))
-        (multiple-value-setq (fcols frows fused)
-          (%exec-fused-join-group-by-semi stmt db params outers)))
-      (when (and (not fused) (not use-rowid) (null outer-ectx))
-        (multiple-value-setq (fcols frows fused)
-          (%exec-fused-multi-join-group-by stmt db params outers)))
-      (if fused
-          (values fcols frows)
-          (let* ((from (stmt-select-from stmt))
-                 (where (stmt-select-where stmt))
-                 (remaining-where where)
-                 (rs (if from
-                         (let ((has-tvf-lat (%from-has-tvf-or-lateral-p from)))
-                           (or (unless has-tvf-lat
-                                 (let ((fts (asql-db-fts-tables db)))
-                                   (when (or (and fts (> (hash-table-count fts) 0))
-                                             (and (table-ref-p from)
-                                                  (string-equal (table-ref-name from) "dbstat")))
-                                     (%vtab-row-source from db where params outers))))
-                               (unless (or has-tvf-lat use-rowid (%temp-shadowed-table-ref-p db from))
-                                 (%select-index-source db from where params))
-                               (unless (or has-tvf-lat use-rowid)
-                                 (try-window-topk-rsource stmt db params))
+  (let ((has-inh (and (postgres-dialect-p)
+                      (%inherits-from-has-descendants-p db (stmt-select-from stmt)))))
+    ;; Fast path for plain single-table point lookup `SELECT c1, ... FROM t WHERE k = lit`.
+    (when (and (null outer-ectx) (not has-inh))
+      (multiple-value-bind (pcols prows phit)
+          (%exec-simple-point-lookup stmt db params)
+        (when phit
+          (return-from exec-select-simple (values pcols prows)))))
+    (let* ((outers (if outer-ectx
+                       (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
+                       nil))
+           (use-rowid (%stmt-uses-implicit-rowid-p stmt))
+           (use-tableoid (and (postgres-dialect-p)
+                              (%select-inherits-catalog-nonempty-p db)
+                              (%stmt-uses-tableoid-p stmt)))
+           ;; a MATCH evaluated anywhere in this statement records itself here,
+           ;; which is what bm25()/rank/highlight()/snippet() read back.
+           ;; Hash tables are allocated lazily on first use.
+           (*fts5-match-context* nil)
+           (*fts5-match-ctx-cache* :lazy)
+           (*in-subquery-cache* :lazy)
+           (*query-collation-cache* (cons db nil))
+           (*implicit-rowid-active* use-rowid)
+           (*implicit-tableoid-active* use-tableoid)
+           (*implicit-rowid-orig-cols* (when (or use-rowid use-tableoid)
+                                         (make-hash-table :test 'eq))))
+      (multiple-value-bind (fcols frows fused)
+          (if (or use-rowid has-inh)
+              (values nil nil nil)
+              (%fused-join-aggregate-fast stmt db params outers))
+        (when (and (not fused) (not use-rowid) (not has-inh) (null outer-ectx))
+          (multiple-value-setq (fcols frows fused)
+            (%exec-fused-join-group-by-cond stmt db params outers)))
+        (when (and (not fused) (not use-rowid) (not has-inh) (null outer-ectx))
+          (multiple-value-setq (fcols frows fused)
+            (%exec-fused-join-group-by-semi stmt db params outers)))
+        (when (and (not fused) (not use-rowid) (not has-inh) (null outer-ectx))
+          (multiple-value-setq (fcols frows fused)
+            (%exec-fused-multi-join-group-by stmt db params outers)))
+        (if fused
+            (values fcols frows)
+            (let* ((from (stmt-select-from stmt))
+                   (where (stmt-select-where stmt))
+                   (remaining-where where)
+                   (rs (if from
+                           (let ((has-tvf-lat (%from-has-tvf-or-lateral-p from)))
+                             (or (unless has-tvf-lat
+                                   (let ((fts (asql-db-fts-tables db)))
+                                     (when (or (and fts (> (hash-table-count fts) 0))
+                                               (and (table-ref-p from)
+                                                    (string-equal (table-ref-name from) "dbstat")))
+                                       (%vtab-row-source from db where params outers))))
+                                 (unless (or has-tvf-lat use-rowid has-inh (%temp-shadowed-table-ref-p db from))
+                                   (%select-index-source db from where params))
+                                 (unless (or has-tvf-lat use-rowid has-inh)
+                                   (try-window-topk-rsource stmt db params))
                                (if (and where (not has-tvf-lat) (%has-cross-join-p from))
                                    (%build-cross-with-preds from (conjuncts where) db params outers)
                                    (if (and where (not has-tvf-lat) (not use-rowid) (%pure-inner-join-p from))
@@ -9363,4 +9722,4 @@ Returns (values COLUMN-NAMES ROWS)."
                                                     (stmt-select-limit stmt)
                                                     (stmt-select-offset stmt)
                                                     db params outers))
-                  (values outnames (mapcar #'orow-values records)))))))))
+                  (values outnames (mapcar #'orow-values records))))))))))
