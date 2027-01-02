@@ -141,6 +141,24 @@ Returns (VALUES base-type array-p)."
 (defvar *db-temp-partitions* (%make-weak-db-table)
   "Weak map ASQL-DB -> hash-table(lower-name -> ASQL-PARTITION-DEF) for pg_temp/temp.")
 
+(defstruct asql-func-def
+  name
+  (schema "public")
+  (arg-types nil)       ; list of normalized arg type strings
+  (return-type nil)     ; normalized return type string
+  (language "sql")      ; lowercased language name (e.g. "sql", "plpgsql")
+  (body "")             ; function body text
+  (volatility :volatile); :immutable, :stable, or :volatile
+  (strict-p nil)        ; T when STRICT / RETURNS NULL ON NULL INPUT
+  (or-replace-p nil)    ; T when created/replaced via CREATE OR REPLACE
+  (temp-p nil))         ; T when defined in pg_temp
+
+(defvar *db-functions* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(lower-name -> list of ASQL-FUNC-DEF) for main/public.")
+
+(defvar *db-temp-functions* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(lower-name -> list of ASQL-FUNC-DEF) for pg_temp/temp.")
+
 (defvar *db-type-tx-state* (%make-weak-db-table)
   "Weak map ASQL-DB -> (tx-snapshot . savepoint-alist) for atomic ROLLBACK/SAVEPOINT.")
 
@@ -192,6 +210,22 @@ Returns (VALUES base-type array-p)."
           (setf (gethash db *db-temp-partitions*)
                 (make-hash-table :test 'equal))))))
 
+(defun db-main-functions (db &optional (create-p t))
+  "Return the main/public user-defined function catalog hash table for DB."
+  (with-type-catalog-lock
+    (or (gethash db *db-functions*)
+        (when create-p
+          (setf (gethash db *db-functions*)
+                (make-hash-table :test 'equal))))))
+
+(defun db-temp-functions (db &optional (create-p t))
+  "Return the pg_temp/temp user-defined function catalog hash table for DB."
+  (with-type-catalog-lock
+    (or (gethash db *db-temp-functions*)
+        (when create-p
+          (setf (gethash db *db-temp-functions*)
+                (make-hash-table :test 'equal))))))
+
 (defun %copy-type-ht (ht)
   (when (and ht (> (hash-table-count ht) 0))
     (let ((copy (make-hash-table :test 'equal :size (hash-table-count ht))))
@@ -199,33 +233,38 @@ Returns (VALUES base-type array-p)."
       copy)))
 
 (defun %type-catalog-snapshot-locked (db)
-  "Return a lightweight snapshot of DB's composite type, domain, and partition
-catalogs, or NIL if all are empty. Caller holds *DB-TYPE-CATALOG-LOCK*."
+  "Return a lightweight snapshot of DB's composite type, domain, partition,
+and function catalogs, or NIL if all are empty. Caller holds *DB-TYPE-CATALOG-LOCK*."
   (let ((m (%copy-type-ht (gethash db *db-composite-types*)))
         (tp (%copy-type-ht (gethash db *db-temp-composite-types*)))
         (dm (%copy-type-ht (gethash db *db-domains*)))
         (dtp (%copy-type-ht (gethash db *db-temp-domains*)))
         (pm (%copy-type-ht (gethash db *db-partitions*)))
-        (ptp (%copy-type-ht (gethash db *db-temp-partitions*))))
-    (when (or m tp dm dtp pm ptp)
-      (list m tp dm dtp pm ptp))))
+        (ptp (%copy-type-ht (gethash db *db-temp-partitions*)))
+        (fm (%copy-type-ht (gethash db *db-functions*)))
+        (ftp (%copy-type-ht (gethash db *db-temp-functions*))))
+    (when (or m tp dm dtp pm ptp fm ftp)
+      (list m tp dm dtp pm ptp fm ftp))))
 
 (defun %type-catalog-snapshot (db)
-  "Return a lightweight snapshot of DB's composite type, domain, and partition
-catalogs, or NIL if empty."
+  "Return a lightweight snapshot of DB's composite type, domain, partition,
+and function catalogs, or NIL if empty."
   (with-type-catalog-lock
     (%type-catalog-snapshot-locked db)))
 
 (defun %type-catalog-restore-locked (db snap)
-  "Restore DB's composite type, domain, and partition catalogs from SNAP
-(caller holds *DB-TYPE-CATALOG-LOCK*)."
+  "Restore DB's composite type, domain, partition, and function catalogs from
+SNAP (caller holds *DB-TYPE-CATALOG-LOCK*). Backwards compatible with 2/4/6-element
+snapshots and legacy dotted pairs."
   (let* ((list4-p (and (consp snap) (consp (cdr snap))))
          (m (and snap (car snap)))
          (tp (and snap (if list4-p (second snap) (cdr snap))))
          (dm (and list4-p (third snap)))
          (dtp (and list4-p (fourth snap)))
          (pm (and list4-p (fifth snap)))
-         (ptp (and list4-p (sixth snap))))
+         (ptp (and list4-p (sixth snap)))
+         (fm (and list4-p (seventh snap)))
+         (ftp (and list4-p (eighth snap))))
     (if m
         (setf (gethash db *db-composite-types*) (%copy-type-ht m))
         (remhash db *db-composite-types*))
@@ -243,7 +282,13 @@ catalogs, or NIL if empty."
         (remhash db *db-partitions*))
     (if ptp
         (setf (gethash db *db-temp-partitions*) (%copy-type-ht ptp))
-        (remhash db *db-temp-partitions*))))
+        (remhash db *db-temp-partitions*))
+    (if fm
+        (setf (gethash db *db-functions*) (%copy-type-ht fm))
+        (remhash db *db-functions*))
+    (if ftp
+        (setf (gethash db *db-temp-functions*) (%copy-type-ht ftp))
+        (remhash db *db-temp-functions*))))
 
 (defun %type-catalog-restore (db snap)
   "Restore DB's composite type and domain catalogs from SNAP (NIL clears all)."
@@ -1698,6 +1743,257 @@ SQLSTATE 23514 if no partition matches."
       (error 'sql-runtime-error :code "23514"
              :message (format nil "no partition of relation \"~A\" found for row"
                               (asql-partition-def-parent pdef))))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL User-Defined Function Catalog (Wave 37 S169)
+;;;; ---------------------------------------------------------------------------
+
+(defun %pg-normalize-func-type (raw)
+  "Normalize a PostgreSQL function argument or return type string for canonical
+signature comparison (lowercases, collapses whitespace, strips pg_catalog. prefix,
+and folds common type aliases)."
+  (unless (and (stringp raw) (> (length (pg-trim-ws raw)) 0))
+    (error 'sql-runtime-error :code "42601"
+           :message "function type name must be a non-empty string"))
+  (multiple-value-bind (base arr-p) (%pg-strip-all-array-suffixes raw)
+    (let* ((trimmed (string-downcase (pg-trim-ws base)))
+           (dot (position #\. trimmed))
+           (schema (and dot (pg-trim-ws (subseq trimmed 0 dot))))
+           (unqual (if (and dot (string= schema "pg_catalog"))
+                       (pg-trim-ws (subseq trimmed (1+ dot)))
+                       trimmed))
+           ;; Collapse runs of internal whitespace to single spaces.
+           (collapsed (with-output-to-string (out)
+                        (let ((in-ws nil))
+                          (dotimes (i (length unqual))
+                            (let ((ch (char unqual i)))
+                              (if (sql-ws-p ch)
+                                  (unless in-ws
+                                    (write-char #\Space out)
+                                    (setq in-ws t))
+                                  (progn
+                                    (write-char ch out)
+                                    (setq in-ws nil))))))))
+           (canon (cond
+                    ((or (string= collapsed "int") (string= collapsed "int4")) "integer")
+                    ((string= collapsed "int2") "smallint")
+                    ((string= collapsed "int8") "bigint")
+                    ((string= collapsed "bool") "boolean")
+                    ((string= collapsed "float4") "real")
+                    ((or (string= collapsed "float8") (string= collapsed "double precision"))
+                     "double precision")
+                    ((string= collapsed "decimal") "numeric")
+                    ((or (string= collapsed "varchar") (string= collapsed "character varying"))
+                     "character varying")
+                    ((or (string= collapsed "char") (string= collapsed "bpchar")
+                         (string= collapsed "character"))
+                     "character")
+                    ((string= collapsed "timestamptz") "timestamp with time zone")
+                    ((string= collapsed "timestamp without time zone") "timestamp")
+                    (t collapsed))))
+      (if arr-p
+          (concatenate 'string canon "[]")
+          canon))))
+
+(defun %pg-format-func-sig (name arg-types)
+  (format nil "~A(~{~A~^, ~})" name arg-types))
+
+(defun find-function-def (db name &optional (arg-types-or-count nil match-p))
+  "Look up a PostgreSQL user-defined function NAME in DB respecting search order
+(pg_temp shadows public for unqualified names).
+When ARG-TYPES-OR-COUNT is an integer, matches by argument count.
+When ARG-TYPES-OR-COUNT is a list (including NIL), matches by normalized arg-types.
+When omitted, returns the first registered overload in the winning schema."
+  (multiple-value-bind (skind local-lc) (%pg-parse-type-name name)
+    (let* ((want-count (and match-p (integerp arg-types-or-count) arg-types-or-count))
+           (want-types (and match-p (listp arg-types-or-count)
+                            (mapcar #'%pg-normalize-func-type arg-types-or-count))))
+      (flet ((match-in-ht (ht)
+               (when ht
+                 (let ((defs (gethash local-lc ht)))
+                   (cond
+                     ((not match-p) (first defs))
+                     (want-count
+                      (find want-count defs
+                            :key (lambda (d) (length (asql-func-def-arg-types d)))
+                            :test #'=))
+                     (t
+                      (find want-types defs
+                            :key #'asql-func-def-arg-types
+                            :test #'equal)))))))
+        (with-type-catalog-lock
+          (let ((mht (gethash db *db-functions*))
+                (tht (gethash db *db-temp-functions*)))
+            (case skind
+              (:unqualified
+               (or (match-in-ht tht) (match-in-ht mht)))
+              (:temp (match-in-ht tht))
+              (:main (match-in-ht mht))
+              (otherwise nil))))))))
+
+(defun exec-create-function (db name arg-types return-type
+                             &key (language "sql") (body "")
+                                  (volatility :volatile) strict-p
+                                  or-replace-p temp-p)
+  "Register or replace a PostgreSQL user-defined function in DB's catalog.
+Signals 42723 on duplicate signature (without OR REPLACE), 42P13 when OR REPLACE
+changes the return type, 42501 for pg_catalog, 3F000 for unknown schema, and
+42601 for invalid options or temp-in-public."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE FUNCTION is only supported in PostgreSQL dialect"))
+  (unless (and (stringp name) (> (length (pg-trim-ws name)) 0))
+    (error 'sql-runtime-error :code "42601"
+           :message "function name must be a non-empty string"))
+  (unless (listp arg-types)
+    (error 'sql-runtime-error :code "42601"
+           :message "function argument types must be a list"))
+  (unless (and (stringp language) (> (length (pg-trim-ws language)) 0))
+    (error 'sql-runtime-error :code "42601"
+           :message "function language must be a non-empty string"))
+  (unless (stringp body)
+    (error 'sql-runtime-error :code "42601"
+           :message "function body must be a string"))
+  (unless (member volatility '(:immutable :stable :volatile) :test #'eq)
+    (error 'sql-runtime-error :code "42601"
+           :message (format nil "unrecognized function volatility ~S" volatility)))
+  (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name name)
+    (when (eq skind :pg-catalog)
+      (error 'sql-runtime-error :code "42501"
+             :message (format nil "permission denied to create \"pg_catalog.~A\"" local-lc)))
+    (when (eq skind :unknown)
+      (error 'sql-runtime-error :code "3F000"
+             :message (format nil "schema \"~A\" does not exist" raw-schema)))
+    (when (and temp-p (eq skind :main))
+      (error 'sql-runtime-error :code "42601"
+             :message "cannot create temporary function in non-temporary schema"))
+    (when (= (length local-lc) 0)
+      (error 'sql-runtime-error :code "42601"
+             :message "function name must be non-empty"))
+    (let* ((is-temp (or (eq skind :temp) (not (null temp-p))))
+           (schema-name (if is-temp "pg_temp" "public"))
+           (norm-args (mapcar #'%pg-normalize-func-type arg-types))
+           (norm-ret (%pg-normalize-func-type return-type))
+           (norm-lang (string-downcase (pg-trim-ws language)))
+           (fn-def (make-asql-func-def
+                    :name local-lc
+                    :schema schema-name
+                    :arg-types norm-args
+                    :return-type norm-ret
+                    :language norm-lang
+                    :body body
+                    :volatility volatility
+                    :strict-p (not (null strict-p))
+                    :or-replace-p (not (null or-replace-p))
+                    :temp-p is-temp)))
+      (with-type-catalog-lock
+        (let* ((catalog (if is-temp *db-temp-functions* *db-functions*))
+               (target-ht (or (gethash db catalog)
+                              (setf (gethash db catalog)
+                                    (make-hash-table :test 'equal))))
+               (existing-list (gethash local-lc target-ht))
+               (existing (find norm-args existing-list
+                               :key #'asql-func-def-arg-types
+                               :test #'equal)))
+          (cond
+            ((and existing (not or-replace-p))
+             (error 'sql-runtime-error :code "42723"
+                    :message (format nil "function \"~A\" already exists with same argument types"
+                                     (%pg-format-func-sig local-lc norm-args))))
+            (existing
+             (unless (string= (asql-func-def-return-type existing) norm-ret)
+               (error 'sql-runtime-error :code "42P13"
+                      :message (format nil "cannot change return type of existing function \"~A\""
+                                       (%pg-format-func-sig local-lc norm-args))))
+             ;; Copy-on-write list replacement so tx snapshots remain intact.
+             (setf (gethash local-lc target-ht)
+                   (cons fn-def (remove existing existing-list :test #'eq))))
+            (t
+             (setf (gethash local-lc target-ht)
+                   (cons fn-def existing-list)))))
+        (unless is-temp
+          (db-mark-schema-dirty db))))
+    (make-exec-result :command-p t :tag "CREATE FUNCTION")))
+
+(defun exec-drop-function (db name &key (arg-types nil arg-types-p) if-exists cascade)
+  "Drop a PostgreSQL user-defined function from DB's catalog.
+When ARG-TYPES is supplied (including NIL for 0-arg), drops that exact signature.
+When omitted, drops the unique overload or signals 42725 if ambiguous.
+Signals 42883 when missing unless IF-EXISTS is true."
+  (declare (ignore cascade))
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DROP FUNCTION is only supported in PostgreSQL dialect"))
+  (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name name)
+    (cond
+      ((eq skind :unknown)
+       (if if-exists
+           (return-from exec-drop-function
+             (make-exec-result :command-p t :tag "DROP FUNCTION"))
+           (error 'sql-runtime-error :code "3F000"
+                  :message (format nil "schema \"~A\" does not exist" raw-schema))))
+      ((eq skind :pg-catalog)
+       (if if-exists
+           (return-from exec-drop-function
+             (make-exec-result :command-p t :tag "DROP FUNCTION"))
+           (error 'sql-runtime-error :code "42883"
+                  :message (format nil "function pg_catalog.~A does not exist" local-lc)))))
+    (let ((norm-args (when arg-types-p
+                       (unless (listp arg-types)
+                         (error 'sql-runtime-error :code "42601"
+                                :message "function argument types must be a list"))
+                       (mapcar #'%pg-normalize-func-type arg-types))))
+      (with-type-catalog-lock
+        (labels ((pick-target (ht)
+                   (when ht
+                     (let ((defs (gethash local-lc ht)))
+                       (when defs
+                         (if arg-types-p
+                             (find norm-args defs
+                                   :key #'asql-func-def-arg-types
+                                   :test #'equal)
+                             (if (= (length defs) 1)
+                                 (first defs)
+                                 (error 'sql-runtime-error :code "42725"
+                                        :message (format nil "function name \"~A\" is not unique"
+                                                         local-lc)))))))))
+          (let* ((mht (gethash db *db-functions*))
+                 (tht (gethash db *db-temp-functions*))
+                 (target-ht nil)
+                 (target-def nil)
+                 (is-temp nil))
+            (case skind
+              (:unqualified
+               (let ((td (pick-target tht)))
+                 (if td
+                     (setq target-ht tht target-def td is-temp t)
+                     (let ((md (pick-target mht)))
+                       (when md
+                         (setq target-ht mht target-def md is-temp nil))))))
+              (:temp
+               (let ((td (pick-target tht)))
+                 (when td
+                   (setq target-ht tht target-def td is-temp t))))
+              (:main
+               (let ((md (pick-target mht)))
+                 (when md
+                   (setq target-ht mht target-def md is-temp nil)))))
+            (unless target-def
+              (if if-exists
+                  (return-from exec-drop-function
+                    (make-exec-result :command-p t :tag "DROP FUNCTION"))
+                  (error 'sql-runtime-error :code "42883"
+                         :message (format nil "function ~A does not exist"
+                                          (if arg-types-p
+                                              (%pg-format-func-sig local-lc norm-args)
+                                              local-lc)))))
+            (let ((remaining (remove target-def (gethash local-lc target-ht) :test #'eq)))
+              (if remaining
+                  (setf (gethash local-lc target-ht) remaining)
+                  (remhash local-lc target-ht)))
+            (unless is-temp
+              (db-mark-schema-dirty db))))))
+    (make-exec-result :command-p t :tag "DROP FUNCTION")))
 
 (defun %pg-valid-array-elem-type-p (db elem)
   "True when ELEM names a known builtin type, composite type, domain, or existing relation (including TEMP)."
