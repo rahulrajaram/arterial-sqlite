@@ -931,6 +931,245 @@ WITH statement whose body or any CTE contains one."
       (and (stmt-update-p stmt) (null (stmt-update-returning stmt)))
       (and (stmt-delete-p stmt) (null (stmt-delete-returning stmt)))))
 
+(defvar *cte-search-seq-meta* nil
+  "When executing a WITH statement containing CTE SEARCH clauses, a hash table
+mapping formatted search-sequence strings to (MODE . STRUCTURED-KEY) cons cells
+so ORDER BY on the sequence column uses exact PG breadth/depth ordering.")
+
+(defun %cte-sc-find-col (cols name)
+  "Return the 0-based index of NAME in vector COLS (case-insensitive), or NIL."
+  (let ((n (length cols)))
+    (dotimes (i n nil)
+      (when (string-equal (aref cols i) name)
+        (return i)))))
+
+(defun %cte-sc-resolve-cols (base-cols col-names clause-label)
+  "Resolve COL-NAMES against BASE-COLS (case-insensitive).
+Signals 42703 for unknown columns and 42701 for duplicate column names."
+  (let ((seen nil)
+        (idxs nil))
+    (dolist (nm col-names (nreverse idxs))
+      (let ((idx (%cte-sc-find-col base-cols nm)))
+        (unless idx
+          (error 'sql-runtime-error :code "42703"
+                 :message (format nil "column \"~A\" specified in ~A clause does not exist"
+                                  nm clause-label)))
+        (when (member nm seen :test #'string-equal)
+          (error 'sql-runtime-error :code "42701"
+                 :message (format nil "~A column name \"~A\" appears more than once"
+                                  clause-label nm)))
+        (push nm seen)
+        (push idx idxs)))))
+
+(defun %cte-sc-extract-tuple (row idxs)
+  "Extract a list of SQL values from ROW vector at column indices IDXS."
+  (mapcar (lambda (i) (aref row i)) idxs))
+
+(defun %cte-sc-format-tuple (vals)
+  "Format a list of SQL values as a PG composite literal `(v1,v2,...)'."
+  (%pg-json-format-composite-row (list-to-vec vals)))
+
+(defun %cte-sc-format-tuple-array (tuples)
+  "Format a list of value-lists as a PG composite array literal `{\"(1,2)\",...}'."
+  (%pg-format-array-values
+   (mapcar (lambda (tup) (%pg-format-array-elem (%cte-sc-format-tuple tup)))
+           tuples)))
+
+(defun %cte-sc-compare-val (a b)
+  "Compare two SQL values A and B using PG default ASC order (NULLs last)."
+  (cond
+    ((and (sql-null-p a) (sql-null-p b)) 0)
+    ((sql-null-p a) 1)
+    ((sql-null-p b) -1)
+    (t (sql-value-compare a b))))
+
+(defun %cte-sc-compare-tuple (ta tb)
+  "Lexicographically compare two tuples (lists of SQL values)."
+  (do ((a ta (cdr a))
+       (b tb (cdr b)))
+      ((or (null a) (null b))
+       (cond ((and (null a) (null b)) 0)
+             ((null a) -1)
+             (t 1)))
+    (let ((c (%cte-sc-compare-val (car a) (car b))))
+      (unless (= c 0)
+        (return c)))))
+
+(defun %cte-sc-compare-key (ka kb)
+  "Compare two structured search-seq keys (MODE . KEY)."
+  (let ((ma (car ka))
+        (va (cdr ka))
+        (mb (car kb))
+        (vb (cdr kb)))
+    (cond
+      ((and (eq ma :depth) (eq mb :depth))
+       (do ((a va (cdr a))
+            (b vb (cdr b)))
+           ((or (null a) (null b))
+            (cond ((and (null a) (null b)) 0)
+                  ((null a) -1)
+                  (t 1)))
+         (let ((c (%cte-sc-compare-tuple (car a) (car b))))
+           (unless (= c 0)
+             (return c)))))
+      ((and (eq ma :breadth) (eq mb :breadth))
+       (%cte-sc-compare-tuple va vb))
+      (t 0))))
+
+(defun %cte-sc-order-compare (va vb dir nulls coll)
+  "Compare VA and VB for ORDER BY, using *CTE-SEARCH-SEQ-META* when both
+values are registered search sequence strings."
+  (let* ((ht *cte-search-seq-meta*)
+         (ka (and ht (stringp va) (gethash va ht)))
+         (kb (and ht (stringp vb) (gethash vb ht))))
+    (if (and ka kb (eq (car ka) (car kb)))
+        (let ((c (%cte-sc-compare-key ka kb)))
+          (if (eq dir :desc) (- c) c))
+        (order-compare-values va vb dir nulls coll))))
+
+(defun %cte-sc-eval-const (expr db params)
+  "Evaluate a constant CYCLE mark expression EXPR with an empty row context."
+  (let ((ec (make-ectx :frame (make-rowframe :groups nil) :outers nil
+                       :db db :params params)))
+    (eval-expr expr ec)))
+
+(defun %cte-sc-expr-kind (expr db params)
+  "Classify a constant CYCLE mark AST expression for basic type-match checking."
+  (cond
+    ((%pg-bool-ast-p expr nil) :bool)
+    ((lit-expr-p expr)
+     (let ((v (lit-expr-value expr)))
+       (cond ((sql-null-p v) :null)
+             ((integerp v) :int)
+             ((floatp v) :real)
+             ((stringp v) :text)
+             (t :other))))
+    (t
+     (let ((v (%cte-sc-eval-const expr db params)))
+       (cond ((sql-null-p v) :null)
+             ((integerp v) :int)
+             ((floatp v) :real)
+             ((stringp v) :text)
+             (t :other))))))
+
+(defun %cte-sc-prepare (def base-cols db params)
+  "Validate SEARCH/CYCLE clauses on DEF against BASE-COLS and return a state
+plist describing indices, column names, and evaluated mark defaults, or NIL."
+  (let ((sc (cte-def-search-clause def))
+        (cc (cte-def-cycle-clause def)))
+    (unless (and (postgres-dialect-p) (or sc cc))
+      (return-from %cte-sc-prepare nil))
+    (let ((s-mode nil) (s-idxs nil) (s-seq-col nil)
+          (c-idxs nil) (c-mark-col nil) (c-path-col nil)
+          (c-true-val "t") (c-false-val "f")
+          (extra-cols nil))
+      (when sc
+        (setq s-mode (getf sc :mode))
+        (setq s-idxs (%cte-sc-resolve-cols base-cols (getf sc :cols) "SEARCH"))
+        (setq s-seq-col (getf sc :seq-col))
+        (when (%cte-sc-find-col base-cols s-seq-col)
+          (error 'sql-runtime-error :code "42701"
+                 :message (format nil "search sequence column name \"~A\" already used"
+                                  s-seq-col)))
+        (push s-seq-col extra-cols))
+      (when cc
+        (setq c-idxs (%cte-sc-resolve-cols base-cols (getf cc :cols) "CYCLE"))
+        (setq c-mark-col (getf cc :mark-col))
+        (setq c-path-col (getf cc :path-col))
+        (when (%cte-sc-find-col base-cols c-mark-col)
+          (error 'sql-runtime-error :code "42701"
+                 :message (format nil "cycle mark column name \"~A\" already used"
+                                  c-mark-col)))
+        (when (%cte-sc-find-col base-cols c-path-col)
+          (error 'sql-runtime-error :code "42701"
+                 :message (format nil "cycle path column name \"~A\" already used"
+                                  c-path-col)))
+        (when (string-equal c-mark-col c-path-col)
+          (error 'sql-runtime-error :code "42701"
+                 :message "cycle mark column name and cycle path column name are the same"))
+        (when (and s-seq-col (string-equal s-seq-col c-mark-col))
+          (error 'sql-runtime-error :code "42701"
+                 :message "search sequence column name and cycle mark column name are the same"))
+        (when (and s-seq-col (string-equal s-seq-col c-path-col))
+          (error 'sql-runtime-error :code "42701"
+                 :message "search sequence column name and cycle path column name are the same"))
+        (let ((te (getf cc :true-val))
+              (fe (getf cc :false-val)))
+          (when (and te fe)
+            (let ((tk (%cte-sc-expr-kind te db params))
+                  (fk (%cte-sc-expr-kind fe db params)))
+              (unless (or (eq tk :null) (eq fk :null) (eq tk fk)
+                          (and (member tk '(:int :real)) (member fk '(:int :real))))
+                (error 'sql-runtime-error :code "42804"
+                       :message "cycle mark value and default value must be of the same data type"))))
+          (when te
+            (setq c-true-val (if (%pg-bool-ast-p te nil)
+                                 (if (sql-truthy-p (%cte-sc-eval-const te db params)) "t" "f")
+                                 (%cte-sc-eval-const te db params))))
+          (when fe
+            (setq c-false-val (if (%pg-bool-ast-p fe nil)
+                                  (if (sql-truthy-p (%cte-sc-eval-const fe db params)) "t" "f")
+                                  (%cte-sc-eval-const fe db params)))))
+        (push c-mark-col extra-cols)
+        (push c-path-col extra-cols))
+      (list :has-search (not (null sc))
+            :s-mode s-mode
+            :s-idxs s-idxs
+            :s-seq-col s-seq-col
+            :has-cycle (not (null cc))
+            :c-idxs c-idxs
+            :c-mark-col c-mark-col
+            :c-path-col c-path-col
+            :c-true-val c-true-val
+            :c-false-val c-false-val
+            :full-cols (list-to-vec (append (vec-to-list base-cols) (nreverse extra-cols)))))))
+
+(defun %cte-sc-augment-row (base-row sc-state parent-meta)
+  "Build an augmented row vector and metadata plist for BASE-ROW under SC-STATE.
+PARENT-META is NIL for anchor rows, or a plist (:s-key :depth :c-path :c-pkeys)."
+  (let ((extra nil)
+        (s-key nil)
+        (depth 0)
+        (c-path nil)
+        (c-pkeys nil)
+        (is-cyclic nil))
+    (when (getf sc-state :has-search)
+      (let* ((s-mode (getf sc-state :s-mode))
+             (tup (%cte-sc-extract-tuple base-row (getf sc-state :s-idxs)))
+             (seq-val nil))
+        (if (eq s-mode :depth)
+            (progn
+              (setq s-key (if parent-meta
+                              (append (getf parent-meta :s-key) (list tup))
+                              (list tup)))
+              (setq seq-val (%cte-sc-format-tuple-array s-key)))
+            (progn
+              (setq depth (if parent-meta (1+ (getf parent-meta :depth)) 0))
+              (setq s-key (cons depth tup))
+              (setq seq-val (%cte-sc-format-tuple s-key))))
+        (when *cte-search-seq-meta*
+          (setf (gethash seq-val *cte-search-seq-meta*) (cons s-mode s-key)))
+        (push seq-val extra)))
+    (when (getf sc-state :has-cycle)
+      (let* ((tup (%cte-sc-extract-tuple base-row (getf sc-state :c-idxs)))
+             (tkey (mapcar #'sql-value-key tup)))
+        (when parent-meta
+          (setq is-cyclic (not (null (member tkey (getf parent-meta :c-pkeys) :test #'equal)))))
+        (setq c-path (if parent-meta
+                         (append (getf parent-meta :c-path) (list tup))
+                         (list tup)))
+        (setq c-pkeys (if parent-meta
+                          (cons tkey (getf parent-meta :c-pkeys))
+                          (list tkey)))
+        (let ((mark-val (if is-cyclic
+                            (getf sc-state :c-true-val)
+                            (getf sc-state :c-false-val)))
+              (path-val (%cte-sc-format-tuple-array c-path)))
+          (push mark-val extra)
+          (push path-val extra))))
+    (values (list-to-vec (append (vec-to-list base-row) (nreverse extra)))
+            (list :s-key s-key :depth depth :c-path c-path :c-pkeys c-pkeys :is-cyclic is-cyclic))))
+
 (defun exec-cte-def (def db params env &optional row-limit)
   "Evaluate one CTE definition DEF.  A CTE of a WITH RECURSIVE clause whose
 body is an anchor UNION [ALL] recursive-term chain is evaluated as a fixpoint:
@@ -1016,6 +1255,100 @@ Returns (values COLUMN-NAMES ROWS)."
          ;; the CTE's declared column names (if any) are what a self-reference
          ;; sees: install them before the recursive term ever runs
          (setq cols (cte-declared-columns def cols))
+         ;; ---- SEARCH / CYCLE path (PG only, untouched fast path otherwise) --
+         (let ((sc-state (%cte-sc-prepare def cols db params)))
+           (when sc-state
+             (let* ((base-ncols (length cols))
+                    (full-cols (getf sc-state :full-cols))
+                    (rec-op (car (last ops)))
+                    (working nil) ;; list of (aug-row . meta-plist)
+                    (result-head nil)
+                    (result-tail nil)
+                    (result-len 0)
+                    (seen (make-hash-table :test 'equal))
+                    (iter 0))
+               (labels ((append-row (r)
+                          (let ((cell (list r)))
+                            (if result-tail
+                                (setf (cdr result-tail) cell
+                                      result-tail cell)
+                                (setf result-head cell
+                                      result-tail cell))
+                            (incf result-len))))
+                 (dolist (ar anchor)
+                   (multiple-value-bind (aug-r meta)
+                       (%cte-sc-augment-row ar sc-state nil)
+                     (if (eq rec-op :union)
+                         (let ((k (row-value-key aug-r)))
+                           (unless (nth-value 1 (gethash k seen))
+                             (setf (gethash k seen) t)
+                             (append-row aug-r)
+                             (unless (getf meta :is-cyclic)
+                               (push (cons aug-r meta) working))))
+                         (progn
+                           (append-row aug-r)
+                           (unless (getf meta :is-cyclic)
+                             (push (cons aug-r meta) working))))))
+                 (setq working (nreverse working))
+                 (do ()
+                     ((or (null working)
+                          (and row-limit (>= result-len row-limit)))
+                      (return-from exec-cte-def
+                        (values full-cols (if row-limit
+                                              (subseq result-head 0 (min result-len row-limit))
+                                              result-head))))
+                   (incf iter)
+                   (when (> iter *recursive-cte-max-iterations*)
+                     (error 'sql-runtime-error :code "54001"
+                            :message (format nil "recursive query ~A exceeded the maximum of ~D iterations"
+                                             name *recursive-cte-max-iterations*)))
+                   (let ((next-working nil))
+                     (dolist (entry working)
+                       (when (and row-limit (>= result-len row-limit))
+                         (return))
+                       (let* ((p-row (car entry))
+                              (p-meta (cdr entry))
+                              (*cte-env* (acons name (cons (vec-copy full-cols)
+                                                           (list (vec-copy p-row)))
+                                                env)))
+                         (multiple-value-bind (rcols rrows)
+                             (exec-select last-arm db params nil)
+                           ;; In PG, SELECT * inside a recursive CTE arm expands
+                           ;; only to the base columns (not the SEARCH/CYCLE cols).
+                           (when (and (= (length rcols) (length full-cols))
+                                      (> (length full-cols) base-ncols)
+                                      (let ((match t))
+                                        (do ((i base-ncols (1+ i)))
+                                            ((>= i (length full-cols)) match)
+                                          (unless (string-equal (aref rcols i) (aref full-cols i))
+                                            (setq match nil)
+                                            (return nil)))))
+                             (setq rcols (subseq rcols 0 base-ncols))
+                             (setq rrows (mapcar (lambda (r) (subseq r 0 base-ncols)) rrows)))
+                           (unless (= (length rcols) base-ncols)
+                             (error 'sql-runtime-error :code "42601"
+                                    :message "SELECTs to the left and right of UNION do not have the same number of result columns"))
+                           (dolist (rr rrows)
+                             (when (and row-limit (>= result-len row-limit))
+                               (return))
+                             (multiple-value-bind (aug-r meta)
+                                 (%cte-sc-augment-row rr sc-state p-meta)
+                               (let ((keep (if (eq rec-op :union)
+                                               (let ((k (row-value-key aug-r)))
+                                                 (unless (nth-value 1 (gethash k seen))
+                                                   (setf (gethash k seen) t)
+                                                   t))
+                                               t)))
+                                 (when keep
+                                   (when (and (null row-limit)
+                                              (>= result-len *recursive-cte-max-rows*))
+                                     (error 'sql-runtime-error :code "54001"
+                                            :message (format nil "recursive query ~A produced more than ~D rows"
+                                                             name *recursive-cte-max-rows*)))
+                                   (append-row aug-r)
+                                   (unless (getf meta :is-cyclic)
+                                     (push (cons aug-r meta) next-working)))))))))
+                     (setq working (nreverse next-working))))))))
          ;; ---- fixpoint loop ------------------------------------------------
          (let* ((rec-op (car (last ops)))
                 (working (copy-list anchor))
@@ -1096,7 +1429,11 @@ written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
   (let* ((env *cte-env*)
          (ctes (stmt-with-ctes stmt))
          (query (stmt-with-query stmt))
-         (tail-ctes ctes))
+         (tail-ctes ctes)
+         (*cte-search-seq-meta*
+           (if (some (lambda (c) (cte-def-search-clause c)) ctes)
+               (or *cte-search-seq-meta* (make-hash-table :test 'equal))
+               *cte-search-seq-meta*)))
     (setq tail-ctes (%check-mutual-recursion ctes))
     (when (postgres-dialect-p)
       (loop for rem on tail-ctes do
@@ -1136,7 +1473,10 @@ written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
         (let ((*cte-env* env))
           (multiple-value-bind (cols rows) (exec-cte-def c db params env lim)
             (let ((names (cte-def-columns c)))
-              (when names
+              (when (and names
+                         (not (and (postgres-dialect-p)
+                                   (or (cte-def-search-clause c)
+                                       (cte-def-cycle-clause c)))))
                 (let ((nv (list-to-vec names)))
                   (unless (= (length nv) (length cols))
                     (error 'sql-runtime-error
@@ -2931,7 +3271,7 @@ Falls back to SORT-RECORDS otherwise."
                               (vb (aref (orow-values rb) c0)))
                           (if (and (integerp va) (integerp vb))
                               (if (eq d0 :desc) (> va vb) (< va vb))
-                              (< (order-compare-values va vb d0 n0 co0) 0)))))))
+                              (< (%cte-sc-order-compare va vb d0 n0 co0) 0)))))))
       ((= nk 2)
        (let ((c0 (aref kcis 0)) (d0 (aref kdirs 0)) (n0 (aref knulls 0)) (co0 (aref kcolls 0))
              (c1 (aref kcis 1)) (d1 (aref kdirs 1)) (n1 (aref knulls 1)) (co1 (aref kcolls 1)))
@@ -2945,14 +3285,14 @@ Falls back to SORT-RECORDS otherwise."
                                          (cond ((< a0 b0) (if (eq d0 :desc) 1 -1))
                                                ((> a0 b0) (if (eq d0 :desc) -1 1))
                                                (t 0))
-                                         (order-compare-values a0 b0 d0 n0 co0))))
+                                         (%cte-sc-order-compare a0 b0 d0 n0 co0))))
                           (if (/= cmp0 0)
                               (< cmp0 0)
                               (let ((a1 (aref xa c1))
                                     (b1 (aref xb c1)))
                                 (if (and (integerp a1) (integerp b1))
                                     (if (eq d1 :desc) (> a1 b1) (< a1 b1))
-                                    (< (order-compare-values a1 b1 d1 n1 co1) 0)))))))))
+                                    (< (%cte-sc-order-compare a1 b1 d1 n1 co1) 0)))))))))
       ((= nk 3)
        (let ((c0 (aref kcis 0)) (d0 (aref kdirs 0)) (n0 (aref knulls 0)) (co0 (aref kcolls 0))
              (c1 (aref kcis 1)) (d1 (aref kdirs 1)) (n1 (aref knulls 1)) (co1 (aref kcolls 1))
@@ -2967,7 +3307,7 @@ Falls back to SORT-RECORDS otherwise."
                                          (cond ((< a0 b0) (if (eq d0 :desc) 1 -1))
                                                ((> a0 b0) (if (eq d0 :desc) -1 1))
                                                (t 0))
-                                         (order-compare-values a0 b0 d0 n0 co0))))
+                                         (%cte-sc-order-compare a0 b0 d0 n0 co0))))
                           (if (/= cmp0 0)
                               (< cmp0 0)
                               (let* ((a1 (aref xa c1))
@@ -2976,14 +3316,14 @@ Falls back to SORT-RECORDS otherwise."
                                                (cond ((< a1 b1) (if (eq d1 :desc) 1 -1))
                                                      ((> a1 b1) (if (eq d1 :desc) -1 1))
                                                      (t 0))
-                                               (order-compare-values a1 b1 d1 n1 co1))))
+                                               (%cte-sc-order-compare a1 b1 d1 n1 co1))))
                                 (if (/= cmp1 0)
                                     (< cmp1 0)
                                     (let ((a2 (aref xa c2))
                                           (b2 (aref xb c2)))
                                       (if (and (integerp a2) (integerp b2))
                                           (if (eq d2 :desc) (> a2 b2) (< a2 b2))
-                                          (< (order-compare-values a2 b2 d2 n2 co2) 0)))))))))))
+                                          (< (%cte-sc-order-compare a2 b2 d2 n2 co2) 0)))))))))))
       (t
        (stable-sort records
                     (lambda (ra rb)
@@ -2999,9 +3339,9 @@ Falls back to SORT-RECORDS otherwise."
                                           (cond ((< va vb) (if (eq dj :desc) 1 -1))
                                                 ((> va vb) (if (eq dj :desc) -1 1))
                                                 (t 0))
-                                          (order-compare-values va vb dj
-                                                                (aref knulls j)
-                                                                (aref kcolls j)))))
+                                          (%cte-sc-order-compare va vb dj
+                                                                 (aref knulls j)
+                                                                 (aref kcolls j)))))
                             (when (/= cmp 0)
                               (return (< cmp 0))))))))))))
 
@@ -4149,7 +4489,7 @@ or :BAIL."
                               (vb (aref xb c0)))
                           (if (and (integerp va) (integerp vb))
                               (if (eq d0 :desc) (> va vb) (< va vb))
-                              (< (order-compare-values va vb d0 n0 co0) 0)))))))
+                              (< (%cte-sc-order-compare va vb d0 n0 co0) 0)))))))
       (t
        (stable-sort out
                     (lambda (xa xb)
@@ -8671,7 +9011,10 @@ Returns (values COLUMN-NAMES ROWS)."
                           (cond
                             (distinct-on
                              (when order-by
-                               (setq records (sort-records records outnames order-by db params outers groups)))
+                               (setq records
+                                     (if *cte-search-seq-meta*
+                                         (%sort-records-fast records outnames proj order-by db params outers groups)
+                                         (sort-records records outnames order-by db params outers groups))))
                              (setq records (%dedup-distinct-on records distinct-on outnames db params outers groups)))
                             (t
                              (when distinct
@@ -8690,7 +9033,10 @@ Returns (values COLUMN-NAMES ROWS)."
                                        (push rec dacc))))
                                  (setq records (nreverse dacc))))
                              (when order-by
-                               (setq records (sort-records records outnames order-by db params outers groups)))))
+                               (setq records
+                                     (if *cte-search-seq-meta*
+                                         (%sort-records-fast records outnames proj order-by db params outers groups)
+                                         (sort-records records outnames order-by db params outers groups))))))
                           (setq records (apply-limit-offset records
                                                             (stmt-select-limit stmt)
                                                             (stmt-select-offset stmt)
