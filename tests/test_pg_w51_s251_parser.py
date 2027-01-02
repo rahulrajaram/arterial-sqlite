@@ -202,9 +202,10 @@ class TestW51S251AlterParser(unittest.TestCase):
     (assert-err "ALTER TABLE t ALTER COLUMN a SET DEFAULT 1" :unsupported "flag off set default")
     (assert-err "ALTER TABLE t ALTER COLUMN a DROP DEFAULT" :unsupported "flag off drop default")
     (assert-err "ALTER TABLE t ALTER COLUMN a TYPE bigint" :unsupported "flag off alter type"))
-  ;; Confirm constraints.sql:309 UNIQUE NULLS NOT DISTINCT still raises 0A000
-  (assert-err "CREATE TABLE UNIQUE_TBL (i int UNIQUE NULLS NOT DISTINCT, t text)"
-              :unsupported "unique nulls not distinct -> 0A000")
+  ;; Confirm constraints.sql:309 UNIQUE NULLS NOT DISTINCT parses cleanly in Wave 52 (S255)
+  (let ((st (parse-sql "CREATE TABLE UNIQUE_TBL (i int UNIQUE NULLS NOT DISTINCT, t text)")))
+    (assert-equal (stmt-create-table-uniques st) '((:unique-nnd ("i")))
+                  "unique nulls not distinct -> (:unique-nnd (\"i\"))"))
   (format t "PASS-ALTER-COL-PG~%"))
 '''
         out = _run_lisp(expr, dialect="pg")

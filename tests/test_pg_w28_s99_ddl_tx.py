@@ -325,10 +325,10 @@ class TestW28S99DdlTx(unittest.TestCase):
                                                  :right (asql.sql::make-lit-expr :value 10)))
                                 nil)
 
-                ;; UNIQUE NULLS NOT DISTINCT explicitly rejected with 0A000
+                ;; UNIQUE NULLS NOT DISTINCT enforced in Wave 52 (S256) -> 23505 on duplicate NULLs
                 (execute-sql db "CREATE TABLE nnd (x INT)" nil)
                 (execute-sql db "INSERT INTO nnd VALUES (NULL), (NULL)" nil)
-                (assert (equal "0A000"
+                (assert (equal "23505"
                                (err-code (lambda ()
                                            (exec-statement db (asql.sql:make-stmt-alter-add-constraint
                                                                :table "nnd" :cname "uq_nnd"

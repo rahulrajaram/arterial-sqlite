@@ -4660,7 +4660,8 @@ Returns an FK-DEF describing the reference."
   (let ((name (parse-name "column name"))
         (type "BLOB")
         (type-given nil)
-        (notnull nil) (pk nil) (pk-desc nil) (uniq nil) (default nil)
+        (notnull nil) (pk nil) (pk-desc nil) (uniq nil) (uniq-nnd nil)
+        (default nil)
         (default-text nil) (autoincrement nil)
         (checks nil) (refs nil)
         (collation "BINARY")
@@ -4689,7 +4690,9 @@ Returns an FK-DEF describing the reference."
            (let ((not-p (accept-kw "not")))
              (expect-kw "distinct")
              (when not-p
-               (unsupported "UNIQUE NULLS NOT DISTINCT is not supported"))))
+               (if *pg-enable-next-ast*
+                   (setq uniq-nnd t)
+                   (unsupported "UNIQUE NULLS NOT DISTINCT is not supported")))))
          (when (postgres-dialect-p)
            (multiple-value-bind (def init-def saw) (parse-opt-deferrable-clause)
              (declare (ignore def))
@@ -4745,20 +4748,22 @@ Returns an FK-DEF describing the reference."
       (setq notnull t))
     (when (and gen-expr (null gen-text))
       (setq gen-text ""))
-    (make-col-def :name name :type type :not-null (or notnull pk)
-                  :primary-key pk :unique uniq :default default
-                  :default-text default-text
-                  :not-null-declared notnull
-                  :type-given type-given
-                  :collation collation
-                  :generated-expr gen-expr
-                  :generated-text gen-text
-                  :generated-stored-p gen-stored
-                  :pk-ordinal (if pk 1 nil)
-                  :pk-desc pk-desc
-                  :autoincrement autoincrement
-                  :checks (nreverse checks)
-                  :references (nreverse refs))))
+    (values
+     (make-col-def :name name :type type :not-null (or notnull pk)
+                   :primary-key pk :unique uniq :default default
+                   :default-text default-text
+                   :not-null-declared notnull
+                   :type-given type-given
+                   :collation collation
+                   :generated-expr gen-expr
+                   :generated-text gen-text
+                   :generated-stored-p gen-stored
+                   :pk-ordinal (if pk 1 nil)
+                   :pk-desc pk-desc
+                   :autoincrement autoincrement
+                   :checks (nreverse checks)
+                   :references (nreverse refs))
+     uniq-nnd)))
 
 (defun parse-single-key-column (cols kind)
   (when (/= (length cols) 1)
@@ -4798,26 +4803,32 @@ MARK-UNIQUES the accumulated list of UNIQUE column-name lists."
              (unsupported "INITIALLY DEFERRED PRIMARY KEY constraints are not supported"))))
        (values cols mark-uniques)))
     ((accept-kw "unique")
-     (when (and (postgres-dialect-p) (accept-kw "nulls"))
-       (let ((not-p (accept-kw "not")))
-         (expect-kw "distinct")
-         (when not-p
-           (unsupported "UNIQUE NULLS NOT DISTINCT is not supported"))))
-     (expect-punct "(")
-     (let ((cols nil) (go-on t))
-       (do ()
-           ((not go-on) (setq cols (nreverse cols)))
-         (multiple-value-bind (nm desc) (parse-indexed-column-name)
-           (declare (ignore desc))
-           (push nm cols))
-         (setq go-on (accept-punct ",")))
-       (expect-punct ")")
-       (when (postgres-dialect-p)
-         (multiple-value-bind (def init-def saw) (parse-opt-deferrable-clause)
-           (declare (ignore def))
-           (when (and saw init-def)
-             (unsupported "INITIALLY DEFERRED UNIQUE constraints are not supported"))))
-       (values mark-pk (cons cols mark-uniques))))
+     (let ((uniq-nnd nil))
+       (when (and (postgres-dialect-p) (accept-kw "nulls"))
+         (let ((not-p (accept-kw "not")))
+           (expect-kw "distinct")
+           (when not-p
+             (if *pg-enable-next-ast*
+                 (setq uniq-nnd t)
+                 (unsupported "UNIQUE NULLS NOT DISTINCT is not supported")))))
+       (expect-punct "(")
+       (let ((cols nil) (go-on t))
+         (do ()
+             ((not go-on) (setq cols (nreverse cols)))
+           (multiple-value-bind (nm desc) (parse-indexed-column-name)
+             (declare (ignore desc))
+             (push nm cols))
+           (setq go-on (accept-punct ",")))
+         (expect-punct ")")
+         (when (postgres-dialect-p)
+           (multiple-value-bind (def init-def saw) (parse-opt-deferrable-clause)
+             (declare (ignore def))
+             (when (and saw init-def)
+               (unsupported "INITIALLY DEFERRED UNIQUE constraints are not supported"))))
+         (values mark-pk (cons (if uniq-nnd
+                                   (list :unique-nnd cols)
+                                   cols)
+                               mark-uniques)))))
     (t (unsupported "table CONSTRAINT form is not supported"))))
 
 (defun parse-table-foreign-key ()
@@ -5041,7 +5052,10 @@ explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
                   (kw-p tok "exclude")
                   (or (kw-at-p 1 "using") (punct-at-p 1 "(")))
              (unsupported "EXCLUDE constraints are not supported"))
-            (t (push (parse-col-def) cols))))
+            (t (multiple-value-bind (cd uniq-nnd) (parse-col-def)
+                 (push cd cols)
+                 (when uniq-nnd
+                   (push (list :unique-nnd (list (col-def-name cd))) mark-uniques))))))
         (setq more (accept-punct ","))))
     (expect-punct ")")
     ;; PostgreSQL table options after column list: WITH (...), INHERITS (...), PARTITION BY ...
@@ -5121,17 +5135,25 @@ explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
                                (col-def-pk-ordinal col) ord
                                (col-def-pk-desc col) desc))))))))
     (dolist (ulist (nreverse mark-uniques))
-      (let ((all-local t))
-        (dolist (nm ulist)
+      (let* ((nnd-p (and (consp ulist) (eq (first ulist) :unique-nnd)))
+             (ucols (if nnd-p (second ulist) ulist))
+             (all-local t))
+        (dolist (nm ucols)
           (unless (find nm cols :key #'col-def-name :test #'string=)
             (if inherits
                 (setq all-local nil)
                 (unsupported "UNIQUE constraint names unknown column ~A" nm))))
-        (if (and all-local (= (length ulist) 1))
-            (setf (col-def-unique (find (first ulist) cols
-                                        :key #'col-def-name :test #'string=))
-                  t)
-            (push (copy-list ulist) uniques))))
+        (if (and all-local (= (length ucols) 1))
+            (progn
+              (setf (col-def-unique (find (first ucols) cols
+                                          :key #'col-def-name :test #'string=))
+                    t)
+              (when nnd-p
+                (push (list :unique-nnd (copy-list ucols)) uniques)))
+            (push (if nnd-p
+                      (list :unique-nnd (copy-list ucols))
+                      (copy-list ucols))
+                  uniques))))
     ;; AUTOINCREMENT requires exactly one INTEGER PRIMARY KEY column
     (let ((auto-cols nil)
           (pk-cols nil))
@@ -5800,6 +5822,81 @@ Options plist keys (in source order; omitted keys are absent):
                              :authorization authorization
                              :elements (nreverse elements))))
 
+(defun %parse-pg-role-name (&optional (what "role name"))
+  "Parse a PostgreSQL role name (identifier, quoted identifier, or string literal)."
+  (let* ((pos *tpos*)
+         (kind (svref *tkinds* pos)))
+    (if (or (eq kind :ident) (eq kind :qident) (eq kind :str))
+        (let ((val (svref *tvals* pos)))
+          (when (< pos (1- *tlen*)) (incf *tpos*))
+          val)
+        (syntax-err "expected ~A" what))))
+
+(defun parse-create-role (&optional is-user)
+  "Parse PostgreSQL `CREATE {ROLE | USER} name [WITH] [option ...]' into a
+`stmt-create-role' AST. Options is an alist preserving source order:
+  (:superuser . t|nil), (:createdb . t|nil), (:createrole . t|nil),
+  (:inherit . t|nil), (:login . t|nil), (:replication . t|nil),
+  (:bypassrls . t|nil), (:connection-limit . <int>),
+  (:password . <string|nil>), (:valid-until . <string>),
+  (:in-role . <names>), (:role . <names>),
+  (:admin . <names>), (:user . <names>).
+CREATE USER defaults (:login . t) unless LOGIN/NOLOGIN is explicitly specified."
+  (let ((name (parse-name "role name"))
+        (opts nil))
+    (accept-kw "with")
+    (loop while (not (or (eof-now-p) (punct-p (peek) ";"))) do
+      (cond
+        ((accept-kw "superuser") (push (cons :superuser t) opts))
+        ((accept-kw "nosuperuser") (push (cons :superuser nil) opts))
+        ((accept-kw "createdb") (push (cons :createdb t) opts))
+        ((accept-kw "nocreatedb") (push (cons :createdb nil) opts))
+        ((accept-kw "createrole") (push (cons :createrole t) opts))
+        ((accept-kw "nocreaterole") (push (cons :createrole nil) opts))
+        ((accept-kw "inherit") (push (cons :inherit t) opts))
+        ((accept-kw "noinherit") (push (cons :inherit nil) opts))
+        ((accept-kw "login") (push (cons :login t) opts))
+        ((accept-kw "nologin") (push (cons :login nil) opts))
+        ((accept-kw "replication") (push (cons :replication t) opts))
+        ((accept-kw "noreplication") (push (cons :replication nil) opts))
+        ((accept-kw "bypassrls") (push (cons :bypassrls t) opts))
+        ((accept-kw "nobypassrls") (push (cons :bypassrls nil) opts))
+        ((accept-kw "connection")
+         (expect-kw "limit")
+         (push (cons :connection-limit (%parse-pg-seq-int "CONNECTION LIMIT")) opts))
+        ((accept-kw "password")
+         (cond
+           ((accept-kw "null")
+            (push (cons :password nil) opts))
+           ((eq (svref *tkinds* *tpos*) :str)
+            (let ((val (svref *tvals* *tpos*)))
+              (advance-tok)
+              (push (cons :password val) opts)))
+           (t
+            (syntax-err "expected string literal or NULL after PASSWORD"))))
+        ((accept-kw "valid")
+         (expect-kw "until")
+         (unless (eq (svref *tkinds* *tpos*) :str)
+           (syntax-err "expected string literal after VALID UNTIL"))
+         (let ((val (svref *tvals* *tpos*)))
+           (advance-tok)
+           (push (cons :valid-until val) opts)))
+        ((accept-kw "in")
+         (expect-kw "role")
+         (push (cons :in-role (parse-comma-list (lambda () (parse-name "role name")))) opts))
+        ((accept-kw "role")
+         (push (cons :role (parse-comma-list (lambda () (parse-name "role name")))) opts))
+        ((accept-kw "admin")
+         (push (cons :admin (parse-comma-list (lambda () (parse-name "role name")))) opts))
+        ((accept-kw "user")
+         (push (cons :user (parse-comma-list (lambda () (parse-name "role name")))) opts))
+        (t
+         (syntax-err "unrecognized CREATE ROLE option: ~A" (token-val (peek))))))
+    (let ((ordered (nreverse opts)))
+      (when (and is-user (not (assoc :login ordered)))
+        (setq ordered (cons (cons :login t) ordered)))
+      (make-stmt-create-role :name name :options ordered))))
+
 (defun parse-create ()
   (let ((start (progn (expect-kw "create") (1- *tpos*)))
         (or-replace nil)
@@ -5916,6 +6013,21 @@ Options plist keys (in source order; omitted keys are absent):
          (when recursive (syntax-err "RECURSIVE is not valid for SEQUENCE"))
          (when unique (syntax-err "UNIQUE is not valid before SEQUENCE"))
          (parse-create-sequence temp))
+        ((and (postgres-dialect-p)
+              (or (kw-at-p 0 "role")
+                  (kw-at-p 0 "user")))
+         (let* ((is-user (kw-at-p 0 "user"))
+                (kw (string-upcase (svref *tvals* *tpos*))))
+           (if *pg-enable-next-ast*
+               (progn
+                 (when or-replace (syntax-err "OR REPLACE is not valid for ~A" kw))
+                 (when recursive (syntax-err "RECURSIVE is not valid for ~A" kw))
+                 (when unique (syntax-err "UNIQUE is not valid before ~A" kw))
+                 (when temp (syntax-err "TEMPORARY is not valid for ~A" kw))
+                 (advance-tok)
+                 (parse-create-role is-user))
+               (unsupported "CREATE ~:[~;OR REPLACE ~]~A is not supported"
+                            or-replace kw))))
         ((and (postgres-dialect-p)
               (eq (svref *tkinds* *tpos*) :ident)
               (member (svref *tvals* *tpos*)
@@ -6094,6 +6206,21 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
                         (using-expr (when (accept-kw "using")
                                       (parse-expr))))
                    (list :alter-type table col new-type using-expr)))
+                ((and (kw-at-p 0 "set") (kw-at-p 1 "storage"))
+                 (advance-tok) (advance-tok)
+                 (let* ((mode-tok (peek))
+                        (mode (if (eq (token-kind mode-tok) :ident)
+                                  (string-downcase (token-val mode-tok))
+                                  nil)))
+                   (cond
+                     ((member mode '("plain" "external" "extended" "main") :test #'string=)
+                      (advance-tok)
+                      (list :alter-col-set-storage table col (intern (string-upcase mode) :keyword)))
+                     (mode
+                      (error 'sql-runtime-error :code "22023"
+                             :message (format nil "invalid storage type \"~A\"" mode)))
+                     (t
+                      (syntax-err "expected PLAIN, EXTERNAL, EXTENDED, or MAIN after SET STORAGE")))))
                 (t
                  (unsupported "ALTER TABLE ... ALTER COLUMN action is not supported"))))))
          (unsupported "ALTER TABLE ... ALTER COLUMN/CONSTRAINT is not supported")))
@@ -6308,6 +6435,17 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
                               :cascade cascade)))
     ((and (postgres-dialect-p) (accept-kw "function"))
      (parse-drop-function))
+    ((and (postgres-dialect-p)
+          (or (kw-at-p 0 "role")
+              (kw-at-p 0 "user")))
+     (let ((kw (string-upcase (svref *tvals* *tpos*))))
+       (if *pg-enable-next-ast*
+           (progn
+             (advance-tok)
+             (let ((ie (parse-if-exists))
+                   (names (parse-comma-list (lambda () (parse-name "role name")))))
+               (make-stmt-drop-role :names names :if-exists ie)))
+           (unsupported "DROP ~A is not supported" kw))))
     ((and (postgres-dialect-p)
           (eq (svref *tkinds* *tpos*) :ident)
           (member (svref *tvals* *tpos*)
@@ -6534,15 +6672,39 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
           (if isolation
               (make-stmt-set :name "default_transaction_isolation" :value isolation)
               (make-stmt-set :name "default_transaction_read_only"
-                             :value (if (eq read-only :read-only) "on" "off")))))))
-  (when (and (postgres-dialect-p)
-             (or (and (kw-at-p 0 "role")
-                      (not (punct-at-p 1 "="))
-                      (not (kw-at-p 1 "to")))
-                 (kw-at-p 0 "authorization")
-                 (and (kw-at-p 0 "session")
-                      (kw-at-p 1 "authorization"))))
-    (unsupported "SET ROLE/SESSION AUTHORIZATION is not supported"))
+                             :value (if (eq read-only :read-only) "on" "off"))))))
+    (when (and (postgres-dialect-p)
+               (or (and (kw-at-p 0 "role")
+                        (not (punct-at-p 1 "="))
+                        (not (kw-at-p 1 "to")))
+                   (kw-at-p 0 "authorization")
+                   (and (kw-at-p 0 "session")
+                        (kw-at-p 1 "authorization"))))
+      (if *pg-enable-next-ast*
+          (cond
+            ((accept-kw "role")
+             (let ((rname (if (accept-kw "none")
+                              nil
+                              (%parse-pg-role-name "role name"))))
+               (return-from parse-set
+                 (make-stmt-set-role :name rname :kind :role :reset-p nil))))
+            ((and saw-session (accept-kw "authorization"))
+             (let ((rname (if (accept-kw "default")
+                              nil
+                              (%parse-pg-role-name "role name"))))
+               (return-from parse-set
+                 (make-stmt-set-role :name rname :kind :session-authorization :reset-p nil))))
+            ((and (kw-at-p 0 "session") (kw-at-p 1 "authorization"))
+             (advance-tok)
+             (advance-tok)
+             (let ((rname (if (accept-kw "default")
+                              nil
+                              (%parse-pg-role-name "role name"))))
+               (return-from parse-set
+                 (make-stmt-set-role :name rname :kind :session-authorization :reset-p nil))))
+            (t
+             (syntax-err "expected SESSION before AUTHORIZATION")))
+          (unsupported "SET ROLE/SESSION AUTHORIZATION is not supported"))))
   (when (accept-kw "transaction")
     (when (and (postgres-dialect-p) (accept-kw "snapshot"))
       (parse-expr)
@@ -6585,9 +6747,21 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
 (defun parse-reset ()
   (expect-kw "reset")
   (when (and (postgres-dialect-p)
+             *pg-enable-next-ast*
+             (kw-at-p 0 "role"))
+    (advance-tok)
+    (return-from parse-reset
+      (make-stmt-set-role :name nil :kind :role :reset-p t)))
+  (when (and (postgres-dialect-p)
              (kw-at-p 0 "session")
              (kw-at-p 1 "authorization"))
-    (unsupported "RESET SESSION AUTHORIZATION is not supported"))
+    (if *pg-enable-next-ast*
+        (progn
+          (advance-tok)
+          (advance-tok)
+          (return-from parse-reset
+            (make-stmt-set-role :name nil :kind :session-authorization :reset-p t)))
+        (unsupported "RESET SESSION AUTHORIZATION is not supported")))
   (make-stmt-reset :name (parse-setting-name)))
 
 ;;;; ---------------------------------------------------------------------------
