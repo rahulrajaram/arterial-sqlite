@@ -348,6 +348,20 @@ class DropSchemaEngineTests(unittest.TestCase):
                            :columns (vector c-id c-col)
                            :foreign-keys (list t-fk))))
 
+  ;; Surviving schema s_keep with its OWN s_keep.lit_only and s_keep.child_same
+  ;; holding an UNQUALIFIED FK "lit_only": must NOT be stripped when public.lit_only drops!
+  (setf (gethash "s_keep.lit_only" (asql-db-tables db))
+        (make-asql-table :name "s_keep.lit_only"
+                         :columns (vector (make-colinfo :name "id" :type "INTEGER" :primary-key t))))
+  (let ((s-col (make-colinfo :name "lid" :type "INTEGER"
+                             :fks (list (make-fk-def :parent "lit_only" :cols '("id")))))
+        (s-id (make-colinfo :name "id" :type "INTEGER" :primary-key t))
+        (s-tfk (list "fk_local_lit" (make-fk-def :parent "lit_only" :cols '("id")))))
+    (setf (gethash "s_keep.child_same" (asql-db-tables db))
+          (make-asql-table :name "s_keep.child_same"
+                           :columns (vector s-id s-col)
+                           :foreign-keys (list s-tfk))))
+
   ;; Permanent view and dependent TEMP view
   (exec-sql db "CREATE VIEW pv AS SELECT 1 AS a")
   (exec-sql db "CREATE TEMP VIEW tv AS SELECT * FROM pv")
@@ -383,6 +397,15 @@ class DropSchemaEngineTests(unittest.TestCase):
     (assert-true ct "s_keep.child_lit preserved")
     (assert-true (null (colinfo-fks lid-col)) "child_lit col FK to literal public.lit_only stripped")
     (assert-true (null (asql-table-foreign-keys ct)) "child_lit table FK to literal public.lit_only stripped"))
+
+  ;; Unqualified FK "lit_only" inside surviving s_keep.child_same resolves to s_keep.lit_only
+  ;; and MUST NOT be stripped when literal public.lit_only is dropped!
+  (assert-true (gethash "s_keep.lit_only" (asql-db-tables db)) "s_keep.lit_only preserved")
+  (let* ((cs (gethash "s_keep.child_same" (asql-db-tables db)))
+         (lid-col (find "lid" (asql-table-columns cs) :key #'colinfo-name :test #'string=)))
+    (assert-true cs "s_keep.child_same preserved")
+    (assert-true (colinfo-fks lid-col) "child_same unqualified col FK preserved")
+    (assert-true (asql-table-foreign-keys cs) "child_same unqualified table FK preserved"))
 
   ;; Shadowing TEMP table AND temp view referencing it must still exist with its row!
   (let ((tt (gethash "shared_nm" (db-temp-tables db))))

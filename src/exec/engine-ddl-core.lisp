@@ -6673,24 +6673,32 @@ FTS5 metadata drop, and cross-schema child FK stripping on surviving tables."
             (fts5-drop-table db lk)))
       ;; 4. Strip child FKs from surviving tables referencing any dropped literal public key.
       (when tbls
-        (flet ((fk-parent-dropped-p (parent)
+        (flet ((fk-parent-dropped-p (child-schema parent)
                  (let ((p-lc (and (stringp parent) (string-downcase parent))))
                    (and p-lc
                         (or (member p-lc literal-lc :test #'string=)
-                            (and (not (%sql-name-has-dot-p parent))
+                            ;; An unqualified FK parent resolves against the surviving
+                            ;; child's own schema; only treat it as `public.<p>' when
+                            ;; the child itself is in `public' (child-schema is NIL).
+                            (and (null child-schema)
+                                 (not (%sql-name-has-dot-p parent))
                                  (not (gethash parent tbls))
                                  (member (concatenate 'string "public." p-lc)
                                          literal-lc :test #'string=)))))))
           (maphash (lambda (tname tbl)
-                     (let ((cols (asql-table-columns tbl))
-                           (changed nil))
+                     (let* ((child-sc (multiple-value-bind (sc base) (db-schema-qualifier tname)
+                                        (declare (ignore base))
+                                        (db-normal-schema-name sc)))
+                            (cols (asql-table-columns tbl))
+                            (changed nil))
                        (dotimes (i (length cols))
                          (let* ((c (aref cols i))
                                 (fks (colinfo-fks c)))
                            (when fks
                              (let ((kept (remove-if
                                           (lambda (fk)
-                                            (fk-parent-dropped-p (asql.sql::fk-def-parent fk)))
+                                            (fk-parent-dropped-p child-sc
+                                                                 (asql.sql::fk-def-parent fk)))
                                           fks)))
                                (when (/= (length kept) (length fks))
                                  (let ((nc (copy-colinfo c)))
@@ -6701,7 +6709,8 @@ FTS5 metadata drop, and cross-schema child FK stripping on surviving tables."
                          (when tfks
                            (let ((kept (remove-if
                                         (lambda (entry)
-                                          (fk-parent-dropped-p (asql.sql::fk-def-parent (second entry))))
+                                          (fk-parent-dropped-p child-sc
+                                                               (asql.sql::fk-def-parent (second entry))))
                                         tfks)))
                              (when (/= (length kept) (length tfks))
                                (setf (asql-table-foreign-keys tbl) kept
