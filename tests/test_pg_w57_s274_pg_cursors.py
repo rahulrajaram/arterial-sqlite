@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Wave 57 S274 tests: src/exec/pg-cursors.lisp (FETCH / MOVE / CLOSE).
 
-Exercises `exec-fetch`, `exec-move`, `exec-close`, and `pg-close-all-cursors`
-directly against `*db-pg-cursors*` populated via `stmt-declare-cursor` ASTs,
-and checks exact parity with live PostgreSQL 17.12 positioning, tags, and
-SQLSTATEs.
+Exercises `exec-fetch`, `exec-move`, `exec-close`, `pg-close-all-cursors`, and
+the exported lifecycle hooks (`pg-cursor-on-declare`, `pg-cursor-on-tx-commit`,
+`pg-cursor-on-tx-rollback`, `pg-cursor-on-savepoint`,
+`pg-cursor-on-savepoint-rollback`, `pg-cursor-on-release-savepoint`) against
+`*db-pg-cursors*` populated via `stmt-declare-cursor` ASTs.
 """
 
 from __future__ import annotations
@@ -36,13 +37,27 @@ def _run_test(body: str, dialect: str = "pg") -> str:
         f'(labels ((p1 (sql) (first (asql.sql:parse-sql-all sql)))\n'
         f'         (ex (sql) (execute-sql db sql))\n'
         f'         (ex-ast (ast) (exec-statement-1 db ast nil))\n'
-        f'         (decl (name opts sql)\n'
-        f'           (ex-ast (asql.sql:make-stmt-declare-cursor\n'
-        f'                    :name name :options opts :query (p1 sql))))\n'
+        f'         (tx-begin () (ex "BEGIN"))\n'
+        f'         (tx-commit () (prog1 (ex "COMMIT") (pg-cursor-on-tx-commit db)))\n'
+        f'         (tx-rollback () (prog1 (ex "ROLLBACK") (pg-cursor-on-tx-rollback db)))\n'
+        f'         (sp (name)\n'
+        f'           (ex (format nil "SAVEPOINT ~A" name))\n'
+        f'           (pg-cursor-on-savepoint db name))\n'
+        f'         (sp-rollback (name)\n'
+        f'           (ex (format nil "ROLLBACK TO SAVEPOINT ~A" name))\n'
+        f'           (pg-cursor-on-savepoint-rollback db name))\n'
+        f'         (sp-release (name)\n'
+        f'           (ex (format nil "RELEASE SAVEPOINT ~A" name))\n'
+        f'           (pg-cursor-on-release-savepoint db name))\n'
+        f'         (decl (name opts sql &optional params)\n'
+        f'           (let ((q (p1 sql)))\n'
+        f'             (ex-ast (asql.sql:make-stmt-declare-cursor\n'
+        f'                      :name name :options opts :query q))\n'
+        f'             (pg-cursor-on-declare db name opts q params)))\n'
         f'         (assert-true (cond msg)\n'
         f'           (unless cond (error "ASSERT-TRUE failed: ~A" msg)))\n'
         f'         (assert-eq (a b msg)\n'
-        f'           (unless (equalp a b)\n'
+        f'           (unless (equal a b)\n'
         f'             (error "ASSERT-EQ failed (~A): got ~S, expected ~S" msg a b)))\n'
         f'         (assert-fetch (res cols rows tag msg)\n'
         f'           (assert-eq (exec-result-command-p res) t (concatenate \'string msg " command-p"))\n'
@@ -65,7 +80,8 @@ def _run_test(body: str, dialect: str = "pg") -> str:
         f'           (handler-case\n'
         f'               (progn (funcall fn) (error "ASSERT-UNSUP failed (~A): no error raised" msg))\n'
         f'             (sql-unsupported-error () t))))\n'
-        f'  (declare (ignorable #\'p1 #\'ex #\'ex-ast #\'decl #\'assert-true #\'assert-eq\n'
+        f'  (declare (ignorable #\'p1 #\'ex #\'ex-ast #\'tx-begin #\'tx-commit #\'tx-rollback\n'
+        f'                      #\'sp #\'sp-rollback #\'sp-release #\'decl #\'assert-true #\'assert-eq\n'
         f'                      #\'assert-fetch #\'assert-move #\'assert-err #\'assert-unsup))\n'
         f'{body}\n'
         f'  (format t "OK~%")))\n'
@@ -96,7 +112,10 @@ class TestPgW57S274PgCursors(unittest.TestCase):
     def test_exports_present(self) -> None:
         out = _run_test(
             """
-            (dolist (name '("EXEC-FETCH" "EXEC-MOVE" "EXEC-CLOSE" "PG-CLOSE-ALL-CURSORS"))
+            (dolist (name '("EXEC-FETCH" "EXEC-MOVE" "EXEC-CLOSE" "PG-CLOSE-ALL-CURSORS"
+                            "PG-CURSOR-ON-DECLARE" "PG-CURSOR-ON-TX-COMMIT"
+                            "PG-CURSOR-ON-TX-ROLLBACK" "PG-CURSOR-ON-SAVEPOINT"
+                            "PG-CURSOR-ON-SAVEPOINT-ROLLBACK" "PG-CURSOR-ON-RELEASE-SAVEPOINT"))
               (multiple-value-bind (sym status) (find-symbol name :asql.exec)
                 (assert-true sym (format nil "symbol ~A exists" name))
                 (assert-eq status :external (format nil "symbol ~A exported" name))
@@ -110,7 +129,7 @@ class TestPgW57S274PgCursors(unittest.TestCase):
             """
             (ex "CREATE TABLE t (id INT)")
             (ex "INSERT INTO t VALUES (1), (2), (3), (4), (5)")
-            (ex "BEGIN")
+            (tx-begin)
             (decl "C1" '(:scroll t) "SELECT id FROM t ORDER BY id")
 
             ;; Exact PG 17.12 sequence
@@ -234,16 +253,20 @@ class TestPgW57S274PgCursors(unittest.TestCase):
             (assert-fetch (exec-fetch db '(:fetch :prior nil "ce") nil) '("id") nil "FETCH 0" "empty prior")
             (assert-fetch (exec-fetch db '(:fetch :all nil "ce") nil) '("id") nil "FETCH 0" "empty all")
             (assert-fetch (exec-fetch db '(:fetch :backward :all "ce") nil) '("id") nil "FETCH 0" "empty backward all")
-            (ex "ROLLBACK")
+            (tx-rollback)
+            (assert-eq (gethash db *db-pg-cursor-states*) nil "states cleared immediately on rollback")
             """
         )
         self.assertIn("OK", out)
 
-    def test_close_hold_rollback_lazy_and_errors(self) -> None:
+    def test_snapshot_hold_savepoints_noscroll_isolation_and_cas(self) -> None:
         out = _run_test(
             """
             (ex "CREATE TABLE t (id INT, label TEXT)")
             (ex "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+
+            ;; Case-sensitive equality check in assert-eq (equal, not equalp)
+            (assert-true (not (equal "FETCH 1" "fetch 1")) "sanity case-sensitive")
 
             ;; Missing cursor -> 34000
             (assert-err (lambda () (exec-fetch db '(:fetch :next 1 "missing") nil)) "34000" "fetch missing")
@@ -256,7 +279,7 @@ class TestPgW57S274PgCursors(unittest.TestCase):
             (assert-err (lambda () (exec-close db '(:close ""))) "42601" "empty close name")
 
             ;; CLOSE and CLOSE ALL
-            (ex "BEGIN")
+            (tx-begin)
             (decl "c_a" nil "SELECT id FROM t ORDER BY id")
             (decl "c_b" nil "SELECT id FROM t ORDER BY id")
             (assert-fetch (exec-fetch db '(:fetch :next 1 "c_a") nil) '("id") '((1)) "FETCH 1" "c_a row 1")
@@ -268,77 +291,166 @@ class TestPgW57S274PgCursors(unittest.TestCase):
             (assert-eq (exec-result-tag (exec-close db '(:close :all))) "CLOSE CURSOR" "close all tag")
             (assert-err (lambda () (exec-fetch db '(:fetch :next 1 "c_b") nil)) "34000" "c_b closed by ALL")
             (assert-eq (gethash db *db-pg-cursor-states*) nil "states cleared on close all")
-            (ex "COMMIT")
+            (tx-commit)
+            (assert-eq (gethash db *db-pg-cursor-states*) nil "states empty on commit")
 
-            ;; WITH HOLD survives COMMIT with position preserved; non-HOLD removed
-            (ex "BEGIN")
+            ;; DECLARE-time snapshot: post-DECLARE INSERT is NOT visible!
+            (tx-begin)
+            (decl "csnap" '(:scroll t) "SELECT id FROM t ORDER BY id")
+            (ex "INSERT INTO t VALUES (4, 'd')")
+            (assert-fetch (exec-fetch db '(:fetch :next 1 "csnap") nil)
+                          '("id") '((1)) "FETCH 1" "csnap row 1")
+            (ex "INSERT INTO t VALUES (5, 'e')")
+            (assert-fetch (exec-fetch db '(:fetch :forward :all "csnap") nil)
+                          '("id") '((2) (3)) "FETCH 2" "csnap sees only DECLARE-time snapshot")
+            (tx-rollback)
+            (assert-eq (gethash db *db-pg-cursor-states*) nil "csnap cleared on rollback")
+
+            ;; DECLARE-time params captured (different params passed at FETCH are ignored)
+            (tx-begin)
+            (decl "cp" nil "SELECT id FROM t WHERE id >= $1 ORDER BY id" #(2))
+            (assert-fetch (exec-fetch db '(:fetch :all nil "cp") #(99))
+                          '("id") '((2) (3)) "FETCH 2" "DECLARE-time params used")
+            (tx-rollback)
+
+            ;; WITH HOLD survives COMMIT -> BEGIN -> FETCH preserving exact position
+            (tx-begin)
             (decl "ch" '(:hold t :scroll t) "SELECT id, label FROM t ORDER BY id")
             (decl "cn" '(:scroll t) "SELECT id FROM t ORDER BY id")
             (assert-fetch (exec-fetch db '(:fetch :next 1 "ch") nil)
                           '("id" "label") '((1 "a")) "FETCH 1" "ch before commit")
             (assert-fetch (exec-fetch db '(:fetch :next 1 "cn") nil)
                           '("id") '((1)) "FETCH 1" "cn before commit")
-            (ex "COMMIT")
+            (tx-commit)
             (assert-err (lambda () (exec-fetch db '(:fetch :next 1 "cn") nil))
                         "34000" "non-HOLD gone after COMMIT")
+            (assert-eq (hash-table-count (gethash db *db-pg-cursor-states*)) 1
+                       "only WITH HOLD state survives COMMIT")
+            (tx-begin)
             (assert-fetch (exec-fetch db '(:fetch :next 1 "ch") nil)
-                          '("id" "label") '((2 "b")) "FETCH 1" "WITH HOLD keeps pos across COMMIT")
+                          '("id" "label") '((2 "b")) "FETCH 1" "WITH HOLD keeps pos across COMMIT->BEGIN")
+            (tx-rollback)
+            (assert-fetch (exec-fetch db '(:fetch :next 1 "ch") nil)
+                          '("id" "label") '((3 "c")) "FETCH 1" "pre-TX WITH HOLD survives ROLLBACK")
             (assert-eq (exec-result-tag (exec-close db '(:close "ch"))) "CLOSE CURSOR" "close ch")
+            (assert-eq (gethash db *db-pg-cursor-states*) nil "states empty after closing ch")
 
-            ;; Re-declaring after ROLLBACK starts cleanly at row 1
-            (ex "BEGIN")
-            (decl "cr" '(:scroll t) "SELECT id FROM t ORDER BY id")
-            (assert-fetch (exec-fetch db '(:fetch :next 1 "cr") nil) '("id") '((1)) "FETCH 1" "cr before rollback")
-            (ex "ROLLBACK")
-            (ex "BEGIN")
-            (decl "cr" '(:scroll t) "SELECT id FROM t ORDER BY id")
-            (assert-fetch (exec-fetch db '(:fetch :next 1 "cr") nil) '("id") '((1)) "FETCH 1" "cr fresh after rollback")
-            (ex "COMMIT")
+            ;; ROLLBACK of held cursor declared in TX does NOT resurrect stale state on identical re-DECLARE
+            (tx-begin)
+            (decl "chr" '(:hold t :scroll t) "SELECT id FROM t ORDER BY id")
+            (assert-fetch (exec-fetch db '(:fetch :next 1 "chr") nil)
+                          '("id") '((1)) "FETCH 1" "chr in tx")
+            (tx-rollback)
+            (assert-eq (gethash db *db-pg-cursor-states*) nil "tx-local WITH HOLD cleared on rollback")
+            (decl "chr" '(:hold t :scroll t) "SELECT id FROM t ORDER BY id")
+            (assert-fetch (exec-fetch db '(:fetch :next 1 "chr") nil)
+                          '("id") '((1)) "FETCH 1" "identical re-DECLARE starts fresh")
+            (exec-close db '(:close "chr"))
 
-            ;; Lazy materialization on first FETCH/MOVE + snapshot isolation after materialization
-            (ex "BEGIN")
-            (decl "cl" '(:scroll t) "SELECT id FROM t ORDER BY id")
-            (ex "INSERT INTO t VALUES (4, 'd')")
-            (assert-fetch (exec-fetch db '(:fetch :next 1 "cl") nil)
-                          '("id") '((1)) "FETCH 1" "cl materialize row 1")
-            (ex "INSERT INTO t VALUES (5, 'e')")
-            (assert-fetch (exec-fetch db '(:fetch :forward :all "cl") nil)
-                          '("id") '((2) (3) (4)) "FETCH 3" "cl sees row 4 (pre-fetch) not row 5 (post-fetch)")
-            (ex "ROLLBACK")
+            ;; SAVEPOINT + movement + CLOSE + new cursor + ROLLBACK TO SAVEPOINT + RELEASE
+            (tx-begin)
+            (decl "s_keep" '(:scroll t) "SELECT id FROM t ORDER BY id")
+            (decl "s_close" '(:scroll t) "SELECT id FROM t ORDER BY id")
+            (assert-fetch (exec-fetch db '(:fetch :next 1 "s_keep") nil) '("id") '((1)) "FETCH 1" "s_keep at 1")
+            (sp "sp1")
+            (assert-fetch (exec-fetch db '(:fetch :next 1 "s_keep") nil) '("id") '((2)) "FETCH 1" "s_keep moved to 2")
+            (exec-close db '(:close "s_close"))
+            (decl "s_new" '(:scroll t) "SELECT id FROM t ORDER BY id")
+            (sp-rollback "sp1")
+            (assert-fetch (exec-fetch db '(:fetch :next 1 "s_keep") nil)
+                          '("id") '((3)) "FETCH 1" "surviving cursor keeps moved pos")
+            (assert-err (lambda () (exec-fetch db '(:fetch :next 1 "s_close") nil))
+                        "34000" "closed cursor NOT resurrected by rollback to savepoint")
+            (assert-err (lambda () (exec-fetch db '(:fetch :next 1 "s_new") nil))
+                        "34000" "cursor declared after savepoint dropped")
+            (sp-release "sp1")
+            (assert-eq (gethash db *db-pg-cursor-savepoints*) nil "savepoint stack empty after release")
+            (tx-rollback)
 
-            ;; NO SCROLL rejects backward/random positioning with 55000
-            (ex "BEGIN")
+            ;; NO SCROLL position-aware checks (verified against live PG 17.12)
+            (ex "INSERT INTO t VALUES (4, 'd'), (5, 'e')")
+            (tx-begin)
             (decl "cns" '(:no-scroll t) "SELECT id FROM t ORDER BY id")
-            (assert-fetch (exec-fetch db '(:fetch :next 1 "cns") nil) '("id") '((1)) "FETCH 1" "no-scroll next")
+            (assert-fetch (exec-fetch db '(:fetch :next 1 "cns") nil) '("id") '((1)) "FETCH 1" "no-scroll next -> 1")
             (assert-err (lambda () (exec-fetch db '(:fetch :prior 1 "cns") nil)) "55000" "no-scroll prior")
             (assert-err (lambda () (exec-fetch db '(:fetch :first 1 "cns") nil)) "55000" "no-scroll first")
             (assert-err (lambda () (exec-fetch db '(:fetch :last 1 "cns") nil)) "55000" "no-scroll last")
-            (assert-err (lambda () (exec-fetch db '(:fetch :absolute 1 "cns") nil)) "55000" "no-scroll abs")
             (assert-err (lambda () (exec-fetch db '(:fetch :backward 1 "cns") nil)) "55000" "no-scroll backward")
             (assert-err (lambda () (exec-fetch db '(:fetch :relative -1 "cns") nil)) "55000" "no-scroll rel -1")
-            (assert-fetch (exec-fetch db '(:fetch :forward 1 "cns") nil) '("id") '((2)) "FETCH 1" "no-scroll forward")
-            (assert-fetch (exec-fetch db '(:fetch :backward -1 "cns") nil) '("id") '((3)) "FETCH 1" "no-scroll backward -1 (=forward)")
+            (assert-err (lambda () (exec-fetch db '(:fetch :absolute 1 "cns") nil)) "55000" "no-scroll abs 1 from row 1")
+            (assert-err (lambda () (exec-fetch db '(:fetch :absolute 0 "cns") nil)) "55000" "no-scroll abs 0 from row 1")
+            (assert-err (lambda () (exec-fetch db '(:fetch :absolute -1 "cns") nil)) "55000" "no-scroll abs -1")
+            (assert-err (lambda () (exec-fetch db '(:fetch :forward 0 "cns") nil)) "55000" "no-scroll FETCH FORWARD 0")
+            (assert-err (lambda () (exec-fetch db '(:fetch :backward 0 "cns") nil)) "55000" "no-scroll FETCH BACKWARD 0")
+            (assert-err (lambda () (exec-fetch db '(:fetch :relative 0 "cns") nil)) "55000" "no-scroll FETCH RELATIVE 0")
+            (assert-move (exec-move db '(:move :forward 0 "cns") nil) "MOVE 1" "no-scroll MOVE FORWARD 0")
+            (assert-move (exec-move db '(:move :backward 0 "cns") nil) "MOVE 1" "no-scroll MOVE BACKWARD 0")
+            (assert-move (exec-move db '(:move :relative 0 "cns") nil) "MOVE 1" "no-scroll MOVE RELATIVE 0")
+            (assert-fetch (exec-fetch db '(:fetch :absolute 3 "cns") nil) '("id") '((3)) "FETCH 1" "no-scroll FETCH ABSOLUTE 3 from row 1")
+            (assert-move (exec-move db '(:move :absolute 5 "cns") nil) "MOVE 1" "no-scroll MOVE ABSOLUTE 5 from row 3")
+            (assert-fetch (exec-fetch db '(:fetch :next 1 "cns") nil) '("id") nil "FETCH 0" "no-scroll next at EOF")
+            (tx-rollback)
 
-            ;; pg-close-all-cursors clears both maps
+            ;; Mutating a fetched row does not mutate cached cursor rows
+            (tx-begin)
+            (decl "cim" '(:scroll t) "SELECT id, label FROM t ORDER BY id")
+            (let* ((res (exec-fetch db '(:fetch :next 1 "cim") nil))
+                   (row (first (exec-result-rows res))))
+              (setf (char (second row) 0) #\\Z)
+              (setf (first row) 999))
+            (assert-fetch (exec-fetch db '(:fetch :relative 0 "cim") nil)
+                          '("id" "label") '((1 "a")) "FETCH 1" "cached row immutable after caller mutation")
+            (tx-rollback)
+
+            ;; Identically named cursors in two separate DB instances are isolated
+            (let ((db2 (open-db ":memory:")))
+              (execute-sql db2 "CREATE TABLE t (id INT)")
+              (execute-sql db2 "INSERT INTO t VALUES (100), (200)")
+              (tx-begin)
+              (execute-sql db2 "BEGIN")
+              (decl "shared_name" '(:scroll t) "SELECT id FROM t ORDER BY id")
+              (let ((q2 (p1 "SELECT id FROM t ORDER BY id")))
+                (exec-statement-1 db2 (asql.sql:make-stmt-declare-cursor
+                                       :name "shared_name" :options '(:scroll t) :query q2) nil)
+                (pg-cursor-on-declare db2 "shared_name" '(:scroll t) q2 nil))
+              (assert-fetch (exec-fetch db '(:fetch :next 1 "shared_name") nil)
+                            '("id") '((1)) "FETCH 1" "db1 cursor")
+              (assert-fetch (exec-fetch db2 '(:fetch :next 1 "shared_name") nil)
+                            '("id") '((100)) "FETCH 1" "db2 cursor isolated")
+              (pg-close-all-cursors db2)
+              (assert-fetch (exec-fetch db '(:fetch :next 1 "shared_name") nil)
+                            '("id") '((2)) "FETCH 1" "db1 unaffected by db2 close-all")
+              (tx-rollback))
+
+            ;; Optimistic generation check rejects stale publish and returns :retry with live copy
+            (tx-begin)
+            (decl "ccas" '(:scroll t) "SELECT id FROM t ORDER BY id")
+            (let* ((cur-def (gethash "ccas" (gethash db *db-pg-cursors*)))
+                   (stale (copy-pg-cursor-state (gethash "ccas" (gethash db *db-pg-cursor-states*)))))
+              ;; Advance real cursor 0 -> 1
+              (assert-fetch (exec-fetch db '(:fetch :next 1 "ccas") nil) '("id") '((1)) "FETCH 1" "advance real")
+              (let ((candidate (copy-pg-cursor-state stale)))
+                (setf (pg-cursor-state-pos candidate) 4
+                      (pg-cursor-state-generation candidate) 1)
+                (multiple-value-bind (status retry-st)
+                    (with-type-catalog-lock
+                      (%pg-cursor-publish-step-locked db "ccas" cur-def stale candidate t))
+                  (assert-eq status :retry "stale generation triggers :retry")
+                  (assert-eq (pg-cursor-state-pos retry-st) 0 "retry returns live pos")
+                  (assert-eq (pg-cursor-state-generation retry-st) 1 "retry returns live gen")))
+              ;; Real position unchanged after rejected stale publish
+              (assert-fetch (exec-fetch db '(:fetch :next 1 "ccas") nil) '("id") '((2)) "FETCH 1" "no lost update"))
+            (tx-rollback)
+
+            ;; pg-close-all-cursors clears cursors, states, and savepoints
+            (tx-begin)
+            (decl "cx" nil "SELECT id FROM t ORDER BY id")
+            (sp "sx")
             (pg-close-all-cursors db)
             (assert-eq (gethash db *db-pg-cursors*) nil "pg-close-all clears cursors")
             (assert-eq (gethash db *db-pg-cursor-states*) nil "pg-close-all clears states")
-            (ex "ROLLBACK")
-
-            ;; Parameterized cursor query via params on first FETCH
-            (ex "BEGIN")
-            (decl "cp" nil "SELECT id FROM t WHERE id >= $1 ORDER BY id")
-            (assert-fetch (exec-fetch db '(:fetch :all nil "cp") #(2))
-                          '("id") '((2) (3)) "FETCH 2" "params passed on materialize")
-            (ex "ROLLBACK")
-
-            ;; pg-cursor-def remains untouched (no extra slots / state mutated onto it)
-            (ex "BEGIN")
-            (decl "cu" nil "SELECT id FROM t ORDER BY id")
-            (let ((def (gethash "cu" (gethash db *db-pg-cursors*))))
-              (assert-fetch (exec-fetch db '(:fetch :next 1 "cu") nil) '("id") '((1)) "FETCH 1" "cu fetch")
-              (assert-eq (gethash "cu" (gethash db *db-pg-cursors*)) def "pg-cursor-def untouched"))
-            (ex "ROLLBACK")
+            (assert-eq (gethash db *db-pg-cursor-savepoints*) nil "pg-close-all clears savepoints")
+            (tx-rollback)
             """
         )
         self.assertIn("OK", out)
