@@ -66,6 +66,14 @@
   (dolist (frame frames)
     (when (prepare-find-col frame table name)
       (return-from prepare-resolve-col t)))
+  (when (and (postgres-dialect-p) (null table))
+    (dolist (frame frames)
+      (dolist (g frame)
+        (let ((alias (car g)))
+          (when (and (stringp alias)
+                     (not (string= alias *using-group-alias*))
+                     (string= alias name))
+            (return-from prepare-resolve-col t))))))
   (error 'sql-runtime-error :code "42703"
          :message (format nil "no such column: ~A"
                           (if table (concatenate 'string table "." name) name))))
@@ -472,8 +480,7 @@ evaluated, no row is materialized and nothing is written."
     ((asql.sql::stmt-explain-p stmt)
      (error 'sql-unsupported-error :message "nested EXPLAIN is not supported"))
     (t (error 'sql-unsupported-error
-              :message "EXPLAIN of this statement is not supported")))
-  t)
+              :message "EXPLAIN of this statement is not supported"))))
 
 (defun explain-tag (stmt)
   "A short SQLite-style name for STMT."
@@ -1021,8 +1028,10 @@ for invalid values/combinations and 42601 for duplicate/unrecognized options."
 
 (defun format-pg-explain-text-node (node opts depth)
   "Render NODE and its children as indented PG TEXT lines."
-  (let* ((pad (make-string (* depth 2) :initial-element #\Space))
-         (sub-pad (if (zerop depth) "  " (concatenate 'string pad "    ")))
+  (let* ((pad (if (zerop depth)
+                  ""
+                  (make-string (+ 2 (* (1- depth) 6)) :initial-element #\Space)))
+         (sub-pad (if (zerop depth) "  " (concatenate 'string pad "      ")))
          (lines (list (if (zerop depth)
                           (pg-explain-node-header node opts)
                           (concatenate 'string pad "->  "
@@ -1120,6 +1129,10 @@ for invalid values/combinations and 42601 for duplicate/unrecognized options."
       (push (format nil "~AIndex Name: ~A" pad
                     (pg-explain-yaml-str (pg-plan-node-index-name node)))
             lines))
+    (when (pg-plan-node-index-cond node)
+      (push (format nil "~AIndex Cond: ~A" pad
+                    (pg-explain-yaml-str (pg-plan-node-index-cond node)))
+            lines))
     (when (pg-explain-options-costs opts)
       (push (format nil "~AStartup Cost: ~,2F" pad (pg-plan-node-startup-cost node)) lines)
       (push (format nil "~ATotal Cost: ~,2F" pad (pg-plan-node-total-cost node)) lines)
@@ -1175,6 +1188,10 @@ for invalid values/combinations and 42601 for duplicate/unrecognized options."
     (when (pg-plan-node-index-name node)
       (push (format nil "~A<Index-Name>~A</Index-Name>" pad
                     (pg-explain-xml-str (pg-plan-node-index-name node)))
+            lines))
+    (when (pg-plan-node-index-cond node)
+      (push (format nil "~A<Index-Cond>~A</Index-Cond>" pad
+                    (pg-explain-xml-str (pg-plan-node-index-cond node)))
             lines))
     (when (pg-explain-options-costs opts)
       (push (format nil "~A<Startup-Cost>~,2F</Startup-Cost>" pad (pg-plan-node-startup-cost node)) lines)
@@ -1241,13 +1258,12 @@ for invalid values/combinations and 42601 for duplicate/unrecognized options."
 Validates options and inner statement names; runs INNER only when ANALYZE is on."
   (let* ((opts (parse-pg-explain-options raw-options))
          (t0 (get-internal-real-time))
-         (_prep (explain-prepare db inner params))
+         (prep (explain-prepare db inner params))
          (t1 (get-internal-real-time))
          (planning-ms (* 1000.0d0 (/ (- t1 t0)
                                      (coerce internal-time-units-per-second 'double-float))))
          (actual-rows 0)
          (exec-ms 0.0d0))
-    (declare (ignore _prep))
     (when (pg-explain-options-analyze opts)
       (let* ((e0 (get-internal-real-time))
              (res (exec-statement db inner params))
@@ -1256,6 +1272,7 @@ Validates options and inner statement names; runs INNER only when ANALYZE is on.
                                      (coerce internal-time-units-per-second 'double-float))))
         (setq actual-rows (length (exec-result-rows res)))))
     (let* ((node (pg-explain-build-plan-node db inner params
+                                             :output (when (listp prep) prep)
                                              :actual-rows actual-rows
                                              :actual-time-ms exec-ms))
            (lines (format-pg-explain node opts
