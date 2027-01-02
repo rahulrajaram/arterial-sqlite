@@ -2947,7 +2947,7 @@ respectively.  Fails closed (returns NIL) on unknown or subquery AST nodes."
 (defconstant +pg-max-safe-implication-int+ 9007199254740992
   "2^53: largest integer magnitude exactly representable in IEEE-754 double.")
 
-(defun %pg-proper-list-p (lst)
+(defun %pg-arbiter-proper-list-p (lst)
   "Return T when LST is a finite, proper (non-dotted, non-cyclic) list."
   (loop for slow = lst then (cdr slow)
         for fast = (and (consp lst) (cdr lst))
@@ -3297,7 +3297,7 @@ unique constraints and cataloged unique indexes.  Returns
             (when (null elems)
               (error 'sql-runtime-error :code "42601"
                      :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
-            (unless (%pg-proper-list-p elems)
+            (unless (%pg-arbiter-proper-list-p elems)
               (error 'sql-runtime-error :code "42P10"
                      :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
             (return-from resolve-upsert-target
