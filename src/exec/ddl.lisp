@@ -118,6 +118,29 @@ Returns (VALUES base-type array-p)."
 (defvar *db-temp-domains* (%make-weak-db-table)
   "Weak map ASQL-DB -> hash-table(lower-name -> ASQL-DOMAIN) for pg_temp/temp.")
 
+(defstruct asql-partition-def
+  parent
+  strategy        ; :range, :list, or :hash
+  key-cols        ; non-empty list of lowercased partition key column names
+  (children nil)) ; list of ASQL-PARTITION-BOUND structs
+
+(defstruct asql-partition-bound
+  child
+  (child-temp-p nil)
+  parent
+  kind            ; :values, :range, :hash, or :default
+  (values nil)    ; for :values (LIST): list of literal values (may include +sql-null+)
+  (from nil)      ; for :range: list of lower bound values (:minvalue/:maxvalue allowed)
+  (to nil)        ; for :range: list of upper bound values (:minvalue/:maxvalue allowed)
+  (modulus nil)   ; for :hash: positive integer
+  (remainder nil)); for :hash: integer in [0, modulus)
+
+(defvar *db-partitions* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(lower-name -> ASQL-PARTITION-DEF) for main/public.")
+
+(defvar *db-temp-partitions* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(lower-name -> ASQL-PARTITION-DEF) for pg_temp/temp.")
+
 (defvar *db-type-tx-state* (%make-weak-db-table)
   "Weak map ASQL-DB -> (tx-snapshot . savepoint-alist) for atomic ROLLBACK/SAVEPOINT.")
 
@@ -153,6 +176,22 @@ Returns (VALUES base-type array-p)."
           (setf (gethash db *db-temp-domains*)
                 (make-hash-table :test 'equal))))))
 
+(defun db-main-partitions (db &optional (create-p t))
+  "Return the main/public declarative partition catalog hash table for DB."
+  (with-type-catalog-lock
+    (or (gethash db *db-partitions*)
+        (when create-p
+          (setf (gethash db *db-partitions*)
+                (make-hash-table :test 'equal))))))
+
+(defun db-temp-partitions (db &optional (create-p t))
+  "Return the pg_temp/temp declarative partition catalog hash table for DB."
+  (with-type-catalog-lock
+    (or (gethash db *db-temp-partitions*)
+        (when create-p
+          (setf (gethash db *db-temp-partitions*)
+                (make-hash-table :test 'equal))))))
+
 (defun %copy-type-ht (ht)
   (when (and ht (> (hash-table-count ht) 0))
     (let ((copy (make-hash-table :test 'equal :size (hash-table-count ht))))
@@ -160,29 +199,33 @@ Returns (VALUES base-type array-p)."
       copy)))
 
 (defun %type-catalog-snapshot-locked (db)
-  "Return a lightweight snapshot of DB's composite type and domain catalogs,
-or NIL if all four are empty. Caller holds *DB-TYPE-CATALOG-LOCK*."
+  "Return a lightweight snapshot of DB's composite type, domain, and partition
+catalogs, or NIL if all are empty. Caller holds *DB-TYPE-CATALOG-LOCK*."
   (let ((m (%copy-type-ht (gethash db *db-composite-types*)))
         (tp (%copy-type-ht (gethash db *db-temp-composite-types*)))
         (dm (%copy-type-ht (gethash db *db-domains*)))
-        (dtp (%copy-type-ht (gethash db *db-temp-domains*))))
-    (when (or m tp dm dtp)
-      (list m tp dm dtp))))
+        (dtp (%copy-type-ht (gethash db *db-temp-domains*)))
+        (pm (%copy-type-ht (gethash db *db-partitions*)))
+        (ptp (%copy-type-ht (gethash db *db-temp-partitions*))))
+    (when (or m tp dm dtp pm ptp)
+      (list m tp dm dtp pm ptp))))
 
 (defun %type-catalog-snapshot (db)
-  "Return a lightweight snapshot of DB's composite type and domain catalogs,
-or NIL if empty."
+  "Return a lightweight snapshot of DB's composite type, domain, and partition
+catalogs, or NIL if empty."
   (with-type-catalog-lock
     (%type-catalog-snapshot-locked db)))
 
 (defun %type-catalog-restore-locked (db snap)
-  "Restore DB's composite type and domain catalogs from SNAP
+  "Restore DB's composite type, domain, and partition catalogs from SNAP
 (caller holds *DB-TYPE-CATALOG-LOCK*)."
   (let* ((list4-p (and (consp snap) (consp (cdr snap))))
          (m (and snap (car snap)))
          (tp (and snap (if list4-p (second snap) (cdr snap))))
          (dm (and list4-p (third snap)))
-         (dtp (and list4-p (fourth snap))))
+         (dtp (and list4-p (fourth snap)))
+         (pm (and list4-p (fifth snap)))
+         (ptp (and list4-p (sixth snap))))
     (if m
         (setf (gethash db *db-composite-types*) (%copy-type-ht m))
         (remhash db *db-composite-types*))
@@ -194,7 +237,13 @@ or NIL if empty."
         (remhash db *db-domains*))
     (if dtp
         (setf (gethash db *db-temp-domains*) (%copy-type-ht dtp))
-        (remhash db *db-temp-domains*))))
+        (remhash db *db-temp-domains*))
+    (if pm
+        (setf (gethash db *db-partitions*) (%copy-type-ht pm))
+        (remhash db *db-partitions*))
+    (if ptp
+        (setf (gethash db *db-temp-partitions*) (%copy-type-ht ptp))
+        (remhash db *db-temp-partitions*))))
 
 (defun %type-catalog-restore (db snap)
   "Restore DB's composite type and domain catalogs from SNAP (NIL clears all)."
@@ -996,6 +1045,659 @@ Returns (VALUES dep-dom-specs dep-type-specs dep-table-refs)."
 (defun exec-drop-domain (db name &key if-exists cascade)
   "Drop a single PostgreSQL domain: `DROP DOMAIN [IF EXISTS] name [CASCADE | RESTRICT]'."
   (exec-drop-domains-multi db (list name) :if-exists if-exists :cascade cascade))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL Declarative Partitioning Catalog (Wave 36 S151)
+;;;; ---------------------------------------------------------------------------
+
+(defun %pg-lookup-part-table (db name)
+  "Resolve relation NAME for declarative partitioning respecting PG search order.
+Returns (VALUES table-obj temp-p local-lc skind)."
+  (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name name)
+    (declare (ignore raw-schema))
+    (let ((tht (asql-db-temp-tables db))
+          (mht (asql-db-tables db)))
+      (case skind
+        (:unqualified
+         (let ((ttbl (and tht (gethash local-lc tht))))
+           (if ttbl
+               (values ttbl t local-lc skind)
+               (values (and mht (gethash local-lc mht)) nil local-lc skind))))
+        (:temp
+         (values (and tht (gethash local-lc tht)) t local-lc skind))
+        (:main
+         (values (and mht (gethash local-lc mht)) nil local-lc skind))
+        (otherwise
+         (values nil nil local-lc skind))))))
+
+(defun %pg-range-elem-compare (a b)
+  "Compare two range partition bound elements, supporting :MINVALUE and :MAXVALUE."
+  (cond
+    ((and (eq a :minvalue) (eq b :minvalue)) 0)
+    ((eq a :minvalue) -1)
+    ((eq b :minvalue) 1)
+    ((and (eq a :maxvalue) (eq b :maxvalue)) 0)
+    ((eq a :maxvalue) 1)
+    ((eq b :maxvalue) -1)
+    (t (sql-value-compare a b))))
+
+(defun %pg-range-tuple-compare (ta tb)
+  "Lexicographically compare two equal-length range partition bound tuples."
+  (loop for a in ta
+        for b in tb
+        for cmp = (%pg-range-elem-compare a b)
+        when (/= cmp 0) do (return cmp)
+        finally (return 0)))
+
+(defun %pg-partition-hash-value (key-vals)
+  "Compute a deterministic non-negative integer hash for partition KEY-VALS.
+SQL NULL elements are skipped so an all-NULL key hashes to seed 0 (remainder 0).
+Numerically equal integers and floats share the same canonical hash."
+  (let ((h 0))
+    (flet ((mix-byte (b)
+             (setq h (logand (* (logxor (logand (+ h 2166136261) #x7fffffff)
+                                        (logand b #xff))
+                                16777619)
+                             #x7fffffff)))
+           (mix-int (n)
+             (let ((x (if (< n 0) (- (logxor n -1) -1) n)))
+               (setq h (logand (+ (* (logand (+ h 17) #x7fffffff) 1315423911)
+                                  (logand x #x3fffffff))
+                               #x7fffffff)))))
+      (dolist (v key-vals h)
+        (cond
+          ((sql-null-p v) nil)
+          ((or (integerp v) (floatp v))
+           (let ((k (sql-value-key v)))
+             (cond
+               ((integerp k) (mix-byte 1) (mix-int k))
+               (t (mix-byte 2) (mix-int (sxhash k))))))
+          ((stringp v)
+           (mix-byte 3)
+           (dotimes (i (length v))
+             (mix-byte (char-code (char v i)))))
+          ((sql-blob-p v)
+           (mix-byte 4)
+           (dotimes (i (length v))
+             (mix-byte (aref v i))))
+          (t
+           (mix-byte 5)
+           (mix-int (sxhash v))))))))
+
+(defun %pg-row-key-indices (tbl key-cols)
+  "Return list of column indices in TBL matching KEY-COLS (lowercased)."
+  (let* ((cols (asql-table-columns tbl))
+         (n (length cols)))
+    (mapcar (lambda (kc)
+              (let ((idx nil))
+                (dotimes (i n)
+                  (when (string-equal (colinfo-name (aref cols i)) kc)
+                    (setq idx i)
+                    (return)))
+                (unless idx
+                  (error 'sql-runtime-error :code "42703"
+                         :message (format nil "column \"~A\" named in key does not exist" kc)))
+                idx))
+            key-cols)))
+
+(defun %pg-extract-key-vals (tbl key-cols row)
+  "Extract partition key values from ROW (either a table row vector or a list
+of already-extracted key values)."
+  (cond
+    ((vectorp row)
+     (mapcar (lambda (idx)
+               (when (>= idx (length row))
+                 (error 'sql-runtime-error :code "22023"
+                        :message "row vector shorter than partition key column index"))
+               (aref row idx))
+             (%pg-row-key-indices tbl key-cols)))
+    ((listp row)
+     (unless (= (length row) (length key-cols))
+       (error 'sql-runtime-error :code "22023"
+              :message (format nil "expected ~D partition key value(s), got ~D"
+                               (length key-cols) (length row))))
+     row)
+    (t
+     (error 'sql-runtime-error :code "22023"
+            :message "partition row must be a vector or list of key values"))))
+
+(defun %pg-partition-bound-matches-vals-p (bound key-vals)
+  "Return T if KEY-VALS (a list of length equal to key-cols) matches BOUND.
+Returns NIL for :DEFAULT bounds (handled as fallback)."
+  (case (asql-partition-bound-kind bound)
+    (:values
+     (let ((v (first key-vals)))
+       (not (null (some (lambda (bv) (sql-null-equal-p v bv))
+                        (asql-partition-bound-values bound))))))
+    (:range
+     (and (not (some #'sql-null-p key-vals))
+          (>= (%pg-range-tuple-compare key-vals (asql-partition-bound-from bound)) 0)
+          (< (%pg-range-tuple-compare key-vals (asql-partition-bound-to bound)) 0)))
+    (:hash
+     (let ((m (asql-partition-bound-modulus bound))
+           (r (asql-partition-bound-remainder bound)))
+       (= (mod (%pg-partition-hash-value key-vals) m) r)))
+    (otherwise nil)))
+
+(defun %pg-partition-bounds-overlap-p (b1 b2)
+  "Return T if two partition bounds B1 and B2 overlap."
+  (let ((k1 (asql-partition-bound-kind b1))
+        (k2 (asql-partition-bound-kind b2)))
+    (cond
+      ((and (eq k1 :default) (eq k2 :default)) t)
+      ((or (eq k1 :default) (eq k2 :default)) nil)
+      ((and (eq k1 :values) (eq k2 :values))
+       (not (null (some (lambda (v1)
+                          (some (lambda (v2) (sql-null-equal-p v1 v2))
+                                (asql-partition-bound-values b2)))
+                        (asql-partition-bound-values b1)))))
+      ((and (eq k1 :range) (eq k2 :range))
+       (and (< (%pg-range-tuple-compare (asql-partition-bound-from b1)
+                                        (asql-partition-bound-to b2))
+               0)
+            (< (%pg-range-tuple-compare (asql-partition-bound-from b2)
+                                        (asql-partition-bound-to b1))
+               0)))
+      ((and (eq k1 :hash) (eq k2 :hash))
+       (let* ((m1 (asql-partition-bound-modulus b1))
+              (r1 (asql-partition-bound-remainder b1))
+              (m2 (asql-partition-bound-modulus b2))
+              (r2 (asql-partition-bound-remainder b2))
+              (g (gcd m1 m2)))
+         (= (rem (- r1 r2) g) 0)))
+      (t nil))))
+
+(defun %pg-normalize-col-type-for-part (ci)
+  (if (and (colinfo-type-given ci) (stringp (colinfo-type ci)))
+      (string-downcase (pg-trim-ws (colinfo-type ci)))
+      ""))
+
+(defun %pg-check-partition-columns-compatible (parent-tbl child-tbl parent-name child-name)
+  "Validate that CHILD-TBL has the same columns, compatible types, and compatible
+NOT NULL constraints as PARENT-TBL."
+  (let* ((pcols (asql-table-columns parent-tbl))
+         (ccols (asql-table-columns child-tbl))
+         (pn (length pcols))
+         (cn (length ccols)))
+    (unless (= pn cn)
+      (error 'sql-runtime-error :code "42804"
+             :message (format nil "child table \"~A\" has different number of columns than parent table \"~A\""
+                              child-name parent-name)))
+    (dotimes (i pn)
+      (let* ((pc (aref pcols i))
+             (pname (colinfo-name pc))
+             (cc nil))
+        (dotimes (j cn)
+          (when (string-equal (colinfo-name (aref ccols j)) pname)
+            (setq cc (aref ccols j))
+            (return)))
+        (unless cc
+          (error 'sql-runtime-error :code "42804"
+                 :message (format nil "child table \"~A\" is missing column \"~A\""
+                                  child-name pname)))
+        (let ((pt (%pg-normalize-col-type-for-part pc))
+              (ct (%pg-normalize-col-type-for-part cc)))
+          (unless (string= pt ct)
+            (error 'sql-runtime-error :code "42804"
+                   :message (format nil "child table \"~A\" has different type for column \"~A\" (expected ~A, got ~A)"
+                                    child-name pname pt ct))))
+        (when (and (colinfo-not-null pc) (not (colinfo-not-null cc)))
+          (error 'sql-runtime-error :code "42P17"
+                 :message (format nil "column \"~A\" in child table \"~A\" must be marked NOT NULL"
+                                  pname child-name)))))))
+
+(defun %pg-validate-range-sentinels (tuple child-name)
+  "Enforce PG's rule that once :MINVALUE or :MAXVALUE appears in a multi-column
+RANGE bound tuple, all subsequent elements must repeat that same sentinel."
+  (let ((sentinel nil))
+    (dolist (elem tuple)
+      (cond
+        ((null sentinel)
+         (when (or (eq elem :minvalue) (eq elem :maxvalue))
+           (setq sentinel elem)))
+        ((not (eq elem sentinel))
+         (error 'sql-runtime-error :code "42P17"
+                :message (format nil "range bound cannot contain ~S after ~S in partition \"~A\""
+                                 elem sentinel child-name)))))))
+
+(defun %pg-validate-partition-bound (pdef bound child-name)
+  "Validate BOUND kind and shape against parent partition definition PDEF."
+  (let ((strategy (asql-partition-def-strategy pdef))
+        (nkeys (length (asql-partition-def-key-cols pdef)))
+        (kind (asql-partition-bound-kind bound)))
+    (cond
+      ((eq kind :default)
+       (when (eq strategy :hash)
+         (error 'sql-runtime-error :code "42P17"
+                :message "a hash-partitioned table may not have a default partition")))
+      ((and (eq strategy :list) (eq kind :values))
+       (when (null (asql-partition-bound-values bound))
+         (error 'sql-runtime-error :code "42P17"
+                :message (format nil "LIST partition \"~A\" requires at least one value" child-name))))
+      ((and (eq strategy :range) (eq kind :range))
+       (let ((from (asql-partition-bound-from bound))
+             (to (asql-partition-bound-to bound)))
+         (unless (and (listp from) (= (length from) nkeys)
+                      (listp to) (= (length to) nkeys))
+           (error 'sql-runtime-error :code "42P17"
+                  :message (format nil "RANGE partition \"~A\" bound arity must match key column count ~D"
+                                   child-name nkeys)))
+         (when (or (some #'sql-null-p from) (some #'sql-null-p to))
+           (error 'sql-runtime-error :code "42P17"
+                  :message (format nil "cannot specify NULL in range bound of partition \"~A\""
+                                   child-name)))
+         (%pg-validate-range-sentinels from child-name)
+         (%pg-validate-range-sentinels to child-name)
+         (unless (< (%pg-range-tuple-compare from to) 0)
+           (error 'sql-runtime-error :code "42P17"
+                  :message (format nil "empty range bound specified for partition \"~A\""
+                                   child-name)))))
+      ((and (eq strategy :hash) (eq kind :hash))
+       (let ((m (asql-partition-bound-modulus bound))
+             (r (asql-partition-bound-remainder bound)))
+         (unless (and (integerp m) (>= m 1))
+           (error 'sql-runtime-error :code "42P17"
+                  :message (format nil "modulus for hash partition \"~A\" must be an integer >= 1"
+                                   child-name)))
+         (unless (and (integerp r) (>= r 0) (< r m))
+           (error 'sql-runtime-error :code "42P17"
+                  :message (format nil "remainder for hash partition \"~A\" must satisfy 0 <= remainder < modulus"
+                                   child-name)))))
+      (t
+       (error 'sql-runtime-error :code "42P17"
+              :message (format nil "invalid bound specification ~S for ~A partition \"~A\""
+                               kind strategy child-name))))))
+
+(defun %pg-copy-partition-bound (bound &optional child child-temp-p parent)
+  (make-asql-partition-bound
+   :child (or child (asql-partition-bound-child bound))
+   :child-temp-p (if child
+                     (not (null child-temp-p))
+                     (not (null (asql-partition-bound-child-temp-p bound))))
+   :parent (or parent (asql-partition-bound-parent bound))
+   :kind (asql-partition-bound-kind bound)
+   :values (copy-list (asql-partition-bound-values bound))
+   :from (copy-list (asql-partition-bound-from bound))
+   :to (copy-list (asql-partition-bound-to bound))
+   :modulus (asql-partition-bound-modulus bound)
+   :remainder (asql-partition-bound-remainder bound)))
+
+(defun %pg-find-partition-def-locked (db parent)
+  "Resolve PARENT partition definition while holding *DB-TYPE-CATALOG-LOCK*.
+For unqualified names, an unpartitioned pg_temp table shadows public and
+prevents falling through to *DB-PARTITIONS*.
+Returns (VALUES pdef temp-p local-lc)."
+  (multiple-value-bind (skind local-lc) (%pg-parse-type-name parent)
+    (let ((mht (gethash db *db-partitions*))
+          (tht (gethash db *db-temp-partitions*))
+          (ttbl-ht (asql-db-temp-tables db)))
+      (case skind
+        (:unqualified
+         (cond
+           ((and tht (gethash local-lc tht))
+            (values (gethash local-lc tht) t local-lc))
+           ((and ttbl-ht (gethash local-lc ttbl-ht))
+            (values nil nil local-lc))
+           ((and mht (gethash local-lc mht))
+            (values (gethash local-lc mht) nil local-lc))
+           (t (values nil nil local-lc))))
+        (:temp
+         (if (and tht (gethash local-lc tht))
+             (values (gethash local-lc tht) t local-lc)
+             (values nil nil local-lc)))
+        (:main
+         (if (and mht (gethash local-lc mht))
+             (values (gethash local-lc mht) nil local-lc)
+             (values nil nil local-lc)))
+        (otherwise (values nil nil local-lc))))))
+
+(defun %pg-find-child-owner-locked (db child-lc child-temp-p)
+  "Scan both partition catalogs for any parent that currently owns
+(CHILD-LC . CHILD-TEMP-P). Returns (VALUES parent-lc parent-temp-p) or NIL."
+  (flet ((scan-ht (ht parent-temp-p)
+           (when ht
+             (maphash (lambda (plc pdef)
+                        (when (some (lambda (b)
+                                      (and (string= (asql-partition-bound-child b) child-lc)
+                                           (eq (not (null (asql-partition-bound-child-temp-p b)))
+                                               (not (null child-temp-p)))))
+                                    (asql-partition-def-children pdef))
+                          (return-from %pg-find-child-owner-locked
+                            (values plc parent-temp-p))))
+                      ht))))
+    (scan-ht (gethash db *db-partitions*) nil)
+    (scan-ht (gethash db *db-temp-partitions*) t)
+    nil))
+
+(defun %pg-collect-partition-rows-locked (db rel-lc rel-temp-p &optional visited)
+  "Recursively collect (table-obj . row) pairs from (REL-LC . REL-TEMP-P) and
+all descendant partitions in the partition catalogs. Caller holds
+*DB-TYPE-CATALOG-LOCK*."
+  (let* ((seen (or visited (make-hash-table :test 'equal)))
+         (tp (not (null rel-temp-p)))
+         (key (cons rel-lc tp)))
+    (when (gethash key seen)
+      (return-from %pg-collect-partition-rows-locked nil))
+    (setf (gethash key seen) t)
+    (let* ((qual (if tp
+                     (concatenate 'string "pg_temp." rel-lc)
+                     (concatenate 'string "public." rel-lc)))
+           (tbl (%pg-lookup-part-table db qual))
+           (acc nil))
+      (when tbl
+        (dolist (row (asql-table-rows tbl))
+          (push (cons tbl row) acc)))
+      (let* ((cat (gethash db (if tp *db-temp-partitions* *db-partitions*)))
+             (sub-pdef (and cat (gethash rel-lc cat))))
+        (when sub-pdef
+          (dolist (cb (asql-partition-def-children sub-pdef))
+            (setq acc (nconc (%pg-collect-partition-rows-locked
+                              db
+                              (asql-partition-bound-child cb)
+                              (asql-partition-bound-child-temp-p cb)
+                              seen)
+                             acc)))))
+      acc)))
+
+(defun %pg-partition-ancestor-p-locked (db target-lc target-temp-p start-lc start-temp-p)
+  "True when (TARGET-LC . TARGET-TEMP-P) equals or is an ancestor of
+(START-LC . START-TEMP-P) in the partition catalogs."
+  (let ((visited (make-hash-table :test 'equal))
+        (cur-lc start-lc)
+        (cur-tp (not (null start-temp-p))))
+    (loop while cur-lc do
+      (when (and (string= cur-lc target-lc) (eq cur-tp (not (null target-temp-p))))
+        (return-from %pg-partition-ancestor-p-locked t))
+      (let ((key (cons cur-lc cur-tp)))
+        (when (gethash key visited) (return))
+        (setf (gethash key visited) t))
+      (multiple-value-bind (owner-lc owner-tp)
+          (%pg-find-child-owner-locked db cur-lc cur-tp)
+        (setq cur-lc owner-lc
+              cur-tp (not (null owner-tp)))))
+    nil))
+
+(defun find-partition-def (db parent)
+  "Look up declarative partition definition for PARENT in DB respecting
+PostgreSQL search order (pg_temp shadows public for unqualified names,
+including unpartitioned TEMP tables)."
+  (with-type-catalog-lock
+    (values (%pg-find-partition-def-locked db parent))))
+
+(defun register-partitioned-table (db parent strategy key-cols &key temp)
+  "Register an existing table PARENT as declaratively partitioned in DB.
+STRATEGY is :RANGE, :LIST, or :HASH; KEY-COLS is a non-empty list of column names."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "declarative partitioning is only supported in PostgreSQL dialect"))
+  (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name parent)
+    (when (eq skind :pg-catalog)
+      (error 'sql-runtime-error :code "42501"
+             :message (format nil "permission denied for schema \"pg_catalog\" (~A)" local-lc)))
+    (when (eq skind :unknown)
+      (error 'sql-runtime-error :code "3F000"
+             :message (format nil "schema \"~A\" does not exist" raw-schema)))
+    (when (and temp (eq skind :main))
+      (error 'sql-runtime-error :code "42601"
+             :message "cannot create temporary partitioned table in non-temporary schema"))
+    (unless (member strategy '(:range :list :hash) :test #'eq)
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "unrecognized partitioning strategy ~S" strategy)))
+    (unless (and (listp key-cols) (> (length key-cols) 0)
+                 (every (lambda (c) (and (stringp c) (> (length (pg-trim-ws c)) 0)))
+                        key-cols))
+      (error 'sql-runtime-error :code "42601"
+             :message "partition key must contain at least one column name"))
+    (let ((clean-keys (mapcar (lambda (c) (string-downcase (pg-trim-ws c))) key-cols)))
+      (when (and (eq strategy :list) (/= (length clean-keys) 1))
+        (error 'sql-runtime-error :code "42601"
+               :message "cannot use \"list\" partition strategy with more than one column"))
+      (let ((lookup-name (if (and temp (eq skind :unqualified))
+                             (concatenate 'string "pg_temp." local-lc)
+                             parent)))
+        (multiple-value-bind (tbl tbl-temp-p tbl-lc) (%pg-lookup-part-table db lookup-name)
+          (unless tbl
+            (error 'sql-runtime-error :code "42P01"
+                   :message (format nil "relation \"~A\" does not exist" local-lc)))
+          (when (and (or (eq skind :temp) temp) (not tbl-temp-p))
+            (error 'sql-runtime-error :code "42P01"
+                   :message (format nil "relation \"~A\" does not exist" local-lc)))
+          (%pg-row-key-indices tbl clean-keys)
+          (let ((temp-p (not (null tbl-temp-p))))
+            (with-type-catalog-lock
+              (let* ((catalog (if temp-p *db-temp-partitions* *db-partitions*))
+                     (target-ht (or (gethash db catalog)
+                                    (setf (gethash db catalog)
+                                          (make-hash-table :test 'equal)))))
+                (when (gethash tbl-lc target-ht)
+                  (error 'sql-runtime-error :code "42P17"
+                         :message (format nil "relation \"~A\" is already partitioned" tbl-lc)))
+                (let ((pdef (make-asql-partition-def :parent tbl-lc
+                                                     :strategy strategy
+                                                     :key-cols clean-keys
+                                                     :children nil)))
+                  (setf (gethash tbl-lc target-ht) pdef)
+                  (unless temp-p
+                    (db-mark-schema-dirty db))
+                  pdef)))))))))
+
+(defun exec-attach-partition (db parent child bound)
+  "Attach existing table CHILD as a partition of partitioned table PARENT with
+BOUND (an ASQL-PARTITION-BOUND struct). Validates compatibility, bound shape,
+bound overlaps (42P17), modulus divisibility (42P17), cross-persistence (42P17),
+cycles / double-attach (42P17), and existing row constraints (23514) atomically."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "ATTACH PARTITION is only supported in PostgreSQL dialect"))
+  (unless (asql-partition-bound-p bound)
+    (error 'sql-runtime-error :code "42P17"
+           :message "partition bound must be an ASQL-PARTITION-BOUND struct"))
+  (multiple-value-bind (pskind plocal raw-pschema) (%pg-parse-type-name parent)
+    (when (eq pskind :unknown)
+      (error 'sql-runtime-error :code "3F000"
+             :message (format nil "schema \"~A\" does not exist" raw-pschema)))
+    (when (eq pskind :pg-catalog)
+      (error 'sql-runtime-error :code "42501"
+             :message (format nil "permission denied for schema \"pg_catalog\" (~A)" plocal))))
+  (multiple-value-bind (cskind clocal raw-cschema) (%pg-parse-type-name child)
+    (when (eq cskind :unknown)
+      (error 'sql-runtime-error :code "3F000"
+             :message (format nil "schema \"~A\" does not exist" raw-cschema)))
+    (when (eq cskind :pg-catalog)
+      (error 'sql-runtime-error :code "42501"
+             :message (format nil "permission denied for schema \"pg_catalog\" (~A)" clocal))))
+  (with-type-catalog-lock
+    (multiple-value-bind (pdef parent-temp-p pl-lc)
+        (%pg-find-partition-def-locked db parent)
+      (unless pdef
+        (error 'sql-runtime-error :code "42P17"
+               :message (format nil "\"~A\" is not partitioned" pl-lc)))
+      (let ((target-ht (gethash db (if parent-temp-p *db-temp-partitions* *db-partitions*))))
+        (multiple-value-bind (ptbl p-tbl-temp)
+            (%pg-lookup-part-table db (if parent-temp-p
+                                          (concatenate 'string "pg_temp." pl-lc)
+                                          (concatenate 'string "public." pl-lc)))
+          (declare (ignore p-tbl-temp))
+          (unless ptbl
+            (error 'sql-runtime-error :code "42P01"
+                   :message (format nil "relation \"~A\" does not exist" pl-lc)))
+          (multiple-value-bind (ctbl c-tbl-temp cl-lc)
+              (%pg-lookup-part-table db child)
+            (unless ctbl
+              (error 'sql-runtime-error :code "42P01"
+                     :message (format nil "relation \"~A\" does not exist" cl-lc)))
+            (let ((child-temp-p (not (null c-tbl-temp))))
+              (unless (eq (not (null parent-temp-p)) child-temp-p)
+                (error 'sql-runtime-error :code "42P17"
+                       :message (if child-temp-p
+                                    (format nil "cannot attach temporary table \"~A\" as partition of permanent table \"~A\""
+                                            cl-lc pl-lc)
+                                    (format nil "cannot attach permanent table \"~A\" as partition of temporary table \"~A\""
+                                            cl-lc pl-lc))))
+              (when (and (string= pl-lc cl-lc)
+                         (eq (not (null parent-temp-p)) child-temp-p))
+                (error 'sql-runtime-error :code "42P17"
+                       :message (format nil "cannot attach relation \"~A\" to itself" cl-lc)))
+              (multiple-value-bind (existing-owner existing-owner-temp)
+                  (%pg-find-child-owner-locked db cl-lc child-temp-p)
+                (declare (ignore existing-owner-temp))
+                (when existing-owner
+                  (error 'sql-runtime-error :code "42P17"
+                         :message (format nil "relation \"~A\" is already a partition of \"~A\""
+                                          cl-lc existing-owner))))
+              (when (%pg-partition-ancestor-p-locked db cl-lc child-temp-p pl-lc parent-temp-p)
+                (error 'sql-runtime-error :code "42P17"
+                       :message (format nil "circular partition inheritance: \"~A\" is an ancestor of \"~A\""
+                                        cl-lc pl-lc)))
+              (%pg-check-partition-columns-compatible ptbl ctbl pl-lc cl-lc)
+              (%pg-validate-partition-bound pdef bound cl-lc)
+              (let ((new-bound (%pg-copy-partition-bound bound cl-lc child-temp-p pl-lc))
+                    (existing-children (asql-partition-def-children pdef)))
+                (dolist (eb existing-children)
+                  (when (and (eq (asql-partition-def-strategy pdef) :hash)
+                             (eq (asql-partition-bound-kind new-bound) :hash)
+                             (eq (asql-partition-bound-kind eb) :hash))
+                    (let* ((m1 (asql-partition-bound-modulus new-bound))
+                           (m2 (asql-partition-bound-modulus eb))
+                           (lo (min m1 m2))
+                           (hi (max m1 m2)))
+                      (unless (= (mod hi lo) 0)
+                        (error 'sql-runtime-error :code "42P17"
+                               :message (format nil "every hash partition modulus must divide the largest modulus (incompatible moduli ~D and ~D)"
+                                                m1 m2)))))
+                  (when (%pg-partition-bounds-overlap-p new-bound eb)
+                    (error 'sql-runtime-error :code "42P17"
+                           :message (if (and (eq (asql-partition-bound-kind new-bound) :default)
+                                             (eq (asql-partition-bound-kind eb) :default))
+                                        (format nil "partition \"~A\" cannot be attached as default because default partition \"~A\" already exists"
+                                                cl-lc (asql-partition-bound-child eb))
+                                        (format nil "partition \"~A\" would overlap partition \"~A\""
+                                                cl-lc (asql-partition-bound-child eb))))))
+                ;; Check existing rows in child (and any descendant partitions) satisfy the new bound.
+                (let ((key-cols (asql-partition-def-key-cols pdef))
+                      (non-default-children
+                        (remove :default existing-children :key #'asql-partition-bound-kind)))
+                  (dolist (pair (%pg-collect-partition-rows-locked db cl-lc child-temp-p))
+                    (let ((kvals (%pg-extract-key-vals (car pair) key-cols (cdr pair))))
+                      (if (eq (asql-partition-bound-kind new-bound) :default)
+                          (when (some (lambda (eb) (%pg-partition-bound-matches-vals-p eb kvals))
+                                      non-default-children)
+                            (error 'sql-runtime-error :code "23514"
+                                   :message (format nil "partition constraint of relation \"~A\" is violated by some row"
+                                                    cl-lc)))
+                          (unless (%pg-partition-bound-matches-vals-p new-bound kvals)
+                            (error 'sql-runtime-error :code "23514"
+                                   :message (format nil "partition constraint of relation \"~A\" is violated by some row"
+                                                    cl-lc))))))
+                  ;; If attaching a non-default partition and a default partition exists,
+                  ;; ensure no row in the default partition (or its descendants) now belongs
+                  ;; to the new child.
+                  (unless (eq (asql-partition-bound-kind new-bound) :default)
+                    (let ((def-bound (find :default existing-children
+                                           :key #'asql-partition-bound-kind)))
+                      (when def-bound
+                        (let ((dname (asql-partition-bound-child def-bound))
+                              (dtp (asql-partition-bound-child-temp-p def-bound)))
+                          (dolist (pair (%pg-collect-partition-rows-locked db dname dtp))
+                            (let ((kvals (%pg-extract-key-vals (car pair) key-cols (cdr pair))))
+                              (when (%pg-partition-bound-matches-vals-p new-bound kvals)
+                                (error 'sql-runtime-error :code "23514"
+                                       :message (format nil "updated partition constraint for default partition \"~A\" would be violated by some row"
+                                                        dname))))))))))
+                ;; Install a fresh ASQL-PARTITION-DEF copy so tx snapshots stay immutable.
+                (setf (gethash pl-lc target-ht)
+                      (make-asql-partition-def
+                       :parent pl-lc
+                       :strategy (asql-partition-def-strategy pdef)
+                       :key-cols (copy-list (asql-partition-def-key-cols pdef))
+                       :children (append existing-children (list new-bound))))
+                (unless parent-temp-p
+                  (db-mark-schema-dirty db)))))))))
+  (make-exec-result :command-p t :tag "ALTER TABLE"))
+
+(defun exec-detach-partition (db parent child)
+  "Detach partition CHILD from partitioned table PARENT in DB."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DETACH PARTITION is only supported in PostgreSQL dialect"))
+  (multiple-value-bind (pskind plocal raw-pschema) (%pg-parse-type-name parent)
+    (when (eq pskind :unknown)
+      (error 'sql-runtime-error :code "3F000"
+             :message (format nil "schema \"~A\" does not exist" raw-pschema)))
+    (when (eq pskind :pg-catalog)
+      (error 'sql-runtime-error :code "42501"
+             :message (format nil "permission denied for schema \"pg_catalog\" (~A)" plocal))))
+  (multiple-value-bind (cskind clocal raw-cschema) (%pg-parse-type-name child)
+    (when (eq cskind :unknown)
+      (error 'sql-runtime-error :code "3F000"
+             :message (format nil "schema \"~A\" does not exist" raw-cschema)))
+    (when (eq cskind :pg-catalog)
+      (error 'sql-runtime-error :code "42501"
+             :message (format nil "permission denied for schema \"pg_catalog\" (~A)" clocal)))
+    (with-type-catalog-lock
+      (multiple-value-bind (pdef parent-temp-p pl-lc)
+          (%pg-find-partition-def-locked db parent)
+        (unless pdef
+          (error 'sql-runtime-error :code "42P17"
+                 :message (format nil "\"~A\" is not partitioned" pl-lc)))
+        (let* ((target-ht (gethash db (if parent-temp-p *db-temp-partitions* *db-partitions*)))
+               (children (asql-partition-def-children pdef))
+               (ttbl-ht (asql-db-temp-tables db))
+               (child-temp-p
+                 (case cskind
+                   (:temp t)
+                   (:main nil)
+                   (:unqualified (not (null (and ttbl-ht (gethash clocal ttbl-ht)))))
+                   (otherwise nil)))
+               (match-fn (lambda (b)
+                           (and (string= (asql-partition-bound-child b) clocal)
+                                (eq (not (null (asql-partition-bound-child-temp-p b)))
+                                    child-temp-p)))))
+          (unless (some match-fn children)
+            (error 'sql-runtime-error :code "42P17"
+                   :message (format nil "relation \"~A\" is not a partition of relation \"~A\""
+                                    clocal pl-lc)))
+          (setf (gethash pl-lc target-ht)
+                (make-asql-partition-def
+                 :parent pl-lc
+                 :strategy (asql-partition-def-strategy pdef)
+                 :key-cols (copy-list (asql-partition-def-key-cols pdef))
+                 :children (remove-if match-fn children)))
+          (unless parent-temp-p
+            (db-mark-schema-dirty db))))))
+  (make-exec-result :command-p t :tag "ALTER TABLE"))
+
+(defun find-partition-for-row (db parent row)
+  "Route ROW (a table row vector or list of key-column values) to the matching
+child partition name of PARENT. Checks non-default partitions for LIST, RANGE,
+and HASH strategies first, falls back to DEFAULT if present, and signals
+SQLSTATE 23514 if no partition matches."
+  (let ((pdef (find-partition-def db parent)))
+    (unless pdef
+      (error 'sql-runtime-error :code "42P17"
+             :message (format nil "\"~A\" is not partitioned"
+                              (string-downcase (pg-trim-ws parent)))))
+    (let* ((key-cols (asql-partition-def-key-cols pdef))
+           (key-vals (if (listp row)
+                         (%pg-extract-key-vals nil key-cols row)
+                         (let ((ptbl (%pg-lookup-part-table db parent)))
+                           (unless ptbl
+                             (error 'sql-runtime-error :code "42P01"
+                                    :message (format nil "relation \"~A\" does not exist"
+                                                     (asql-partition-def-parent pdef))))
+                           (%pg-extract-key-vals ptbl key-cols row))))
+           (default-child nil))
+      (dolist (bound (asql-partition-def-children pdef))
+        (if (eq (asql-partition-bound-kind bound) :default)
+            (setq default-child (asql-partition-bound-child bound))
+            (when (%pg-partition-bound-matches-vals-p bound key-vals)
+              (return-from find-partition-for-row
+                (asql-partition-bound-child bound)))))
+      (when default-child
+        (return-from find-partition-for-row default-child))
+      (error 'sql-runtime-error :code "23514"
+             :message (format nil "no partition of relation \"~A\" found for row"
+                              (asql-partition-def-parent pdef))))))
 
 (defun %pg-valid-array-elem-type-p (db elem)
   "True when ELEM names a known builtin type, composite type, domain, or existing relation (including TEMP)."
