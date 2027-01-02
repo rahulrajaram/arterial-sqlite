@@ -6143,7 +6143,7 @@ Caller holds *DB-TYPE-CATALOG-LOCK*."
     (let ((target-entry (gethash target ht)))
       (when target-entry
         (dolist (m (pg-role-entry-memberships target-entry))
-          (when (and (second m) (%role-is-member-p-locked ht role (first m) nil))
+          (when (and (second m) (%role-is-member-p-locked ht role (first m) t))
             (return-from %role-has-admin-p-locked t))))))
   nil)
 
