@@ -246,8 +246,10 @@ class TestPgW48S235Parser(unittest.TestCase):
     (assert-equal (getf (first (getf etgt :target-elems)) :collation) "C" "extra coll")
     (assert-equal (getf (first (getf etgt :target-elems)) :opclass) "text_pattern_ops" "extra opclass"))
 
-  ;; Preserved errors & stubs
-  (assert-err-code "INSERT INTO t VALUES (1) ON CONFLICT ON CONSTRAINT pk DO NOTHING" "0A000" "on constraint stays 0A000")
+  ;; ON CONFLICT ON CONSTRAINT parsed in W57 S273 ((:constraint "pk"))
+  (let ((st (parse-sql "INSERT INTO t VALUES (1) ON CONFLICT ON CONSTRAINT pk DO NOTHING")))
+    (assert-equal (stmt-insert-upsert-target st) '(:constraint "pk") "on constraint target")
+    (assert-equal (stmt-insert-upsert-action st) :nothing "on constraint do nothing"))
   (assert-err-code "INSERT INTO t VALUES (1) ON CONFLICT () DO NOTHING" "42601" "empty target")
   (assert-err-code "INSERT INTO t VALUES (1) ON CONFLICT WHERE key > 0 DO NOTHING" "42601" "where without target")
   (assert-err-code "INSERT INTO t VALUES (1) ON CONFLICT (fruit COLLATE \"C\" COLLATE \"POSIX\") DO NOTHING" "42601" "double collate")

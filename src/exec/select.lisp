@@ -8000,7 +8000,7 @@ aliases in FROM subtree REF (without hiding each node's own outer alias)."
       (when (string= (aref names i) name)
         (incf cnt)))))
 
-(defun %check-bare-output-alias-match (nm outnames proj)
+(defun %check-bare-output-alias-match (nm outnames proj &optional (clause-label "ORDER BY"))
   "Check bare root identifier NM against OUTNAMES/PROJ for ORDER BY or DISTINCT ON.
 Returns T when NM uniquely resolves to output column(s) (single match or
 equivalent expressions), NIL when NM is not in OUTNAMES, and raises 42702 when
@@ -8017,7 +8017,7 @@ multiple non-equivalent output columns share name NM."
              (setq first-expr ex))
             ((or (null proj) (not (%expr-equiv-p first-expr ex)))
              (error 'sql-runtime-error :code "42702"
-                    :message (format nil "ORDER BY \"~A\" is ambiguous" nm)))))))
+                    :message (format nil "~A \"~A\" is ambiguous" clause-label nm)))))))
     (> matches 0)))
 
 (defun %count-logical-unqualified-col-with-pja (groups nm pja-groups ua-groups)
@@ -8050,7 +8050,7 @@ suppressing sibling joins."
         (when (third entry)
           (setq saw-pja t))))))
 
-(defun %validate-paren-join-expr (expr groups hidden-aliases outers &optional outer-excluded outnames-for-bare proj-for-bare)
+(defun %validate-paren-join-expr (expr groups hidden-aliases outers &optional outer-excluded outnames-for-bare proj-for-bare (clause-label "ORDER BY"))
   "In PostgreSQL mode, reject references to table aliases hidden by a non-USING
 parenthesized join alias (42P01) and ambiguous column references involving a
 collapsed paren-join alias group (42702)."
@@ -8063,7 +8063,7 @@ collapsed paren-join alias group (42702)."
                                (col-expr-p expr)
                                (null (col-expr-table expr))
                                (%check-bare-output-alias-match
-                                (col-expr-name expr) outnames-for-bare proj-for-bare))))
+                                (col-expr-name expr) outnames-for-bare proj-for-bare clause-label))))
       (when (or hidden-aliases pja-groups)
         (walk-expr
          (lambda (e)
@@ -8273,18 +8273,35 @@ excluding implicit rowid columns when ORIG-MAP is non-empty."
                                                                (colgroup-names cg)))
                                                        (rowframe-groups f)))
                                              outers))))
-                    (dolist (it (stmt-select-columns sq))
-                      (walk-expr
-                       (lambda (e)
-                         (when (and (col-expr-p e) (col-expr-table e)
-                                    (not (some (lambda (g)
-                                                 (and (car g)
-                                                      (string= (car g) (col-expr-table e))))
-                                               vis)))
-                           (error 'sql-runtime-error :code "42P01"
-                                  :message (format nil "missing FROM-clause entry for table \"~A\""
-                                                   (col-expr-table e)))))
-                       (select-item-expr it)))))))
+                    (labels ((chk-empty-lat-expr (ex)
+                               (when ex
+                                 (walk-expr
+                                  (lambda (e)
+                                    (when (and (col-expr-p e) (col-expr-table e))
+                                      (let ((tbl (col-expr-table e))
+                                            (nm (col-expr-name e)))
+                                        (let ((match-g (find-if (lambda (g)
+                                                                  (and (car g) (string= (car g) tbl)))
+                                                                vis)))
+                                          (cond
+                                            ((null match-g)
+                                             (error 'sql-runtime-error :code "42P01"
+                                                    :message (format nil "missing FROM-clause entry for table \"~A\"" tbl)))
+                                            ((and (cdr match-g)
+                                                  (not (find nm (cdr match-g) :test #'string=)))
+                                             (error 'sql-runtime-error :code "42703"
+                                                    :message (format nil "column ~A.~A does not exist" tbl nm))))))))
+                                  ex))))
+                      (dolist (it (stmt-select-columns sq))
+                        (chk-empty-lat-expr (select-item-expr it)))
+                      (chk-empty-lat-expr (stmt-select-where sq))
+                      (dolist (gb (stmt-select-group-by sq))
+                        (chk-empty-lat-expr gb))
+                      (chk-empty-lat-expr (stmt-select-having sq))
+                      (dolist (d (stmt-select-distinct-on sq))
+                        (chk-empty-lat-expr d))
+                      (dolist (oi (stmt-select-order-by sq))
+                        (chk-empty-lat-expr (order-item-expr oi))))))))
             (let ((sg (%tvf-static-out-groups rref db)))
               (init-right sg (reduce #'+ sg :key (lambda (g) (length (cdr g))) :initial-value 0))))
           (dolist (lr lrows)
@@ -10811,9 +10828,9 @@ Returns (values COLUMN-NAMES ROWS)."
                              (let ((ons (coerce (mapcar #'cdr proj) 'vector)))
                                (when (and (postgres-dialect-p) (or pja-hidden *query-paren-join-alias-groups*))
                                  (dolist (d (stmt-select-distinct-on stmt))
-                                   (%validate-paren-join-expr d groups pja-hidden outers eff-excluded ons proj))
+                                   (%validate-paren-join-expr d groups pja-hidden outers eff-excluded ons proj "DISTINCT ON"))
                                  (dolist (oi (stmt-select-order-by stmt))
-                                   (%validate-paren-join-expr (order-item-expr oi) groups pja-hidden outers eff-excluded ons proj)))
+                                   (%validate-paren-join-expr (order-item-expr oi) groups pja-hidden outers eff-excluded ons proj "ORDER BY")))
                                ons)))
                  (ncols (length proj))
                  (having (stmt-select-having stmt))

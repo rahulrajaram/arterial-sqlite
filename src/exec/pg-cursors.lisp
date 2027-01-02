@@ -514,8 +514,14 @@ Returns the assigned monotonic cursor ID."
               (setf (pg-cursor-state-id state) id
                     (pg-cursor-state-def state) def
                     (gethash (copy-seq key) new-cur) def
-                    (gethash (copy-seq key) new-st) state
-                    (gethash db *db-pg-cursors*) new-cur
+                    (gethash (copy-seq key) new-st) state)
+              ;; %copy-cursors-ht deep-copies existing pg-cursor-def entries;
+              ;; rebind every surviving state's def slot so eq identity holds.
+              (maphash (lambda (k v)
+                         (let ((d (gethash k new-cur)))
+                           (when d (setf (pg-cursor-state-def v) d))))
+                       new-st)
+              (setf (gethash db *db-pg-cursors*) new-cur
                     (gethash db *db-pg-cursor-states*) new-st)
               id)))))))
 
@@ -667,10 +673,18 @@ current position and generation."
                    (setf (gethash db *db-pg-cursors*) new-cur)
                    (remhash db *db-pg-cursors*)))
              (let ((st-ht (gethash db *db-pg-cursor-states*)))
-               (when (and st-ht (nth-value 1 (gethash key st-ht)))
+               (when st-ht
                  (let ((new-st (%pg-cursor-copy-states-ht st-ht)))
-                   (remhash key new-st)
-                   (if (> (hash-table-count new-st) 0)
-                       (setf (gethash db *db-pg-cursor-states*) new-st)
-                       (remhash db *db-pg-cursor-states*)))))))
+                   (when new-st
+                     (remhash key new-st)
+                     ;; Rebind surviving states to copied defs in new-cur.
+                     (let ((cur-after (gethash db *db-pg-cursors*)))
+                       (when cur-after
+                         (maphash (lambda (k v)
+                                    (let ((d (gethash k cur-after)))
+                                      (when d (setf (pg-cursor-state-def v) d))))
+                                  new-st)))
+                     (if (> (hash-table-count new-st) 0)
+                         (setf (gethash db *db-pg-cursor-states*) new-st)
+                         (remhash db *db-pg-cursor-states*))))))))
          (make-exec-result :command-p t :tag "CLOSE CURSOR"))))))

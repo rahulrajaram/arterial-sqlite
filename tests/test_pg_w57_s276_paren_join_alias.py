@@ -313,7 +313,7 @@ class TestPgW57S276ParenJoinAlias(unittest.TestCase):
            ;; Sibling USING join must not suppress ambiguity in tx
            (j-sib-using (mk-join :cross j-inner
                                  (mk-join :inner rt3 rt4 :using '("id"))))
-           ;; Sibling USING join with non-id paren-join alias stays unambiguous
+           ;; Sibling USING join with non-overlapping paren-join alias stays unambiguous
            (j-sib-using-ok (mk-join :cross
                                     (mk-join :inner
                                              (asql.sql:make-table-ref :name "t1" :alias "s1")
@@ -321,6 +321,15 @@ class TestPgW57S276ParenJoinAlias(unittest.TestCase):
                                              :on "s1.id = s2.id"
                                              :using-alias "tx")
                                     (mk-join :inner rt3 rt4 :using '("id"))))
+           ;; Empty-left lateral WHERE missing alias (42P01) and bad col (42703)
+           (lat-ref-empty-where (asql.sql:make-subquery-ref
+                                 :query (p1 "SELECT 1 AS lid WHERE missing.id = 1")
+                                 :alias "s" :lateral t))
+           (lat-ref-empty-col (asql.sql:make-subquery-ref
+                               :query (p1 "SELECT e1.nope AS lid")
+                               :alias "s" :lateral t))
+           (j-lat-empty-where (mk-join :inner re1 lat-ref-empty-where :on "true" :using-alias "tx"))
+           (j-lat-empty-col (mk-join :inner re1 lat-ref-empty-col :on "true" :using-alias "tx"))
            ;; Outer t1 (distinct alias/value via outer table) referenced inside subquery
            (corr-sq (mk-sel "o.a" j-inner :where "tx.b = 'uno'"))
            (corr-sq-ambig (mk-sel "tx.id" j-inner))
@@ -352,7 +361,9 @@ class TestPgW57S276ParenJoinAlias(unittest.TestCase):
       (capture "lat_empty" (lambda () (run-s (mk-sel "tx.a, tx.lid" j-lat-empty))))
       (capture "lat_empty_bad" (lambda () (run-s (mk-sel "tx.a, tx.lid" j-lat-empty-bad))))
       (capture "sib_using_ambig" (lambda () (run-s (mk-sel "id" j-sib-using))))
-      (capture "sib_using_tx_id" (lambda () (run-s (mk-sel "tx.id" j-sib-using-ok))))
+      (capture "sib_using_tx_a" (lambda () (run-s (mk-sel "tx.a, tx.b" j-sib-using-ok))))
+      (capture "lat_empty_where_bad" (lambda () (run-s (mk-sel "tx.a, tx.lid" j-lat-empty-where))))
+      (capture "lat_empty_col_bad" (lambda () (run-s (mk-sel "tx.a, tx.lid" j-lat-empty-col))))
       (capture "distinct_on_alias" (lambda () (run-s (mk-sel "tx.a AS id" j-inner :distinct-on "id" :order-by "id"))))
       (capture "distinct_on_expr_ambig" (lambda () (run-s (mk-sel "tx.a AS id" j-inner :distinct-on "id + 0" :order-by "id + 0"))))
       (capture "distinct_on_dup_alias" (lambda () (run-s (mk-sel "tx.a AS id, tx.b AS id" j-inner :distinct-on "id" :order-by "id"))))
@@ -369,10 +380,13 @@ class TestPgW57S276ParenJoinAlias(unittest.TestCase):
         self.assertEqual(kv["lat_empty"], "OK:a,lid|")
         self.assertTrue(kv["lat_empty_bad"].startswith("ERR:42P01:"), kv["lat_empty_bad"])
         self.assertTrue(kv["sib_using_ambig"].startswith("ERR:42702:"), kv["sib_using_ambig"])
-        self.assertTrue(kv["sib_using_tx_id"].startswith("ERR:42702:"), kv["sib_using_tx_id"])
+        self.assertEqual(kv["sib_using_tx_a"], "OK:a,b|one,uno")
+        self.assertTrue(kv["lat_empty_where_bad"].startswith("ERR:42P01:"), kv["lat_empty_where_bad"])
+        self.assertTrue(kv["lat_empty_col_bad"].startswith("ERR:42703:"), kv["lat_empty_col_bad"])
         self.assertEqual(kv["distinct_on_alias"], "OK:id|one")
         self.assertTrue(kv["distinct_on_expr_ambig"].startswith("ERR:42702:"), kv["distinct_on_expr_ambig"])
         self.assertTrue(kv["distinct_on_dup_alias"].startswith("ERR:42702:"), kv["distinct_on_dup_alias"])
+        self.assertIn("DISTINCT ON", kv["distinct_on_dup_alias"])
         self.assertTrue(kv["order_id_expr_ambig"].startswith("ERR:42702:"), kv["order_id_expr_ambig"])
         self.assertTrue(kv["order_dup_alias_diff"].startswith("ERR:42702:"), kv["order_dup_alias_diff"])
         self.assertEqual(kv["order_dup_alias_same"], "OK:z,z|one,one")
