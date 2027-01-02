@@ -1,7 +1,8 @@
 (in-package #:asql.exec)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (export '(fk-spec-child-col-idxs
+  (export '(*fk-validation-child-temp-p*
+            fk-spec-child-col-idxs
             fk-spec-on-delete
             fk-spec-on-update
             fk-spec-match-type
@@ -143,29 +144,27 @@ order if ordinals are unset)."
       (setq entries (stable-sort entries #'< :key #'car)))
     (mapcar #'cdr entries)))
 
+(defvar *fk-validation-child-temp-p* :unspecified
+  "When bound to a boolean (not :UNSPECIFIED), tells %FK-CHILD-TEMP-P whether
+an ASQL-TABLE child struct (such as a synthetic validation probe in
+EXEC-ALTER-ADD-CONSTRAINT at src/exec/engine-ddl-core.lisp:9988) belongs to
+the session TEMP catalog instead of relying on EQ table identity.
+Callers wrapping VALIDATE-FOREIGN-KEYS around a fresh probe must bind:
+  (let ((*fk-validation-child-temp-p* (table-temp-p db tbl))) ...).")
+
 (defun %fk-child-temp-p (db child)
   "True only when CHILD unambiguously identifies a TEMP table in DB.
-Accepts an ASQL-TABLE struct (checked by identity), an explicit temp./pg_temp.
-qualified name, or an unqualified name that exists only in TEMP.  NIL and
-permanent tables return NIL so a permanent child never binds to a shadowing
-TEMP parent."
+Accepts an ASQL-TABLE struct (honoring *FK-VALIDATION-CHILD-TEMP-P* when bound
+by a caller validating a synthetic probe, else checking exact EQ identity via
+TABLE-TEMP-P), an explicit temp./pg_temp. qualified name, or an unqualified
+name that exists only in TEMP.  NIL and permanent tables return NIL so a
+permanent child never binds to a shadowing TEMP parent."
   (cond
     ((asql-table-p child)
-     (or (table-temp-p db child)
-         ;; Synthetic validation probe (e.g. ALTER TABLE ADD CONSTRAINT) or CoW clone
-         ;; is not EQ to any live catalog entry; resolve TEMP when a TEMP table of
-         ;; that name exists and CHILD is not a permanent table (or its row set).
-         (let* ((name (asql-table-name child))
-                (tt (and (stringp name) (gethash name (db-temp-tables db))))
-                (pt (and (stringp name) (find-table db name))))
-           (and tt
-                (not (eq child pt))
-                (not (and pt (asql-table-rows pt)
-                          (eq (asql-table-rows child) (asql-table-rows pt))))
-                (or (null pt)
-                    (and (asql-table-rows tt)
-                         (eq (asql-table-rows child) (asql-table-rows tt)))
-                    (equal (table-col-names child) (table-col-names tt)))))))
+     (if (not (eq *fk-validation-child-temp-p* :unspecified))
+         (and *fk-validation-child-temp-p* t)
+         (let ((tt (asql-db-temp-tables db)))
+           (and tt (eq child (gethash (asql-table-name child) tt))))))
     ((stringp child)
      (let* ((dot (position #\. child))
             (ws '(#\Space #\Tab #\Newline #\Return))
@@ -288,9 +287,10 @@ mismatch message."
 (defun fk-resolve-parent-cols (db child-name spec)
   "Resolve SPEC's referenced parent key for a foreign key of CHILD-NAME.
 Returns (values PARENT-TABLE PARENT-COLUMN-NAME-LIST).  In PostgreSQL dialect,
-signals 42704 when omitted referenced columns have no parent PRIMARY KEY and
-42830 when referenced columns disagree in count or lack a matching PRIMARY KEY
-or UNIQUE constraint; preserves XX000 when the parent table cannot be found
+when the parent table exists, signals 42704 when omitted referenced columns have
+no parent PRIMARY KEY, 42703 when an explicit referenced column does not exist,
+and 42830 when referenced columns disagree in count or lack a matching PRIMARY
+KEY or UNIQUE constraint; preserves XX000 when the parent table cannot be found
 (including S67's permanent-to-TEMP contract) and in SQLite dialect."
   (let ((err (fk-parent-target-error db child-name spec)))
     (when err
@@ -299,25 +299,27 @@ or UNIQUE constraint; preserves XX000 when the parent table cannot be found
           (when ptbl
             (let* ((cidxs (fk-spec-child-col-idxs spec))
                    (pcols (fk-parent-col-names db spec child-name))
-                   (cnames (table-col-names ptbl))
-                   (positions (and pcols
-                                   (= (length pcols) (length cidxs))
-                                   (mapcar (lambda (cn) (position cn cnames :test #'string=))
-                                           pcols))))
+                   (cnames (table-col-names ptbl)))
               (cond
                 ((and (null (third spec)) (null (%fk-parent-pk-cols ptbl)))
                  (error 'sql-runtime-error :code "42704"
                         :message (format nil "there is no primary key for referenced table \"~A\""
                                          (asql-table-name ptbl))))
-                ((and pcols (not (= (length pcols) (length cidxs))))
-                 (error 'sql-runtime-error :code "42830"
-                        :message "number of referencing and referenced columns for foreign key disagrees"))
-                ((and positions
-                      (every #'identity positions)
-                      (not (fk-parent-key-ok-p db ptbl positions)))
-                 (error 'sql-runtime-error :code "42830"
-                        :message (format nil "there is no unique constraint matching given keys for referenced table \"~A\""
-                                         (asql-table-name ptbl)))))))))
+                (pcols
+                 (dolist (pc pcols)
+                   (unless (member pc cnames :test #'string=)
+                     (error 'sql-runtime-error :code "42703"
+                            :message (format nil "column \"~A\" referenced in foreign key constraint does not exist"
+                                             pc))))
+                 (unless (= (length pcols) (length cidxs))
+                   (error 'sql-runtime-error :code "42830"
+                          :message "number of referencing and referenced columns for foreign key disagree"))
+                 (let ((positions (mapcar (lambda (cn) (position cn cnames :test #'string=))
+                                          pcols)))
+                   (unless (fk-parent-key-ok-p db ptbl positions)
+                     (error 'sql-runtime-error :code "42830"
+                            :message (format nil "there is no unique constraint matching given keys for referenced table \"~A\""
+                                             (asql-table-name ptbl)))))))))))
       (error 'sql-runtime-error :code "XX000" :message err))
     (let* ((ptbl (%fk-find-parent-table db child-name (second spec)))
            (cnames (table-col-names ptbl))
@@ -643,8 +645,10 @@ to the caller's post-cascade validation pass."
                      (is-self-p (or (eq (%fk-find-parent-table db tbl (second spec)) tbl)
                                     (and (not (table-temp-p db tbl))
                                          (string= ptable tname)))))
-                (when (and (postgres-dialect-p)
-                           (fboundp '%pg-fk-types-compatible-p))
+                (when (postgres-dialect-p)
+                  ;; Call via FUNCALL to avoid a forward-reference compile warning
+                  ;; (engine-ddl-core.lisp defines %PG-FK-TYPES-COMPATIBLE-P later in load order),
+                  ;; without silently skipping when missing.
                   (let* ((ptbl (%fk-find-parent-table db tbl (second spec)))
                          (pcnames (and ptbl (table-col-names ptbl)))
                          (pcol-vec (and ptbl (asql-table-columns ptbl))))
