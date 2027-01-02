@@ -5984,6 +5984,15 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                   (when (floatp v)
                     (setf (aref r i) (pg-maybe-int v))))))))
         (cond
+          ((= ncols 0)
+           (dolist (r rows)
+             (declare (ignore r))
+             (incf nrows)
+             (push nil rlist))
+           (make-exec-result :columns nil
+                             :rows rlist
+                             :command-p nil
+                             :tag (%select-tag-fast nrows)))
           ((= ncols 2)
            (dolist (r rows)
              (incf nrows)
