@@ -2938,6 +2938,7 @@ Avoids EQUALP's case-insensitive string/character comparison (and 1 == 1.0) so
           (%pg-ast-equal-p (cdr a) (cdr b))))
     ((vectorp a)
      (and (vectorp b)
+          (not (stringp b))
           (= (length a) (length b))
           (dotimes (i (length a) t)
             (unless (%pg-ast-equal-p (aref a i) (aref b i))
