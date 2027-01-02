@@ -517,6 +517,29 @@ class TestW36S151PartitionCatalog(unittest.TestCase):
                   (make-asql-partition-bound :kind :hash :modulus 6 :remainder 1)))
      "42P17" "incompatible hash moduli 4 and 6 rejected")
 
+    ;; R2 P1: recursive sub-partition row validation on ATTACH (child & default)
+    (exec-sql db "CREATE TABLE sp_root (k INT, tag TEXT)")
+    (register-partitioned-table db "sp_root" :range '("k"))
+    (exec-sql db "CREATE TABLE sp_mid (k INT, tag TEXT)")
+    (exec-sql db "CREATE TABLE sp_leaf (k INT, tag TEXT)")
+    (register-partitioned-table db "sp_mid" :list '("tag"))
+    (exec-sql db "INSERT INTO sp_leaf VALUES (25, 'a')")
+    (exec-attach-partition db "sp_mid" "sp_leaf"
+      (make-asql-partition-bound :kind :values :values '("a")))
+    (assert-sqlstate
+     (lambda () (exec-attach-partition db "sp_root" "sp_mid"
+                  (make-asql-partition-bound :kind :range :from '(1) :to '(20))))
+     "23514" "sub-partitioned child descendant leaf row violates bound")
+    ;; Attach sp_mid as DEFAULT on sp_root; then attaching [20,30) must fail
+    ;; because sp_leaf (descendant of sp_mid) has k=25!
+    (exec-attach-partition db "sp_root" "sp_mid"
+      (make-asql-partition-bound :kind :default))
+    (exec-sql db "CREATE TABLE sp_new (k INT, tag TEXT)")
+    (assert-sqlstate
+     (lambda () (exec-attach-partition db "sp_root" "sp_new"
+                  (make-asql-partition-bound :kind :range :from '(20) :to '(30))))
+     "23514" "sub-partitioned DEFAULT descendant leaf row conflicts with new child")
+
     (format t "ALL_ASTRA_AUDIT_REGRESSIONS_OK~%")))
 '''
         out = _run_lisp(expr, dialect="pg")

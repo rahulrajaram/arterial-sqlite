@@ -1369,6 +1369,36 @@ Returns (VALUES pdef temp-p local-lc)."
     (scan-ht (gethash db *db-temp-partitions*) t)
     nil))
 
+(defun %pg-collect-partition-rows-locked (db rel-lc rel-temp-p &optional visited)
+  "Recursively collect (table-obj . row) pairs from (REL-LC . REL-TEMP-P) and
+all descendant partitions in the partition catalogs. Caller holds
+*DB-TYPE-CATALOG-LOCK*."
+  (let* ((seen (or visited (make-hash-table :test 'equal)))
+         (tp (not (null rel-temp-p)))
+         (key (cons rel-lc tp)))
+    (when (gethash key seen)
+      (return-from %pg-collect-partition-rows-locked nil))
+    (setf (gethash key seen) t)
+    (let* ((qual (if tp
+                     (concatenate 'string "pg_temp." rel-lc)
+                     (concatenate 'string "public." rel-lc)))
+           (tbl (%pg-lookup-part-table db qual))
+           (acc nil))
+      (when tbl
+        (dolist (row (asql-table-rows tbl))
+          (push (cons tbl row) acc)))
+      (let* ((cat (gethash db (if tp *db-temp-partitions* *db-partitions*)))
+             (sub-pdef (and cat (gethash rel-lc cat))))
+        (when sub-pdef
+          (dolist (cb (asql-partition-def-children sub-pdef))
+            (setq acc (nconc (%pg-collect-partition-rows-locked
+                              db
+                              (asql-partition-bound-child cb)
+                              (asql-partition-bound-child-temp-p cb)
+                              seen)
+                             acc)))))
+      acc)))
+
 (defun %pg-partition-ancestor-p-locked (db target-lc target-temp-p start-lc start-temp-p)
   "True when (TARGET-LC . TARGET-TEMP-P) equals or is an ancestor of
 (START-LC . START-TEMP-P) in the partition catalogs."
@@ -1543,12 +1573,12 @@ cycles / double-attach (42P17), and existing row constraints (23514) atomically.
                                                 cl-lc (asql-partition-bound-child eb))
                                         (format nil "partition \"~A\" would overlap partition \"~A\""
                                                 cl-lc (asql-partition-bound-child eb))))))
-                ;; Check existing rows in child satisfy the new partition bound.
+                ;; Check existing rows in child (and any descendant partitions) satisfy the new bound.
                 (let ((key-cols (asql-partition-def-key-cols pdef))
                       (non-default-children
                         (remove :default existing-children :key #'asql-partition-bound-kind)))
-                  (dolist (row (asql-table-rows ctbl))
-                    (let ((kvals (%pg-extract-key-vals ctbl key-cols row)))
+                  (dolist (pair (%pg-collect-partition-rows-locked db cl-lc child-temp-p))
+                    (let ((kvals (%pg-extract-key-vals (car pair) key-cols (cdr pair))))
                       (if (eq (asql-partition-bound-kind new-bound) :default)
                           (when (some (lambda (eb) (%pg-partition-bound-matches-vals-p eb kvals))
                                       non-default-children)
@@ -1560,23 +1590,20 @@ cycles / double-attach (42P17), and existing row constraints (23514) atomically.
                                    :message (format nil "partition constraint of relation \"~A\" is violated by some row"
                                                     cl-lc))))))
                   ;; If attaching a non-default partition and a default partition exists,
-                  ;; ensure no row in the default partition now belongs to the new child.
+                  ;; ensure no row in the default partition (or its descendants) now belongs
+                  ;; to the new child.
                   (unless (eq (asql-partition-bound-kind new-bound) :default)
                     (let ((def-bound (find :default existing-children
                                            :key #'asql-partition-bound-kind)))
                       (when def-bound
-                        (let* ((dname (asql-partition-bound-child def-bound))
-                               (dqual (if (asql-partition-bound-child-temp-p def-bound)
-                                          (concatenate 'string "pg_temp." dname)
-                                          (concatenate 'string "public." dname)))
-                               (dtbl (%pg-lookup-part-table db dqual)))
-                          (when dtbl
-                            (dolist (row (asql-table-rows dtbl))
-                              (let ((kvals (%pg-extract-key-vals dtbl key-cols row)))
-                                (when (%pg-partition-bound-matches-vals-p new-bound kvals)
-                                  (error 'sql-runtime-error :code "23514"
-                                         :message (format nil "updated partition constraint for default partition \"~A\" would be violated by some row"
-                                                          dname)))))))))))
+                        (let ((dname (asql-partition-bound-child def-bound))
+                              (dtp (asql-partition-bound-child-temp-p def-bound)))
+                          (dolist (pair (%pg-collect-partition-rows-locked db dname dtp))
+                            (let ((kvals (%pg-extract-key-vals (car pair) key-cols (cdr pair))))
+                              (when (%pg-partition-bound-matches-vals-p new-bound kvals)
+                                (error 'sql-runtime-error :code "23514"
+                                       :message (format nil "updated partition constraint for default partition \"~A\" would be violated by some row"
+                                                        dname))))))))))
                 ;; Install a fresh ASQL-PARTITION-DEF copy so tx snapshots stay immutable.
                 (setf (gethash pl-lc target-ht)
                       (make-asql-partition-def
