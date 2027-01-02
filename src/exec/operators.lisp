@@ -8560,7 +8560,7 @@ Raises SQLSTATE 22023 on invalid syntax."
                 (t
                  (%pg-truncate-utf8-bytes (sql-to-text v) 63)))))
          ((and (postgres-dialect-p)
-               (nth-value 1 (%pg-parse-char-cast-type ty)))
+               (%pg-parse-char-cast-type ty))
           (if (sql-null-p v)
               +sql-null+
               (multiple-value-bind (kind max-len) (%pg-parse-char-cast-type ty)
@@ -9113,7 +9113,11 @@ Raises SQLSTATE 22023 on invalid syntax."
      (%pg-int8-type-name-p (cast-expr-type e)))
     ((unary-expr-p e)
      (and (member (unary-expr-op e) '(:neg :pos :plus :abs :bitnot))
-          (%pg-int8-expr-p (unary-expr-arg e) ec)))
+          (if (and (eq (unary-expr-op e) :neg)
+                   (lit-expr-p (unary-expr-arg e))
+                   (eql (lit-expr-value (unary-expr-arg e)) 2147483648))
+              nil
+              (%pg-int8-expr-p (unary-expr-arg e) ec))))
     ((binary-expr-p e)
      (and (member (binary-expr-op e) '(:add :sub :mul :div :mod :lshift :rshift))
           (or (%pg-int8-expr-p (binary-expr-left e) ec)
@@ -12169,6 +12173,15 @@ Uses FNV-1a 32-bit so adding or dropping other relations never shifts OIDs."
           (or (and db
                    (or (dolist (n (pg-sorted-table-names db))
                          (when (= (pg-class-oid "r" n) oid) (return n)))
+                       (let ((tt (asql-db-temp-tables db))
+                             (hit nil))
+                         (when tt
+                           (maphash (lambda (n tbl)
+                                      (declare (ignore tbl))
+                                      (when (and (null hit) (= (pg-class-oid "r" n) oid))
+                                        (setq hit n)))
+                                    tt))
+                         hit)
                        (dolist (n (pg-sorted-index-names db))
                          (when (= (pg-class-oid "i" n) oid) (return n)))
                        (dolist (n (pg-sorted-view-names db))
