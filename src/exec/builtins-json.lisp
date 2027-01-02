@@ -2430,6 +2430,43 @@ resolver when running in PostgreSQL mode with an active *CURRENT-EXEC-DB*."
                   (write-string s out)))))))
     (write-char #\) out)))
 
+(defun %pg-json-populate-composite-string (lit sub-specs jsonb-p resolver)
+  "Parse PG composite string literal LIT against SUB-SPECS, coerce each field,
+and return the canonical composite literal string."
+  (let* ((raw-fields (%pg-json-parse-composite-literal lit))
+         (ncols (length sub-specs))
+         (row-vec (make-array ncols :initial-element +sql-null+))
+         (i 0)
+         (rest-raw raw-fields))
+    (unless (= (length raw-fields) ncols)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "malformed record literal: \"~A\"" lit)))
+    (dolist (spec sub-specs)
+      (multiple-value-bind (cname ctype) (%pg-json-col-spec-parts spec)
+        (declare (ignore cname))
+        (let ((raw-val (car rest-raw)))
+          (setf rest-raw (cdr rest-raw))
+          (setf (aref row-vec i)
+                (if (null raw-val)
+                    (%pg-json-populate-jnode->field
+                     (make-jnode :kind :null) nil ctype jsonb-p resolver)
+                    (let ((u (string-upcase (pg-trim-ws ctype))))
+                      (cond
+                        ((string= u "JSON")
+                         (%pg-json-parse raw-val "populate_record")
+                         raw-val)
+                        ((and (string= u "JSONB")
+                              (fboundp '%pg-jsonb-parse)
+                              (fboundp '%pg-jsonb-render))
+                         (funcall '%pg-jsonb-render
+                                  (funcall '%pg-jsonb-parse raw-val "populate_record")))
+                        (t
+                         (%pg-json-populate-jnode->field
+                          (make-jnode :kind :string :val raw-val)
+                          nil ctype jsonb-p resolver))))))))
+      (incf i))
+    (%pg-json-format-composite-row row-vec)))
+
 (defun %pg-json-populate-jnode->field (node src target-type jsonb-p &optional resolve-type)
   "Coerce JSON/JSONB JNODE into a SQL value for TARGET-TYPE per PG populate_record rules."
   (let ((resolver (%pg-json-effective-resolve-type resolve-type)))
@@ -2453,7 +2490,8 @@ resolver when running in PostgreSQL mode with an active *CURRENT-EXEC-DB*."
                     (%pg-json-format-composite-row
                      (%pg-json-populate-object-row nil node src sub-specs jsonb-p resolver))))
                  ((eq (jnode-kind node) :string)
-                  (return-from %pg-json-populate-jnode->field (jnode-val node)))
+                  (return-from %pg-json-populate-jnode->field
+                    (%pg-json-populate-composite-string (jnode-val node) sub-specs jsonb-p resolver)))
                  (t
                   (error 'sql-runtime-error :code "22023"
                          :message "cannot call populate_composite on a scalar"))))))))))
