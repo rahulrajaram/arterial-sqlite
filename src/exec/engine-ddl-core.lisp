@@ -4315,7 +4315,7 @@ containing only resolved permanent target names when mixed."
                             (dolist (tn (second lc))
                               (when (some (lambda (fr)
                                             (and (asql.sql::join-ref-p fr)
-                                                 (let ((al (asql.sql::join-ref-alias fr)))
+                                                 (let ((al (asql.sql::join-ref-using-alias fr)))
                                                    (and al (string-equal al tn)))))
                                           (asql.sql::stmt-select-from inner))
                                 (error 'sql-unsupported-error
