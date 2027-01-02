@@ -13,6 +13,39 @@
     "INT4RANGE" "INT8RANGE" "NUMRANGE" "TSRANGE" "TSTZRANGE" "DATERANGE")
   "Additional builtin PostgreSQL element types allowed in `elem[]' column DDL.")
 
+(defparameter *pg-underscore-array-type-aliases*
+  '(("_INT2" . "smallint[]")
+    ("_INT4" . "integer[]")
+    ("_INT8" . "bigint[]")
+    ("_FLOAT4" . "real[]")
+    ("_FLOAT8" . "double precision[]")
+    ("_TEXT" . "text[]")
+    ("_BOOL" . "boolean[]")
+    ("_NUMERIC" . "numeric[]")
+    ("_VARCHAR" . "varchar[]")
+    ("_CHAR" . "char[]")
+    ("_BYTEA" . "bytea[]")
+    ("_DATE" . "date[]")
+    ("_TIMESTAMP" . "timestamp[]")
+    ("_TIMESTAMPTZ" . "timestamptz[]")
+    ("_UUID" . "uuid[]")
+    ("_JSON" . "json[]")
+    ("_JSONB" . "jsonb[]"))
+  "PostgreSQL internal underscore array type aliases mapped to canonical array types.")
+
+(defun %pg-normalize-underscore-array-type (raw)
+  "If RAW (optionally qualified with `pg_catalog.') names a known PostgreSQL
+internal underscore array alias (e.g. `_int4', `_text'), return its canonical
+array type string (e.g. `integer[]', `text[]'); otherwise return NIL."
+  (when (stringp raw)
+    (let* ((trimmed (pg-trim-ws raw))
+           (dot (position #\. trimmed))
+           (schema (and dot (string-downcase (pg-trim-ws (subseq trimmed 0 dot)))))
+           (unqual (if dot (pg-trim-ws (subseq trimmed (1+ dot))) trimmed)))
+      (when (or (null dot) (string= schema "pg_catalog"))
+        (cdr (assoc (string-upcase unqual) *pg-underscore-array-type-aliases*
+                    :test #'string=))))))
+
 (defun %pg-strip-all-array-suffixes (raw)
   "Strip trailing `[]' pairs (allowing inner whitespace) from RAW.
 Returns (VALUES base-type array-p)."
@@ -338,6 +371,12 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
                      :message (format nil "column name \"~A\" specified more than once" cn)))
             (setf (gethash cn seen) t)
             (multiple-value-bind (elem arr-p) (%pg-strip-all-array-suffixes ct)
+              (let ((alias-ct (and (not arr-p)
+                                   (%pg-normalize-underscore-array-type elem))))
+                (when alias-ct
+                  (setq ct alias-ct)
+                  (multiple-value-setq (elem arr-p)
+                    (%pg-strip-all-array-suffixes ct))))
               (let ((dep-spec (%pg-resolve-composite-dep-spec db elem)))
                 (when (and (not arr-p)
                            (if dep-spec
