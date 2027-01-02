@@ -4373,7 +4373,8 @@ pairs such as numeric->int, float->int, float->numeric, inet<->int, etc."
         (and (eq cf :int) (member pf '(:numeric :float)))
         (and (eq cf :numeric) (eq pf :float))
         (and (eq cf :date) (eq pf :timestamp))
-        (and (eq cf :timestamp) (eq pf :date)))))
+        (and (eq cf :timestamp) (eq pf :date))
+        (and (eq cf :cidr) (eq pf :inet)))))
 
 (defun %pg-validate-create-table-fks (db new-tbl temp)
   "Validate FOREIGN KEY definitions at CREATE TABLE time in PostgreSQL dialect.

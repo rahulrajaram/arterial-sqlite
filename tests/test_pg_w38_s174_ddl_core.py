@@ -288,6 +288,12 @@ class TestSqliteDdlCoreSanityS174(unittest.TestCase):
                 "SELECT 1;",
                 None,
             ),
+            (
+                "CREATE TABLE pdi (a inet PRIMARY KEY);"
+                "CREATE TABLE cdi (x cidr REFERENCES pdi);"
+                "SELECT 1;",
+                None,
+            ),
         ]
         for sql, expected_err in cases:
             with self.subTest(sql=sql):
