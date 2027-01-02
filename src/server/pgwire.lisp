@@ -2551,6 +2551,26 @@ Returns (values bool valid-p)."
           (values (not (zerop (asql.exec::pg-parse-boolean raw-val))) t)
         (error () (values nil nil)))))
 
+(defun pg-reset-tx-gucs-on-rollback (sess old-effective-tz old-effective-scs)
+  "Revert transaction-scoped session GUC state after a rolled-back transaction
+and emit ParameterStatus updates if effective values changed."
+  (setf (pg-session-session-tz sess) (pg-session-tx-entry-tz sess)
+        (pg-session-local-tz sess) nil
+        (pg-session-tz-savepoints sess) nil
+        (pg-session-session-scs sess) (pg-session-tx-entry-scs sess)
+        (pg-session-local-scs sess) :unset
+        (pg-session-scs-savepoints sess) nil
+        (pg-session-failed-tx sess) nil)
+  (pg-sync-session-tz-to-db sess)
+  (pg-sync-session-scs-to-db sess)
+  (let ((new-effective-tz (pg-session-effective-tz sess))
+        (new-effective-scs (pg-session-effective-scs sess)))
+    (unless (string= old-effective-tz new-effective-tz)
+      (pg-out-parameter-status sess "TimeZone" new-effective-tz))
+    (unless (eq old-effective-scs new-effective-scs)
+      (pg-out-parameter-status sess "standard_conforming_strings"
+                               (pg-scs-param-str new-effective-scs)))))
+
 (defun pg-exec-sql-for-session (sess sql &optional params)
   "Execute SQL (with optional PARAMS) for SESS, preserving PG failed-TX semantics
 and tracking session/local TimeZone and standard_conforming_strings across SET,
@@ -2609,9 +2629,19 @@ SAVEPOINT, COMMIT, and ROLLBACK."
             (pg-raise "22023"
                       "parameter \"standard_conforming_strings\" requires a Boolean value"))
           (setq norm-scs val)))
-      (let ((res (if params
-                     (execute-sql-params db exec-sql-text params)
-                     (execute-sql db exec-sql-text nil))))
+      (let ((res (handler-case
+                     (if params
+                         (execute-sql-params db exec-sql-text params)
+                         (execute-sql db exec-sql-text nil))
+                   (error (e)
+                     ;; When PostgreSQL auto-rolls back a failed COMMIT (e.g.
+                     ;; class-23 deferred constraint error), tx-active drops
+                     ;; from T to NIL on error: revert TX-scoped GUCs and clear
+                     ;; failed-tx so ReadyForQuery reports 'I'.
+                     (when (and was-tx (not (pg-db-tx-active-p sess)))
+                       (pg-reset-tx-gucs-on-rollback
+                        sess old-effective-tz old-effective-scs))
+                     (error e)))))
         (when (eq tx-kind :rollback-to)
           (setf (pg-session-failed-tx sess) nil))
         (let ((now-tx (pg-db-tx-active-p sess)))

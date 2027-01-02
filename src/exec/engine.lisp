@@ -6642,6 +6642,26 @@ after replay so any violation against concurrent SHARED state is rejected with
                 (asql-db-deferred-fk-pending shared) orig-pending)))))
   (values))
 
+(defun %class-23-sqlstate-p (code)
+  "True when CODE is a PostgreSQL class-23 integrity constraint violation SQLSTATE."
+  (and (stringp code)
+       (>= (length code) 2)
+       (string= code "23" :end1 2)))
+
+(defun %exec-pg-side-tx-rollback (db)
+  "Invoke PostgreSQL DDL/session side-table rollback hooks when loaded."
+  (dolist (hook '(%type-tx-rollback
+                  %deferred-constraints-tx-rollback
+                  %pg-seq-tx-rollback
+                  %pg-role-tx-rollback
+                  %pg-ddl-side-tx-rollback
+                  pg-cursor-on-tx-rollback
+                  pg-identity-on-tx-rollback))
+    (when (fboundp hook)
+      (funcall hook db)))
+  (when (fboundp '%invalidate-index-flags-cache)
+    (funcall '%invalidate-index-flags-cache)))
+
 (defun exec-commit (db)
   (unless (asql-db-tx-active db)
     (error 'sql-runtime-error :code "25P01"
@@ -6697,12 +6717,23 @@ after replay so any violation against concurrent SHARED state is rejected with
             (%prune-dead-serial-seqs db)
             (%clear-retired-serial-seqs db)))
       (error (e)
-        ;; a failed COMMIT keeps the transaction open (and its deferred
-        ;; obligations pending) so the client can ROLLBACK or retry COMMIT;
-        ;; nothing was published
-        (setf (asql-db-deferred-fk-pending db)
-              (or pending (asql-db-deferred-fk-pending db)))
-        (error e))))
+        (if (and (postgres-dialect-p)
+                 (typep e 'sql-runtime-error)
+                 (%class-23-sqlstate-p (asql-error-code e)))
+            (progn
+              ;; PostgreSQL 17.12 auto-rolls back the transaction when COMMIT
+              ;; fails with a class-23 integrity constraint error, returning
+              ;; ReadyForQuery 'I'.
+              (ignore-errors (exec-rollback db))
+              (ignore-errors (%exec-pg-side-tx-rollback db))
+              (error e))
+            (progn
+              ;; SQLite (and non-class-23 errors): keep the transaction open
+              ;; (and its deferred obligations pending) so the client can
+              ;; ROLLBACK or retry COMMIT; nothing was published.
+              (setf (asql-db-deferred-fk-pending db)
+                    (or pending (asql-db-deferred-fk-pending db)))
+              (error e))))))
   ;; The durable COMMIT happens in PERSIST-DB (see MAYBE-PERSIST), which logs
   ;; the new page images and fsyncs the log before acknowledging.
   (make-exec-result :command-p t :tag "COMMIT"))
@@ -6732,6 +6763,9 @@ after replay so any violation against concurrent SHARED state is rejected with
                    "read committed"))
   (setting-set db "transaction_read_only"
                (or (setting-get db "default_transaction_read_only")
+                   "off"))
+  (setting-set db "transaction_deferrable"
+               (or (setting-get db "default_transaction_deferrable")
                    "off"))
   ;; Preserve consumed PG SERIAL sequence values on the shared catalog across rollback
   ;; via %MERGE-SESSION-SERIAL-SEQS-TO-SHARED (which checks generation, epoch, retired
