@@ -2258,21 +2258,25 @@ or JSON/JSONB text for numbers, arrays, and objects)."
     (nth-value 0 (walk arr-node))))
 
 (defun %pg-json-default-resolve-type (target-type)
-  "Resolve TARGET-TYPE via S115's composite type catalog when *CURRENT-EXEC-DB* is bound."
+  "Resolve TARGET-TYPE via the PG composite type and domain catalogs
+when *CURRENT-EXEC-DB* is bound."
   (when (and (postgres-dialect-p)
              (boundp '*current-exec-db*)
-             *current-exec-db*
-             (fboundp 'resolve-composite-type-fields))
-    (funcall 'resolve-composite-type-fields *current-exec-db* target-type)))
+             *current-exec-db*)
+    (or (and (fboundp 'resolve-composite-type-fields)
+             (funcall 'resolve-composite-type-fields *current-exec-db* target-type))
+        (and (fboundp 'resolve-domain-type)
+             (funcall 'resolve-domain-type *current-exec-db* target-type)))))
 
 (defun %pg-json-effective-resolve-type (resolve-type)
-  "Return RESOLVE-TYPE if supplied, else the default composite catalog resolver
-when running in PostgreSQL mode with an active *CURRENT-EXEC-DB*."
+  "Return RESOLVE-TYPE if supplied, else the default composite/domain catalog
+resolver when running in PostgreSQL mode with an active *CURRENT-EXEC-DB*."
   (or resolve-type
       (when (and (postgres-dialect-p)
                  (boundp '*current-exec-db*)
                  *current-exec-db*
-                 (fboundp 'resolve-composite-type-fields))
+                 (or (fboundp 'resolve-composite-type-fields)
+                     (fboundp 'resolve-domain-type)))
         #'%pg-json-default-resolve-type)))
 
 (defun %pg-json-parse-composite-literal (s)
