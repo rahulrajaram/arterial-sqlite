@@ -1721,7 +1721,10 @@ invalidate automatically.")
       (when (and simple-name-p tbl
                  (null (asql-db-foreign-keys db))
                  (not (%db-has-fts-tables-p db))
-                 (not (%db-has-triggers-p db)))
+                 (not (%db-has-triggers-p db))
+                 (not (and (fboundp '%pg-identity-table-has-p)
+                           (funcall '%pg-identity-table-has-p db
+                                    (%pg-identity-table-key db tbl)))))
         (let ((plan (gethash stmt *prepared-insert-cache*)))
           (when plan
             (let ((ih (asql-db-indexes db)))
@@ -3442,7 +3445,9 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
       (asql.sql:stmt-alter-index-p stmt)
       ;; Note: stmt-declare-cursor-p is session-local (NOT replayed on isolated tx COMMIT).
       (asql.sql:stmt-merge-p stmt)
-      (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)
+      (stmt-insert-p stmt)
+      (and (fboundp '%insert-overriding-stmt-p) (funcall '%insert-overriding-stmt-p stmt))
+      (stmt-update-p stmt) (stmt-delete-p stmt)
       (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
@@ -3515,6 +3520,8 @@ during tx-replay-into-shared regardless of later shadowing)."
           (%pg-w55-comment-target-temp-p db (second stmt) (third stmt))))
     ((stmt-declares-temp-p stmt) t)
     ((stmt-insert-p stmt) (%stmt-target-temp-p db (stmt-insert-table stmt)))
+    ((and (fboundp '%insert-overriding-stmt-p) (funcall '%insert-overriding-stmt-p stmt))
+     (stmt-touches-temp-p db (third stmt)))
     ((stmt-update-p stmt) (%stmt-target-temp-p db (stmt-update-table stmt)))
     ((stmt-delete-p stmt) (%stmt-target-temp-p db (stmt-delete-table stmt)))
     ((stmt-alter-add-p stmt) (%stmt-target-temp-p db (stmt-alter-add-table stmt)))
@@ -3881,6 +3888,10 @@ containing only resolved permanent target names when mixed."
       (%type-catalog-restore db (cdr snap)))))
 
 (defun exec-statement-1 (db stmt params)
+  (when (and (fboundp '%insert-overriding-stmt-p) (funcall '%insert-overriding-stmt-p stmt))
+    (multiple-value-bind (inner overriding) (funcall '%unwrap-insert-overriding stmt)
+      (let ((*current-insert-overriding* (when overriding (cons inner overriding))))
+        (return-from exec-statement-1 (exec-statement-1 db inner params)))))
   (let* ((*current-exec-db* db)
          (att (asql-db-attached db))
          (has-att (and att (> (hash-table-count att) 0)))
@@ -9995,7 +10006,8 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
                         (progn
                           (when (postgres-dialect-p)
                             (setf (asql-db-foreign-keys db) t))
-                          (validate-foreign-keys probe rows db t))
+                          (let ((*fk-validation-child-temp-p* (table-temp-p db tbl)))
+                            (validate-foreign-keys probe rows db t)))
                      (setf (asql-db-foreign-keys db) prev-fk))))
                (push fk-entry (asql-table-foreign-keys tbl))
                (setq reg-payload fk-entry))))))
