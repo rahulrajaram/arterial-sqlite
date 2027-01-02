@@ -4408,6 +4408,7 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
          (table nil)
          (alias nil)
          (columns nil) (rows nil) (query nil) (default-values nil)
+         (overriding nil)
          (target nil) (action nil) (sets nil) (uwhere nil) (extra nil)
          (returning nil))
     ;; Fast table name: avoids parse-name + accept-punct string= overhead.
@@ -4477,6 +4478,15 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
         (when (< pos max-pos) (incf pos))
         (setq columns (nreverse cols))))
     (setq *tpos* pos)
+    (when (and (postgres-dialect-p) (accept-kw "overriding"))
+      (if *pg-enable-next-ast*
+          (progn
+            (cond
+              ((accept-kw "system") (expect-kw "value") (setq overriding :system))
+              ((accept-kw "user") (expect-kw "value") (setq overriding :user))
+              (t (syntax-err "expected SYSTEM VALUE or USER VALUE after OVERRIDING in INSERT")))
+            (setq pos *tpos*))
+          (unsupported "INSERT ... OVERRIDING VALUE is not supported")))
     (cond
       ((and (eq (svref kinds pos) :ident)
             (eq (svref vals pos) *kw-values*))
@@ -4555,12 +4565,15 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
       (setq returning (parse-returning-list))
       (setq pos *tpos*))
     (setq *tpos* pos)
-    (make-stmt-insert :table table :columns columns :rows rows :query query
-                      :or-clause or-clause :upsert-target target
-                      :upsert-action action :upsert-sets sets
-                      :upsert-where uwhere :extra-conflicts extra
-                      :default-values default-values :returning returning
-                      :alias alias)))
+    (let ((st (make-stmt-insert :table table :columns columns :rows rows :query query
+                                :or-clause or-clause :upsert-target target
+                                :upsert-action action :upsert-sets sets
+                                :upsert-where uwhere :extra-conflicts extra
+                                :default-values default-values :returning returning
+                                :alias alias)))
+      (if overriding
+          (list :insert-overriding overriding st)
+          st))))
 
 (defun parse-insert ()
   (let ((or-clause nil))
@@ -7814,17 +7827,25 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
     (when (and (postgres-dialect-p) saw-session (accept-kw "characteristics"))
       (expect-kw "as")
       (expect-kw "transaction")
-      (multiple-value-bind (isolation read-only saw-modes) (parse-tx-modes)
+      (multiple-value-bind (isolation read-only saw-modes deferrable) (parse-tx-modes)
         (unless saw-modes
           (syntax-err "expected transaction mode after SET SESSION CHARACTERISTICS AS TRANSACTION"))
-        (when (or (and isolation read-only)
-                  (and (null isolation) (null read-only)))
-          (unsupported "SET SESSION CHARACTERISTICS AS TRANSACTION with combined/deferrable modes is not supported"))
-        (return-from parse-set
-          (if isolation
-              (make-stmt-set :name "default_transaction_isolation" :value isolation)
-              (make-stmt-set :name "default_transaction_read_only"
-                             :value (if (eq read-only :read-only) "on" "off"))))))
+        (cond
+          ((and isolation (null read-only) (null deferrable))
+           (return-from parse-set
+             (make-stmt-set :name "default_transaction_isolation" :value isolation)))
+          ((and read-only (null isolation) (null deferrable))
+           (return-from parse-set
+             (make-stmt-set :name "default_transaction_read_only"
+                            :value (if (eq read-only :read-only) "on" "off"))))
+          ((and (postgres-dialect-p) *pg-enable-next-ast*)
+           (return-from parse-set
+             (list :set-session-characteristics
+                   :isolation isolation
+                   :read-only read-only
+                   :deferrable deferrable)))
+          (t
+           (unsupported "SET SESSION CHARACTERISTICS AS TRANSACTION with combined/deferrable modes is not supported")))))
     (when (and (postgres-dialect-p)
                (or (and (kw-at-p 0 "role")
                         (not (punct-at-p 1 "="))
@@ -8076,8 +8097,11 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
     (let ((cte-list (nreverse ctes)))
       (cond
         ((and allow-dml (or (kw-p (peek) "insert") (kw-p (peek) "replace")))
-         (let ((st (parse-insert)))
-           (setf (stmt-insert-ctes st) cte-list)
+         (let* ((st (parse-insert))
+                (ins (if (and (consp st) (eq (car st) :insert-overriding))
+                         (third st)
+                         st)))
+           (setf (stmt-insert-ctes ins) cte-list)
            st))
         ((and allow-dml (kw-p (peek) "update"))
          (let ((st (parse-update)))
@@ -8102,6 +8126,7 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
               (some (lambda (c)
                       (let ((cq (cte-def-query c)))
                         (or (stmt-insert-p cq)
+                            (and (consp cq) (eq (car cq) :insert-overriding))
                             (stmt-update-p cq)
                             (stmt-delete-p cq)
                             (stmt-merge-p cq))))
