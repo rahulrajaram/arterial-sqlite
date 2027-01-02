@@ -8125,6 +8125,30 @@ Raises SQLSTATE 22023 on invalid syntax."
                   ((and (postgres-dialect-p) (eq op :sub)
                         (eq (%pg-json-ast-kind le ec) :jsonb))
                    (%pg-jsonb-eval-sub l re r ec))
+                  ((and (postgres-dialect-p) (eq op :sub)
+                        (not (sql-null-p l))
+                        (not (sql-null-p r))
+                        (or (%pg-timestamp-ast-p le ec)
+                            (%pg-timestamp-ast-p re ec)))
+                   (let* ((ls (string-downcase (pg-trim-ws (sql-to-text l))))
+                          (rs (string-downcase (pg-trim-ws (sql-to-text r))))
+                          (linf (cond ((or (string= ls "infinity") (string= ls "+infinity")) 1)
+                                      ((string= ls "-infinity") -1)
+                                      (t 0)))
+                          (rinf (cond ((or (string= rs "infinity") (string= rs "+infinity")) 1)
+                                      ((string= rs "-infinity") -1)
+                                      (t 0))))
+                     (cond
+                       ((and (/= linf 0) (/= rinf 0))
+                        (if (= linf rinf)
+                            (error 'sql-runtime-error :code "22008"
+                                   :message "timestamp out of range")
+                            (if (> linf 0) "infinity" "-infinity")))
+                       ((> linf 0) "infinity")
+                       ((< linf 0) "-infinity")
+                       ((> rinf 0) "-infinity")
+                       ((< rinf 0) "infinity")
+                       (t (sql-arith op l r)))))
                   ((member op '(:add :sub :mul :div :mod)) (sql-arith op l r))
                   ((and (postgres-dialect-p) (eq op :pow))
                    (%extra-pg-power (list l r)))
@@ -9250,6 +9274,519 @@ and `__asql_pg_slice_index(idx)' (treated as `[:idx]' when slicing, matching PG)
                                          sub))))))
               (%pg-render-array-tree (slice-tree tree ranges) ndim))))))))
 
+;;; ---- Wave 38 S175: pg_typeof, regexp_matches, tsquery/to_tsquery, ts_headline ----
+
+(defun %pg-strip-type-mod (s)
+  "Strip trailing parenthesized type modifier from trimmed type string S."
+  (let ((paren (position #\( s)))
+    (if paren
+        (pg-trim-ws (subseq s 0 paren))
+        s)))
+
+(defun %pg-canonical-scalar-type (ty)
+  "Map PG type spelling TY to its canonical pg_typeof() display name."
+  (let* ((s (pg-trim-ws (or ty "")))
+         (s (if (and (>= (length s) 11)
+                     (string-equal (subseq s 0 11) "pg_catalog."))
+                (subseq s 11)
+                s))
+         (base (string-downcase (%pg-strip-type-mod s))))
+    (cond
+      ((member base '("int" "int4" "integer" "serial" "serial4") :test #'string=) "integer")
+      ((member base '("int8" "bigint" "bigserial" "serial8") :test #'string=) "bigint")
+      ((member base '("int2" "smallint" "smallserial" "serial2") :test #'string=) "smallint")
+      ((member base '("float8" "double precision" "float") :test #'string=) "double precision")
+      ((member base '("float4" "real") :test #'string=) "real")
+      ((member base '("numeric" "decimal") :test #'string=) "numeric")
+      ((string= base "text") "text")
+      ((member base '("varchar" "character varying") :test #'string=) "character varying")
+      ((member base '("char" "bpchar" "character") :test #'string=) "character")
+      ((member base '("bool" "boolean") :test #'string=) "boolean")
+      ((string= base "bytea") "bytea")
+      ((string= base "json") "json")
+      ((string= base "jsonb") "jsonb")
+      ((string= base "date") "date")
+      ((member base '("timestamp" "timestamp without time zone") :test #'string=)
+       "timestamp without time zone")
+      ((member base '("timestamptz" "timestamp with time zone") :test #'string=)
+       "timestamp with time zone")
+      ((member base '("time" "time without time zone") :test #'string=)
+       "time without time zone")
+      ((member base '("timetz" "time with time zone") :test #'string=)
+       "time with time zone")
+      ((string= base "interval") "interval")
+      ((member base '("varbit" "bit varying") :test #'string=) "bit varying")
+      ((string= base "bit") "bit")
+      ((string= base "oid") "oid")
+      ((string= base "uuid") "uuid")
+      ((string= base "name") "name")
+      ((string= base "int2vector") "int2vector")
+      ((string= base "oidvector") "oidvector")
+      ((string= base "tsquery") "tsquery")
+      ((string= base "tsvector") "tsvector")
+      ((string= base "regclass") "regclass")
+      ((string= base "regtype") "regtype")
+      ((string= base "regproc") "regproc")
+      ((string= base "anyarray") "anyarray")
+      ((string= base "unknown") "unknown")
+      ((> (length base) 0) base)
+      (t "unknown"))))
+
+(defun %pg-canonical-type-name (ty)
+  "Map PG scalar or array type string TY to canonical pg_typeof() name."
+  (when (and (stringp ty) (> (length (pg-trim-ws ty)) 0))
+    (let ((s (pg-trim-ws ty)))
+      (if (%pg-array-type-name-p s)
+          (concatenate 'string
+                       (%pg-canonical-scalar-type (%pg-array-elem-type s))
+                       "[]")
+          (%pg-canonical-scalar-type s)))))
+
+(defun %pg-typeof-from-value (val)
+  "Fallback canonical PG type name inferred purely from runtime value VAL."
+  (cond
+    ((sql-null-p val) "unknown")
+    ((integerp val)
+     (if (and (>= val -2147483648) (<= val 2147483647))
+         "integer"
+         "bigint"))
+    ((floatp val) "double precision")
+    ((sql-blob-p val) "bytea")
+    ((stringp val) "text")
+    (t "unknown")))
+
+(defun %pg-eval-pg-typeof (args ec)
+  "Evaluate PostgreSQL pg_typeof(any) returning the canonical type name text."
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message (format nil "function pg_typeof() with ~D arguments does not exist"
+                            (length args))))
+  (let* ((arg (first args))
+         (val (eval-expr arg ec))
+         (ty
+           (cond
+             ((cast-expr-p arg)
+              (%pg-canonical-type-name (cast-expr-type arg)))
+             ((%pg-array-declared-type arg ec)
+              (%pg-canonical-type-name (%pg-array-declared-type arg ec)))
+             ((and (func-expr-p arg)
+                   (let ((fn (string-downcase (func-expr-name arg))))
+                     (cond
+                       ((and (string= fn "unnest")
+                             (= (length (func-expr-args arg)) 1))
+                        (let ((arr-ty (%pg-array-declared-type (first (func-expr-args arg)) ec)))
+                          (when arr-ty
+                            (%pg-canonical-scalar-type (%pg-array-elem-type arr-ty)))))
+                       ((member fn '("tsquery" "to_tsquery" "plainto_tsquery"
+                                     "phraseto_tsquery" "websearch_to_tsquery")
+                                :test #'string=)
+                        "tsquery")
+                       ((member fn '("to_tsvector" "json_to_tsvector"
+                                     "jsonb_to_tsvector" "strip")
+                                :test #'string=)
+                        "tsvector")
+                       ((string= fn "pg_typeof") "regtype")
+                       (t nil)))))
+             ((lit-expr-p arg)
+              (let ((lv (lit-expr-value arg)))
+                (cond
+                  ((eq lv :null) "unknown")
+                  ((lit-expr-bool-p arg) "boolean")
+                  ((integerp lv)
+                   (if (and (>= lv -2147483648) (<= lv 2147483647))
+                       "integer"
+                       "bigint"))
+                  ((floatp lv) "double precision")
+                  ((stringp lv) "unknown")
+                  (t (%pg-typeof-from-value val)))))
+             (t
+              (let ((inferred (%pg-infer-scalar-type arg ec)))
+                (if inferred
+                    (%pg-canonical-type-name inferred)
+                    (%pg-typeof-from-value val)))))))
+    (or ty (%pg-typeof-from-value val))))
+
+(defun %pg-format-rx-matches-array (text ncaps match)
+  "Format a single regex match (mstart mend caps) as a PG text[] literal string."
+  (let ((ms (first match))
+        (me (second match))
+        (caps (third match)))
+    (if (= ncaps 0)
+        (concatenate 'string "{" (%extra-pg-format-array-elem (subseq text ms me)) "}")
+        (with-output-to-string (out)
+          (write-char #\{ out)
+          (loop for idx from 1 to ncaps do
+            (when (> idx 1) (write-char #\, out))
+            (let ((span (aref caps idx)))
+              (if (null span)
+                  (write-string "NULL" out)
+                  (write-string (%extra-pg-format-array-elem
+                                 (subseq text (car span) (cdr span)))
+                                out))))
+          (write-char #\} out)))))
+
+(defun %pg-eval-regexp-matches (args ec)
+  "Evaluate PostgreSQL regexp_matches(text, pattern [, flags]).
+Validates flags (22023) and pattern (2201B), returning text[] for the first match
+or NULL when no match is found.  (Note: multi-row SRF expansion for flag 'g' and
+0-row omission require SELECT-level SRF expansion in select.lisp.)"
+  (let ((n (length args)))
+    (unless (or (= n 2) (= n 3))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function regexp_matches() with ~D arguments does not exist" n)))
+    (let ((eval-args (mapcar (lambda (a) (eval-expr a ec)) args)))
+      (when (some #'sql-null-p eval-args)
+        (return-from %pg-eval-regexp-matches +sql-null+))
+      (let* ((text (sql-to-text (first eval-args)))
+             (pat (sql-to-text (second eval-args)))
+             (flags-str (if (= n 3) (sql-to-text (third eval-args)) ""))
+             (fl (%rx-parse-flags flags-str t "regexp_matches")))
+        (multiple-value-bind (ast ncaps) (%rx-compile pat fl)
+          (let ((matches (%rx-find-all ast ncaps text 0 fl
+                                       (if (rx-flags-global-p fl) nil 1))))
+            (if (null matches)
+                +sql-null+
+                (%pg-format-rx-matches-array text ncaps (first matches)))))))))
+
+(defun %pg-tsq-op-char-p (ch)
+  (or (char= ch #\&) (char= ch #\|) (char= ch #\!)))
+
+(defun %pg-tsq-lexeme-char-p (ch)
+  (or (alphanumericp ch) (char= ch #\_) (char= ch #\-) (char= ch #\.)))
+
+(defun %pg-tsquery-normalize (raw-text)
+  "Validate and normalize a PostgreSQL tsquery string into canonical form."
+  (let* ((s (pg-trim-ws (or raw-text "")))
+         (len (length s))
+         (i 0)
+         (tokens nil)
+         (depth 0)
+         (expect-operand t))
+    (when (= len 0)
+      (return-from %pg-tsquery-normalize ""))
+    (loop while (< i len) do
+      (let ((ch (char s i)))
+        (cond
+          ((or (char= ch #\Space) (char= ch #\Tab) (char= ch #\Newline) (char= ch #\Return))
+           (incf i))
+          ((char= ch #\()
+           (unless expect-operand
+             (error 'sql-runtime-error :code "42601"
+                    :message (format nil "syntax error in tsquery: \"~A\"" s)))
+           (incf depth)
+           (push "(" tokens)
+           (incf i))
+          ((char= ch #\))
+           (when (or expect-operand (<= depth 0))
+             (error 'sql-runtime-error :code "42601"
+                    :message (format nil "syntax error in tsquery: \"~A\"" s)))
+           (decf depth)
+           (push ")" tokens)
+           (incf i))
+          ((char= ch #\!)
+           (unless expect-operand
+             (error 'sql-runtime-error :code "42601"
+                    :message (format nil "syntax error in tsquery: \"~A\"" s)))
+           (push "!" tokens)
+           (incf i))
+          ((or (char= ch #\&) (char= ch #\|))
+           (when expect-operand
+             (error 'sql-runtime-error :code "42601"
+                    :message (format nil "syntax error in tsquery: \"~A\"" s)))
+           (push (string ch) tokens)
+           (setq expect-operand t)
+           (incf i))
+          ((char= ch #\<)
+           (when expect-operand
+             (error 'sql-runtime-error :code "42601"
+                    :message (format nil "syntax error in tsquery: \"~A\"" s)))
+           (let ((close (position #\> s :start (1+ i))))
+             (unless close
+               (error 'sql-runtime-error :code "42601"
+                      :message (format nil "syntax error in tsquery: \"~A\"" s)))
+             (push (subseq s i (1+ close)) tokens)
+             (setq expect-operand t)
+             (setq i (1+ close))))
+          ((char= ch #\')
+           (unless expect-operand
+             (error 'sql-runtime-error :code "42601"
+                    :message (format nil "syntax error in tsquery: \"~A\"" s)))
+           (incf i)
+           (let ((word (with-output-to-string (out)
+                         (let ((closed nil))
+                           (loop while (< i len) do
+                             (let ((c (char s i)))
+                               (cond
+                                 ((char= c #\')
+                                  (if (and (< (1+ i) len) (char= (char s (1+ i)) #\'))
+                                      (progn (write-char #\' out) (incf i 2))
+                                      (progn (setq closed t) (incf i) (return))))
+                                 (t (write-char c out) (incf i)))))
+                           (unless closed
+                             (error 'sql-runtime-error :code "42601"
+                                    :message (format nil "syntax error in tsquery: \"~A\"" s)))))))
+             (let ((suffix ""))
+               (when (and (< i len) (char= (char s i) #\:))
+                 (let ((start-suf i))
+                   (incf i)
+                   (loop while (and (< i len) (not (or (char= (char s i) #\Space)
+                                                       (char= (char s i) #\Tab)
+                                                       (char= (char s i) #\Newline)
+                                                       (char= (char s i) #\Return)
+                                                       (char= (char s i) #\))
+                                                       (char= (char s i) #\()
+                                                       (char= (char s i) #\<)
+                                                       (%pg-tsq-op-char-p (char s i)))))
+                         do (incf i))
+                   (setq suffix (subseq s start-suf i))))
+               (push (concatenate 'string "'" (string-downcase word) "'" suffix) tokens)
+               (setq expect-operand nil))))
+          ((%pg-tsq-lexeme-char-p ch)
+           (unless expect-operand
+             (error 'sql-runtime-error :code "42601"
+                    :message (format nil "syntax error in tsquery: \"~A\"" s)))
+           (let ((start i))
+             (loop while (and (< i len) (%pg-tsq-lexeme-char-p (char s i)))
+                   do (incf i))
+             (let ((word (subseq s start i))
+                   (suffix ""))
+               (when (and (< i len) (char= (char s i) #\:))
+                 (let ((start-suf i))
+                   (incf i)
+                   (loop while (and (< i len) (not (or (char= (char s i) #\Space)
+                                                       (char= (char s i) #\Tab)
+                                                       (char= (char s i) #\Newline)
+                                                       (char= (char s i) #\Return)
+                                                       (char= (char s i) #\))
+                                                       (char= (char s i) #\()
+                                                       (char= (char s i) #\<)
+                                                       (%pg-tsq-op-char-p (char s i)))))
+                         do (incf i))
+                   (setq suffix (subseq s start-suf i))))
+               (push (concatenate 'string "'" (string-downcase word) "'" suffix) tokens)
+               (setq expect-operand nil))))
+          (t
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "syntax error in tsquery: \"~A\"" s))))))
+    (when (or (/= depth 0) expect-operand)
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "syntax error in tsquery: \"~A\"" s)))
+    (let ((toks (nreverse tokens)))
+      (with-output-to-string (out)
+        (let ((prev nil))
+          (dolist (tok toks)
+            (when (and prev
+                       (not (string= prev "!")))
+              (write-char #\Space out))
+            (write-string tok out)
+            (setq prev tok)))))))
+
+(defun %pg-eval-tsquery (args ec)
+  "Evaluate PostgreSQL tsquery(text)."
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message (format nil "function tsquery() with ~D arguments does not exist" (length args))))
+  (let ((v (eval-expr (first args) ec)))
+    (if (sql-null-p v)
+        +sql-null+
+        (%pg-tsquery-normalize (sql-to-text v)))))
+
+(defun %pg-eval-to-tsquery (args ec)
+  "Evaluate PostgreSQL to_tsquery([regconfig,] text)."
+  (let ((n (length args)))
+    (unless (or (= n 1) (= n 2))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function to_tsquery() with ~D arguments does not exist" n)))
+    (let ((eval-args (mapcar (lambda (a) (eval-expr a ec)) args)))
+      (if (some #'sql-null-p eval-args)
+          +sql-null+
+          (%pg-tsquery-normalize (sql-to-text (if (= n 2) (second eval-args) (first eval-args))))))))
+
+(defun %pg-tsquery-positive-terms (tsq-str)
+  "Extract lowercased positive lexemes from a normalized tsquery string."
+  (let ((len (length tsq-str))
+        (i 0)
+        (neg nil)
+        (terms nil))
+    (loop while (< i len) do
+      (let ((ch (char tsq-str i)))
+        (cond
+          ((char= ch #\!)
+           (setq neg (not neg))
+           (incf i))
+          ((or (char= ch #\&) (char= ch #\|))
+           (setq neg nil)
+           (incf i))
+          ((char= ch #\')
+           (incf i)
+           (let ((w (with-output-to-string (out)
+                      (loop while (< i len) do
+                        (let ((c (char tsq-str i)))
+                          (if (char= c #\')
+                              (if (and (< (1+ i) len) (char= (char tsq-str (1+ i)) #\'))
+                                  (progn (write-char #\' out) (incf i 2))
+                                  (progn (incf i) (return)))
+                              (progn (write-char c out) (incf i))))))))
+             (when (and (not neg) (> (length w) 0))
+               (pushnew (string-downcase w) terms :test #'string=))
+             (setq neg nil)))
+          (t (incf i)))))
+    (nreverse terms)))
+
+(defun %pg-ts-headline-parse-options (opts-str)
+  "Parse StartSel / StopSel options from a ts_headline options string."
+  (let ((start-sel "<b>")
+        (stop-sel "</b>"))
+    (when (and (stringp opts-str) (> (length opts-str) 0))
+      (let ((start 0)
+            (len (length opts-str)))
+        (loop while (<= start len) do
+          (let* ((comma (position #\, opts-str :start start))
+                 (seg (pg-trim-ws (subseq opts-str start (or comma len))))
+                 (eq-pos (position #\= seg)))
+            (when eq-pos
+              (let ((k (string-downcase (pg-trim-ws (subseq seg 0 eq-pos))))
+                    (v (pg-trim-ws (subseq seg (1+ eq-pos)))))
+                (cond
+                  ((string= k "startsel") (setq start-sel v))
+                  ((string= k "stopsel") (setq stop-sel v)))))
+            (if comma
+                (setq start (1+ comma))
+                (return))))))
+    (values start-sel stop-sel)))
+
+(defun %pg-ts-headline-highlight-text (text terms start-sel stop-sel)
+  "Highlight word-boundary matches of TERMS in TEXT with START-SEL and STOP-SEL."
+  (if (or (null terms) (= (length text) 0))
+      text
+      (let ((len (length text))
+            (i 0))
+        (with-output-to-string (out)
+          (loop while (< i len) do
+            (let ((ch (char text i)))
+              (if (or (alphanumericp ch) (char= ch #\_))
+                  (let ((wstart i))
+                    (loop while (and (< i len)
+                                     (let ((c (char text i)))
+                                       (or (alphanumericp c) (char= c #\_))))
+                          do (incf i))
+                    (let* ((word (subseq text wstart i))
+                           (lc (string-downcase word)))
+                      (if (member lc terms :test #'string=)
+                          (progn
+                            (write-string start-sel out)
+                            (write-string word out)
+                            (write-string stop-sel out))
+                          (write-string word out))))
+                  (progn
+                    (write-char ch out)
+                    (incf i)))))))))
+
+(defun %pg-json-compact-write-node (node out)
+  "Write a jnode using PostgreSQL json (compact, no extra spaces) formatting."
+  (let ((k (jnode-kind node)))
+    (case k
+      (:null (write-string "null" out))
+      (:true (write-string "true" out))
+      (:false (write-string "false" out))
+      (:string (%json-write-string (jnode-val node) out))
+      (:raw-num (write-string (jnode-val node) out))
+      (:array
+       (write-char #\[ out)
+       (let ((firstp t))
+         (dolist (el (jnode-items node))
+           (if firstp (setq firstp nil) (write-char #\, out))
+           (%pg-json-compact-write-node el out)))
+       (write-char #\] out))
+      (:object
+       (write-char #\{ out)
+       (let ((firstp t))
+         (dolist (kv (jnode-items node))
+           (if firstp (setq firstp nil) (write-char #\, out))
+           (%json-write-string (car kv) out)
+           (write-char #\: out)
+           (%pg-json-compact-write-node (cdr kv) out)))
+       (write-char #\} out)))))
+
+(defun %pg-ts-headline-walk-jnode (node terms start-sel stop-sel)
+  "Return a new jnode with matching terms highlighted in all JSON string values."
+  (case (jnode-kind node)
+    (:string
+     (make-jnode :kind :string
+                 :val (%pg-ts-headline-highlight-text (jnode-val node) terms start-sel stop-sel)))
+    (:array
+     (make-jnode :kind :array
+                 :items (mapcar (lambda (el)
+                                  (%pg-ts-headline-walk-jnode el terms start-sel stop-sel))
+                                (jnode-items node))))
+    (:object
+     (make-jnode :kind :object
+                 :items (mapcar (lambda (kv)
+                                  (cons (car kv)
+                                        (%pg-ts-headline-walk-jnode (cdr kv) terms start-sel stop-sel)))
+                                (jnode-items node))))
+    (t node)))
+
+(defun %pg-ts-headline-doc-kind (doc-ast ec)
+  "Return :json, :jsonb, or :text for ts_headline document argument."
+  (let ((ty (or (and (cast-expr-p doc-ast) (cast-expr-type doc-ast))
+                (%pg-infer-scalar-type doc-ast ec))))
+    (when (stringp ty)
+      (let ((lc (string-downcase (pg-trim-ws ty))))
+        (cond
+          ((string= lc "jsonb") (return-from %pg-ts-headline-doc-kind :jsonb))
+          ((string= lc "json") (return-from %pg-ts-headline-doc-kind :json)))))
+    :text))
+
+(defun %pg-eval-ts-headline (args ec)
+  "Evaluate PostgreSQL ts_headline([config,] document, query [, options])."
+  (let ((n (length args)))
+    (unless (<= 2 n 4)
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function ts_headline() with ~D arguments does not exist" n)))
+    (let* ((doc-idx 0)
+           (qry-idx 1)
+           (opt-idx nil))
+      (cond
+        ((= n 2)
+         (setq doc-idx 0 qry-idx 1 opt-idx nil))
+        ((= n 4)
+         (setq doc-idx 1 qry-idx 2 opt-idx 3))
+        (t
+         ;; 3 args: either (config, doc, query) or (doc, query, options)
+         (let ((a1-kind (%pg-ts-headline-doc-kind (second args) ec)))
+           (if (or (eq a1-kind :json) (eq a1-kind :jsonb)
+                   (and (func-expr-p (third args))
+                        (member (string-downcase (func-expr-name (third args)))
+                                '("tsquery" "to_tsquery" "plainto_tsquery"
+                                  "phraseto_tsquery" "websearch_to_tsquery")
+                                :test #'string=)))
+               (setq doc-idx 1 qry-idx 2 opt-idx nil)
+               (setq doc-idx 0 qry-idx 1 opt-idx 2)))))
+      (let* ((doc-ast (nth doc-idx args))
+             (doc-kind (%pg-ts-headline-doc-kind doc-ast ec))
+             (eval-args (mapcar (lambda (a) (eval-expr a ec)) args)))
+        (when (some #'sql-null-p eval-args)
+          (return-from %pg-eval-ts-headline +sql-null+))
+        (let* ((doc-str (sql-to-text (nth doc-idx eval-args)))
+               (qry-str (sql-to-text (nth qry-idx eval-args)))
+               (opts-str (when opt-idx (sql-to-text (nth opt-idx eval-args))))
+               (terms (%pg-tsquery-positive-terms qry-str)))
+          (multiple-value-bind (start-sel stop-sel)
+              (%pg-ts-headline-parse-options opts-str)
+            (cond
+              ((eq doc-kind :jsonb)
+               (let* ((node (%pg-json-parse-doc doc-str t))
+                      (hl (%pg-ts-headline-walk-jnode node terms start-sel stop-sel)))
+                 (%pg-op-jsonb-render hl)))
+              ((eq doc-kind :json)
+               (let* ((node (%pg-json-parse-doc doc-str nil))
+                      (hl (%pg-ts-headline-walk-jnode node terms start-sel stop-sel)))
+                 (with-output-to-string (out)
+                   (%pg-json-compact-write-node hl out))))
+              (t
+               (%pg-ts-headline-highlight-text doc-str terms start-sel stop-sel)))))))))
+
 (defun eval-func (e ec)
   (let ((raw-name (string-downcase (func-expr-name e))))
     (cond
@@ -9335,7 +9872,22 @@ and `__asql_pg_slice_index(idx)' (treated as `[:idx]' when slicing, matching PG)
        (return-from eval-func (%pg-eval-pg-round (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "to_oct")
             (not (func-expr-over e)))
-       (return-from eval-func (%pg-eval-to-base "to_oct" 8 (func-expr-args e) ec)))))
+       (return-from eval-func (%pg-eval-to-base "to_oct" 8 (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "pg_typeof")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-pg-typeof (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "regexp_matches")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-regexp-matches (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "tsquery")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-tsquery (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "to_tsquery")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-to-tsquery (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "ts_headline")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-ts-headline (func-expr-args e) ec)))))
   (if (func-expr-over e)
       ;; A window call is only ever evaluated from the precomputed per-row table
       ;; the window engine attaches to the projection context.  Anywhere else
