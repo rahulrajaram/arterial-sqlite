@@ -301,7 +301,18 @@ class TestPgW39S185DdlCore(unittest.TestCase):
                     "SELECT t1.id, s.y FROM t1, (SELECT t1.x + 1 AS y) s"))))
     (assert-sqlstate (lambda () (prepare-query q6 db nil nil))
                      "42703" "non-lateral cross-ref rejected"))
-  ;; 7. EXPLAIN works on LATERAL query
+  ;; 7. Non-LATERAL sibling inside a right join subtree that ALSO contains a LATERAL
+  ;;    descendant must still fail 42703 (P1 regression guard)
+  (let ((q7 (first (asql.sql:parse-sql-all
+                    "SELECT t1.id, bad.y, s.ok FROM t1, ((SELECT t1.x AS y) bad JOIN LATERAL (SELECT t1.x AS ok) s ON true)"))))
+    (assert-sqlstate (lambda () (prepare-query q7 db nil nil))
+                     "42703" "non-lateral sibling in lateral join subtree rejected"))
+  ;; 8. User-defined CTE named __asql_gs_p must NOT falsely unlock LATERAL scope (P2 regression guard)
+  (let ((q8 (first (asql.sql:parse-sql-all
+                    "SELECT t1.id, s.y FROM t1, (WITH __asql_gs_p AS (SELECT t1.x AS y) SELECT y FROM __asql_gs_p) s"))))
+    (assert-sqlstate (lambda () (prepare-query q8 db nil nil))
+                     "42703" "user __asql_gs_p CTE rejected"))
+  ;; 9. EXPLAIN works on LATERAL query
   (let ((res (exec-sql db "EXPLAIN SELECT t1.id, s.y FROM t1, LATERAL (SELECT t1.x + 1 AS y) s")))
     (assert-true (not (null (exec-result-rows res))) "explain lateral rows"))
   (format t "OK LATERAL_TVF~%"))
