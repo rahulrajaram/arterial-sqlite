@@ -339,8 +339,8 @@ class TestJsonbSubSetVerification(unittest.TestCase):
         self.assertEqual(lines[0], "OK|[1]")
         self.assertEqual(lines[1], "OK|[0, null, null, null, null, 1]")
         self.assertEqual(lines[2], "OK|[0, null, 1, null, null, 1]")
-        # Note: builtins-jsonb.lisp raises 2202E (PG 17.12 raises 22023) for negative out-of-range.
-        self.assertEqual(lines[3], "ERR|2202E|path element at position 1 is out of range: -8")
+        # PG 17.12 raises 22023 for negative out-of-range JSONB subscript (fixed in W45 S219).
+        self.assertEqual(lines[3], "ERR|22023|path element at position 1 is out of range: -8")
         self.assertEqual(lines[4], "OK|[null, null, null, null, null, 1]")
         self.assertEqual(lines[5], "OK|[[[1]]]")
         self.assertEqual(lines[6], "OK|[[[1, 1]]]")

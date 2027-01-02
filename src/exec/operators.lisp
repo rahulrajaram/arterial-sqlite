@@ -1571,7 +1571,8 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
                        :pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci
                        :jsonb-contains :jsonb-contained
                        :jsonb-exists :jsonb-exists-any :jsonb-exists-all
-                       :jsonpath-match :jsonpath-exists))
+                       :jsonpath-match :jsonpath-exists
+                       :pg-overlap :array-overlap))
           "bool")
          ((eq op :jsonb-delete-path) "jsonb")
          ((member op '(:add :sub :mul :div :mod))
@@ -1582,6 +1583,7 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
     ((func-expr-p e)
      (let ((fn (string-downcase (func-expr-name e))))
        (cond
+         ((string= fn "__asql_pg_array_overlap") "bool")
          ((string= fn "__asql_pg_array_lit")
           (%pg-infer-array-elem-type (func-expr-args e) ec))
          ((member fn '("json" "json_object" "json_build_object" "json_build_array"
@@ -4044,7 +4046,8 @@ rules and explicit array lower bounds:
                      :pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci
                      :jsonb-contains :jsonb-contained
                      :jsonb-exists :jsonb-exists-any :jsonb-exists-all
-                     :jsonpath-match :jsonpath-exists)))
+                     :jsonpath-match :jsonpath-exists
+                     :pg-overlap :array-overlap)))
       (and (case-expr-p e)
            (or (some (lambda (w) (%pg-bool-ast-p (cdr w) ec)) (case-expr-whens e))
                (and (case-expr-else e) (%pg-bool-ast-p (case-expr-else e) ec))))
@@ -4059,7 +4062,8 @@ rules and explicit array lower bounds:
                          '("bool_and" "every" "bool_or"
                            "jsonb_contains" "jsonb_contained"
                            "jsonb_exists" "jsonb_exists_any" "jsonb_exists_all"
-                           "__asql_pg_any_all" "__asql_pg_any_all_nonbool")
+                           "__asql_pg_any_all" "__asql_pg_any_all_nonbool"
+                           "__asql_pg_array_overlap")
                          :test #'string=)
                  (and (member fn '("coalesce" "ifnull" "nullif" "greatest" "least")
                               :test #'string=)
@@ -4492,7 +4496,7 @@ when EXPR is provably boolean-valued."
              (cond
                ((null dims) 0)
                ((> (length dims) 1)
-                (error 'sql-runtime-error :code "22023"
+                (error 'sql-runtime-error :code "2202E"
                        :message "thresholds must be one-dimensional array"))
                (t
                 (let ((count 0))
@@ -6798,7 +6802,8 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
                        :pg-regex :pg-regex-ci :pg-not-regex :pg-not-regex-ci
                        :jsonb-contains :jsonb-contained
                        :jsonb-exists :jsonb-exists-any :jsonb-exists-all
-                       :jsonpath-match :jsonpath-exists))
+                       :jsonpath-match :jsonpath-exists
+                       :pg-overlap :array-overlap))
           '(:disallowed "boolean"))
          ((eq op :jsonb-delete-path) :jsonb)
          ((member op '(:json-arrow :json-path))
@@ -6822,6 +6827,7 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
     ((func-expr-p e)
      (let ((fn (string-downcase (func-expr-name e))))
        (cond
+         ((string= fn "__asql_pg_array_overlap") '(:disallowed "boolean"))
          ((string= fn "__asql_pg_array_lit") '(:disallowed "array"))
          ((member fn '("json" "json_object" "json_build_object" "json_build_array"
                        "to_json" "array_to_json" "row_to_json" "json_strip_nulls"
@@ -7071,6 +7077,95 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
          (:null +sql-null+)
          (:string (jnode-val node))
          (t (%pg-op-jsonb-render node)))))))
+
+(defun %pg-array-overlap-elem-eq-p (a b elem-type)
+  "Return T when two non-NULL PG array elements A and B are equal under ELEM-TYPE."
+  (cond
+    ((or (null a) (null b) (sql-null-p a) (sql-null-p b)) nil)
+    ((%pg-numeric-array-type-p elem-type)
+     (= 0 (%pg-compare-numeric-strings (sql-to-text a) (sql-to-text b))))
+    ((%pg-float-only-array-type-p elem-type)
+     (= 0 (%pg-compare-float-values (if (stringp a) (pg-parse-float a) a)
+                                    (if (stringp b) (pg-parse-float b) b))))
+    ((%pg-int-array-type-p elem-type)
+     (= (if (integerp a) a (pg-parse-integer (sql-to-text a)))
+        (if (integerp b) b (pg-parse-integer (sql-to-text b)))))
+    ((%pg-bool-type-name-p elem-type)
+     (eql (pg-parse-boolean (sql-to-text a))
+          (pg-parse-boolean (sql-to-text b))))
+    (t (string= (sql-to-text a) (sql-to-text b)))))
+
+(defun %pg-array-overlap-elem-key (el elem-type)
+  "Return a canonical EQUAL hash key for non-NULL PG array element EL under ELEM-TYPE."
+  (cond
+    ((%pg-numeric-array-type-p elem-type)
+     (multiple-value-bind (k sgn sig dec-exp)
+         (%pg-parse-numeric-parts (sql-to-text el) "numeric")
+       (if (eq k :dec)
+           (list :dec sgn sig dec-exp)
+           k)))
+    ((%pg-float-only-array-type-p elem-type)
+     (let* ((v (if (stringp el) (pg-parse-float el) el))
+            (k (pg-special-float-kind v)))
+       (cond (k k)
+             ((= v 0.0d0) 0.0d0)
+             ((realp v) (float v 1.0d0))
+             (t v))))
+    ((%pg-int-array-type-p elem-type)
+     (if (integerp el) el (pg-parse-integer (sql-to-text el))))
+    ((%pg-bool-type-name-p elem-type)
+     (pg-parse-boolean (sql-to-text el)))
+    (t (sql-to-text el))))
+
+(defun %pg-array-overlap-p (left-val right-val &optional elem-type)
+  "Return T when PG arrays LEFT-VAL and RIGHT-VAL share at least one non-NULL element.
+NULL elements never overlap with NULL elements, matching PG 17.12 `&&' semantics."
+  (multiple-value-bind (ltree ldims) (%pg-array-parse-with-bounds left-val)
+    (multiple-value-bind (rtree rdims) (%pg-array-parse-with-bounds right-val)
+      (let ((lflat (if (null ldims) nil (%pg-flatten-array-tree ltree (length ldims))))
+            (rflat (if (null rdims) nil (%pg-flatten-array-tree rtree (length rdims)))))
+        (when (or (null lflat) (null rflat))
+          (return-from %pg-array-overlap-p nil))
+        (let ((ll (length lflat))
+              (rl (length rflat)))
+          (if (and (> ll 16) (> rl 16))
+              (let ((small (if (<= ll rl) lflat rflat))
+                    (large (if (<= ll rl) rflat lflat))
+                    (ht (make-hash-table :test #'equal :size (min ll rl))))
+                (dolist (el small)
+                  (unless (or (null el) (sql-null-p el))
+                    (setf (gethash (%pg-array-overlap-elem-key el elem-type) ht) t)))
+                (when (zerop (hash-table-count ht))
+                  (return-from %pg-array-overlap-p nil))
+                (dolist (el large nil)
+                  (unless (or (null el) (sql-null-p el))
+                    (when (gethash (%pg-array-overlap-elem-key el elem-type) ht)
+                      (return t)))))
+              (dolist (lel lflat nil)
+                (unless (or (null lel) (sql-null-p lel))
+                  (dolist (rel rflat)
+                    (when (%pg-array-overlap-elem-eq-p lel rel elem-type)
+                      (return-from %pg-array-overlap-p t)))))))))))
+
+(defun %pg-array-eval-overlap-op (le l re r ec)
+  "Evaluate PG array overlap `&&' returning 1, 0, or +SQL-NULL+ (STRICT on NULL args)."
+  (when (or (sql-null-p l) (sql-null-p r))
+    (return-from %pg-array-eval-overlap-op +sql-null+))
+  (let* ((arr-ty (%pg-merge-array-types (%pg-array-declared-type le ec)
+                                        (%pg-array-declared-type re ec)))
+         (elem-type (and arr-ty (%pg-array-elem-type arr-ty))))
+    (if (%pg-array-overlap-p l r elem-type) 1 0)))
+
+(defun %pg-eval-array-overlap (args ec)
+  "Evaluate `__asql_pg_array_overlap(a, b)' with PG 17.12 `&&' semantics."
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function __asql_pg_array_overlap does not exist for given argument count"))
+  (let* ((le (first args))
+         (re (second args))
+         (l (eval-expr le ec))
+         (r (eval-expr re ec)))
+    (%pg-array-eval-overlap-op le l re r ec)))
 
 (defun %pg-array-contains-p (left-val right-val)
   "Return T when PG array LEFT-VAL contains all elements of PG array RIGHT-VAL (NULL is never contained)."
@@ -8186,6 +8281,8 @@ Raises SQLSTATE 22023 on invalid syntax."
                    (%pg-jsonb-eval-contains le l re r ec))
                   ((and (postgres-dialect-p) (eq op :jsonb-contained))
                    (%pg-jsonb-eval-contains re r le l ec))
+                  ((and (postgres-dialect-p) (member op '(:pg-overlap :array-overlap)))
+                   (%pg-array-eval-overlap-op le l re r ec))
                   ((and (postgres-dialect-p) (eq op :jsonb-exists))
                    (%pg-jsonb-eval-exists le l re r :single ec))
                   ((and (postgres-dialect-p) (eq op :jsonb-exists-any))
@@ -10399,6 +10496,8 @@ Looks up view definition text in the catalog or signals SQLSTATE 42P01."
        (return-from eval-func (%pg-eval-array-sub-set (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "__asql_pg_array_slice_set"))
        (return-from eval-func (%pg-eval-array-slice-set (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "__asql_pg_array_overlap"))
+       (return-from eval-func (%pg-eval-array-overlap (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "__asql_pg_array_lit"))
        (return-from eval-func (%pg-eval-array-lit (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "__asql_pg_any_all"))

@@ -73,7 +73,8 @@
 (defstruct order-item expr dir nulls)          ; dir: :asc :desc | nulls: :first :last nil
 ;; SCHEMA is NIL for an unqualified table reference, or the lower-case schema
 ;; name of a "schema.table" reference (e.g. "pg_catalog").
-(defstruct table-ref name alias schema)
+;; ONLY-P is T when `ONLY tbl' is written (PostgreSQL inheritance).
+(defstruct table-ref name alias schema (only-p nil))
 (defstruct subquery-ref query alias (lateral nil))
 ;; Table-valued function reference in FROM:
 ;;   [LATERAL] [schema.]name(args...) [WITH ORDINALITY] [AS] [alias [(col1 [type1], ...)]]
@@ -210,7 +211,16 @@
   ;;                           :modulus ... :remainder ...) or NIL
   (partition-by nil)
   (partition-of nil)
-  (partition-bound nil))
+  (partition-bound nil)
+  ;; PostgreSQL table inheritance: list of parent table name strings (NIL when absent)
+  (inherits nil))
+
+;; CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role] [schema_element ...]
+;; ELEMENTS holds optional child DDL statements (NIL when absent).
+(defstruct stmt-create-schema name
+  (if-not-exists nil)
+  (authorization nil)
+  (elements nil))
 
 ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ... : the column definitions come
 ;; from the query's output columns and every returned row is inserted.
@@ -404,7 +414,12 @@
             stmt-drop-function-arg-types stmt-drop-function-arg-types-p
             stmt-drop-function-if-exists stmt-drop-function-cascade
             cte-def-search-clause cte-def-cycle-clause
-            stmt-insert-alias)
+            stmt-insert-alias
+            stmt-create-table-inherits
+            table-ref-only-p
+            stmt-create-schema make-stmt-create-schema stmt-create-schema-p
+            stmt-create-schema-name stmt-create-schema-if-not-exists
+            stmt-create-schema-authorization stmt-create-schema-elements)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -464,6 +479,7 @@
       (stmt-alter-drop-column-p x) (stmt-pragma-p x) (stmt-values-p x)
       (stmt-insert-p x) (stmt-update-p x) (stmt-delete-p x)
       (stmt-create-table-p x) (stmt-create-table-as-p x)
+      (stmt-create-schema-p x)
       (stmt-alter-rename-table-p x) (stmt-alter-rename-column-p x)
       (stmt-drop-table-p x) (stmt-create-index-p x)
       (stmt-create-type-p x) (stmt-drop-type-p x)

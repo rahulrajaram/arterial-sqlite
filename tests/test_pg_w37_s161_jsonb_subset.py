@@ -4,7 +4,7 @@
 Covers src/exec/builtins-jsonb.lisp:
 1. Array gap filling with JSON null (`[0]` at `{5}` -> `[0, null, null, null, null, 1]`).
 2. Negative in-bounds array index counts from end (`-4` on len-6 array -> index 2).
-3. Negative out-of-range array index raises SQLSTATE 2202E with exact message.
+3. Negative out-of-range array index raises SQLSTATE 22023 with exact message.
 4. Missing intermediate objects/arrays created automatically, while object roots
    treat numeric subscripts as object keys.
 5. Scalar root or intermediate traversal raises SQLSTATE 22023.
@@ -99,10 +99,10 @@ class TestWave37S161JsonbSubSet(unittest.TestCase):
         self.assertIn("NEG_LAST=[10, 20, 99]", out)
         self.assertIn("NEG_FIRST=[77, 20, 30]", out)
         self.assertIn(
-            "ERR_OOB8=2202E|path element at position 1 is out of range: -8", out
+            "ERR_OOB8=22023|path element at position 1 is out of range: -8", out
         )
         self.assertIn(
-            "ERR_OOB1=2202E|path element at position 1 is out of range: -1", out
+            "ERR_OOB1=22023|path element at position 1 is out of range: -1", out
         )
 
     def test_intermediate_creation_and_object_vs_array_root(self) -> None:

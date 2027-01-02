@@ -1081,12 +1081,12 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
   (let ((scale (max 0 (- frac-len signed-exp))))
     (when (> scale 16383)
       (error 'sql-runtime-error :code "22003"
-             :message "value out of range: numeric overflow")))
+             :message "value overflows numeric format")))
   (when (< nz rlen)
     (let ((dweight (+ (- int-len nz 1) signed-exp)))
       (when (> dweight 131071)
         (error 'sql-runtime-error :code "22003"
-               :message "value out of range: numeric overflow")))))
+               :message "value overflows numeric format")))))
 
 (defun %pg-jsonb-parse-num (text)
   "Parse validated JSON number TEXT into exact base-10 PG numeric representation:
@@ -1122,7 +1122,7 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
             (setq exp-val (+ (* exp-val 10) d))
             (when (>= exp-val 1073741824)
               (error 'sql-runtime-error :code "22003"
-                     :message "value out of range: numeric overflow"))))
+                     :message "value overflows numeric format"))))
         (incf i)))
     (let* ((signed-exp (if exp-neg (- exp-val) exp-val))
            (int-len (- int-end int-start))
@@ -1757,7 +1757,7 @@ padding any gaps between (LENGTH ITEMS) and IDX with JSON null nodes."
 (defun %pg-jsonb-sub-set-walk (node path pos new-val)
   "Walk PATH on NODE for PostgreSQL 17.12 JSONB subscript assignment.
 Fills array gaps with JSON null, resolves negative in-bounds indices from the
-end, raises 2202E on negative out-of-range indices, creates missing
+end, raises 22023 on negative out-of-range indices, creates missing
 intermediate objects/arrays, and raises 22023 when traversing a scalar."
   (when (null path)
     (return-from %pg-jsonb-sub-set-walk node))
@@ -1796,7 +1796,7 @@ intermediate objects/arrays, and raises 22023 when traversing a scalar."
               (len (length items))
               (eff (if (< idx 0) (+ len idx) idx)))
          (when (< eff 0)
-           (error 'sql-runtime-error :code "2202E"
+           (error 'sql-runtime-error :code "22023"
                   :message (format nil "path element at position ~D is out of range: ~D"
                                    pos idx)))
          (cond

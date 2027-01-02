@@ -1274,13 +1274,24 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
             (unsupported "SIMILAR TO with non-literal pattern or escape is not supported")))))
       ((and (postgres-dialect-p)
             (member class '(:jsonb-path-match :jsonb-path-exists :array-overlap)))
-       (if (and *pg-enable-next-ast*
-                (or (eq class :jsonb-path-match) (eq class :jsonb-path-exists)))
-           (parse-pg-jsonpath-op left class prec)
-           (let ((op-text (svref *tvals* *tpos*)))
-             (advance-tok)
-             (parse-expr prec)
-             (unsupported "operator ~A is not supported" op-text))))
+       (cond
+         ((and *pg-enable-next-ast*
+               (or (eq class :jsonb-path-match) (eq class :jsonb-path-exists)))
+          (parse-pg-jsonpath-op left class prec))
+         ((and *pg-enable-next-ast* (eq class :array-overlap))
+          (advance-tok)
+          ;; Wrap in `expr = 1' so pgwire infers PG bool OID (16) and emits `t'/`f'
+          ;; while keeping the unaliased output column name `?column?'.
+          (make-binary-expr
+           :op :eq
+           :left (make-func-expr :name "__asql_pg_array_overlap"
+                                 :args (list left (parse-expr prec)))
+           :right (make-lit-expr :value 1)))
+         (t
+          (let ((op-text (svref *tvals* *tpos*)))
+            (advance-tok)
+            (parse-expr prec)
+            (unsupported "operator ~A is not supported" op-text)))))
       ((eq class :match)
        (advance-tok)
        (make-match-expr :left left :right (parse-expr prec)))
@@ -3775,72 +3786,103 @@ table factor starting at the LATERAL keyword."
              (advance-tok)
              (unsupported "LATERAL in FROM is not supported"))))
       ((or (eq kind :ident) (eq kind :qident))
-       ;; table reference, optionally schema-qualified: pg_catalog.pg_type
-       (let ((first (svref *tvals* pos))
-             (schema nil)
-             (name nil))
-         (setq name first)
-         (advance-tok)
-         (when (accept-punct *p-dot*)
-           (setq schema first
-                 name (parse-name "table name")))
+       ;; table reference, optionally preceded by PG ONLY and/or schema-qualified
+       (let ((only-p nil))
          (when (and (postgres-dialect-p)
-                    (or (null schema) (string-equal schema "pg_catalog"))
-                    (string-equal name "generate_series")
-                    (punct-at-p 0 *p-lparen*))
-           (let ((lparen-pos *tpos*)
-                 (args nil))
-             (advance-tok)
-             (unless (accept-punct *p-rparen*)
-               (loop
-                 (when (eof-p (peek))
-                   (syntax-err "unterminated generate_series argument list"))
-                 (push (parse-expr) args)
-                 (cond
-                   ((accept-punct *p-comma*)
-                    (when (eof-p (peek))
-                      (syntax-err "unterminated generate_series argument list")))
-                   ((accept-punct *p-rparen*)
-                    (return))
-                   ((eof-p (peek))
-                    (syntax-err "unterminated generate_series argument list"))
-                   (t
-                    (syntax-err "expected \",\" or \")\" in generate_series argument list")))))
-             (if (and (kw-at-p 0 "with") (kw-at-p 1 "ordinality"))
-                 ;; Route WITH ORDINALITY through parse-pg-tvf-ref below.
-                 (setq *tpos* lparen-pos)
-                 (let* ((alias (parse-opt-alias))
-                        (col-aliases (when alias (parse-opt-col-alias-list))))
-                   (return-from parse-table-factor
-                     (%pg-build-generate-series-ref (nreverse args) alias col-aliases))))))
-         (when (and (postgres-dialect-p) (punct-at-p 0 *p-lparen*))
-           (if *pg-enable-next-ast*
-               (return-from parse-table-factor
-                 (parse-pg-tvf-ref name schema nil))
-               (progn
-                 (let ((call (parse-func-call name)))
-                   (when (and (func-expr-p call) (func-expr-over call))
-                     (syntax-err "window function call is not allowed in FROM")))
-                 (unsupported "table-valued function ~A() in FROM is not supported" name))))
-         (let* ((alias (parse-opt-alias))
-                (col-aliases (when (and (postgres-dialect-p)
-                                        alias
-                                        (punct-at-p 0 *p-lparen*))
-                               (parse-opt-col-alias-list))))
-           ;; SQLite optional table-scan hint: NOT INDEXED
-           (when (and (not col-aliases)
-                      (eq (svref *tkinds* *tpos*) :ident)
-                      (eq (svref *tvals* *tpos*) *kw-not*)
-                      (kw-at-p 1 *kw-indexed*))
-             (advance-tok)
-             (advance-tok))
-           (if col-aliases
-               (%pg-col-alias-sentinel-ref
-                (make-stmt-select
-                 :columns (list (make-select-item :expr (make-star-expr)))
-                 :from (make-table-ref :name name :alias nil :schema schema))
-                alias col-aliases)
-               (make-table-ref :name name :alias alias :schema schema)))))
+                    (eq kind :ident)
+                    (string= (svref *tvals* pos) "only")
+                    (name-at-p 1)
+                    (let* ((nxt-pos (peek-idx 1))
+                           (nxt-kind (svref *tkinds* nxt-pos))
+                           (nxt-val (svref *tvals* nxt-pos))
+                           (ke (svref *tkws* nxt-pos)))
+                      (or (eq nxt-kind :qident)
+                          (and (or (null ke)
+                                   (and (not (kw-entry-reserved-p ke))
+                                        (not (kw-entry-no-alias-p ke))))
+                               (not (string= nxt-val "as"))
+                               (not (and (eq nxt-val *kw-window*)
+                                         (let ((*tpos* nxt-pos)) (window-clause-start-p))))
+                               (not (and (eq nxt-val *kw-with*)
+                                         (or (kw-at-p 2 "check")
+                                             (and (or (kw-at-p 2 "cascaded") (kw-at-p 2 "local"))
+                                                  (kw-at-p 3 "check")))))
+                               (not (and (string= nxt-val "for")
+                                         (or (kw-at-p 2 "update")
+                                             (kw-at-p 2 "share")
+                                             (and (kw-at-p 2 "no") (kw-at-p 3 "key"))
+                                             (and (kw-at-p 2 "key") (kw-at-p 3 "share")))))))))
+           (setq only-p t)
+           (advance-tok)
+           (setq pos *tpos*
+                 kind (svref *tkinds* pos)))
+         (let ((first (svref *tvals* pos))
+               (schema nil)
+               (name nil))
+           (setq name first)
+           (advance-tok)
+           (when (accept-punct *p-dot*)
+             (setq schema first
+                   name (parse-name "table name")))
+           (when (and only-p (punct-at-p 0 *p-lparen*))
+             (syntax-err "ONLY cannot be used with a table function"))
+           (when (and (postgres-dialect-p)
+                      (or (null schema) (string-equal schema "pg_catalog"))
+                      (string-equal name "generate_series")
+                      (punct-at-p 0 *p-lparen*))
+             (let ((lparen-pos *tpos*)
+                   (args nil))
+               (advance-tok)
+               (unless (accept-punct *p-rparen*)
+                 (loop
+                   (when (eof-p (peek))
+                     (syntax-err "unterminated generate_series argument list"))
+                   (push (parse-expr) args)
+                   (cond
+                     ((accept-punct *p-comma*)
+                      (when (eof-p (peek))
+                        (syntax-err "unterminated generate_series argument list")))
+                     ((accept-punct *p-rparen*)
+                      (return))
+                     ((eof-p (peek))
+                      (syntax-err "unterminated generate_series argument list"))
+                     (t
+                      (syntax-err "expected \",\" or \")\" in generate_series argument list")))))
+               (if (and (kw-at-p 0 "with") (kw-at-p 1 "ordinality"))
+                   ;; Route WITH ORDINALITY through parse-pg-tvf-ref below.
+                   (setq *tpos* lparen-pos)
+                   (let* ((alias (parse-opt-alias))
+                          (col-aliases (when alias (parse-opt-col-alias-list))))
+                     (return-from parse-table-factor
+                       (%pg-build-generate-series-ref (nreverse args) alias col-aliases))))))
+           (when (and (postgres-dialect-p) (punct-at-p 0 *p-lparen*))
+             (if *pg-enable-next-ast*
+                 (return-from parse-table-factor
+                   (parse-pg-tvf-ref name schema nil))
+                 (progn
+                   (let ((call (parse-func-call name)))
+                     (when (and (func-expr-p call) (func-expr-over call))
+                       (syntax-err "window function call is not allowed in FROM")))
+                   (unsupported "table-valued function ~A() in FROM is not supported" name))))
+           (let* ((alias (parse-opt-alias))
+                  (col-aliases (when (and (postgres-dialect-p)
+                                          alias
+                                          (punct-at-p 0 *p-lparen*))
+                                 (parse-opt-col-alias-list))))
+             ;; SQLite optional table-scan hint: NOT INDEXED
+             (when (and (not col-aliases)
+                        (eq (svref *tkinds* *tpos*) :ident)
+                        (eq (svref *tvals* *tpos*) *kw-not*)
+                        (kw-at-p 1 *kw-indexed*))
+               (advance-tok)
+               (advance-tok))
+             (if col-aliases
+                 (%pg-col-alias-sentinel-ref
+                  (make-stmt-select
+                   :columns (list (make-select-item :expr (make-star-expr)))
+                   :from (make-table-ref :name name :alias nil :schema schema :only-p only-p))
+                  alias col-aliases)
+                 (make-table-ref :name name :alias alias :schema schema :only-p only-p))))))
       (t (syntax-err "expected a table reference in FROM")))))
 
 ;;;; ---------------------------------------------------------------------------
@@ -4842,7 +4884,8 @@ explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
         (table-fks nil)
         (strict nil)
         (without-rowid nil)
-        (partition-by nil))
+        (partition-by nil)
+        (inherits nil))
     (setq name (parse-table-name "table name"))
     (when (and temp (position #\. name))
       (unsupported "schema-qualified temporary table names are not supported"))
@@ -4918,12 +4961,17 @@ explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
                (unless (accept-punct ",") (return))))
            (expect-punct ")"))
           ((accept-kw "inherits")
+           (when inherits
+             (syntax-err "multiple INHERITS clauses are not allowed"))
            (expect-punct "(")
-           (parse-table-name "parent table name")
-           (loop while (accept-punct ",") do
-             (parse-table-name "parent table name"))
-           (expect-punct ")")
-           (unsupported "table inheritance (INHERITS) is not supported"))
+           (when (punct-p (peek) ")")
+             (syntax-err "expected parent table name"))
+           (let ((parents nil))
+             (push (parse-table-name "parent table name") parents)
+             (loop while (accept-punct ",") do
+               (push (parse-table-name "parent table name") parents))
+             (expect-punct ")")
+             (setq inherits (nreverse parents))))
           ((accept-kw "partition")
            (when partition-by
              (syntax-err "multiple PARTITION BY clauses are not allowed"))
@@ -4947,33 +4995,46 @@ explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
     (setq cols (nreverse cols))
     (when mark-pk
       (let ((seen (make-hash-table :test 'equal))
-            (ord 0))
+            (ord 0)
+            (missing-pk nil))
         (dolist (entry mark-pk)
-          (let ((nm (car entry))
-                (desc (cdr entry)))
-            (incf ord)
+          (let ((nm (car entry)))
             (when (nth-value 1 (gethash nm seen))
               (error 'sql-runtime-error :code "42701"
                      :message (format nil "duplicate column name: ~A" nm)))
             (setf (gethash nm seen) t)
-            (let ((col (find nm cols :key #'col-def-name :test #'string=)))
-              (cond ((null col)
-                     (unsupported "PRIMARY KEY names unknown column ~A" nm))
-                    ((col-def-primary-key col)
-                     (unsupported "table ~A has more than one primary key" name))
-                    (t (setf (col-def-primary-key col) t
-                             (col-def-not-null col) t
-                             (col-def-pk-ordinal col) ord
-                             (col-def-pk-desc col) desc))))))))
+            (unless (find nm cols :key #'col-def-name :test #'string=)
+              (setq missing-pk t))))
+        (if (and missing-pk inherits)
+            (progn
+              (when (some #'col-def-primary-key cols)
+                (unsupported "table ~A has more than one primary key" name))
+              (push (list :inherited-pk (mapcar #'car mark-pk)) uniques))
+            (dolist (entry mark-pk)
+              (let* ((nm (car entry))
+                     (desc (cdr entry))
+                     (col (find nm cols :key #'col-def-name :test #'string=)))
+                (incf ord)
+                (cond ((null col)
+                       (unsupported "PRIMARY KEY names unknown column ~A" nm))
+                      ((col-def-primary-key col)
+                       (unsupported "table ~A has more than one primary key" name))
+                      (t (setf (col-def-primary-key col) t
+                               (col-def-not-null col) t
+                               (col-def-pk-ordinal col) ord
+                               (col-def-pk-desc col) desc))))))))
     (dolist (ulist (nreverse mark-uniques))
-      (dolist (nm ulist)
-        (unless (find nm cols :key #'col-def-name :test #'string=)
-          (unsupported "UNIQUE constraint names unknown column ~A" nm)))
-      (if (= (length ulist) 1)
-          (setf (col-def-unique (find (first ulist) cols
-                                      :key #'col-def-name :test #'string=))
-                t)
-          (push (copy-list ulist) uniques)))
+      (let ((all-local t))
+        (dolist (nm ulist)
+          (unless (find nm cols :key #'col-def-name :test #'string=)
+            (if inherits
+                (setq all-local nil)
+                (unsupported "UNIQUE constraint names unknown column ~A" nm))))
+        (if (and all-local (= (length ulist) 1))
+            (setf (col-def-unique (find (first ulist) cols
+                                        :key #'col-def-name :test #'string=))
+                  t)
+            (push (copy-list ulist) uniques))))
     ;; AUTOINCREMENT requires exactly one INTEGER PRIMARY KEY column
     (let ((auto-cols nil)
           (pk-cols nil))
@@ -4998,9 +5059,10 @@ explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
           (dolist (nm fcols)
             (unless (find nm cols :key #'col-def-name :test #'string=)
               (if (and (postgres-dialect-p)
-                       (member (string-downcase nm)
-                               '("tableoid" "ctid" "xmin" "cmin" "xmax" "cmax")
-                               :test #'string=))
+                       (or inherits
+                           (member (string-downcase nm)
+                                   '("tableoid" "ctid" "xmin" "cmin" "xmax" "cmax")
+                                   :test #'string=)))
                   (setq defer-to-engine t)
                   (error 'sql-runtime-error :code "42703"
                          :message (format nil "unknown column \"~A\" in foreign key definition" nm)))))
@@ -5016,7 +5078,8 @@ explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
                               :strict strict
                               :without-rowid without-rowid
                               :foreign-keys (nreverse composite-fks)
-                              :partition-by partition-by))))
+                              :partition-by partition-by
+                              :inherits inherits))))
 
 (defvar *index-key-context* nil
   "T while parsing the key list of CREATE INDEX (see PARSE-PREFIX).")
@@ -6604,8 +6667,8 @@ statement is refused exactly as it would be on its own."
 (defun parse-pg-table-query ()
   "Parse PostgreSQL `TABLE [ONLY] [schema.]name [*]' as `SELECT * FROM [schema.]name'."
   (expect-kw "table")
-  (accept-kw "only")
-  (let ((first (parse-name "table name"))
+  (let ((only-p (and (accept-kw "only") t))
+        (first (parse-name "table name"))
         (schema nil)
         (name nil))
     (setq name first)
@@ -6615,7 +6678,7 @@ statement is refused exactly as it would be on its own."
     (accept-punct *p-star*)
     (make-stmt-select
      :columns (list (make-select-item :expr (make-star-expr)))
-     :from (make-table-ref :name name :alias nil :schema schema))))
+     :from (make-table-ref :name name :alias nil :schema schema :only-p only-p))))
 
 (defun %pg-zero-col-query-p (stmt)
   "True when top-level query STMT produces zero output columns."
