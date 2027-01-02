@@ -279,6 +279,15 @@
 ;; NAMES is a list of type name strings (preserving schema prefix if given).
 (defstruct stmt-drop-type names if-exists cascade)
 
+;; CREATE [TEMP|TEMPORARY] DOMAIN [schema.]name [AS] base_type
+;;   [DEFAULT expr] [NOT NULL | NULL | [CONSTRAINT cname] CHECK (expr)]*
+;; CHECKS is a list of AST check expressions (or NIL).
+(defstruct stmt-create-domain name base-type temp not-null default default-text checks)
+
+;; DROP DOMAIN [IF EXISTS] [schema.]name [, ...] [CASCADE | RESTRICT]
+;; NAMES is a list of domain name strings (preserving schema prefix if given).
+(defstruct stmt-drop-domain names if-exists cascade)
+
 (defstruct stmt-begin (mode :deferred))
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(stmt-begin-mode
@@ -330,7 +339,15 @@
             stmt-create-type-kind
             stmt-drop-type make-stmt-drop-type stmt-drop-type-p
             stmt-drop-type-names stmt-drop-type-if-exists
-            stmt-drop-type-cascade)
+            stmt-drop-type-cascade
+            stmt-create-domain make-stmt-create-domain stmt-create-domain-p
+            stmt-create-domain-name stmt-create-domain-base-type
+            stmt-create-domain-temp stmt-create-domain-not-null
+            stmt-create-domain-default stmt-create-domain-default-text
+            stmt-create-domain-checks
+            stmt-drop-domain make-stmt-drop-domain stmt-drop-domain-p
+            stmt-drop-domain-names stmt-drop-domain-if-exists
+            stmt-drop-domain-cascade)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -390,6 +407,7 @@
       (stmt-alter-rename-table-p x) (stmt-alter-rename-column-p x)
       (stmt-drop-table-p x) (stmt-create-index-p x)
       (stmt-create-type-p x) (stmt-drop-type-p x)
+      (stmt-create-domain-p x) (stmt-drop-domain-p x)
       (stmt-drop-index-p x) (stmt-create-view-p x) (stmt-drop-view-p x)
       (stmt-create-trigger-p x) (stmt-drop-trigger-p x)
       (stmt-create-virtual-table-p x)
