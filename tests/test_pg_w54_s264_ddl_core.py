@@ -131,13 +131,30 @@ class TestPgW54S264DdlCore(unittest.TestCase):
                      :grantees '("public")))
             (assert-eq (length (pg-lookup-acls db :schema "app" "PUBLIC")) 1 "PUBLIC grantee canonicalized")
 
-            ;; GRANT ALL PRIVILEGES then REVOKE ALL
+            ;; GRANT ALL PRIVILEGES expands to 7 canonical table privileges; REVOKE ALL removes all 7
             (ex-ast (asql.sql:make-stmt-grant
                      :privileges '("ALL PRIVILEGES")
                      :obj-kind :table
                      :objects '("t1")
+                     :grantees '("r2")
+                     :with-grant-option t))
+            (assert-eq (length (pg-lookup-acls db :table "t1" "r2")) 7 "ALL expanded to 7 table privs")
+            (ex-ast (asql.sql:make-stmt-revoke
+                     :privileges '("SELECT")
+                     :obj-kind :table
+                     :objects '("t1")
                      :grantees '("r2")))
-            (assert-eq (pg-acl-entry-privilege (first (pg-lookup-acls db :table "t1" "r2"))) "ALL" "ALL normalized")
+            (assert-eq (length (pg-lookup-acls db :table "t1" "r2")) 6 "partial REVOKE SELECT leaves 6")
+            (ex-ast (asql.sql:make-stmt-revoke
+                     :privileges '("UPDATE")
+                     :obj-kind :table
+                     :objects '("t1")
+                     :grantees '("r2")
+                     :grant-option-for t))
+            (let ((upd (find "UPDATE" (pg-lookup-acls db :table "t1" "r2")
+                             :key #'pg-acl-entry-privilege :test #'string=)))
+              (assert-true upd "UPDATE kept after revoke grant option")
+              (assert-eq (pg-acl-entry-grant-option-p upd) nil "UPDATE grant option cleared"))
             (let ((res (ex-ast (asql.sql:make-stmt-revoke
                                 :privileges '("ALL")
                                 :obj-kind :table
@@ -550,6 +567,132 @@ class TestPgW54S264DdlCore(unittest.TestCase):
                           "sqlite create cast rejected")
             """,
             dialect="sqlite",
+        )
+        self.assertIn("OK", out)
+
+    def test_astra_r1_cleanup_validation_and_s263_alignment(self) -> None:
+        out = _run_test(
+            """
+            (ex "CREATE SCHEMA sc1")
+            (ex "CREATE SCHEMA empty_sc")
+            (ex "CREATE TABLE t1 (id INT, a INT, b INT)")
+            (ex "CREATE TABLE sc1.st1 (id INT)")
+            (ex "CREATE VIEW v1 AS SELECT id FROM t1")
+            (ex "CREATE SEQUENCE s1")
+            (ex-ast (asql.sql:make-stmt-create-role :name "r1"))
+            (ex-ast (asql.sql:make-stmt-create-role :name "r2"))
+
+            ;; 1. PUBLIC WITH GRANT OPTION -> 0LP01 (atomic: r1 not granted either)
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-grant
+                                 :privileges '("SELECT") :obj-kind :table
+                                 :objects '("t1") :grantees '("r1" "PUBLIC")
+                                 :with-grant-option t)))
+             "0LP01" "PUBLIC with grant option rejected")
+            (assert-eq (pg-lookup-acls db :table "t1" "r1") nil "PUBLIC wgo rejection is atomic")
+
+            ;; 2. Invalid privilege for kind -> 0LP01; unknown object kind -> 42601
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-grant
+                                 :privileges '("EXECUTE") :obj-kind :table
+                                 :objects '("t1") :grantees '("r1"))))
+             "0LP01" "EXECUTE invalid on table")
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-grant
+                                 :privileges '("SELECT") :obj-kind :schema
+                                 :objects '("sc1") :grantees '("r1"))))
+             "0LP01" "SELECT invalid on schema")
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-grant
+                                 :privileges '("BOGUS") :obj-kind :table
+                                 :objects '("t1") :grantees '("r1"))))
+             "0LP01" "BOGUS privilege rejected")
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-grant
+                                 :privileges '("SELECT") :obj-kind :bogus-kind
+                                 :objects '("t1") :grantees '("r1"))))
+             "42601" "unknown obj-kind rejected")
+
+            ;; 3. Canonicalize view ACL identity: GRANT ON TABLE v and REVOKE ON VIEW v match
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '("SELECT") :obj-kind :table
+                     :objects '("v1") :grantees '("r1")))
+            (assert-eq (pg-acl-entry-obj-kind (first (pg-lookup-acls db :table "v1" "r1"))) :view
+                       "view stored under :view even when granted via :table")
+            (assert-eq (length (pg-lookup-acls db :view "v1" "r1")) 1 "lookup via :view matches")
+            (ex-ast (asql.sql:make-stmt-revoke
+                     :privileges '("SELECT") :obj-kind :view
+                     :objects '("v1") :grantees '("r1")))
+            (assert-eq (pg-lookup-acls db :table "v1" "r1") nil "REVOKE ON VIEW cleared GRANT ON TABLE")
+            (assert-eq (pg-lookup-acls db :view "v1" "r1") nil "REVOKE ON VIEW cleared :view entry")
+
+            ;; 4. Column-level privileges (:update "a" "b") and pseudo-roles
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '((:update "a" "b")) :obj-kind :table
+                     :objects '("t1") :grantees '("current_user")))
+            (assert-eq (length (pg-lookup-acls db :table "t1" "postgres")) 2 "current_user resolved to postgres")
+            (assert-true (find "UPDATE(a)" (pg-lookup-acls db :table "t1" "postgres")
+                               :key #'pg-acl-entry-privilege :test #'string=) "UPDATE(a) stored")
+            (ex-ast (asql.sql:make-stmt-revoke
+                     :privileges '((:update "a")) :obj-kind :table
+                     :objects '("t1") :grantees '("current_role")))
+            (assert-eq (length (pg-lookup-acls db :table "t1" "postgres")) 1 "UPDATE(a) revoked via current_role")
+            (ex-ast (asql.sql:make-stmt-revoke
+                     :privileges '("UPDATE") :obj-kind :table
+                     :objects '("t1") :grantees '("session_user")))
+            (assert-eq (pg-lookup-acls db :table "t1" "postgres") nil "table-level UPDATE revoked UPDATE(b)")
+
+            ;; 5. ALL expansion on sequence & schema + ALL TABLES IN SCHEMA
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '("ALL") :obj-kind :sequence
+                     :objects '("s1") :grantees '("r1")))
+            (assert-eq (length (pg-lookup-acls db :sequence "s1" "r1")) 3 "ALL on sequence -> 3 privs")
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '("ALL") :obj-kind :schema
+                     :objects '("sc1") :grantees '("r1")))
+            (assert-eq (length (pg-lookup-acls db :schema "sc1" "r1")) 2 "ALL on schema -> 2 privs")
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '("SELECT") :obj-kind :all-tables-in-schema
+                     :objects '("sc1") :grantees '("r1")))
+            (assert-eq (length (pg-lookup-acls db :table "sc1.st1" "r1")) 1 "all-tables-in-schema expanded")
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '("SELECT") :obj-kind :all-tables-in-schema
+                     :objects '("empty_sc") :grantees '("r1")))
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-grant
+                                 :privileges '("SELECT") :obj-kind :all-tables-in-schema
+                                 :objects '("no_such_sc") :grantees '("r1"))))
+             "42P01" "all-tables-in-schema missing schema")
+
+            ;; 6. DROP cleanup: DROP VIEW, DROP TABLE, DROP ROLE, DROP SCHEMA CASCADE
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '("SELECT") :obj-kind :table
+                     :objects '("t1" "v1") :grantees '("r1" "r2")))
+            (ex-ast (asql.sql:make-stmt-create-rule :name "r_t1" :table "t1" :event :insert))
+            (ex-ast (asql.sql:make-stmt-create-rule :name "r_v1" :table "v1" :event :select))
+            (ex-ast (asql.sql:make-stmt-create-rule :name "r_st1" :table "sc1.st1" :event :delete))
+
+            ;; DROP ROLE prunes r2 ACLs while leaving r1 intact
+            (ex-ast (asql.sql:make-stmt-drop-role :names '("r2")))
+            (assert-eq (pg-lookup-acls db :table "t1" "r2") nil "r2 ACL pruned on DROP ROLE")
+            (assert-eq (length (pg-lookup-acls db :table "t1" "r1")) 1 "r1 ACL preserved")
+
+            ;; DROP VIEW cleans up view ACLs and rules
+            (ex "DROP VIEW v1")
+            (assert-eq (pg-lookup-acls db :view "v1") nil "v1 ACLs removed on DROP VIEW")
+            (assert-eq (pg-lookup-rules db "v1") nil "v1 rules removed on DROP VIEW")
+
+            ;; DROP TABLE cleans up table ACLs and rules
+            (ex "DROP TABLE t1")
+            (assert-eq (pg-lookup-acls db :table "t1") nil "t1 ACLs removed on DROP TABLE")
+            (assert-eq (pg-lookup-rules db "t1") nil "t1 rules removed on DROP TABLE")
+
+            ;; DROP SCHEMA CASCADE cleans up schema, table, and rule entries
+            (ex "DROP SCHEMA sc1 CASCADE")
+            (assert-eq (pg-lookup-acls db :schema "sc1") nil "sc1 ACLs removed")
+            (assert-eq (pg-lookup-acls db :table "sc1.st1") nil "sc1.st1 ACLs removed")
+            (assert-eq (pg-lookup-rules db "sc1.st1") nil "sc1.st1 rules removed")
+            """
         )
         self.assertIn("OK", out)
 

@@ -534,9 +534,11 @@ new columns may only be appended at the end.  Signals SQLSTATE 42P16 on violatio
          (tv (gethash name (db-temp-views db))))
     (cond
       (tv (remhash name (db-temp-views db))
+          (%pg-w54-drop-rel-meta db :view (concatenate 'string "pg_temp." name))
           (make-exec-result :command-p t :tag "DROP VIEW"))
       ((gethash name (db-main-views db))
        (remhash name (db-main-views db))
+       (%pg-w54-drop-rel-meta db :view name)
        (db-mark-schema-dirty db)
        (make-exec-result :command-p t :tag "DROP VIEW"))
       ((or (find-table db name) (gethash name (db-temp-tables db)))
@@ -1156,7 +1158,9 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
                                                            (setf (gethash db *db-unique-nnd*)
                                                                  (make-hash-table :test 'equal)))))
                                                (setf (gethash tkey ht) nv))))
-                                         undo-ops))))
+                                         undo-ops)))
+                               (dolist (u (%pg-w54-drop-rel-meta db :table tkey))
+                                 (push u undo-ops)))
                              (push name pending-fts5-drops))
                            (let* ((name (second tgt))
                                   (key (third tgt))
@@ -1216,6 +1220,8 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
                                                                (make-hash-table :test 'equal)))))
                                              (setf (gethash key ht) nv))))
                                        undo-ops)))
+                             (dolist (u (%pg-w54-drop-rel-meta db :table key))
+                               (push u undo-ops))
                              (push key pending-fts5-drops))))
                      (when cascade
                        (when dropped-perm-keys
@@ -1227,12 +1233,16 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
                            (multiple-value-bind (val found) (gethash vn mv)
                              (when found
                                (push (lambda () (setf (gethash vn mv) val)) undo-ops)
-                               (remhash vn mv))))
+                               (remhash vn mv)))
+                           (dolist (u (%pg-w54-drop-rel-meta db :view vn))
+                             (push u undo-ops)))
                          (dolist (vn dep-temp)
                            (multiple-value-bind (val found) (gethash vn tv)
                              (when found
                                (push (lambda () (setf (gethash vn tv) val)) undo-ops)
-                               (remhash vn tv))))))
+                               (remhash vn tv)))
+                           (dolist (u (%pg-w54-drop-rel-meta db :view (concatenate 'string "pg_temp." vn)))
+                             (push u undo-ops)))))
                      (setq phase4-ok t))
                 (unless phase4-ok
                   (dolist (undo undo-ops)
@@ -6663,10 +6673,11 @@ unprivileged callers with 42501."
                       :message (format nil "permission denied to drop role \"~A\"" rname)))
               (t
                (pushnew rname to-drop :test #'string=)))))
-        ;; Phase 2: delete validated roles and prune stale memberships.
+        ;; Phase 2: delete validated roles and prune stale memberships and ACLs.
         (dolist (rname to-drop)
           (remhash rname ht))
-        (%role-prune-memberships-locked ht to-drop)))
+        (%role-prune-memberships-locked ht to-drop)
+        (%pg-w54-prune-role-acls-locked db to-drop)))
     (make-exec-result :command-p t :tag "DROP ROLE")))
 
 (defun exec-set-role (db stmt)
@@ -6773,7 +6784,152 @@ and map temp. -> pg_temp.  Returns canonical lowercase string or NIL."
       (error 'sql-runtime-error :code "42601" :message err-msg))
     kw))
 
-(defun %pg-w54-norm-privilege (raw)
+(defun %pg-w54-snapshot-acls (db)
+  (with-type-catalog-lock
+    (%copy-acl-ht (gethash db *db-pg-acls*))))
+
+(defun %pg-w54-restore-acls (db snap)
+  (with-type-catalog-lock
+    (if snap
+        (setf (gethash db *db-pg-acls*) (%copy-acl-ht snap))
+        (remhash db *db-pg-acls*))))
+
+(defun %pg-w54-snapshot-rules (db)
+  (with-type-catalog-lock
+    (%copy-rules-ht (gethash db *db-pg-rules*))))
+
+(defun %pg-w54-restore-rules (db snap)
+  (with-type-catalog-lock
+    (if snap
+        (setf (gethash db *db-pg-rules*) (%copy-rules-ht snap))
+        (remhash db *db-pg-rules*))))
+
+(defun %pg-w54-drop-rel-meta (db obj-kind raw-key)
+  "Remove ACL and rule metadata for OBJ-KIND/RAW-KEY from DB.
+Returns a list of undo closures suitable for PUSH onto UNDO-OPS."
+  (let ((canon (%pg-w54-norm-ident-key raw-key))
+        (undos nil))
+    (when (and db canon)
+      (let ((acl-key (cons obj-kind canon)))
+        (multiple-value-bind (av af)
+            (with-type-catalog-lock
+              (let ((ht (gethash db *db-pg-acls*)))
+                (if ht
+                    (multiple-value-bind (v f) (gethash acl-key ht)
+                      (when f (remhash acl-key ht))
+                      (values (when f (mapcar #'copy-pg-acl-entry v)) f))
+                    (values nil nil))))
+          (when af
+            (push (lambda ()
+                    (with-type-catalog-lock
+                      (let ((ht (or (gethash db *db-pg-acls*)
+                                    (setf (gethash db *db-pg-acls*)
+                                          (make-hash-table :test 'equal)))))
+                        (setf (gethash acl-key ht) (mapcar #'copy-pg-acl-entry av)))))
+                  undos))))
+      (multiple-value-bind (rv rf)
+          (with-type-catalog-lock
+            (let ((ht (gethash db *db-pg-rules*)))
+              (if ht
+                  (multiple-value-bind (v f) (gethash canon ht)
+                    (when f (remhash canon ht))
+                    (values (when f (mapcar #'%copy-rule-def v)) f))
+                  (values nil nil))))
+        (when rf
+          (push (lambda ()
+                  (with-type-catalog-lock
+                    (let ((ht (or (gethash db *db-pg-rules*)
+                                  (setf (gethash db *db-pg-rules*)
+                                        (make-hash-table :test 'equal)))))
+                      (setf (gethash canon ht) (mapcar #'%copy-rule-def rv)))))
+                undos))))
+    undos))
+
+(defun %pg-w54-prune-role-acls-locked (db dropped-roles)
+  "Remove all ACL entries granted to any role in DROPPED-ROLES (and :role ACL
+keys for dropped roles).  Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (when (and db dropped-roles)
+    (let ((ht (gethash db *db-pg-acls*)))
+      (when ht
+        (let ((dead-keys nil)
+              (updates nil))
+          (maphash (lambda (k entries)
+                     (cond
+                       ((and (eq (car k) :role)
+                             (member (cdr k) dropped-roles :test #'string=))
+                        (push k dead-keys))
+                       (t
+                        (let ((kept (remove-if (lambda (e)
+                                                 (member (pg-acl-entry-grantee e)
+                                                         dropped-roles :test #'string=))
+                                               entries)))
+                          (when (/= (length kept) (length entries))
+                            (if kept
+                                (push (cons k kept) updates)
+                                (push k dead-keys)))))))
+                   ht)
+          (dolist (k dead-keys) (remhash k ht))
+          (dolist (u updates) (setf (gethash (car u) ht) (cdr u))))))))
+
+(defun %pg-w54-key-in-any-schema-p (key schemas)
+  (some (lambda (sc)
+          (let ((dot (position #\. key)))
+            (if dot
+                (string= (subseq key 0 dot) sc)
+                (string= sc "public"))))
+        schemas))
+
+(defun %pg-w54-prune-schema-meta (db schemas)
+  "Remove ACL and rule metadata belonging to any schema in SCHEMAS."
+  (when (and db schemas)
+    (with-type-catalog-lock
+      (let ((acl-ht (gethash db *db-pg-acls*)))
+        (when acl-ht
+          (let ((dead nil))
+            (maphash (lambda (k v)
+                       (declare (ignore v))
+                       (let ((ok (car k))
+                             (nm (cdr k)))
+                         (cond
+                           ((and (eq ok :schema) (member nm schemas :test #'string=))
+                            (push k dead))
+                           ((and (member ok '(:table :view :sequence :function :procedure :routine) :test #'eq)
+                                 (%pg-w54-key-in-any-schema-p nm schemas))
+                            (push k dead)))))
+                     acl-ht)
+            (dolist (k dead) (remhash k acl-ht)))))
+      (let ((rule-ht (gethash db *db-pg-rules*)))
+        (when rule-ht
+          (let ((dead nil))
+            (maphash (lambda (k v)
+                       (declare (ignore v))
+                       (when (%pg-w54-key-in-any-schema-p k schemas)
+                         (push k dead)))
+                     rule-ht)
+            (dolist (k dead) (remhash k rule-ht))))))))
+
+(defparameter *pg-w54-valid-obj-kinds*
+  '(:table :view :sequence :schema :database
+    :function :procedure :routine :type :domain :role
+    :all-tables-in-schema :all-sequences-in-schema
+    :all-functions-in-schema :all-procedures-in-schema :all-routines-in-schema))
+
+(defun %pg-w54-allowed-privs-for-kind (obj-kind)
+  (case obj-kind
+    ((:table :view :all-tables-in-schema)
+     '("SELECT" "INSERT" "UPDATE" "DELETE" "TRUNCATE" "REFERENCES" "TRIGGER"))
+    ((:sequence :all-sequences-in-schema)
+     '("USAGE" "SELECT" "UPDATE"))
+    (:schema '("USAGE" "CREATE"))
+    (:database '("CREATE" "CONNECT" "TEMPORARY"))
+    ((:function :procedure :routine
+      :all-functions-in-schema :all-procedures-in-schema :all-routines-in-schema)
+     '("EXECUTE"))
+    ((:type :domain) '("USAGE"))
+    (:role '("USAGE" "ADMIN" "SET" "INHERIT"))
+    (otherwise nil)))
+
+(defun %pg-w54-norm-single-priv (raw obj-kind)
   (let ((s (cond ((stringp raw) (string-upcase (pg-trim-ws raw)))
                  ((symbolp raw) (string-upcase (symbol-name raw)))
                  (t nil))))
@@ -6782,18 +6938,66 @@ and map temp. -> pg_temp.  Returns canonical lowercase string or NIL."
              :message (format nil "invalid privilege name: ~S" raw)))
     (cond
       ((or (string= s "ALL") (string= s "ALL PRIVILEGES") (string= s "ALL-PRIVILEGES"))
-       "ALL")
+       :all)
+      ((and (eq obj-kind :database) (string= s "TEMP"))
+       "TEMPORARY")
       (t s))))
 
+(defun %pg-w54-expand-privileges (raw-privs obj-kind)
+  "Validate and expand RAW-PRIVS for OBJ-KIND.
+Supports column-level privileges (cons kw col-names) on relations, and expands
+ALL / ALL PRIVILEGES to the canonical privilege list for OBJ-KIND."
+  (let ((allowed (%pg-w54-allowed-privs-for-kind obj-kind))
+        (out nil))
+    (dolist (item raw-privs (nreverse out))
+      (cond
+        ((consp item)
+         (unless (member obj-kind '(:table :view :all-tables-in-schema) :test #'eq)
+           (error 'sql-runtime-error :code "0LP01"
+                  :message (format nil "column-level privileges are not valid for ~A" obj-kind)))
+         (unless (%drop-schema-proper-list-p (cdr item))
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "malformed column privilege item: ~S" item)))
+         (let ((base (%pg-w54-norm-single-priv (car item) obj-kind))
+               (cols (cdr item)))
+           (when (eq base :all)
+             (error 'sql-runtime-error :code "0LP01"
+                    :message "ALL cannot have column list"))
+           (unless (member base '("SELECT" "INSERT" "UPDATE" "REFERENCES") :test #'string=)
+             (error 'sql-runtime-error :code "0LP01"
+                    :message (format nil "invalid column privilege type ~A" base)))
+           (unless (and (consp cols)
+                        (every (lambda (c) (and (stringp c) (> (length (pg-trim-ws c)) 0))) cols))
+             (error 'sql-runtime-error :code "42601"
+                    :message (format nil "privilege ~A requires non-empty column names" base)))
+           (dolist (c cols)
+             (push (format nil "~A(~A)" base (string-downcase (pg-trim-ws c))) out))))
+        (t
+         (let ((p (%pg-w54-norm-single-priv item obj-kind)))
+           (cond
+             ((eq p :all)
+              (if (eq obj-kind :role)
+                  (push "USAGE" out)
+                  (dolist (ap allowed) (push ap out))))
+             ((not (member p allowed :test #'string=))
+              (error 'sql-runtime-error :code "0LP01"
+                     :message (format nil "invalid privilege type ~A for ~A" p obj-kind)))
+             (t
+              (push p out)))))))))
+
 (defun %pg-w54-norm-obj-kind (raw)
-  (cond
-    ((null raw) :table)
-    ((keywordp raw) raw)
-    ((symbolp raw) (intern (string-upcase (symbol-name raw)) :keyword))
-    ((and (stringp raw) (> (length (pg-trim-ws raw)) 0))
-     (intern (string-upcase (pg-trim-ws raw)) :keyword))
-    (t (error 'sql-runtime-error :code "42601"
-              :message (format nil "invalid object kind: ~S" raw)))))
+  (let ((kw (cond
+              ((null raw) :table)
+              ((keywordp raw) raw)
+              ((symbolp raw) (intern (string-upcase (symbol-name raw)) :keyword))
+              ((and (stringp raw) (> (length (pg-trim-ws raw)) 0))
+               (intern (string-upcase (pg-trim-ws raw)) :keyword))
+              (t (error 'sql-runtime-error :code "42601"
+                        :message (format nil "invalid object kind: ~S" raw))))))
+    (unless (member kw *pg-w54-valid-obj-kinds* :test #'eq)
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "invalid object kind: ~S" raw)))
+    kw))
 
 (defun %pg-w54-resolve-rel (db raw-name)
   "Resolve relation RAW-NAME via RELATION-RESOLVE.
@@ -6820,70 +7024,150 @@ Returns (values KIND OBJ CANON-KEY) or (values NIL NIL NIL)."
                                 (t b-t))))
               (values kind obj (%pg-w54-norm-ident-key raw-canon)))))))))
 
-(defun %pg-w54-canon-acl-key (db obj-kind raw-obj)
-  "Canonicalize OBJ-KIND/RAW-OBJ for ACL storage/lookup without mutating state."
+(defun %pg-w54-canon-acl-target (db obj-kind raw-obj)
+  "Canonicalize (OBJ-KIND RAW-OBJ) into (values RESOLVED-KIND CANON-KEY).
+Views always resolve to :view even when addressed via :table."
   (case obj-kind
     ((:table :view)
      (multiple-value-bind (kind obj canon) (%pg-w54-resolve-rel db raw-obj)
-       (declare (ignore kind obj))
-       (or canon (%pg-w54-norm-ident-key raw-obj))))
+       (declare (ignore obj))
+       (if kind
+           (values kind canon)
+           (values obj-kind (%pg-w54-norm-ident-key raw-obj)))))
     (:sequence
      (let ((seq (%find-pg-sequence db raw-obj)))
-       (if seq
-           (let ((sc (asql-pg-sequence-schema seq))
-                 (bn (asql-pg-sequence-name seq)))
-             (if (string= sc "public")
-                 bn
-                 (concatenate 'string sc "." bn)))
-           (%pg-w54-norm-ident-key raw-obj))))
-    (:schema (string-downcase (pg-trim-ws raw-obj)))
-    (:role (pg-trim-ws raw-obj))
-    (otherwise (%pg-w54-norm-ident-key raw-obj))))
-
-(defun %pg-w54-validate-acl-objects (db obj-kind objects)
-  "Validate all ACL target objects outside *DB-TYPE-CATALOG-LOCK*.
-Signals 42P01 for missing tables/views/sequences/schemas.
-Returns alist ((raw . canon-key) ...)."
-  (let ((out nil))
-    (dolist (raw objects (nreverse out))
-      (unless (and (stringp raw) (> (length (pg-trim-ws raw)) 0))
-        (error 'sql-runtime-error :code "42601"
-               :message "GRANT/REVOKE requires non-empty object names"))
-      (let ((canon
-              (case obj-kind
-                (:table
-                 (multiple-value-bind (kind obj ck) (%pg-w54-resolve-rel db raw)
-                   (declare (ignore obj))
-                   (unless kind
-                     (error 'sql-runtime-error :code "42P01"
-                            :message (format nil "relation \"~A\" does not exist" raw)))
-                   ck))
-                (:view
-                 (multiple-value-bind (kind obj ck) (%pg-w54-resolve-rel db raw)
-                   (declare (ignore obj))
-                   (unless (eq kind :view)
-                     (error 'sql-runtime-error :code "42P01"
-                            :message (format nil "relation \"~A\" does not exist" raw)))
-                   ck))
-                (:sequence
-                 (let ((seq (%find-pg-sequence db raw)))
-                   (unless seq
-                     (error 'sql-runtime-error :code "42P01"
-                            :message (format nil "relation \"~A\" does not exist" raw)))
+       (values :sequence
+               (if seq
                    (let ((sc (asql-pg-sequence-schema seq))
                          (bn (asql-pg-sequence-name seq)))
                      (if (string= sc "public")
                          bn
-                         (concatenate 'string sc "." bn)))))
-                (:schema
-                 (let ((sn (string-downcase (pg-trim-ws raw))))
-                   (unless (schema-exists-p db sn)
-                     (error 'sql-runtime-error :code "42P01"
-                            :message (format nil "schema \"~A\" does not exist" raw)))
-                   sn))
-                (:role (pg-trim-ws raw))
-                (otherwise (%pg-w54-norm-ident-key raw)))))
-        (push (cons raw canon) out)))))
+                         (concatenate 'string sc "." bn)))
+                   (%pg-w54-norm-ident-key raw-obj)))))
+    (:schema (values :schema (string-downcase (pg-trim-ws raw-obj))))
+    (:role (values :role (pg-trim-ws raw-obj)))
+    ((:function :procedure :routine)
+     (values obj-kind (%pg-w54-norm-ident-key raw-obj)))
+    (otherwise (values obj-kind (%pg-w54-norm-ident-key raw-obj)))))
+
+(defun %pg-w54-expand-schema-targets (db obj-kind schema-lc)
+  "Expand :all-*-in-schema into list of (resolved-kind raw-name canon-key) triples."
+  (let ((out nil))
+    (case obj-kind
+      (:all-tables-in-schema
+       (let ((is-temp (or (string= schema-lc "temp") (string= schema-lc "pg_temp"))))
+         (if is-temp
+             (progn
+               (maphash (lambda (k v)
+                          (declare (ignore v))
+                          (push (list :table k (%pg-w54-norm-ident-key (concatenate 'string "pg_temp." k))) out))
+                        (db-temp-tables db))
+               (maphash (lambda (k v)
+                          (declare (ignore v))
+                          (push (list :view k (%pg-w54-norm-ident-key (concatenate 'string "pg_temp." k))) out))
+                        (db-temp-views db)))
+             (progn
+               (maphash (lambda (k v)
+                          (declare (ignore v))
+                          (when (%pg-w54-key-in-any-schema-p (%pg-w54-norm-ident-key k) (list schema-lc))
+                            (push (list :table k (%pg-w54-norm-ident-key k)) out)))
+                        (asql-db-tables db))
+               (maphash (lambda (k v)
+                          (declare (ignore v))
+                          (when (%pg-w54-key-in-any-schema-p (%pg-w54-norm-ident-key k) (list schema-lc))
+                            (push (list :view k (%pg-w54-norm-ident-key k)) out)))
+                        (db-main-views db))))))
+      (:all-sequences-in-schema
+       (with-type-catalog-lock
+         (let ((ht (if (or (string= schema-lc "temp") (string= schema-lc "pg_temp"))
+                       (gethash db *db-temp-pg-sequences*)
+                       (gethash db *db-pg-sequences*))))
+           (when ht
+             (maphash (lambda (k v)
+                        (declare (ignore k))
+                        (let ((sc (asql-pg-sequence-schema v))
+                              (bn (asql-pg-sequence-name v)))
+                          (when (or (string= sc schema-lc)
+                                    (and (string= schema-lc "temp") (string= sc "pg_temp")))
+                            (let ((ck (if (string= sc "public") bn (concatenate 'string sc "." bn))))
+                              (push (list :sequence ck ck) out)))))
+                      ht)))))
+      ((:all-functions-in-schema :all-procedures-in-schema :all-routines-in-schema)
+       (let ((rk (case obj-kind
+                   (:all-functions-in-schema :function)
+                   (:all-procedures-in-schema :procedure)
+                   (:all-routines-in-schema :routine))))
+         (with-type-catalog-lock
+           (let ((ht (gethash db *db-functions*)))
+             (when ht
+               (maphash (lambda (k defs)
+                          (declare (ignore k))
+                          (dolist (d defs)
+                            (when (string-equal (asql-func-def-schema d) schema-lc)
+                              (let ((ck (%pg-w54-norm-ident-key
+                                         (if (string-equal (asql-func-def-schema d) "public")
+                                             (asql-func-def-name d)
+                                             (concatenate 'string (asql-func-def-schema d) "." (asql-func-def-name d))))))
+                                (push (list rk ck ck) out)))))
+                        ht)))))))
+    (nreverse out)))
+
+(defun %pg-w54-validate-acl-objects (db obj-kind objects)
+  "Validate all ACL target objects outside *DB-TYPE-CATALOG-LOCK*.
+Signals 42P01 for missing tables/views/sequences/schemas.
+Returns list of (resolved-kind raw . canon-key) entries (and schema-list for re-check)."
+  (let ((out nil)
+        (schemas-to-recheck nil))
+    (dolist (raw objects)
+      (unless (and (stringp raw) (> (length (pg-trim-ws raw)) 0))
+        (error 'sql-runtime-error :code "42601"
+               :message "GRANT/REVOKE requires non-empty object names"))
+      (case obj-kind
+        (:table
+         (multiple-value-bind (kind obj ck) (%pg-w54-resolve-rel db raw)
+           (declare (ignore obj))
+           (unless kind
+             (error 'sql-runtime-error :code "42P01"
+                    :message (format nil "relation \"~A\" does not exist" raw)))
+           ;; Canonicalize views to :view so GRANT ON TABLE v and REVOKE ON VIEW v match.
+           (push (list kind raw ck) out)))
+        (:view
+         (multiple-value-bind (kind obj ck) (%pg-w54-resolve-rel db raw)
+           (declare (ignore obj))
+           (unless (eq kind :view)
+             (error 'sql-runtime-error :code "42P01"
+                    :message (format nil "relation \"~A\" does not exist" raw)))
+           (push (list :view raw ck) out)))
+        (:sequence
+         (let ((seq (%find-pg-sequence db raw)))
+           (unless seq
+             (error 'sql-runtime-error :code "42P01"
+                    :message (format nil "relation \"~A\" does not exist" raw)))
+           (let* ((sc (asql-pg-sequence-schema seq))
+                  (bn (asql-pg-sequence-name seq))
+                  (ck (if (string= sc "public") bn (concatenate 'string sc "." bn))))
+             (push (list :sequence raw ck) out))))
+        (:schema
+         (let ((sn (string-downcase (pg-trim-ws raw))))
+           (unless (schema-exists-p db sn)
+             (error 'sql-runtime-error :code "42P01"
+                    :message (format nil "schema \"~A\" does not exist" raw)))
+           (push (cons raw sn) schemas-to-recheck)
+           (push (list :schema raw sn) out)))
+        ((:all-tables-in-schema :all-sequences-in-schema
+          :all-functions-in-schema :all-procedures-in-schema :all-routines-in-schema)
+         (let ((sn (string-downcase (pg-trim-ws raw))))
+           (unless (schema-exists-p db sn)
+             (error 'sql-runtime-error :code "42P01"
+                    :message (format nil "schema \"~A\" does not exist" raw)))
+           (push (cons raw sn) schemas-to-recheck)
+           (dolist (tgt (%pg-w54-expand-schema-targets db obj-kind sn))
+             (push tgt out))))
+        (:role
+         (push (list :role raw (pg-trim-ws raw)) out))
+        (otherwise
+         (push (list obj-kind raw (%pg-w54-norm-ident-key raw)) out))))
+    (values (nreverse out) (nreverse schemas-to-recheck))))
 
 (defun %pg-w54-validate-acl-stmt (db stmt op-name)
   (let* ((raw-privs (if (eq op-name :grant)
@@ -6909,112 +7193,144 @@ Returns alist ((raw . canon-key) ...)."
                  (every (lambda (g) (and (stringp g) (> (length (pg-trim-ws g)) 0))) grantees))
       (error 'sql-runtime-error :code "42601"
              :message (format nil "~A requires a non-empty grantee list" label)))
-    (let* ((privs (mapcar #'%pg-w54-norm-privilege raw-privs))
-           (obj-kind (%pg-w54-norm-obj-kind raw-kind))
-           (obj-pairs (%pg-w54-validate-acl-objects db obj-kind objects))
-           (canon-grantees (mapcar (lambda (g)
-                                     (let ((gt (pg-trim-ws g)))
-                                       (if (string-equal gt "PUBLIC") "PUBLIC" gt)))
-                                   grantees)))
-      (values privs obj-kind obj-pairs canon-grantees))))
+    (let* ((obj-kind (%pg-w54-norm-obj-kind raw-kind))
+           (privs (%pg-w54-expand-privileges raw-privs obj-kind)))
+      (multiple-value-bind (targets schemas-to-recheck)
+          (%pg-w54-validate-acl-objects db obj-kind objects)
+        (values privs obj-kind targets schemas-to-recheck grantees)))))
 
-(defun %pg-w54-validate-grantees-and-roles-locked (db role-ht obj-kind obj-pairs canon-grantees)
-  (when (eq obj-kind :schema)
-    (dolist (pair obj-pairs)
-      (unless (%pg-schema-exists-locked db (cdr pair))
-        (error 'sql-runtime-error :code "42P01"
-               :message (format nil "schema \"~A\" does not exist" (car pair))))))
-  (when (eq obj-kind :role)
-    (dolist (pair obj-pairs)
-      (unless (gethash (cdr pair) role-ht)
+(defun %pg-w54-resolve-grantees-locked (role-ht sess raw-grantees)
+  "Resolve pseudo-roles (PUBLIC, current_user, current_role, session_user) and
+validate all named roles exist (42704).  Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (let ((out nil))
+    (dolist (g raw-grantees (nreverse out))
+      (let* ((gt (pg-trim-ws g))
+             (resolved (cond
+                         ((string-equal gt "PUBLIC") "PUBLIC")
+                         ((or (string-equal gt "current_user")
+                              (string-equal gt "current_role"))
+                          (pg-role-session-state-current-role sess))
+                         ((string-equal gt "session_user")
+                          (pg-role-session-state-session-user sess))
+                         (t gt))))
+        (unless (or (string= resolved "PUBLIC") (gethash resolved role-ht))
+          (error 'sql-runtime-error :code "42704"
+                 :message (format nil "role \"~A\" does not exist" resolved)))
+        (push resolved out)))))
+
+(defun %pg-w54-validate-schemas-and-roles-locked (db role-ht schemas-to-recheck targets)
+  (dolist (pair schemas-to-recheck)
+    (unless (%pg-schema-exists-locked db (cdr pair))
+      (error 'sql-runtime-error :code "42P01"
+             :message (format nil "schema \"~A\" does not exist" (car pair)))))
+  (dolist (tgt targets)
+    (when (eq (first tgt) :role)
+      (unless (gethash (third tgt) role-ht)
         (error 'sql-runtime-error :code "42704"
-               :message (format nil "role \"~A\" does not exist" (car pair))))))
-  (dolist (g canon-grantees)
-    (unless (or (string= g "PUBLIC") (gethash g role-ht))
-      (error 'sql-runtime-error :code "42704"
-             :message (format nil "role \"~A\" does not exist" g)))))
+               :message (format nil "role \"~A\" does not exist" (second tgt)))))))
+
+(defun %pg-w54-priv-matches-p (entry-priv revoke-priv)
+  "True when ENTRY-PRIV matches REVOKE-PRIV exactly, or is a column-level
+privilege of REVOKE-PRIV (e.g. UPDATE(a) revoked by UPDATE)."
+  (or (string= entry-priv revoke-priv)
+      (let ((rl (length revoke-priv)))
+        (and (not (position #\( revoke-priv))
+             (> (length entry-priv) (1+ rl))
+             (string= entry-priv revoke-priv :end1 rl)
+             (char= (char entry-priv rl) #\()))))
 
 (defun exec-grant (db stmt)
   "Execute PostgreSQL GRANT privileges ON [obj-kind] objects TO grantees [WITH GRANT OPTION].
 Rejects non-PG dialect with sql-unsupported-error, missing roles with 42704,
-and missing table/view/sequence/schema targets with 42P01."
+missing table/view/sequence/schema targets with 42P01, invalid privilege/kind
+with 0LP01/42601, and PUBLIC WITH GRANT OPTION with 0LP01."
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "GRANT is only supported in PostgreSQL dialect"))
   (let ((wgo (not (null (asql.sql::stmt-grant-with-grant-option stmt)))))
-    (multiple-value-bind (privs obj-kind obj-pairs canon-grantees)
+    (multiple-value-bind (privs obj-kind targets schemas-to-recheck raw-grantees)
         (%pg-w54-validate-acl-stmt db stmt :grant)
+      (declare (ignore obj-kind))
       (with-type-catalog-lock
         (let* ((role-ht (%pg-roles-ensure-ht-locked db))
                (sess (%pg-role-session-ensure-locked db))
                (grantor (pg-role-session-state-current-role sess)))
-          (%pg-w54-validate-grantees-and-roles-locked db role-ht obj-kind obj-pairs canon-grantees)
-          (let ((acl-ht (or (gethash db *db-pg-acls*)
-                            (setf (gethash db *db-pg-acls*)
-                                  (make-hash-table :test 'equal)))))
-            (dolist (pair obj-pairs)
-              (let* ((key (cons obj-kind (cdr pair)))
-                     (entries (copy-list (gethash key acl-ht))))
-                (dolist (g canon-grantees)
-                  (dolist (p privs)
-                    (let ((existing (find-if (lambda (e)
-                                               (and (string= (pg-acl-entry-grantee e) g)
-                                                    (string= (pg-acl-entry-privilege e) p)))
-                                             entries)))
-                      (if existing
-                          (let ((updated (copy-pg-acl-entry existing)))
-                            (when (and wgo (not (pg-acl-entry-grant-option-p updated)))
-                              (setf (pg-acl-entry-grant-option-p updated) t
-                                    (pg-acl-entry-grantor updated) grantor))
-                            (setq entries (cons updated (remove existing entries :test #'eq :count 1))))
-                          (push (make-pg-acl-entry :obj-kind obj-kind
-                                                   :object (cdr pair)
-                                                   :grantee g
-                                                   :privilege p
-                                                   :grantor grantor
-                                                   :grant-option-p wgo)
-                                entries)))))
-                (setf (gethash key acl-ht) entries))))))
+          (%pg-w54-validate-schemas-and-roles-locked db role-ht schemas-to-recheck targets)
+          (let ((canon-grantees (%pg-w54-resolve-grantees-locked role-ht sess raw-grantees)))
+            (when (and wgo (member "PUBLIC" canon-grantees :test #'string=))
+              (error 'sql-runtime-error :code "0LP01"
+                     :message "privileges cannot be granted to PUBLIC WITH GRANT OPTION"))
+            (let ((acl-ht (or (gethash db *db-pg-acls*)
+                              (setf (gethash db *db-pg-acls*)
+                                    (make-hash-table :test 'equal)))))
+              (dolist (tgt targets)
+                (let* ((rk (first tgt))
+                       (ck (third tgt))
+                       (key (cons rk ck))
+                       (entries (copy-list (gethash key acl-ht))))
+                  (dolist (g canon-grantees)
+                    (dolist (p privs)
+                      (let ((existing (find-if (lambda (e)
+                                                 (and (string= (pg-acl-entry-grantee e) g)
+                                                      (string= (pg-acl-entry-privilege e) p)))
+                                               entries)))
+                        (if existing
+                            (let ((updated (copy-pg-acl-entry existing)))
+                              (when (and wgo (not (pg-acl-entry-grant-option-p updated)))
+                                (setf (pg-acl-entry-grant-option-p updated) t
+                                      (pg-acl-entry-grantor updated) grantor))
+                              (setq entries (cons updated (remove existing entries :test #'eq :count 1))))
+                            (push (make-pg-acl-entry :obj-kind rk
+                                                     :object ck
+                                                     :grantee g
+                                                     :privilege p
+                                                     :grantor grantor
+                                                     :grant-option-p wgo)
+                                  entries)))))
+                  (setf (gethash key acl-ht) entries)))))))
       (make-exec-result :command-p t :tag "GRANT"))))
 
 (defun exec-revoke (db stmt)
   "Execute PostgreSQL REVOKE [GRANT OPTION FOR] privileges ON [obj-kind] objects FROM grantees.
 Rejects non-PG dialect with sql-unsupported-error, missing roles with 42704,
-and missing table/view/sequence/schema targets with 42P01."
+missing table/view/sequence/schema targets with 42P01, and invalid privilege/kind
+with 0LP01/42601."
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "REVOKE is only supported in PostgreSQL dialect"))
   (let ((gof (not (null (asql.sql::stmt-revoke-grant-option-for stmt)))))
-    (multiple-value-bind (privs obj-kind obj-pairs canon-grantees)
+    (multiple-value-bind (privs obj-kind targets schemas-to-recheck raw-grantees)
         (%pg-w54-validate-acl-stmt db stmt :revoke)
+      (declare (ignore obj-kind))
       (with-type-catalog-lock
-        (let ((role-ht (%pg-roles-ensure-ht-locked db)))
-          (%pg-w54-validate-grantees-and-roles-locked db role-ht obj-kind obj-pairs canon-grantees)
-          (let ((acl-ht (gethash db *db-pg-acls*)))
+        (let* ((role-ht (%pg-roles-ensure-ht-locked db))
+               (sess (%pg-role-session-ensure-locked db)))
+          (%pg-w54-validate-schemas-and-roles-locked db role-ht schemas-to-recheck targets)
+          (let ((canon-grantees (%pg-w54-resolve-grantees-locked role-ht sess raw-grantees))
+                (acl-ht (gethash db *db-pg-acls*)))
             (when acl-ht
-              (dolist (pair obj-pairs)
-                (let* ((key (cons obj-kind (cdr pair)))
+              (dolist (tgt targets)
+                (let* ((key (cons (first tgt) (third tgt)))
                        (entries (gethash key acl-ht)))
                   (when entries
                     (let ((next (copy-list entries)))
                       (dolist (g canon-grantees)
                         (dolist (p privs)
-                          (let ((all-p (string= p "ALL")))
-                            (if gof
-                                (setq next
-                                      (mapcar (lambda (e)
-                                                (if (and (string= (pg-acl-entry-grantee e) g)
-                                                         (or all-p (string= (pg-acl-entry-privilege e) p)))
-                                                    (let ((c (copy-pg-acl-entry e)))
-                                                      (setf (pg-acl-entry-grant-option-p c) nil)
-                                                      c)
-                                                    e))
-                                              next))
-                                (setq next
-                                      (remove-if (lambda (e)
-                                                   (and (string= (pg-acl-entry-grantee e) g)
-                                                        (or all-p (string= (pg-acl-entry-privilege e) p))))
-                                                 next))))))
+                          (if gof
+                              (setq next
+                                    (mapcar (lambda (e)
+                                              (if (and (string= (pg-acl-entry-grantee e) g)
+                                                       (%pg-w54-priv-matches-p (pg-acl-entry-privilege e) p))
+                                                  (let ((c (copy-pg-acl-entry e)))
+                                                    (setf (pg-acl-entry-grant-option-p c) nil)
+                                                    c)
+                                                  e))
+                                            next))
+                              (setq next
+                                    (remove-if (lambda (e)
+                                                 (and (string= (pg-acl-entry-grantee e) g)
+                                                      (%pg-w54-priv-matches-p (pg-acl-entry-privilege e) p)))
+                                               next)))))
                       (if next
                           (setf (gethash key acl-ht) next)
                           (remhash key acl-ht))))))))))
@@ -7022,16 +7338,25 @@ and missing table/view/sequence/schema targets with 42P01."
 
 (defun pg-lookup-acls (db obj-kind object &optional grantee)
   "Return fresh copies of PG-ACL-ENTRY structs for OBJ-KIND and OBJECT on DB
-(optionally filtered to GRANTEE, matching \"PUBLIC\" case-insensitively)."
+(optionally filtered to GRANTEE, matching pseudo-roles PUBLIC, current_user,
+current_role, and session_user)."
   (when (and db (stringp object) (> (length (pg-trim-ws object)) 0))
-    (let* ((kind (%pg-w54-norm-obj-kind obj-kind))
-           (canon (%pg-w54-canon-acl-key db kind object))
-           (g-norm (when grantee
-                     (let ((gt (pg-trim-ws grantee)))
-                       (if (string-equal gt "PUBLIC") "PUBLIC" gt)))))
+    (multiple-value-bind (rk canon)
+        (%pg-w54-canon-acl-target db (%pg-w54-norm-obj-kind obj-kind) object)
       (with-type-catalog-lock
-        (let* ((ht (gethash db *db-pg-acls*))
-               (entries (and ht (gethash (cons kind canon) ht))))
+        (let* ((sess (%pg-role-session-ensure-locked db))
+               (g-norm (when grantee
+                         (let ((gt (pg-trim-ws grantee)))
+                           (cond
+                             ((string-equal gt "PUBLIC") "PUBLIC")
+                             ((or (string-equal gt "current_user")
+                                  (string-equal gt "current_role"))
+                              (pg-role-session-state-current-role sess))
+                             ((string-equal gt "session_user")
+                              (pg-role-session-state-session-user sess))
+                             (t gt)))))
+               (ht (gethash db *db-pg-acls*))
+               (entries (and ht (gethash (cons rk canon) ht))))
           (when entries
             (let ((matched (if g-norm
                                (remove-if-not (lambda (e)
@@ -8732,6 +9057,8 @@ snapshot and constraint-name registry are restored before re-signaling."
            (con-snap (%snapshot-table-constraints db))
            (nnd-snap (%snapshot-unique-nnd db))
            (storage-snap (%snapshot-col-storage db))
+           (acl-snap (%pg-w54-snapshot-acls db))
+           (rule-snap (%pg-w54-snapshot-rules db))
            (txlog-len (length (asql-db-txlog db))))
        (handler-case
            (progn
@@ -8748,6 +9075,8 @@ snapshot and constraint-name registry are restored before re-signaling."
            (%restore-table-constraints db con-snap)
            (%restore-unique-nnd db nnd-snap)
            (%restore-col-storage db storage-snap)
+           (%pg-w54-restore-acls db acl-snap)
+           (%pg-w54-restore-rules db rule-snap)
            (tx-log-truncate db txlog-len)
            (db-mark-dirty-structural db t)
            (%invalidate-index-flags-cache)
@@ -10358,6 +10687,12 @@ and surviving tables' column FK vectors / table-level FK lists)."
               (%snapshot-ht-for-undo orig-fts (lambda (h) (setf (asql-db-fts-tables owner) h)))
               (lambda () (setf (asql-db-fts-tables owner) nil)))
           ops)
+    (let ((acl-snap (%pg-w54-snapshot-acls db))
+          (rule-snap (%pg-w54-snapshot-rules db)))
+      (push (lambda ()
+              (%pg-w54-restore-acls db acl-snap)
+              (%pg-w54-restore-rules db rule-snap))
+            ops))
     (push (if orig-dirty-tables
               (%snapshot-ht-for-undo orig-dirty-tables (lambda (h) (setf (asql-db-dirty-tables db) h)))
               (lambda () (setf (asql-db-dirty-tables db) nil)))
@@ -10600,13 +10935,17 @@ statement-level snapshot + undo rollback boundary."
                             db
                             (mapcar (lambda (vk) (cons vk nil)) view-keys))
                          (dolist (vk view-keys)
-                           (remhash vk mv))
+                           (remhash vk mv)
+                           (%pg-w54-drop-rel-meta db :view vk))
                          (dolist (vn dep-main)
-                           (remhash vn mv))
+                           (remhash vn mv)
+                           (%pg-w54-drop-rel-meta db :view vn))
                          (dolist (vn dep-temp)
-                           (remhash vn tv)))))
+                           (remhash vn tv)
+                           (%pg-w54-drop-rel-meta db :view (concatenate 'string "pg_temp." vn))))))
                    ;; 3c: Remove remaining catalog-owned entries and schema entries via S222.
                    (funcall 'drop-schema db targets :if-exists if-exists :cascade t)
+                   (%pg-w54-prune-schema-meta db targets)
                    (db-mark-schema-dirty db)
                    (%invalidate-index-flags-cache)
                    (clrhash *prepared-insert-cache*)
