@@ -146,6 +146,82 @@ unambiguous PG array type string for column N, or NIL."
                             (setq found nil conflict t))))))
                    found))))))))))
 
+(defun %pg-infer-scalar-type-in-from (e from ec)
+  "Infer PG scalar type for AST expression E in the context of FROM clause FROM."
+  (cond
+    ((null e) nil)
+    ((cast-expr-p e)
+     (let ((ty (pg-trim-ws (cast-expr-type e))))
+       (if (%pg-array-type-name-p ty)
+           (%pg-array-elem-type ty)
+           ty)))
+    ((col-expr-p e)
+     (let ((ty (and from
+                    (%pg-from-find-col-type from (col-expr-table e) (col-expr-name e) ec))))
+       (cond
+         (ty (if (%pg-array-type-name-p ty) (%pg-array-elem-type ty) ty))
+         (t (%pg-infer-scalar-type e ec)))))
+    ((and (func-expr-p e)
+          (string-equal (func-expr-name e) "__asql_pg_array_lit"))
+     (let ((best nil))
+       (dolist (a (func-expr-args e) best)
+         (setq best (%pg-merge-elem-types best (%pg-infer-scalar-type-in-from a from ec))))))
+    ((and (func-expr-p e)
+          (string-equal (func-expr-name e) "array_agg")
+          (= (length (func-expr-args e)) 1))
+     (%pg-infer-scalar-type-in-from (first (func-expr-args e)) from ec))
+    (t (%pg-infer-scalar-type e ec))))
+
+(defun %pg-expr-array-type-in-from (ex from ec)
+  "Resolve the declared PG array type string for AST node EX using FROM for
+column references (handles nested subqueries, array_agg, ARRAY[...], casts,
+and array-returning functions)."
+  (cond
+    ((null ex) nil)
+    ((and (cast-expr-p ex) (%pg-array-type-name-p (cast-expr-type ex)))
+     (pg-trim-ws (cast-expr-type ex)))
+    ((col-expr-p ex)
+     (or (and from (%pg-from-col-array-type from (col-expr-table ex) (col-expr-name ex) ec))
+         (%pg-array-declared-type ex ec)))
+    ((and (func-expr-p ex)
+          (string-equal (func-expr-name ex) "array_agg")
+          (= (length (func-expr-args ex)) 1))
+     (let* ((a (first (func-expr-args ex)))
+            (sub-arr (%pg-expr-array-type-in-from a from ec)))
+       (if (and sub-arr (not (string-equal sub-arr "anyarray")))
+           sub-arr
+           (let ((elem (%pg-infer-scalar-type-in-from a from ec)))
+             (if elem (concatenate 'string elem "[]") (or sub-arr "anyarray"))))))
+    ((and (func-expr-p ex)
+          (string-equal (func-expr-name ex) "__asql_pg_array_lit"))
+     (let ((best nil))
+       (dolist (a (func-expr-args ex))
+         (setq best (%pg-merge-elem-types best (%pg-infer-scalar-type-in-from a from ec))))
+       (if best (concatenate 'string best "[]") "anyarray")))
+    ((and (func-expr-p ex)
+          (member (string-downcase (func-expr-name ex))
+                  '("array_append" "array_cat" "array_remove" "array_replace"
+                    "trim_array" "array_shuffle" "array_sample"
+                    "__asql_pg_array_slice")
+                  :test #'string=)
+          (>= (length (func-expr-args ex)) 1))
+     (or (%pg-expr-array-type-in-from (first (func-expr-args ex)) from ec)
+         (%pg-array-declared-type ex ec)))
+    ((and (func-expr-p ex)
+          (string-equal (func-expr-name ex) "array_prepend")
+          (>= (length (func-expr-args ex)) 2))
+     (or (%pg-expr-array-type-in-from (second (func-expr-args ex)) from ec)
+         (%pg-array-declared-type ex ec)))
+    ((and (func-expr-p ex)
+          (member (string-downcase (func-expr-name ex))
+                  '("coalesce" "nullif" "ifnull")
+                  :test #'string=))
+     (some (lambda (a) (%pg-expr-array-type-in-from a from ec)) (func-expr-args ex)))
+    ((case-expr-p ex)
+     (or (some (lambda (w) (%pg-expr-array-type-in-from (cdr w) from ec)) (case-expr-whens ex))
+         (and (case-expr-else ex) (%pg-expr-array-type-in-from (case-expr-else ex) from ec))))
+    (t (%pg-array-declared-type ex ec))))
+
 (defun %pg-from-col-array-type (from tbl-alias col-name ec)
   "Resolve the PG array type string for column COL-NAME (with optional TBL-ALIAS)
 from a FROM AST node, recursing through JOINs and SUBQUERY-REFs (SELECT/VALUES)."
@@ -168,12 +244,7 @@ from a FROM AST node, recursing through JOINs and SUBQUERY-REFs (SELECT/VALUES).
                        (nm (or (select-item-alias it)
                                (and (col-expr-p ex) (col-expr-name ex)))))
                   (when (and nm (string-equal nm col-name))
-                    (let ((ty (or (%pg-array-declared-type ex ec)
-                                  (and (col-expr-p ex)
-                                       (%pg-from-col-array-type (stmt-select-from sq)
-                                                                (col-expr-table ex)
-                                                                (col-expr-name ex)
-                                                                ec)))))
+                    (let ((ty (%pg-expr-array-type-in-from ex (stmt-select-from sq) ec)))
                       (return (when (and ty (or (string-equal ty "anyarray")
                                                 (%pg-array-type-name-p ty)))
                                 ty))))))))
@@ -7591,7 +7662,7 @@ generate_series(...) or unnest(...) calls.  Returns (values col-specs srf-specs)
                  (let ((idx srf-idx)
                        (cargs (mapcar (lambda (a) (compile-query-expr a groups db)) args)))
                    (incf srf-idx)
-                   (push (list idx node cargs kind) srf-list)
+                   (push (list idx node cargs kind args) srf-list)
                    idx)))
              (collect-srfs (e acc)
                (cond
@@ -7661,14 +7732,17 @@ vector of generated integer values (empty vector on NULL arg or empty range)."
           (setf (aref out i) cur)
           (incf cur step))))))
 
-(defun %pg-eval-unnest-vec (cargs ec)
+(defun %pg-eval-unnest-vec (cargs ec &optional raw-args from)
   "Evaluate compiled single-argument unnest(arr) under EC and return a vector
 of flattened element values (empty vector on NULL or empty array)."
   (let* ((arg (first cargs))
+         (raw-arg (first raw-args))
          (val (eval-expr arg ec)))
     (when (sql-null-p val)
       (return-from %pg-eval-unnest-vec #()))
-    (let* ((arr-ty (%pg-array-declared-type arg ec))
+    (let* ((arr-ty (or (%pg-array-declared-type arg ec)
+                       (and raw-arg from
+                            (%pg-expr-array-type-in-from raw-arg from ec))))
            (elem-ty (when arr-ty (%pg-array-elem-type arr-ty)))
            (elems (multiple-value-bind (tree dims)
                       (%pg-array-parse-with-bounds val)
@@ -7713,7 +7787,7 @@ are static integer literals or bound parameters, else NIL."
         (when (and lim off)
           (+ off lim))))))
 
-(defun %pg-expand-gs-row (col-specs srf-specs ec groups db emit-fn &optional remaining-cap)
+(defun %pg-expand-gs-row (col-specs srf-specs ec groups db emit-fn &optional remaining-cap from)
   "Evaluate one surviving input row through COL-SPECS/SRF-SPECS using PG 10+
 lockstep ProjectSet semantics, calling (FUNCALL EMIT-FN VALS) per output row.
 :PLAIN expressions are evaluated once per emitted row (so volatile functions
@@ -7731,7 +7805,7 @@ Returns the number of emitted rows; stops once REMAINING-CAP rows are emitted."
              (kind (fourth s))
              (vec (cond
                     ((eq kind :unnest)
-                     (%pg-eval-unnest-vec (third s) ec))
+                     (%pg-eval-unnest-vec (third s) ec (fifth s) from))
                     ((eq kind :generate-series)
                      (%pg-eval-gs-vec (third s) ec))
                     (t
@@ -8172,7 +8246,9 @@ Returns (values COLUMN-NAMES ROWS)."
                                    (push (make-orow :values vals
                                                     :base-frame (row->frame groups r)
                                                     :agg nil)
-                                         acc)))
+                                         acc))
+                                 nil
+                                 from)
                                 (let ((vals (make-array ncols)))
                                   (dotimes (i ncols)
                                     (setf (aref vals i) (%pg-eval-cproj-item (aref cproj i) ec)))
@@ -8238,7 +8314,8 @@ Returns (values COLUMN-NAMES ROWS)."
                                       (%pg-expand-gs-row
                                        gs-col-specs gs-srf-specs ec groups db
                                        (lambda (vals) (push vals acc))
-                                       (when gs-stop-cap (- gs-stop-cap gs-emitted))))
+                                       (when gs-stop-cap (- gs-stop-cap gs-emitted))
+                                       from))
                                 (let ((vals (make-array ncols)))
                                   (dotimes (i ncols)
                                     (setf (aref vals i) (%pg-eval-cproj-item (aref cproj i) ec)))
