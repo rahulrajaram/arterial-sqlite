@@ -5662,7 +5662,20 @@ base types, shell types) signal unsupported (0A000)."
       ((accept-kw "as")
        (cond
          ((accept-kw "enum")
-          (unsupported "CREATE TYPE ... AS ENUM is not supported"))
+          (if *pg-enable-next-ast*
+              (progn
+                (expect-punct "(")
+                (let ((labels nil))
+                  (unless (punct-p (peek) ")")
+                    (do ((more t))
+                        ((not more))
+                      (unless (eq (token-kind (peek)) :str)
+                        (syntax-err "expected enum label string literal"))
+                      (push (token-val (next-tok)) labels)
+                      (setq more (accept-punct ","))))
+                  (expect-punct ")")
+                  (make-stmt-create-enum :name name :labels (nreverse labels))))
+              (unsupported "CREATE TYPE ... AS ENUM is not supported")))
          ((accept-kw "range")
           (unsupported "CREATE TYPE ... AS RANGE is not supported"))
          ((accept-punct "(")
@@ -6584,6 +6597,284 @@ into `(:drop-policy name table if-exists)'."
         ((accept-kw "restrict") nil))
       (list :drop-policy name table if-exists))))
 
+(defun %parse-pg-operator-char-p (ch)
+  "True when CH is a valid PostgreSQL operator name character."
+  (and (find ch "+-*/<>=~!@#%^&|`?" :test #'char=) t))
+
+(defun %parse-pg-operator-symbol ()
+  "Parse one or more adjacent PostgreSQL operator punctuation tokens into their
+verbatim source string.  Uses end-offset checks against `*sql-text*' because the
+lexer stores token END positions and normalizes `==' to `='."
+  (let ((tok (peek)))
+    (unless (and (eq (token-kind tok) :punct)
+                 (> (length (token-val tok)) 0)
+                 (every #'%parse-pg-operator-char-p (token-val tok)))
+      (syntax-err "expected operator symbol in CREATE OPERATOR"))
+    (let* ((start-idx *tpos*)
+           (first-tok (next-tok))
+           (end (token-pos first-tok))
+           (text *sql-text*))
+      (loop while (let ((nxt (peek)))
+                    (and (eq (token-kind nxt) :punct)
+                         (> (length (token-val nxt)) 0)
+                         (every #'%parse-pg-operator-char-p (token-val nxt))
+                         (stringp text)
+                         (<= end (token-pos nxt) (length text))
+                         (< end (token-pos nxt))
+                         (every #'%parse-pg-operator-char-p
+                                (subseq text end (token-pos nxt)))))
+            do (setq end (token-pos (next-tok))))
+      (token-span-full-text start-idx))))
+
+(defun %parse-pg-operator-name ()
+  "Parse `[schema.]op' for PostgreSQL CREATE OPERATOR / OPERATOR(...) references."
+  (let ((schema nil))
+    (when (and (name-at-p 0) (punct-at-p 1 *p-dot*))
+      (setq schema (parse-name "operator schema name"))
+      (expect-punct "."))
+    (let ((sym (%parse-pg-operator-symbol)))
+      (if schema
+          (concatenate 'string schema "." sym)
+          sym))))
+
+(defun %parse-pg-operator-option-value (opt-key opt-name)
+  "Parse the RHS value of an option in `CREATE OPERATOR op (opt = val, ...)'."
+  (cond
+    ((member opt-key '(:leftarg :rightarg) :test #'eq)
+     (if (and (name-token-p (peek)) (string-equal (token-val (peek)) "none"))
+         (progn (advance-tok) "none")
+         (parse-type-name-raw)))
+    ((member opt-key '(:commutator :negator) :test #'eq)
+     (cond
+       ((accept-kw "operator")
+        (expect-punct "(")
+        (let ((op (%parse-pg-operator-name)))
+          (expect-punct ")")
+          op))
+       ((and (name-token-p (peek)) (string-equal (token-val (peek)) "none"))
+        (advance-tok)
+        "none")
+       (t
+        (%parse-pg-operator-symbol))))
+    ((member opt-key '(:procedure :function :restrict :join) :test #'eq)
+     (%parse-pg-func-signature (format nil "CREATE OPERATOR option ~A" opt-name) nil))
+    (t
+     (let ((tok (peek)))
+       (cond
+         ((eq (token-kind tok) :str) (token-val (next-tok)))
+         ((or (eq (token-kind tok) :int) (eq (token-kind tok) :float))
+          (token-val (next-tok)))
+         ((and (eq (token-kind tok) :punct)
+               (> (length (token-val tok)) 0)
+               (every #'%parse-pg-operator-char-p (token-val tok)))
+          (%parse-pg-operator-symbol))
+         ((name-token-p tok)
+          (parse-table-name (format nil "CREATE OPERATOR option ~A value" opt-name)))
+         (t
+          (syntax-err "expected value for CREATE OPERATOR option ~A" opt-name)))))))
+
+(defun parse-pg-create-operator ()
+  "Parse PostgreSQL `OPERATOR [schema.]op (option = value [, ...])' after CREATE."
+  (let ((name (%parse-pg-operator-name)))
+    (expect-punct "(")
+    (when (punct-at-p 0 ")")
+      (syntax-err "expected at least one option in CREATE OPERATOR"))
+    (let ((options
+            (parse-comma-list
+             (lambda ()
+               (let* ((raw-name (string-downcase (parse-name "operator option name")))
+                      (key (intern (string-upcase (substitute #\- #\_ raw-name)) :keyword)))
+                 (if (accept-punct "=")
+                     (cons key (%parse-pg-operator-option-value key raw-name))
+                     (if (member key '(:hashes :merges) :test #'eq)
+                         (cons key t)
+                         (syntax-err "expected \"=\" after CREATE OPERATOR option ~A" raw-name))))))))
+      (expect-punct ")")
+      (make-stmt-create-operator :name name :options options))))
+
+(defun %parse-pg-index-set-option ()
+  "Parse one `param [= value]' entry inside `ALTER INDEX ... SET (...)'."
+  (let* ((raw-name (string-downcase (parse-name "index storage parameter")))
+         (key (intern (string-upcase (substitute #\- #\_ raw-name)) :keyword)))
+    (if (accept-punct "=")
+        (let ((tok (peek)))
+          (cond
+            ((eq (token-kind tok) :str)
+             (cons key (token-val (next-tok))))
+            ((or (eq (token-kind tok) :int) (eq (token-kind tok) :float))
+             (cons key (token-val (next-tok))))
+            ((or (punct-p tok "-") (punct-p tok "+"))
+             (let ((neg (punct-p tok "-")))
+               (advance-tok)
+               (let ((ntok (peek)))
+                 (if (or (eq (token-kind ntok) :int) (eq (token-kind ntok) :float))
+                     (let ((v (token-val (next-tok))))
+                       (cons key (if neg (- v) v)))
+                     (syntax-err "expected number after sign in ALTER INDEX SET option ~A" raw-name)))))
+            ((name-token-p tok)
+             (cons key (token-val (next-tok))))
+            (t
+             (syntax-err "expected value for ALTER INDEX SET option ~A" raw-name))))
+        (cons key t))))
+
+(defun parse-pg-alter-index ()
+  "Parse PostgreSQL `INDEX [IF EXISTS] [schema.]name action [args]' after ALTER."
+  (let ((if-exists (parse-if-exists))
+        (name (parse-table-name "index name")))
+    (cond
+      ((accept-kw "attach")
+       (expect-kw "partition")
+       (make-stmt-alter-index :name name
+                              :action :attach-partition
+                              :args (parse-table-name "partition index name")
+                              :if-exists if-exists))
+      ((accept-kw "rename")
+       (expect-kw "to")
+       (make-stmt-alter-index :name name
+                              :action :rename-to
+                              :args (parse-name "new index name")
+                              :if-exists if-exists))
+      ((accept-kw "set")
+       (cond
+         ((accept-punct "(")
+          (when (punct-at-p 0 ")")
+            (syntax-err "expected at least one parameter in ALTER INDEX ... SET"))
+          (let ((opts (parse-comma-list #'%parse-pg-index-set-option)))
+            (expect-punct ")")
+            (make-stmt-alter-index :name name
+                                   :action :set
+                                   :args opts
+                                   :if-exists if-exists)))
+         ((kw-at-p 0 "tablespace")
+          (unsupported "ALTER INDEX ... SET TABLESPACE is not supported"))
+         (t
+          (syntax-err "expected \"(\" after SET in ALTER INDEX"))))
+      ((accept-kw "reset")
+       (expect-punct "(")
+       (when (punct-at-p 0 ")")
+         (syntax-err "expected at least one parameter in ALTER INDEX ... RESET"))
+       (let ((params (parse-name-list)))
+         (expect-punct ")")
+         (make-stmt-alter-index :name name
+                                :action :reset
+                                :args params
+                                :if-exists if-exists)))
+      ((and (eq (svref *tkinds* *tpos*) :ident)
+            (member (svref *tvals* *tpos*) '("alter" "depends" "no" "owner") :test #'string=))
+       (unsupported "ALTER INDEX ... ~A is not supported"
+                    (string-upcase (svref *tvals* *tpos*))))
+      (t
+       (syntax-err "expected ATTACH PARTITION, RENAME TO, SET, or RESET after ALTER INDEX name")))))
+
+(defun %parse-pg-merge-insert-values ()
+  "Parse `(expr | DEFAULT [, ...])' for a MERGE ... INSERT VALUES clause."
+  (expect-punct "(")
+  (let ((vals nil))
+    (unless (punct-p (peek) ")")
+      (do ((more t))
+          ((not more))
+        (if (and (kw-at-p 0 *kw-default*)
+                 (or (punct-at-p 1 *p-comma*) (punct-at-p 1 *p-rparen*)))
+            (progn (advance-tok) (push :default vals))
+            (push (parse-expr) vals))
+        (setq more (accept-punct ","))))
+    (expect-punct ")")
+    (nreverse vals)))
+
+(defun %parse-pg-merge-when-clause (target-name)
+  "Parse one `WHEN [NOT] MATCHED [BY TARGET|SOURCE] [AND cond] THEN ...' clause."
+  (let ((kind nil)
+        (cond-expr nil))
+    (cond
+      ((accept-kw "not")
+       (expect-kw "matched")
+       (if (accept-kw "by")
+           (cond
+             ((accept-kw "target") (setq kind :not-matched))
+             ((accept-kw "source") (setq kind :not-matched-by-source))
+             (t (syntax-err "expected TARGET or SOURCE after BY in MERGE WHEN clause")))
+           (setq kind :not-matched)))
+      ((accept-kw "matched")
+       (setq kind :matched))
+      (t
+       (syntax-err "expected MATCHED or NOT MATCHED after WHEN in MERGE")))
+    (when (accept-kw "and")
+      (setq cond-expr (parse-expr)))
+    (expect-kw "then")
+    (cond
+      ((accept-kw "do")
+       (expect-kw "nothing")
+       (list :kind kind :cond cond-expr :action :do-nothing))
+      ((accept-kw "update")
+       (when (eq kind :not-matched)
+         (syntax-err "UPDATE is not valid in WHEN NOT MATCHED clause"))
+       (expect-kw "set")
+       (let ((sets (parse-assignment-list target-name)))
+         (list :kind kind :cond cond-expr :action :update :sets sets)))
+      ((accept-kw "delete")
+       (when (eq kind :not-matched)
+         (syntax-err "DELETE is not valid in WHEN NOT MATCHED clause"))
+       (list :kind kind :cond cond-expr :action :delete))
+      ((accept-kw "insert")
+       (unless (eq kind :not-matched)
+         (syntax-err "INSERT is only valid in WHEN NOT MATCHED clause"))
+       (let ((cols nil)
+             (overriding nil))
+         (when (punct-at-p 0 *p-lparen*)
+           (advance-tok)
+           (setq cols (parse-name-list))
+           (expect-punct ")"))
+         (when (accept-kw "overriding")
+           (cond
+             ((accept-kw "system") (expect-kw "value") (setq overriding :system))
+             ((accept-kw "user") (expect-kw "value") (setq overriding :user))
+             (t (syntax-err "expected SYSTEM VALUE or USER VALUE after OVERRIDING in MERGE"))))
+         (cond
+           ((accept-kw "default")
+            (expect-kw "values")
+            (list :kind kind :cond cond-expr :action :insert
+                  :columns cols :default-values t :overriding overriding))
+           ((accept-kw "values")
+            (list :kind kind :cond cond-expr :action :insert
+                  :columns cols :values (%parse-pg-merge-insert-values)
+                  :overriding overriding))
+           (t
+            (syntax-err "expected VALUES or DEFAULT VALUES after INSERT in MERGE")))))
+      (t
+       (syntax-err "expected UPDATE, DELETE, INSERT, or DO NOTHING after THEN in MERGE")))))
+
+(defun parse-pg-merge ()
+  "Parse PostgreSQL `MERGE INTO [ONLY] target [*] [[AS] alias] USING source ON cond
+WHEN ... [RETURNING ...]' into a `stmt-merge' AST."
+  (expect-kw "merge")
+  (expect-kw "into")
+  (let* ((only-p (accept-kw "only"))
+         (target-name (parse-table-name "table name"))
+         (target (if only-p (list :only target-name) target-name))
+         (alias nil))
+    (accept-punct "*")
+    (unless (kw-at-p 0 *kw-using*)
+      (setq alias (parse-opt-alias)))
+    (expect-kw "using")
+    (let ((source (parse-table-factor)))
+      (expect-kw "on")
+      (let ((on-expr (parse-expr))
+            (clauses nil))
+        (loop while (accept-kw "when")
+              do (push (%parse-pg-merge-when-clause target-name) clauses))
+        (unless clauses
+          (syntax-err "expected at least one WHEN clause in MERGE"))
+        (setq clauses (nreverse clauses))
+        (when (accept-kw "returning")
+          (setq clauses
+                (nconc clauses
+                       (list (list :kind :returning :items (parse-returning-list))))))
+        (make-stmt-merge :target target
+                         :alias alias
+                         :source source
+                         :on-expr on-expr
+                         :clauses clauses)))))
+
 (defun %parse-pg-comment-obj-kind ()
   "Parse PostgreSQL object kind keyword(s) after COMMENT ON into a keyword symbol."
   (cond
@@ -6813,6 +7104,16 @@ into `(:comment-on obj-kind target comment-text)'."
          (when temp (syntax-err "TEMPORARY is not valid for POLICY"))
          (advance-tok)
          (parse-pg-create-policy))
+        ((and (postgres-dialect-p) *pg-enable-next-ast*
+              (kw-at-p 0 "operator")
+              (not (kw-at-p 1 "class"))
+              (not (kw-at-p 1 "family")))
+         (when or-replace (syntax-err "OR REPLACE is not valid for OPERATOR"))
+         (when recursive (syntax-err "RECURSIVE is not valid for OPERATOR"))
+         (when unique (syntax-err "UNIQUE is not valid before OPERATOR"))
+         (when temp (syntax-err "TEMPORARY is not valid for OPERATOR"))
+         (advance-tok)
+         (parse-pg-create-operator))
         ((and (postgres-dialect-p)
               (eq (svref *tkinds* *tpos*) :ident)
               (member (svref *tvals* *tpos*)
@@ -7030,6 +7331,9 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
 
 (defun parse-alter ()
   (expect-kw "alter")
+  (when (and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "index"))
+    (advance-tok)
+    (return-from parse-alter (parse-pg-alter-index)))
   (when (and (postgres-dialect-p)
              (eq (svref *tkinds* *tpos*) :ident)
              (member (svref *tvals* *tpos*)
@@ -7646,7 +7950,9 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
                ((and (postgres-dialect-p) (kw-at-p 0 *kw-delete*))
                 (parse-delete))
                ((and (postgres-dialect-p) (kw-at-p 0 "merge"))
-                (unsupported "MERGE statement is not supported"))
+                (if *pg-enable-next-ast*
+                    (parse-pg-merge)
+                    (unsupported "MERGE statement is not supported")))
                ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 *kw-with*))
                 (parse-with t))
                (t (parse-select)))))
@@ -7719,6 +8025,8 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
          (let ((st (parse-delete)))
            (setf (stmt-delete-ctes st) cte-list)
            st))
+        ((and allow-dml (postgres-dialect-p) *pg-enable-next-ast* (kw-p (peek) "merge"))
+         (make-stmt-with :ctes cte-list :query (parse-pg-merge)))
         ((and (postgres-dialect-p)
               (or (kw-p (peek) "insert")
                   (kw-p (peek) "update")
@@ -7733,7 +8041,8 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
                       (let ((cq (cte-def-query c)))
                         (or (stmt-insert-p cq)
                             (stmt-update-p cq)
-                            (stmt-delete-p cq))))
+                            (stmt-delete-p cq)
+                            (stmt-merge-p cq))))
                     cte-list))
          (unsupported "WITH clause containing a data-modifying statement must be at the top level"))
         (t
@@ -7959,20 +8268,60 @@ statement is refused exactly as it would be on its own."
     (t nil)))
 
 (defun parse-pg-declare-cursor ()
-  "Parse `DECLARE name [BINARY] [ASENSITIVE|INSENSITIVE] [NO] [SCROLL] CURSOR ...'
-and raise 0A000."
+  "Parse `DECLARE name [BINARY|ASENSITIVE|INSENSITIVE|[NO] SCROLL]... CURSOR
+[WITH HOLD | WITHOUT HOLD] FOR query'.
+Under `*pg-enable-next-ast*' emits a `stmt-declare-cursor' AST; otherwise
+raises 0A000."
   (expect-kw "declare")
-  (parse-name "cursor name")
-  (accept-kw "binary")
-  (or (accept-kw "asensitive") (accept-kw "insensitive"))
-  (cond ((accept-kw "no") (expect-kw "scroll"))
-        ((accept-kw "scroll") nil))
-  (expect-kw "cursor")
-  (when (or (accept-kw "with") (accept-kw "without"))
-    (expect-kw "hold"))
-  (expect-kw "for")
-  (parse-select)
-  (unsupported "DECLARE CURSOR is not supported"))
+  (let ((name (parse-name "cursor name"))
+        (binary-p nil)
+        (sensitivity nil)
+        (scroll nil)
+        (hold nil))
+    (loop
+      (cond
+        ((accept-kw "binary")
+         (when binary-p
+           (syntax-err "duplicate BINARY option in DECLARE CURSOR"))
+         (setq binary-p t))
+        ((accept-kw "asensitive")
+         (when sensitivity
+           (syntax-err "conflicting sensitivity option in DECLARE CURSOR"))
+         (setq sensitivity :asensitive))
+        ((accept-kw "insensitive")
+         (when sensitivity
+           (syntax-err "conflicting sensitivity option in DECLARE CURSOR"))
+         (setq sensitivity :insensitive))
+        ((accept-kw "no")
+         (expect-kw "scroll")
+         (when scroll
+           (syntax-err "conflicting SCROLL option in DECLARE CURSOR"))
+         (setq scroll :no-scroll))
+        ((accept-kw "scroll")
+         (when scroll
+           (syntax-err "conflicting SCROLL option in DECLARE CURSOR"))
+         (setq scroll :scroll))
+        (t (return))))
+    (expect-kw "cursor")
+    (cond
+      ((accept-kw "with")
+       (expect-kw "hold")
+       (setq hold :with-hold))
+      ((accept-kw "without")
+       (expect-kw "hold")
+       (setq hold :without-hold)))
+    (expect-kw "for")
+    (let ((query (parse-select)))
+      (unless *pg-enable-next-ast*
+        (unsupported "DECLARE CURSOR is not supported"))
+      (let ((opts nil))
+        (when (eq hold :with-hold) (setq opts (list* :hold t opts)))
+        (when (eq hold :without-hold) (setq opts (list* :without-hold t opts)))
+        (when (eq scroll :scroll) (setq opts (list* :scroll t opts)))
+        (when (eq scroll :no-scroll) (setq opts (list* :no-scroll t opts)))
+        (when sensitivity (setq opts (list* :sensitivity sensitivity opts)))
+        (when binary-p (setq opts (list* :binary t opts)))
+        (make-stmt-declare-cursor :name name :options opts :query query)))))
 
 (defun parse-statement ()
   (let* ((pos *tpos*)
@@ -8011,6 +8360,8 @@ and raise 0A000."
               (parse-pg-grant))
              ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "revoke"))
               (parse-pg-revoke))
+             ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "merge"))
+              (parse-pg-merge))
              (t
               (let ((ke (svref *tkws* pos)))
                 (if (null ke)
