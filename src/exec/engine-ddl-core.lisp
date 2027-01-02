@@ -1159,6 +1159,11 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
                                                                  (make-hash-table :test 'equal)))))
                                                (setf (gethash tkey ht) nv))))
                                          undo-ops)))
+                               (multiple-value-bind (uv uf)
+                                   (%unique-deferrable-take-table db tkey)
+                                 (when uf
+                                   (push (lambda () (%unique-deferrable-put-table db tkey uv))
+                                         undo-ops)))
                                (dolist (u (%pg-w54-drop-rel-meta db :table tkey))
                                  (push u undo-ops)))
                              (push name pending-fts5-drops))
@@ -1219,6 +1224,11 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
                                                          (setf (gethash db *db-unique-nnd*)
                                                                (make-hash-table :test 'equal)))))
                                              (setf (gethash key ht) nv))))
+                                       undo-ops)))
+                             (multiple-value-bind (uv uf)
+                                 (%unique-deferrable-take-table db key)
+                               (when uf
+                                 (push (lambda () (%unique-deferrable-put-table db key uv))
                                        undo-ops)))
                              (dolist (u (%pg-w54-drop-rel-meta db :table key))
                                (push u undo-ops))
@@ -4420,6 +4430,9 @@ containing only resolved permanent target names when mixed."
                                 (error 'sql-unsupported-error
                                        :message "FOR UPDATE cannot be applied to a join")))))
                         (exec-statement-1 db inner params)))
+                     ((and (consp stmt) (eq (car stmt) :order-by-using))
+                      (error 'sql-unsupported-error
+                             :message "ORDER BY ... USING operator is not supported"))
                      ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
                      ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
                      (t (error 'sql-unsupported-error
@@ -5608,6 +5621,10 @@ SQLite by refusing non-constant DEFAULT expressions on non-empty tables."
   "Weak map DB -> hash-table(table-key -> list of exact UC cons lists from ASQL-TABLE-UNIQUES)
 marking UNIQUE constraints created with NULLS NOT DISTINCT.")
 
+(defvar *db-unique-deferrable* (%make-weak-db-table)
+  "Weak map DB -> hash-table(canon-table-key -> hash-table(sorted-col-idxs -> plist(:name ... :deferrable t :initially-deferred ...)))
+storing DEFERRABLE / INITIALLY DEFERRED metadata for UNIQUE and PRIMARY KEY constraints.")
+
 (defvar *db-col-storage* (%make-weak-db-table)
   "Weak map DB -> hash-table(table-key -> alist ((col-name . mode-str) ...))
 storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
@@ -5870,10 +5887,37 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
   (enum-snap nil)
   (operator-snap nil)
   (cursor-snap nil)
+  (unique-def-snap nil)
   (savepoints nil))
 
 (defvar *db-pg-ddl-side-tx-state* (%make-weak-db-table)
-  "Weak map DB -> PG-DDL-SIDE-TX-STATE snapshotting NND, column storage, ACL, aggregate, rule, cast, policy, comment, enum, operator, and cursor catalogs.")
+  "Weak map DB -> PG-DDL-SIDE-TX-STATE snapshotting NND, column storage, ACL, aggregate, rule, cast, policy, comment, enum, operator, cursor, and unique-deferrable catalogs.")
+
+(defun %copy-unique-deferrable-ht (ht)
+  "Deep copy HT mapping canon-table-key -> inner-ht(sorted-col-idxs -> plist), or NIL when empty."
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (tkey inner)
+                 (when (and inner (> (hash-table-count inner) 0))
+                   (let ((icopy (make-hash-table :test 'equal)))
+                     (maphash (lambda (idxs plist)
+                                (setf (gethash (copy-list idxs) icopy)
+                                      (copy-list plist)))
+                              inner)
+                     (setf (gethash (if (stringp tkey) (copy-seq tkey) tkey) copy)
+                           icopy))))
+               ht)
+      copy)))
+
+(defun %snapshot-unique-deferrable (db)
+  (with-type-catalog-lock
+    (%copy-unique-deferrable-ht (gethash db *db-unique-deferrable*))))
+
+(defun %restore-unique-deferrable (db snap)
+  (with-type-catalog-lock
+    (if snap
+        (setf (gethash db *db-unique-deferrable*) (%copy-unique-deferrable-ht snap))
+        (remhash db *db-unique-deferrable*))))
 
 (defun %copy-list-map-ht (ht)
   "Return a fresh shallow copy of HT (copying each list value), or NIL when HT is NIL/empty."
@@ -5903,7 +5947,7 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
         (remhash db *db-col-storage*))))
 
 (defun %restore-pg-ddl-side-maps-locked (db nnd-s st-s acl-s agg-s rule-s cast-s policy-s comment-s
-                                            &optional enum-s op-s cur-s)
+                                            &optional enum-s op-s cur-s udef-s)
   (if nnd-s
       (setf (gethash db *db-unique-nnd*) (%copy-list-map-ht nnd-s))
       (remhash db *db-unique-nnd*))
@@ -5936,7 +5980,10 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
       (remhash db *db-pg-operators*))
   (if cur-s
       (setf (gethash db *db-pg-cursors*) (%copy-cursors-ht cur-s))
-      (remhash db *db-pg-cursors*)))
+      (remhash db *db-pg-cursors*))
+  (if udef-s
+      (setf (gethash db *db-unique-deferrable*) (%copy-unique-deferrable-ht udef-s))
+      (remhash db *db-unique-deferrable*)))
 
 (defun %pg-ddl-side-tx-begin (db)
   (when db
@@ -5953,7 +6000,8 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
              :comment-snap (%copy-comments-ht (gethash db *db-pg-comments*))
              :enum-snap (%copy-enums-ht (gethash db *db-pg-enums*))
              :operator-snap (%copy-operators-ht (gethash db *db-pg-operators*))
-             :cursor-snap (%copy-cursors-ht (gethash db *db-pg-cursors*)))))))
+             :cursor-snap (%copy-cursors-ht (gethash db *db-pg-cursors*))
+             :unique-def-snap (%copy-unique-deferrable-ht (gethash db *db-unique-deferrable*)))))))
 
 (defun %pg-w56-cursor-hold-p (options)
   "Return T when cursor OPTIONS plist specifies WITH HOLD (and not WITHOUT HOLD)."
@@ -5997,7 +6045,8 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
            (pg-ddl-side-tx-state-comment-snap st)
            (pg-ddl-side-tx-state-enum-snap st)
            (pg-ddl-side-tx-state-operator-snap st)
-           (pg-ddl-side-tx-state-cursor-snap st)))
+           (pg-ddl-side-tx-state-cursor-snap st)
+           (pg-ddl-side-tx-state-unique-def-snap st)))
         (remhash db *db-pg-ddl-side-tx-state*)))))
 
 (defun %pg-ddl-side-tx-savepoint (db name)
@@ -6014,6 +6063,7 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
              (enum-s (%copy-enums-ht (gethash db *db-pg-enums*)))
              (op-s (%copy-operators-ht (gethash db *db-pg-operators*)))
              (cur-s (%copy-cursors-ht (gethash db *db-pg-cursors*)))
+             (udef-s (%copy-unique-deferrable-ht (gethash db *db-unique-deferrable*)))
              (st (or (gethash db *db-pg-ddl-side-tx-state*)
                      (setf (gethash db *db-pg-ddl-side-tx-state*)
                            (make-pg-ddl-side-tx-state :nnd-snap nnd-s
@@ -6026,9 +6076,10 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
                                                       :comment-snap comment-s
                                                       :enum-snap enum-s
                                                       :operator-snap op-s
-                                                      :cursor-snap cur-s)))))
+                                                      :cursor-snap cur-s
+                                                      :unique-def-snap udef-s)))))
         (push (cons name (list nnd-s st-s acl-s agg-s rule-s cast-s policy-s comment-s
-                               enum-s op-s cur-s))
+                               enum-s op-s cur-s udef-s))
               (pg-ddl-side-tx-state-savepoints st))))))
 
 (defun %pg-ddl-side-tx-release (db name)
@@ -6092,6 +6143,181 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
 (defun %unique-nnd-p (db tbl uc)
   "True when UC on TBL is registered as UNIQUE NULLS NOT DISTINCT."
   (and (not (null (member uc (%unique-nnd-entries db tbl) :test #'eq))) t))
+
+(defun %unique-deferrable-tkey (db tbl)
+  "Canonical table key for TBL inside *DB-UNIQUE-DEFERRABLE*."
+  (let ((raw (%table-constraint-key db tbl)))
+    (if (stringp raw)
+        (%pg-w54-norm-ident-key raw)
+        raw)))
+
+(defun %unique-deferrable-sort-idxs (col-idxs)
+  "Return a fresh sorted list of integer column indices from COL-IDXS, or NIL."
+  (cond
+    ((null col-idxs) nil)
+    ((integerp col-idxs) (list col-idxs))
+    ((consp col-idxs)
+     (when (every #'integerp col-idxs)
+       (sort (copy-list col-idxs) #'<)))
+    ((vectorp col-idxs)
+     (let ((lst (coerce col-idxs 'list)))
+       (when (and lst (every #'integerp lst))
+         (sort lst #'<))))
+    (t nil)))
+
+(defun %unique-deferrable-take-table (db raw-tkey)
+  "Remove RAW-TKEY's deferrable UNIQUE/PK metadata from DB (CoW). Returns (values inner-ht found-p)."
+  (let ((canon (and (stringp raw-tkey) (%pg-w54-norm-ident-key raw-tkey))))
+    (if (and db canon)
+        (with-type-catalog-lock
+          (let ((ht (gethash db *db-unique-deferrable*)))
+            (if ht
+                (multiple-value-bind (val found) (gethash canon ht)
+                  (if found
+                      (let ((ht-copy (%copy-unique-deferrable-ht ht)))
+                        (remhash canon ht-copy)
+                        (if (> (hash-table-count ht-copy) 0)
+                            (setf (gethash db *db-unique-deferrable*) ht-copy)
+                            (remhash db *db-unique-deferrable*))
+                        (values val t))
+                      (values nil nil)))
+                (values nil nil))))
+        (values nil nil))))
+
+(defun %copy-unique-deferrable-plist (plist)
+  (when plist
+    (let ((nm (getf plist :name)))
+      (list :name (if (stringp nm) (copy-seq nm) nm)
+            :deferrable (getf plist :deferrable)
+            :initially-deferred (getf plist :initially-deferred)))))
+
+(defun %unique-deferrable-put-table (db raw-tkey inner-ht)
+  "Restore INNER-HT for RAW-TKEY in DB's *DB-UNIQUE-DEFERRABLE* (CoW, for DROP TABLE undo)."
+  (let ((canon (and (stringp raw-tkey) (%pg-w54-norm-ident-key raw-tkey))))
+    (when (and db canon inner-ht (> (hash-table-count inner-ht) 0))
+      (with-type-catalog-lock
+        (let* ((old (gethash db *db-unique-deferrable*))
+               (ht-copy (or (%copy-unique-deferrable-ht old)
+                            (make-hash-table :test 'equal)))
+               (icopy (make-hash-table :test 'equal)))
+          (maphash (lambda (idxs plist)
+                     (setf (gethash (copy-list idxs) icopy) (%copy-unique-deferrable-plist plist)))
+                   inner-ht)
+          (setf (gethash canon ht-copy) icopy)
+          (setf (gethash db *db-unique-deferrable*) ht-copy))))))
+
+(defun %unique-deferrable-register (db tbl col-idxs &key name deferrable initially-deferred)
+  "Register or update DEFERRABLE / INITIALLY DEFERRED metadata for UNIQUE/PK COL-IDXS on TBL.
+Uses copy-on-write on both outer and inner hash tables for safe TX/savepoint rollback.
+When DEFERRABLE is NIL, unregisters any existing entry for COL-IDXS."
+  (when (and db tbl)
+    (let ((sorted (%unique-deferrable-sort-idxs col-idxs)))
+      (when sorted
+        (if (not deferrable)
+            (%unique-deferrable-unregister db tbl sorted)
+            (let ((canon (%unique-deferrable-tkey db tbl)))
+              (when canon
+                (with-type-catalog-lock
+                  (let* ((old (gethash db *db-unique-deferrable*))
+                         (ht-copy (or (%copy-unique-deferrable-ht old)
+                                      (make-hash-table :test 'equal)))
+                         (inner (or (gethash canon ht-copy)
+                                    (setf (gethash canon ht-copy)
+                                          (make-hash-table :test 'equal)))))
+                    (setf (gethash sorted inner)
+                          (list :name (and (stringp name) (copy-seq name))
+                                :deferrable t
+                                :initially-deferred (and initially-deferred t)))
+                    (setf (gethash db *db-unique-deferrable*) ht-copy))))))))))
+
+(defun %unique-deferrable-unregister (db tbl col-idxs)
+  "Remove DEFERRABLE metadata for UNIQUE/PK COL-IDXS on TBL (CoW)."
+  (when (and db tbl)
+    (let ((sorted (%unique-deferrable-sort-idxs col-idxs))
+          (canon (%unique-deferrable-tkey db tbl)))
+      (when (and sorted canon)
+        (with-type-catalog-lock
+          (let ((old (gethash db *db-unique-deferrable*)))
+            (when (and old (gethash canon old))
+              (let* ((ht-copy (%copy-unique-deferrable-ht old))
+                     (inner (gethash canon ht-copy)))
+                (when inner
+                  (remhash sorted inner)
+                  (when (= (hash-table-count inner) 0)
+                    (remhash canon ht-copy))
+                  (if (> (hash-table-count ht-copy) 0)
+                      (setf (gethash db *db-unique-deferrable*) ht-copy)
+                      (remhash db *db-unique-deferrable*)))))))))))
+
+(defun %unique-deferrable-unregister-by-name (db tbl cname)
+  "Remove any DEFERRABLE metadata entry matching constraint name CNAME on TBL (CoW)."
+  (when (and db tbl (stringp cname))
+    (let ((canon (%unique-deferrable-tkey db tbl)))
+      (when canon
+        (with-type-catalog-lock
+          (let ((old (gethash db *db-unique-deferrable*)))
+            (when (and old (gethash canon old))
+              (let* ((ht-copy (%copy-unique-deferrable-ht old))
+                     (inner (gethash canon ht-copy))
+                     (dead nil))
+                (when inner
+                  (maphash (lambda (idxs plist)
+                             (let ((n (getf plist :name)))
+                               (when (and (stringp n) (string= n cname))
+                                 (push idxs dead))))
+                           inner)
+                  (when dead
+                    (dolist (idxs dead)
+                      (remhash idxs inner))
+                    (when (= (hash-table-count inner) 0)
+                      (remhash canon ht-copy))
+                    (if (> (hash-table-count ht-copy) 0)
+                        (setf (gethash db *db-unique-deferrable*) ht-copy)
+                        (remhash db *db-unique-deferrable*))))))))))))
+
+(defun %unique-deferrable-on-drop-column (db tbl dropped-pos)
+  "Shift stored column indices after dropping column DROPPED-POS on TBL (CoW)."
+  (when (and db tbl (integerp dropped-pos))
+    (let ((canon (%unique-deferrable-tkey db tbl)))
+      (when canon
+        (with-type-catalog-lock
+          (let ((old (gethash db *db-unique-deferrable*)))
+            (when (and old (gethash canon old))
+              (let* ((ht-copy (%copy-unique-deferrable-ht old))
+                     (inner (gethash canon ht-copy))
+                     (new-inner (make-hash-table :test 'equal)))
+                (when inner
+                  (maphash (lambda (idxs plist)
+                             (unless (member dropped-pos idxs :test #'=)
+                               (let ((shifted (mapcar (lambda (i)
+                                                        (if (> i dropped-pos) (1- i) i))
+                                                      idxs)))
+                                 (setf (gethash (sort shifted #'<) new-inner)
+                                       (%copy-unique-deferrable-plist plist)))))
+                           inner)
+                  (if (> (hash-table-count new-inner) 0)
+                      (setf (gethash canon ht-copy) new-inner)
+                      (remhash canon ht-copy))
+                  (if (> (hash-table-count ht-copy) 0)
+                      (setf (gethash db *db-unique-deferrable*) ht-copy)
+                      (remhash db *db-unique-deferrable*)))))))))))
+
+(defun pg-unique-constraint-deferrable-info (db tbl col-idxs)
+  "Return a fresh plist (:name ... :deferrable t :initially-deferred ...) when
+UNIQUE/PRIMARY KEY constraint on (DB, TBL, COL-IDXS) is registered DEFERRABLE,
+or NIL otherwise (including in SQLite dialect mode)."
+  (when (and (postgres-dialect-p) db tbl)
+    (let ((sorted (%unique-deferrable-sort-idxs col-idxs))
+          (canon (%unique-deferrable-tkey db tbl)))
+      (when (and sorted canon)
+        (with-type-catalog-lock
+          (let* ((ht (gethash db *db-unique-deferrable*))
+                 (inner (and ht (gethash canon ht)))
+                 (plist (and inner (gethash sorted inner))))
+            (when plist
+              (%copy-unique-deferrable-plist plist))))))))
+
+(export 'pg-unique-constraint-deferrable-info '#:asql.exec)
 
 (defun %unwrap-create-table-nnd-uniques (raw-uniques)
   "Separate tagged (:unique-nnd col-list) / (:nulls-not-distinct col-list) entries
@@ -6485,7 +6711,7 @@ suppresses rows colliding on covered NND constraints instead of raising 23505."
 and :table/:column/:policy entries in *DB-PG-COMMENTS*) from OLD-TKEY to NEW-TKEY."
   (when (and db old-tkey new-tkey (not (string= old-tkey new-tkey)))
     (with-type-catalog-lock
-      (dolist (side (list *db-col-storage* *db-unique-nnd*))
+      (dolist (side (list *db-col-storage* *db-unique-nnd* *db-table-constraints*))
         (let ((ht (gethash db side)))
           (when ht
             (multiple-value-bind (val found) (gethash old-tkey ht)
@@ -6495,6 +6721,13 @@ and :table/:column/:policy entries in *DB-PG-COMMENTS*) from OLD-TKEY to NEW-TKE
       (let ((old-canon (%pg-w54-norm-ident-key old-tkey))
             (new-canon (%pg-w54-norm-ident-key new-tkey)))
         (when (and old-canon new-canon (not (string= old-canon new-canon)))
+          (let ((udef-ht (%copy-unique-deferrable-ht (gethash db *db-unique-deferrable*))))
+            (when udef-ht
+              (multiple-value-bind (val found) (gethash old-canon udef-ht)
+                (when found
+                  (remhash old-canon udef-ht)
+                  (setf (gethash new-canon udef-ht) val)
+                  (setf (gethash db *db-unique-deferrable*) udef-ht)))))
           (let ((pol-ht (%copy-policies-ht (gethash db *db-pg-policies*))))
             (when pol-ht
               (multiple-value-bind (val found) (gethash old-canon pol-ht)
@@ -9808,10 +10041,14 @@ validates names/deferrability as PostgreSQL does and returns without persisting 
               (%constraint-check-deferrable (car m) (cdr m) raw-name))
             (push m resolved))))
       (setq resolved (nreverse resolved)))
-    ;; Phase 2: inside an active tx, switching to IMMEDIATE retroactively validates deferred FKs.
+    ;; Phase 2: inside an active tx, switching to IMMEDIATE retroactively validates deferred FKs
+    ;; (and deferred UNIQUE/PK constraints when S288's UNIQUE-DEFERRED-COMMIT is bound).
     (when (and (asql-db-tx-active db) (not deferred-p))
       (if all-p
-          (fk-deferred-commit db)
+          (progn
+            (fk-deferred-commit db)
+            (when (fboundp 'unique-deferred-commit)
+              (funcall 'unique-deferred-commit db)))
           (when (and (asql-db-deferred-fk-pending db) (asql-db-foreign-keys db))
             (dolist (m resolved)
               (when (eq (second (cdr m)) :foreign-key)
@@ -9866,12 +10103,18 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
          (check-expr (asql.sql::stmt-alter-add-constraint-check-expr stmt))
          (not-valid (asql.sql::stmt-alter-add-constraint-not-valid stmt))
          (nnd (asql.sql::stmt-alter-add-constraint-nulls-not-distinct stmt))
+         (deferrable (asql.sql::stmt-alter-add-constraint-deferrable stmt))
+         (init-deferred (asql.sql::stmt-alter-add-constraint-initially-deferred stmt))
          (tbl (require-table db tname))
          (cols (asql-table-columns tbl))
          (cnames (table-col-names tbl))
          (rows (asql-table-rows tbl))
          (reg-payload nil)
-         (nnd-uc nil))
+         (nnd-uc nil)
+         (def-col-idxs nil))
+    (when (and (postgres-dialect-p) (not deferrable) init-deferred)
+      (error 'sql-runtime-error :code "42601"
+             :message "constraint declared INITIALLY DEFERRED must be DEFERRABLE"))
     (when (and cname (postgres-dialect-p) (%lookup-table-constraint db tbl cname))
       (error 'sql-runtime-error :code "42710"
              :message (format nil "constraint \"~A\" for relation \"~A\" already exists"
@@ -9929,6 +10172,8 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
                          (colinfo-pk-ordinal ci) ord)
                    (incf ord))))
              (setf (asql-table-columns tbl) newcols)
+             (when (and (postgres-dialect-p) deferrable)
+               (setq def-col-idxs idxs))
              (setq reg-payload (copy-list req-cols)))))
         (:unique
          (when not-valid
@@ -9939,6 +10184,8 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
            (validate-unique-on-rows idxs nnd "unique")
            (push uc (asql-table-uniques tbl))
            (when nnd (setq nnd-uc uc))
+           (when (and (postgres-dialect-p) deferrable)
+             (setq def-col-idxs idxs))
            (setq reg-payload uc)))
         (:check
          (unless check-expr
@@ -10013,6 +10260,11 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
                (setq reg-payload fk-entry))))))
       (when nnd-uc
         (%unique-nnd-register db tbl nnd-uc))
+      (when (and (postgres-dialect-p) deferrable def-col-idxs)
+        (%unique-deferrable-register db tbl def-col-idxs
+                                     :name cname
+                                     :deferrable t
+                                     :initially-deferred (and init-deferred t)))
       (when cname
         (%register-table-constraint db tbl cname kind reg-payload))
       (setf (asql-table-col-hash tbl) nil
@@ -10194,42 +10446,53 @@ clearing caches and marking the table and schema dirty."
              (cols (asql-table-columns tbl)))
          (ecase kind
            (:primary-key
-            (when (postgres-dialect-p)
-              (let ((pkey (if (table-temp-p db tbl) tname (db-catalog-key db tname)))
-                    (pk-cols (loop for i below (length cols)
-                                   when (colinfo-primary-key (aref cols i))
-                                     collect (colinfo-name (aref cols i)))))
-                (if cascade
-                    (%drop-dependent-pk-fks db pkey tbl pk-cols)
-                    (dolist (spec (fk-child-specs-referencing db pkey tbl))
-                      (let* ((ctbl (first spec))
-                             (pcols (fk-parent-col-names db (third spec) (asql-table-name ctbl))))
-                        (when (%alter-same-col-set-p pk-cols pcols)
-                          (error 'sql-runtime-error :code "2BP01"
-                                 :message (format nil "cannot drop constraint ~A on table ~A because other objects depend on it"
-                                                  cname tname))))))))
-            (let ((newcols (%clone-table-columns (asql-table-columns tbl))))
-              (dotimes (i (length newcols))
-                (let ((ci (aref newcols i)))
-                  (when (colinfo-primary-key ci)
-                    (setf (colinfo-primary-key ci) nil
-                          (colinfo-pk-ordinal ci) 0
-                          (colinfo-pk-desc ci) nil
-                          (colinfo-autoincrement ci) nil))))
-              (setf (asql-table-columns tbl) newcols)))
+            (let ((pk-idxs (loop for i below (length cols)
+                                 when (colinfo-primary-key (aref cols i))
+                                   collect i)))
+              (when (postgres-dialect-p)
+                (let ((pkey (if (table-temp-p db tbl) tname (db-catalog-key db tname)))
+                      (pk-cols (mapcar (lambda (i) (colinfo-name (aref cols i))) pk-idxs)))
+                  (if cascade
+                      (%drop-dependent-pk-fks db pkey tbl pk-cols)
+                      (dolist (spec (fk-child-specs-referencing db pkey tbl))
+                        (let* ((ctbl (first spec))
+                               (pcols (fk-parent-col-names db (third spec) (asql-table-name ctbl))))
+                          (when (%alter-same-col-set-p pk-cols pcols)
+                            (error 'sql-runtime-error :code "2BP01"
+                                   :message (format nil "cannot drop constraint ~A on table ~A because other objects depend on it"
+                                                    cname tname))))))))
+              (let ((newcols (%clone-table-columns (asql-table-columns tbl))))
+                (dotimes (i (length newcols))
+                  (let ((ci (aref newcols i)))
+                    (when (colinfo-primary-key ci)
+                      (setf (colinfo-primary-key ci) nil
+                            (colinfo-pk-ordinal ci) 0
+                            (colinfo-pk-desc ci) nil
+                            (colinfo-autoincrement ci) nil))))
+                (setf (asql-table-columns tbl) newcols))
+              (when pk-idxs
+                (%unique-deferrable-unregister db tbl pk-idxs))
+              (%unique-deferrable-unregister-by-name db tbl cname)))
            (:unique
             (cond
               ((and (consp payload) (eq (car payload) :col-unique))
                (let ((newcols (%clone-table-columns cols)))
                  (setf (colinfo-unique (aref newcols (cdr payload))) nil)
-                 (setf (asql-table-columns tbl) newcols)))
+                 (setf (asql-table-columns tbl) newcols))
+               (%unique-deferrable-unregister db tbl (list (cdr payload)))
+               (%unique-deferrable-unregister-by-name db tbl cname))
               (t
                (let* ((us (asql-table-uniques tbl))
                       (target (or (find payload us :test #'eq)
                                   (find payload us :test #'equal))))
                  (when target
                    (%unique-nnd-unregister db tbl target)
-                   (setf (asql-table-uniques tbl) (remove target us :test #'eq :count 1)))))))
+                   (let* ((cnames (table-col-names tbl))
+                          (idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) target)))
+                     (when (and idxs (every #'integerp idxs))
+                       (%unique-deferrable-unregister db tbl idxs)))
+                   (setf (asql-table-uniques tbl) (remove target us :test #'eq :count 1)))
+                 (%unique-deferrable-unregister-by-name db tbl cname)))))
            (:check
             (let* ((cks (asql-table-checks tbl))
                    (target (or (find payload cks :test #'eq)
@@ -10882,6 +11145,7 @@ snapshot and constraint-name registry are restored before re-signaling."
      (let ((snap (%take-stmt-rollback-snapshot db))
            (con-snap (%snapshot-table-constraints db))
            (nnd-snap (%snapshot-unique-nnd db))
+           (udef-snap (%snapshot-unique-deferrable db))
            (storage-snap (%snapshot-col-storage db))
            (acl-snap (%pg-w54-snapshot-acls db))
            (rule-snap (%pg-w54-snapshot-rules db))
@@ -10902,6 +11166,7 @@ snapshot and constraint-name registry are restored before re-signaling."
            (%restore-stmt-rollback-snapshot db snap)
            (%restore-table-constraints db con-snap)
            (%restore-unique-nnd db nnd-snap)
+           (%restore-unique-deferrable db udef-snap)
            (%restore-col-storage db storage-snap)
            (%pg-w54-restore-acls db acl-snap)
            (%pg-w54-restore-rules db rule-snap)
@@ -11047,6 +11312,7 @@ referenced by a constraint, generated column, index, trigger, or view."
       (setf (asql-table-rows tbl) (nreverse newrows))
       (clear-table-row-caches tbl))
     (%col-storage-drop-column db tbl cname)
+    (%unique-deferrable-on-drop-column db tbl pos)
     (%pg-w55-comment-drop-column db tbl cname)
     (when (and (postgres-dialect-p) (fboundp 'pg-identity-drop-column))
       (funcall 'pg-identity-drop-column db (%table-constraint-key db tbl) cname))

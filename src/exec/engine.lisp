@@ -6915,12 +6915,14 @@ COMMIT error is preserved."
   (setf (asql-db-tx-active db) nil
         (asql-db-tx-snapshot db) nil
         (asql-db-savepoints db) nil
-        ;; deferred FK state belongs to the transaction that just ended
+        ;; deferred FK & UNIQUE state belongs to the transaction that just ended
         (asql-db-deferred-fk-pending db) nil
         (asql-db-defer-fk-all db) nil
         (asql-db-ssi-tx db) nil
         (asql-db-tx-isolation db) nil
         (asql-db-query-only db) (asql-db-tx-prev-query-only db))
+  (when (fboundp 'unique-deferred-clear)
+    (funcall 'unique-deferred-clear db))
   (setting-set db "transaction_isolation"
                (or (setting-get db "default_transaction_isolation")
                    "read committed"))
