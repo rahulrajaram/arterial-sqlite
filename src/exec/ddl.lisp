@@ -1745,6 +1745,182 @@ SQLSTATE 23514 if no partition matches."
                               (asql-partition-def-parent pdef))))))
 
 ;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL Transactional Partition DDL Execution Helpers (Wave 38 S182)
+;;;; ---------------------------------------------------------------------------
+
+(defun %pg-assert-partitioned-parent (db parent)
+  "Verify PARENT exists (42P01) and is a partitioned table (42809).
+Also validates schema prefix (3F000 unknown, 42501 pg_catalog).
+Returns (VALUES parent-tbl parent-temp-p parent-local-lc pdef)."
+  (multiple-value-bind (pskind plocal raw-pschema) (%pg-parse-type-name parent)
+    (when (eq pskind :unknown)
+      (error 'sql-runtime-error :code "3F000"
+             :message (format nil "schema \"~A\" does not exist" raw-pschema)))
+    (when (eq pskind :pg-catalog)
+      (error 'sql-runtime-error :code "42501"
+             :message (format nil "permission denied for schema \"pg_catalog\" (~A)" plocal))))
+  (with-type-catalog-lock
+    (multiple-value-bind (ptbl parent-temp-p pl-lc) (%pg-lookup-part-table db parent)
+      (unless ptbl
+        (error 'sql-runtime-error :code "42P01"
+               :message (format nil "relation \"~A\" does not exist" pl-lc)))
+      (let ((pdef (%pg-find-partition-def-locked db parent)))
+        (unless pdef
+          (error 'sql-runtime-error :code "42809"
+                 :message (format nil "\"~A\" is not partitioned" pl-lc)))
+        (values ptbl (not (null parent-temp-p)) pl-lc pdef)))))
+
+(defun %pg-validate-part-child-schema (child &optional temp-p)
+  "Validate CHILD schema prefix (3F000 unknown, 42501 pg_catalog, 42601 temp in public).
+Returns (VALUES schema-kind local-lc)."
+  (multiple-value-bind (cskind clocal raw-cschema) (%pg-parse-type-name child)
+    (when (eq cskind :unknown)
+      (error 'sql-runtime-error :code "3F000"
+             :message (format nil "schema \"~A\" does not exist" raw-cschema)))
+    (when (eq cskind :pg-catalog)
+      (error 'sql-runtime-error :code "42501"
+             :message (format nil "permission denied for schema \"pg_catalog\" (~A)" clocal)))
+    (when (and temp-p (eq cskind :main))
+      (error 'sql-runtime-error :code "42601"
+             :message "cannot create temporary partition in non-temporary schema"))
+    (values cskind clocal)))
+
+(defun exec-pg-create-partitioned-table (db stmt strategy key-cols)
+  "Atomically execute CREATE TABLE STMT and register it as declaratively
+partitioned in DB's S151 catalog with STRATEGY (:RANGE, :LIST, :HASH) and
+KEY-COLS. If partition registration fails, any newly created table is removed
+so no orphan unpartitioned table remains. Respects IF NOT EXISTS."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "declarative partitioning is only supported in PostgreSQL dialect"))
+  (unless (member strategy '(:range :list :hash) :test #'eq)
+    (error 'sql-runtime-error :code "42601"
+           :message (format nil "unrecognized partitioning strategy ~S" strategy)))
+  (unless (and (listp key-cols) (> (length key-cols) 0)
+               (every (lambda (c) (and (stringp c) (> (length (pg-trim-ws c)) 0)))
+                      key-cols))
+    (error 'sql-runtime-error :code "42601"
+           :message "partition key must contain at least one column name"))
+  (when (and (eq strategy :list) (/= (length key-cols) 1))
+    (error 'sql-runtime-error :code "42601"
+           :message "cannot use \"list\" partition strategy with more than one column"))
+  (let* ((raw-name (stmt-create-table-name stmt))
+         (temp (not (null (stmt-create-table-temp stmt))))
+         (if-not-exists (stmt-create-table-if-not-exists stmt)))
+    (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name raw-name)
+      (when (eq skind :pg-catalog)
+        (error 'sql-runtime-error :code "42501"
+               :message (format nil "permission denied for schema \"pg_catalog\" (~A)" local-lc)))
+      (when (eq skind :unknown)
+        (error 'sql-runtime-error :code "3F000"
+               :message (format nil "schema \"~A\" does not exist" raw-schema)))
+      (when (and temp (eq skind :main))
+        (error 'sql-runtime-error :code "42601"
+               :message "cannot create temporary partitioned table in non-temporary schema"))
+      (let* ((is-temp (or temp (eq skind :temp)))
+             (cat-ht (if is-temp (asql-db-temp-tables db) (asql-db-tables db)))
+             (cat-key (if is-temp local-lc (db-catalog-key db local-lc)))
+             (existed-p (not (null (and cat-ht (gethash cat-key cat-ht)))))
+             (lookup-name (if is-temp
+                              (concatenate 'string "pg_temp." local-lc)
+                              (concatenate 'string "public." local-lc))))
+        (when (and existed-p if-not-exists)
+          (return-from exec-pg-create-partitioned-table
+            (values (make-exec-result :command-p t :tag "CREATE TABLE")
+                    (find-partition-def db lookup-name))))
+        (let ((res (exec-create-table db stmt))
+              (ok nil))
+          (unwind-protect
+               (let ((pdef (register-partitioned-table db lookup-name strategy key-cols
+                                                       :temp is-temp)))
+                 (setq ok t)
+                 (values res pdef))
+            (when (and (not ok) (not existed-p))
+              (let ((ht (if is-temp (asql-db-temp-tables db) (asql-db-tables db))))
+                (when ht (remhash cat-key ht))))))))))
+
+(defun exec-pg-create-partition-of (db name parent bound &key temp if-not-exists)
+  "Atomically execute CREATE TABLE NAME PARTITION OF PARENT FOR VALUES BOUND.
+Clones PARENT's column definitions into a new table and attaches it via S151's
+EXEC-ATTACH-PARTITION. If attachment fails (e.g. overlap, bad bound, cycle),
+the newly created child table is removed. Signals 42P01 (missing parent),
+42809 (parent not partitioned), 42P07 (child exists), 42P17 (bound/persistence)."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE TABLE ... PARTITION OF is only supported in PostgreSQL dialect"))
+  (unless (asql-partition-bound-p bound)
+    (error 'sql-runtime-error :code "42P17"
+           :message "partition bound must be an ASQL-PARTITION-BOUND struct"))
+  (multiple-value-bind (ptbl parent-temp-p pl-lc)
+      (%pg-assert-partitioned-parent db parent)
+    (multiple-value-bind (cskind clocal)
+        (%pg-validate-part-child-schema name temp)
+      (when (= (length clocal) 0)
+        (error 'sql-runtime-error :code "42601"
+               :message "partition table name must be non-empty"))
+      (let* ((child-temp-p (or (eq cskind :temp) (not (null temp))))
+             (cat-ht (if child-temp-p (asql-db-temp-tables db) (asql-db-tables db)))
+             (cat-key (if child-temp-p clocal (db-catalog-key db clocal)))
+             (lookup-child (if child-temp-p
+                               (concatenate 'string "pg_temp." clocal)
+                               (concatenate 'string "public." clocal))))
+        (unless (eq (not (null parent-temp-p)) child-temp-p)
+          (error 'sql-runtime-error :code "42P17"
+                 :message (if child-temp-p
+                              (format nil "cannot create temporary partition \"~A\" of permanent table \"~A\""
+                                      clocal pl-lc)
+                              (format nil "cannot create permanent partition \"~A\" of temporary table \"~A\""
+                                      clocal pl-lc))))
+        (when (and cat-ht (gethash cat-key cat-ht))
+          (if if-not-exists
+              (return-from exec-pg-create-partition-of
+                (make-exec-result :command-p t :tag "CREATE TABLE"))
+              (error 'sql-runtime-error :code "42P07"
+                     :message (format nil "relation \"~A\" already exists" clocal))))
+        (let* ((pcols (asql-table-columns ptbl))
+               (ccols (make-array (length pcols))))
+          (dotimes (i (length pcols))
+            (setf (aref ccols i) (copy-colinfo (aref pcols i))))
+          (let ((ctbl (make-asql-table :name clocal :columns ccols :rows nil))
+                (ok nil))
+            (setf (gethash cat-key cat-ht) ctbl)
+            (unwind-protect
+                 (progn
+                   (exec-attach-partition db parent lookup-child bound)
+                   (unless child-temp-p
+                     (db-mark-schema-dirty db))
+                   (setq ok t)
+                   (make-exec-result :command-p t :tag "CREATE TABLE"))
+              (unless ok
+                (remhash cat-key cat-ht)))))))))
+
+(defun exec-pg-attach-partition (db parent child bound)
+  "Wave 39-ready wrapper over S151 EXEC-ATTACH-PARTITION with exact PostgreSQL
+SQLSTATEs: 42P01 when PARENT or CHILD does not exist, 42809 when PARENT is not
+a partitioned table, 42804 on column mismatch, 42P17 on cycles/overlaps/invalid
+bounds/cross-persistence, and 23514 on existing row violations."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "ATTACH PARTITION is only supported in PostgreSQL dialect"))
+  (unless (asql-partition-bound-p bound)
+    (error 'sql-runtime-error :code "42P17"
+           :message "partition bound must be an ASQL-PARTITION-BOUND struct"))
+  (%pg-assert-partitioned-parent db parent)
+  (%pg-validate-part-child-schema child)
+  (exec-attach-partition db parent child bound))
+
+(defun exec-pg-detach-partition (db parent child)
+  "Wave 39-ready wrapper over S151 EXEC-DETACH-PARTITION with exact PostgreSQL
+SQLSTATEs: 42P01 when PARENT does not exist, 42809 when PARENT is not a
+partitioned table, and 42P17 when CHILD is not a partition of PARENT."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DETACH PARTITION is only supported in PostgreSQL dialect"))
+  (%pg-assert-partitioned-parent db parent)
+  (%pg-validate-part-child-schema child)
+  (exec-detach-partition db parent child))
+
+;;;; ---------------------------------------------------------------------------
 ;;;; PostgreSQL User-Defined Function Catalog (Wave 37 S169)
 ;;;; ---------------------------------------------------------------------------
 
