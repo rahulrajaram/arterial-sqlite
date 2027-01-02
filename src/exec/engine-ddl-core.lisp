@@ -1724,7 +1724,7 @@ invalidate automatically.")
                  (not (%db-has-triggers-p db))
                  (not (and (fboundp '%pg-identity-table-has-p)
                            (funcall '%pg-identity-table-has-p db
-                                    (%pg-identity-table-key db tbl name)))))
+                                    (%pg-identity-table-key db tbl)))))
         (let ((plan (gethash stmt *prepared-insert-cache*)))
           (when plan
             (let ((ih (asql-db-indexes db)))
