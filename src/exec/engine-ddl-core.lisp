@@ -722,6 +722,38 @@ remaining permanent tables (used by DROP TABLE ... CASCADE)."
                        (db-mark-table-dirty db tname)))))
                all-tables))))
 
+(defvar *in-pg-drop-table* nil
+  "Re-entrancy guard when EXEC-DROP-TABLE delegates to EXEC-PG-DROP-TABLE.")
+
+(defun %holding-type-catalog-lock-p ()
+  "Return T if the current thread already holds *DB-TYPE-CATALOG-LOCK*."
+  #+sbcl (and (boundp '*db-type-catalog-lock*)
+              (eq (sb-thread:mutex-owner *db-type-catalog-lock*)
+                  sb-thread:*current-thread*))
+  #-sbcl nil)
+
+(defun %pg-drop-table-has-partition-entries-p (db raw-names)
+  "Return T when in PG dialect and any table in RAW-NAMES is either a
+partitioned parent or a child partition in S151's catalog."
+  (when (and (postgres-dialect-p)
+             (or (and (boundp '*db-partitions*)
+                      (> (hash-table-count *db-partitions*) 0))
+                 (and (boundp '*db-temp-partitions*)
+                      (> (hash-table-count *db-temp-partitions*) 0))))
+    (with-type-catalog-lock
+      (let ((perm-cat (gethash db *db-partitions*))
+            (temp-cat (gethash db *db-temp-partitions*)))
+        (when (or (and perm-cat (> (hash-table-count perm-cat) 0))
+                  (and temp-cat (> (hash-table-count temp-cat) 0)))
+          (dolist (name raw-names nil)
+            (multiple-value-bind (tbl tbl-temp-p tbl-lc)
+                (%pg-lookup-part-table db name)
+              (when (and tbl tbl-lc)
+                (let ((cat (if tbl-temp-p temp-cat perm-cat)))
+                  (when (or (and cat (gethash tbl-lc cat))
+                            (%pg-find-child-owner-locked db tbl-lc (not (null tbl-temp-p))))
+                    (return t)))))))))))
+
 (defun exec-drop-table (db stmt)
   (let* ((raw-names (cons (stmt-drop-table-name stmt)
                           (asql.sql::stmt-drop-table-extra-names stmt)))
@@ -730,6 +762,12 @@ remaining permanent tables (used by DROP TABLE ... CASCADE)."
          (seen (make-hash-table :test 'equal))
          (targets nil)
          (has-perm nil))
+    (when (and (postgres-dialect-p)
+               (not *in-pg-drop-table*)
+               (not (%holding-type-catalog-lock-p))
+               (%pg-drop-table-has-partition-entries-p db raw-names))
+      (let ((*in-pg-drop-table* t))
+        (return-from exec-drop-table (exec-pg-drop-table db stmt))))
     ;; Phase 1: resolve and validate every target atomically before mutating.
     (dolist (name raw-names)
       (let* ((key (db-catalog-key db name))
@@ -3534,6 +3572,32 @@ in Wave 40 so this recognizer can be removed.)"
                                (string= (asql.sql::func-expr-name e3) "__asql_gs_step")))))
                  (asql.sql::stmt-setop-p q2)
                  (eq (asql.sql::stmt-setop-op q2) :union-all)
+                 (let ((anchor (asql.sql::stmt-setop-left q2))
+                       (step-arm (asql.sql::stmt-setop-right q2)))
+                   (and (asql.sql::stmt-select-p anchor)
+                        (asql.sql::stmt-select-p step-arm)
+                        (let ((afrom (asql.sql::stmt-select-from anchor))
+                              (awhere (asql.sql::stmt-select-where anchor))
+                              (sfrom (asql.sql::stmt-select-from step-arm))
+                              (swhere (asql.sql::stmt-select-where step-arm)))
+                          (and (asql.sql::table-ref-p afrom)
+                               (string= (asql.sql::table-ref-name afrom) "__asql_gs_p")
+                               (asql.sql::binary-expr-p awhere)
+                               (eq (asql.sql::binary-expr-op awhere) :eq)
+                               (asql.sql::func-expr-p (asql.sql::binary-expr-left awhere))
+                               (string= (asql.sql::func-expr-name (asql.sql::binary-expr-left awhere))
+                                        "__asql_gs_in_range")
+                               (asql.sql::lit-expr-p (asql.sql::binary-expr-right awhere))
+                               (eql (asql.sql::lit-expr-value (asql.sql::binary-expr-right awhere)) 1)
+                               (asql.sql::table-ref-p sfrom)
+                               (string= (asql.sql::table-ref-name sfrom) "__asql_gs_r")
+                               (asql.sql::binary-expr-p swhere)
+                               (eq (asql.sql::binary-expr-op swhere) :eq)
+                               (asql.sql::func-expr-p (asql.sql::binary-expr-left swhere))
+                               (string= (asql.sql::func-expr-name (asql.sql::binary-expr-left swhere))
+                                        "__asql_gs_can_step")
+                               (asql.sql::lit-expr-p (asql.sql::binary-expr-right swhere))
+                               (eql (asql.sql::lit-expr-value (asql.sql::binary-expr-right swhere)) 1)))))
                  (asql.sql::table-ref-p mfrom)
                  (string= (asql.sql::table-ref-name mfrom) "__asql_gs_r")
                  t)))))))
@@ -4651,19 +4715,68 @@ bare type strings, (name . type) conses, or (name type ...) lists."
 (defun exec-create-table (db stmt)
   (let ((pby (asql.sql::stmt-create-table-partition-by stmt))
         (pof (asql.sql::stmt-create-table-partition-of stmt)))
-    (when (and pby pof)
-      (error 'sql-runtime-error :code "42601"
-             :message "cannot specify both PARTITION BY and PARTITION OF"))
     (when pof
       (let* ((name (stmt-create-table-name stmt))
              (temp (stmt-create-table-temp stmt))
+             (if-not-exists (stmt-create-table-if-not-exists stmt))
              (bound (%ast-partition-bound->asql-bound
                      (asql.sql::stmt-create-table-partition-bound stmt)
                      name pof temp)))
-        (return-from exec-create-table
-          (exec-pg-create-partition-of db name pof bound
-                                       :temp temp
-                                       :if-not-exists (stmt-create-table-if-not-exists stmt)))))
+        (unless pby
+          (return-from exec-create-table
+            (exec-pg-create-partition-of db name pof bound
+                                         :temp temp
+                                         :if-not-exists if-not-exists)))
+        ;; Sub-partitioned table: CREATE TABLE p PARTITION OF parent FOR VALUES ... PARTITION BY ...
+        (unless (postgres-dialect-p)
+          (error 'sql-unsupported-error
+                 :message "CREATE TABLE ... PARTITION OF is only supported in PostgreSQL dialect"))
+        (multiple-value-bind (cskind clocal)
+            (%pg-parse-type-name name)
+          (let* ((child-temp-p (or (eq cskind :temp) (not (null temp))))
+                 (lookup-name (if (and cskind clocal
+                                       (member cskind '(:temp :main :unqualified) :test #'eq))
+                                  (concatenate 'string
+                                               (if child-temp-p "pg_temp." "public.")
+                                               clocal)
+                                  name)))
+            (with-pg-partition-create-lock
+              (let ((pre-exists-p
+                      (when (and cskind clocal
+                                 (member cskind '(:temp :main :unqualified) :test #'eq))
+                        (let ((cat-ht (if child-temp-p (asql-db-temp-tables db) (asql-db-tables db)))
+                              (cat-key (if child-temp-p clocal (db-catalog-key db clocal))))
+                          (with-type-catalog-lock
+                            (and cat-ht (not (null (gethash cat-key cat-ht)))))))))
+                (let ((res (exec-pg-create-partition-of db name pof bound
+                                                        :temp temp
+                                                        :if-not-exists if-not-exists)))
+                  (when (and pre-exists-p if-not-exists)
+                    (return-from exec-create-table res))
+                  (let ((ok nil)
+                        (orig-err nil))
+                    (unwind-protect
+                         (handler-case
+                             (progn
+                               (register-partitioned-table db lookup-name
+                                                           (getf pby :strategy)
+                                                           (getf pby :keys)
+                                                           :temp child-temp-p)
+                               (setq ok t)
+                               (return-from exec-create-table res))
+                           (error (e)
+                             (setq orig-err e)
+                             (error e)))
+                      (unless ok
+                        (if orig-err
+                            (handler-case
+                                (exec-pg-drop-table
+                                 db
+                                 (make-stmt-drop-table :name lookup-name :if-exists t))
+                              (error () nil))
+                            (exec-pg-drop-table
+                             db
+                             (make-stmt-drop-table :name lookup-name :if-exists t)))))))))))))
     (when pby
       (let ((plain (asql.sql::copy-stmt-create-table stmt)))
         (setf (asql.sql::stmt-create-table-partition-by plain) nil)
