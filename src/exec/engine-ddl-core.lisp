@@ -2266,8 +2266,23 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
   "T when STMT is a multi-action ALTER TABLE node: (cons :alter-multi actions)."
   (and (consp stmt) (eq (car stmt) :alter-multi)))
 
+(defun %alter-drop-constraint-stmt-p (stmt)
+  "T when STMT is (:alter-drop-constraint tname cname if-exists cascade)."
+  (and (consp stmt) (eq (car stmt) :alter-drop-constraint)))
+
+(defun %alter-col-set-not-null-stmt-p (stmt)
+  "T when STMT is (:alter-col-set-not-null tname col)."
+  (and (consp stmt) (eq (car stmt) :alter-col-set-not-null)))
+
+(defun %alter-col-drop-not-null-stmt-p (stmt)
+  "T when STMT is (:alter-col-drop-not-null tname col)."
+  (and (consp stmt) (eq (car stmt) :alter-col-drop-not-null)))
+
 (defun stmt-schema-mutating-p (stmt)
   (or (%alter-multi-stmt-p stmt)
+      (%alter-drop-constraint-stmt-p stmt)
+      (%alter-col-set-not-null-stmt-p stmt)
+      (%alter-col-drop-not-null-stmt-p stmt)
       (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
@@ -2289,6 +2304,9 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
 
 (defun tx-replayable-p (stmt)
   (or (%alter-multi-stmt-p stmt)
+      (%alter-drop-constraint-stmt-p stmt)
+      (%alter-col-set-not-null-stmt-p stmt)
+      (%alter-col-drop-not-null-stmt-p stmt)
       (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)
       (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
       (stmt-drop-table-p stmt)
@@ -2333,6 +2351,10 @@ during tx-replay-into-shared regardless of later shadowing)."
     ((%alter-multi-stmt-p stmt)
      (let ((actions (cdr stmt)))
        (and actions (every (lambda (act) (stmt-touches-temp-p db act)) actions))))
+    ((or (%alter-drop-constraint-stmt-p stmt)
+         (%alter-col-set-not-null-stmt-p stmt)
+         (%alter-col-drop-not-null-stmt-p stmt))
+     (%stmt-target-temp-p db (second stmt)))
     ((stmt-declares-temp-p stmt) t)
     ((stmt-insert-p stmt) (%stmt-target-temp-p db (stmt-insert-table stmt)))
     ((stmt-update-p stmt) (%stmt-target-temp-p db (stmt-update-table stmt)))
@@ -2902,6 +2924,23 @@ containing only resolved permanent target names when mixed."
                      ((stmt-drop-trigger-p stmt) (exec-drop-trigger db stmt))
                      ((%alter-multi-stmt-p stmt)
                       (exec-alter-table-actions db (cdr stmt) pv))
+                     ((%alter-drop-constraint-stmt-p stmt)
+                      (destructuring-bind (tname cname &optional if-exists cascade) (cdr stmt)
+                        (unwind-protect
+                             (exec-alter-drop-constraint db tname cname
+                                                         :if-exists if-exists
+                                                         :cascade cascade)
+                          (%invalidate-index-flags-cache))))
+                     ((%alter-col-set-not-null-stmt-p stmt)
+                      (destructuring-bind (tname col) (cdr stmt)
+                        (unwind-protect
+                             (exec-alter-column-set-not-null db tname col)
+                          (%invalidate-index-flags-cache))))
+                     ((%alter-col-drop-not-null-stmt-p stmt)
+                      (destructuring-bind (tname col) (cdr stmt)
+                        (unwind-protect
+                             (exec-alter-column-drop-not-null db tname col)
+                          (%invalidate-index-flags-cache))))
                      ((stmt-alter-add-p stmt)
                       (unwind-protect (exec-alter-add-column db stmt) (%invalidate-index-flags-cache)))
                      ((asql.sql::stmt-alter-add-constraint-p stmt)
