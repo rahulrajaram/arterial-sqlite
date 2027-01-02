@@ -1035,19 +1035,19 @@ so ORDER BY on the sequence column uses exact PG breadth/depth ordering.")
 
 (defun %cte-sc-resolve-cols (base-cols col-names clause-label)
   "Resolve COL-NAMES against BASE-COLS (case-insensitive).
-Signals 42703 for unknown columns and 42701 for duplicate column names."
+Signals 42601 for unknown columns and 42701 for duplicate column names."
   (let ((seen nil)
         (idxs nil))
     (dolist (nm col-names (nreverse idxs))
       (let ((idx (%cte-sc-find-col base-cols nm)))
         (unless idx
-          (error 'sql-runtime-error :code "42703"
-                 :message (format nil "column \"~A\" specified in ~A clause does not exist"
-                                  nm clause-label)))
+          (error 'sql-runtime-error :code "42601"
+                 :message (format nil "~A column \"~A\" not in WITH query column list"
+                                  (string-downcase clause-label) nm)))
         (when (member nm seen :test #'string-equal)
           (error 'sql-runtime-error :code "42701"
-                 :message (format nil "~A column name \"~A\" appears more than once"
-                                  clause-label nm)))
+                 :message (format nil "~A column \"~A\" specified more than once"
+                                  (string-downcase clause-label) nm)))
         (push nm seen)
         (push idx idxs)))))
 
@@ -1158,8 +1158,8 @@ plist describing indices, column names, and evaluated mark defaults, or NIL."
         (setq s-idxs (%cte-sc-resolve-cols base-cols (getf sc :cols) "SEARCH"))
         (setq s-seq-col (getf sc :seq-col))
         (when (%cte-sc-find-col base-cols s-seq-col)
-          (error 'sql-runtime-error :code "42701"
-                 :message (format nil "search sequence column name \"~A\" already used"
+          (error 'sql-runtime-error :code "42601"
+                 :message (format nil "search sequence column name \"~A\" already used in WITH query column list"
                                   s-seq-col)))
         (push s-seq-col extra-cols))
       (when cc
@@ -1167,21 +1167,21 @@ plist describing indices, column names, and evaluated mark defaults, or NIL."
         (setq c-mark-col (getf cc :mark-col))
         (setq c-path-col (getf cc :path-col))
         (when (%cte-sc-find-col base-cols c-mark-col)
-          (error 'sql-runtime-error :code "42701"
-                 :message (format nil "cycle mark column name \"~A\" already used"
+          (error 'sql-runtime-error :code "42601"
+                 :message (format nil "cycle mark column name \"~A\" already used in WITH query column list"
                                   c-mark-col)))
         (when (%cte-sc-find-col base-cols c-path-col)
-          (error 'sql-runtime-error :code "42701"
-                 :message (format nil "cycle path column name \"~A\" already used"
+          (error 'sql-runtime-error :code "42601"
+                 :message (format nil "cycle path column name \"~A\" already used in WITH query column list"
                                   c-path-col)))
         (when (string-equal c-mark-col c-path-col)
-          (error 'sql-runtime-error :code "42701"
+          (error 'sql-runtime-error :code "42601"
                  :message "cycle mark column name and cycle path column name are the same"))
         (when (and s-seq-col (string-equal s-seq-col c-mark-col))
-          (error 'sql-runtime-error :code "42701"
+          (error 'sql-runtime-error :code "42601"
                  :message "search sequence column name and cycle mark column name are the same"))
         (when (and s-seq-col (string-equal s-seq-col c-path-col))
-          (error 'sql-runtime-error :code "42701"
+          (error 'sql-runtime-error :code "42601"
                  :message "search sequence column name and cycle path column name are the same"))
         (let ((te (getf cc :true-val))
               (fe (getf cc :false-val)))
@@ -1327,10 +1327,19 @@ Returns (values COLUMN-NAMES ROWS)."
                     (not (stmt-select-p (stmt-setop-left body))))
            (error 'sql-unsupported-error :code "0A000"
                   :message "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT"))
-         (when (and (or (cte-def-search-clause def) (cte-def-cycle-clause def))
-                    (not (stmt-select-p last-arm)))
-           (error 'sql-runtime-error :code "42601"
-                  :message "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT"))
+         (when (or (cte-def-search-clause def) (cte-def-cycle-clause def))
+           (cond
+             ((and (stmt-with-p last-arm) (stmt-select-p (stmt-with-query last-arm)))
+              (when (some (lambda (inner-cte)
+                            (member name (%cte-stmt-refs (cte-def-query inner-cte) (list name))
+                                    :test #'string-equal))
+                          (stmt-with-ctes last-arm))
+                (error 'sql-unsupported-error :code "0A000"
+                       :message (format nil "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"~A\" must be at the top level of its right-hand SELECT"
+                                        name))))
+             ((not (stmt-select-p last-arm))
+              (error 'sql-runtime-error :code "42601"
+                     :message "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT"))))
          (%validate-recursive-cte-term body last-arm name)
          ;; PG 0A000: recursive UNION DISTINCT on varbit/bit (unhashable in PG recursive union).
          (when (member :union ops)

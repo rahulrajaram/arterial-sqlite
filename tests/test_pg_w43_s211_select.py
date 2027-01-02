@@ -417,16 +417,16 @@ class TestPgW43S211Select(unittest.TestCase):
 
     def test_validation_errors(self) -> None:
         expected = {
-            "err_search_bad_col": "42703",
+            "err_search_bad_col": "42601",
             "err_search_dup_col": "42701",
-            "err_search_seq_exists": "42701",
-            "err_cycle_bad_col": "42703",
+            "err_search_seq_exists": "42601",
+            "err_cycle_bad_col": "42601",
             "err_cycle_dup_col": "42701",
-            "err_cycle_mark_exists": "42701",
-            "err_cycle_path_exists": "42701",
-            "err_cycle_mark_eq_path": "42701",
-            "err_seq_eq_mark": "42701",
-            "err_seq_eq_path": "42701",
+            "err_cycle_mark_exists": "42601",
+            "err_cycle_path_exists": "42601",
+            "err_cycle_mark_eq_path": "42601",
+            "err_seq_eq_mark": "42601",
+            "err_seq_eq_path": "42601",
             "err_cycle_type_mismatch": "42804",
             "err_search_rhs_setop": "42601",
         }
