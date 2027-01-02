@@ -177,6 +177,54 @@ class TestPgCreateTableFkValidationS165(unittest.TestCase):
         ]
         self._assert_pair_matches("s165_self_ref", stmts)
 
+    def test_temp_perm_restriction_and_quoted_system_col_name_match_pg17(self) -> None:
+        stmts = [
+            # P1: TEMP table cannot reference a permanent table (42P16)
+            "CREATE TABLE perm_p_s165 (id int PRIMARY KEY)",
+            "CREATE TEMP TABLE temp_c_s165 (x int REFERENCES perm_p_s165(id))",
+            "DROP TABLE temp_c_s165",  # must not exist (42P01)
+            # P2: quoted user column "CTID" is allowed as FK target (not rejected as 0A000)
+            'CREATE TABLE qcol_p_s165 (id int PRIMARY KEY, "CTID" int UNIQUE)',
+            'CREATE TABLE qcol_c_s165 (x int REFERENCES qcol_p_s165("CTID"))',
+            'CREATE TABLE qcol_self_s165 (id int PRIMARY KEY, "CTID" int UNIQUE, x int REFERENCES qcol_self_s165("CTID"))',
+            "DROP TABLE qcol_self_s165",
+            "DROP TABLE qcol_c_s165",
+            "DROP TABLE qcol_p_s165",
+            "DROP TABLE perm_p_s165",
+        ]
+        self._assert_pair_matches("s165_astra_fixes", stmts)
+
+        # P1: permanent child referencing TEMP-only table preserves S67's
+        # deferred-XX000 contract for valid defs, while still validating
+        # columns (42703) and PK/UNIQUE keys (42830) against the TEMP table.
+        assert self._pg_srv is not None
+        self._pg_srv.create_db("s165_perm_temp_val")
+        pg_c = self._pg_srv.connect("s165_perm_temp_val", timeout=10.0)
+        art_c = pg_oracle.PgWireClient(
+            pg_oracle.PG_DEFAULT_HOST,
+            self._art_port,
+            user=pg_oracle.PG_DEFAULT_USER,
+            database=pg_oracle.PG_DEFAULT_DB,
+            timeout=10.0,
+        )
+        try:
+            for sql, expected_art, expected_pg in (
+                ("CREATE TEMP TABLE temp_only_s165 (id int PRIMARY KEY)", None, None),
+                ("CREATE TABLE perm_badcol_s165 (x int REFERENCES temp_only_s165(no_col))", "42703", "42P16"),
+                ("DROP TABLE perm_badcol_s165", "42P01", "42P01"),
+                ("CREATE TEMP TABLE temp_nokey_s165 (a int)", None, None),
+                ("CREATE TABLE perm_badkey_s165 (x int REFERENCES temp_nokey_s165(a))", "42830", "42P16"),
+                ("DROP TABLE perm_badkey_s165", "42P01", "42P01"),
+            ):
+                pg_res = run_query_safe(pg_c, sql, timeout_s=5.0)
+                art_res = run_query_safe(art_c, sql, timeout_s=5.0)
+                self.assertEqual(pg_res["sqlstate"], expected_pg, sql)
+                self.assertEqual(art_res["sqlstate"], expected_art, sql)
+        finally:
+            pg_c.close()
+            art_c.close()
+            self._pg_srv.drop_db("s165_perm_temp_val")
+
 
 class TestSqliteCreateTableFkUnchangedS165(unittest.TestCase):
     def test_sqlite_allows_forward_and_unindexed_fk_ddl(self) -> None:

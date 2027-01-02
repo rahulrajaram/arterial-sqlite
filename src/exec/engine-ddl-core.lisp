@@ -4275,7 +4275,7 @@ referenced by a constraint, generated column, index, trigger, or view."
     (make-exec-result :command-p t :tag "ALTER TABLE")))
 
 (defun %pg-system-col-name-p (name)
-  "T when NAME is a PostgreSQL system column that cannot appear in a foreign key."
+  "T when NAME matches a PostgreSQL system column name."
   (and (stringp name)
        (member (string-downcase name)
                '("tableoid" "ctid" "xmin" "cmin" "xmax" "cmax")
@@ -4283,8 +4283,9 @@ referenced by a constraint, generated column, index, trigger, or view."
 
 (defun %pg-validate-create-table-fks (db new-tbl temp)
   "Validate FOREIGN KEY definitions at CREATE TABLE time in PostgreSQL dialect.
-Checks parent relation existence (42P01), system columns (0A000), child and
-parent column existence (42703), omitted parent column list requires PRIMARY KEY
+Checks parent relation existence (42P01), temp-to-permanent restriction (42P16),
+system columns when not shadowed by a real user column (0A000), child and parent
+column existence (42703), omitted parent column list requires PRIMARY KEY
 (42704), matching column counts (42830), and parent PRIMARY KEY / UNIQUE
 constraint coverage (42830).  Handles self-referencing FKs against NEW-TBL
 before catalog registration.  Preserves SQLite dialect behavior untouched."
@@ -4318,56 +4319,61 @@ before catalog registration.  Preserves SQLite dialect behavior untouched."
                                  (string= base tname))
                             (and (not is-temp-schema)
                                  (string= (db-catalog-key db ptname) tname))))
+               (temp-shadow (and (not temp)
+                                 (not dot)
+                                 (gethash base (db-temp-tables db))))
                (ptbl (cond
                        (is-self new-tbl)
                        (temp (find-table-for-query db ptname))
                        (t (find-table db ptname)))))
-          (if (null ptbl)
-              ;; Preserve existing S67 test contract: a permanent child referencing
-              ;; a TEMP-only table defers to INSERT-time XX000 rather than failing
-              ;; at CREATE TABLE time.
-              (unless (and (not temp)
-                           (not dot)
-                           (gethash base (db-temp-tables db)))
-                (error 'sql-runtime-error :code "42P01"
-                       :message (format nil "relation \"~A\" does not exist" ptname)))
-              (progn
-                (dolist (cc child-cols)
-                  (when (%pg-system-col-name-p cc)
+          ;; PG 17 forbids TEMP tables referencing permanent tables (42P16).
+          (when (and temp ptbl (not is-self) (not (table-temp-p db ptbl)))
+            (error 'sql-runtime-error :code "42P16"
+                   :message "constraints on temporary tables may reference only temporary tables"))
+          ;; Preserve existing S67 test contract: a permanent child referencing
+          ;; a TEMP-only table defers the 42P16 cross-persistence error to
+          ;; INSERT-time XX000, but still validate columns/keys against that
+          ;; TEMP table so invalid FK definitions are never silently bypassed.
+          (let ((vptbl (or ptbl temp-shadow)))
+            (when (null vptbl)
+              (error 'sql-runtime-error :code "42P01"
+                     :message (format nil "relation \"~A\" does not exist" ptname)))
+            (dolist (cc child-cols)
+              (unless (member cc child-cnames :test #'string=)
+                (if (%pg-system-col-name-p cc)
                     (error 'sql-runtime-error :code "0A000"
-                           :message "system columns cannot be used in foreign keys"))
-                  (unless (member cc child-cnames :test #'string=)
+                           :message "system columns cannot be used in foreign keys")
                     (error 'sql-runtime-error :code "42703"
                            :message (format nil "column \"~A\" referenced in foreign key constraint does not exist"
-                                            cc))))
-                (let* ((pcnames (table-col-names ptbl))
-                       (pcols-eff
-                         (if pcols-req
-                             (progn
-                               (dolist (pc pcols-req)
-                                 (when (%pg-system-col-name-p pc)
+                                            cc)))))
+            (let* ((pcnames (table-col-names vptbl))
+                   (pcols-eff
+                     (if pcols-req
+                         (progn
+                           (dolist (pc pcols-req)
+                             (unless (member pc pcnames :test #'string=)
+                               (if (%pg-system-col-name-p pc)
                                    (error 'sql-runtime-error :code "0A000"
-                                          :message "system columns cannot be used in foreign keys"))
-                                 (unless (member pc pcnames :test #'string=)
+                                          :message "system columns cannot be used in foreign keys")
                                    (error 'sql-runtime-error :code "42703"
                                           :message (format nil "column \"~A\" referenced in foreign key constraint does not exist"
-                                                           pc))))
-                               pcols-req)
-                             (let ((pk (%fk-parent-pk-cols ptbl)))
-                               (unless pk
-                                 (error 'sql-runtime-error :code "42704"
-                                        :message (format nil "there is no primary key for referenced table \"~A\""
-                                                         ptname)))
-                               pk))))
-                  (unless (= (length child-cols) (length pcols-eff))
-                    (error 'sql-runtime-error :code "42830"
-                           :message "number of referencing and referenced columns for foreign key disagree"))
-                  (let ((positions (mapcar (lambda (cn) (position cn pcnames :test #'string=))
-                                           pcols-eff)))
-                    (unless (fk-parent-key-ok-p (if (eq ptbl new-tbl) nil db) ptbl positions)
-                      (error 'sql-runtime-error :code "42830"
-                             :message (format nil "there is no unique constraint matching given keys for referenced table \"~A\""
-                                              ptname))))))))))))
+                                                           pc)))))
+                           pcols-req)
+                         (let ((pk (%fk-parent-pk-cols vptbl)))
+                           (unless pk
+                             (error 'sql-runtime-error :code "42704"
+                                    :message (format nil "there is no primary key for referenced table \"~A\""
+                                                     ptname)))
+                           pk))))
+              (unless (= (length child-cols) (length pcols-eff))
+                (error 'sql-runtime-error :code "42830"
+                       :message "number of referencing and referenced columns for foreign key disagree"))
+              (let ((positions (mapcar (lambda (cn) (position cn pcnames :test #'string=))
+                                       pcols-eff)))
+                (unless (fk-parent-key-ok-p (if (eq vptbl new-tbl) nil db) vptbl positions)
+                  (error 'sql-runtime-error :code "42830"
+                         :message (format nil "there is no unique constraint matching given keys for referenced table \"~A\""
+                                          ptname)))))))))))
 
 (defun exec-create-table (db stmt)
   (let* ((name (stmt-create-table-name stmt))
