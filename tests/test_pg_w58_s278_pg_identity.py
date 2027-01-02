@@ -1,28 +1,41 @@
 #!/usr/bin/env python3
-"""Wave 58 S278 tests: src/exec/pg-identity.lisp (GENERATED AS IDENTITY).
+"""Wave 58 S278 PostgreSQL-derived regression tests for src/exec/pg-identity.lisp.
 
 Exercises `*db-pg-identities*`, `pg-identity-def` accessors, and all exported
-lifecycle/runtime hooks against live PostgreSQL 17.12 semantics.
+lifecycle/runtime hooks against PostgreSQL 17.12-derived expectations.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ARTERIAL_BIN = os.environ.get("ARTERIAL_BIN", "/fast/tmp/arterial-c56/arterial")
 LOAD_LISP = os.path.join(REPO_ROOT, "load.lisp")
 
 
+def _find_arterial_bin() -> str:
+    env_bin = os.environ.get("ARTERIAL_BIN")
+    if env_bin:
+        return env_bin
+    found = shutil.which("arterial")
+    if found:
+        return found
+    raise RuntimeError(
+        "arterial binary not found: set ARTERIAL_BIN or add 'arterial' to PATH"
+    )
+
+
 def _run_test(body: str, dialect: str = "pg") -> str:
+    arterial_bin = _find_arterial_bin()
     env = dict(os.environ)
-    bin_dir = os.path.dirname(ARTERIAL_BIN)
+    bin_dir = os.path.dirname(arterial_bin)
     if bin_dir:
         env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
-    env["ARTERIAL_BIN"] = ARTERIAL_BIN
+    env["ARTERIAL_BIN"] = arterial_bin
     env["ASQL_DIALECT"] = dialect
     env.pop("ASQL_MODE", None)
     dialect_sym = ":postgres" if dialect == "pg" else ":sqlite"
@@ -60,7 +73,7 @@ def _run_test(body: str, dialect: str = "pg") -> str:
         tf_path = tf.name
     try:
         proc = subprocess.run(
-            [ARTERIAL_BIN, tf_path],
+            [arterial_bin, tf_path],
             cwd=REPO_ROOT,
             env=env,
             capture_output=True,
@@ -165,11 +178,29 @@ class TestPgW58S278PgIdentity(unittest.TestCase):
             (pg-identity-register-column db "ta" "i" :always)
             (pg-identity-register-column db "td" "i" :by-default)
 
-            ;; check-insert rules (verified against live PG 17.12)
+            ;; Duplicate registration rejected with 42701 before mutation.
+            (assert-err (lambda () (pg-identity-register-column db "ta" "I" :by-default))
+                        "42701" "duplicate identity column")
+            (assert-eq (pg-identity-def-mode (pg-identity-lookup db "ta" "i")) :always
+                       "duplicate registration did not mutate existing def")
+
+            ;; check-insert rules (PostgreSQL 17.12-derived)
             (assert-eq (pg-identity-check-insert db "ta" '("v") nil) t "always omit col")
             (assert-err (lambda () (pg-identity-check-insert db "ta" '("i" "v") nil))
                         "428C9" "always explicit no override"
                         "cannot insert a non-DEFAULT value into column \"i\"")
+            ;; Value-aware check-insert allows :default for GENERATED ALWAYS without OVERRIDING.
+            (assert-eq (pg-identity-check-insert db "ta" '("i") nil '(:default)) t
+                       "always single DEFAULT value-aware check")
+            (assert-eq (pg-identity-check-insert db "ta" '("i" "v") nil '(:default "ok")) t
+                       "always DEFAULT + explicit value-aware check")
+            (assert-err (lambda () (pg-identity-check-insert db "ta" '("i" "v") nil '(10 "no")))
+                        "428C9" "always non-DEFAULT value-aware check"
+                        "cannot insert a non-DEFAULT value into column \"i\"")
+            (assert-err (lambda () (pg-identity-check-insert db "ta" '("i" "v") nil '(nil "no")))
+                        "428C9" "always NULL value-aware check")
+            (assert-err (lambda () (pg-identity-check-insert db "ta" '("i" "v") nil '(:default)))
+                        "22023" "check-insert length mismatch")
             (assert-eq (pg-identity-check-insert db "ta" '("I" "v") :system) t "always override system")
             (assert-eq (pg-identity-check-insert db "ta" '("i" "v") :user) t "always override user")
             (assert-eq (pg-identity-check-insert db "td" '("i" "v") nil) t "by-default explicit")
@@ -180,22 +211,28 @@ class TestPgW58S278PgIdentity(unittest.TestCase):
             (assert-err (lambda () (pg-identity-check-insert db "ta" '("i") :bogus))
                         "22023" "bad overriding mode")
 
+            ;; Combined check-and-apply for INSERT INTO ta(i) VALUES (DEFAULT)
+            (assert-eq (pg-identity-check-insert db "ta" '("i") nil '(:default)) t
+                       "combined check INSERT INTO ta(i) VALUES (DEFAULT)")
+            (assert-eq (pg-identity-apply-defaults db "ta" '("i") '(:default) nil) '(1)
+                       "combined apply INSERT INTO ta(i) VALUES (DEFAULT)")
+
             ;; apply-defaults on ALWAYS
             (assert-eq (pg-identity-apply-defaults db "ta" '("i" "v") '(:default "a") nil)
-                       '(1 "a") "always DEFAULT -> 1")
+                       '(2 "a") "always DEFAULT -> 2")
             (assert-err (lambda () (pg-identity-apply-defaults db "ta" '("i" "v") '(10 "c") nil))
                         "428C9" "always explicit value error")
             (assert-err (lambda () (pg-identity-apply-defaults db "ta" '("i" "v") '(nil "n") nil))
                         "428C9" "always explicit NULL error")
             (assert-eq (pg-identity-apply-defaults db "ta" '("i" "v") '(10 "c") :system)
                        '(10 "c") "always OVERRIDING SYSTEM keeps 10")
-            ;; Counter was NOT burned by errors or :system insert -> next is 2.
+            ;; Counter was NOT burned by errors or :system insert -> next is 3.
             (assert-eq (pg-identity-apply-defaults db "ta" '("i" "v") '(20 "d") :user)
-                       '(2 "d") "always OVERRIDING USER ignores 20 -> 2")
+                       '(3 "d") "always OVERRIDING USER ignores 20 -> 3")
             (assert-eq (pg-identity-apply-defaults db "ta" '("i" "v") '(:default "e") :system)
-                       '(3 "e") "always OVERRIDING SYSTEM + DEFAULT -> 3")
+                       '(4 "e") "always OVERRIDING SYSTEM + DEFAULT -> 4")
             (assert-eq (pg-identity-apply-defaults db "ta" '("i" "v") '(:default "f") :user)
-                       '(4 "f") "always OVERRIDING USER + DEFAULT -> 4")
+                       '(5 "f") "always OVERRIDING USER + DEFAULT -> 5")
 
             ;; apply-defaults on BY DEFAULT
             (assert-eq (pg-identity-apply-defaults db "td" '("i" "v") '(:default "a") nil)
@@ -275,6 +312,16 @@ class TestPgW58S278PgIdentity(unittest.TestCase):
                              (pg-identity-next-value db "ts_dcyc" "i"))
                        '(0 -1 -2 0) "desc cycle wraps")
 
+            ;; Descending defaults with only (:increment -2)
+            (let ((dd (pg-identity-register-column db "ts_dflt_desc" "i" :always '(:increment -2))))
+              (assert-eq (pg-identity-def-start dd) -1 "desc default start -1")
+              (assert-eq (pg-identity-def-maxvalue dd) -1 "desc default max -1")
+              (assert-eq (pg-identity-def-minvalue dd) +pg-seq-int8-min+ "desc default min INT64_MIN")
+              (assert-eq (list (pg-identity-next-value db "ts_dflt_desc" "i")
+                               (pg-identity-next-value db "ts_dflt_desc" "i")
+                               (pg-identity-next-value db "ts_dflt_desc" "i"))
+                         '(-1 -3 -5) "desc default outputs -1,-3,-5"))
+
             ;; AS smallint bounds + plist/alist validation
             (let ((ds (pg-identity-register-column db "ts_sm" "i" :always '(:as "smallint"))))
               (assert-eq (pg-identity-def-maxvalue ds) +pg-seq-int2-max+ "smallint max"))
@@ -334,12 +381,31 @@ class TestPgW58S278PgIdentity(unittest.TestCase):
             (pg-identity-on-savepoint-rollback db "sp2")
             (assert-eq (pg-identity-lookup db "sp_t3" "id") nil "sp_t3 undone by 2nd sp2 rollback")
 
-            ;; Release sp1 keeps sp_t1, rollback TX still undoes sp_t1.
+            ;; Release sp1 pops both sp2 and sp1 from DB's savepoint stack.
             (pg-identity-on-release-savepoint db "sp1")
+            (assert-eq (pg-identity-tx-state-savepoints (gethash db *db-pg-identity-tx-state*))
+                       nil "release sp1 clears both sp2 and sp1")
             (assert-true (pg-identity-lookup db "sp_t1" "id") "sp_t1 kept after release")
-            (pg-identity-on-tx-commit db)
-            (assert-true (pg-identity-lookup db "sp_t1" "id") "sp_t1 survives commit")
+            ;; Rolling back TX after releasing sp1 still undoes sp_t1, keeps base counter.
+            (pg-identity-on-tx-rollback db)
+            (assert-eq (pg-identity-lookup db "sp_t1" "id") nil "sp_t1 undone by tx rollback after release")
             (assert-eq (pg-identity-next-value db "base" "id") 6 "base continues -> 6")
+
+            ;; Duplicate savepoint name shadowing: inner shadows outer until released.
+            (pg-identity-on-tx-begin db)
+            (pg-identity-on-savepoint db "dup")
+            (pg-identity-register-column db "dup_outer" "id" :always)
+            (pg-identity-on-savepoint db "dup")
+            (pg-identity-register-column db "dup_inner" "id" :always)
+            (pg-identity-on-savepoint-rollback db "dup")
+            (assert-eq (pg-identity-lookup db "dup_inner" "id") nil "inner dup rolled back")
+            (assert-true (pg-identity-lookup db "dup_outer" "id") "outer dup state kept on inner rollback")
+            (pg-identity-on-release-savepoint db "dup")
+            (assert-eq (length (pg-identity-tx-state-savepoints (gethash db *db-pg-identity-tx-state*)))
+                       1 "release dup pops only inner dup")
+            (pg-identity-on-savepoint-rollback db "dup")
+            (assert-eq (pg-identity-lookup db "dup_outer" "id") nil "outer dup rolled back after inner release")
+            (pg-identity-on-tx-commit db)
             """
         )
         self.assertIn("OK", out)
@@ -361,6 +427,35 @@ class TestPgW58S278PgIdentity(unittest.TestCase):
             (assert-eq (pg-identity-def-seq-name (pg-identity-lookup db "renamed" "id"))
                        "orig_id_seq" "seq-name preserved across rename")
             (assert-eq (pg-identity-next-value db "renamed" "id") 2 "counter preserved -> 2")
+
+            ;; Rename collision rejected with 42P07 before mutation.
+            (pg-identity-register-column db "target_exists" "id" :always '(:start 99))
+            (assert-err (lambda () (pg-identity-rename-table db "renamed" "target_exists"))
+                        "42P07" "rename onto existing identity table")
+            (assert-true (pg-identity-lookup db "renamed" "id") "renamed intact after 42P07")
+            (assert-eq (pg-identity-def-start (pg-identity-lookup db "target_exists" "id")) 99
+                       "target_exists intact after 42P07")
+
+            ;; Collision-aware sequence naming after rename + recreate in same schema.
+            (pg-identity-register-column db "recreate_me" "i" :always)
+            (assert-eq (pg-identity-def-seq-name (pg-identity-lookup db "recreate_me" "i"))
+                       "recreate_me_i_seq" "initial seq-name")
+            (pg-identity-rename-table db "recreate_me" "recreate_me_old")
+            (let ((r2 (pg-identity-register-column db "recreate_me" "i" :always))
+                  (r3-tmp (pg-identity-register-column db "temp.recreate_me" "i" :always)))
+              (assert-eq (pg-identity-def-seq-name r2) "recreate_me_i_seq1"
+                         "collision suffix seq1 in same schema")
+              (assert-eq (pg-identity-def-seq-name r3-tmp) "recreate_me_i_seq"
+                         "distinct schema does not collide"))
+            (pg-identity-rename-table db "recreate_me" "recreate_me_old2")
+            (let ((r4 (pg-identity-register-column db "recreate_me" "i" :always)))
+              (assert-eq (pg-identity-def-seq-name r4) "recreate_me_i_seq2"
+                         "collision suffix seq2 in same schema"))
+            (pg-identity-drop-table db "recreate_me_old")
+            (pg-identity-drop-table db "recreate_me_old2")
+            (pg-identity-drop-table db "recreate_me")
+            (pg-identity-drop-table db "temp.recreate_me")
+            (pg-identity-drop-table db "target_exists")
 
             ;; db2 completely unaffected.
             (assert-true (pg-identity-lookup db2 "orig" "id") "db2 still has orig")
@@ -398,6 +493,14 @@ class TestPgW58S278PgIdentity(unittest.TestCase):
             (assert-unsup (lambda () (pg-identity-next-value db "t" "i")) "next-value")
             (assert-unsup (lambda () (pg-identity-check-insert db "t" '("i") nil)) "check-insert")
             (assert-unsup (lambda () (pg-identity-apply-defaults db "t" '("i") '(:default) nil)) "apply-defaults")
+            ;; All 6 TX/savepoint hooks are no-ops outside PostgreSQL dialect.
+            (assert-eq (pg-identity-on-tx-begin db) nil "on-tx-begin noop")
+            (assert-eq (pg-identity-on-savepoint db "sp1") nil "on-savepoint noop")
+            (assert-eq (pg-identity-on-savepoint-rollback db "sp1") nil "on-savepoint-rollback noop")
+            (assert-eq (pg-identity-on-release-savepoint db "sp1") nil "on-release-savepoint noop")
+            (assert-eq (pg-identity-on-tx-rollback db) nil "on-tx-rollback noop")
+            (assert-eq (pg-identity-on-tx-commit db) nil "on-tx-commit noop")
+            (assert-eq (gethash db *db-pg-identity-tx-state*) nil "no tx state allocated in sqlite")
             """,
             dialect="sqlite",
         )

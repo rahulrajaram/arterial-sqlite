@@ -24,7 +24,7 @@
 ;;;;   - (pg-identity-drop-column db table-name col-name)
 ;;;;   - (pg-identity-lookup db table-name col-name)
 ;;;;   - (pg-identity-next-value db table-name col-name)
-;;;;   - (pg-identity-check-insert db table-name explicit-cols overriding-mode)
+;;;;   - (pg-identity-check-insert db table-name explicit-cols overriding-mode &optional values)
 ;;;;   - (pg-identity-apply-defaults db table-name col-names row overriding-mode)
 ;;;;   - (pg-identity-on-tx-begin db)
 ;;;;   - (pg-identity-on-tx-commit db)
@@ -114,6 +114,12 @@ never roll back on TX abort or ROLLBACK TO SAVEPOINT."
            :message "column name must be a non-empty string"))
   (string-downcase (pg-trim-ws raw-col)))
 
+(defun %pg-identity-schema-prefix (canon-tkey)
+  (let ((dot (position #\. canon-tkey :from-end t)))
+    (if dot
+        (subseq canon-tkey 0 dot)
+        "public")))
+
 (defun %pg-identity-base-table-name (canon-tkey)
   (let ((dot (position #\. canon-tkey :from-end t)))
     (if dot
@@ -126,6 +132,30 @@ never roll back on TX abort or ROLLBACK TO SAVEPOINT."
                "_"
                canon-col
                "_seq"))
+
+(defun %pg-identity-alloc-seq-name-locked (db canon-tkey canon-col)
+  "Return a collision-free backing sequence name in CANON-TKEY's schema.
+Uses `<table>_<col>_seq' when unused, else appends `1', `2', ... matching PG 17.12.
+Caller must hold WITH-TYPE-CATALOG-LOCK."
+  (let ((base (%pg-identity-default-seq-name canon-tkey canon-col))
+        (schema (%pg-identity-schema-prefix canon-tkey))
+        (cat-ht (gethash db *db-pg-identities*))
+        (used (make-hash-table :test 'equal)))
+    (when cat-ht
+      (maphash (lambda (other-tkey col-ht)
+                 (when (string= (%pg-identity-schema-prefix other-tkey) schema)
+                   (maphash (lambda (col def)
+                              (declare (ignore col))
+                              (let ((sn (pg-identity-def-seq-name def)))
+                                (when sn (setf (gethash sn used) t))))
+                            col-ht)))
+               cat-ht))
+    (if (not (gethash base used))
+        base
+        (loop for n from 1
+              for cand = (format nil "~A~D" base n)
+              unless (gethash cand used)
+                return cand))))
 
 (defun %pg-identity-validate-mode (mode)
   (unless (or (eq mode :always) (eq mode :by-default))
@@ -264,32 +294,36 @@ Returns a detached copy of the registered PG-IDENTITY-DEF."
     (multiple-value-bind (start inc minv maxv cycle cache owned-by)
         (%parse-pg-sequence-options plist)
       (declare (ignore owned-by))
-      (let* ((seq-name (%pg-identity-default-seq-name tkey ckey))
-             (ctr (make-pg-identity-counter :last-value nil
-                                            :called-p nil
-                                            :exhausted-p nil
-                                            :next-value start))
-             (def (make-pg-identity-def :mode eff-mode
-                                        :seq-name seq-name
-                                        :start start
-                                        :increment inc
-                                        :minvalue minv
-                                        :maxvalue maxv
-                                        :cache cache
-                                        :cycle-p (and cycle t)
-                                        :next-value start
-                                        :counter ctr)))
-        (with-type-catalog-lock
-          (let* ((existing-cat (gethash db *db-pg-identities*))
+      (with-type-catalog-lock
+        (let* ((existing-cat (gethash db *db-pg-identities*))
+               (existing-cols (and existing-cat (gethash tkey existing-cat))))
+          (when (and existing-cols (nth-value 1 (gethash ckey existing-cols)))
+            (error 'sql-runtime-error :code "42701"
+                   :message (format nil "column \"~A\" of relation \"~A\" already has an identity definition"
+                                    ckey (%pg-identity-base-table-name tkey))))
+          (let* ((seq-name (%pg-identity-alloc-seq-name-locked db tkey ckey))
+                 (ctr (make-pg-identity-counter :last-value nil
+                                                :called-p nil
+                                                :exhausted-p nil
+                                                :next-value start))
+                 (def (make-pg-identity-def :mode eff-mode
+                                            :seq-name seq-name
+                                            :start start
+                                            :increment inc
+                                            :minvalue minv
+                                            :maxvalue maxv
+                                            :cache cache
+                                            :cycle-p (and cycle t)
+                                            :next-value start
+                                            :counter ctr))
                  (new-cat (or (%pg-identity-copy-catalog-ht existing-cat)
                               (make-hash-table :test 'equal)))
-                 (existing-cols (gethash tkey new-cat))
                  (new-cols (or (%pg-identity-copy-col-ht existing-cols)
                                (make-hash-table :test 'equal))))
             (setf (gethash ckey new-cols) def
                   (gethash tkey new-cat) new-cols
-                  (gethash db *db-pg-identities*) new-cat))
-          (%pg-identity-public-copy def))))))
+                  (gethash db *db-pg-identities*) new-cat)
+            (%pg-identity-public-copy def)))))))
 
 (defun pg-identity-drop-table (db table-name)
   "Remove all identity column definitions for TABLE-NAME on DB. Returns T if removed."
@@ -318,6 +352,10 @@ each column's backing sequence name and counter (matching PG 17.12). Returns T i
       (with-type-catalog-lock
         (let ((cat-ht (gethash db *db-pg-identities*)))
           (when (and cat-ht (nth-value 1 (gethash old-key cat-ht)))
+            (when (nth-value 1 (gethash new-key cat-ht))
+              (error 'sql-runtime-error :code "42P07"
+                     :message (format nil "relation \"~A\" already exists"
+                                      (%pg-identity-base-table-name new-key))))
             (let* ((new-cat (%pg-identity-copy-catalog-ht cat-ht))
                    (col-ht (gethash old-key new-cat)))
               (remhash old-key new-cat)
@@ -373,9 +411,15 @@ Signals 2200H when exhausted (NO CYCLE), or 42703 if not registered."
                                   ckey (%pg-identity-base-table-name tkey))))
         (%pg-identity-next-value-locked def)))))
 
-(defun pg-identity-check-insert (db table-name explicit-cols overriding-mode)
+(defun pg-identity-check-insert (db table-name explicit-cols overriding-mode
+                                 &optional (values nil values-supplied-p))
   "Validate INSERT EXPLICIT-COLS against identity columns of TABLE-NAME under
 OVERRIDING-MODE (NIL, :SYSTEM, or :USER), matching PostgreSQL 17.12:
+  - When VALUES is supplied, it must match EXPLICIT-COLS in length, and entries
+    equal to :DEFAULT are allowed for GENERATED ALWAYS AS IDENTITY without
+    OVERRIDING SYSTEM VALUE.
+  - When VALUES is omitted, callers must exclude DEFAULT-only columns first:
+    every column in EXPLICIT-COLS is treated as receiving a non-DEFAULT value.
   - Explicit non-DEFAULT value into GENERATED ALWAYS without OVERRIDING -> 428C9.
   - OVERRIDING SYSTEM VALUE allows explicit values into GENERATED ALWAYS.
   - OVERRIDING USER VALUE is accepted on ALWAYS, BY DEFAULT, and non-identity tables
@@ -384,21 +428,40 @@ OVERRIDING-MODE (NIL, :SYSTEM, or :USER), matching PostgreSQL 17.12:
 Returns T when valid."
   (%pg-identity-require-pg "GENERATED AS IDENTITY")
   (%pg-identity-validate-overriding overriding-mode)
-  (when (and db explicit-cols)
-    (let ((tkey (%pg-identity-canon-table-key table-name)))
-      (with-type-catalog-lock
-        (let* ((cat-ht (gethash db *db-pg-identities*))
-               (col-ht (and cat-ht (gethash tkey cat-ht))))
-          (when col-ht
-            (dolist (raw-col explicit-cols)
-              (let* ((ckey (%pg-identity-canon-col-name raw-col))
-                     (def (gethash ckey col-ht)))
-                (when (and def
-                           (eq (pg-identity-def-mode def) :always)
-                           (null overriding-mode))
-                  (error 'sql-runtime-error :code "428C9"
-                         :message (format nil "cannot insert a non-DEFAULT value into column \"~A\""
-                                          ckey))))))))))
+  (let* ((cols (if (vectorp explicit-cols) (coerce explicit-cols 'list) explicit-cols))
+         (vals (when values-supplied-p
+                 (if (vectorp values) (coerce values 'list) values))))
+    (when (and values-supplied-p (/= (length cols) (length vals)))
+      (error 'sql-runtime-error :code "22023"
+             :message (format nil "column count (~D) does not match value count (~D)"
+                              (length cols) (length vals))))
+    (when (and db cols)
+      (let ((tkey (%pg-identity-canon-table-key table-name)))
+        (with-type-catalog-lock
+          (let* ((cat-ht (gethash db *db-pg-identities*))
+                 (col-ht (and cat-ht (gethash tkey cat-ht))))
+            (when col-ht
+              (if values-supplied-p
+                  (loop for raw-col in cols
+                        for val in vals
+                        do (unless (eq val :default)
+                             (let* ((ckey (%pg-identity-canon-col-name raw-col))
+                                    (def (gethash ckey col-ht)))
+                               (when (and def
+                                          (eq (pg-identity-def-mode def) :always)
+                                          (null overriding-mode))
+                                 (error 'sql-runtime-error :code "428C9"
+                                        :message (format nil "cannot insert a non-DEFAULT value into column \"~A\""
+                                                         ckey))))))
+                  (dolist (raw-col cols)
+                    (let* ((ckey (%pg-identity-canon-col-name raw-col))
+                           (def (gethash ckey col-ht)))
+                      (when (and def
+                                 (eq (pg-identity-def-mode def) :always)
+                                 (null overriding-mode))
+                        (error 'sql-runtime-error :code "428C9"
+                               :message (format nil "cannot insert a non-DEFAULT value into column \"~A\""
+                                                ckey))))))))))))
   t)
 
 (defun pg-identity-apply-defaults (db table-name col-names row overriding-mode)
@@ -453,8 +516,9 @@ identity columns populated for TABLE-NAME according to OVERRIDING-MODE
         vals)))
 
 (defun pg-identity-on-tx-begin (db)
-  "Snapshot DB's identity catalog at transaction start (counters stay shared)."
-  (when db
+  "Snapshot DB's identity catalog at transaction start (counters stay shared).
+No-op outside PostgreSQL dialect."
+  (when (and db (postgres-dialect-p))
     (with-type-catalog-lock
       (setf (gethash db *db-pg-identity-tx-state*)
             (make-pg-identity-tx-state
@@ -463,16 +527,18 @@ identity columns populated for TABLE-NAME according to OVERRIDING-MODE
   nil)
 
 (defun pg-identity-on-tx-commit (db)
-  "Discard DB's identity transaction snapshots on COMMIT."
-  (when db
+  "Discard DB's identity transaction snapshots on COMMIT.
+No-op outside PostgreSQL dialect."
+  (when (and db (postgres-dialect-p))
     (with-type-catalog-lock
       (remhash db *db-pg-identity-tx-state*)))
   nil)
 
 (defun pg-identity-on-tx-rollback (db)
   "Restore DB's identity catalog to transaction start, preserving all sequence
-counter advancements made inside the aborted transaction."
-  (when db
+counter advancements made inside the aborted transaction.
+No-op outside PostgreSQL dialect."
+  (when (and db (postgres-dialect-p))
     (with-type-catalog-lock
       (let ((st (gethash db *db-pg-identity-tx-state*)))
         (when st
@@ -481,8 +547,9 @@ counter advancements made inside the aborted transaction."
   nil)
 
 (defun pg-identity-on-savepoint (db name)
-  "Push a catalog snapshot onto DB's identity savepoint stack."
-  (when (and db name)
+  "Push a catalog snapshot onto DB's identity savepoint stack.
+No-op outside PostgreSQL dialect."
+  (when (and db name (postgres-dialect-p))
     (with-type-catalog-lock
       (let ((st (or (gethash db *db-pg-identity-tx-state*)
                     (setf (gethash db *db-pg-identity-tx-state*)
@@ -497,8 +564,9 @@ counter advancements made inside the aborted transaction."
 
 (defun pg-identity-on-savepoint-rollback (db name)
   "Restore DB's identity catalog to savepoint NAME, preserving all sequence
-counter advancements and keeping NAME on the savepoint stack."
-  (when (and db name)
+counter advancements and keeping NAME on the savepoint stack.
+No-op outside PostgreSQL dialect."
+  (when (and db name (postgres-dialect-p))
     (with-type-catalog-lock
       (let ((st (gethash db *db-pg-identity-tx-state*)))
         (when st
@@ -510,8 +578,9 @@ counter advancements and keeping NAME on the savepoint stack."
   nil)
 
 (defun pg-identity-on-release-savepoint (db name)
-  "Pop savepoint NAME (and any inner savepoints) from DB's identity savepoint stack."
-  (when (and db name)
+  "Pop savepoint NAME (and any inner savepoints) from DB's identity savepoint stack.
+No-op outside PostgreSQL dialect."
+  (when (and db name (postgres-dialect-p))
     (with-type-catalog-lock
       (let ((st (gethash db *db-pg-identity-tx-state*)))
         (when st
