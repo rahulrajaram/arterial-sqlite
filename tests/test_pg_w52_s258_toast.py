@@ -504,12 +504,12 @@ class TestPgW52S258Toast(unittest.TestCase):
                (asql.util:sql-runtime-error () t))
              (let* ((new-pages (- (asql.storage::pg-n-pages pager) np-before))
                     (free-after (count-free-pages pager))
-                    (expected-min (1- (+ free-before new-pages))))
-               ;; All 3 overflow pages allocated for row 0 must have been freed back
-               ;; (only the 1 heap page remains allocated).
-               (assert-true (>= free-after expected-min)
-                            (format nil "heap-build reclaimed overflow pages (before=~D new=~D after=~D)"
-                                    free-before new-pages free-after))))
+                    (expected-free (+ free-before new-pages)))
+               ;; Every page allocated during the failed build (both the 3 overflow
+               ;; pages AND the heap page itself) must have been freed back!
+               (assert-eq free-after expected-free
+                          (format nil "heap-build reclaimed all pages (before=~D new=~D after=~D)"
+                                  free-before new-pages free-after))))
 
            ;; Clean up hb
            (asql.storage::heap-free-chain pager (asql.storage::heap-first-page hb)))

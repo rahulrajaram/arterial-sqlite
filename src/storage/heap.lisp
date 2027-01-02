@@ -48,7 +48,9 @@
   (+ off +heap-overflow-cell-size+))
 
 (defun %overflow-owner (buf)
-  "Owner (head overflow page id) stored at bytes 8..11 of a +PT-OVERFLOW+ page."
+  "Owner (head overflow page id) stored at bytes 8..11 of a +PT-OVERFLOW+ page.
+Blocks interior cross-row splices without enlarging the 12-byte head cell;
+full head-pointer bitflip protection requires a future page CRC/checksum."
   (u32le-ref buf 8))
 
 (defun %overflow-set-owner (buf owner-pid)
@@ -521,6 +523,7 @@ or per-row header updates."
             (nslots 0)
             (free-start +page-header-size+)
             (free-end +page-size+)
+            (built-heap-pids (list pid))
             (built-ov-pids nil)
             (build-ok nil))
         (unwind-protect
@@ -535,28 +538,43 @@ or per-row header updates."
                             :message (format nil "row of ~D bytes exceeds maximum overflow row size"
                                              len)))
                    (when (> need (- free-end free-start))
-                     ;; Flush current page header, allocate & link next page, switch in place.
-                     (page-set-nslots buf nslots)
-                     (page-set-free-start buf free-start)
-                     (page-set-free-end buf free-end)
-                     (multiple-value-bind (nf npid) (%pager-alloc-and-pin pager +pt-heap+)
-                       (let ((nbuf (bframe-data nf)))
-                         (page-set-next buf npid)
-                         (page-set-extra nbuf pid)
-                         (setf (bframe-dirty f) t)
-                         (pager-unpin-frame pager f)
-                         (setf (heap-last-page h) npid)
-                         (setq f nf pid npid buf nbuf
-                               pid-base (* npid 65536)
-                               nslots 0
-                               free-start +page-header-size+
-                               free-end +page-size+))))
+                     ;; Flush & unpin current page before allocating/linking the next
+                     ;; so at most 1 frame is pinned at any instant.
+                     (let ((prev-pid pid)
+                           (npid nil))
+                       (page-set-nslots buf nslots)
+                       (page-set-free-start buf free-start)
+                       (page-set-free-end buf free-end)
+                       (setf (bframe-dirty f) t)
+                       (pager-unpin-frame pager f)
+                       (setq f nil buf nil)
+                       (multiple-value-bind (nf new-pid) (%pager-alloc-and-pin pager +pt-heap+)
+                         (unwind-protect
+                              (progn
+                                (setq npid new-pid)
+                                (push npid built-heap-pids)
+                                (page-set-extra (bframe-data nf) prev-pid)
+                                (setf (bframe-dirty nf) t))
+                           (pager-unpin-frame pager nf)))
+                       (let ((pf (pager-pin-frame pager prev-pid)))
+                         (unwind-protect
+                              (progn
+                                (page-set-next (bframe-data pf) npid)
+                                (setf (bframe-dirty pf) t))
+                           (pager-unpin-frame pager pf)))
+                       (setf (heap-last-page h) npid)
+                       (setq f (pager-pin-frame pager npid)
+                             pid npid
+                             buf (bframe-data f)
+                             pid-base (* npid 65536)
+                             nslots 0
+                             free-start +page-header-size+
+                             free-end +page-size+)))
                    (let ((end (- free-end cell-len)))
                      (if overflow-p
                          (let* ((bytes (make-octet-vec len))
                                 (end-pos (%encode-row-into bytes 0 r))
-                                (ov-pid nil)
-                                (installed nil))
+                                (ov-pid nil))
                            (unless (= end-pos len)
                              (error 'io-error
                                     :message (format nil "overflow row encoding length mismatch (~D vs ~D)"
@@ -569,21 +587,16 @@ or per-row header updates."
                            (setf (bframe-dirty f) t)
                            (pager-unpin-frame pager f)
                            (setq f nil buf nil)
-                           (unwind-protect
-                                (progn
-                                  (setq ov-pid (%overflow-write-chain pager bytes len))
-                                  (setq f (pager-pin-frame pager pid)
-                                        buf (bframe-data f))
-                                  (%encode-overflow-cell buf end len ov-pid)
-                                  (setf (aref buf free-start) (logand end #xff)
-                                        (aref buf (+ free-start 1)) (logand (ash end -8) #xff)
-                                        (aref buf (+ free-start 2)) (logand cell-len #xff)
-                                        (aref buf (+ free-start 3)) (logand (ash cell-len -8) #xff))
-                                  (setf (bframe-dirty f) t)
-                                  (push ov-pid built-ov-pids)
-                                  (setq installed t))
-                             (when (and ov-pid (not installed))
-                               (ignore-errors (%overflow-free-chain pager ov-pid)))))
+                           (setq ov-pid (%overflow-write-chain pager bytes len))
+                           (push ov-pid built-ov-pids)
+                           (setq f (pager-pin-frame pager pid)
+                                 buf (bframe-data f))
+                           (%encode-overflow-cell buf end len ov-pid)
+                           (setf (aref buf free-start) (logand end #xff)
+                                 (aref buf (+ free-start 1)) (logand (ash end -8) #xff)
+                                 (aref buf (+ free-start 2)) (logand cell-len #xff)
+                                 (aref buf (+ free-start 3)) (logand (ash cell-len -8) #xff))
+                           (setf (bframe-dirty f) t))
                          (progn
                            (%encode-row-into buf end r)
                            (setf (aref buf free-start) (logand end #xff)
@@ -604,7 +617,11 @@ or per-row header updates."
             (setq f nil))
           (unless build-ok
             (dolist (ov built-ov-pids)
-              (ignore-errors (%overflow-free-chain pager ov))))))
+              (ignore-errors (%overflow-free-chain pager ov)))
+            ;; Free heap pages directly (not heap-free-chain) to avoid double-freeing
+            ;; overflow chains already tracked in BUILT-OV-PIDS.
+            (dolist (hp built-heap-pids)
+              (ignore-errors (pager-free-page pager hp))))))
       (values h (nreverse ids)))))
 
 (defun heap-free-chain (pager first-page)
