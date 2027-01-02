@@ -483,16 +483,21 @@ built-in `public' has been dropped."
                   (%pg-schema-known-locked-p db "public"))))))
 
 (defun find-composite-type (db name)
-  "Look up composite type NAME in DB respecting PostgreSQL search order
-(pg_temp shadows public for unqualified names)."
+  "Look up composite type NAME in DB respecting PostgreSQL search order.
+For unqualified names, pg_temp shadows public — including when pg_temp.<name>
+is a domain (do not fall through to public.<name>)."
   (with-type-catalog-lock
     (multiple-value-bind (skind key-lc) (%pg-parse-relation-schema-locked db name)
       (let ((mht (gethash db *db-composite-types*))
-            (tht (gethash db *db-temp-composite-types*)))
+            (tht (gethash db *db-temp-composite-types*))
+            (dtht (gethash db *db-temp-domains*)))
         (case skind
           (:unqualified
-           (or (and tht (gethash key-lc tht))
-               (and mht (gethash key-lc mht))))
+           (cond
+             ((and tht (gethash key-lc tht)))
+             ((and dtht (gethash key-lc dtht)) nil)
+             ((and mht (gethash key-lc mht)))
+             (t nil)))
           (:temp (and tht (gethash key-lc tht)))
           ((:main :user) (and mht (gethash key-lc mht)))
           (otherwise nil))))))
@@ -631,14 +636,17 @@ the composite type (TARGET-LC . TARGET-TEMP-P) from an owner in OWNER-TEMP-P."
 
 (defun %pg-resolve-composite-dep-spec (db elem)
   "Resolve ELEM using PG search path to `(target-key-lc . target-temp-p)' if
-it names an existing registered composite type, or NIL otherwise."
+it names an existing registered composite type, or NIL otherwise.
+For unqualified names, a pg_temp domain shadows public.<name>."
   (with-type-catalog-lock
     (multiple-value-bind (skind key-lc) (%pg-parse-relation-schema-locked db elem)
       (let ((mht (gethash db *db-composite-types*))
-            (tht (gethash db *db-temp-composite-types*)))
+            (tht (gethash db *db-temp-composite-types*))
+            (dtht (gethash db *db-temp-domains*)))
         (case skind
           (:unqualified
            (cond ((and tht (gethash key-lc tht)) (cons key-lc t))
+                 ((and dtht (gethash key-lc dtht)) nil)
                  ((and mht (gethash key-lc mht)) (cons key-lc nil))
                  (t nil)))
           (:temp (when (and tht (gethash key-lc tht)) (cons key-lc t)))
@@ -817,11 +825,11 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
                               ((eq skind :user) raw-schema)
                               (t "public")))
            (store-key (if temp-p local-lc key-lc))
-           (target-ht (if temp-p (db-temp-types db) (db-main-types db)))
+           (target-ht (if temp-p (db-temp-types db nil) (db-main-types db nil)))
            (dom-ht (if temp-p (db-temp-domains db nil) (db-main-domains db nil)))
            (tbl-ht (if temp-p (asql-db-temp-tables db) (asql-db-tables db)))
            (view-ht (if temp-p (asql-db-temp-views db) (asql-db-views db)))
-           (existing (or (gethash store-key target-ht)
+           (existing (or (and target-ht (gethash store-key target-ht))
                          (and dom-ht (gethash store-key dom-ht))
                          (and tbl-ht (gethash store-key tbl-ht))
                          (and view-ht (gethash store-key view-ht)))))
@@ -885,16 +893,47 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
                  :message (format nil "composite type ~A cannot be made a member of itself"
                                   local-lc)))
         (with-type-catalog-lock
-          (setf (gethash store-key target-ht)
-                (make-asql-type :name local-lc
-                                :schema schema-name
-                                :temp temp-p
-                                :fields (nreverse clean-fields)
-                                :deps resolved-deps
-                                :domain-deps resolved-domain-deps
-                                :kind :composite)))
-        (unless temp-p
-          (db-mark-schema-dirty db))
+          ;; Revalidate schema existence and collision checks atomically under
+          ;; the lock so concurrent DROP SCHEMA / CREATE cannot race past them.
+          (multiple-value-bind (cur-skind cur-key-lc cur-local-lc cur-raw-schema)
+              (%pg-parse-relation-schema-locked db name)
+            (declare (ignore cur-key-lc cur-local-lc))
+            (when (eq cur-skind :unknown)
+              (error 'sql-runtime-error :code "3F000"
+                     :message (format nil "schema \"~A\" does not exist" cur-raw-schema)))
+            (when (and (not temp-p)
+                       (eq cur-skind :unqualified)
+                       (not (%pg-schema-known-locked-p db "public")))
+              (error 'sql-runtime-error :code "3F000"
+                     :message "schema \"public\" does not exist")))
+          (let* ((cat (if temp-p *db-temp-composite-types* *db-composite-types*))
+                 (cur-ht (gethash db cat))
+                 (cur-dom-ht (gethash db (if temp-p *db-temp-domains* *db-domains*)))
+                 (cur-tbl-ht (if temp-p (asql-db-temp-tables db) (asql-db-tables db)))
+                 (cur-view-ht (if temp-p (asql-db-temp-views db) (asql-db-views db)))
+                 (cur-existing (or (and cur-ht (gethash store-key cur-ht))
+                                   (and cur-dom-ht (gethash store-key cur-dom-ht))
+                                   (and cur-tbl-ht (gethash store-key cur-tbl-ht))
+                                   (and cur-view-ht (gethash store-key cur-view-ht)))))
+            (when cur-existing
+              (if if-not-exists
+                  (return-from exec-create-type-composite
+                    (make-exec-result :command-p t :tag "CREATE TYPE"))
+                  (error 'sql-runtime-error :code "42710"
+                         :message (format nil "type \"~A\" already exists" local-lc))))
+            (let ((write-ht (or cur-ht
+                                (setf (gethash db cat)
+                                      (make-hash-table :test 'equal)))))
+              (setf (gethash store-key write-ht)
+                    (make-asql-type :name local-lc
+                                    :schema schema-name
+                                    :temp temp-p
+                                    :fields (nreverse clean-fields)
+                                    :deps resolved-deps
+                                    :domain-deps resolved-domain-deps
+                                    :kind :composite))))
+          (unless temp-p
+            (db-mark-schema-dirty db)))
         (make-exec-result :command-p t :tag "CREATE TYPE")))))
 
 (defun exec-drop-types-multi (db names &key if-exists cascade)
@@ -910,6 +949,9 @@ FIELDS is a list of `(col-name . declared-type-str)' cons pairs."
       (multiple-value-bind (skind key-lc local-lc raw-schema)
           (%pg-parse-relation-schema db name)
         (cond
+          ((= (length local-lc) 0)
+           (error 'sql-runtime-error :code "42601"
+                  :message "type name must be non-empty"))
           ((eq skind :unknown)
            (if if-exists
                nil
@@ -1222,11 +1264,11 @@ when CHECKS contains no AST expressions."
                               ((eq skind :user) raw-schema)
                               (t "public")))
            (store-key (if temp-p local-lc key-lc))
-           (target-ht (if temp-p (db-temp-domains db) (db-main-domains db)))
+           (target-ht (if temp-p (db-temp-domains db nil) (db-main-domains db nil)))
            (type-ht (if temp-p (db-temp-types db nil) (db-main-types db nil)))
            (tbl-ht (if temp-p (asql-db-temp-tables db) (asql-db-tables db)))
            (view-ht (if temp-p (asql-db-temp-views db) (asql-db-views db)))
-           (existing (or (gethash store-key target-ht)
+           (existing (or (and target-ht (gethash store-key target-ht))
                          (and type-ht (gethash store-key type-ht))
                          (and tbl-ht (gethash store-key tbl-ht))
                          (and view-ht (gethash store-key view-ht)))))
@@ -1265,20 +1307,51 @@ when CHECKS contains no AST expressions."
                     (and checks
                          (%domain-compile-check-fn db local-lc base-dep checks)))))
           (with-type-catalog-lock
-            (setf (gethash store-key target-ht)
-                  (make-asql-domain :name local-lc
-                                    :schema schema-name
-                                    :temp temp-p
-                                    :base-type ct
-                                    :base-dep base-dep
-                                    :not-null (not (null not-null))
-                                    :default default
-                                    :default-text default-text
-                                    :checks checks
-                                    :check-fn effective-check-fn))))
-        (unless temp-p
-          (db-mark-schema-dirty db))
-        (make-exec-result :command-p t :tag "CREATE DOMAIN")))))
+            ;; Revalidate schema existence and collision checks atomically under
+            ;; the lock so concurrent DROP SCHEMA / CREATE cannot race past them.
+            (multiple-value-bind (cur-skind cur-key-lc cur-local-lc cur-raw-schema)
+                (%pg-parse-relation-schema-locked db name)
+              (declare (ignore cur-key-lc cur-local-lc))
+              (when (eq cur-skind :unknown)
+                (error 'sql-runtime-error :code "3F000"
+                       :message (format nil "schema \"~A\" does not exist" cur-raw-schema)))
+              (when (and (not temp-p)
+                         (eq cur-skind :unqualified)
+                         (not (%pg-schema-known-locked-p db "public")))
+                (error 'sql-runtime-error :code "3F000"
+                       :message "schema \"public\" does not exist")))
+            (let* ((cat (if temp-p *db-temp-domains* *db-domains*))
+                   (cur-ht (gethash db cat))
+                   (cur-type-ht (gethash db (if temp-p *db-temp-composite-types* *db-composite-types*)))
+                   (cur-tbl-ht (if temp-p (asql-db-temp-tables db) (asql-db-tables db)))
+                   (cur-view-ht (if temp-p (asql-db-temp-views db) (asql-db-views db)))
+                   (cur-existing (or (and cur-ht (gethash store-key cur-ht))
+                                     (and cur-type-ht (gethash store-key cur-type-ht))
+                                     (and cur-tbl-ht (gethash store-key cur-tbl-ht))
+                                     (and cur-view-ht (gethash store-key cur-view-ht)))))
+              (when cur-existing
+                (if if-not-exists
+                    (return-from exec-create-domain
+                      (make-exec-result :command-p t :tag "CREATE DOMAIN"))
+                    (error 'sql-runtime-error :code "42710"
+                           :message (format nil "type \"~A\" already exists" local-lc))))
+              (let ((write-ht (or cur-ht
+                                  (setf (gethash db cat)
+                                        (make-hash-table :test 'equal)))))
+                (setf (gethash store-key write-ht)
+                      (make-asql-domain :name local-lc
+                                        :schema schema-name
+                                        :temp temp-p
+                                        :base-type ct
+                                        :base-dep base-dep
+                                        :not-null (not (null not-null))
+                                        :default default
+                                        :default-text default-text
+                                        :checks checks
+                                        :check-fn effective-check-fn))))
+            (unless temp-p
+              (db-mark-schema-dirty db)))
+          (make-exec-result :command-p t :tag "CREATE DOMAIN"))))))
 
 (defun exec-drop-domains-multi (db names &key if-exists cascade)
   "Drop one or more PostgreSQL domains atomically:
@@ -1293,6 +1366,9 @@ when CHECKS contains no AST expressions."
       (multiple-value-bind (skind key-lc local-lc raw-schema)
           (%pg-parse-relation-schema db name)
         (cond
+          ((= (length local-lc) 0)
+           (error 'sql-runtime-error :code "42601"
+                  :message "domain name must be non-empty"))
           ((eq skind :unknown)
            (if if-exists
                nil
@@ -2648,6 +2724,19 @@ changes the return type, 42501 for pg_catalog, 3F000 for unknown schema, and
                     :or-replace-p (not (null or-replace-p))
                     :temp-p is-temp)))
       (with-type-catalog-lock
+        ;; Revalidate schema existence atomically under the lock so concurrent
+        ;; DROP SCHEMA cannot leave an orphaned function.
+        (multiple-value-bind (cur-skind cur-key-lc cur-local-lc cur-raw-schema)
+            (%pg-parse-relation-schema-locked db name)
+          (declare (ignore cur-key-lc cur-local-lc))
+          (when (eq cur-skind :unknown)
+            (error 'sql-runtime-error :code "3F000"
+                   :message (format nil "schema \"~A\" does not exist" cur-raw-schema)))
+          (when (and (not is-temp)
+                     (eq cur-skind :unqualified)
+                     (not (%pg-schema-known-locked-p db "public")))
+            (error 'sql-runtime-error :code "3F000"
+                   :message "schema \"public\" does not exist")))
         (let* ((catalog (if is-temp *db-temp-functions* *db-functions*))
                (target-ht (or (gethash db catalog)
                               (setf (gethash db catalog)
@@ -2689,6 +2778,9 @@ Signals 42883 when missing unless IF-EXISTS is true."
     (multiple-value-bind (skind key-lc local-lc raw-schema)
         (%pg-parse-relation-schema-locked db name)
       (cond
+        ((= (length local-lc) 0)
+         (error 'sql-runtime-error :code "42601"
+                :message "function name must be non-empty"))
         ((eq skind :unknown)
          (if if-exists
              (return-from exec-drop-function

@@ -446,6 +446,161 @@ class TestW51S254UserSchemasAndSequences(unittest.TestCase):
         out = _run_lisp(expr, dialect="pg")
         self.assertIn("DROP_SCHEMA_SEQUENCES_OK", out)
 
+    def test_astra_audit_fixes(self) -> None:
+        expr = r'''
+(labels ((assert-true (cond msg)
+           (unless cond
+             (error "ASSERT FAILED: ~A" msg)))
+         (assert-err-code (thunk expected-code msg)
+           (let ((got nil))
+             (handler-case (funcall thunk)
+               (sql-runtime-error (c)
+                 (setq got (asql.util:asql-error-code c))))
+             (unless (and got (string= got expected-code))
+               (error "ASSERT ERR FAILED (~A): expected ~A got ~A"
+                      msg expected-code got)))))
+  (let ((db (open-db ":memory:")))
+    ;; P1a: temp domain shadows public composite for unqualified lookup & dep spec
+    (exec-create-type-composite db "sh_t" '(("a" . "int")))
+    (exec-create-domain db "sh_t" "int" :temp t)
+    (assert-true (null (find-composite-type db "sh_t"))
+                 "temp domain shadows public composite in find-composite-type")
+    (assert-true (null (%pg-resolve-composite-dep-spec db "sh_t"))
+                 "temp domain shadows public composite in %pg-resolve-composite-dep-spec")
+    (assert-true (find-composite-type db "public.sh_t")
+                 "explicit public.sh_t composite still resolves")
+    (assert-true (equal (%pg-resolve-composite-dep-spec db "public.sh_t") '("sh_t" . nil))
+                 "explicit public.sh_t dep spec still resolves")
+    (assert-true (null (find-composite-type db "pg_temp.sh_t"))
+                 "pg_temp.sh_t is a domain, not a composite")
+    (exec-drop-domain db "pg_temp.sh_t")
+    (assert-true (find-composite-type db "sh_t")
+                 "public.sh_t visible again after dropping temp domain")
+
+    ;; P2: empty local names rejected with 42601 BEFORE lookup and IF EXISTS suppression
+    (register-schema db "fkpart0")
+    (dolist (bad '("" "   " "fkpart0." "public." "nosuch." "pg_catalog." "pg_temp."))
+      (dolist (ife '(nil t))
+        (assert-err-code (lambda () (exec-drop-type db bad :if-exists ife))
+                         "42601" (format nil "drop type ~S if-exists=~S" bad ife))
+        (assert-err-code (lambda () (exec-drop-domain db bad :if-exists ife))
+                         "42601" (format nil "drop domain ~S if-exists=~S" bad ife))
+        (assert-err-code (lambda () (exec-drop-function db bad :if-exists ife))
+                         "42601" (format nil "drop func ~S if-exists=~S" bad ife))))
+
+    ;; P1b: atomic schema + duplicate revalidation inside final with-type-catalog-lock
+    ;; 1) exec-create-type-composite: schema dropped mid-flight -> 3F000, no orphan
+    (register-schema db "race_t")
+    (let ((orig-cycle (symbol-function '%pg-type-has-cycle-p)))
+      (setf (fdefinition '%pg-type-has-cycle-p)
+            (lambda (&rest args)
+              (declare (ignore args))
+              (drop-schema db '("race_t"))
+              nil))
+      (unwind-protect
+           (assert-err-code
+            (lambda () (exec-create-type-composite db "race_t.ty" '(("a" . "int"))))
+            "3F000" "race DROP SCHEMA during create type raises 3F000")
+        (setf (fdefinition '%pg-type-has-cycle-p) orig-cycle)))
+    (assert-true (let ((ht (db-main-types db nil)))
+                   (or (null ht) (null (gethash "race_t.ty" ht))))
+                 "no orphaned type after race DROP SCHEMA")
+
+    ;; 2) exec-create-type-composite: competing CREATE mid-flight -> 42710 / IF NOT EXISTS preserves winner
+    (register-schema db "race_dup")
+    (let ((orig-cycle (symbol-function '%pg-type-has-cycle-p))
+          (winner (make-asql-type :name "ty" :schema "race_dup" :fields '(("w" . "int")))))
+      (setf (fdefinition '%pg-type-has-cycle-p)
+            (lambda (&rest args)
+              (declare (ignore args))
+              (setf (gethash "race_dup.ty" (db-main-types db)) winner)
+              nil))
+      (unwind-protect
+           (progn
+             (assert-err-code
+              (lambda () (exec-create-type-composite db "race_dup.ty" '(("l" . "int"))))
+              "42710" "race duplicate create type raises 42710")
+             (assert-true (eq (gethash "race_dup.ty" (db-main-types db)) winner)
+                          "winner preserved after 42710")
+             (exec-create-type-composite db "race_dup.ty" '(("l" . "int")) :if-not-exists t)
+             (assert-true (eq (gethash "race_dup.ty" (db-main-types db)) winner)
+                          "winner preserved after IF NOT EXISTS"))
+        (setf (fdefinition '%pg-type-has-cycle-p) orig-cycle)))
+
+    ;; 3) exec-create-domain: schema dropped & competing CREATE mid-flight
+    (register-schema db "race_d")
+    (let ((orig-valid (symbol-function '%pg-valid-array-elem-type-p)))
+      (setf (fdefinition '%pg-valid-array-elem-type-p)
+            (lambda (&rest args)
+              (declare (ignore args))
+              (drop-schema db '("race_d"))
+              t))
+      (unwind-protect
+           (assert-err-code
+            (lambda () (exec-create-domain db "race_d.dom" "int"))
+            "3F000" "race DROP SCHEMA during create domain raises 3F000")
+        (setf (fdefinition '%pg-valid-array-elem-type-p) orig-valid)))
+    (assert-true (let ((ht (db-main-domains db nil)))
+                   (or (null ht) (null (gethash "race_d.dom" ht))))
+                 "no orphaned domain after race DROP SCHEMA")
+
+    (register-schema db "race_dd")
+    (let ((orig-valid (symbol-function '%pg-valid-array-elem-type-p))
+          (winner (make-asql-domain :name "dom" :schema "race_dd" :base-type "int")))
+      (setf (fdefinition '%pg-valid-array-elem-type-p)
+            (lambda (&rest args)
+              (declare (ignore args))
+              (setf (gethash "race_dd.dom" (db-main-domains db)) winner)
+              t))
+      (unwind-protect
+           (progn
+             (assert-err-code
+              (lambda () (exec-create-domain db "race_dd.dom" "text"))
+              "42710" "race duplicate create domain raises 42710")
+             (assert-true (eq (gethash "race_dd.dom" (db-main-domains db)) winner)
+                          "domain winner preserved after 42710")
+             (exec-create-domain db "race_dd.dom" "text" :if-not-exists t)
+             (assert-true (eq (gethash "race_dd.dom" (db-main-domains db)) winner)
+                          "domain winner preserved after IF NOT EXISTS"))
+        (setf (fdefinition '%pg-valid-array-elem-type-p) orig-valid)))
+
+    ;; 4) exec-create-function: schema dropped mid-flight -> 3F000, no orphan
+    (register-schema db "race_f")
+    (let ((orig-norm (symbol-function '%pg-normalize-func-type)))
+      (setf (fdefinition '%pg-normalize-func-type)
+            (lambda (raw)
+              (drop-schema db '("race_f") :if-exists t)
+              (funcall orig-norm raw)))
+      (unwind-protect
+           (assert-err-code
+            (lambda () (exec-create-function db "race_f.fn" '() "int" :body "1"))
+            "3F000" "race DROP SCHEMA during create function raises 3F000")
+        (setf (fdefinition '%pg-normalize-func-type) orig-norm)))
+    (assert-true (let ((ht (db-main-functions db nil)))
+                   (or (null ht) (null (gethash "race_f.fn" ht))))
+                 "no orphaned function after race DROP SCHEMA")
+
+    ;; 5) public dropped mid-flight during unqualified permanent CREATE -> 3F000
+    (let ((orig-cycle (symbol-function '%pg-type-has-cycle-p)))
+      (setf (fdefinition '%pg-type-has-cycle-p)
+            (lambda (&rest args)
+              (declare (ignore args))
+              (drop-schema db '("public") :cascade t)
+              nil))
+      (unwind-protect
+           (assert-err-code
+            (lambda () (exec-create-type-composite db "pub_race_ty" '(("a" . "int"))))
+            "3F000" "race DROP SCHEMA public during unqualified create type raises 3F000")
+        (setf (fdefinition '%pg-type-has-cycle-p) orig-cycle)))
+    (assert-true (let ((ht (db-main-types db nil)))
+                   (or (null ht) (null (gethash "pub_race_ty" ht))))
+                 "no orphaned public type after race DROP SCHEMA public")
+
+    (format t "ASTRA_AUDIT_FIXES_OK~%")))
+'''
+        out = _run_lisp(expr, dialect="pg")
+        self.assertIn("ASTRA_AUDIT_FIXES_OK", out)
+
 
 if __name__ == "__main__":
     unittest.main()
