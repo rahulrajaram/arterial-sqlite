@@ -2308,22 +2308,159 @@ EXPLICIT-EXPRS is :EXPLICIT)."
 ;;;; INSERT
 ;;;; ---------------------------------------------------------------------------
 
+(defun %multi-col-set-p (entry)
+  "True when assignment ENTRY uses the S235 multi-column subquery form:
+(:multi-col (col1 col2 ...) <subquery-expr>)."
+  (and (consp entry) (eq (car entry) :multi-col)))
+
+(defun %multi-col-subquery-stmt (subq)
+  "Extract the query statement from a (:multi-col cols SUBQ) RHS.
+Accepts a SUBQUERY-EXPR wrapper (the standard AST) or a direct query stmt."
+  (cond
+    ((asql.sql::subquery-expr-p subq)
+     (asql.sql::subquery-expr-query subq))
+    ((or (asql.sql::stmt-select-p subq)
+         (asql.sql::stmt-values-p subq)
+         (asql.sql::stmt-with-p subq)
+         (asql.sql::stmt-setop-p subq))
+     subq)
+    (t nil)))
+
+(defun %assignment-entry-expr (entry)
+  "Return the expression AST for assignment ENTRY, or NIL for :DEFAULT."
+  (cond
+    ((%multi-col-set-p entry) (third entry))
+    ((eq (cdr entry) :default) nil)
+    (t (cdr entry))))
+
+(defun %resolved-target-indices (resolved)
+  "Flat list of target column indices across plain and :MULTI-COL entries."
+  (let ((out nil))
+    (dolist (s resolved (nreverse out))
+      (if (%multi-col-set-p s)
+          (dolist (ci (second s)) (push ci out))
+          (push (car s) out)))))
+
+(defun %resolved-set-column-names-by-vec (cnamev resolved)
+  "Flat list of target column names using column-name vector CNAMEV."
+  (mapcar (lambda (ci) (aref cnamev ci))
+          (%resolved-target-indices resolved)))
+
+(defun %resolved-set-column-names (tbl resolved)
+  "Flat list of target column names for TBL across plain and :MULTI-COL entries."
+  (let ((cols (asql-table-columns tbl)))
+    (mapcar (lambda (ci) (colinfo-name (aref cols ci)))
+            (%resolved-target-indices resolved))))
+
+(defun %resolve-assignment-entries (cnames cols sets)
+  "Resolve assignment list SETS against column name sequence CNAMES (and
+optional column info vector COLS for generated-column rejection).
+Supports plain (col . expr/:default) and S235 multi-column subquery entries
+(:multi-col (col1 col2 ...) <subquery-expr>)."
+  (let ((has-multi (some #'%multi-col-set-p sets)))
+    (when (and has-multi (not (postgres-dialect-p)))
+      (error 'sql-unsupported-error
+             :message "multi-column SET from subquery is not supported in SQLite mode"))
+    (let ((seen (when has-multi (make-hash-table :test 'equal))))
+      (flet ((resolve-one (cn)
+               (unless (stringp cn)
+                 (error 'sql-runtime-error :code "42601"
+                        :message "invalid target column in assignment list"))
+               (let ((pos (position cn cnames :test #'string=)))
+                 (unless pos
+                   (error 'sql-runtime-error :code "42703"
+                          :message (format nil "no such column: ~A" cn)))
+                 (when (and seen (nth-value 1 (gethash cn seen)))
+                   (error 'sql-runtime-error :code "42701"
+                          :message (format nil "multiple assignments to same column ~S" cn)))
+                 (when seen
+                   (setf (gethash cn seen) t))
+                 (when (and cols (colinfo-generated-expr (aref cols pos)))
+                   (error 'sql-runtime-error :code "42000"
+                          :message (format nil "cannot UPDATE generated column \"~A\"" cn)))
+                 pos)))
+        (mapcar (lambda (s)
+                  (if (%multi-col-set-p s)
+                      (progn
+                        (unless (and (consp (cdr s))
+                                     (consp (cddr s))
+                                     (null (cdddr s))
+                                     (consp (second s))
+                                     (null (cdr (last (second s)))))
+                          (error 'sql-runtime-error :code "42601"
+                                 :message "malformed multi-column UPDATE assignment"))
+                        (unless (%multi-col-subquery-stmt (third s))
+                          (error 'sql-runtime-error :code "42601"
+                                 :message "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"))
+                        (list :multi-col
+                              (mapcar #'resolve-one (second s))
+                              (third s)))
+                      (cons (resolve-one (car s)) (cdr s))))
+                sets)))))
+
+(defun %validate-multi-col-subqueries (resolved alias cnamev db &optional extra-groups)
+  "In PostgreSQL dialect, validate every multi-column SET subquery's table/column
+references and output column count even when 0 rows match the UPDATE."
+  (when (and (postgres-dialect-p) db (fboundp 'prepare-query))
+    (let ((frames (list (cons (cons alias cnamev) extra-groups)))
+          (env (when *cte-env*
+                 (mapcar (lambda (e) (cons (car e) (coerce (cadr e) 'list)))
+                         *cte-env*))))
+      (dolist (s resolved)
+        (when (%multi-col-set-p s)
+          (let* ((expected (length (second s)))
+                 (q (%multi-col-subquery-stmt (third s)))
+                 (qcols (prepare-query q db env frames)))
+            (unless (= (length qcols) expected)
+              (error 'sql-runtime-error :code "42601"
+                     :message "number of columns does not match number of values"))))))))
+
+(defun %apply-update-assignments (tbl nr resolved ec db params)
+  "Apply resolved SET assignments (plain (idx . expr/:default) and
+(:multi-col idxs subq)) to target row vector NR, evaluating all RHS expressions
+against EC.  Each multi-column subquery is evaluated ONCE per row."
+  (dolist (s resolved)
+    (if (%multi-col-set-p s)
+        (let* ((idxs (second s))
+               (q (%multi-col-subquery-stmt (third s)))
+               (expected (length idxs)))
+          (unless q
+            (error 'sql-runtime-error :code "42601"
+                   :message "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"))
+          (multiple-value-bind (qcols qrows)
+              (exec-select q db params ec)
+            (unless (= (length qcols) expected)
+              (error 'sql-runtime-error :code "42601"
+                     :message "number of columns does not match number of values"))
+            (cond
+              ((null qrows)
+               (dolist (ci idxs)
+                 (setf (aref nr ci) +sql-null+)))
+              ((cdr qrows)
+               (error 'sql-runtime-error :code "21000"
+                      :message "more than one row returned by a subquery used as an expression"))
+              (t
+               (let ((qrow (first qrows))
+                     (j 0))
+                 (unless (and (vectorp qrow) (= (length qrow) expected))
+                   (error 'sql-runtime-error :code "42601"
+                          :message "number of columns does not match number of values"))
+                 (dolist (ci idxs)
+                   (setf (aref nr ci) (aref qrow j))
+                   (incf j)))))))
+        (setf (aref nr (car s))
+              (if (eq (cdr s) :default)
+                  (if tbl
+                      (%eval-col-default tbl (car s) db params)
+                      +sql-null+)
+                  (eval-expr (cdr s) ec))))))
+
 (defun resolve-assignment-columns (tbl sets)
   "Resolve the column names of an assignment list SETS against TBL, refusing
-unknown or generated target columns.  Duplicate target columns are permitted
-matching SQLite 3.53.1 (the last assignment wins)."
-  (let ((cnames (table-col-names tbl)))
-    (mapcar (lambda (s)
-              (let ((cn (car s)))
-                (let ((pos (position cn cnames :test #'string=)))
-                  (unless pos
-                    (error 'sql-runtime-error :code "42703"
-                           :message (format nil "no such column: ~A" cn)))
-                  (when (colinfo-generated-expr (aref (asql-table-columns tbl) pos))
-                    (error 'sql-runtime-error :code "42000"
-                           :message (format nil "cannot UPDATE generated column \"~A\"" cn)))
-                  (cons pos (cdr s)))))
-            sets)))
+unknown or generated target columns (and duplicate targets when multi-column
+subquery SET entries are present).  Plain duplicate target columns remain
+permitted in SQLite mode (the last assignment wins)."
+  (%resolve-assignment-entries (table-col-names tbl) (asql-table-columns tbl) sets))
 
 (defvar *insert-cols-cache* (make-hash-table :test 'eq)
   "Bounded cache mapping a table's column vector (EQ identity) to the last
@@ -2672,6 +2809,10 @@ ON CONFLICT DO UPDATE without a target is refused with SQLSTATE 42601."
         (when (null target)
           (error 'sql-runtime-error :code "42601"
                  :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+        (when (and (consp target) (eq (car target) :target-elems))
+          (error 'sql-runtime-error
+                 :code (if (postgres-dialect-p) "42P10" "42601")
+                 :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
         (let ((cnames (table-col-names tbl))
               (idxs nil))
           (dolist (cname target)
@@ -2830,8 +2971,9 @@ UPDATE SET/WHERE when the target table's base name/alias is \"excluded\"."
                               expr))))
           (expr-refs-excluded-p where)
           (dolist (s sets)
-            (unless (eq (cdr s) :default)
-              (expr-refs-excluded-p (cdr s)))))))))
+            (let ((e (%assignment-entry-expr s)))
+              (when e
+                (expr-refs-excluded-p e)))))))))
 
 (defun upsert-do-update (st cand existing &optional (sets nil sets-p) (uwhere nil uwhere-p))
   "ON CONFLICT DO UPDATE: rewrite the conflicting row EXISTING from CAND."
@@ -2862,12 +3004,8 @@ UPDATE SET/WHERE when the target table's base name/alias is \"excluded\"."
         (let* ((nr (vec-copy existing))
                (others (remove existing rows :test #'eq))
                (tkey (asql-table-name tbl))
-               (setcols (set-column-names tbl eff-sets)))
-          (dolist (s eff-sets)
-            (setf (aref nr (car s))
-                  (if (eq (cdr s) :default)
-                      (%eval-col-default tbl (car s) db params)
-                      (eval-expr (cdr s) ec))))
+               (setcols (%resolved-set-column-names tbl eff-sets)))
+          (%apply-update-assignments tbl nr eff-sets ec db params)
           (compute-generated-columns tbl nr db params)
           (signal-violation (row-violation tbl nr others db params))
           (unless (eq (fire-trigger-phase db tkey :before :update setcols params
@@ -2975,7 +3113,7 @@ restores the pre-statement rows."
              (c-where (fourth cl)))
         (when (eq c-action :update)
           (%check-pg-excluded-ambiguity alias c-sets c-where)
-          (push (set-column-names tbl c-sets) update-setcols-list))
+          (push (%resolved-set-column-names tbl c-sets) update-setcols-list))
         (push (list c-target c-action c-sets c-where) resolved-clauses)))
     (setq resolved-clauses (nreverse resolved-clauses)
           update-setcols-list (nreverse update-setcols-list))
@@ -3060,14 +3198,7 @@ Signals 42P01 when neither exists."
 
 (defun %resolve-assignment-columns-by-names (cnames sets)
   "Resolve assignment list SETS against column name sequence CNAMES (no generated check)."
-  (mapcar (lambda (s)
-            (let* ((cn (car s))
-                   (pos (position cn cnames :test #'string=)))
-              (unless pos
-                (error 'sql-runtime-error :code "42703"
-                       :message (format nil "no such column: ~A" cn)))
-              (cons pos (cdr s))))
-          sets))
+  (%resolve-assignment-entries cnames nil sets))
 
 (defun exec-insert-view-instead-of (db stmt params view)
   "Handle INSERT into VIEW via INSTEAD OF INSERT triggers.
@@ -3117,7 +3248,7 @@ Callable from EXEC-INSERT when target is a view."
            (cnamev (cdr (first groups)))
            (vrows (rsource-rows src))
            (resolved (%resolve-assignment-columns-by-names cnamev (stmt-update-sets stmt)))
-           (setcols (mapcar (lambda (s) (aref cnamev (car s))) resolved))
+           (setcols (%resolved-set-column-names-by-vec cnamev resolved))
            (where (stmt-update-where stmt))
            (from (stmt-update-from stmt))
            (returning (stmt-update-returning stmt))
@@ -3128,6 +3259,8 @@ Callable from EXEC-INSERT when target is a view."
            (allgroups (when fsrc (append groups fgroups)))
            (ret-rows nil)
            (snap (snapshot-trigger-state db)))
+      (when (some #'%multi-col-set-p resolved)
+        (%validate-multi-col-subqueries resolved alias cnamev db fgroups))
       (when returning
         (validate-returning-subqueries returning alias cnamev db fgroups))
       (handler-case
@@ -3146,11 +3279,7 @@ Callable from EXEC-INSERT when target is a view."
                       (setq match ec))))
               (when match
                 (let ((nr (vec-copy r)))
-                  (dolist (s resolved)
-                    (setf (aref nr (car s))
-                          (if (eq (cdr s) :default)
-                              +sql-null+
-                              (eval-expr (cdr s) match))))
+                  (%apply-update-assignments nil nr resolved match db params)
                   (when (funcall 'exec-instead-of-triggers
                                  db vname :update params r nr setcols)
                     (when rplan
@@ -3503,7 +3632,8 @@ through to general EXEC-UPDATE with zero mutation."
         (ctes (stmt-update-ctes stmt))
         (where (stmt-update-where stmt))
         (sets (stmt-update-sets stmt)))
-    (when (or from returning ctes (null where) (null sets))
+    (when (or from returning ctes (null where) (null sets)
+              (some #'%multi-col-set-p sets))
       (return-from %exec-update-pk-fast nil)))
   (when (or (%sql-name-has-dot-p tname)
             (asql-db-foreign-keys db)
@@ -3712,6 +3842,7 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
         (where (stmt-update-where stmt))
         (sets (stmt-update-sets stmt)))
     (when (or from returning ctes (null where) (null sets)
+              (some #'%multi-col-set-p sets)
               (asql-table-without-rowid tbl)
               (not (asql.sql::in-expr-p where))
               (asql.sql::in-expr-not-p where)
@@ -3853,12 +3984,118 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
               (setq *exec-update-pk-fast-hit* t)
               (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count)))))))))
 
+(defun %exec-update-triggered-multi-col (db stmt params tbl alias cnamev groups resolved setcols)
+  "Triggered UPDATE path supporting S235 (:multi-col idxs subq) assignments.
+Evaluates every matching row's assignments against the pre-UPDATE snapshot
+before firing triggers so correlated self-subqueries observe statement snapshot
+visibility and 21000/42601 errors abort with zero trigger or row side effects.
+Any trigger or constraint error rolls back all tables via CALL-TRIGGERED-STATEMENT."
+  (call-triggered-statement
+   db
+   (lambda ()
+     (let* ((tname (stmt-update-table stmt))
+            (where (stmt-update-where stmt))
+            (from (stmt-update-from stmt))
+            (returning (stmt-update-returning stmt))
+            (tkey (asql-table-name tbl))
+            (orig (copy-list (asql-table-rows tbl)))
+            (src (when from (build-from from db params nil)))
+            (fgroups (when src (rsource-groups src)))
+            (frows (when src (rsource-rows src)))
+            (allgroups (when src (append groups fgroups)))
+            (pg-ret-from (and (postgres-dialect-p) returning from))
+            (rplan (when returning
+                     (if pg-ret-from
+                         (%returning-plan-groups returning allgroups)
+                         (returning-plan returning alias cnamev))))
+            (planned nil)
+            (count 0)
+            (changed nil)
+            (ret-rows nil))
+       (%validate-multi-col-subqueries resolved alias cnamev db fgroups)
+       (when (and pg-ret-from rplan)
+         (validate-returning-subqueries returning alias cnamev db fgroups))
+       (validate-active-triggers db tbl :update setcols)
+       ;; Phase 1: evaluate all matched rows against the pre-statement snapshot.
+       (dolist (r orig)
+         (if from
+             (let ((matched nil))
+               (dolist (fr frows)
+                 (unless matched
+                   (let ((ec (make-ectx :frame (row->frame allgroups (concat-rows r fr))
+                                        :outers nil :db db :params params)))
+                     (when (or (null where) (sql-truthy-p (eval-expr where ec)))
+                       (let ((nr (vec-copy r)))
+                         (%apply-update-assignments tbl nr resolved ec db params)
+                         (compute-generated-columns tbl nr db params)
+                         (push (list r nr fr) planned)
+                         (setq matched t)))))))
+             (let ((ec (make-ectx :frame (row->frame groups r)
+                                  :outers nil :db db :params params)))
+               (when (or (null where) (sql-truthy-p (eval-expr where ec)))
+                 (let ((nr (vec-copy r)))
+                   (%apply-update-assignments tbl nr resolved ec db params)
+                   (compute-generated-columns tbl nr db params)
+                   (push (list r nr nil) planned))))))
+       (setq planned (nreverse planned))
+       ;; Phase 2: fire BEFORE/AFTER triggers, install, validate, and collect RETURNING.
+       (let ((*validated-trigger-key* (list tkey :update (or setcols t)))
+             (before-trs (collect-triggers db tkey :update :before setcols))
+             (after-trs (collect-triggers db tkey :update :after setcols)))
+         (dolist (item planned)
+           (let ((r (first item))
+                 (newrow (second item))
+                 (match-fr (third item)))
+             (when (fboundp 'fts5-reject-locale-blob)
+               (funcall 'fts5-reject-locale-blob db tbl (list newrow)))
+             (unless (eq (%fire-trigger-list db before-trs tkey :update setcols params
+                                             r newrow)
+                         :ignore)
+               (let ((rows (asql-table-rows tbl)))
+                 (if (member r rows :test #'eq)
+                     (setf (asql-table-rows tbl) (substitute newrow r rows :test #'eq))
+                     (setf (asql-table-rows tbl) (append rows (list newrow)))))
+               (clear-table-row-caches tbl)
+               (validate-row-set tbl (asql-table-rows tbl) (list newrow) db params)
+               (incf count)
+               (push newrow changed)
+               (when (and pg-ret-from rplan)
+                 (let ((ret-ec (make-ectx
+                                :frame (row->frame allgroups (concat-rows newrow match-fr))
+                                :outers nil :db db :params params)))
+                   (push (mapcar (lambda (p) (eval-expr (car p) ret-ec)) rplan)
+                         ret-rows)))
+               (%fire-trigger-list db after-trs tkey :update setcols params
+                                   r newrow)))))
+       (when (> count 0)
+         (fk-enforce-parent-change db tname orig (asql-table-rows tbl) params :update)
+         (when (fboundp 'sort-without-rowid-rows)
+           (funcall 'sort-without-rowid-rows tbl))
+         (db-mark-table-dirty db tname))
+       (let ((changed (nreverse changed))
+             (ret-rows (nreverse ret-rows)))
+         (if rplan
+             (make-exec-result :columns (mapcar #'cdr rplan)
+                               :rows (if pg-ret-from
+                                         ret-rows
+                                         (mapcar (lambda (r)
+                                                   (returning-eval rplan alias cnamev r
+                                                                   db params))
+                                                 changed))
+                               :command-p t :tag (format nil "UPDATE ~D" count))
+             (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count))))))))
+
 (defun exec-update (db stmt params)
+  (when (and (not (postgres-dialect-p))
+             (some #'%multi-col-set-p (stmt-update-sets stmt)))
+    (error 'sql-unsupported-error
+           :message "multi-column SET from subquery is not supported in SQLite mode"))
   (when (stmt-update-where stmt)
     (window-check-misuse (stmt-update-where stmt) "WHERE"))
   (dolist (s (stmt-update-sets stmt))
-    (unless (eq (cdr s) :default)
-      (window-check-misuse (cdr s) "UPDATE")))
+    (let ((e (%assignment-entry-expr s)))
+      (when e
+        (window-check-misuse e "UPDATE"))))
   (when (stmt-update-returning stmt)
     (dolist (it (stmt-update-returning stmt))
       (window-check-misuse (select-item-expr it) "RETURNING")))
@@ -3870,7 +4107,8 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
        (stmt-update-returning stmt)
        (stmt-update-from stmt)
        (loop for s in (stmt-update-sets stmt)
-             unless (eq (cdr s) :default) collect (cdr s)))
+             for e = (%assignment-entry-expr s)
+             when e collect e))
       (when (eq kind :view)
         (return-from exec-update (exec-update-view-instead-of db stmt params target)))
       (let* ((tbl target)
@@ -3884,8 +4122,8 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                       (and (stmt-update-from stmt)
                            (%from-touches-temp-p db (stmt-update-from stmt) cte-names))
                       (some (lambda (pair)
-                              (and (not (eq (cdr pair) :default))
-                                   (%expr-touches-temp-p db (cdr pair) cte-names)))
+                              (let ((e (%assignment-entry-expr pair)))
+                                (and e (%expr-touches-temp-p db e cte-names))))
                             (stmt-update-sets stmt))
                       (and (stmt-update-where stmt)
                            (%expr-touches-temp-p db (stmt-update-where stmt) cte-names)))
@@ -3901,11 +4139,15 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
         (let* ((cnamev (table-col-name-vec tbl))
                (groups (list (cons alias cnamev)))
                (resolved (resolve-assignment-columns tbl (stmt-update-sets stmt)))
+               (has-multi (some #'%multi-col-set-p resolved))
+               (setcols (%resolved-set-column-names tbl resolved))
                (where (stmt-update-where stmt))
                (from (stmt-update-from stmt))
                (returning (stmt-update-returning stmt))
                (rplan nil)
+               (from-allgroups nil)
                (ret-rows nil)
+               (ret-pairs nil)
                (new-rows nil)
                (changed nil)
                (count 0))
@@ -3914,71 +4156,68 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
             (validate-returning-subqueries returning alias cnamev db))
           (when (and returning from (not (postgres-dialect-p)))
             (setq rplan (returning-plan returning alias cnamev)))
-          (when (trigger-fire-enabled-p db (asql-table-name tbl) :update
-                                        (set-column-names tbl resolved))
+          (when (trigger-fire-enabled-p db (asql-table-name tbl) :update setcols)
             (when (and (postgres-dialect-p) returning from)
               (let ((src (build-from from db params nil)))
                 (validate-returning-subqueries returning alias cnamev db (rsource-groups src))))
             (return-from exec-update
               (progn
                 (db-mark-dirty-structural db t)
-                (exec-update-triggered db stmt params))))
-        (if from
-            ;; UPDATE ... FROM: nested loop of every target row against the FROM
-            ;; sources; the first matching source row updates the target row (SQLite
-            ;; leaves the choice unspecified, this picks a deterministic first match)
-            (let* ((src (build-from from db params nil))
-                   (fgroups (rsource-groups src))
-                   (frows (rsource-rows src))
-                   (allgroups (append groups fgroups)))
-              (when returning
-                (validate-returning-subqueries returning alias cnamev db fgroups)
-                (when (postgres-dialect-p)
-                  (setq rplan (%returning-plan-groups returning allgroups))))
-              (dolist (r (asql-table-rows tbl))
-                (let ((match nil)
-                      (match-fr nil))
-                  (dolist (fr frows)
-                    (unless match
-                      (let ((ec (make-ectx :frame (row->frame allgroups (concat-rows r fr))
-                                           :outers nil :db db :params params)))
-                        (when (or (null where) (sql-truthy-p (eval-expr where ec)))
-                          (setq match ec
-                                match-fr fr)))))
-                  (if match
-                      (let ((nr (vec-copy r)))
-                        (dolist (s resolved)
-                          (setf (aref nr (car s))
-                                (if (eq (cdr s) :default)
-                                    (%eval-col-default tbl (car s) db params)
-                                    (eval-expr (cdr s) match))))
-                        (compute-generated-columns tbl nr db params)
-                        (incf count)
-                        (push nr changed)
-                        (push nr new-rows)
-                        (when (and (postgres-dialect-p) rplan)
-                          (let ((ret-ec (make-ectx
-                                         :frame (row->frame allgroups (concat-rows nr match-fr))
-                                         :outers nil :db db :params params)))
-                            (push (mapcar (lambda (p) (eval-expr (car p) ret-ec)) rplan)
-                                  ret-rows))))
-                      (push r new-rows))))
-              (setq ret-rows (nreverse ret-rows)))
-            (dolist (r (asql-table-rows tbl))
-              (let* ((frame (row->frame groups r))
-                     (ec (make-ectx :frame frame :outers nil :db db :params params)))
-                (if (or (null where) (sql-truthy-p (eval-expr where ec)))
-                    (let ((nr (vec-copy r)))
-                      (dolist (s resolved)
-                        (setf (aref nr (car s))
-                              (if (eq (cdr s) :default)
-                                  (%eval-col-default tbl (car s) db params)
-                                  (eval-expr (cdr s) ec))))
-                      (compute-generated-columns tbl nr db params)
-                      (incf count)
-                      (push nr changed)
-                      (push nr new-rows))
-                    (push r new-rows)))))
+                (if has-multi
+                    (%exec-update-triggered-multi-col db stmt params tbl alias cnamev
+                                                      groups resolved setcols)
+                    (exec-update-triggered db stmt params)))))
+          (if from
+              ;; UPDATE ... FROM: nested loop of every target row against the FROM
+              ;; sources; the first matching source row updates the target row (SQLite
+              ;; leaves the choice unspecified, this picks a deterministic first match)
+              (let* ((src (build-from from db params nil))
+                     (fgroups (rsource-groups src))
+                     (frows (rsource-rows src))
+                     (allgroups (append groups fgroups)))
+                (setq from-allgroups allgroups)
+                (when has-multi
+                  (%validate-multi-col-subqueries resolved alias cnamev db fgroups))
+                (when returning
+                  (validate-returning-subqueries returning alias cnamev db fgroups)
+                  (when (postgres-dialect-p)
+                    (setq rplan (%returning-plan-groups returning allgroups))))
+                (dolist (r (asql-table-rows tbl))
+                  (let ((match nil)
+                        (match-fr nil))
+                    (dolist (fr frows)
+                      (unless match
+                        (let ((ec (make-ectx :frame (row->frame allgroups (concat-rows r fr))
+                                             :outers nil :db db :params params)))
+                          (when (or (null where) (sql-truthy-p (eval-expr where ec)))
+                            (setq match ec
+                                  match-fr fr)))))
+                    (if match
+                        (let ((nr (vec-copy r)))
+                          (%apply-update-assignments tbl nr resolved match db params)
+                          (compute-generated-columns tbl nr db params)
+                          (incf count)
+                          (push nr changed)
+                          (push nr new-rows)
+                          (when (and (postgres-dialect-p) rplan)
+                            (push (cons nr match-fr) ret-pairs)))
+                        (push r new-rows))))
+                (when (and (postgres-dialect-p) rplan)
+                  (setq ret-pairs (nreverse ret-pairs))))
+              (progn
+                (when has-multi
+                  (%validate-multi-col-subqueries resolved alias cnamev db))
+                (dolist (r (asql-table-rows tbl))
+                  (let* ((frame (row->frame groups r))
+                         (ec (make-ectx :frame frame :outers nil :db db :params params)))
+                    (if (or (null where) (sql-truthy-p (eval-expr where ec)))
+                        (let ((nr (vec-copy r)))
+                          (%apply-update-assignments tbl nr resolved ec db params)
+                          (compute-generated-columns tbl nr db params)
+                          (incf count)
+                          (push nr changed)
+                          (push nr new-rows))
+                        (push r new-rows))))))
         (setq new-rows (nreverse new-rows)
               changed (nreverse changed))
         (when (> count 0)
@@ -3988,15 +4227,14 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
           ;; rewrote; skip full-table uniqueness, snapshot-all-table-rows, and
           ;; fk-enforce-parent-change when no updated column affects them.
           (let* ((cols (asql-table-columns tbl))
+                 (tidxs (%resolved-target-indices resolved))
+                 (tnames setcols)
                  (has-gen (dotimes (i (length cols) nil)
                             (when (colinfo-generated-expr (aref cols i))
                               (return t))))
                  (touches-unique
                    (or has-gen
-                       (let ((tidxs (mapcar #'car resolved))
-                             (tnames (mapcar (lambda (s) (colinfo-name (aref cols (car s))))
-                                             resolved))
-                             (ih (asql-db-indexes db))
+                       (let ((ih (asql-db-indexes db))
                              (tbl-name (asql-table-name tbl)))
                          (or (some (lambda (ucs)
                                      (some (lambda (ci) (member ci tidxs :test #'=)) ucs))
@@ -4021,25 +4259,20 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                         (or has-gen
                             (let ((specs (fk-child-specs-referencing db tname tbl)))
                               (when specs
-                                (let ((tnames (mapcar (lambda (s) (colinfo-name (aref cols (car s))))
-                                                      resolved)))
-                                  (some (lambda (sp)
-                                          (let ((pcols (third (third sp))))
-                                            (or (null pcols)
-                                                (some (lambda (pc) (member pc tnames :test #'string=))
-                                                      pcols))))
-                                        specs)))))))
+                                (some (lambda (sp)
+                                        (let ((pcols (third (third sp))))
+                                          (or (null pcols)
+                                              (some (lambda (pc) (member pc tnames :test #'string=))
+                                                    pcols))))
+                                      specs))))))
                  (touches-child-fk
                    (and (asql-db-foreign-keys db)
                         (or has-gen
-                            (let ((tidxs (mapcar #'car resolved))
-                                  (tnames (mapcar (lambda (s) (colinfo-name (aref cols (car s))))
-                                                  resolved)))
-                              (or (some (lambda (ci) (colinfo-fks (aref cols ci))) tidxs)
-                                  (some (lambda (tfk)
-                                          (some (lambda (cn) (member cn tnames :test #'string=))
-                                                (first tfk)))
-                                        (asql-table-foreign-keys tbl)))))))
+                            (or (some (lambda (ci) (colinfo-fks (aref cols ci))) tidxs)
+                                (some (lambda (tfk)
+                                        (some (lambda (cn) (member cn tnames :test #'string=))
+                                              (first tfk)))
+                                      (asql-table-foreign-keys tbl))))))
                  (self-fk-cascade-p
                    (and touches-parent-fk
                         (some (lambda (spec)
@@ -4094,7 +4327,15 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                   (sort-without-rowid-rows tbl))
                 (progn
                   (setf (asql-table-rows tbl) (sort-without-rowid-row-list tbl new-rows))
-                  (clear-table-row-caches tbl)))))
+                  (clear-table-row-caches tbl)))
+            (when (and from (postgres-dialect-p) rplan)
+              (setq ret-rows
+                    (mapcar (lambda (pr)
+                              (let ((ret-ec (make-ectx
+                                             :frame (row->frame from-allgroups (concat-rows (car pr) (cdr pr)))
+                                             :outers nil :db db :params params)))
+                                (mapcar (lambda (p) (eval-expr (car p) ret-ec)) rplan)))
+                            ret-pairs)))))
         (when (zerop count)
           (setf (asql-table-rows tbl) (sort-without-rowid-row-list tbl new-rows)))
         (clear-table-row-caches tbl)
@@ -5225,7 +5466,9 @@ the last remaining column is refused loudly rather than left dangling."
            (setf (gethash tn reads) t))
          (%ssi-collect-from-reads (asql.sql::stmt-update-from stmt) reads inner-ctes)
          (dolist (pair (stmt-update-sets stmt))
-           (%ssi-collect-expr-reads (cdr pair) reads inner-ctes))
+           (let ((e (%assignment-entry-expr pair)))
+             (when e
+               (%ssi-collect-expr-reads e reads inner-ctes))))
          (%ssi-collect-expr-reads (stmt-update-where stmt) reads inner-ctes)))
       ((stmt-delete-p stmt)
        (let ((tn (string-downcase (stmt-delete-table stmt)))
