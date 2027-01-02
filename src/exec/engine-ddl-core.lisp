@@ -164,11 +164,19 @@ collation (NOCASE / RTRIM / BINARY).  Returns :NULL if any key part is NULL."
          (allow-main (or (null s) (string= s "main") (string= s "public")))
          (attached-p (and s (not allow-temp) (not allow-main)
                           (attached-schema db s)))
+         (pg-schema-p (and s (not allow-temp) (not allow-main) (not attached-p)
+                           (postgres-dialect-p)
+                           (fboundp 'schema-exists-p)
+                           (funcall 'schema-exists-p db s)))
          (tt (and allow-temp (gethash name (db-temp-tables db))))
          (tv (and allow-temp (gethash name (db-temp-views db))))
-         (mv (and allow-main (gethash name (db-main-views db))))
+         (mv (cond (allow-main (gethash name (db-main-views db)))
+                   (pg-schema-p (gethash (concatenate 'string s "." name)
+                                         (db-main-views db)))
+                   (t nil)))
          (mt (cond (allow-main (and db (find-table db name)))
-                   (attached-p (and db (find-table db (concatenate 'string s "." name))))
+                   ((or attached-p pg-schema-p)
+                    (and db (find-table db (concatenate 'string s "." name))))
                    (t nil))))
     (cond (tt (values :table tt))
           (tv (values :view tv))
@@ -2550,6 +2558,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
+      (stmt-create-schema-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
       (asql.sql::stmt-attach-partition-p stmt)
@@ -2575,6 +2584,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
+      (stmt-create-schema-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
       (asql.sql::stmt-attach-partition-p stmt)
@@ -3107,6 +3117,7 @@ containing only resolved permanent target names when mixed."
                      ((stmt-create-virtual-table-p stmt) (exec-create-virtual-table db stmt))
                      ((stmt-create-view-p stmt) (exec-create-view db stmt))
                      ((stmt-drop-view-p stmt) (exec-drop-view db stmt))
+                     ((stmt-create-schema-p stmt) (exec-create-schema db stmt))
                      ((%stmt-create-type-p stmt)
                       (unless (postgres-dialect-p)
                         (error 'sql-unsupported-error
@@ -4248,7 +4259,8 @@ TEMP views, and TEMP autoinc entries.  Delegates permanent tables to ddl.lisp."
       (setf (attached-schema-indexes sc) (make-hash-table :test 'equal))))
 
 (defun db-tables-for (db name)
-  "The table hash an object named NAME lives in: its ATTACHed schema or main.
+  "The table hash an object named NAME lives in: its ATTACHed schema, a
+registered PostgreSQL schema (stored in main under its qualified key), or main.
 An unknown schema qualifier is refused loudly (SQLite's unknown database)."
   (multiple-value-bind (schema base) (db-schema-qualifier name)
     (declare (ignore base))
@@ -4257,6 +4269,10 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
         ((null ns) (asql-db-tables db))
         (t (let ((sc (attached-schema db ns)))
              (cond (sc (%attached-tables sc))
+                   ((and (postgres-dialect-p)
+                         (fboundp 'schema-exists-p)
+                         (funcall 'schema-exists-p db ns))
+                    (asql-db-tables db))
                    (t (error 'sql-runtime-error :code "HY000"
                              :message (format nil "unknown database ~A" schema))))))))))
 
@@ -4279,7 +4295,8 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
           (asql-db-indexes db)))))
 
 (defun find-table (db name)
-  "The table NAME names (schema-qualified through an ATTACHed schema or main)."
+  "The table NAME names (schema-qualified through an ATTACHed schema, a
+registered PostgreSQL schema, or main)."
   (when (stringp name)
     (multiple-value-bind (schema base) (db-schema-qualifier name)
       (let ((ns (db-normal-schema-name schema)))
@@ -4288,7 +4305,12 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
           (t (let ((sc (attached-schema db ns)))
                (cond (sc (let ((ht (attached-schema-tables sc)))
                            (and ht (gethash (concatenate 'string ns "." base) ht))))
-                     (t (gethash name (asql-db-tables db)))))))))))
+                     (t (or (gethash name (asql-db-tables db))
+                            (and (postgres-dialect-p)
+                                 (fboundp 'schema-exists-p)
+                                 (funcall 'schema-exists-p db ns)
+                                 (gethash (concatenate 'string ns "." base)
+                                          (asql-db-tables db)))))))))))))
 
 (defun exec-attach (db stmt params)
   "ATTACH [DATABASE] target AS name: delegates to EXEC-ATTACH-IMPL when loaded;
@@ -5722,3 +5744,762 @@ Returns (VALUES updated-infos clean-uniques)."
                     (%invalidate-index-flags-cache))))))))
       (unless temp (db-mark-schema-dirty db))
       (make-exec-result :command-p t :tag "CREATE TABLE")))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL CREATE SCHEMA (Wave 46 S223)
+;;;; ---------------------------------------------------------------------------
+
+(defun %schema-helpers-available-p ()
+  "True when S222's schema catalog helpers (REGISTER-SCHEMA and SCHEMA-EXISTS-P)
+and a usable catalog snapshot/restore pair for the active
+*DB-TYPE-CATALOG-LOCK* ownership state are bound."
+  (and (fboundp 'register-schema)
+       (fboundp 'schema-exists-p)
+       (%inherits-snapshot-pair-available-p)))
+
+(defun %require-schema-helpers ()
+  "Fail explicitly before mutating state if S222 schema catalog helpers or
+snapshot/restore hooks are missing or only partially loaded."
+  (unless (%schema-helpers-available-p)
+    (error 'sql-unsupported-error
+           :message "schema catalog helpers are incomplete or unavailable")))
+
+(defun %schema-qualify-name (schema-lc name)
+  "Qualify unqualified NAME with SCHEMA-LC prefix (`schema.name').
+Already schema-qualified names, non-strings, and objects in `public'/`main'
+are returned unchanged."
+  (if (and (stringp name)
+           (> (length name) 0)
+           (not (%sql-name-has-dot-p name))
+           (db-normal-schema-name schema-lc))
+      (concatenate 'string schema-lc "." name)
+      name))
+
+(defun %schema-qualify-fk-def (schema-lc fk)
+  "Return a fresh FK-DEF copy with unqualified PARENT qualified by SCHEMA-LC,
+without mutating FK."
+  (if (and (fk-def-p fk)
+           (stringp (asql.sql::fk-def-parent fk))
+           (not (%sql-name-has-dot-p (asql.sql::fk-def-parent fk)))
+           (db-normal-schema-name schema-lc))
+      (let ((nfk (asql.sql::copy-fk-def fk)))
+        (setf (asql.sql::fk-def-parent nfk)
+              (%schema-qualify-name schema-lc (asql.sql::fk-def-parent fk)))
+        nfk)
+      fk))
+
+(defun %schema-qualify-col-def (schema-lc cd)
+  "Return a COL-DEF copy with unqualified FK REFERENCES qualified by SCHEMA-LC,
+without mutating CD or its FK-DEF entries."
+  (if (col-def-p cd)
+      (let ((refs (col-def-references cd)))
+        (if (and refs (db-normal-schema-name schema-lc)
+                 (some (lambda (fk)
+                         (and (fk-def-p fk)
+                              (stringp (asql.sql::fk-def-parent fk))
+                              (not (%sql-name-has-dot-p (asql.sql::fk-def-parent fk)))))
+                       refs))
+            (let ((ncd (asql.sql::copy-col-def cd)))
+              (setf (col-def-references ncd)
+                    (mapcar (lambda (fk) (%schema-qualify-fk-def schema-lc fk)) refs))
+              ncd)
+            cd))
+      cd))
+
+(defun %schema-reject-attached-target (db obj-name)
+  "Reject OBJ-NAME if it qualifies an ATTACHed database schema, because
+CREATE SCHEMA rollback covers main/temp catalogs only (not attached DBs)."
+  (when (and (stringp obj-name) (asql-db-attached db))
+    (multiple-value-bind (sc base) (db-schema-qualifier obj-name)
+      (declare (ignore base))
+      (let ((ns (db-normal-schema-name sc)))
+        (when (and ns (attached-schema db ns))
+          (error 'sql-runtime-error :code "0A000"
+                 :message (format nil "cannot target attached database \"~A\" inside CREATE SCHEMA"
+                                  ns)))))))
+
+(defun %schema-preflight-elements (db elements)
+  "Validate all CREATE SCHEMA ELEMENTS before registering the schema or
+mutating any catalog state: reject unsupported element kinds (42601) and any
+target (including TEMP elements, trigger tables, and partition parents)
+referencing an ATTACHed database (0A000)."
+  (dolist (el elements)
+    (cond
+      ((stmt-create-table-p el)
+       (%schema-reject-attached-target db (stmt-create-table-name el))
+       (when (asql.sql::stmt-create-table-partition-of el)
+         (%schema-reject-attached-target db (asql.sql::stmt-create-table-partition-of el))))
+      ((stmt-create-table-as-p el)
+       (%schema-reject-attached-target db (stmt-create-table-as-name el)))
+      ((stmt-create-view-p el)
+       (%schema-reject-attached-target db (stmt-create-view-name el)))
+      ((stmt-create-index-p el)
+       (%schema-reject-attached-target db (stmt-create-index-name el))
+       (%schema-reject-attached-target db (stmt-create-index-table el)))
+      ((stmt-create-trigger-p el)
+       (%schema-reject-attached-target db (stmt-create-trigger-name el))
+       (%schema-reject-attached-target db (stmt-create-trigger-table el)))
+      (t
+       (error 'sql-runtime-error :code "42601"
+              :message (format nil "unsupported element in CREATE SCHEMA: ~S" el))))))
+
+(defun %schema-local-name-of (el)
+  "Return the lowercased unqualified object name created by permanent element EL,
+or NIL when EL is temp, unnamed, or already schema-qualified."
+  (let ((nm (cond
+              ((and (stmt-create-table-p el) (not (stmt-create-table-temp el)))
+               (stmt-create-table-name el))
+              ((and (stmt-create-table-as-p el) (not (stmt-create-table-as-temp el)))
+               (stmt-create-table-as-name el))
+              ((and (stmt-create-view-p el) (not (stmt-create-view-temp el)))
+               (stmt-create-view-name el))
+              (t nil))))
+    (when (and (stringp nm) (> (length nm) 0) (not (%sql-name-has-dot-p nm)))
+      (string-downcase nm))))
+
+(defun %schema-qualify-window-spec (schema-lc local-names w ctes)
+  (when w
+    (let ((nw (asql.sql::copy-window-spec w)))
+      (setf (asql.sql::window-spec-partition nw)
+            (mapcar (lambda (e) (%schema-qualify-expr schema-lc local-names e ctes))
+                    (asql.sql::window-spec-partition w))
+            (asql.sql::window-spec-order-by nw)
+            (mapcar (lambda (oi) (%schema-qualify-order-item schema-lc local-names oi ctes))
+                    (asql.sql::window-spec-order-by w)))
+      nw)))
+
+(defun %schema-qualify-order-item (schema-lc local-names oi ctes)
+  (if (asql.sql::order-item-p oi)
+      (let ((noi (asql.sql::copy-order-item oi)))
+        (setf (asql.sql::order-item-expr noi)
+              (%schema-qualify-expr schema-lc local-names (asql.sql::order-item-expr oi) ctes))
+        noi)
+      oi))
+
+(defun %schema-qualify-select-item (schema-lc local-names si ctes)
+  (if (asql.sql::select-item-p si)
+      (let ((nsi (asql.sql::copy-select-item si)))
+        (setf (asql.sql::select-item-expr nsi)
+              (%schema-qualify-expr schema-lc local-names (asql.sql::select-item-expr si) ctes))
+        nsi)
+      si))
+
+(defun %schema-qualify-expr (schema-lc local-names e ctes)
+  "Return a non-mutating copy of expression E with any unqualified table-refs
+matching LOCAL-NAMES (and not shadowed by CTES) qualified to SCHEMA-LC."
+  (when e
+    (cond
+      ((asql.sql::subquery-expr-p e)
+       (let ((ne (asql.sql::copy-subquery-expr e)))
+         (setf (asql.sql::subquery-expr-query ne)
+               (%schema-qualify-query-ast schema-lc local-names
+                                          (asql.sql::subquery-expr-query e) ctes))
+         ne))
+      ((asql.sql::exists-expr-p e)
+       (let ((ne (asql.sql::copy-exists-expr e)))
+         (setf (asql.sql::exists-expr-query ne)
+               (%schema-qualify-query-ast schema-lc local-names
+                                          (asql.sql::exists-expr-query e) ctes))
+         ne))
+      ((asql.sql::in-expr-p e)
+       (let ((ne (asql.sql::copy-in-expr e)))
+         (setf (asql.sql::in-expr-arg ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::in-expr-arg e) ctes)
+               (asql.sql::in-expr-items ne)
+               (mapcar (lambda (it) (%schema-qualify-expr schema-lc local-names it ctes))
+                       (asql.sql::in-expr-items e))
+               (asql.sql::in-expr-query ne)
+               (%schema-qualify-query-ast schema-lc local-names
+                                          (asql.sql::in-expr-query e) ctes))
+         ne))
+      ((asql.sql::quantified-expr-p e)
+       (let ((ne (asql.sql::copy-quantified-expr e)))
+         (setf (asql.sql::quantified-expr-left ne)
+               (%schema-qualify-expr schema-lc local-names
+                                     (asql.sql::quantified-expr-left e) ctes)
+               (asql.sql::quantified-expr-query ne)
+               (%schema-qualify-query-ast schema-lc local-names
+                                          (asql.sql::quantified-expr-query e) ctes))
+         ne))
+      ((asql.sql::unary-expr-p e)
+       (let ((ne (asql.sql::copy-unary-expr e)))
+         (setf (asql.sql::unary-expr-arg ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::unary-expr-arg e) ctes))
+         ne))
+      ((asql.sql::binary-expr-p e)
+       (let ((ne (asql.sql::copy-binary-expr e)))
+         (setf (asql.sql::binary-expr-left ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::binary-expr-left e) ctes)
+               (asql.sql::binary-expr-right ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::binary-expr-right e) ctes))
+         ne))
+      ((asql.sql::func-expr-p e)
+       (let ((ne (asql.sql::copy-func-expr e)))
+         (setf (asql.sql::func-expr-args ne)
+               (mapcar (lambda (a) (%schema-qualify-expr schema-lc local-names a ctes))
+                       (asql.sql::func-expr-args e))
+               (asql.sql::func-expr-filter ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::func-expr-filter e) ctes)
+               (asql.sql::func-expr-over ne)
+               (%schema-qualify-window-spec schema-lc local-names
+                                            (asql.sql::func-expr-over e) ctes)
+               (asql.sql::func-expr-order-by ne)
+               (mapcar (lambda (oi) (%schema-qualify-order-item schema-lc local-names oi ctes))
+                       (asql.sql::func-expr-order-by e)))
+         ne))
+      ((asql.sql::case-expr-p e)
+       (let ((ne (asql.sql::copy-case-expr e)))
+         (setf (asql.sql::case-expr-operand ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::case-expr-operand e) ctes)
+               (asql.sql::case-expr-whens ne)
+               (mapcar (lambda (p)
+                         (cons (%schema-qualify-expr schema-lc local-names (car p) ctes)
+                               (%schema-qualify-expr schema-lc local-names (cdr p) ctes)))
+                       (asql.sql::case-expr-whens e))
+               (asql.sql::case-expr-else ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::case-expr-else e) ctes))
+         ne))
+      ((asql.sql::cast-expr-p e)
+       (let ((ne (asql.sql::copy-cast-expr e)))
+         (setf (asql.sql::cast-expr-arg ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::cast-expr-arg e) ctes))
+         ne))
+      ((asql.sql::between-expr-p e)
+       (let ((ne (asql.sql::copy-between-expr e)))
+         (setf (asql.sql::between-expr-arg ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::between-expr-arg e) ctes)
+               (asql.sql::between-expr-low ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::between-expr-low e) ctes)
+               (asql.sql::between-expr-high ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::between-expr-high e) ctes))
+         ne))
+      ((asql.sql::like-expr-p e)
+       (let ((ne (asql.sql::copy-like-expr e)))
+         (setf (asql.sql::like-expr-arg ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::like-expr-arg e) ctes)
+               (asql.sql::like-expr-pattern ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::like-expr-pattern e) ctes)
+               (asql.sql::like-expr-escape ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::like-expr-escape e) ctes))
+         ne))
+      ((asql.sql::is-null-expr-p e)
+       (let ((ne (asql.sql::copy-is-null-expr e)))
+         (setf (asql.sql::is-null-expr-arg ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::is-null-expr-arg e) ctes))
+         ne))
+      ((asql.sql::is-distinct-expr-p e)
+       (let ((ne (asql.sql::copy-is-distinct-expr e)))
+         (setf (asql.sql::is-distinct-expr-left ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::is-distinct-expr-left e) ctes)
+               (asql.sql::is-distinct-expr-right ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::is-distinct-expr-right e) ctes))
+         ne))
+      ((asql.sql::collate-expr-p e)
+       (let ((ne (asql.sql::copy-collate-expr e)))
+         (setf (asql.sql::collate-expr-arg ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::collate-expr-arg e) ctes))
+         ne))
+      ((asql.sql::match-expr-p e)
+       (let ((ne (asql.sql::copy-match-expr e)))
+         (setf (asql.sql::match-expr-left ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::match-expr-left e) ctes)
+               (asql.sql::match-expr-right ne)
+               (%schema-qualify-expr schema-lc local-names (asql.sql::match-expr-right e) ctes))
+         ne))
+      ((asql.sql::row-expr-p e)
+       (let ((ne (asql.sql::copy-row-expr e)))
+         (setf (asql.sql::row-expr-items ne)
+               (mapcar (lambda (it) (%schema-qualify-expr schema-lc local-names it ctes))
+                       (asql.sql::row-expr-items e)))
+         ne))
+      ((asql.sql::raise-expr-p e)
+       (let ((ne (asql.sql::copy-raise-expr e)))
+         (setf (asql.sql::raise-expr-message-expr ne)
+               (%schema-qualify-expr schema-lc local-names
+                                     (asql.sql::raise-expr-message-expr e) ctes))
+         ne))
+      (t e))))
+
+(defun %schema-qualify-from-ref (schema-lc local-names ref ctes)
+  "Return a non-mutating copy of FROM clause node REF with unqualified
+table-refs matching LOCAL-NAMES (and not shadowed by CTES) qualified to SCHEMA-LC."
+  (when ref
+    (cond
+      ((consp ref)
+       (mapcar (lambda (f) (%schema-qualify-from-ref schema-lc local-names f ctes)) ref))
+      ((asql.sql::table-ref-p ref)
+       (let ((sc (asql.sql::table-ref-schema ref))
+             (nm (asql.sql::table-ref-name ref)))
+         (if (and (null sc)
+                  (stringp nm)
+                  (not (%sql-name-has-dot-p nm))
+                  local-names
+                  (not (member (string-downcase nm) ctes :test #'string=))
+                  (gethash (string-downcase nm) local-names))
+             (let ((nr (asql.sql::copy-table-ref ref)))
+               (setf (asql.sql::table-ref-schema nr) schema-lc)
+               nr)
+             ref)))
+      ((asql.sql::subquery-ref-p ref)
+       (let ((nr (asql.sql::copy-subquery-ref ref)))
+         (setf (asql.sql::subquery-ref-query nr)
+               (%schema-qualify-query-ast schema-lc local-names
+                                          (asql.sql::subquery-ref-query ref) ctes))
+         nr))
+      ((asql.sql::join-ref-p ref)
+       (let ((nr (asql.sql::copy-join-ref ref)))
+         (setf (asql.sql::join-ref-left nr)
+               (%schema-qualify-from-ref schema-lc local-names
+                                         (asql.sql::join-ref-left ref) ctes)
+               (asql.sql::join-ref-right nr)
+               (%schema-qualify-from-ref schema-lc local-names
+                                         (asql.sql::join-ref-right ref) ctes)
+               (asql.sql::join-ref-on nr)
+               (%schema-qualify-expr schema-lc local-names
+                                     (asql.sql::join-ref-on ref) ctes))
+         nr))
+      ((asql.sql::tvf-ref-p ref)
+       (let ((nr (asql.sql::copy-tvf-ref ref)))
+         (setf (asql.sql::tvf-ref-args nr)
+               (mapcar (lambda (a) (%schema-qualify-expr schema-lc local-names a ctes))
+                       (asql.sql::tvf-ref-args ref)))
+         nr))
+      (t ref))))
+
+(defun %schema-qualify-query-ast (schema-lc local-names q &optional ctes)
+  "Return a non-mutating copy of query AST Q with unqualified table-refs
+matching LOCAL-NAMES (and not shadowed by CTES) qualified to SCHEMA-LC.
+Returns Q unchanged when rewriting does not apply."
+  (if (not (and q local-names (> (hash-table-count local-names) 0)
+                (db-normal-schema-name schema-lc)))
+      q
+      (cond
+      ((stmt-select-p q)
+       (let ((nq (asql.sql::copy-stmt-select q)))
+         (setf (stmt-select-columns nq)
+               (mapcar (lambda (si) (%schema-qualify-select-item schema-lc local-names si ctes))
+                       (stmt-select-columns q))
+               (stmt-select-from nq)
+               (%schema-qualify-from-ref schema-lc local-names (stmt-select-from q) ctes)
+               (stmt-select-where nq)
+               (%schema-qualify-expr schema-lc local-names (stmt-select-where q) ctes)
+               (stmt-select-group-by nq)
+               (mapcar (lambda (g) (%schema-qualify-expr schema-lc local-names g ctes))
+                       (stmt-select-group-by q))
+               (stmt-select-having nq)
+               (%schema-qualify-expr schema-lc local-names (stmt-select-having q) ctes)
+               (stmt-select-order-by nq)
+               (mapcar (lambda (oi) (%schema-qualify-order-item schema-lc local-names oi ctes))
+                       (stmt-select-order-by q))
+               (asql.sql::stmt-select-distinct-on nq)
+               (mapcar (lambda (d) (%schema-qualify-expr schema-lc local-names d ctes))
+                       (asql.sql::stmt-select-distinct-on q))
+               (asql.sql::stmt-select-windows nq)
+               (mapcar (lambda (entry)
+                         (if (and (consp entry) (asql.sql::window-spec-p (cdr entry)))
+                             (cons (car entry)
+                                   (%schema-qualify-window-spec schema-lc local-names (cdr entry) ctes))
+                             entry))
+                       (asql.sql::stmt-select-windows q)))
+         nq))
+      ((stmt-setop-p q)
+       (let ((nq (asql.sql::copy-stmt-setop q)))
+         (setf (stmt-setop-left nq)
+               (%schema-qualify-query-ast schema-lc local-names (stmt-setop-left q) ctes)
+               (stmt-setop-right nq)
+               (%schema-qualify-query-ast schema-lc local-names (stmt-setop-right q) ctes)
+               (stmt-setop-order-by nq)
+               (mapcar (lambda (oi) (%schema-qualify-order-item schema-lc local-names oi ctes))
+                       (stmt-setop-order-by q)))
+         nq))
+      ((stmt-with-p q)
+       (let ((nq (asql.sql::copy-stmt-with q))
+             (seen ctes)
+             (new-ctes nil))
+         (dolist (c (stmt-with-ctes q))
+           (let* ((nm (string-downcase (asql.sql::cte-def-name c)))
+                  (qs (if (asql.sql::cte-def-recursive c) (cons nm seen) seen))
+                  (nc (asql.sql::copy-cte-def c)))
+             (setf (asql.sql::cte-def-query nc)
+                   (%schema-qualify-query-ast schema-lc local-names
+                                              (asql.sql::cte-def-query c) qs))
+             (push nc new-ctes)
+             (push nm seen)))
+         (setf (stmt-with-ctes nq) (nreverse new-ctes)
+               (stmt-with-query nq)
+               (%schema-qualify-query-ast schema-lc local-names (stmt-with-query q) seen))
+         nq))
+      (t q))))
+
+(defun %schema-token-start-pos (sql tok)
+  "Compute the start character index of identifier token TOK in SQL from
+TOKEN-POS (which the lexer records as the exclusive end index)."
+  (let* ((end (asql.sql::token-pos tok))
+         (kind (asql.sql::token-kind tok))
+         (val (asql.sql::token-val tok)))
+    (cond
+      ((eq kind :ident)
+       (- end (length val)))
+      ((and (eq kind :qident) (> end 0))
+       (let* ((close-ch (char sql (1- end)))
+              (open-ch (if (char= close-ch #\]) #\[ close-ch))
+              (pos (- end 2)))
+         (loop while (>= pos 0) do
+           (cond
+             ((and (char= (char sql pos) close-ch)
+                   (> pos 0)
+                   (char= (char sql (1- pos)) close-ch)
+                   (char/= open-ch #\[))
+              (decf pos 2))
+             ((char= (char sql pos) open-ch)
+              (return pos))
+             (t (decf pos))))
+         (max 0 pos)))
+      (t end))))
+
+(defun %schema-qualify-view-sql (schema-lc local-names sql)
+  "Rewrite SQL text so unqualified FROM/JOIN relation references matching
+LOCAL-NAMES (and not shadowed by CTEs, string literals, comments, or function
+FROM clauses) are prefixed with `SCHEMA-LC.'."
+  (if (not (and (stringp sql) local-names (> (hash-table-count local-names) 0)
+                (db-normal-schema-name schema-lc)))
+      sql
+      (let* ((toks (asql.sql::tokenize-vec sql))
+             (n (length toks))
+             (prefix (concatenate 'string schema-lc "."))
+             (insertions nil)
+             ;; Each frame: (list in-from expect-rel from-fn-p)
+             (frames (list (list nil nil nil)))
+             ;; CTE names active at or inside their defining depth: (depth . name-lc)
+             (ctes nil)
+             ;; Depth -> (list state recursive-p pending-cte-name)
+             ;; state: :expect-name | :after-name | :expect-body | :in-body | :after-body
+             (with-states (make-hash-table :test 'eql))
+             (depth 0))
+        (flet ((active-cte-p (nm)
+                 (some (lambda (pair) (string= (cdr pair) nm)) ctes))
+               (tok-punct-p (tok ch)
+                 (and tok (eq (asql.sql::token-kind tok) :punct)
+                      (string= (asql.sql::token-val tok) ch)))
+               (tok-ident-like-p (tok)
+                 (and tok (member (asql.sql::token-kind tok) '(:ident :qident) :test #'eq)))
+               (tok-kw-p (tok w)
+                 (and tok (eq (asql.sql::token-kind tok) :ident)
+                      (string= (asql.sql::token-val tok) w))))
+          (dotimes (i n)
+            (let* ((tok (svref toks i))
+                   (kind (asql.sql::token-kind tok))
+                   (val (asql.sql::token-val tok))
+                   (prev (and (> i 0) (svref toks (1- i))))
+                   (next (and (< (1+ i) n) (svref toks (1+ i))))
+                   (frame (first frames))
+                   (winfo (gethash depth with-states))
+                   (wstate (first winfo)))
+              (when (eq kind :eof) (return))
+              (cond
+                ;; Track WITH [RECURSIVE] name [(cols)] AS (...) [, ...]
+                ;; Non-recursive CTE names become active only after their own body closes.
+                ((tok-punct-p tok "(")
+                 (when (eq wstate :expect-body)
+                   (setf (first winfo) :in-body))
+                 (let ((fn-from-p (and prev (eq (asql.sql::token-kind prev) :ident)
+                                       (member (asql.sql::token-val prev)
+                                               '("extract" "substring" "trim" "position" "overlay")
+                                               :test #'string=))))
+                   (setf (second frame) nil)
+                   (incf depth)
+                   (push (list nil nil fn-from-p) frames)))
+                ((tok-punct-p tok ")")
+                 (when (and frames (cdr frames))
+                   (pop frames)
+                   (remhash depth with-states)
+                   (setq ctes (remove-if (lambda (pair) (> (car pair) (1- depth))) ctes))
+                   (decf depth)
+                   (let ((pw (gethash depth with-states)))
+                     (when (and pw (eq (first pw) :in-body))
+                       (when (third pw)
+                         (push (cons depth (third pw)) ctes)
+                         (setf (third pw) nil))
+                       (setf (first pw) :after-body)))))
+                ((eq wstate :expect-name)
+                 (cond
+                   ((tok-kw-p tok "recursive")
+                    (setf (second winfo) t))
+                   ((tok-ident-like-p tok)
+                    (let ((lc (string-downcase val)))
+                      (if (second winfo)
+                          (push (cons depth lc) ctes)
+                          (setf (third winfo) lc)))
+                    (setf (first winfo) :after-name))))
+                ((eq wstate :after-name)
+                 (when (tok-kw-p tok "as")
+                   (setf (first winfo) :expect-body)))
+                ((eq wstate :after-body)
+                 (cond
+                   ((tok-punct-p tok ",")
+                    (setf (first winfo) :expect-name))
+                   ((tok-kw-p tok "with")
+                    (setf (gethash depth with-states) (list :expect-name nil nil)))
+                   (t
+                    (remhash depth with-states)
+                    ;; Re-evaluate this token as main query (handles SELECT/VALUES)
+                    (when (tok-kw-p tok "from")
+                      (setf (first frame) t (second frame) t)))))
+                ((and (null wstate) (tok-kw-p tok "with"))
+                 (setf (gethash depth with-states) (list :expect-name nil nil)))
+                ((and (not (third frame))
+                      (or (tok-kw-p tok "from") (tok-kw-p tok "join")))
+                 (setf (first frame) t (second frame) t))
+                ((second frame)
+                 (cond
+                   ((or (tok-kw-p tok "only") (tok-kw-p tok "lateral")) nil)
+                   ((tok-ident-like-p tok)
+                    (let ((lc (string-downcase val)))
+                      (when (and (not (tok-punct-p prev "."))
+                                 (not (tok-punct-p next "."))
+                                 (not (tok-punct-p next "("))
+                                 (not (active-cte-p lc))
+                                 (gethash lc local-names))
+                        (push (cons (%schema-token-start-pos sql tok) prefix) insertions)))
+                    (unless (tok-punct-p next ".")
+                      (setf (second frame) nil)))
+                   ((tok-punct-p tok ".") nil)
+                   (t
+                    (setf (second frame) nil))))
+                ((first frame)
+                 (cond
+                   ((tok-punct-p tok ",")
+                    (setf (second frame) t))
+                   ((or (tok-kw-p tok "where") (tok-kw-p tok "group")
+                        (tok-kw-p tok "having") (tok-kw-p tok "order")
+                        (tok-kw-p tok "limit") (tok-kw-p tok "offset")
+                        (tok-kw-p tok "union") (tok-kw-p tok "intersect")
+                        (tok-kw-p tok "except") (tok-kw-p tok "window")
+                        (tok-kw-p tok "fetch") (tok-kw-p tok "for")
+                        (tok-punct-p tok ";"))
+                    (setf (first frame) nil (second frame) nil)))))))
+        (if (null insertions)
+            sql
+            (let ((out sql))
+              (dolist (ins (sort insertions #'> :key #'car) out)
+                (let ((pos (car ins))
+                      (pfx (cdr ins)))
+                  (setq out (concatenate 'string
+                                         (subseq out 0 pos)
+                                         pfx
+                                         (subseq out pos)))))))))))
+
+(defun %schema-qualify-element (schema-lc el &optional local-names)
+  "Return a fresh copy of schema element AST EL with unqualified object and
+reference names qualified by SCHEMA-LC, without mutating EL.
+When LOCAL-NAMES is supplied, unqualified source table references in CREATE VIEW
+and CREATE TABLE AS matching LOCAL-NAMES are also qualified (respecting CTEs).
+Signals SQLSTATE 42601 for statements that are not valid CREATE SCHEMA elements."
+  (cond
+    ((stmt-create-table-p el)
+     (let ((copy (asql.sql::copy-stmt-create-table el))
+           (temp (stmt-create-table-temp el)))
+       (unless temp
+         (setf (stmt-create-table-name copy)
+               (%schema-qualify-name schema-lc (stmt-create-table-name el)))
+         (setf (stmt-create-table-columns copy)
+               (mapcar (lambda (cd) (%schema-qualify-col-def schema-lc cd))
+                       (stmt-create-table-columns el)))
+         (when (asql.sql::stmt-create-table-foreign-keys el)
+           (setf (asql.sql::stmt-create-table-foreign-keys copy)
+                 (mapcar (lambda (entry)
+                           (if (and (consp entry) (fk-def-p (second entry)))
+                               (list (first entry)
+                                     (%schema-qualify-fk-def schema-lc (second entry)))
+                               entry))
+                         (asql.sql::stmt-create-table-foreign-keys el))))
+         (when (asql.sql::stmt-create-table-partition-of el)
+           (setf (asql.sql::stmt-create-table-partition-of copy)
+                 (%schema-qualify-name schema-lc
+                                       (asql.sql::stmt-create-table-partition-of el))))
+         (let ((inh (%stmt-create-table-inherits el)))
+           (when (and inh (fboundp '(setf asql.sql::stmt-create-table-inherits)))
+             (funcall (fdefinition '(setf asql.sql::stmt-create-table-inherits))
+                      (mapcar (lambda (p) (%schema-qualify-name schema-lc p)) inh)
+                      copy))))
+       copy))
+    ((stmt-create-table-as-p el)
+     (let ((copy (asql.sql::copy-stmt-create-table-as el)))
+       (unless (stmt-create-table-as-temp el)
+         (setf (stmt-create-table-as-name copy)
+               (%schema-qualify-name schema-lc (stmt-create-table-as-name el)))
+         (when (and local-names (stmt-create-table-as-query el))
+           (setf (stmt-create-table-as-query copy)
+                 (%schema-qualify-query-ast schema-lc local-names
+                                            (stmt-create-table-as-query el)))))
+       copy))
+    ((stmt-create-view-p el)
+     (let ((copy (asql.sql::copy-stmt-create-view el)))
+       (unless (stmt-create-view-temp el)
+         (setf (stmt-create-view-name copy)
+               (%schema-qualify-name schema-lc (stmt-create-view-name el)))
+         (when (and local-names (stmt-create-view-query-text el))
+           (setf (stmt-create-view-query-text copy)
+                 (%schema-qualify-view-sql schema-lc local-names
+                                           (stmt-create-view-query-text el)))))
+       copy))
+    ((stmt-create-index-p el)
+     (let ((copy (asql.sql::copy-stmt-create-index el)))
+       (setf (stmt-create-index-name copy)
+             (%schema-qualify-name schema-lc (stmt-create-index-name el)))
+       (setf (stmt-create-index-table copy)
+             (%schema-qualify-name schema-lc (stmt-create-index-table el)))
+       copy))
+    ((stmt-create-trigger-p el)
+     (let ((copy (asql.sql::copy-stmt-create-trigger el)))
+       (unless (stmt-create-trigger-temp el)
+         (setf (stmt-create-trigger-name copy)
+               (%schema-qualify-name schema-lc (stmt-create-trigger-name el)))
+         (setf (stmt-create-trigger-table copy)
+               (%schema-qualify-name schema-lc (stmt-create-trigger-table el))))
+       copy))
+    (t
+     (error 'sql-runtime-error :code "42601"
+            :message (format nil "unsupported element in CREATE SCHEMA: ~S" el)))))
+
+(defun %snapshot-ht-for-undo (ht restore-slot-fn)
+  "Return a rollback closure that restores both the original slot reference HT
+(via RESTORE-SLOT-FN) and HT's exact entries while preserving HT object identity
+(for DB-ISOLATED-P and shared catalog refs)."
+  (let ((saved (make-hash-table :test (hash-table-test ht)
+                                :size (hash-table-count ht))))
+    (maphash (lambda (k v) (setf (gethash k saved) v)) ht)
+    (lambda ()
+      (funcall restore-slot-fn ht)
+      (clrhash ht)
+      (maphash (lambda (k v) (setf (gethash k ht) v)) saved))))
+
+(defun %capture-schema-undo-ops (db)
+  "Capture rollback closures covering all catalog hash tables (restoring both
+slot references and entries) and dirty/sequence flags that CREATE SCHEMA
+elements may mutate."
+  (let* ((shared (asql-db-shared db))
+         (use-shared (and shared (not (db-isolated-p db))))
+         (views-owner (if use-shared shared db))
+         (triggers-owner (if use-shared shared db))
+         (orig-tables (asql-db-tables db))
+         (orig-indexes (asql-db-indexes db))
+         (orig-views (asql-db-views views-owner))
+         (orig-triggers (asql-db-triggers triggers-owner))
+         (orig-temp-tables (asql-db-temp-tables db))
+         (orig-temp-indexes (asql-db-temp-indexes db))
+         (orig-temp-views (asql-db-temp-views db))
+         (orig-temp-triggers (asql-db-temp-triggers db))
+         (orig-schema-dirty (asql-db-schema-dirty db))
+         (orig-dirty-struct (asql-db-dirty-structural-p db))
+         (orig-dirty-rows (asql-db-dirty-rows db))
+         (orig-dirty-rows-cnt (asql-db-dirty-rows-count db))
+         (orig-index-seq (asql-db-index-seq db))
+         (orig-trigger-seq (asql-db-trigger-seq db))
+         (orig-sh-schema-dirty (and use-shared (asql-db-schema-dirty shared)))
+         (orig-sh-dirty-struct (and use-shared (asql-db-dirty-structural-p shared)))
+         (orig-sh-dirty-rows (and use-shared (asql-db-dirty-rows shared)))
+         (orig-sh-dirty-rows-cnt (and use-shared (asql-db-dirty-rows-count shared)))
+         (ops nil))
+    (push (if orig-tables
+              (%snapshot-ht-for-undo orig-tables (lambda (h) (setf (asql-db-tables db) h)))
+              (lambda () (setf (asql-db-tables db) nil)))
+          ops)
+    (push (if orig-indexes
+              (%snapshot-ht-for-undo orig-indexes (lambda (h) (setf (asql-db-indexes db) h)))
+              (lambda () (setf (asql-db-indexes db) nil)))
+          ops)
+    (push (if orig-views
+              (%snapshot-ht-for-undo orig-views (lambda (h) (setf (asql-db-views views-owner) h)))
+              (lambda () (setf (asql-db-views views-owner) nil)))
+          ops)
+    (push (if orig-triggers
+              (%snapshot-ht-for-undo orig-triggers (lambda (h) (setf (asql-db-triggers triggers-owner) h)))
+              (lambda () (setf (asql-db-triggers triggers-owner) nil)))
+          ops)
+    (push (if orig-temp-tables
+              (%snapshot-ht-for-undo orig-temp-tables (lambda (h) (setf (asql-db-temp-tables db) h)))
+              (lambda () (setf (asql-db-temp-tables db) nil)))
+          ops)
+    (push (if orig-temp-indexes
+              (%snapshot-ht-for-undo orig-temp-indexes (lambda (h) (setf (asql-db-temp-indexes db) h)))
+              (lambda () (setf (asql-db-temp-indexes db) nil)))
+          ops)
+    (push (if orig-temp-views
+              (%snapshot-ht-for-undo orig-temp-views (lambda (h) (setf (asql-db-temp-views db) h)))
+              (lambda () (setf (asql-db-temp-views db) nil)))
+          ops)
+    (push (if orig-temp-triggers
+              (%snapshot-ht-for-undo orig-temp-triggers (lambda (h) (setf (asql-db-temp-triggers db) h)))
+              (lambda () (setf (asql-db-temp-triggers db) nil)))
+          ops)
+    (push (lambda ()
+            (setf (asql-db-schema-dirty db) orig-schema-dirty
+                  (asql-db-dirty-structural-p db) orig-dirty-struct
+                  (asql-db-dirty-rows db) orig-dirty-rows
+                  (asql-db-dirty-rows-count db) orig-dirty-rows-cnt
+                  (asql-db-index-seq db) orig-index-seq
+                  (asql-db-trigger-seq db) orig-trigger-seq)
+            (when use-shared
+              (setf (asql-db-schema-dirty shared) orig-sh-schema-dirty
+                    (asql-db-dirty-structural-p shared) orig-sh-dirty-struct
+                    (asql-db-dirty-rows shared) orig-sh-dirty-rows
+                    (asql-db-dirty-rows-count shared) orig-sh-dirty-rows-cnt)))
+          ops)
+    ops))
+
+(defun exec-create-schema (db stmt)
+  "Execute PostgreSQL CREATE SCHEMA [IF NOT EXISTS] [name] [AUTHORIZATION role]
+[schema_element ...].  Atomically registers the schema and runs inline DDL
+elements with unqualified names qualified to `<schema>.'; on any failure,
+rolls back the schema catalog entry and all objects created in this call."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE SCHEMA is only supported in PostgreSQL dialect"))
+  (%require-schema-helpers)
+  (let* ((raw-name (stmt-create-schema-name stmt))
+         (auth (stmt-create-schema-authorization stmt))
+         (if-not-exists (stmt-create-schema-if-not-exists stmt))
+         (elements (stmt-create-schema-elements stmt))
+         (schema-name (or raw-name auth)))
+    (unless (and (stringp schema-name) (> (length (pg-trim-ws schema-name)) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message "schema name or AUTHORIZATION role is required"))
+    (let* ((schema-lc (string-downcase (pg-trim-ws schema-name)))
+           (pre-exists-p (funcall 'schema-exists-p db schema-lc)))
+      (when (and pre-exists-p if-not-exists)
+        (return-from exec-create-schema
+          (make-exec-result :command-p t :tag "CREATE SCHEMA")))
+      (%schema-preflight-elements db elements)
+      (multiple-value-bind (type-snap take-type-snap)
+          (%safe-type-catalog-snapshot db)
+        (unless take-type-snap
+          (error 'sql-unsupported-error
+                 :message "failed to capture catalog snapshot before CREATE SCHEMA"))
+        (let ((undo-ops (%capture-schema-undo-ops db))
+              (local-names (make-hash-table :test 'equal))
+              (ok nil))
+          (unwind-protect
+               (progn
+                 (funcall 'register-schema db schema-lc
+                          :if-not-exists if-not-exists
+                          :authorization auth)
+                 (when (and pre-exists-p (not if-not-exists))
+                   (error 'sql-runtime-error :code "42P06"
+                          :message (format nil "schema \"~A\" already exists" schema-lc)))
+                 (dolist (el elements)
+                   (let ((lname (%schema-local-name-of el)))
+                     (when lname
+                       (setf (gethash lname local-names) t)))
+                   (exec-statement-1 db (%schema-qualify-element schema-lc el local-names) nil))
+                 (db-mark-schema-dirty db)
+                 (setq ok t))
+            (unless ok
+              (dolist (undo undo-ops)
+                (handler-case (funcall undo) (error () nil)))
+              (when take-type-snap
+                (handler-case (%safe-type-catalog-restore db type-snap)
+                  (error () nil)))
+              (handler-case (%invalidate-index-flags-cache) (error () nil))
+              (handler-case (clrhash *prepared-insert-cache*) (error () nil))))))
+      (make-exec-result :command-p t :tag "CREATE SCHEMA"))))

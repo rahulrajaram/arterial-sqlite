@@ -2713,16 +2713,16 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
               (not (punct-p (peek) "*"))
               (not (punct-p (peek) ")")))
          (let ((s (parse-expr)))
-           (declare (ignore s))
            (if (accept-kw "placing")
-               (progn
-                 (parse-expr)
-                 (expect-kw "from")
-                 (parse-expr)
-                 (when (accept-kw "for")
-                   (parse-expr))
+               (let* ((rep (parse-expr))
+                      (start (progn (expect-kw "from") (parse-expr)))
+                      (len (when (accept-kw "for") (parse-expr))))
                  (expect-punct *p-rparen*)
-                 (unsupported "OVERLAY() is not supported"))
+                 (return-from parse-func-call
+                   (make-func-expr :name "__asql_pg_overlay"
+                                   :args (if len
+                                             (list s rep start len)
+                                             (list s rep start)))))
                (setq *tpos* saved-pos))))
         ;; PostgreSQL TRIM([LEADING | TRAILING | BOTH] [chars] FROM str)
         ;;   -> ltrim(str[, chars]) / rtrim(str[, chars]) / trim(str[, chars])
@@ -5571,6 +5571,36 @@ after DROP."
                              :if-exists ie
                              :cascade cascade)))
 
+(defun parse-create-schema ()
+  "Parse PostgreSQL `CREATE SCHEMA [IF NOT EXISTS]
+{schema_name [AUTHORIZATION role_spec] | AUTHORIZATION role_spec}
+[schema_element ...]' after CREATE SCHEMA."
+  (let ((ine (parse-if-not-exists))
+        (name nil)
+        (authorization nil)
+        (elements nil))
+    (cond
+      ((accept-kw "authorization")
+       (setq authorization (parse-name "role name")))
+      (t
+       (setq name (parse-name "schema name"))
+       (when (accept-kw "authorization")
+         (setq authorization (parse-name "role name")))))
+    (loop while (not (or (eof-now-p) (punct-p (peek) ";"))) do
+      (cond
+        ((and (kw-at-p 0 "create") (kw-at-p 1 "schema"))
+         (syntax-err "CREATE SCHEMA cannot be nested"))
+        ((kw-at-p 0 "create")
+         (push (parse-create) elements))
+        ((kw-at-p 0 "grant")
+         (unsupported "GRANT inside CREATE SCHEMA is not supported"))
+        (t
+         (syntax-err "unexpected token in CREATE SCHEMA"))))
+    (make-stmt-create-schema :name name
+                             :if-not-exists ine
+                             :authorization authorization
+                             :elements (nreverse elements))))
+
 (defun parse-create ()
   (let ((start (progn (expect-kw "create") (1- *tpos*)))
         (or-replace nil)
@@ -5665,10 +5695,16 @@ after DROP."
          (when recursive (syntax-err "RECURSIVE is not valid for FUNCTION"))
          (when unique (syntax-err "UNIQUE is not valid before FUNCTION"))
          (parse-create-function temp or-replace))
+        ((and (postgres-dialect-p) (accept-kw "schema"))
+         (when or-replace (syntax-err "OR REPLACE is not valid for SCHEMA"))
+         (when recursive (syntax-err "RECURSIVE is not valid for SCHEMA"))
+         (when unique (syntax-err "UNIQUE is not valid before SCHEMA"))
+         (when temp (syntax-err "TEMPORARY is not valid for SCHEMA"))
+         (parse-create-schema))
         ((and (postgres-dialect-p)
               (eq (svref *tkinds* *tpos*) :ident)
               (member (svref *tvals* *tpos*)
-                      '("rule" "sequence" "role" "user" "schema"
+                      '("rule" "sequence" "role" "user"
                         "cast" "policy" "operator" "procedure" "aggregate"
                         "extension" "collation" "conversion" "publication"
                         "subscription" "server" "tablespace" "statistics"

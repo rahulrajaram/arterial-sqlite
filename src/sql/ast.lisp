@@ -19,7 +19,11 @@
 ;; OVER holds the WINDOW-SPEC of a window function call (NIL for a plain
 ;; scalar/aggregate call).
 ;; ORDER-BY holds optional in-aggregate `ORDER BY ...' order-item list (PG mode).
-(defstruct func-expr name args distinct star filter over (order-by nil))
+;; WITHIN-GROUP holds optional ordered-set aggregate `WITHIN GROUP (ORDER BY ...)'
+;; metadata (NIL when absent).
+(defstruct func-expr name args distinct star filter over
+  (order-by nil)
+  (within-group nil))
 
 ;; One bound of a window frame.  KIND is one of :unbounded-preceding,
 ;; :preceding, :current-row, :following or :unbounded-following; EXPR is the
@@ -222,6 +226,10 @@
   (authorization nil)
   (elements nil))
 
+;; DROP SCHEMA [IF EXISTS] name [, ...] [CASCADE | RESTRICT]
+;; NAMES is a list of schema name strings.
+(defstruct stmt-drop-schema names if-exists cascade)
+
 ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ... : the column definitions come
 ;; from the query's output columns and every returned row is inserted.
 (defstruct stmt-create-table-as name if-not-exists query (temp nil))
@@ -419,7 +427,11 @@
             table-ref-only-p
             stmt-create-schema make-stmt-create-schema stmt-create-schema-p
             stmt-create-schema-name stmt-create-schema-if-not-exists
-            stmt-create-schema-authorization stmt-create-schema-elements)
+            stmt-create-schema-authorization stmt-create-schema-elements
+            stmt-drop-schema make-stmt-drop-schema stmt-drop-schema-p
+            stmt-drop-schema-names stmt-drop-schema-if-exists
+            stmt-drop-schema-cascade
+            func-expr-within-group)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -479,7 +491,7 @@
       (stmt-alter-drop-column-p x) (stmt-pragma-p x) (stmt-values-p x)
       (stmt-insert-p x) (stmt-update-p x) (stmt-delete-p x)
       (stmt-create-table-p x) (stmt-create-table-as-p x)
-      (stmt-create-schema-p x)
+      (stmt-create-schema-p x) (stmt-drop-schema-p x)
       (stmt-alter-rename-table-p x) (stmt-alter-rename-column-p x)
       (stmt-drop-table-p x) (stmt-create-index-p x)
       (stmt-create-type-p x) (stmt-drop-type-p x)
