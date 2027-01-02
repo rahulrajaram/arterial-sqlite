@@ -1959,7 +1959,15 @@ Handles both `type[]...' and PG internal `_elem' array names."
                            s)))
              (with-output-to-string (out)
                (%json-write-string iso out))))
-          (t (%json-render (%pg-json-sql->jnode val))))))))
+          (t
+           (let ((resolved (and (postgres-dialect-p)
+                                (boundp '*current-exec-db*)
+                                *current-exec-db*
+                                (fboundp 'resolve-composite-type-fields)
+                                (funcall 'resolve-composite-type-fields *current-exec-db* ty))))
+             (if (and (consp resolved) (eq (car resolved) :composite))
+                 (%pg-json-composite-literal->json-text (sql-to-text val) (second resolved))
+                 (%json-render (%pg-json-sql->jnode val))))))))))
 
 (defun %pg-json-col-spec-parts (spec)
   "Extract (values col-name col-type) from a cons, list, or COLINFO."
@@ -2175,6 +2183,90 @@ or JSON/JSONB text for numbers, arrays, and objects)."
                              (list (length items))))))))
     (nth-value 0 (walk arr-node))))
 
+(defun %pg-json-default-resolve-type (target-type)
+  "Resolve TARGET-TYPE via S115's composite type catalog when *CURRENT-EXEC-DB* is bound."
+  (when (and (postgres-dialect-p)
+             (boundp '*current-exec-db*)
+             *current-exec-db*
+             (fboundp 'resolve-composite-type-fields))
+    (funcall 'resolve-composite-type-fields *current-exec-db* target-type)))
+
+(defun %pg-json-effective-resolve-type (resolve-type)
+  "Return RESOLVE-TYPE if supplied, else the default composite catalog resolver
+when running in PostgreSQL mode with an active *CURRENT-EXEC-DB*."
+  (or resolve-type
+      (when (and (postgres-dialect-p)
+                 (boundp '*current-exec-db*)
+                 *current-exec-db*
+                 (fboundp 'resolve-composite-type-fields))
+        #'%pg-json-default-resolve-type)))
+
+(defun %pg-json-parse-composite-literal (s)
+  "Parse a PG composite literal `(v1,v2,...)' into a list of strings or NIL (SQL NULL)."
+  (let* ((trimmed (pg-trim-ws s))
+         (n (length trimmed)))
+    (unless (and (>= n 2)
+                 (char= (char trimmed 0) #\()
+                 (char= (char trimmed (1- n)) #\)))
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "malformed record literal: \"~A\"" s)))
+    (when (= n 2)
+      (return-from %pg-json-parse-composite-literal nil))
+    (let ((i 1)
+          (end (1- n))
+          (fields nil))
+      (loop
+        (if (and (< i end) (char= (char trimmed i) #\"))
+            (let ((buf (make-array 0 :element-type 'character :adjustable t :fill-pointer 0)))
+              (incf i)
+              (loop
+                (when (>= i end)
+                  (error 'sql-runtime-error :code "22P02"
+                         :message (format nil "malformed record literal: \"~A\"" s)))
+                (let ((ch (char trimmed i)))
+                  (cond
+                    ((char= ch #\")
+                     (if (and (< (1+ i) end) (char= (char trimmed (1+ i)) #\"))
+                         (progn (vector-push-extend #\" buf) (incf i 2))
+                         (progn (incf i) (return))))
+                    ((char= ch #\\)
+                     (incf i)
+                     (when (>= i end)
+                       (error 'sql-runtime-error :code "22P02"
+                              :message (format nil "malformed record literal: \"~A\"" s)))
+                     (vector-push-extend (char trimmed i) buf)
+                     (incf i))
+                    (t (vector-push-extend ch buf) (incf i)))))
+              (push (copy-seq buf) fields))
+            (let ((start i))
+              (loop while (and (< i end) (char/= (char trimmed i) #\,)) do (incf i))
+              (if (= start i)
+                  (push nil fields)
+                  (push (subseq trimmed start i) fields))))
+        (cond
+          ((= i end) (return (nreverse fields)))
+          ((char= (char trimmed i) #\,) (incf i))
+          (t (error 'sql-runtime-error :code "22P02"
+                    :message (format nil "malformed record literal: \"~A\"" s))))))))
+
+(defun %pg-json-composite-literal->json-text (lit col-specs)
+  "Convert a PG composite literal LIT with COL-SPECS to JSON object text."
+  (let ((vals (%pg-json-parse-composite-literal lit)))
+    (with-output-to-string (out)
+      (write-char #\{ out)
+      (let ((firstp t))
+        (dolist (spec col-specs)
+          (unless firstp (write-char #\, out))
+          (setq firstp nil)
+          (multiple-value-bind (cname ctype) (%pg-json-col-spec-parts spec)
+            (%json-write-string cname out)
+            (write-char #\: out)
+            (let ((v (pop vals)))
+              (if (null v)
+                  (write-string "null" out)
+                  (write-string (%pg-to-json-typed v ctype) out))))))
+      (write-char #\} out))))
+
 (defun %pg-json-populate-array-string (arr-str elem-type &optional resolve-type)
   "Validate and format a PG array literal string ARR-STR for ELEM-TYPE[]."
   (let* ((trimmed (pg-trim-ws arr-str))
@@ -2184,7 +2276,11 @@ or JSON/JSONB text for numbers, arrays, and objects)."
           (%pg-json-array-parse-brace trimmed start len arr-str 0)
         (unless (= next len) (%json-pg-array-fail arr-str))
         (let* ((u (string-upcase (pg-trim-ws elem-type)))
-               (bool-p (member u '("BOOL" "BOOLEAN") :test #'string=)))
+               (bool-p (member u '("BOOL" "BOOLEAN") :test #'string=))
+               (default-resolver (%pg-json-effective-resolve-type resolve-type))
+               (field-resolver (or resolve-type
+                                   (when (and default-resolver (funcall default-resolver elem-type))
+                                     default-resolver))))
           (labels ((shape-only (tr)
                      (case (first tr)
                        (:empty (values 0 nil))
@@ -2214,10 +2310,10 @@ or JSON/JSONB text for numbers, arrays, and objects)."
                                    (let ((v (car pair)))
                                      (if (sql-null-p v)
                                          "NULL"
-                                         (let ((cv (if resolve-type
+                                         (let ((cv (if field-resolver
                                                        (%pg-json-populate-jnode->field
                                                         (make-jnode :kind :string :val v)
-                                                        nil elem-type nil resolve-type)
+                                                        nil elem-type nil field-resolver)
                                                        (%pg-json-coerce-scalar-text v elem-type))))
                                            (%pg-json-format-array-elem cv bool-p)))))
                                  (second tr))))
@@ -2258,30 +2354,31 @@ or JSON/JSONB text for numbers, arrays, and objects)."
 
 (defun %pg-json-populate-jnode->field (node src target-type jsonb-p &optional resolve-type)
   "Coerce JSON/JSONB JNODE into a SQL value for TARGET-TYPE per PG populate_record rules."
-  (when resolve-type
-    (let ((resolved (funcall resolve-type target-type)))
-      (when resolved
-        (cond
-          ((and (consp resolved) (eq (car resolved) :domain))
-           (let* ((base-ty (second resolved))
-                  (check-fn (third resolved))
-                  (val (%pg-json-populate-jnode->field node src base-ty jsonb-p resolve-type)))
-             (when check-fn (funcall check-fn val))
-             (return-from %pg-json-populate-jnode->field val)))
-          ((and (consp resolved) (eq (car resolved) :composite))
-           (when (eq (jnode-kind node) :null)
-             (return-from %pg-json-populate-jnode->field +sql-null+))
-           (let ((sub-specs (second resolved)))
-             (cond
-               ((eq (jnode-kind node) :object)
-                (return-from %pg-json-populate-jnode->field
-                  (%pg-json-format-composite-row
-                   (%pg-json-populate-object-row nil node src sub-specs jsonb-p resolve-type))))
-               ((eq (jnode-kind node) :string)
-                (return-from %pg-json-populate-jnode->field (jnode-val node)))
-               (t
-                (error 'sql-runtime-error :code "22023"
-                       :message "cannot call populate_composite on a scalar")))))))))
+  (let ((resolver (%pg-json-effective-resolve-type resolve-type)))
+    (when resolver
+      (let ((resolved (funcall resolver target-type)))
+        (when resolved
+          (cond
+            ((and (consp resolved) (eq (car resolved) :domain))
+             (let* ((base-ty (second resolved))
+                    (check-fn (third resolved))
+                    (val (%pg-json-populate-jnode->field node src base-ty jsonb-p resolver)))
+               (when check-fn (funcall check-fn val))
+               (return-from %pg-json-populate-jnode->field val)))
+            ((and (consp resolved) (eq (car resolved) :composite))
+             (when (eq (jnode-kind node) :null)
+               (return-from %pg-json-populate-jnode->field +sql-null+))
+             (let ((sub-specs (second resolved)))
+               (cond
+                 ((eq (jnode-kind node) :object)
+                  (return-from %pg-json-populate-jnode->field
+                    (%pg-json-format-composite-row
+                     (%pg-json-populate-object-row nil node src sub-specs jsonb-p resolver))))
+                 ((eq (jnode-kind node) :string)
+                  (return-from %pg-json-populate-jnode->field (jnode-val node)))
+                 (t
+                  (error 'sql-runtime-error :code "22023"
+                         :message "cannot call populate_composite on a scalar"))))))))))
   (when (eq (jnode-kind node) :null)
     (return-from %pg-json-populate-jnode->field +sql-null+))
   (multiple-value-bind (elem-type array-p) (%pg-json-strip-array-suffix target-type)
