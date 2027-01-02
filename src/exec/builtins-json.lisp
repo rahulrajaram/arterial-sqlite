@@ -1949,7 +1949,7 @@ Handles both `type[]...' and PG internal `_elem' array names."
          (values (pg-trim-ws (subseq s 0 pos)) t)))
       ((and (> (length s) 1) (char= (char s 0) #\_))
        (let ((inner (string-upcase (subseq s 1))))
-         (values (cond ((string= inner "BPCHAR") "char")
+         (values (cond ((string= inner "BPCHAR") "bpchar")
                        ((string= inner "INT4") "integer")
                        ((string= inner "INT2") "smallint")
                        ((string= inner "INT8") "bigint")
