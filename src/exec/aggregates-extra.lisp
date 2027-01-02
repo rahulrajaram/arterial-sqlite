@@ -187,22 +187,60 @@ Infinite floats are preserved as :real so encoders emit 9.0e+999/-9.0e+999; NaN 
 
 ;;; --- string_agg(x, sep) ----------------------------------------------------
 
+(defun %agg-pg-to-bytea (v)
+  "Coerce non-NULL SQL value V to a byte vector for PG string_agg(bytea, bytea)."
+  (cond
+    ((sql-blob-p v) v)
+    ((stringp v) (pg-parse-bytea v))
+    (t (pg-parse-bytea (sql-to-text v)))))
+
+(defun %agg-concat-bytea (chunks)
+  "Concatenate a list of byte vectors into a single (unsigned-byte 8) simple-array."
+  (let ((total 0))
+    (dolist (c chunks) (incf total (length c)))
+    (let ((out (make-array total :element-type '(unsigned-byte 8)))
+          (pos 0))
+      (dolist (c chunks out)
+        (replace out c :start1 pos)
+        (incf pos (length c))))))
+
 (defun %agg-string-agg-pairs (pairs)
-  "Compute string_agg(x, sep) over (VAL . SEP) pairs."
-  (let ((cnt 0)
-        (parts nil))
-    (dolist (kv pairs)
-      (let ((v (car kv))
-            (sep (cdr kv)))
-        (unless (sql-null-p v)
-          (when (> cnt 0)
-            (unless (sql-null-p sep)
-              (push (sql-to-text sep) parts)))
-          (push (sql-to-text v) parts)
-          (incf cnt))))
-    (if (= cnt 0)
-        +sql-null+
-        (apply #'concatenate 'string (nreverse parts)))))
+  "Compute string_agg(x, sep) over (VAL . SEP) pairs.
+In PostgreSQL dialect, when any non-NULL value is a bytea blob, concatenate raw
+bytes and return a bytea blob instead of decoding as UTF-8."
+  (if (and (postgres-dialect-p)
+           (some (lambda (kv)
+                   (let ((v (car kv)))
+                     (and (not (sql-null-p v)) (sql-blob-p v))))
+                 pairs))
+      (let ((cnt 0)
+            (parts nil))
+        (dolist (kv pairs)
+          (let ((v (car kv))
+                (sep (cdr kv)))
+            (unless (sql-null-p v)
+              (when (> cnt 0)
+                (unless (sql-null-p sep)
+                  (push (%agg-pg-to-bytea sep) parts)))
+              (push (%agg-pg-to-bytea v) parts)
+              (incf cnt))))
+        (if (= cnt 0)
+            +sql-null+
+            (%agg-concat-bytea (nreverse parts))))
+      (let ((cnt 0)
+            (parts nil))
+        (dolist (kv pairs)
+          (let ((v (car kv))
+                (sep (cdr kv)))
+            (unless (sql-null-p v)
+              (when (> cnt 0)
+                (unless (sql-null-p sep)
+                  (push (sql-to-text sep) parts)))
+              (push (sql-to-text v) parts)
+              (incf cnt))))
+        (if (= cnt 0)
+            +sql-null+
+            (apply #'concatenate 'string (nreverse parts))))))
 
 (defun %agg-string-agg (vals sep-arg)
   (if (listp sep-arg)
@@ -211,18 +249,32 @@ Infinite floats are preserved as :real so encoders emit 9.0e+999/-9.0e+999; NaN 
           (error 'sql-runtime-error
                  :message "string_agg() separator list length must match values length"))
         (%agg-string-agg-pairs (mapcar #'cons vals sep-arg)))
-      (let ((cnt 0)
-            (parts nil)
-            (sep-str (if (sql-null-p sep-arg) nil (sql-to-text sep-arg))))
-        (dolist (v vals)
-          (unless (sql-null-p v)
-            (when (and (> cnt 0) sep-str)
-              (push sep-str parts))
-            (push (sql-to-text v) parts)
-            (incf cnt)))
-        (if (= cnt 0)
-            +sql-null+
-            (apply #'concatenate 'string (nreverse parts))))))
+      (if (and (postgres-dialect-p)
+               (some (lambda (v) (and (not (sql-null-p v)) (sql-blob-p v))) vals))
+          (let ((cnt 0)
+                (parts nil)
+                (sep-bytes (if (sql-null-p sep-arg) nil (%agg-pg-to-bytea sep-arg))))
+            (dolist (v vals)
+              (unless (sql-null-p v)
+                (when (and (> cnt 0) sep-bytes)
+                  (push sep-bytes parts))
+                (push (%agg-pg-to-bytea v) parts)
+                (incf cnt)))
+            (if (= cnt 0)
+                +sql-null+
+                (%agg-concat-bytea (nreverse parts))))
+          (let ((cnt 0)
+                (parts nil)
+                (sep-str (if (sql-null-p sep-arg) nil (sql-to-text sep-arg))))
+            (dolist (v vals)
+              (unless (sql-null-p v)
+                (when (and (> cnt 0) sep-str)
+                  (push sep-str parts))
+                (push (sql-to-text v) parts)
+                (incf cnt)))
+            (if (= cnt 0)
+                +sql-null+
+                (apply #'concatenate 'string (nreverse parts)))))))
 
 ;;; --- median / percentile / percentile_cont / percentile_disc ---------------
 
