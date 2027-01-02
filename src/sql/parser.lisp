@@ -827,7 +827,8 @@ type names for CAST execution and pgwire scale inference."
   (and (postgres-dialect-p)
        (member norm-base
                '("NUMERIC" "DECIMAL" "TIMETZ"
-                 "CHAR" "CHARACTER" "BPCHAR" "VARCHAR" "CHARACTER VARYING")
+                 "CHAR" "CHARACTER" "BPCHAR" "VARCHAR" "CHARACTER VARYING"
+                 "BIT" "VARBIT" "BIT VARYING")
                :test #'string=)))
 
 (defun parse-type-name ()
@@ -845,14 +846,19 @@ type names for CAST execution and pgwire scale inference."
           ((and (string= name "double") (accept-kw "precision"))
            (setq name "double precision"))
           ((and (string= name "character") (accept-kw "varying"))
-           (setq name "character varying"))))
-      ;; optional length/precision: VARCHAR(20), DECIMAL(10, 2), NUMERIC(5, -2)
+           (setq name "character varying"))
+          ((and (string= name "bit") (accept-kw "varying"))
+           (setq name "bit varying"))))
+      ;; optional length/precision: VARCHAR(20), DECIMAL(10, 2), NUMERIC(5, -2), BIT(-1)
       (when (accept-punct "(")
         (let ((parts nil)
               (allow-signed (and (postgres-dialect-p)
                                  unqual-pg-p
                                  (or (string= name "numeric")
-                                     (string= name "decimal")))))
+                                     (string= name "decimal")
+                                     (string= name "bit")
+                                     (string= name "varbit")
+                                     (string= name "bit varying")))))
           (do ((more t))
               ((not more))
             (let ((sign-str ""))
@@ -867,10 +873,18 @@ type names for CAST execution and pgwire scale inference."
           (setq typmod (format nil "(~{~A~^,~})" (nreverse parts)))))
       (when unqual-pg-p
         (setq name (%parse-pg-tz-suffix name)))
-      (let ((norm (if unqual-pg-p
-                      (normalize-type-name name)
-                      (concatenate 'string schema "." (string-upcase name)))))
-        (when (and typmod (%pg-preserve-typmod-type-p norm))
+      (let* ((preserve-pg-cat-bit-p
+               (and (postgres-dialect-p)
+                    schema
+                    (string= schema "pg_catalog")
+                    (string= name "bit")))
+             (norm (if (and unqual-pg-p (not preserve-pg-cat-bit-p))
+                       (normalize-type-name name)
+                       (concatenate 'string schema "." (string-upcase name)))))
+        (when (and typmod
+                   (or (%pg-preserve-typmod-type-p norm)
+                       (and preserve-pg-cat-bit-p
+                            (%pg-preserve-typmod-type-p (string-upcase name)))))
           (setq norm (concatenate 'string norm typmod)))
         (loop while (and (postgres-dialect-p)
                          (or (punct-at-p 0 "[") (kw-at-p 0 "array"))) do
@@ -3123,6 +3137,52 @@ bare 1-argument `json(b)_each[_text](arg)' call, else NIL."
                       :columns columns :from from :where where
                       :group-by group-by :having having :windows windows)))
 
+(defun %pg-for-lock-p (x)
+  "True when X is a `(:for-lock stmt clauses)' wrapper emitted for PG row-locking."
+  (and (consp x) (eq (first x) :for-lock)))
+
+(defun %parse-pg-locking-clause-start-p ()
+  "True when the current tokens begin a PostgreSQL FOR UPDATE/SHARE locking clause."
+  (and (postgres-dialect-p)
+       (kw-at-p 0 "for")
+       (or (kw-at-p 1 "update")
+           (kw-at-p 1 "share")
+           (and (kw-at-p 1 "no") (kw-at-p 2 "key"))
+           (and (kw-at-p 1 "key") (kw-at-p 2 "share")))))
+
+(defun %parse-pg-locking-clauses ()
+  "Parse one or more PostgreSQL row-locking clauses:
+  FOR { UPDATE | NO KEY UPDATE | SHARE | KEY SHARE }
+      [ OF table_name [, ...] ] [ NOWAIT | SKIP LOCKED ]
+Returns a list of `(strength of-tables wait-policy)' entries."
+  (let ((clauses nil))
+    (loop while (%parse-pg-locking-clause-start-p) do
+      (expect-kw "for")
+      (let ((strength
+              (cond
+                ((accept-kw "update") :update)
+                ((accept-kw "share") :share)
+                ((accept-kw "no")
+                 (expect-kw "key")
+                 (expect-kw "update")
+                 :no-key-update)
+                ((accept-kw "key")
+                 (expect-kw "share")
+                 :key-share)
+                (t (syntax-err "expected UPDATE, NO KEY UPDATE, SHARE, or KEY SHARE after FOR"))))
+            (of-tables nil)
+            (wait-policy nil))
+        (when (accept-kw "of")
+          (setq of-tables
+                (parse-comma-list (lambda () (parse-table-name "table name")))))
+        (cond
+          ((accept-kw "nowait") (setq wait-policy :nowait))
+          ((accept-kw "skip")
+           (expect-kw "locked")
+           (setq wait-policy :skip-locked)))
+        (push (list strength of-tables wait-policy) clauses)))
+    (nreverse clauses)))
+
 (defun parse-select ()
   "Parse a full SELECT query: a select core, any trailing set operations
 (UNION [ALL] / INTERSECT / EXCEPT), then the ORDER BY / LIMIT clauses that
@@ -3134,6 +3194,7 @@ the whole query."
     (return-from parse-select (parse-with)))
   (let ((left (parse-select-core))
         (order-by nil) (limit nil) (offset nil)
+        (locking nil)
         (saw-ob-win-ref nil))
     (do ()
         ((not (setop-word-now-p)))
@@ -3186,15 +3247,13 @@ the whole query."
                  (setq limit e))))
           ((accept-kw *kw-offset*) (setq offset (parse-expr)))
           (t nil))))
-    (when (and (postgres-dialect-p)
-               (kw-at-p 0 "for")
-               (or (kw-at-p 1 "update")
-                   (kw-at-p 1 "share")
-                   (and (kw-at-p 1 "no") (kw-at-p 2 "key"))
-                   (and (kw-at-p 1 "key") (kw-at-p 2 "share"))))
-      (unsupported "FOR UPDATE/SHARE locking clauses are not supported"))
+    (when (%parse-pg-locking-clause-start-p)
+      (if *pg-enable-next-ast*
+          (setq locking (%parse-pg-locking-clauses))
+          (unsupported "FOR UPDATE/SHARE locking clauses are not supported")))
     (when (and (or order-by limit offset)
                (or (stmt-with-p left)
+                   (%pg-for-lock-p left)
                    (and (stmt-select-p left)
                         (or (stmt-select-order-by left)
                             (stmt-select-limit left)
@@ -3206,23 +3265,29 @@ the whole query."
       (setq left (make-stmt-select
                   :columns (list (make-select-item :expr (make-star-expr)))
                   :from (make-subquery-ref :query left :alias nil))))
-    (cond
-      ((stmt-setop-p left)
-       (setf (stmt-setop-order-by left) order-by
-             (stmt-setop-limit left) limit
-             (stmt-setop-offset left) offset)
-       left)
-      ((stmt-values-p left)
-       left)
-      (t
-       (setf (stmt-select-order-by left) order-by
-             (stmt-select-limit left) limit
-             (stmt-select-offset left) offset)
-       (when (and (postgres-dialect-p)
-                  order-by
-                  (or (stmt-select-windows left) saw-ob-win-ref))
-         (resolve-window-refs-in-order-by order-by (stmt-select-windows left)))
-       left))))
+    (let ((result
+            (cond
+              ((stmt-setop-p left)
+               (setf (stmt-setop-order-by left) order-by
+                     (stmt-setop-limit left) limit
+                     (stmt-setop-offset left) offset)
+               left)
+              ((stmt-values-p left)
+               left)
+              ((%pg-for-lock-p left)
+               left)
+              (t
+               (setf (stmt-select-order-by left) order-by
+                     (stmt-select-limit left) limit
+                     (stmt-select-offset left) offset)
+               (when (and (postgres-dialect-p)
+                          order-by
+                          (or (stmt-select-windows left) saw-ob-win-ref))
+                 (resolve-window-refs-in-order-by order-by (stmt-select-windows left)))
+               left))))
+      (if locking
+          (list :for-lock result locking)
+          result))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; FROM / JOIN
@@ -3796,10 +3861,12 @@ table factor starting at the LATERAL keyword."
                 (col-aliases (when (and alias (or (stmt-select-p inner)
                                                   (stmt-values-p inner)
                                                   (stmt-setop-p inner)
-                                                  (stmt-with-p inner)))
+                                                  (stmt-with-p inner)
+                                                  (%pg-for-lock-p inner)))
                                (parse-opt-col-alias-list))))
            (if (or (stmt-select-p inner) (stmt-values-p inner)
-                   (stmt-setop-p inner) (stmt-with-p inner))
+                   (stmt-setop-p inner) (stmt-with-p inner)
+                   (%pg-for-lock-p inner))
                (%pg-wrap-subquery-col-aliases inner alias col-aliases)
                (progn
                  (when alias
@@ -4708,10 +4775,14 @@ Returns an FK-DEF describing the reference."
         ((accept-kw "constraint") (parse-name "constraint name"))
         ((accept-kw "autoincrement") (setq autoincrement t))
         ((accept-kw "check")
-         (push (parse-check-expr) checks)
-         (when (and (postgres-dialect-p) (accept-kw "no"))
-           (expect-kw "inherit")
-           (unsupported "CHECK ... NO INHERIT is not supported")))
+         (let ((ce (parse-check-expr))
+               (no-inherit nil))
+           (when (and (postgres-dialect-p) (accept-kw "no"))
+             (expect-kw "inherit")
+             (if *pg-enable-next-ast*
+                 (setq no-inherit t)
+                 (unsupported "CHECK ... NO INHERIT is not supported")))
+           (push (if no-inherit (list :no-inherit ce) ce) checks)))
         ((accept-kw "references")
          (let* ((ref (parse-references-clause))
                 (pcols (fk-def-cols ref)))
@@ -4722,18 +4793,35 @@ Returns an FK-DEF describing the reference."
            (push ref refs)))
         ((accept-kw "collate") (setq collation (parse-collation-name)))
         ((accept-kw "generated")
-         (cond
-           ((and (postgres-dialect-p) (accept-kw "by"))
-            (expect-kw "default")
-            (expect-kw "as")
-            (expect-kw "identity")
-            (unsupported "GENERATED AS IDENTITY columns are not supported"))
-           (t
-            (accept-kw "always")
-            (expect-kw "as")
-            (if (and (postgres-dialect-p) (accept-kw "identity"))
-                (unsupported "GENERATED AS IDENTITY columns are not supported")
-                (multiple-value-setq (gen-expr gen-text) (parse-generated-column-tail))))))
+         (let ((gen-start (1- *tpos*)))
+           (cond
+             ((and (postgres-dialect-p) (accept-kw "by"))
+              (expect-kw "default")
+              (expect-kw "as")
+              (expect-kw "identity")
+              (if *pg-enable-next-ast*
+                  (let ((seq-opts (when (accept-punct "(")
+                                    (prog1 (%parse-pg-seq-option-pairs ")")
+                                      (expect-punct ")")))))
+                    (setq gen-expr (list :identity :by-default seq-opts)
+                          gen-text (token-span-full-text gen-start)
+                          gen-stored nil
+                          notnull t))
+                  (unsupported "GENERATED AS IDENTITY columns are not supported")))
+             (t
+              (accept-kw "always")
+              (expect-kw "as")
+              (if (and (postgres-dialect-p) (accept-kw "identity"))
+                  (if *pg-enable-next-ast*
+                      (let ((seq-opts (when (accept-punct "(")
+                                        (prog1 (%parse-pg-seq-option-pairs ")")
+                                          (expect-punct ")")))))
+                        (setq gen-expr (list :identity :always seq-opts)
+                              gen-text (token-span-full-text gen-start)
+                              gen-stored nil
+                              notnull t))
+                      (unsupported "GENERATED AS IDENTITY columns are not supported"))
+                  (multiple-value-setq (gen-expr gen-text) (parse-generated-column-tail)))))))
         ((accept-kw "as")
          (multiple-value-setq (gen-expr gen-text) (parse-generated-column-tail)))
         ((accept-kw "stored") (setq gen-stored t))
@@ -5043,10 +5131,14 @@ explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
                (parse-table-constraint mark-pk mark-uniques)))
             ((kw-p tok "check")
              (next-tok)
-             (push (parse-check-expr) table-checks)
-             (when (and (postgres-dialect-p) (accept-kw "no"))
-               (expect-kw "inherit")
-               (unsupported "CHECK ... NO INHERIT is not supported")))
+             (let ((ce (parse-check-expr))
+                   (no-inherit nil))
+               (when (and (postgres-dialect-p) (accept-kw "no"))
+                 (expect-kw "inherit")
+                 (if *pg-enable-next-ast*
+                     (setq no-inherit t)
+                     (unsupported "CHECK ... NO INHERIT is not supported")))
+               (push (if no-inherit (list :no-inherit ce) ce) table-checks)))
             ((kw-p tok "foreign")
              (next-tok)
              (push (parse-table-foreign-key) table-fks))
@@ -5486,6 +5578,7 @@ can be captured for the catalog."
           (syntax-err "expected END to close the trigger body"))
         (let ((st (parse-statement)))
           (unless (or (stmt-select-p st) (stmt-setop-p st) (stmt-with-p st)
+                      (%pg-for-lock-p st)
                       (stmt-values-p st) (stmt-insert-p st) (stmt-update-p st)
                       (stmt-delete-p st))
             (syntax-err "statement is not allowed inside a trigger body"))
@@ -5869,23 +5962,19 @@ after DROP."
                       :options options)
         (unsupported "CREATE SEQUENCE AST struct is not loaded"))))
 
-(defun parse-create-sequence (temp)
-  "Parse PostgreSQL `SEQUENCE [IF NOT EXISTS] [schema.]name [options...]'
-after CREATE [TEMP|TEMPORARY].
-Options plist keys (in source order; omitted keys are absent):
-  :as <type-str>, :increment <int>, :minvalue <int|:none>,
-  :maxvalue <int|:none>, :start <int>, :cache <int>,
-  :cycle <t|nil>, :owned-by <\"tbl.col\"|\"schema.tbl.col\"|:none>."
-  (let ((ine (parse-if-not-exists))
-        (name (parse-table-name "sequence name"))
-        (seen nil)
+(defun %parse-pg-seq-option-pairs (&optional stop-punct)
+  "Parse PostgreSQL sequence option clauses (shared by CREATE SEQUENCE and
+GENERATED ... AS IDENTITY). Returns an alist in source order."
+  (let ((seen nil)
         (opt-pairs nil))
     (flet ((add-opt (key val)
              (when (member key seen :test #'eq)
                (syntax-err "conflicting or redundant options"))
              (push key seen)
              (push (cons key val) opt-pairs)))
-      (loop while (not (or (eof-now-p) (punct-p (peek) ";"))) do
+      (loop while (not (or (eof-now-p)
+                           (punct-p (peek) ";")
+                           (and stop-punct (punct-p (peek) stop-punct)))) do
         (cond
           ((accept-kw "as")
            (unless (name-token-p (peek))
@@ -5927,9 +6016,21 @@ Options plist keys (in source order; omitted keys are absent):
           (t
            (syntax-err "unrecognized CREATE SEQUENCE option: ~A"
                        (token-val (peek)))))))
-    (let ((options (loop for (k . v) in (nreverse opt-pairs)
-                         nconc (list k v))))
-      (%make-stmt-create-sequence-compat name temp ine options))))
+    (nreverse opt-pairs)))
+
+(defun parse-create-sequence (temp)
+  "Parse PostgreSQL `SEQUENCE [IF NOT EXISTS] [schema.]name [options...]'
+after CREATE [TEMP|TEMPORARY].
+Options plist keys (in source order; omitted keys are absent):
+  :as <type-str>, :increment <int>, :minvalue <int|:none>,
+  :maxvalue <int|:none>, :start <int>, :cache <int>,
+  :cycle <t|nil>, :owned-by <\"tbl.col\"|\"schema.tbl.col\"|:none>."
+  (let* ((ine (parse-if-not-exists))
+         (name (parse-table-name "sequence name"))
+         (opt-pairs (%parse-pg-seq-option-pairs))
+         (options (loop for (k . v) in opt-pairs
+                        nconc (list k v))))
+    (%make-stmt-create-sequence-compat name temp ine options)))
 
 (defun parse-create-schema ()
   "Parse PostgreSQL `CREATE SCHEMA [IF NOT EXISTS]
@@ -6417,6 +6518,137 @@ WITHOUT FUNCTION | WITH INOUT} [AS ASSIGNMENT | AS IMPLICIT]'."
                                :context context
                                :inout-p inout-p)))))
 
+(defun parse-pg-drop-cast ()
+  "Parse PostgreSQL `DROP CAST [IF EXISTS] (src AS dst) [CASCADE | RESTRICT]'
+into `(:drop-cast src-type dst-type if-exists cascade-p)'."
+  (let ((if-exists (parse-if-exists)))
+    (expect-punct "(")
+    (let ((src-type (parse-type-name-raw)))
+      (expect-kw "as")
+      (let ((dst-type (parse-type-name-raw)))
+        (expect-punct ")")
+        (let ((cascade-p nil))
+          (cond
+            ((accept-kw "cascade") (setq cascade-p t))
+            ((accept-kw "restrict") (setq cascade-p nil)))
+          (list :drop-cast src-type dst-type if-exists cascade-p))))))
+
+(defun parse-pg-create-policy ()
+  "Parse PostgreSQL `CREATE POLICY name ON table [AS {PERMISSIVE|RESTRICTIVE}]
+[FOR {ALL|SELECT|INSERT|UPDATE|DELETE}] [TO role [, ...]]
+[USING (expr)] [WITH CHECK (expr)]'
+into `(:create-policy name table permissive-p cmd roles using-expr with-check-expr)'."
+  (let ((name (parse-name "policy name")))
+    (expect-kw "on")
+    (let ((table (parse-table-name "table name"))
+          (permissive-p t)
+          (cmd :all)
+          (roles nil)
+          (using-expr nil)
+          (with-check-expr nil))
+      (when (accept-kw "as")
+        (cond
+          ((accept-kw "permissive") (setq permissive-p t))
+          ((accept-kw "restrictive") (setq permissive-p nil))
+          (t (syntax-err "expected PERMISSIVE or RESTRICTIVE after AS in CREATE POLICY"))))
+      (when (accept-kw "for")
+        (cond
+          ((accept-kw "all") (setq cmd :all))
+          ((accept-kw "select") (setq cmd :select))
+          ((accept-kw "insert") (setq cmd :insert))
+          ((accept-kw "update") (setq cmd :update))
+          ((accept-kw "delete") (setq cmd :delete))
+          (t (syntax-err "expected ALL, SELECT, INSERT, UPDATE, or DELETE after FOR in CREATE POLICY"))))
+      (when (accept-kw "to")
+        (setq roles (%parse-pg-grantee-list)))
+      (when (accept-kw "using")
+        (expect-punct "(")
+        (setq using-expr (parse-expr))
+        (expect-punct ")"))
+      (when (accept-kw "with")
+        (expect-kw "check")
+        (expect-punct "(")
+        (setq with-check-expr (parse-expr))
+        (expect-punct ")"))
+      (list :create-policy name table permissive-p cmd roles using-expr with-check-expr))))
+
+(defun parse-pg-drop-policy ()
+  "Parse PostgreSQL `DROP POLICY [IF EXISTS] name ON table [CASCADE | RESTRICT]'
+into `(:drop-policy name table if-exists)'."
+  (let ((if-exists (parse-if-exists))
+        (name (parse-name "policy name")))
+    (expect-kw "on")
+    (let ((table (parse-table-name "table name")))
+      (cond
+        ((accept-kw "cascade") nil)
+        ((accept-kw "restrict") nil))
+      (list :drop-policy name table if-exists))))
+
+(defun %parse-pg-comment-obj-kind ()
+  "Parse PostgreSQL object kind keyword(s) after COMMENT ON into a keyword symbol."
+  (cond
+    ((accept-kw "access") (expect-kw "method") :access-method)
+    ((accept-kw "event") (expect-kw "trigger") :event-trigger)
+    ((accept-kw "foreign")
+     (cond
+       ((accept-kw "table") :foreign-table)
+       ((accept-kw "data") (expect-kw "wrapper") :foreign-data-wrapper)
+       (t (syntax-err "expected TABLE or DATA WRAPPER after FOREIGN in COMMENT ON"))))
+    ((accept-kw "large") (expect-kw "object") :large-object)
+    ((accept-kw "materialized") (expect-kw "view") :materialized-view)
+    ((accept-kw "operator")
+     (cond
+       ((accept-kw "class") :operator-class)
+       ((accept-kw "family") :operator-family)
+       (t :operator)))
+    ((accept-kw "procedural") (expect-kw "language") :language)
+    ((accept-kw "text")
+     (expect-kw "search")
+     (cond
+       ((accept-kw "configuration") :text-search-configuration)
+       ((accept-kw "dictionary") :text-search-dictionary)
+       ((accept-kw "parser") :text-search-parser)
+       ((accept-kw "template") :text-search-template)
+       (t (syntax-err "expected CONFIGURATION, DICTIONARY, PARSER, or TEMPLATE after TEXT SEARCH in COMMENT ON"))))
+    ((and (name-token-p (peek))
+          (member (string-downcase (token-val (peek)))
+                  '("aggregate" "cast" "collation" "column" "constraint"
+                    "conversion" "database" "domain" "extension" "function"
+                    "index" "language" "policy" "procedure" "publication"
+                    "role" "routine" "rule" "schema" "sequence" "server"
+                    "statistics" "subscription" "table" "tablespace"
+                    "transform" "trigger" "type" "view")
+                  :test #'string=))
+     (intern (string-upcase (token-val (next-tok))) :keyword))
+    (t (syntax-err "expected object type after COMMENT ON"))))
+
+(defun parse-pg-comment-on ()
+  "Parse PostgreSQL `COMMENT ON obj-kind target IS {'text' | NULL}'
+into `(:comment-on obj-kind target comment-text)'."
+  (expect-kw "comment")
+  (expect-kw "on")
+  (let* ((obj-kind (%parse-pg-comment-obj-kind))
+         (start *tpos*)
+         (depth 0))
+    (loop while (not (eof-now-p)) do
+      (when (and (= depth 0) (kw-at-p 0 "is"))
+        (return))
+      (cond
+        ((accept-punct "(") (incf depth))
+        ((accept-punct ")")
+         (when (> depth 0) (decf depth)))
+        (t (advance-tok))))
+    (when (= *tpos* start)
+      (syntax-err "expected target name in COMMENT ON"))
+    (let ((target (token-span-full-text start)))
+      (expect-kw "is")
+      (let ((text (cond
+                    ((accept-kw "null") nil)
+                    ((eq (token-kind (peek)) :str)
+                     (token-val (next-tok)))
+                    (t (syntax-err "expected string literal or NULL after IS in COMMENT ON")))))
+        (list :comment-on obj-kind target text)))))
+
 (defun parse-create ()
   (let ((start (progn (expect-kw "create") (1- *tpos*)))
         (or-replace nil)
@@ -6445,7 +6677,7 @@ WITHOUT FUNCTION | WITH INOUT} [AS ASSIGNMENT | AS IMPLICIT]'."
          (when recursive (syntax-err "RECURSIVE is not valid for INDEX"))
          (when temp (unsupported "temporary indexes are not supported"))
          (let ((ine (parse-if-not-exists))
-               (name nil) (table nil) (cols nil)
+               (name nil) (table nil) (cols nil) (on-only nil)
                (pred nil) (ptext nil)
                (key-exprs nil) (key-texts nil)
                (key-colls nil) (key-opclasses nil))
@@ -6453,7 +6685,9 @@ WITHOUT FUNCTION | WITH INOUT} [AS ASSIGNMENT | AS IMPLICIT]'."
              (setq name (parse-name "index name")))
            (expect-kw "on")
            (when (and (postgres-dialect-p) (accept-kw "only"))
-             (unsupported "CREATE INDEX ON ONLY is not supported"))
+             (if *pg-enable-next-ast*
+                 (setq on-only t)
+                 (unsupported "CREATE INDEX ON ONLY is not supported")))
            (setq table (parse-table-name "table name"))
            (unless name
              (setq name (format nil "__asql_idx_~A_~D" table *tpos*)))
@@ -6491,7 +6725,9 @@ WITHOUT FUNCTION | WITH INOUT} [AS ASSIGNMENT | AS IMPLICIT]'."
                  (if (and acc (fboundp (list 'setf acc)))
                      (funcall (fdefinition (list 'setf acc)) key-opclasses stmt)
                      (unsupported "operator class in CREATE INDEX requires stmt-create-index-key-opclasses slot"))))
-             stmt)))
+             (if on-only
+                 (list :create-index-on-only stmt)
+                 stmt))))
         ((accept-kw "view")
          (when unique (unsupported "UNIQUE is not valid for VIEW"))
          (when recursive (unsupported "CREATE RECURSIVE VIEW is not supported"))
@@ -6570,6 +6806,13 @@ WITHOUT FUNCTION | WITH INOUT} [AS ASSIGNMENT | AS IMPLICIT]'."
          (when temp (syntax-err "TEMPORARY is not valid for CAST"))
          (advance-tok)
          (parse-pg-create-cast))
+        ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "policy"))
+         (when or-replace (syntax-err "OR REPLACE is not valid for POLICY"))
+         (when recursive (syntax-err "RECURSIVE is not valid for POLICY"))
+         (when unique (syntax-err "UNIQUE is not valid before POLICY"))
+         (when temp (syntax-err "TEMPORARY is not valid for POLICY"))
+         (advance-tok)
+         (parse-pg-create-policy))
         ((and (postgres-dialect-p)
               (eq (svref *tkinds* *tpos*) :ident)
               (member (svref *tvals* *tpos*)
@@ -6991,6 +7234,12 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
     ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "rule"))
      (advance-tok)
      (parse-pg-drop-rule))
+    ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "cast"))
+     (advance-tok)
+     (parse-pg-drop-cast))
+    ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "policy"))
+     (advance-tok)
+     (parse-pg-drop-policy))
     ((and (postgres-dialect-p)
           (eq (svref *tkinds* *tpos*) :ident)
           (member (svref *tvals* *tpos*)
@@ -7755,7 +8004,9 @@ and raise 0A000."
              ((and (postgres-dialect-p) (kw-at-p 0 "declare"))
               (parse-pg-declare-cursor))
              ((and (postgres-dialect-p) (kw-at-p 0 "comment") (kw-at-p 1 "on"))
-              (unsupported "COMMENT ON is not supported"))
+              (if *pg-enable-next-ast*
+                  (parse-pg-comment-on)
+                  (unsupported "COMMENT ON is not supported")))
              ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "grant"))
               (parse-pg-grant))
              ((and (postgres-dialect-p) *pg-enable-next-ast* (kw-at-p 0 "revoke"))
