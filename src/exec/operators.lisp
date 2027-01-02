@@ -9787,6 +9787,216 @@ or NULL when no match is found.  (Note: multi-row SRF expansion for flag 'g' and
               (t
                (%pg-ts-headline-highlight-text doc-str terms start-sel stop-sel)))))))))
 
+;;; ---- Wave 39 S186: jsonb_populate_record_valid, scalar json_populate_record*, pg_get_viewdef ----
+
+(defun %pg-make-catalog-type-resolver (db)
+  "Return a type resolver closure for DB covering PG composite types and domains."
+  (when (and db
+             (or (fboundp 'resolve-composite-type-fields)
+                 (fboundp 'resolve-domain-type)))
+    (lambda (ty)
+      (or (and (fboundp 'resolve-composite-type-fields)
+               (funcall 'resolve-composite-type-fields db ty))
+          (and (fboundp 'resolve-domain-type)
+               (funcall 'resolve-domain-type db ty))))))
+
+(defun %pg-anon-record-cast-p (base-arg)
+  "True when BASE-ARG is a cast to anonymous PostgreSQL RECORD type."
+  (and (cast-expr-p base-arg)
+       (stringp (cast-expr-type base-arg))
+       (string-equal (string-trim '(#\Space #\Tab #\Newline #\Return #\")
+                                  (cast-expr-type base-arg))
+                     "record")))
+
+(defun %pg-resolve-populate-record-type (db type-name)
+  "Resolve TYPE-NAME to (values col-specs domain-check-fn), unwrapping PG
+domains over composite types."
+  (let ((check-fn nil)
+        (eff-type type-name))
+    (when (and db (fboundp 'resolve-domain-type))
+      (let ((dom (funcall 'resolve-domain-type db type-name)))
+        (when (and (consp dom) (eq (first dom) :domain))
+          (setq eff-type (second dom)
+                check-fn (third dom)))))
+    (if (fboundp '%tvf-resolve-table-cols)
+        (values (funcall '%tvf-resolve-table-cols db eff-type) check-fn)
+        (error 'sql-runtime-error :code "42704"
+               :message (format nil "type \"~A\" does not exist" type-name)))))
+
+(defun %pg-eval-populate-base-row-safe (base-arg ec)
+  "Evaluate BASE-ARG to a base row vector or NIL when SQL NULL."
+  (cond
+    ((cast-expr-p base-arg)
+     (let ((inner (cast-expr-arg base-arg)))
+       (cond
+         ((or (row-expr-p inner)
+              (and (func-expr-p inner)
+                   (stringp (func-expr-name inner))
+                   (string-equal (func-expr-name inner) "row")))
+          (let ((items (if (func-expr-p inner)
+                           (func-expr-args inner)
+                           (%row-like-items inner))))
+            (map 'vector (lambda (a) (eval-expr a ec)) items)))
+         ((fboundp '%tvf-eval-populate-base-row)
+          (funcall '%tvf-eval-populate-base-row base-arg ec))
+         (t
+          (let ((v (eval-expr base-arg ec)))
+            (unless (sql-null-p v) v))))))
+    ((or (row-expr-p base-arg)
+         (and (func-expr-p base-arg)
+              (stringp (func-expr-name base-arg))
+              (string-equal (func-expr-name base-arg) "row")))
+     (let ((items (if (func-expr-p base-arg)
+                      (func-expr-args base-arg)
+                      (%row-like-items base-arg))))
+       (map 'vector (lambda (a) (eval-expr a ec)) items)))
+    (t
+     (let ((v (eval-expr base-arg ec)))
+       (cond
+         ((sql-null-p v) nil)
+         ((and (vectorp v) (not (stringp v)) (not (sql-blob-p v))) v)
+         ((and (stringp v)
+               (let ((tr (pg-trim-ws v)))
+                 (and (>= (length tr) 2)
+                      (char= (char tr 0) #\()
+                      (char= (char tr (1- (length tr))) #\))))
+               (fboundp '%pg-json-parse-composite-literal))
+          (let ((items (funcall '%pg-json-parse-composite-literal v)))
+            (map 'vector (lambda (el) (if (null el) +sql-null+ el)) items)))
+         (t nil))))))
+
+(defun %pg-anon-row-col-specs (base-row)
+  "Build anonymous (\"f1\" . \"text\") ... col-specs matching BASE-ROW length."
+  (let ((n (length base-row))
+        (out nil))
+    (dotimes (i n (nreverse out))
+      (push (cons (format nil "f~D" (1+ i)) "text") out))))
+
+(defun %pg-eval-jsonb-populate-record-valid (args ec)
+  "Evaluate PG jsonb_populate_record_valid(base, doc) with resolved composite
+type and domain validation."
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_populate_record_valid does not exist for given argument count"))
+  (let* ((base-arg (first args))
+         (doc (eval-expr (second args) ec))
+         (db (ectx-db ec))
+         (resolver (%pg-make-catalog-type-resolver db)))
+    (when (sql-null-p doc)
+      (return-from %pg-eval-jsonb-populate-record-valid +sql-null+))
+    (if (and (cast-expr-p base-arg) (not (%pg-anon-record-cast-p base-arg)))
+        (multiple-value-bind (col-specs check-fn)
+            (%pg-resolve-populate-record-type db (cast-expr-type base-arg))
+          (declare (ignore check-fn))
+          (let ((base-row (%pg-eval-populate-base-row-safe base-arg ec)))
+            (funcall '%pg-jsonb-populate-record-valid
+                     base-row doc col-specs :resolve-type resolver)))
+        (funcall '%pg-jsonb-populate-record-valid
+                 nil doc nil :resolve-type resolver))))
+
+(defun %pg-eval-json-populate-record-scalar (fname args ec recordset-p)
+  "Scalar dispatch for PG json_populate_record(base, doc) and
+json_populate_recordset(base, doc)."
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message (format nil "function ~A does not exist for given argument count" fname)))
+  (let* ((base-arg (first args))
+         (doc (eval-expr (second args) ec))
+         (db (ectx-db ec))
+         (resolver (%pg-make-catalog-type-resolver db)))
+    (when (%pg-anon-record-cast-p base-arg)
+      (error 'sql-runtime-error :code "0A000"
+             :message (format nil "could not determine row type for result of ~A" fname)))
+    (multiple-value-bind (base-row col-specs check-fn)
+        (if (cast-expr-p base-arg)
+            (multiple-value-bind (specs cfn)
+                (%pg-resolve-populate-record-type db (cast-expr-type base-arg))
+              (values (%pg-eval-populate-base-row-safe base-arg ec) specs cfn))
+            (let ((brow (%pg-eval-populate-base-row-safe base-arg ec)))
+              (unless (and brow (vectorp brow) (not (stringp brow)) (not (sql-blob-p brow)))
+                (error 'sql-runtime-error :code "0A000"
+                       :message (format nil "could not determine row type for result of ~A" fname)))
+              (values brow (%pg-anon-row-col-specs brow) nil)))
+      (declare (ignore check-fn))
+      (if recordset-p
+          (let ((rows (funcall '%pg-json-populate-recordset-rows
+                               base-row doc col-specs :resolve-type resolver)))
+            (unless (= (length rows) 1)
+              (error 'sql-unsupported-error
+                     :message (format nil "set-returning ~A() returning ~D rows in scalar context is not supported"
+                                      fname (length rows))))
+            (let ((formatted (%pg-json-format-composite-row (first rows))))
+              (when check-fn (funcall check-fn formatted))
+              formatted))
+          (let* ((row (funcall '%pg-json-populate-record-row
+                               base-row doc col-specs :resolve-type resolver))
+                 (formatted (%pg-json-format-composite-row row)))
+            (when check-fn (funcall check-fn formatted))
+            formatted)))))
+
+(defun %pg-lookup-view-by-arg (db view-arg)
+  "Look up an ASQL-VIEW struct in DB by OID integer or view name string."
+  (when (null db)
+    (return-from %pg-lookup-view-by-arg nil))
+  (let ((main-ht (and (fboundp 'asql-db-views) (asql-db-views db)))
+        (temp-ht (and (fboundp 'asql-db-temp-views) (asql-db-temp-views db))))
+    (cond
+      ((integerp view-arg)
+       (flet ((scan (ht)
+                (when ht
+                  (maphash (lambda (k v)
+                             (when (= (pg-class-oid "v" k) view-arg)
+                               (return-from %pg-lookup-view-by-arg v)))
+                           ht))))
+         (scan temp-ht)
+         (scan main-ht)
+         nil))
+      ((stringp view-arg)
+       (let* ((trimmed (pg-trim-ws view-arg))
+              (dot (position #\. trimmed :from-end t))
+              (schema (when dot
+                        (string-downcase
+                         (string-trim '(#\Space #\Tab #\Newline #\Return #\")
+                                      (subseq trimmed 0 dot)))))
+              (vname (string-downcase
+                      (string-trim '(#\Space #\Tab #\Newline #\Return #\")
+                                   (if dot (subseq trimmed (1+ dot)) trimmed)))))
+         (cond
+           ((and schema (string= schema "pg_temp"))
+            (and temp-ht (gethash vname temp-ht)))
+           ((and schema (not (string= schema "public")))
+            nil)
+           (t
+            (or (and temp-ht (gethash vname temp-ht))
+                (and main-ht (gethash vname main-ht)))))))
+      (t nil))))
+
+(defun %pg-eval-pg-get-viewdef (args ec)
+  "Evaluate PostgreSQL pg_get_viewdef(view [, pretty_or_wrap]).
+Looks up view definition text in the catalog or signals SQLSTATE 42P01."
+  (let ((n (length args)))
+    (unless (or (= n 1) (= n 2))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function pg_get_viewdef() with ~D arguments does not exist" n)))
+    (let ((view-arg (eval-expr (first args) ec)))
+      (when (= n 2)
+        (eval-expr (second args) ec))
+      (when (sql-null-p view-arg)
+        (return-from %pg-eval-pg-get-viewdef +sql-null+))
+      (let ((view (%pg-lookup-view-by-arg (ectx-db ec) view-arg)))
+        (unless view
+          (error 'sql-runtime-error :code "42P01"
+                 :message (format nil "relation \"~A\" does not exist" view-arg)))
+        (let ((qt (asql-view-query-text view)))
+          (cond
+            ((or (null qt) (not (stringp qt)) (zerop (length qt))) "")
+            (t
+             (let ((tr (pg-trim-ws qt)))
+               (if (and (> (length tr) 0)
+                        (char= (char tr (1- (length tr))) #\;))
+                   tr
+                   (concatenate 'string tr ";"))))))))))
+
 (defun eval-func (e ec)
   (let ((raw-name (string-downcase (func-expr-name e))))
     (cond
@@ -9887,7 +10097,22 @@ or NULL when no match is found.  (Note: multi-row SRF expansion for flag 'g' and
        (return-from eval-func (%pg-eval-to-tsquery (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "ts_headline")
             (not (func-expr-over e)))
-       (return-from eval-func (%pg-eval-ts-headline (func-expr-args e) ec)))))
+       (return-from eval-func (%pg-eval-ts-headline (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "jsonb_populate_record_valid")
+            (not (func-expr-over e))
+            (fboundp '%pg-jsonb-populate-record-valid))
+       (return-from eval-func (%pg-eval-jsonb-populate-record-valid (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "json_populate_record")
+            (not (func-expr-over e))
+            (fboundp '%pg-json-populate-record-row))
+       (return-from eval-func (%pg-eval-json-populate-record-scalar raw-name (func-expr-args e) ec nil)))
+      ((and (postgres-dialect-p) (string= raw-name "json_populate_recordset")
+            (not (func-expr-over e))
+            (fboundp '%pg-json-populate-recordset-rows))
+       (return-from eval-func (%pg-eval-json-populate-record-scalar raw-name (func-expr-args e) ec t)))
+      ((and (postgres-dialect-p) (string= raw-name "pg_get_viewdef")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-pg-get-viewdef (func-expr-args e) ec)))))
   (if (func-expr-over e)
       ;; A window call is only ever evaluated from the precomputed per-row table
       ;; the window engine attaches to the projection context.  Anywhere else
