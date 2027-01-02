@@ -259,6 +259,60 @@ class TestPgW39S190PartitionInsertRouting(unittest.TestCase):
         self.assertEqual(kv["sqlite_part_p"], "NIL")
         self.assertEqual(kv["sqlite_rows"], '((1 "a"))')
 
+    def test_reordered_subpartition_returning_rollback_and_trigger_guard(self) -> None:
+        body = r'''(in-package #:asql.exec)
+(let* ((asql.util:*sql-dialect* :postgres)
+       (db (open-db ":memory:")))
+  (labels ((q (sql) (execute-sql db sql))
+           (q-err (sql)
+             (handler-case
+                 (progn (execute-sql db sql) "OK")
+               (sql-runtime-error (e)
+                 (asql.util:asql-error-code e))))
+           (rows (sql) (exec-result-rows (execute-sql db sql)))
+           (kv (k v) (format t "KV~C~A~C~S~%" #\Tab k #\Tab v)))
+    ;; 1. Reordered intermediate sub-partition table routes on mid's own layout
+    (exec-pg-create-partitioned-table
+     db (asql.sql:parse-sql "CREATE TABLE rtop (a int, b text)") :range '("a"))
+    (exec-pg-create-partitioned-table
+     db (asql.sql:parse-sql "CREATE TABLE rmid (b text, a int)") :list '("b"))
+    (exec-pg-attach-partition
+     db "rtop" "rmid" (make-asql-partition-bound :kind :range :from '(0) :to '(100)))
+    (q "CREATE TABLE rleaf_x (a int, b text)")
+    (exec-pg-attach-partition
+     db "rmid" "rleaf_x" (make-asql-partition-bound :kind :values :values '("x")))
+    (q "INSERT INTO rtop VALUES (42, 'x')")
+    (kv "rleaf_x" (rows "SELECT a, b FROM rleaf_x"))
+
+    ;; 2. RETURNING error rolls back all touched leaf partitions (independent copy)
+    (exec-pg-create-partitioned-table
+     db (asql.sql:parse-sql "CREATE TABLE retp (id int, label text)") :range '("id"))
+    (exec-pg-create-partition-of
+     db "retp_1" "retp" (make-asql-partition-bound :kind :range :from '(0) :to '(10)))
+    (exec-pg-create-partition-of
+     db "retp_2" "retp" (make-asql-partition-bound :kind :range :from '(10) :to '(20)))
+    (q "INSERT INTO retp VALUES (1, 'seed1'), (11, 'seed2')")
+    (kv "retp_err" (q-err "INSERT INTO retp VALUES (2, 'bad1'), (12, 'bad2') RETURNING 1 / 0"))
+    (kv "retp_1_after" (rows "SELECT id, label FROM retp_1 ORDER BY id"))
+    (kv "retp_2_after" (rows "SELECT id, label FROM retp_2 ORDER BY id"))
+    ;; Also ensure unique-cache / append still works cleanly after rollback
+    (q "INSERT INTO retp VALUES (3, 'ok3')")
+    (kv "retp_1_post_ok" (rows "SELECT id, label FROM retp_1 ORDER BY id"))
+
+    ;; 3. Trigger on leaf partition is explicitly rejected (0A000), never skipped
+    (q "CREATE TABLE trg_log (msg text)")
+    (q "CREATE TRIGGER retp_1_bi BEFORE INSERT ON retp_1 BEGIN INSERT INTO trg_log VALUES ('hi'); END")
+    (kv "trg_leaf_err" (q-err "INSERT INTO retp VALUES (4, 'blocked')"))
+    (kv "trg_log_rows" (rows "SELECT msg FROM trg_log"))))'''
+        kv = _parse_kv_lines(_run_lisp(body, dialect="pg"))
+        self.assertEqual(kv["rleaf_x"], '((42 "x"))')
+        self.assertEqual(kv["retp_err"], '"22012"')
+        self.assertEqual(kv["retp_1_after"], '((1 "seed1"))')
+        self.assertEqual(kv["retp_2_after"], '((11 "seed2"))')
+        self.assertEqual(kv["retp_1_post_ok"], '((1 "seed1") (3 "ok3"))')
+        self.assertEqual(kv["trg_leaf_err"], '"0A000"')
+        self.assertEqual(kv["trg_log_rows"], "NIL")
+
 
 if __name__ == "__main__":
     unittest.main()
