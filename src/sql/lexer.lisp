@@ -410,6 +410,11 @@ C0 is (CHAR-CODE (CHAR SQL START)). Returns KW-ENTRY or NIL."
                               ((>= code 128) (char-downcase ch))
                               (t ch))))))))))
 
+(defvar *pg-standard-conforming-strings* t
+  "When NIL in the PostgreSQL dialect, ordinary single-quoted string literals
+interpret backslash escapes like E'...' (standard_conforming_strings = off).
+Defaults to T, matching PostgreSQL 17.12.")
+
 (defun %scan-sql-string (sql start n)
   "Scan a single-quoted SQL string starting at the opening quote at START.
 Returns (values STRING NEXT-INDEX)."
@@ -860,28 +865,33 @@ Returns TS with LEN/POS/SQL initialized."
                         (emit :int acc i nil))
                        (t
                         (emit :int (parse-integer (subseq sql start i)) i nil)))))))
-            ;; Single-quoted string (fast inline scan for unescaped strings)
+            ;; Single-quoted string (fast inline scan for unescaped strings;
+            ;; PG standard_conforming_strings = off interprets backslash escapes)
             ((= code 39)
-             (let ((cstart (1+ i))
-                   (j (1+ i)))
-               (loop
-                 (when (>= j n)
-                   (error 'sql-syntax-error
-                          :message (format nil "unterminated string literal (at offset ~D)" j)))
-                 (when (char= (char sql j) #\')
-                   (if (and (< (1+ j) n) (char= (char sql (1+ j)) #\'))
-                       (multiple-value-bind (s next) (%scan-sql-string sql i n)
-                         (setq i next)
-                         (emit :str s i nil)
-                         (return))
-                       (let* ((slen (- j cstart))
-                              (out (make-string slen)))
-                         (dotimes (k slen)
-                           (setf (char out k) (char sql (+ cstart k))))
-                         (setq i (1+ j))
-                         (emit :str out i nil)
-                         (return))))
-                 (incf j))))
+             (if (and (postgres-dialect-p) (not *pg-standard-conforming-strings*))
+                 (multiple-value-bind (s next) (%scan-pg-escape-string sql i n)
+                   (setq i next)
+                   (emit :str s i nil))
+                 (let ((cstart (1+ i))
+                       (j (1+ i)))
+                   (loop
+                     (when (>= j n)
+                       (error 'sql-syntax-error
+                              :message (format nil "unterminated string literal (at offset ~D)" j)))
+                     (when (char= (char sql j) #\')
+                       (if (and (< (1+ j) n) (char= (char sql (1+ j)) #\'))
+                           (multiple-value-bind (s next) (%scan-sql-string sql i n)
+                             (setq i next)
+                             (emit :str s i nil)
+                             (return))
+                           (let* ((slen (- j cstart))
+                                  (out (make-string slen)))
+                             (dotimes (k slen)
+                               (setf (char out k) (char sql (+ cstart k))))
+                             (setq i (1+ j))
+                             (emit :str out i nil)
+                             (return))))
+                     (incf j)))))
             ;; Quoted identifiers
             ((= code 34)
              (multiple-value-bind (s next) (%scan-delimited-ident sql i n #\" t)
