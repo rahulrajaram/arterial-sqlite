@@ -315,6 +315,46 @@ class TestW34S137DdlDomains(unittest.TestCase):
     (exec-sql db "COMMIT")
     (assert-true (not (null (find-domain db "sp_d"))) "sp_d persists after commit")
 
+    ;; 14. Astra P1 #1: resolve-domain-type follows pinned base-dep transitively
+    ;;     and composes base->derived NOT NULL and CHECK predicates
+    (exec-create-domain db "chain_base" "int"
+                        :not-null t
+                        :check-fn (lambda (v)
+                                    (when (and (integerp v) (<= v 0))
+                                      (error 'sql-runtime-error :code "23514"
+                                             :message "base must be > 0"))))
+    (exec-create-domain db "chain_sub" "chain_base"
+                        :check-fn (lambda (v)
+                                    (when (and (integerp v) (>= v 100))
+                                      (error 'sql-runtime-error :code "23514"
+                                             :message "sub must be < 100"))))
+    ;; Shadow chain_base with a temp domain of different type — must NOT redirect chain_sub
+    (exec-create-domain db "pg_temp.chain_base" "text")
+    (let* ((res (resolve-domain-type db "chain_sub"))
+           (bt (second res))
+           (fn (third res)))
+      (assert-true (string= bt "int")
+                   (format nil "expected ultimate base int, got ~S" bt))
+      (assert-sqlstate (lambda () (funcall fn +sql-null+)) "23502" "chain inherits NOT NULL")
+      (assert-sqlstate (lambda () (funcall fn -5)) "23514" "chain enforces base check")
+      (assert-sqlstate (lambda () (funcall fn 150)) "23514" "chain enforces derived check")
+      (funcall fn 42))
+    (exec-drop-domain db "pg_temp.chain_base")
+
+    ;; 15. Astra P1 #2: shadowing temp composite blocks unqualified domain lookup & drop (42809)
+    (exec-create-domain db "shadow_dom" "int")
+    (exec-create-type-composite db "pg_temp.shadow_dom" '(("a" . "int")))
+    (assert-true (null (find-domain db "shadow_dom"))
+                 "temp composite shadows unqualified find-domain")
+    (assert-true (not (null (find-domain db "public.shadow_dom")))
+                 "explicit public.shadow_dom still visible")
+    (assert-sqlstate (lambda () (exec-drop-domain db "shadow_dom"))
+                     "42809" "unqualified DROP DOMAIN shadowed by temp composite -> 42809")
+    (assert-sqlstate (lambda () (exec-drop-domain db "shadow_dom" :if-exists t))
+                     "42809" "DROP DOMAIN IF EXISTS shadowed by temp composite -> 42809")
+    (assert-true (not (null (find-domain db "public.shadow_dom")))
+                 "public.shadow_dom preserved")
+
     (format t "ALL_W34_S137_DOMAIN_TESTS_OK~%")))
 '''
         out = _run_lisp(expr, dialect="pg")

@@ -248,45 +248,80 @@ or NIL when TYPE-NAME is not a registered composite type."
     (when ty
       (list :composite (asql-type-fields ty)))))
 
+(defun %domain-effective-check-fn (dom)
+  "Return the single-domain check closure for DOM combining NOT NULL (23502)
+and CHECK-FN (23514), or NIL if neither is set."
+  (let ((nn (asql-domain-not-null dom))
+        (cfn (asql-domain-check-fn dom))
+        (dname (asql-domain-name dom)))
+    (cond
+      ((and nn cfn)
+       (lambda (val)
+         (when (sql-null-p val)
+           (error 'sql-runtime-error :code "23502"
+                  :message (format nil "domain ~A does not allow null values" dname)))
+         (funcall cfn val)))
+      (nn
+       (lambda (val)
+         (when (sql-null-p val)
+           (error 'sql-runtime-error :code "23502"
+                  :message (format nil "domain ~A does not allow null values" dname)))))
+      (t cfn))))
+
 (defun find-domain (db name)
-  "Look up domain NAME in DB respecting PostgreSQL search order
-(pg_temp shadows public for unqualified names)."
+  "Look up domain NAME in DB respecting PostgreSQL search order.
+For unqualified names, pg_temp shadows public — including when pg_temp.<name>
+is a composite type (do not fall through to public.<name>)."
   (multiple-value-bind (skind local-lc) (%pg-parse-type-name name)
     (let ((mht (db-main-domains db nil))
-          (tht (db-temp-domains db nil)))
+          (tht (db-temp-domains db nil))
+          (ttht (db-temp-types db nil)))
       (case skind
         (:unqualified
-         (or (and tht (gethash local-lc tht))
-             (and mht (gethash local-lc mht))))
+         (cond
+           ((and ttht (gethash local-lc ttht)) nil)
+           ((and tht (gethash local-lc tht)))
+           ((and mht (gethash local-lc mht)))
+           (t nil)))
         (:temp (and tht (gethash local-lc tht)))
         (:main (and mht (gethash local-lc mht)))
         (otherwise nil)))))
 
 (defun resolve-domain-type (db type-name)
   "Resolve TYPE-NAME to `(:domain base-type check-fn)' for JSON/record helpers,
-or NIL when TYPE-NAME is not a registered domain."
+or NIL when TYPE-NAME is not a registered domain.
+Follows pinned `asql-domain-base-dep' transitively across derived domains
+(so later pg_temp shadowing cannot redirect a base domain) and composes
+all NOT NULL / CHECK predicates from base domain to derived domain."
   (let ((dom (find-domain db type-name)))
     (when dom
-      (let* ((nn (asql-domain-not-null dom))
-             (cfn (asql-domain-check-fn dom))
-             (dname (asql-domain-name dom))
-             (eff-fn
-               (cond
-                 ((and nn cfn)
-                  (lambda (val)
-                    (when (sql-null-p val)
-                      (error 'sql-runtime-error :code "23502"
-                             :message (format nil "domain ~A does not allow null values"
-                                              dname)))
-                    (funcall cfn val)))
-                 (nn
-                  (lambda (val)
-                    (when (sql-null-p val)
-                      (error 'sql-runtime-error :code "23502"
-                             :message (format nil "domain ~A does not allow null values"
-                                              dname)))))
-                 (t cfn))))
-        (list :domain (asql-domain-base-type dom) eff-fn)))))
+      (let ((dmht (db-main-domains db nil))
+            (dtht (db-temp-domains db nil))
+            (visited (make-hash-table :test 'equal))
+            (checks nil)
+            (cur dom)
+            (ultimate-base (asql-domain-base-type dom)))
+        (loop while cur do
+          (let ((key (cons (asql-domain-name cur) (asql-domain-temp cur))))
+            (when (gethash key visited) (return))
+            (setf (gethash key visited) t))
+          (setq ultimate-base (asql-domain-base-type cur))
+          (let ((ef (%domain-effective-check-fn cur)))
+            (when ef (push ef checks)))
+          (let ((bd (asql-domain-base-dep cur)))
+            (setq cur
+                  (when (and bd (eq (first bd) :domain))
+                    (let ((ht (if (third bd) dtht dmht)))
+                      (and ht (gethash (second bd) ht)))))))
+        (let ((composed-fn
+                (cond
+                  ((null checks) nil)
+                  ((null (cdr checks)) (car checks))
+                  (t (let ((fns checks)) ; base-to-derived order (pushed derived->base)
+                       (lambda (val)
+                         (dolist (fn fns)
+                           (funcall fn val))))))))
+          (list :domain ultimate-base composed-fn))))))
 
 (defun %pg-resolve-type-or-domain-spec (db elem)
   "Resolve ELEM using PG search path across composite types and domains.
@@ -841,17 +876,18 @@ Returns (VALUES dep-dom-specs dep-type-specs dep-table-refs)."
             (error 'sql-runtime-error :code "42704"
                    :message (format nil "type \"~A\" does not exist"
                                     (string-downcase ct)))))
-        (setf (gethash local-lc target-ht)
-              (make-asql-domain :name local-lc
-                                :schema schema-name
-                                :temp temp-p
-                                :base-type ct
-                                :base-dep base-dep
-                                :not-null (not (null not-null))
-                                :default default
-                                :default-text default-text
-                                :checks checks
-                                :check-fn check-fn))
+        (with-type-catalog-lock
+          (setf (gethash local-lc target-ht)
+                (make-asql-domain :name local-lc
+                                  :schema schema-name
+                                  :temp temp-p
+                                  :base-type ct
+                                  :base-dep base-dep
+                                  :not-null (not (null not-null))
+                                  :default default
+                                  :default-text default-text
+                                  :checks checks
+                                  :check-fn check-fn)))
         (unless temp-p
           (db-mark-schema-dirty db))
         (make-exec-result :command-p t :tag "CREATE DOMAIN")))))
@@ -879,24 +915,21 @@ Returns (VALUES dep-dom-specs dep-type-specs dep-table-refs)."
                (error 'sql-runtime-error :code "42704"
                       :message (format nil "type \"pg_catalog.~A\" does not exist" local-lc))))
           (t
-           (let* ((dmht (db-main-domains db nil))
-                  (dtht (db-temp-domains db nil))
-                  (found-temp-p
-                    (case skind
-                      (:unqualified
-                       (cond ((and dtht (gethash local-lc dtht)) :temp)
-                             ((and dmht (gethash local-lc dmht)) :main)
-                             (t nil)))
-                      (:temp (when (and dtht (gethash local-lc dtht)) :temp))
-                      (:main (when (and dmht (gethash local-lc dmht)) :main)))))
-             (if (null found-temp-p)
-                 (unless if-exists
-                   (error 'sql-runtime-error :code "42704"
-                          :message (format nil "type \"~A\" does not exist" local-lc)))
-                 (let ((spec (cons local-lc (eq found-temp-p :temp))))
-                   (unless (gethash spec seen)
-                     (setf (gethash spec seen) t)
-                     (push spec targets)))))))))
+           (multiple-value-bind (rkind rlc rtp)
+               (%pg-resolve-type-or-domain-spec db name)
+             (cond
+               ((eq rkind :domain)
+                (let ((spec (cons rlc rtp)))
+                  (unless (gethash spec seen)
+                    (setf (gethash spec seen) t)
+                    (push spec targets))))
+               ((eq rkind :composite)
+                (error 'sql-runtime-error :code "42809"
+                       :message (format nil "\"~A\" is not a domain" rlc)))
+               (t
+                (unless if-exists
+                  (error 'sql-runtime-error :code "42704"
+                         :message (format nil "type \"~A\" does not exist" local-lc))))))))))
     (setq targets (nreverse targets))
     (when targets
       ;; Phase 2: check dependents across domains, composite types, and table columns.
@@ -925,18 +958,19 @@ Returns (VALUES dep-dom-specs dep-type-specs dep-table-refs)."
               (main-dirty nil))
           (unwind-protect
                (progn
-                 (dolist (spec (append targets dep-doms))
-                   (if (cdr spec)
-                       (when dtht (remhash (car spec) dtht))
-                       (when dmht
-                         (remhash (car spec) dmht)
-                         (setq main-dirty t))))
-                 (dolist (spec dep-types)
-                   (if (cdr spec)
-                       (when ttht (remhash (car spec) ttht))
-                       (when tmht
-                         (remhash (car spec) tmht)
-                         (setq main-dirty t))))
+                 (with-type-catalog-lock
+                   (dolist (spec (append targets dep-doms))
+                     (if (cdr spec)
+                         (when dtht (remhash (car spec) dtht))
+                         (when dmht
+                           (remhash (car spec) dmht)
+                           (setq main-dirty t))))
+                   (dolist (spec dep-types)
+                     (if (cdr spec)
+                         (when ttht (remhash (car spec) ttht))
+                         (when tmht
+                           (remhash (car spec) tmht)
+                           (setq main-dirty t)))))
                  (dolist (tref dep-table-refs)
                    (destructuring-bind (tkey owner-temp-p tbl drop-cols) tref
                      (declare (ignore tkey))
@@ -947,7 +981,8 @@ Returns (VALUES dep-dom-specs dep-type-specs dep-table-refs)."
                    (db-mark-schema-dirty db))
                  (setq committed t))
             (unless committed
-              (%type-catalog-restore db type-snap)
+              (with-type-catalog-lock
+                (%type-catalog-restore-locked db type-snap))
               (dolist (ts tbl-snaps)
                 (destructuring-bind (tbl cols cache chash ucache rows) ts
                   (setf (asql-table-columns tbl) cols
