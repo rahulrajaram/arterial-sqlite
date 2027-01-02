@@ -1793,6 +1793,11 @@ preserve unquoted RFC 8259 numbers as :raw-num and quoted/other values as :strin
                   (%pg-json-parse val "array_to_json"))
                  ((and (string= u "JSONB") (fboundp '%pg-jsonb-parse))
                   (funcall '%pg-jsonb-parse val "array_to_json"))
+                 ((member u '("DATE" "TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE"
+                              "TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE")
+                          :test #'string=)
+                  (let ((inf (%pg-json-canonical-temporal-infinity val)))
+                    (make-jnode :kind :string :val (or inf val))))
                  (t (make-jnode :kind :string :val val))))
              (build (tr)
                (case (first tr)
@@ -1927,6 +1932,15 @@ Handles both `type[]...' and PG internal `_elem' array names."
           (values base mod))
         (values (string-upcase s) nil))))
 
+(defun %pg-json-canonical-temporal-infinity (text)
+  "If TEXT is a PG temporal infinity token (case-insensitive, trimmed),
+return canonical \"infinity\" or \"-infinity\"; otherwise NIL."
+  (let ((low (string-downcase (pg-trim-ws text))))
+    (cond
+      ((or (string= low "infinity") (string= low "+infinity")) "infinity")
+      ((string= low "-infinity") "-infinity")
+      (t nil))))
+
 (defun %pg-to-json-typed (val type-name)
   "Convert SQL value VAL with declared PG TYPE-NAME to JSON text."
   (when (sql-null-p val)
@@ -1949,16 +1963,24 @@ Handles both `type[]...' and PG internal `_elem' array names."
                           ((stringp val) (not (zerop (pg-parse-boolean val))))
                           (t (sql-truthy-p val)))))
              (if b "true" "false")))
-          ((member u '("TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE") :test #'string=)
+          ((member u '("DATE" "TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE"
+                       "TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE")
+                   :test #'string=)
            (let* ((s (sql-to-text val))
-                  (sp (position #\Space s))
-                  (iso (if (and sp (> sp 0) (< (1+ sp) (length s))
-                                (digit-char-p (char s (1- sp)))
-                                (digit-char-p (char s (1+ sp))))
-                           (let ((cp (copy-seq s))) (setf (char cp sp) #\T) cp)
-                           s)))
+                  (inf (%pg-json-canonical-temporal-infinity s))
+                  (ts-p (not (string= u "DATE")))
+                  (norm (cond
+                          (inf inf)
+                          (ts-p
+                           (let ((sp (position #\Space s)))
+                             (if (and sp (> sp 0) (< (1+ sp) (length s))
+                                      (digit-char-p (char s (1- sp)))
+                                      (digit-char-p (char s (1+ sp))))
+                                 (let ((cp (copy-seq s))) (setf (char cp sp) #\T) cp)
+                                 s)))
+                          (t s))))
              (with-output-to-string (out)
-               (%json-write-string iso out))))
+               (%json-write-string norm out))))
           (t
            (let ((resolved (and (postgres-dialect-p)
                                 (boundp '*current-exec-db*)
@@ -2099,13 +2121,17 @@ or JSON/JSONB text for numbers, arrays, and objects)."
                       "TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE"
                       "DATE" "TIME" "TIMETZ")
                :test #'string=)
-       (let* ((ts-p (member base '("TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE"
-                                   "TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE")
-                            :test #'string=))
-              (norm (or (and (or ts-p (string= base "DATE"))
-                             (%pg-json-normalize-mdy-date text ts-p))
-                        text)))
-         (sql-cast-pg norm base)))
+       (let* ((date-ts-p (not (member base '("TIME" "TIMETZ") :test #'string=)))
+              (inf (and date-ts-p (%pg-json-canonical-temporal-infinity text))))
+         (if inf
+             inf
+             (let* ((ts-p (member base '("TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE"
+                                         "TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE")
+                                  :test #'string=))
+                    (norm (or (and (or ts-p (string= base "DATE"))
+                                   (%pg-json-normalize-mdy-date text ts-p))
+                              text)))
+               (sql-cast-pg norm base)))))
       (t (sql-cast-pg text base)))))
 
 (defun %pg-json-format-array-elem (v &optional bool-p)
