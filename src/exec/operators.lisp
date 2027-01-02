@@ -7278,6 +7278,28 @@ is an integer or NIL, or NIL if TY is not a character cast type."
        (concatenate 'string s (make-string (- max-len len) :initial-element #\Space)))
       (t s))))
 
+(defun %pg-bpchar-ast-p (e ec)
+  "True when SQL AST expression E is provably PostgreSQL CHAR/CHARACTER/BPCHAR."
+  (cond
+    ((cast-expr-p e)
+     (eq (%pg-parse-char-cast-type (cast-expr-type e)) :bpchar))
+    ((and ec (col-expr-p e) (ectx-db ec))
+     (multiple-value-bind (ci ok)
+         (%resolve-colinfo-scoped (ectx-db ec) (col-expr-table e) (col-expr-name e) nil ec)
+       (and ok ci (eq (%pg-parse-char-cast-type (colinfo-type ci)) :bpchar))))
+    ((and ec (colref-node-p e) (ectx-db ec) (ectx-frame ec))
+     (let* ((gs (rowframe-groups (ectx-frame ec)))
+            (gi (colref-node-gi e))
+            (g (if (= gi 0) (car gs) (nth gi gs))))
+       (when g
+         (let ((tbl (%cvec-owner-table (ectx-db ec) (colgroup-alias g) (colgroup-names g)))
+               (ci (colref-node-ci e)))
+           (when tbl
+             (let ((tcols (asql-table-columns tbl)))
+               (and (< ci (length tcols))
+                    (eq (%pg-parse-char-cast-type (colinfo-type (aref tcols ci))) :bpchar))))))))
+    (t nil)))
+
 (defun %pg-array-contains-p (left-val right-val)
   "Return T when PG array LEFT-VAL contains all elements of PG array RIGHT-VAL (NULL is never contained)."
   (multiple-value-bind (ltree ldims) (%pg-array-parse-with-bounds left-val)
@@ -8376,7 +8398,14 @@ Raises SQLSTATE 22023 on invalid syntax."
                                      (not (eq lk :text)) (not (eq rk :text))
                                      (not (eq lk :unknown)) (not (eq rk :unknown))))
                             (%pg-jsonb-eval-concat le l re r ec))
-                           (t (sql-concat l r))))
+                           (t
+                            (let ((ls (if (and (stringp l) (%pg-bpchar-ast-p le ec))
+                                          (string-right-trim '(#\Space) l)
+                                          l))
+                                  (rs (if (and (stringp r) (%pg-bpchar-ast-p re ec))
+                                          (string-right-trim '(#\Space) r)
+                                          r)))
+                              (sql-concat ls rs)))))
                        (sql-concat l r)))
                   ((eq op :json-arrow)
                    (if (and (postgres-dialect-p)
@@ -9992,6 +10021,79 @@ array size overflow (54000)."
     ((stringp val) "text")
     (t "unknown")))
 
+(defun %pg-wb-type-category (canon-ty)
+  "Coarse PG type family for 2-arg width_bucket(operand, thresholds) checking."
+  (cond
+    ((or (null canon-ty) (string= canon-ty "unknown") (string= canon-ty "anyarray")) nil)
+    ((member canon-ty '("smallint" "integer" "bigint" "numeric" "real" "double precision" "oid")
+             :test #'string=)
+     :numeric)
+    ((member canon-ty '("text" "character varying" "character" "name")
+             :test #'string=)
+     :text)
+    ((string= canon-ty "boolean") :bool)
+    ((member canon-ty '("date" "timestamp without time zone" "timestamp with time zone")
+             :test #'string=)
+     :datetime)
+    ((member canon-ty '("time without time zone" "time with time zone")
+             :test #'string=)
+     :time)
+    ((string= canon-ty "interval") :interval)
+    ((string= canon-ty "bytea") :bytea)
+    ((member canon-ty '("json" "jsonb") :test #'string=) canon-ty)
+    (t canon-ty)))
+
+(defun %pg-wb-typed-scalar-type (e ec)
+  "Canonical scalar type name for E when explicitly typed (returns NIL for untyped string/NULL literals)."
+  (cond
+    ((null e) nil)
+    ((lit-expr-p e)
+     (let ((v (lit-expr-value e)))
+       (cond
+         ((or (eq v :null) (stringp v)) nil)
+         ((lit-expr-bool-p e) "boolean")
+         ((integerp v) (if (and (>= v -2147483648) (<= v 2147483647)) "integer" "bigint"))
+         ((floatp v) "double precision")
+         (t nil))))
+    ((cast-expr-p e)
+     (%pg-canonical-type-name (cast-expr-type e)))
+    (t
+     (let ((inferred (%pg-infer-scalar-type e ec)))
+       (when inferred (%pg-canonical-scalar-type inferred))))))
+
+(defun %pg-eval-width-bucket-2 (args ec)
+  "Evaluate 2-arg PG width_bucket(operand, thresholds) with AST type compatibility checking."
+  (let* ((op-e (first args))
+         (arr-e (second args))
+         (op-canon (%pg-wb-typed-scalar-type op-e ec))
+         (arr-ty (%pg-array-declared-type arr-e ec))
+         (elem-raw (and arr-ty (%pg-array-elem-type arr-ty)))
+         (elem-canon (and elem-raw (%pg-canonical-scalar-type elem-raw)))
+         (op-cat (%pg-wb-type-category op-canon))
+         (elem-cat (%pg-wb-type-category elem-canon)))
+    (when (and op-cat elem-cat (not (equal op-cat elem-cat)))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function width_bucket(~A, ~A[]) does not exist"
+                              op-canon elem-canon)))
+    (let ((op (eval-expr op-e ec))
+          (thresh (eval-expr arr-e ec)))
+      (if (or (sql-null-p op) (sql-null-p thresh))
+          +sql-null+
+          (multiple-value-bind (tree dims) (%pg-array-parse-with-bounds thresh)
+            (cond
+              ((null dims) 0)
+              ((> (length dims) 1)
+               (error 'sql-runtime-error :code "2202E"
+                      :message "thresholds must be one-dimensional array"))
+              (t
+               (let ((count 0))
+                 (dolist (el tree count)
+                   (when (or (null el) (sql-null-p el))
+                     (error 'sql-runtime-error :code "22004"
+                            :message "thresholds array must not contain NULLs"))
+                   (when (>= (%pg-wb-compare op el) 0)
+                     (incf count)))))))))))
+
 (defun %pg-eval-pg-typeof (args ec)
   "Evaluate PostgreSQL pg_typeof(any) returning the canonical type name text."
   (unless (= (length args) 1)
@@ -10731,6 +10833,10 @@ Looks up view definition text in the catalog or signals SQLSTATE 42P01."
       ((and (postgres-dialect-p) (string= raw-name "to_oct")
             (not (func-expr-over e)))
        (return-from eval-func (%pg-eval-to-base "to_oct" 8 (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "width_bucket")
+            (not (func-expr-over e))
+            (= (length (func-expr-args e)) 2))
+       (return-from eval-func (%pg-eval-width-bucket-2 (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "pg_typeof")
             (not (func-expr-over e)))
        (return-from eval-func (%pg-eval-pg-typeof (func-expr-args e) ec)))
@@ -11488,6 +11594,51 @@ subquery using a per-statement hash index. Returns (values COUNT T) or (values N
                (when (every (lambda (sp) (%corr-cmp-spec-match-p r sp ec)) specs)
                  (incf cnt))))))))))
 
+(defun %pg-composite-select-expr-p (q)
+  "True when query Q is a single-column SELECT (or setop of such) returning a ROW/composite expression."
+  (cond
+    ((stmt-select-p q)
+     (let ((cols (stmt-select-columns q)))
+       (and (= (length cols) 1)
+            (%row-like-p (select-item-expr (first cols))))))
+    ((stmt-setop-p q)
+     (%pg-composite-select-expr-p (stmt-setop-left q)))
+    (t nil)))
+
+(defun %pg-decode-composite-scalar (s shape)
+  "Coerce parsed composite field string S (or NIL for SQL NULL) to match SHAPE's scalar type."
+  (cond
+    ((null s) +sql-null+)
+    ((integerp shape)
+     (handler-case (pg-parse-integer s "bigint")
+       (error () s)))
+    ((floatp shape)
+     (handler-case (pg-parse-float s)
+       (error () s)))
+    (t s)))
+
+(defun %pg-decode-composite-like (val shape)
+  "Recursively parse PG composite string VAL into nested row vectors matching SHAPE when arity aligns."
+  (if (and (%nested-row-vec-p shape) (stringp val))
+      (let* ((fields (handler-case (%pg-json-parse-composite-literal val)
+                       (error () (return-from %pg-decode-composite-like val))))
+             (n (length shape))
+             ;; PG formats a 1-field composite containing NULL as "()", which parses as NIL.
+             (fields (if (and (null fields) (= n 1)) (list nil) fields)))
+        (if (= (length fields) n)
+            (let ((out (make-array n))
+                  (i 0))
+              (dolist (f fields out)
+                (let ((sh (aref shape i)))
+                  (setf (aref out i)
+                        (cond
+                          ((null f) +sql-null+)
+                          ((%nested-row-vec-p sh) (%pg-decode-composite-like f sh))
+                          (t (%pg-decode-composite-scalar f sh)))))
+                (incf i)))
+            val))
+      val))
+
 (defun eval-in-row (arg-e lvec lelems e ec)
   "Evaluate `ROW [NOT] IN (...)' with exact SQLite NULL semantics."
   (declare (ignore arg-e))
@@ -11508,13 +11659,20 @@ subquery using a per-statement hash index. Returns (values COUNT T) or (values N
           (if (null rows)
               (setq empty t)
               (let ((vrows (and (stmt-values-p q) (stmt-values-rows q)))
-                    (selems (and (stmt-select-p q) (%safe-select-elem-exprs q))))
+                    (selems (and (stmt-select-p q) (%safe-select-elem-exprs q)))
+                    (decode-comp-p (and (postgres-dialect-p)
+                                        (= n 1)
+                                        (%nested-row-vec-p (aref lvec 0))
+                                        (%pg-composite-select-expr-p q))))
                 (do ((rs rows (cdr rs))
                      (vs vrows (and vs (cdr vs))))
                     ((null rs))
-                  (let ((cmp (sql-compare-rows :eq lvec (car rs) lelems
-                                               (if vs (car vs) selems)
-                                               db ec)))
+                  (let* ((rvec (if decode-comp-p
+                                   (vector (%pg-decode-composite-like (aref (car rs) 0) (aref lvec 0)))
+                                   (car rs)))
+                         (cmp (sql-compare-rows :eq lvec rvec lelems
+                                                (if vs (car vs) selems)
+                                                db ec)))
                     (cond ((eql cmp 1) (setq found t))
                           ((sql-null-p cmp) (setq has-null t))))))))
         (let ((items (in-expr-items e)))
