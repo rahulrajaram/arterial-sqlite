@@ -6577,6 +6577,189 @@ after %tvf-resolve-record-specs has already validated the target type."
      (let ((base-val (eval-expr base-arg ec)))
        (unless (sql-null-p base-val) base-val)))))
 
+(defun %pg-validate-input-error-info (s raw-ty)
+  "Validate S against PostgreSQL type string RAW-TY using Arterial's own type
+parsers/validators.  Returns (VALUES NIL NIL) when valid, or
+(VALUES SQLSTATE MESSAGE) when input parsing fails.  Invalid type names and
+invalid type modifiers signal SQL-RUNTIME-ERROR directly, matching PG 17."
+  (multiple-value-bind (norm typmods arr-suffix)
+      (%extra-pg-parse-type-typmod raw-ty)
+    (when arr-suffix
+      (if (fboundp '%pg-cast-array)
+          (let* ((base-canon (cond ((string= norm "time with time zone") "timetz")
+                                   ((string= norm "time without time zone") "time")
+                                   ((string= norm "timestamp with time zone") "timestamptz")
+                                   ((string= norm "timestamp without time zone") "timestamp")
+                                   (t norm)))
+                 (arr-ty (if typmods
+                             (format nil "~A(~{~D~^,~})[]" base-canon typmods)
+                             (concatenate 'string base-canon "[]"))))
+            (return-from %pg-validate-input-error-info
+              (multiple-value-bind (code msg unknown-p)
+                  (handler-case
+                      (multiple-value-bind (_ handled)
+                          (%pg-cast-array s arr-ty)
+                        (declare (ignore _))
+                        (if handled
+                            (values nil nil nil)
+                            (values nil nil t)))
+                    (sql-runtime-error (c)
+                      (values (asql-error-code c) (asql-error-message c) nil)))
+                (if unknown-p
+                    (error 'sql-runtime-error :code "42704"
+                           :message (format nil "type \"~A\" does not exist" raw-ty))
+                    (values code msg)))))
+          (error 'sql-runtime-error :code "42704"
+                 :message (format nil "type \"~A\" does not exist" raw-ty))))
+    (flet ((catch-err (thunk)
+             (handler-case (progn (funcall thunk) (values nil nil))
+               (sql-runtime-error (c)
+                 (values (asql-error-code c) (asql-error-message c))))))
+      (cond
+        ((member norm '("bool" "boolean") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "22023"
+                  :message "type modifier is not allowed for type \"boolean\""))
+         (catch-err (lambda () (pg-parse-boolean s))))
+        ((member norm '("int2" "smallint") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (catch-err (lambda () (pg-int-cast-result (pg-parse-integer s "smallint") "INT2"))))
+        ((member norm '("int4" "int" "integer") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (catch-err (lambda () (pg-int-cast-result (pg-parse-integer s "integer") "INT4"))))
+        ((member norm '("int8" "bigint") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (catch-err (lambda () (pg-int-cast-result (pg-parse-integer s "bigint") "INT8"))))
+        ((member norm '("float4" "real") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (catch-err (lambda () (pg-coerce-float4 (pg-parse-float s "real") s))))
+        ((member norm '("float8" "float" "double precision") :test #'string=)
+         (when (and typmods (string/= norm "float"))
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (catch-err (lambda () (pg-parse-float s "double precision"))))
+        ((member norm '("numeric" "decimal") :test #'string=)
+         (when typmods
+           (when (> (length typmods) 2)
+             (error 'sql-runtime-error :code "22023"
+                    :message "NUMERIC type modifier takes at most 2 arguments"))
+           (let ((p (first typmods)))
+             (when (or (< p 1) (> p 1000))
+               (error 'sql-runtime-error :code "22023"
+                      :message (format nil "NUMERIC precision ~D must be between 1 and 1000" p)))))
+         (catch-err
+           (lambda ()
+             (%extra-pg-valid-numeric-p s)
+             (when (and typmods
+                        (not (%extra-pg-numeric-fits-typmod-p s (first typmods)
+                                                              (or (second typmods) 0))))
+               (error 'sql-runtime-error :code "22003"
+                      :message "numeric field overflow")))))
+        ((member norm '("varchar" "character varying" "char" "character" "bpchar")
+                 :test #'string=)
+         (when typmods
+           (when (> (length typmods) 1)
+             (error 'sql-runtime-error :code "22023"
+                    :message (format nil "type modifier for ~A takes 1 argument" norm)))
+           (when (< (first typmods) 1)
+             (let ((disp (cond ((member norm '("varchar" "character varying") :test #'string=) "varchar")
+                               (t "char"))))
+               (error 'sql-runtime-error :code "22023"
+                      :message (format nil "length for type ~A must be at least 1" disp)))))
+         (cond
+           ((find (code-char 0) s)
+            (values "22021" "invalid byte sequence for encoding \"UTF8\": 0x00"))
+           ((and typmods (> (length (string-right-trim '(#\Space) s)) (first typmods)))
+            (values "22001"
+                    (format nil "value too long for type ~A(~D)"
+                            (if (member norm '("varchar" "character varying") :test #'string=)
+                                "character varying" "character")
+                            (first typmods))))
+           (t (values nil nil))))
+        ((member norm '("text" "name") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (if (find (code-char 0) s)
+             (values "22021" "invalid byte sequence for encoding \"UTF8\": 0x00")
+             (values nil nil)))
+        ((string= norm "bytea")
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message "type modifier is not allowed for type \"bytea\""))
+         (catch-err (lambda () (pg-parse-bytea s))))
+        ((string= norm "json")
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message "type modifier is not allowed for type \"json\""))
+         (catch-err
+           (lambda ()
+             (let ((*json-pg-strict-unicode* nil))
+               (json-parse-document s)))))
+        ((string= norm "jsonb")
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message "type modifier is not allowed for type \"jsonb\""))
+         (catch-err (lambda () (%pg-jsonb-parse s "jsonb"))))
+        ((member norm '("timetz" "time with time zone") :test #'string=)
+         (when typmods
+           (when (or (> (length typmods) 1) (< (first typmods) 0))
+             (error 'sql-runtime-error :code "22023"
+                    :message "invalid type modifier for time with time zone")))
+         (catch-err (lambda () (%extra-pg-valid-timetz-p s))))
+        ((member norm '("time" "time without time zone") :test #'string=)
+         (when typmods
+           (when (or (> (length typmods) 1) (< (first typmods) 0))
+             (error 'sql-runtime-error :code "22023"
+                    :message "invalid type modifier for time")))
+         (catch-err (lambda () (%extra-pg-valid-time-part-p s))))
+        ((string= norm "interval")
+         (if (fboundp '%pg-parse-and-format-interval)
+             (catch-err (lambda () (%pg-parse-and-format-interval s)))
+             (values "22007" (format nil "invalid input syntax for type interval: \"~A\"" s))))
+        ((string= norm "date")
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message "type modifier is not allowed for type \"date\""))
+         (catch-err (lambda () (%extra-pg-valid-date-p s))))
+        ((member norm '("timestamp" "timestamptz"
+                        "timestamp without time zone" "timestamp with time zone")
+                 :test #'string=)
+         (when typmods
+           (when (or (> (length typmods) 1) (< (first typmods) 0))
+             (error 'sql-runtime-error :code "22023"
+                    :message "invalid type modifier for timestamp")))
+         (catch-err (lambda () (%extra-pg-valid-timestamp-p s))))
+        (t
+         (error 'sql-runtime-error :code "42704"
+                :message (format nil "type \"~A\" does not exist" raw-ty)))))))
+
+(defun %tvf-eval-pg-input-error-info (args ec)
+  "Evaluate pg_input_error_info(string, type) in FROM.
+Returns one row with PG 17 columns (message, detail, hint, sql_error_code)."
+  (%tvf-expect-arity "pg_input_error_info" args 2)
+  (let ((cols '("message" "detail" "hint" "sql_error_code"))
+        (val-arg (eval-expr (first args) ec))
+        (ty-arg (eval-expr (second args) ec)))
+    (if (or (sql-null-p val-arg) (sql-null-p ty-arg))
+        (values cols (list (vector +sql-null+ +sql-null+ +sql-null+ +sql-null+)))
+        (multiple-value-bind (code msg)
+            (%pg-validate-input-error-info (sql-to-text val-arg) (sql-to-text ty-arg))
+          (if (null code)
+              (values cols (list (vector +sql-null+ +sql-null+ +sql-null+ +sql-null+)))
+              (values cols (list (vector (or msg +sql-null+)
+                                         +sql-null+
+                                         +sql-null+
+                                         code))))))))
+
 (defun %select-exec-tvf (ref db params outers)
   "Execute a `tvf-ref' AST node and return an RSource."
   (let* ((schema (tvf-ref-schema ref))
@@ -6596,6 +6779,8 @@ after %tvf-resolve-record-specs has already validated the target type."
            (%tvf-eval-unnest args ec))
           ((string= fname "string_to_table")
            (%tvf-eval-string-to-table args ec))
+          ((and (postgres-dialect-p) (string= fname "pg_input_error_info"))
+           (%tvf-eval-pg-input-error-info args ec))
           ;; json_* record helpers
           ((string= fname "json_populate_record")
            (%tvf-expect-arity fname args 2)
@@ -6777,6 +6962,9 @@ expressions (used for empty-left LATERAL schema discovery)."
                     (error 'sql-runtime-error :code "42883"
                            :message (format nil "function string_to_table with ~D arguments does not exist" (length args))))
                   '("string_to_table"))
+                 ((and (postgres-dialect-p) (string= fname "pg_input_error_info"))
+                  (%tvf-expect-arity fname args 2)
+                  '("message" "detail" "hint" "sql_error_code"))
                  ((member fname '("json_populate_record" "json_populate_recordset"
                                   "jsonb_populate_record" "jsonb_populate_recordset")
                           :test #'string=)
