@@ -6744,10 +6744,13 @@ hash tables, so other sessions keep sharing it) when any statement fails, so a
 refused COMMIT publishes nothing at all.
 When DEFER-FK-P is true (or DB has defer-fk-all, deferred-fk-pending, pending
 deferred UNIQUE checks, or an active PostgreSQL SET CONSTRAINTS mode), replay
-runs with SHARED's defer-fk-all and (when in PostgreSQL dialect) tx-active
-enabled (saved and restored via UNWIND-PROTECT) so DEFERRABLE FK and UNIQUE/PK
-constraints do not fire before later statements in the same transaction replay,
-while ON DELETE/UPDATE RESTRICT still fires immediately via FK-DEFERRED-P.
+runs with SHARED's defer-fk-all and (when in PostgreSQL dialect) tx-active and
+a transient :all-mode :deferred *DB-DEFERRED-CONSTRAINTS* state enabled (saved
+and restored via UNWIND-PROTECT) so DEFERRABLE FK and UNIQUE/PK constraints do
+not fire before later statements in the same transaction replay — even when
+the transaction later ran SET CONSTRAINTS ... IMMEDIATE before COMMIT — while
+non-deferrable constraints and ON DELETE/UPDATE RESTRICT still fire immediately.
+Callers must serialize replay against SHARED (single-threaded in uring-server).
 FK-DEFERRED-COMMIT (which also invokes UNIQUE-DEFERRED-COMMIT) runs on SHARED
 inside the rollback-protected block right after replay so any violation against
 concurrent SHARED state is rejected with 23503/23505 and rolls back SHARED cleanly."
@@ -6777,7 +6780,6 @@ concurrent SHARED state is rejected with 23503/23505 and rolls back SHARED clean
              (sc-ht (and sc-sym (boundp sc-sym) (symbol-value sc-sym)))
              (orig-sc (and sc-ht (gethash shared sc-ht)))
              (orig-sc-p (and sc-ht (nth-value 1 (gethash shared sc-ht))))
-             (db-sc (and replay-defer-p sc-ht (gethash db sc-ht)))
              (clear-sc-p (and replay-defer-p pg-p (not orig-tx-active)
                               (not sc-ht)
                               (fboundp '%deferred-constraints-tx-rollback))))
@@ -6790,16 +6792,17 @@ concurrent SHARED state is rejected with 23503/23505 and rolls back SHARED clean
                    (setf (asql-db-tx-active shared) t)
                    (when (fboundp 'unique-deferred-clear)
                      (funcall 'unique-deferred-clear shared))
-                   (when (and sc-ht db-sc
-                              (fboundp 'make-deferred-constraints-state)
-                              (fboundp 'deferred-constraints-state-all-mode)
-                              (fboundp 'deferred-constraints-state-modes)
-                              (fboundp '%copy-deferred-modes-ht))
+                   ;; Always install :all-mode :deferred (NOT DB's final mode),
+                   ;; because SET CONSTRAINTS is omitted from txlog and DB may
+                   ;; have switched to IMMEDIATE after resolving a transient dup.
+                   ;; DB already enforced live per-statement modes; replay checks
+                   ;; all deferrable constraints at end via fk-deferred-commit.
+                   (when (and sc-ht
+                              (fboundp 'make-deferred-constraints-state))
                      (setf (gethash shared sc-ht)
                            (funcall 'make-deferred-constraints-state
-                                    :all-mode (funcall 'deferred-constraints-state-all-mode db-sc)
-                                    :modes (funcall '%copy-deferred-modes-ht
-                                                    (funcall 'deferred-constraints-state-modes db-sc)))))))
+                                    :all-mode :deferred
+                                    :modes nil)))))
                (handler-case
                    (progn
                      (dolist (entry log)
