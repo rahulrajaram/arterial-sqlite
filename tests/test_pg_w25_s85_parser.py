@@ -309,7 +309,6 @@ class TestPgW25S85Parser(unittest.TestCase):
                 "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM t1",
                 "ALTER TABLE t1 ADD FOREIGN KEY (a) REFERENCES t2",
                 "ALTER TABLE t1 ALTER COLUMN a TYPE bigint",
-                "CREATE TRIGGER tr1 AFTER DELETE ON t1 FOR EACH STATEMENT EXECUTE PROCEDURE f()",
                 "SELECT * FROM jsonb_each('{\"a\":1}'::jsonb) q",
                 "CREATE INDEX jidx ON t1 USING gin (j)",
                 "SELECT (jsonb_each('{}'::jsonb)).key",

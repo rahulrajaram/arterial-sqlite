@@ -5657,6 +5657,79 @@ for an INSERT ... ON CONFLICT DO NOTHING statement STMT."
                   (push uc covered)
                   (push uc uncovered))))))))
 
+(defun %take-stmt-rollback-snapshot (db)
+  "Capture a full statement-level rollback snapshot for DB, including main tables
+even when DB is a pgwire session view sharing ASQL-DB-SHARED.
+TAKE-SESSION-SNAPSHOT omits main tables and leaves failed autocommit writes
+live on statement-level rollback."
+  (let ((snap (take-snapshot db)))
+    (if (asql-db-shared db)
+        (let ((dt (asql-db-dirty-tables db))
+              (di (asql-db-dirty-indexes db))
+              (dr (asql-db-dirty-rows db)))
+          (list :shared-stmt-snap snap
+                :views (asql-db-views db)
+                :autoinc (asql-db-autoinc db)
+                :triggers (asql-db-triggers db)
+                :dirty-tables (and dt (copy-hash-shallow dt))
+                :dirty-indexes (and di (copy-hash-shallow di))
+                :dirty-rows-present-p (not (null dr))
+                :dirty-structural-p (asql-db-dirty-structural-p db)))
+        snap)))
+
+(defun %restore-stmt-rollback-snapshot (db rec)
+  "Restore a snapshot captured by %TAKE-STMT-ROLLBACK-SNAPSHOT.
+For shared session views, restores main tables/indexes in place (preserving
+the shared hash-table identity so autocommit views stay attached to SHARED and
+rolled-back rows are not left visible in SHARED), restores temp catalogs, and
+preserves un-detached session pointers and conservative dirty state."
+  (if (and (consp rec) (eq (first rec) :shared-stmt-snap))
+      (let ((snap (second rec)))
+        (restore-snapshot-in-place db snap)
+        (let ((old-temps (asql-db-temp-tables db))
+              (new-temps (make-hash-table :test 'equal))
+              (snap-temps (snapshot-temp-tables snap)))
+          (when snap-temps
+            (maphash (lambda (k src)
+                       (let* ((live (and old-temps (gethash k old-temps)))
+                              (merged-seqs (if live
+                                               (%merge-serial-seqs
+                                                (asql-table-columns src)
+                                                (asql-table-serial-seqs src)
+                                                (asql-table-serial-seqs live)
+                                                (asql-table-serial-seqs-retired live)
+                                                (asql-table-serial-seqs-retired src)
+                                                src live)
+                                               (%copy-serial-seqs
+                                                (asql-table-serial-seqs src)))))
+                         (setf (gethash k new-temps)
+                               (%clone-table-cow
+                                src
+                                :serial-seqs merged-seqs
+                                :serial-gen-next
+                                (if live
+                                    (max (asql-table-serial-gen-next src)
+                                         (asql-table-serial-gen-next live))
+                                    (asql-table-serial-gen-next src))))))
+                     snap-temps))
+          (setf (asql-db-temp-tables db) new-temps))
+        (setf (asql-db-temp-indexes db) (copy-hash-shallow (snapshot-temp-indexes snap))
+              (asql-db-temp-views db) (copy-hash-shallow (snapshot-temp-views snap))
+              (asql-db-temp-autoinc db) (copy-hash-shallow (snapshot-temp-autoinc snap))
+              (asql-db-views db) (getf rec :views)
+              (asql-db-autoinc db) (getf rec :autoinc)
+              (asql-db-triggers db) (getf rec :triggers)
+              (asql-db-dirty-tables db) (getf rec :dirty-tables)
+              (asql-db-dirty-indexes db) (getf rec :dirty-indexes)
+              (asql-db-dirty-structural-p db) (getf rec :dirty-structural-p))
+        (if (getf rec :dirty-rows-present-p)
+            (setf (asql-db-dirty-rows db) :overflow
+                  (asql-db-dirty-rows-count db) 0)
+            (setf (asql-db-dirty-rows db) nil
+                  (asql-db-dirty-rows-count db) 0)))
+      (restore-snapshot db rec))
+  (values))
+
 (defun %exec-insert-nnd-do-nothing (db tbl stmt params nnd-entries thunk)
   "Handle INSERT ... ON CONFLICT DO NOTHING when active UNIQUE NULLS NOT DISTINCT
 constraints exist on TBL. Resolves each candidate row atomically against all
@@ -5667,9 +5740,7 @@ conflicts on another constraint)."
       (%nnd-matching-do-nothing-entries db tbl stmt nnd-entries)
     (when (null covered)
       (return-from %exec-insert-nnd-do-nothing
-        (let ((snap (if (asql-db-shared db)
-                        (take-session-snapshot db)
-                        (take-snapshot db)))
+        (let ((snap (%take-stmt-rollback-snapshot db))
               (txlog-len (length (asql-db-txlog db))))
           (%ensure-table-rows-owned tbl db)
           (handler-case
@@ -5679,7 +5750,7 @@ conflicts on another constraint)."
                     (%validate-table-unique-nnd live-tbl uncovered)))
                 res)
             (error (e)
-              (restore-snapshot db snap)
+              (%restore-stmt-rollback-snapshot db snap)
               (tx-log-truncate db txlog-len)
               (error e))))))
     (let* ((cols (asql-table-columns tbl))
@@ -5771,9 +5842,7 @@ conflicts on another constraint)."
                                          non-gen-idxs))
                                kept))
              (rewritten (asql.sql::copy-stmt-insert stmt))
-             (snap (if (asql-db-shared db)
-                       (take-session-snapshot db)
-                       (take-snapshot db)))
+             (snap (%take-stmt-rollback-snapshot db))
              (txlog-len (length (asql-db-txlog db))))
         (setf (asql.sql::stmt-insert-columns rewritten) non-gen-names
               (asql.sql::stmt-insert-rows rewritten) lit-rows
@@ -5788,7 +5857,7 @@ conflicts on another constraint)."
                     (%validate-table-unique-nnd live-tbl uncovered))))
               res)
           (error (e)
-            (restore-snapshot db snap)
+            (%restore-stmt-rollback-snapshot db snap)
             (tx-log-truncate db txlog-len)
             (error e)))))))
 
@@ -5808,9 +5877,7 @@ suppresses rows colliding on covered NND constraints instead of raising 23505."
                  (null (asql.sql::stmt-insert-extra-conflicts stmt)))
         (return-from %exec-with-unique-nnd-check
           (%exec-insert-nnd-do-nothing db tbl stmt params entries thunk)))
-      (let ((snap (if (asql-db-shared db)
-                      (take-session-snapshot db)
-                      (take-snapshot db)))
+      (let ((snap (%take-stmt-rollback-snapshot db))
             (txlog-len (length (asql-db-txlog db))))
         (%ensure-table-rows-owned tbl db)
         (handler-case
@@ -5820,7 +5887,7 @@ suppresses rows colliding on covered NND constraints instead of raising 23505."
                   (%validate-table-unique-nnd live-tbl entries)))
               res)
           (error (e)
-            (restore-snapshot db snap)
+            (%restore-stmt-rollback-snapshot db snap)
             (tx-log-truncate db txlog-len)
             (error e)))))))
 
@@ -7173,6 +7240,41 @@ PKEY/PTBL's exact PK-COLS set.  Marks modified child tables dirty."
           (clear-table-row-caches ctbl)
           (db-mark-table-dirty db (asql-table-name ctbl)))))))
 
+(defun %find-unnamed-table-level-default-constraint (db tbl cname)
+  "Infer (CNAME KIND PAYLOAD) for an unnamed table-level UNIQUE / FOREIGN KEY
+constraint on TBL matching PostgreSQL's default <table>_<c1>_..._key / _fkey name.
+Skips any payload EQ to an entry explicitly registered in *DB-TABLE-CONSTRAINTS*,
+and searches from the end so original CREATE TABLE constraints take precedence
+over later unnamed ALTER TABLE additions."
+  (let* ((base (base-table-name (asql-table-name tbl)))
+         (con-entries (with-type-catalog-lock
+                        (let ((ht (gethash db *db-table-constraints*)))
+                          (and ht (copy-list (gethash (%table-constraint-key db tbl) ht)))))))
+    (flet ((registered-p (kind payload)
+             (some (lambda (ce)
+                     (and (eq (second ce) kind)
+                          (eq (third ce) payload)))
+                   con-entries)))
+      (let ((uc (find-if (lambda (u)
+                           (and (consp u) (every #'stringp u)
+                                (string= cname (format nil "~A~{_~A~}_key" base u))
+                                (not (registered-p :unique u))))
+                         (asql-table-uniques tbl)
+                         :from-end t)))
+        (when uc
+          (return-from %find-unnamed-table-level-default-constraint
+            (list cname :unique uc))))
+      (let ((fk (find-if (lambda (e)
+                           (and (consp e) (consp (first e)) (every #'stringp (first e))
+                                (string= cname (format nil "~A~{_~A~}_fkey" base (first e)))
+                                (not (registered-p :foreign-key e))))
+                         (asql-table-foreign-keys tbl)
+                         :from-end t)))
+        (when fk
+          (return-from %find-unnamed-table-level-default-constraint
+            (list cname :foreign-key fk)))))
+    nil))
+
 (defun exec-alter-drop-constraint (db tname cname &key if-exists cascade)
   "ALTER TABLE tname DROP CONSTRAINT [IF EXISTS] cname [CASCADE | RESTRICT].
 Removes named constraints (or PG default *_pkey / *_key / *_fkey names),
@@ -7181,7 +7283,8 @@ clearing caches and marking the table and schema dirty."
    (lambda ()
      (let* ((tbl (require-table db tname))
             (entry (or (%lookup-table-constraint db tbl cname)
-                       (%find-default-constraint db tbl cname))))
+                       (%find-default-constraint db tbl cname)
+                       (%find-unnamed-table-level-default-constraint db tbl cname))))
        (unless entry
          (when if-exists
            (return-from exec-alter-drop-constraint
@@ -7879,9 +7982,7 @@ dispatched via EXEC-STATEMENT-1.  If any action signals an error, the database
 snapshot and constraint-name registry are restored before re-signaling."
   (%call-with-alter-multi-lock
    (lambda ()
-     (let ((snap (if (asql-db-shared db)
-                     (take-session-snapshot db)
-                     (take-snapshot db)))
+     (let ((snap (%take-stmt-rollback-snapshot db))
            (con-snap (%snapshot-table-constraints db))
            (nnd-snap (%snapshot-unique-nnd db))
            (storage-snap (%snapshot-col-storage db))
@@ -7897,7 +7998,7 @@ snapshot and constraint-name registry are restored before re-signaling."
              (db-clear-parse-cache db)
              (make-exec-result :command-p t :tag "ALTER TABLE"))
          (error (e)
-           (restore-snapshot db snap)
+           (%restore-stmt-rollback-snapshot db snap)
            (%restore-table-constraints db con-snap)
            (%restore-unique-nnd db nnd-snap)
            (%restore-col-storage db storage-snap)

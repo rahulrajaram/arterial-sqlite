@@ -248,7 +248,7 @@ class TestW52S255Parser(unittest.TestCase):
          (cols (stmt-create-table-columns st))
          (ci (first cols)))
     (assert-equal (col-def-name ci) "i" "col name i")
-    (assert-equal (col-def-unique ci) t "col unique t")
+    (assert-equal (col-def-unique ci) nil "col unique nil (solely :unique-nnd)")
     (assert-equal (stmt-create-table-uniques st) '((:unique-nnd ("i"))) "col nnd entry"))
   ;; Column constraint UNIQUE NULLS DISTINCT matches plain UNIQUE
   (let* ((st (parse-sql "CREATE TABLE u_col_d (i int UNIQUE NULLS DISTINCT, t text)"))
@@ -258,7 +258,7 @@ class TestW52S255Parser(unittest.TestCase):
   ;; Table constraint single-col UNIQUE NULLS NOT DISTINCT
   (let* ((st (parse-sql "CREATE TABLE u_tbl_1 (i int, UNIQUE NULLS NOT DISTINCT (i))"))
          (ci (first (stmt-create-table-columns st))))
-    (assert-equal (col-def-unique ci) t "tbl single-col nnd sets col unique")
+    (assert-equal (col-def-unique ci) nil "tbl single-col nnd leaves col unique nil")
     (assert-equal (stmt-create-table-uniques st) '((:unique-nnd ("i"))) "tbl single-col nnd entry"))
   ;; Table constraint multi-col UNIQUE NULLS NOT DISTINCT with CONSTRAINT name
   (let ((st (parse-sql "CREATE TABLE u_tbl_2 (a int, b text, CONSTRAINT uq_ab UNIQUE NULLS NOT DISTINCT (a, b))")))

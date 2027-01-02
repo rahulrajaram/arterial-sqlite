@@ -4685,14 +4685,16 @@ Returns an FK-DEF describing the reference."
         ((accept-kw "not") (expect-kw "null") (setq notnull t))
         ((accept-kw "null") nil)
         ((accept-kw "unique")
-         (setq uniq t)
-         (when (and (postgres-dialect-p) (accept-kw "nulls"))
-           (let ((not-p (accept-kw "not")))
-             (expect-kw "distinct")
-             (when not-p
-               (if *pg-enable-next-ast*
-                   (setq uniq-nnd t)
-                   (unsupported "UNIQUE NULLS NOT DISTINCT is not supported")))))
+         (let ((this-nnd nil))
+           (when (and (postgres-dialect-p) (accept-kw "nulls"))
+             (let ((not-p (accept-kw "not")))
+               (expect-kw "distinct")
+               (when not-p
+                 (if *pg-enable-next-ast*
+                     (setq this-nnd t uniq-nnd t)
+                     (unsupported "UNIQUE NULLS NOT DISTINCT is not supported")))))
+           (unless this-nnd
+             (setq uniq t)))
          (when (postgres-dialect-p)
            (multiple-value-bind (def init-def saw) (parse-opt-deferrable-clause)
              (declare (ignore def))
@@ -5143,7 +5145,7 @@ explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
             (if inherits
                 (setq all-local nil)
                 (unsupported "UNIQUE constraint names unknown column ~A" nm))))
-        (if (and all-local (= (length ucols) 1))
+        (if (and all-local (not nnd-p) (= (length ucols) 1))
             (progn
               (setf (col-def-unique (find (first ucols) cols
                                           :key #'col-def-name :test #'string=))
@@ -5288,57 +5290,194 @@ KEY-OPCLASSES are NIL when all entries are omitted, else positional lists."
                              :columns columns
                              :or-replace or-replace))))
 
-(defun parse-create-trigger (temp start-idx)
+(defun %parse-pg-trigger-arg ()
+  "Parse one argument to EXECUTE {FUNCTION|PROCEDURE} funcname(...), returning
+its textual representation (matching PostgreSQL TG_ARGV[])."
+  (let* ((pos *tpos*)
+         (kind (svref *tkinds* pos)))
+    (cond
+      ((eq kind :str)
+       (prog1 (svref *tvals* pos) (advance-tok)))
+      ((eq kind :int)
+       (prog1 (format nil "~D" (svref *tvals* pos)) (advance-tok)))
+      ((eq kind :float)
+       (advance-tok)
+       (token-span-full-text pos))
+      ((and (eq kind :punct)
+            (string= (svref *tvals* pos) "-")
+            (< (1+ pos) *tlen*)
+            (member (svref *tkinds* (1+ pos)) '(:int :float) :test #'eq))
+       (advance-tok)
+       (let ((nkind (svref *tkinds* *tpos*))
+             (nval (svref *tvals* *tpos*)))
+         (advance-tok)
+         (if (eq nkind :int)
+             (format nil "-~D" nval)
+             (token-span-full-text pos))))
+      ((or (eq kind :ident) (eq kind :qident))
+       (parse-name "trigger function argument"))
+      (t
+       (syntax-err "expected trigger function argument")))))
+
+(defun parse-create-trigger (temp start-idx &optional or-replace)
   "Parse `TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER|INSTEAD OF]
 (INSERT|DELETE|UPDATE [OF cols]) ON tbl [FOR EACH ROW] [WHEN expr]
-BEGIN stmt; ... END' after CREATE [TEMP] TRIGGER.  START-IDX is the token
-index of CREATE, so the whole statement's source text can be captured for
-the catalog."
+BEGIN stmt; ... END' after CREATE [TEMP] TRIGGER, plus PostgreSQL extensions
+when `(and (postgres-dialect-p) *pg-enable-next-ast*)' is true:
+  - multi-event `INSERT OR UPDATE [OF cols] OR DELETE [OR TRUNCATE]'
+  - schema-qualified target table (`ON schema.table')
+  - `REFERENCING {OLD|NEW} TABLE [AS] alias ...'
+  - `FOR [EACH] {ROW|STATEMENT}'
+  - `EXECUTE {FUNCTION|PROCEDURE} [schema.]funcname([arg, ...])'
+  - `CREATE OR REPLACE TRIGGER'
+PG triggers store a descriptor plist in `stmt-create-trigger-body-stmts':
+  (:pg-trigger :for-each :statement|:row :events (...) :referencing (...)
+               :exec-func <name> :exec-args (...) :exec-kind :function|:procedure
+               :or-replace <t|nil>).
+START-IDX is the token index of CREATE, so the whole statement's source text
+can be captured for the catalog."
   (expect-kw "trigger")
-  (let ((ine (parse-if-not-exists))
+  (let ((pg-ext-p (and (postgres-dialect-p) *pg-enable-next-ast*))
+        (ine (parse-if-not-exists))
         (name nil)
         (table nil)
         (timing nil)
-        (event nil)
+        (explicit-timing-p nil)
+        (events nil)
         (ofcols nil)
+        (referencing nil)
+        (for-each nil)
         (when-expr nil)
         (body nil)
         (body-text nil))
     (setq name (parse-name "trigger name"))
     (when (accept-punct ".")
       (unsupported "schema-qualified trigger names are not supported"))
-    (cond ((accept-kw "before") (setq timing :before))
-          ((accept-kw "after") (setq timing :after))
+    (cond ((accept-kw "before")
+           (setq timing :before explicit-timing-p t))
+          ((accept-kw "after")
+           (setq timing :after explicit-timing-p t))
           ((and (kw-p (peek) "instead") (kw-p (peek 1) "of"))
            (next-tok) (next-tok)
-           (setq timing :instead-of))
+           (setq timing :instead-of explicit-timing-p t))
           (t (setq timing :before)))
-    (cond ((accept-kw "insert") (setq event :insert))
-          ((accept-kw "delete") (setq event :delete))
-          ((accept-kw "update")
-           (setq event :update)
-           (when (accept-kw "of")
-             (setq ofcols (parse-name-list))))
-          (t (syntax-err "expected INSERT, UPDATE or DELETE in CREATE TRIGGER")))
-    (when (and (postgres-dialect-p) (accept-kw "or"))
-      (unsupported "multi-event triggers are not supported"))
+    (flet ((parse-one-event ()
+             (cond ((accept-kw "insert") :insert)
+                   ((accept-kw "delete") :delete)
+                   ((accept-kw "update")
+                    (when (accept-kw "of")
+                      (let ((cols (parse-name-list)))
+                        (unless ofcols
+                          (setq ofcols cols))))
+                    :update)
+                   ((and pg-ext-p (accept-kw "truncate")) :truncate)
+                   (t (syntax-err
+                       (if pg-ext-p
+                           "expected INSERT, UPDATE, DELETE or TRUNCATE in CREATE TRIGGER"
+                           "expected INSERT, UPDATE or DELETE in CREATE TRIGGER"))))))
+      (push (parse-one-event) events)
+      (cond
+        (pg-ext-p
+         (loop while (accept-kw "or") do
+           (let ((ev (parse-one-event)))
+             (when (member ev events :test #'eq)
+               (syntax-err "duplicate trigger event ~A"
+                           (string-upcase (symbol-name ev))))
+             (push ev events))))
+        ((and (postgres-dialect-p) (accept-kw "or"))
+         (unsupported "multi-event triggers are not supported")))
+      (setq events (nreverse events)))
     (expect-kw "on")
-    (setq table (parse-name "table name"))
-    (when (accept-punct ".")
-      (unsupported "schema-qualified trigger target tables are not supported"))
-    (when (and (postgres-dialect-p) (kw-at-p 0 "referencing"))
-      (unsupported "REFERENCING transition tables in triggers are not supported"))
+    (cond
+      (pg-ext-p
+       (setq table (parse-table-name "table name")))
+      (t
+       (setq table (parse-name "table name"))
+       (when (accept-punct ".")
+         (unsupported "schema-qualified trigger target tables are not supported"))))
+    (cond
+      ((and pg-ext-p (accept-kw "referencing"))
+       (let ((parsed-any nil))
+         (loop
+           (let ((kind (cond ((accept-kw "old") :old)
+                             ((accept-kw "new") :new)
+                             (t (if parsed-any
+                                    (return)
+                                    (syntax-err "expected OLD or NEW after REFERENCING"))))))
+             (expect-kw "table")
+             (accept-kw "as")
+             (let ((alias (parse-name "transition table name")))
+               (when (assoc kind referencing :test #'eq)
+                 (syntax-err "transition table ~A cannot be specified more than once"
+                             (string-upcase (symbol-name kind))))
+               (when (find alias referencing :key #'second :test #'string=)
+                 (syntax-err "OLD TABLE and NEW TABLE cannot have the same alias"))
+               (push (list kind alias) referencing)
+               (setq parsed-any t))))
+         (setq referencing (nreverse referencing))))
+      ((and (postgres-dialect-p) (kw-at-p 0 "referencing"))
+       (unsupported "REFERENCING transition tables in triggers are not supported")))
     (when (accept-kw "for")
-      (cond ((and (kw-at-p 0 "each") (kw-at-p 1 "row"))
-             (advance-tok) (advance-tok))
-            ((and (kw-at-p 0 "each") (kw-at-p 1 "statement"))
-             (advance-tok) (advance-tok)
-             (unsupported "FOR EACH STATEMENT triggers are not supported"))
-            (t (syntax-err "expected EACH ROW after FOR"))))
+      (cond
+        (pg-ext-p
+         (accept-kw "each")
+         (cond ((accept-kw "row") (setq for-each :row))
+               ((accept-kw "statement") (setq for-each :statement))
+               (t (syntax-err "expected ROW or STATEMENT after FOR [EACH]"))))
+        (t
+         (cond ((and (kw-at-p 0 "each") (kw-at-p 1 "row"))
+                (advance-tok) (advance-tok))
+               ((and (kw-at-p 0 "each") (kw-at-p 1 "statement"))
+                (advance-tok) (advance-tok)
+                (unsupported "FOR EACH STATEMENT triggers are not supported"))
+               (t (syntax-err "expected EACH ROW after FOR"))))))
     (when (accept-kw "when")
       (setq when-expr (parse-expr)))
-    (when (and (postgres-dialect-p) (kw-at-p 0 "execute"))
-      (unsupported "CREATE TRIGGER ... EXECUTE PROCEDURE/FUNCTION is not supported"))
+    (cond
+      ((and pg-ext-p (accept-kw "execute"))
+       (unless explicit-timing-p
+         (syntax-err "expected BEFORE, AFTER or INSTEAD OF in CREATE TRIGGER"))
+       (let ((exec-kind (cond ((accept-kw "function") :function)
+                              ((accept-kw "procedure") :procedure)
+                              (t (syntax-err "expected FUNCTION or PROCEDURE after EXECUTE"))))
+             (exec-func (parse-table-name "trigger function name"))
+             (exec-args nil))
+         (expect-punct "(")
+         (unless (punct-p (peek) ")")
+           (do ((more t))
+               ((not more))
+             (push (%parse-pg-trigger-arg) exec-args)
+             (setq more (accept-punct ","))))
+         (expect-punct ")")
+         (setq exec-args (nreverse exec-args))
+         (setq body-text (token-span-full-text start-idx))
+         (return-from parse-create-trigger
+           (make-stmt-create-trigger
+            :name name :table table :timing timing
+            :event (first events) :of-columns ofcols :when when-expr
+            :body-stmts (list :pg-trigger
+                              :for-each (or for-each :statement)
+                              :events events
+                              :referencing referencing
+                              :exec-func exec-func
+                              :exec-args exec-args
+                              :exec-kind exec-kind
+                              :or-replace (and or-replace t))
+            :body-text body-text
+            :temp temp :if-not-exists ine))))
+      ((and (postgres-dialect-p) (kw-at-p 0 "execute"))
+       (unsupported "CREATE TRIGGER ... EXECUTE PROCEDURE/FUNCTION is not supported")))
+    (when pg-ext-p
+      (when or-replace
+        (syntax-err "CREATE OR REPLACE TRIGGER requires EXECUTE FUNCTION/PROCEDURE"))
+      (when (cdr events)
+        (syntax-err "multi-event trigger requires EXECUTE FUNCTION/PROCEDURE"))
+      (when (eq (first events) :truncate)
+        (syntax-err "TRUNCATE trigger requires EXECUTE FUNCTION/PROCEDURE"))
+      (when referencing
+        (syntax-err "REFERENCING transition tables require EXECUTE FUNCTION/PROCEDURE"))
+      (when (eq for-each :statement)
+        (syntax-err "FOR EACH STATEMENT trigger requires EXECUTE FUNCTION/PROCEDURE")))
     (expect-kw "begin")
     (let ((*trigger-parse-depth* t))
       (do ()
@@ -5359,7 +5498,7 @@ the catalog."
       (syntax-err "trigger body must contain at least one statement"))
     (setq body-text (token-span-full-text start-idx))
     (make-stmt-create-trigger :name name :table table :timing timing
-                              :event event :of-columns ofcols :when when-expr
+                              :event (first events) :of-columns ofcols :when when-expr
                               :body-stmts body :body-text body-text
                               :temp temp :if-not-exists ine)))
 
@@ -5977,9 +6116,12 @@ CREATE USER defaults (:login . t) unless LOGIN/NOLOGIN is explicitly specified."
          (when recursive (unsupported "CREATE RECURSIVE VIEW is not supported"))
          (parse-create-view temp or-replace))
         ((kw-p (peek) "trigger")
-         (when or-replace (unsupported "CREATE OR REPLACE TRIGGER is not supported"))
          (when unique (syntax-err "UNIQUE is not valid before TRIGGER"))
-         (parse-create-trigger temp start))
+         (when (and or-replace (not (and (postgres-dialect-p) *pg-enable-next-ast*)))
+           (unsupported "CREATE OR REPLACE TRIGGER is not supported"))
+         (when (and or-replace (postgres-dialect-p) recursive)
+           (syntax-err "RECURSIVE is not valid for TRIGGER"))
+         (parse-create-trigger temp start or-replace))
         ((kw-p (peek) "virtual")
          (when or-replace (syntax-err "OR REPLACE is not valid for VIRTUAL TABLE"))
          (when unique (syntax-err "UNIQUE is not valid before VIRTUAL"))
