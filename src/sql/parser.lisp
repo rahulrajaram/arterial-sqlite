@@ -6055,7 +6055,17 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
      (if *pg-enable-next-ast*
          (cond
            ((accept-kw "constraint")
-            (unsupported "ALTER TABLE ... ALTER CONSTRAINT is not supported"))
+            (let ((cname (parse-name "constraint name")))
+              (multiple-value-bind (deferrable-p init-deferred-p saw)
+                  (parse-opt-deferrable-clause)
+                (cond
+                  (saw
+                   (list :alter-constraint table cname deferrable-p
+                         (and deferrable-p init-deferred-p)))
+                  ((or (eof-now-p) (punct-at-p 0 *p-comma*) (punct-at-p 0 ";"))
+                   (syntax-err "expected [NOT] DEFERRABLE after ALTER CONSTRAINT"))
+                  (t
+                   (unsupported "ALTER TABLE ... ALTER CONSTRAINT option is not supported"))))))
            (t
             (accept-kw "column")
             (let ((col (parse-name "column name")))
@@ -6066,6 +6076,24 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
                 ((and (kw-at-p 0 "drop") (kw-at-p 1 "not") (kw-at-p 2 "null"))
                  (advance-tok) (advance-tok) (advance-tok)
                  (list :alter-col-drop-not-null table col))
+                ((and (kw-at-p 0 "set") (kw-at-p 1 "default"))
+                 (advance-tok) (advance-tok)
+                 (let* ((start *tpos*)
+                        (expr (parse-expr))
+                        (expr-text (token-span-full-text start)))
+                   (list :set-default table col expr expr-text)))
+                ((and (kw-at-p 0 "drop") (kw-at-p 1 "default"))
+                 (advance-tok) (advance-tok)
+                 (list :drop-default table col))
+                ((or (kw-at-p 0 "type")
+                     (and (kw-at-p 0 "set") (kw-at-p 1 "data") (kw-at-p 2 "type")))
+                 (if (accept-kw "set")
+                     (progn (expect-kw "data") (expect-kw "type"))
+                     (expect-kw "type"))
+                 (let* ((new-type (parse-type-name-raw))
+                        (using-expr (when (accept-kw "using")
+                                      (parse-expr))))
+                   (list :alter-type table col new-type using-expr)))
                 (t
                  (unsupported "ALTER TABLE ... ALTER COLUMN action is not supported"))))))
          (unsupported "ALTER TABLE ... ALTER COLUMN/CONSTRAINT is not supported")))
