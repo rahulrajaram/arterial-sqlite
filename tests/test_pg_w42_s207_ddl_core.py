@@ -213,9 +213,36 @@ class TestPgW42S207DdlCore(unittest.TestCase):
                "pkey cleared with cascade")
   (assert-true (colinfo-not-null (aref (asql-table-columns (find-table db "par")) 0))
                "NOT NULL preserved after DROP CONSTRAINT pkey")
+  ;; Dependent FK was removed by CASCADE
+  (assert-true (null (asql-table-foreign-keys (find-table db "ch"))) "fk removed by cascade")
+  (assert-sqlstate (lambda () (exec-alter-drop-constraint db "ch" "ch_pid_fk"))
+                   "42704" "cascaded fk no longer registered")
 
-  (exec-alter-drop-constraint db "ch" "ch_pid_fk")
-  (assert-true (null (asql-table-foreign-keys (find-table db "ch"))) "fk dropped")
+  ;; Self-referencing FK blocks DROP CONSTRAINT pkey without CASCADE
+  (exec-sql db "CREATE TABLE sref (id int PRIMARY KEY, parent_id int REFERENCES sref(id))")
+  (assert-sqlstate (lambda () (exec-alter-drop-constraint db "sref" "sref_pkey"))
+                   "2BP01" "self-referencing fk blocks drop pkey without cascade")
+  (exec-alter-drop-constraint db "sref" "sref_pkey" :cascade t)
+  (assert-true (null (colinfo-fks (aref (asql-table-columns (find-table db "sref")) 1)))
+               "self-referencing col fk removed by cascade")
+
+  ;; Explicitly named PK does not match default <table>_pkey name
+  (exec-sql db "CREATE TABLE epk (id int)")
+  (exec-sql db "ALTER TABLE epk ADD CONSTRAINT custom_pk PRIMARY KEY (id)")
+  (assert-sqlstate (lambda () (exec-alter-drop-constraint db "epk" "epk_pkey"))
+                   "42704" "explicitly named pk must not match default _pkey")
+  (exec-alter-drop-constraint db "epk" "custom_pk")
+  (assert-true (not (colinfo-primary-key (aref (asql-table-columns (find-table db "epk")) 0)))
+               "explicitly named pk dropped")
+
+  ;; FK referencing UNIQUE overlapping composite PK does NOT block dropping composite PK
+  (exec-sql db "CREATE TABLE comp (a int, b int, PRIMARY KEY (a, b), UNIQUE (a))")
+  (exec-sql db "CREATE TABLE comp_ch (a int REFERENCES comp(a))")
+  (exec-alter-drop-constraint db "comp" "comp_pkey")
+  (assert-true (not (colinfo-primary-key (aref (asql-table-columns (find-table db "comp")) 0)))
+               "composite pk dropped without spurious 2BP01")
+  (assert-true (not (null (colinfo-fks (aref (asql-table-columns (find-table db "comp_ch")) 0))))
+               "unrelated unique fk preserved")
 
   ;; Default UNIQUE constraint name <table>_<col>_key
   (exec-alter-drop-constraint db "par" "par_code_key")
