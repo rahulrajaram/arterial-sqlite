@@ -6860,8 +6860,10 @@ keys for dropped roles).  Caller holds *DB-TYPE-CATALOG-LOCK*."
                         (push k dead-keys))
                        (t
                         (let ((kept (remove-if (lambda (e)
-                                                 (member (pg-acl-entry-grantee e)
-                                                         dropped-roles :test #'string=))
+                                                 (or (member (pg-acl-entry-grantee e)
+                                                             dropped-roles :test #'string=)
+                                                     (member (pg-acl-entry-grantor e)
+                                                             dropped-roles :test #'string=)))
                                                entries)))
                           (when (/= (length kept) (length entries))
                             (if kept
@@ -6893,7 +6895,8 @@ keys for dropped roles).  Caller holds *DB-TYPE-CATALOG-LOCK*."
                          (cond
                            ((and (eq ok :schema) (member nm schemas :test #'string=))
                             (push k dead))
-                           ((and (member ok '(:table :view :sequence :function :procedure :routine) :test #'eq)
+                           ((and (member ok '(:table :view :sequence :function :procedure :routine :type :domain)
+                                         :test #'eq)
                                  (%pg-w54-key-in-any-schema-p nm schemas))
                             (push k dead)))))
                      acl-ht)
@@ -7047,7 +7050,7 @@ Views always resolve to :view even when addressed via :table."
     (:schema (values :schema (string-downcase (pg-trim-ws raw-obj))))
     (:role (values :role (pg-trim-ws raw-obj)))
     ((:function :procedure :routine)
-     (values obj-kind (%pg-w54-norm-ident-key raw-obj)))
+     (values :routine (%pg-w54-norm-ident-key raw-obj)))
     (otherwise (values obj-kind (%pg-w54-norm-ident-key raw-obj)))))
 
 (defun %pg-w54-expand-schema-targets (db obj-kind schema-lc)
@@ -7093,23 +7096,19 @@ Views always resolve to :view even when addressed via :table."
                               (push (list :sequence ck ck) out)))))
                       ht)))))
       ((:all-functions-in-schema :all-procedures-in-schema :all-routines-in-schema)
-       (let ((rk (case obj-kind
-                   (:all-functions-in-schema :function)
-                   (:all-procedures-in-schema :procedure)
-                   (:all-routines-in-schema :routine))))
-         (with-type-catalog-lock
-           (let ((ht (gethash db *db-functions*)))
-             (when ht
-               (maphash (lambda (k defs)
-                          (declare (ignore k))
-                          (dolist (d defs)
-                            (when (string-equal (asql-func-def-schema d) schema-lc)
-                              (let ((ck (%pg-w54-norm-ident-key
-                                         (if (string-equal (asql-func-def-schema d) "public")
-                                             (asql-func-def-name d)
-                                             (concatenate 'string (asql-func-def-schema d) "." (asql-func-def-name d))))))
-                                (push (list rk ck ck) out)))))
-                        ht)))))))
+       (with-type-catalog-lock
+         (let ((ht (gethash db *db-functions*)))
+           (when ht
+             (maphash (lambda (k defs)
+                        (declare (ignore k))
+                        (dolist (d defs)
+                          (when (string-equal (asql-func-def-schema d) schema-lc)
+                            (let ((ck (%pg-w54-norm-ident-key
+                                       (if (string-equal (asql-func-def-schema d) "public")
+                                           (asql-func-def-name d)
+                                           (concatenate 'string (asql-func-def-schema d) "." (asql-func-def-name d))))))
+                              (push (list :routine ck ck) out)))))
+                      ht))))))
     (nreverse out)))
 
 (defun %pg-w54-validate-acl-objects (db obj-kind objects)
@@ -7165,6 +7164,8 @@ Returns list of (resolved-kind raw . canon-key) entries (and schema-list for re-
              (push tgt out))))
         (:role
          (push (list :role raw (pg-trim-ws raw)) out))
+        ((:function :procedure :routine)
+         (push (list :routine raw (%pg-w54-norm-ident-key raw)) out))
         (otherwise
          (push (list obj-kind raw (%pg-w54-norm-ident-key raw)) out))))
     (values (nreverse out) (nreverse schemas-to-recheck))))

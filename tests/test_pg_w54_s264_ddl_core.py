@@ -687,11 +687,47 @@ class TestPgW54S264DdlCore(unittest.TestCase):
             (assert-eq (pg-lookup-acls db :table "t1") nil "t1 ACLs removed on DROP TABLE")
             (assert-eq (pg-lookup-rules db "t1") nil "t1 rules removed on DROP TABLE")
 
-            ;; DROP SCHEMA CASCADE cleans up schema, table, and rule entries
+            ;; DROP SCHEMA CASCADE cleans up schema, table, type, domain, routine, and rule entries
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '("USAGE") :obj-kind :type
+                     :objects '("sc1.my_type") :grantees '("r1")))
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '("USAGE") :obj-kind :domain
+                     :objects '("sc1.my_dom") :grantees '("r1")))
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '("EXECUTE") :obj-kind :function
+                     :objects '("sc1.my_fn") :grantees '("r1")))
+            (assert-eq (length (pg-lookup-acls db :routine "sc1.my_fn" "r1")) 1
+                       "GRANT ON FUNCTION visible via :routine")
+            (ex-ast (asql.sql:make-stmt-revoke
+                     :privileges '("EXECUTE") :obj-kind :routine
+                     :objects '("sc1.my_fn") :grantees '("r1")))
+            (assert-eq (pg-lookup-acls db :function "sc1.my_fn" "r1") nil
+                       "REVOKE ON ROUTINE cleared GRANT ON FUNCTION")
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '("EXECUTE") :obj-kind :procedure
+                     :objects '("sc1.my_proc") :grantees '("r1")))
             (ex "DROP SCHEMA sc1 CASCADE")
             (assert-eq (pg-lookup-acls db :schema "sc1") nil "sc1 ACLs removed")
             (assert-eq (pg-lookup-acls db :table "sc1.st1") nil "sc1.st1 ACLs removed")
+            (assert-eq (pg-lookup-acls db :type "sc1.my_type") nil "sc1.my_type ACLs removed")
+            (assert-eq (pg-lookup-acls db :domain "sc1.my_dom") nil "sc1.my_dom ACLs removed")
+            (assert-eq (pg-lookup-acls db :routine "sc1.my_proc") nil "sc1.my_proc ACLs removed")
             (assert-eq (pg-lookup-rules db "sc1.st1") nil "sc1.st1 rules removed")
+
+            ;; DROP ROLE also prunes entries where dropped role was GRANTOR
+            (ex "CREATE TABLE t_grantor (id INT)")
+            (ex-ast (asql.sql:make-stmt-create-role :name "g_role"))
+            (ex-ast (asql.sql:make-stmt-set-role :name "g_role" :kind :role))
+            (ex-ast (asql.sql:make-stmt-grant
+                     :privileges '("SELECT") :obj-kind :table
+                     :objects '("t_grantor") :grantees '("r1")))
+            (assert-eq (pg-acl-entry-grantor (first (pg-lookup-acls db :table "t_grantor" "r1")))
+                       "g_role" "grantor recorded as g_role")
+            (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :role :reset-p t))
+            (ex-ast (asql.sql:make-stmt-drop-role :names '("g_role")))
+            (assert-eq (pg-lookup-acls db :table "t_grantor" "r1") nil
+                       "ACL pruned when grantor role dropped")
             """
         )
         self.assertIn("OK", out)
