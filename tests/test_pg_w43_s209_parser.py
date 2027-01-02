@@ -106,11 +106,11 @@ class TestW43S209Parser(unittest.TestCase):
     (assert-equal (second (cdr st)) '(:alter-col-set-not-null "t" "a") "multi[1]")
     (assert-equal (third (cdr st)) '(:alter-col-drop-not-null "t" "b") "multi[2]")
     (assert-true (stmt-alter-drop-column-p (fourth (cdr st))) "multi[3] drop col"))
-  ;; Unsupported ALTER COLUMN/CONSTRAINT sub-actions still raise 0A000
-  (assert-unsupported "ALTER TABLE t ALTER COLUMN a SET DEFAULT 1"
-                      "alter column set default -> 0A000")
-  (assert-unsupported "ALTER TABLE t ALTER CONSTRAINT c1 DEFERRABLE"
-                      "alter constraint -> 0A000")
+  ;; Supported ALTER COLUMN/CONSTRAINT sub-actions emit tagged forms in Wave 51 (S251)
+  (assert-equal (first (parse-sql "ALTER TABLE t ALTER COLUMN a SET DEFAULT 1"))
+                :set-default "alter column set default -> :set-default")
+  (assert-equal (parse-sql "ALTER TABLE t ALTER CONSTRAINT c1 DEFERRABLE")
+                '(:alter-constraint "t" "c1" t nil) "alter constraint -> :alter-constraint")
   ;; Feature flag off restores legacy 0A000
   (let ((*pg-enable-next-ast* nil))
     (assert-unsupported "ALTER TABLE t DROP CONSTRAINT c1"
