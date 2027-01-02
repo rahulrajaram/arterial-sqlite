@@ -7379,6 +7379,230 @@ is an integer or NIL, or NIL if TY is not a character cast type."
                     (eq (%pg-parse-char-cast-type (colinfo-type (aref tcols ci))) :bpchar))))))))
     (t nil)))
 
+(defun %pg-parse-bit-cast-type (ty)
+  "Parse PG BIT / VARBIT / BIT VARYING [(n)] cast type (with optional pg_catalog. prefix).
+Returns (VALUES kind has-typmod-p max-len) where KIND is :bit or :varbit,
+HAS-TYPMOD-P is boolean, and MAX-LEN is a signed integer or NIL; or NIL if TY
+is not a bit-string type."
+  (when (stringp ty)
+    (let* ((s (pg-trim-ws ty))
+           (s (if (and (>= (length s) 11)
+                       (string-equal (subseq s 0 11) "pg_catalog."))
+                  (subseq s 11)
+                  s))
+           (u (string-upcase (pg-trim-ws s)))
+           (paren (position #\( u))
+           (base (if paren (pg-trim-ws (subseq u 0 paren)) u))
+           (kind (cond
+                   ((member base '("VARBIT" "BIT VARYING") :test #'string=) :varbit)
+                   ((string= base "BIT") :bit)
+                   (t nil))))
+      (when kind
+        (if (null paren)
+            (values kind nil nil)
+            (let ((close (position #\) u :start (1+ paren))))
+              (when (and close (= close (1- (length u))))
+                (let* ((inner (pg-trim-ws (subseq u (1+ paren) close)))
+                       (n (length inner)))
+                  (when (> n 0)
+                    (let ((start (if (or (char= (char inner 0) #\-)
+                                         (char= (char inner 0) #\+))
+                                     1
+                                     0)))
+                      (when (and (< start n)
+                                 (every #'digit-char-p (subseq inner start)))
+                        (values kind t (parse-integer inner)))))))))))))
+
+(defun %pg-smallint-ast-p (e ec)
+  "True when AST expression E is provably PostgreSQL SMALLINT/INT2."
+  (cond
+    ((null e) nil)
+    ((cast-expr-p e)
+     (let ((u (string-upcase (pg-trim-ws (cast-expr-type e)))))
+       (and (member u '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=) t)))
+    ((and ec (col-expr-p e) (ectx-db ec))
+     (multiple-value-bind (ci ok)
+         (%resolve-colinfo-scoped (ectx-db ec) (col-expr-table e) (col-expr-name e) nil ec)
+       (and ok ci (colinfo-type ci)
+            (member (string-upcase (pg-trim-ws (colinfo-type ci)))
+                    '("INT2" "SMALLINT" "SMALLSERIAL")
+                    :test #'string=)
+            t)))
+    ((and ec (colref-node-p e) (ectx-db ec) (ectx-frame ec))
+     (let* ((gs (rowframe-groups (ectx-frame ec)))
+            (gi (colref-node-gi e))
+            (g (if (= gi 0) (car gs) (nth gi gs))))
+       (when g
+         (let ((tbl (%cvec-owner-table (ectx-db ec) (colgroup-alias g) (colgroup-names g)))
+               (ci (colref-node-ci e)))
+           (when tbl
+             (let ((tcols (asql-table-columns tbl)))
+               (and (< ci (length tcols))
+                    (colinfo-type (aref tcols ci))
+                    (member (string-upcase (pg-trim-ws (colinfo-type (aref tcols ci))))
+                            '("INT2" "SMALLINT" "SMALLSERIAL")
+                            :test #'string=)
+                    t)))))))
+    (t nil)))
+
+(defun %pg-bit-ast-kind (e ec)
+  "Return :bit or :varbit when AST expression E is provably a PG bit-string type."
+  (cond
+    ((null e) nil)
+    ((cast-expr-p e)
+     (%pg-parse-bit-cast-type (cast-expr-type e)))
+    ((and ec (col-expr-p e) (ectx-db ec))
+     (multiple-value-bind (ci ok)
+         (%resolve-colinfo-scoped (ectx-db ec) (col-expr-table e) (col-expr-name e) nil ec)
+       (and ok ci (colinfo-type ci) (%pg-parse-bit-cast-type (colinfo-type ci)))))
+    ((and ec (colref-node-p e) (ectx-db ec) (ectx-frame ec))
+     (let* ((gs (rowframe-groups (ectx-frame ec)))
+            (gi (colref-node-gi e))
+            (g (if (= gi 0) (car gs) (nth gi gs))))
+       (when g
+         (let ((tbl (%cvec-owner-table (ectx-db ec) (colgroup-alias g) (colgroup-names g)))
+               (ci (colref-node-ci e)))
+           (when tbl
+             (let ((tcols (asql-table-columns tbl)))
+               (and (< ci (length tcols))
+                    (colinfo-type (aref tcols ci))
+                    (%pg-parse-bit-cast-type (colinfo-type (aref tcols ci))))))))))
+    (t nil)))
+
+(defun %pg-parse-bit-string (s)
+  "Parse PostgreSQL bit string literal text S (optional B/b or X/x prefix).
+Does not trim whitespace. Signals 22P02 on invalid binary or hex digits."
+  (let ((len (length s)))
+    (cond
+      ((= len 0) "")
+      ((let ((c0 (char s 0))) (or (char= c0 #\x) (char= c0 #\X)))
+       (let ((out (make-string (* 4 (1- len)))))
+         (loop for i from 1 below len
+               for ch = (char s i)
+               for nib = (digit-char-p ch 16)
+               for off = (* 4 (1- i))
+               do (unless nib
+                    (error 'sql-runtime-error :code "22P02"
+                           :message (format nil "\"~C\" is not a valid hexadecimal digit" ch)))
+                  (setf (char out off)       (if (logbitp 3 nib) #\1 #\0)
+                        (char out (+ off 1)) (if (logbitp 2 nib) #\1 #\0)
+                        (char out (+ off 2)) (if (logbitp 1 nib) #\1 #\0)
+                        (char out (+ off 3)) (if (logbitp 0 nib) #\1 #\0)))
+         out))
+      (t
+       (let ((start (let ((c0 (char s 0)))
+                      (if (or (char= c0 #\b) (char= c0 #\B)) 1 0))))
+         (loop for i from start below len
+               for ch = (char s i)
+               do (unless (or (char= ch #\0) (char= ch #\1))
+                    (error 'sql-runtime-error :code "22P02"
+                           :message (format nil "\"~C\" is not a valid binary digit" ch))))
+         (if (= start 0) s (subseq s start)))))))
+
+(defun %pg-bytes-to-bit-string (bytes)
+  "Convert octet vector BYTES to MSB-first binary digit string (8 bits per byte)."
+  (let* ((n (length bytes))
+         (out (make-string (* 8 n))))
+    (dotimes (i n out)
+      (let ((b (aref bytes i))
+            (off (* 8 i)))
+        (dotimes (k 8)
+          (setf (char out (+ off k))
+                (if (logbitp (- 7 k) b) #\1 #\0)))))))
+
+(defun %pg-format-bit-cast (bits kind eff-len)
+  "Apply PG BIT(n) right-pad/truncate or VARBIT(n) truncate to binary string BITS."
+  (let ((len (length bits)))
+    (cond
+      ((null eff-len) bits)
+      ((> len eff-len) (subseq bits 0 eff-len))
+      ((and (eq kind :bit) (< len eff-len))
+       (let ((out (make-string eff-len :initial-element #\0)))
+         (replace out bits)
+         out))
+      (t bits))))
+
+(defun %pg-int-to-bit-string (val n)
+  "Format integer VAL as an N-bit two's-complement MSB-first binary string."
+  (let ((out (make-string n)))
+    (dotimes (i n out)
+      (setf (char out i) (if (logbitp (- n 1 i) val) #\1 #\0)))))
+
+(defun %pg-cast-bit (inner v ty ec)
+  "Handle PostgreSQL CAST(v AS bit[(n)] | varbit[(n)] | bit varying[(n)])."
+  (multiple-value-bind (kind has-tm max-len) (%pg-parse-bit-cast-type ty)
+    (let ((err-type (if (eq kind :bit) "bit" "varbit"))
+          (dst-type (if (eq kind :bit) "bit" "bit varying")))
+      (when has-tm
+        (when (<= max-len 0)
+          (error 'sql-runtime-error :code "22023"
+                 :message (format nil "length for type ~A must be at least 1" err-type)))
+        (when (> max-len 83886080)
+          (error 'sql-runtime-error :code "22023"
+                 :message (format nil "length for type ~A cannot exceed 83886080" err-type))))
+      (when (sql-null-p v)
+        (return-from %pg-cast-bit +sql-null+))
+      (let ((eff-len (if (eq kind :bit)
+                         (if has-tm max-len 1)
+                         (if has-tm max-len nil))))
+        (cond
+          ((%pg-bool-ast-p inner ec)
+           (error 'sql-runtime-error :code "42846"
+                  :message (format nil "cannot cast type boolean to ~A" dst-type)))
+          ((%pg-numeric-ast-p inner ec)
+           (error 'sql-runtime-error :code "42846"
+                  :message (format nil "cannot cast type numeric to ~A" dst-type)))
+          ((or (floatp v) (pg-special-float-kind v))
+           (error 'sql-runtime-error :code "42846"
+                  :message (format nil "cannot cast type double precision to ~A" dst-type)))
+          ((eq (%pg-expr-val-kind inner ec) :interval)
+           (error 'sql-runtime-error :code "42846"
+                  :message (format nil "cannot cast type interval to ~A" dst-type)))
+          ((sql-blob-p v)
+           (if (lit-expr-p inner)
+               (%pg-format-bit-cast (%pg-bytes-to-bit-string v) kind eff-len)
+               (error 'sql-runtime-error :code "42846"
+                      :message (format nil "cannot cast type bytea to ~A" dst-type))))
+          ((integerp v)
+           (cond
+             ((eq kind :varbit)
+              (error 'sql-runtime-error :code "42846"
+                     :message "cannot cast type integer to bit varying"))
+             ((%pg-smallint-ast-p inner ec)
+              (error 'sql-runtime-error :code "42846"
+                     :message "cannot cast type smallint to bit"))
+             (t
+              (%pg-int-to-bit-string v eff-len))))
+          ((stringp v)
+           (%pg-format-bit-cast (%pg-parse-bit-string v) kind eff-len))
+          (t
+           (error 'sql-runtime-error :code "42846"
+                  :message (format nil "cannot cast type unknown to ~A" dst-type))))))))
+
+(defun %pg-cast-bit-to-int (v src-kind ty)
+  "Handle PostgreSQL CAST(bit_val AS int4|int8) with exact PG errors for varbit/int2."
+  (when (sql-null-p v)
+    (return-from %pg-cast-bit-to-int +sql-null+))
+  (let* ((target-name (pg-int-type-name (string-upcase (pg-trim-ws ty)))))
+    (when (eq src-kind :varbit)
+      (error 'sql-runtime-error :code "42846"
+             :message (format nil "cannot cast type bit varying to ~A" target-name)))
+    (when (string= target-name "smallint")
+      (error 'sql-runtime-error :code "42846"
+             :message "cannot cast type bit to smallint"))
+    (let* ((bits (sql-to-text v))
+           (n (length bits))
+           (width (if (string= target-name "bigint") 64 32)))
+      (when (> n width)
+        (error 'sql-runtime-error :code "22003"
+               :message (format nil "~A out of range" target-name)))
+      (let ((val 0))
+        (dotimes (i n)
+          (setq val (+ (* val 2) (if (char= (char bits i) #\1) 1 0))))
+        (when (and (= n width) (char= (char bits 0) #\1))
+          (decf val (ash 1 width)))
+        val))))
+
 (defun %pg-array-contains-p (left-val right-val)
   "Return T when PG array LEFT-VAL contains all elements of PG array RIGHT-VAL (NULL is never contained)."
   (multiple-value-bind (ltree ldims) (%pg-array-parse-with-bounds left-val)
@@ -8626,6 +8850,9 @@ Raises SQLSTATE 22023 on invalid syntax."
             (num-cast-int-p (and (postgres-dialect-p)
                                  (%pg-int-cast-type-name-p ty)
                                  (%pg-numeric-ast-p inner ec)))
+            (bit-cast-int-kind (and (postgres-dialect-p)
+                                    (%pg-int-cast-type-name-p ty)
+                                    (%pg-bit-ast-kind inner ec)))
             (raw-num-lit-p (and num-cast-int-p
                                 (cast-expr-p inner)
                                 (not (nth-value 1 (%pg-parse-numeric-cast-type (cast-expr-type inner))))
@@ -8649,6 +8876,8 @@ Raises SQLSTATE 22023 on invalid syntax."
           (%pg-regclass->oid v (ectx-db ec)))
          (num-cast-int-p
           (%pg-cast-numeric-to-int v ty))
+         (bit-cast-int-kind
+          (%pg-cast-bit-to-int v bit-cast-int-kind ty))
          ((and (postgres-dialect-p) (%pg-vector-type-name-p ty))
           (%pg-cast-vector inner v ty ec))
          ((and (postgres-dialect-p)
@@ -8723,6 +8952,8 @@ Raises SQLSTATE 22023 on invalid syntax."
                (eq (%pg-json-ast-kind inner ec) :jsonb)
                (not (%pg-text-cast-type-p ty)))
           (%pg-cast-from-jsonb v ty))
+         ((and (postgres-dialect-p) (%pg-parse-bit-cast-type ty))
+          (%pg-cast-bit inner v ty ec))
          ((and (postgres-dialect-p) (%pg-interval-type-name-p ty))
           (cond
             ((sql-null-p v) +sql-null+)
