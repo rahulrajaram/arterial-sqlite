@@ -378,5 +378,124 @@ class TestUniqueDeferred(unittest.TestCase):
         self.assertEqual(kv["oc_rows"], "1")
 
 
+class TestUniqueDeferredHardening(unittest.TestCase):
+    def test_update_shift_i_plus_1_and_named_vs_all_precedence(self) -> None:
+        body = r"""
+(let ((db (open-db ":memory:")))
+  ;; UPDATE unique_tbl SET i = i + 1 over (1, 2, 3) -> (2, 3, 4), COMMIT OK
+  (s288-exec db "CREATE TABLE shift_u (i INT4 UNIQUE)")
+  (s288-exec db "INSERT INTO shift_u VALUES (1), (2), (3)")
+  (s288-reg "shift_u" '(0) "shift_u_i_key" t nil)
+  (s288-exec db "BEGIN")
+  (s288-set-mode db "shift_u" "shift_u_i_key" :deferred)
+  (format t "KV:shift_upd:~A~%"
+          (s288-catch (lambda () (s288-exec db "UPDATE shift_u SET i = i + 1"))))
+  (format t "KV:shift_commit:~A~%"
+          (s288-catch (lambda () (s288-exec db "COMMIT"))))
+  (format t "KV:shift_pend:~A~%" (%unique-deferred-pending-p db))
+  (format t "KV:shift_rows:~S~%" (exec-result-rows (s288-exec db "SELECT i FROM shift_u ORDER BY i")))
+
+  ;; Named :immediate overrides ALL :deferred
+  (s288-exec db "BEGIN")
+  (s288-set-all-mode db :deferred)
+  (s288-set-mode db "shift_u" "shift_u_i_key" :immediate)
+  (format t "KV:named_imm:~A~%"
+          (s288-catch (lambda () (s288-exec db "INSERT INTO shift_u VALUES (2)"))))
+  (s288-exec db "ROLLBACK")
+
+  ;; Named :deferred overrides ALL :immediate
+  (s288-exec db "BEGIN")
+  (s288-set-all-mode db :immediate)
+  (s288-set-mode db "shift_u" "shift_u_i_key" :deferred)
+  (format t "KV:named_def:~A~%"
+          (s288-catch (lambda () (s288-exec db "INSERT INTO shift_u VALUES (2)"))))
+  (format t "KV:named_def_pend:~A~%" (%unique-deferred-pending-p db))
+  (s288-exec db "DELETE FROM shift_u WHERE i = 2")
+  (format t "KV:named_def_commit:~A~%"
+          (s288-catch (lambda () (s288-exec db "COMMIT")))))
+"""
+        kv = _run_lisp(body, dialect="pg")
+        self.assertEqual(kv["shift_upd"], "OK")
+        self.assertEqual(kv["shift_commit"], "OK")
+        self.assertEqual(kv["shift_pend"], "NIL")
+        self.assertEqual(kv["shift_rows"], "((2) (3) (4))")
+        self.assertEqual(kv["named_imm"], "23505")
+        self.assertEqual(kv["named_def"], "OK")
+        self.assertEqual(kv["named_def_pend"], "T")
+        self.assertEqual(kv["named_def_commit"], "OK")
+
+    def test_nulls_distinct_vs_nulls_not_distinct_and_or_ignore_replace(self) -> None:
+        body = r"""
+(let ((db (open-db ":memory:")))
+  ;; Plain UNIQUE stays NULLS DISTINCT during unique-deferred-commit
+  (s288-exec db "CREATE TABLE plain_n (a INT4 UNIQUE)")
+  (s288-exec db "INSERT INTO plain_n VALUES (NULL), (NULL)")
+  (s288-reg "plain_n" '(0) "plain_n_a_key" t t)
+  (%mark-unique-deferred-pending db)
+  (format t "KV:plain_commit:~A~%"
+          (s288-catch (lambda () (unique-deferred-commit db))))
+  (format t "KV:plain_pend:~A~%" (%unique-deferred-pending-p db))
+
+  ;; UNIQUE NULLS NOT DISTINCT raises 23505 at unique-deferred-commit on duplicate NULLs
+  (s288-exec db "CREATE TABLE nnd_t (a INT4, UNIQUE NULLS NOT DISTINCT (a))")
+  (s288-exec db "INSERT INTO nnd_t VALUES (NULL)")
+  (s288-reg "nnd_t" '(0) "nnd_t_a_key" t t)
+  ;; Append a second NULL row directly to simulate a deferred duplicate NULL mid-TX
+  ;; (engine-ddl-core's %exec-with-unique-nnd-check runs immediately on INSERT until wired).
+  (let ((tbl (find-table db "nnd_t")))
+    (setf (asql-table-rows tbl)
+          (append (asql-table-rows tbl) (list (vector +sql-null+))))
+    (clear-table-row-caches tbl))
+  (%mark-unique-deferred-pending db)
+  (multiple-value-bind (c m)
+      (s288-catch (lambda () (unique-deferred-commit db)))
+    (format t "KV:nnd_commit:~A~%" c)
+    (format t "KV:nnd_msg:~A~%" m))
+  (format t "KV:nnd_pend:~A~%" (%unique-deferred-pending-p db))
+  ;; Also verify validate-row-set respects NND (raises 23505 when non-deferred, marks pending when deferred)
+  (let ((tbl (find-table db "nnd_t")))
+    (format t "KV:nnd_vrs_imm:~A~%"
+            (s288-catch (lambda () (validate-row-set tbl (asql-table-rows tbl) nil db nil))))
+    (s288-exec db "BEGIN")
+    (unique-deferred-clear db)
+    (format t "KV:nnd_vrs_def:~A~%"
+            (s288-catch (lambda () (validate-row-set tbl (asql-table-rows tbl) nil db nil))))
+    (format t "KV:nnd_vrs_pend:~A~%" (%unique-deferred-pending-p db))
+    (s288-exec db "ROLLBACK"))
+  (unique-deferred-clear db)
+
+  ;; Clean up nnd_t so subsequent unrelated commits pass
+  (let ((tbl (find-table db "nnd_t")))
+    (setf (asql-table-rows tbl) (list (vector +sql-null+)))
+    (clear-table-row-caches tbl))
+
+  ;; Actual OR IGNORE / OR REPLACE in SQLite dialect remain immediate
+  (s288-exec db "CREATE TABLE oi (i INT4 UNIQUE, t TEXT)")
+  (s288-exec db "INSERT INTO oi VALUES (1, 'old')")
+  (s288-reg "oi" '(0) "oi_i_key" t t)
+  (s288-exec db "BEGIN")
+  (s288-exec db "INSERT OR IGNORE INTO oi VALUES (1, 'ignored')")
+  (format t "KV:oi_rows:~S~%" (exec-result-rows (s288-exec db "SELECT i, t FROM oi")))
+  (format t "KV:oi_pend:~A~%" (%unique-deferred-pending-p db))
+  (s288-exec db "INSERT OR REPLACE INTO oi VALUES (1, 'replaced')")
+  (format t "KV:or_rows:~S~%" (exec-result-rows (s288-exec db "SELECT i, t FROM oi")))
+  (format t "KV:or_pend:~A~%" (%unique-deferred-pending-p db))
+  (s288-exec db "COMMIT"))
+"""
+        kv = _run_lisp(body, dialect="pg")
+        self.assertEqual(kv["plain_commit"], "OK")
+        self.assertEqual(kv["plain_pend"], "NIL")
+        self.assertEqual(kv["nnd_commit"], "23505")
+        self.assertIn("UNIQUE constraint failed: nnd_t.a", kv["nnd_msg"])
+        self.assertEqual(kv["nnd_pend"], "T")
+        self.assertEqual(kv["nnd_vrs_imm"], "23505")
+        self.assertEqual(kv["nnd_vrs_def"], "OK")
+        self.assertEqual(kv["nnd_vrs_pend"], "T")
+        self.assertEqual(kv["oi_rows"], '((1 "old"))')
+        self.assertEqual(kv["oi_pend"], "NIL")
+        self.assertEqual(kv["or_rows"], '((1 "replaced"))')
+        self.assertEqual(kv["or_pend"], "NIL")
+
+
 if __name__ == "__main__":
     unittest.main()

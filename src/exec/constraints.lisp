@@ -799,25 +799,56 @@ via FBOUNDP/FUNCALL so constraints.lisp loads cleanly before engine-ddl-core.lis
             (:immediate nil)
             (otherwise init-deferred-p)))))))
 
-(defun %validate-table-uniques (tbl)
+(defun %unique-cols-nnd-p (db tbl col-idxs nnd-entries)
+  "True when COL-IDXS on TBL matches an active UNIQUE NULLS NOT DISTINCT
+constraint in NND-ENTRIES."
+  (declare (ignore db))
+  (when (and nnd-entries (postgres-dialect-p))
+    (let* ((cols (asql-table-columns tbl))
+           (req-names (mapcar (lambda (ci) (colinfo-name (aref cols ci))) col-idxs)))
+      (some (lambda (uc) (%same-col-set-p req-names uc)) nnd-entries))))
+
+(defun %unique-row-key-nnd (row cs colls)
+  "Collation-aware key list for ROW over CS treating SQL NULL as equal
+(:SQL-NULL), matching %NND-ROW-KEY in engine-ddl-core.lisp."
+  (mapcar (lambda (ci coll)
+            (let ((v (aref row ci)))
+              (if (sql-null-p v)
+                  :sql-null
+                  (sql-collate-key v coll))))
+          cs colls))
+
+(defun %validate-table-uniques (db tbl)
   "Re-check every PRIMARY KEY / UNIQUE constraint on TBL against its current rows.
+Respects UNIQUE NULLS NOT DISTINCT via %UNIQUE-NND-ENTRIES when loaded.
 Signals SQLSTATE 23505 on the first duplicate found."
   (let ((rows (asql-table-rows tbl)))
     (when (and rows (cdr rows))
-      (let ((cols (asql-table-columns tbl)))
+      (let* ((cols (asql-table-columns tbl))
+             (nnd-entries (and db
+                               (postgres-dialect-p)
+                               (fboundp '%unique-nnd-entries)
+                               (funcall '%unique-nnd-entries db tbl))))
         (dolist (cs (unique-constraint-columns tbl))
           (let ((seen (make-hash-table :test 'equal :size (max 16 (length rows))))
-                (colls (mapcar (lambda (ci) (colinfo-collation (aref cols ci))) cs)))
+                (colls (mapcar (lambda (ci) (colinfo-collation (aref cols ci))) cs))
+                (nnd-p (%unique-cols-nnd-p db tbl cs nnd-entries)))
             (dolist (r rows)
-              (let ((nulls nil))
-                (dolist (ci cs)
-                  (when (sql-null-p (aref r ci)) (setq nulls t)))
-                (unless nulls
-                  (let ((k (unique-key-values r cs colls)))
+              (if nnd-p
+                  (let ((k (%unique-row-key-nnd r cs colls)))
                     (when (nth-value 1 (gethash k seen))
                       (error 'sql-runtime-error :code "23505"
                              :message (unique-violation-message tbl cs)))
-                    (setf (gethash k seen) t)))))))))))
+                    (setf (gethash k seen) t))
+                  (let ((nulls nil))
+                    (dolist (ci cs)
+                      (when (sql-null-p (aref r ci)) (setq nulls t)))
+                    (unless nulls
+                      (let ((k (unique-key-values r cs colls)))
+                        (when (nth-value 1 (gethash k seen))
+                          (error 'sql-runtime-error :code "23505"
+                                 :message (unique-violation-message tbl cs)))
+                        (setf (gethash k seen) t))))))))))))
 
 (defun unique-deferred-commit (db)
   "Discharge DB's deferred UNIQUE/PRIMARY KEY obligations by re-checking every
@@ -828,7 +859,7 @@ and clears the pending flag only when all tables pass."
              (when ht
                (maphash (lambda (k tbl)
                           (declare (ignore k))
-                          (%validate-table-uniques tbl))
+                          (%validate-table-uniques db tbl))
                         ht))))
       (check-ht (asql-db-tables db))
       (check-ht (asql-db-temp-tables db)))
@@ -1498,22 +1529,34 @@ compare against EVERY row of ALL-ROWS."
             (error 'sql-runtime-error :code "23502"
                    :message (format nil "NOT NULL constraint failed: ~A.~A"
                                     (asql-table-name tbl) (colinfo-name c)))))))
-    (dolist (cs (unique-constraint-columns tbl))
-      (let ((seen (make-hash-table :test 'equal))
-            (colls (mapcar (lambda (ci) (colinfo-collation (aref cols ci))) cs))
-            (deferred-p (and pg-tx-p (%unique-deferred-p db tbl cs))))
-        (dolist (r all-rows)
-          (let ((nulls nil))
-            (dolist (ci cs)
-              (when (sql-null-p (aref r ci)) (setq nulls t)))
-            (unless nulls
-              (let ((k (unique-key-values r cs colls)))
-                (if (nth-value 1 (gethash k seen))
-                    (if deferred-p
-                        (setq any-deferred-unique t)
-                        (error 'sql-runtime-error :code "23505"
-                               :message (unique-violation-message tbl cs)))
-                    (setf (gethash k seen) t))))))))
+    (let ((nnd-entries (and pg-p db
+                            (fboundp '%unique-nnd-entries)
+                            (funcall '%unique-nnd-entries db tbl))))
+      (dolist (cs (unique-constraint-columns tbl))
+        (let ((seen (make-hash-table :test 'equal))
+              (colls (mapcar (lambda (ci) (colinfo-collation (aref cols ci))) cs))
+              (deferred-p (and pg-tx-p (%unique-deferred-p db tbl cs)))
+              (nnd-p (%unique-cols-nnd-p db tbl cs nnd-entries)))
+          (dolist (r all-rows)
+            (if nnd-p
+                (let ((k (%unique-row-key-nnd r cs colls)))
+                  (if (nth-value 1 (gethash k seen))
+                      (if deferred-p
+                          (setq any-deferred-unique t)
+                          (error 'sql-runtime-error :code "23505"
+                                 :message (unique-violation-message tbl cs)))
+                      (setf (gethash k seen) t)))
+                (let ((nulls nil))
+                  (dolist (ci cs)
+                    (when (sql-null-p (aref r ci)) (setq nulls t)))
+                  (unless nulls
+                    (let ((k (unique-key-values r cs colls)))
+                      (if (nth-value 1 (gethash k seen))
+                          (if deferred-p
+                              (setq any-deferred-unique t)
+                              (error 'sql-runtime-error :code "23505"
+                                     :message (unique-violation-message tbl cs)))
+                          (setf (gethash k seen) t))))))))))
     (validate-unique-indexes tbl all-rows db params)
     (check-expression-indexes tbl all-rows db params)
     (validate-checks tbl check-rows db params)
