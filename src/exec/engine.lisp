@@ -6589,27 +6589,57 @@ NIL on COMMIT (where TX-REPLAY-INTO-SHARED already replayed DDL verbatim)."
         (setf (asql-db-schema-dirty shared) t))))
   (values))
 
-(defun tx-replay-into-shared (db shared &optional existing-snap)
+(defun tx-replay-into-shared (db shared &optional existing-snap defer-fk-p)
   "Replay the statements DB recorded during its isolated transaction against
 SHARED's latest committed catalog.  SHARED is restored (without replacing its
 hash tables, so other sessions keep sharing it) when any statement fails, so a
-refused COMMIT publishes nothing at all."
+refused COMMIT publishes nothing at all.
+When DEFER-FK-P is true (or DB has defer-fk-all, deferred-fk-pending, or an
+active PostgreSQL SET CONSTRAINTS mode), replay runs with SHARED's defer-fk-all
+enabled (saved and restored via UNWIND-PROTECT) so DEFERRABLE constraints do
+not fire before later statements in the same transaction replay, while ON
+DELETE/UPDATE RESTRICT still fires immediately via FK-DEFERRED-P.
+FK-DEFERRED-COMMIT runs on SHARED inside the rollback-protected block right
+after replay so any violation against concurrent SHARED state is rejected with
+23503 and rolls back SHARED cleanly."
   (let ((log (reverse (asql-db-txlog db))))
     (when log
-      (let ((snap (or existing-snap (take-snapshot shared))))
-        (handler-case
-            (dolist (entry log)
-              (let* ((stmt (first entry))
-                     (params (second entry))
-                     (serials (third entry))
-                     (*tx-serial-replay* (when serials (cons :replay (copy-list serials)))))
-                (unless (stmt-declares-temp-p stmt)
-                  (unless (stmt-read-only-p stmt)
-                    (%ensure-stmt-tables-owned shared stmt))
-                  (%exec-stmt-1-checked shared stmt params))))
-          (error (e)
-            (ignore-errors (restore-snapshot-in-place shared snap))
-            (error e))))))
+      (let* ((snap (or existing-snap (take-snapshot shared)))
+             (sc-mode (and (postgres-dialect-p)
+                           (fboundp '%deferred-constraint-mode)
+                           (funcall '%deferred-constraint-mode db nil)))
+             (replay-defer-p
+               (or defer-fk-p
+                   (asql-db-defer-fk-all db)
+                   (asql-db-deferred-fk-pending db)
+                   (eq sc-mode :deferred)
+                   (eq sc-mode :immediate)))
+             (orig-defer-all (asql-db-defer-fk-all shared))
+             (orig-pending (asql-db-deferred-fk-pending shared)))
+        (unwind-protect
+             (progn
+               (when replay-defer-p
+                 (setf (asql-db-defer-fk-all shared) t
+                       (asql-db-deferred-fk-pending shared) nil))
+               (handler-case
+                   (progn
+                     (dolist (entry log)
+                       (let* ((stmt (first entry))
+                              (params (second entry))
+                              (serials (third entry))
+                              (*tx-serial-replay* (when serials (cons :replay (copy-list serials)))))
+                         (unless (stmt-declares-temp-p stmt)
+                           (unless (stmt-read-only-p stmt)
+                             (%ensure-stmt-tables-owned shared stmt))
+                           (%exec-stmt-1-checked shared stmt params))))
+                     (when (or replay-defer-p
+                               (asql-db-deferred-fk-pending shared))
+                       (fk-deferred-commit shared)))
+                 (error (e)
+                   (ignore-errors (restore-snapshot-in-place shared snap))
+                   (error e))))
+          (setf (asql-db-defer-fk-all shared) orig-defer-all
+                (asql-db-deferred-fk-pending shared) orig-pending)))))
   (values))
 
 (defun exec-commit (db)
@@ -6627,7 +6657,7 @@ refused COMMIT publishes nothing at all."
           ;; if SSI aborts, so a replay failure never leaves a phantom SSI commit)
           (let ((shared-snap (and shared (asql-db-ssi-tx db) (take-snapshot shared))))
             (when shared
-              (tx-replay-into-shared db shared shared-snap))
+              (tx-replay-into-shared db shared shared-snap pending))
             (when (asql-db-ssi-tx db)
               (handler-case
                   (asql.wal:ssi-validate-and-commit (db-ssi-tracker db) (asql-db-ssi-tx db))
