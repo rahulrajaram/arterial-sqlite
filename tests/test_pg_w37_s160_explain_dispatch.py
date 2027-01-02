@@ -75,9 +75,12 @@ class TestPgW37S160ExplainDispatch(unittest.TestCase):
             (asql.exec::exec-result-columns r1)
             (asql.exec::exec-result-columns r2))))
 '''
+        out = _run_lisp(form)
+        # NIL when run standalone before S159, T when merged with S159.
+        self.assertIn(out.split("|", 1)[0], ("NIL", "T"))
         self.assertEqual(
-            _run_lisp(form),
-            "NIL|addr,opcode,p1,p2,p3,p4,p5,comment|id,parent,notused,detail",
+            out.split("|", 1)[1],
+            "addr,opcode,p1,p2,p3,p4,p5,comment|id,parent,notused,detail",
         )
 
     def test_dispatch_to_exec_explain_pg_when_accessor_bound(self) -> None:
