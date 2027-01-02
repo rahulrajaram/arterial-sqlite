@@ -322,6 +322,411 @@ BY's) window call nodes."
                       "frame starting offset must be a non-negative number"
                       "frame ending offset must be a non-negative number")))
 
+;;;; ---------------------------------------------------------------------------
+;;;; Temporal RANGE offset and comparison helpers (PG 17.12 semantics)
+;;;; ---------------------------------------------------------------------------
+
+(defun %window-temporal-kind (oid)
+  "Map a PG temporal type OID to its keyword kind, or NIL."
+  (case oid
+    (1082 :date)
+    (1083 :time)
+    (1114 :timestamp)
+    (1184 :timestamptz)
+    (1186 :interval)
+    (1266 :timetz)
+    (t nil)))
+
+(defun %window-parse-tz-offset-sec (tz-str)
+  "Parse a timezone offset suffix into signed seconds east of UTC, or NIL."
+  (let* ((s (string-trim '(#\Space #\Tab #\Newline #\Return) tz-str))
+         (n (length s))
+         (u (string-upcase s)))
+    (when (= n 0) (return-from %window-parse-tz-offset-sec nil))
+    (cond
+      ((member u '("Z" "UTC" "GMT") :test #'string=) 0)
+      ((member u '("BST" "CET") :test #'string=) 3600)
+      ((string= u "CEST") 7200)
+      ((string= u "IST") 19800)
+      ((string= u "JST") 32400)
+      ((string= u "EDT") -14400)
+      ((member u '("EST" "CDT") :test #'string=) -18000)
+      ((member u '("CST" "MDT") :test #'string=) -21600)
+      ((member u '("MST" "PDT") :test #'string=) -25200)
+      ((string= u "PST") -28800)
+      ((or (char= (char s 0) #\+) (char= (char s 0) #\-))
+       (let* ((neg (char= (char s 0) #\-))
+              (rest (subseq s 1))
+              (rlen (length rest))
+              (c1 (position #\: rest))
+              (hh 0) (mm 0) (ss 0))
+         (cond
+           (c1
+            (let* ((c2 (position #\: rest :start (1+ c1)))
+                   (hs (subseq rest 0 c1))
+                   (ms (subseq rest (1+ c1) (or c2 rlen)))
+                   (ss-s (when c2 (subseq rest (1+ c2)))))
+              (unless (and (> (length hs) 0) (every #'digit-char-p hs)
+                           (= (length ms) 2) (every #'digit-char-p ms)
+                           (or (null ss-s)
+                               (and (= (length ss-s) 2) (every #'digit-char-p ss-s))))
+                (return-from %window-parse-tz-offset-sec nil))
+              (setq hh (parse-integer hs)
+                    mm (parse-integer ms)
+                    ss (if ss-s (parse-integer ss-s) 0))))
+           ((and (every #'digit-char-p rest)
+                 (member rlen '(1 2 4 6)))
+            (cond
+              ((<= rlen 2) (setq hh (parse-integer rest)))
+              ((= rlen 4)
+               (setq hh (parse-integer rest :end 2)
+                     mm (parse-integer rest :start 2 :end 4)))
+              (t
+               (setq hh (parse-integer rest :end 2)
+                     mm (parse-integer rest :start 2 :end 4)
+                     ss (parse-integer rest :start 4 :end 6)))))
+           (t (return-from %window-parse-tz-offset-sec nil)))
+         (when (or (> hh 15) (> mm 59) (> ss 59))
+           (return-from %window-parse-tz-offset-sec nil))
+         (let ((tot (+ (* hh 3600) (* mm 60) ss)))
+           (if neg (- tot) tot))))
+      (t nil))))
+
+(defun %window-parse-hms-us (s &optional allow-unbounded-hours)
+  "Parse [+/-]HH:MM[:SS[.ffffff]] into signed integer microseconds, or NIL."
+  (let ((n (length s))
+        (i 0)
+        (neg nil))
+    (when (= n 0) (return-from %window-parse-hms-us nil))
+    (when allow-unbounded-hours
+      (cond ((char= (char s 0) #\-) (setq neg t) (incf i))
+            ((char= (char s 0) #\+) (incf i))))
+    (let* ((body (subseq s i))
+           (blen (length body))
+           (c1 (position #\: body)))
+      (unless c1 (return-from %window-parse-hms-us nil))
+      (let* ((c2 (position #\: body :start (1+ c1)))
+             (hs (subseq body 0 c1))
+             (ms (subseq body (1+ c1) (or c2 blen)))
+             (ss-full (when c2 (subseq body (1+ c2)))))
+        (unless (and (> (length hs) 0) (every #'digit-char-p hs)
+                     (> (length ms) 0) (every #'digit-char-p ms))
+          (return-from %window-parse-hms-us nil))
+        (let ((hh (parse-integer hs))
+              (mm (parse-integer ms))
+              (ss 0)
+              (us-frac 0))
+          (when ss-full
+            (let* ((dot (position #\. ss-full))
+                   (ss-int (if dot (subseq ss-full 0 dot) ss-full))
+                   (frac-s (when dot (subseq ss-full (1+ dot)))))
+              (unless (and (> (length ss-int) 0) (every #'digit-char-p ss-int)
+                           (or (null frac-s) (every #'digit-char-p frac-s)))
+                (return-from %window-parse-hms-us nil))
+              (setq ss (parse-integer ss-int))
+              (when (and frac-s (> (length frac-s) 0))
+                (let* ((flen (length frac-s))
+                       (padded (cond
+                                 ((= flen 6) frac-s)
+                                 ((< flen 6)
+                                  (concatenate 'string frac-s
+                                               (make-string (- 6 flen) :initial-element #\0)))
+                                 (t (subseq frac-s 0 6)))))
+                  (setq us-frac (parse-integer padded))
+                  (when (and (> flen 6) (char>= (char frac-s 6) #\5))
+                    (incf us-frac))))))
+          (when (>= mm 60) (return-from %window-parse-hms-us nil))
+          (unless allow-unbounded-hours
+            (when (or (> hh 24)
+                      (>= ss 60)
+                      (and (= hh 24) (or (/= mm 0) (/= ss 0) (/= us-frac 0))))
+              (return-from %window-parse-hms-us nil)))
+          (let ((tot (+ (* hh 3600000000) (* mm 60000000) (* ss 1000000) us-frac)))
+            (if neg (- tot) tot)))))))
+
+(defun %window-split-spaces (s)
+  "Split string S on ASCII whitespace into non-empty token strings."
+  (let ((n (length s))
+        (i 0)
+        (out nil))
+    (loop while (< i n) do
+      (loop while (and (< i n) (window-ws-p (char s i))) do (incf i))
+      (when (< i n)
+        (let ((start i))
+          (loop while (and (< i n) (not (window-ws-p (char s i)))) do (incf i))
+          (push (subseq s start i) out))))
+    (nreverse out)))
+
+(defun %window-parse-interval-parts (v)
+  "Parse PostgreSQL interval value V into :pos-inf, :neg-inf,
+(:interval months days us), or NIL when invalid."
+  (unless (stringp v) (return-from %window-parse-interval-parts nil))
+  (let ((canon (handler-case (%pg-parse-and-format-interval v)
+                 (error () nil))))
+    (unless canon (return-from %window-parse-interval-parts nil))
+    (cond
+      ((string= canon "infinity") :pos-inf)
+      ((string= canon "-infinity") :neg-inf)
+      (t
+       (let ((tokens (%window-split-spaces canon))
+             (months 0)
+             (days 0)
+             (us 0))
+         (loop while tokens do
+           (let ((tok (pop tokens)))
+             (cond
+               ((position #\: tok)
+                (let ((h (%window-parse-hms-us tok t)))
+                  (unless h (return-from %window-parse-interval-parts nil))
+                  (incf us h)))
+               (t
+                (let ((val (handler-case (parse-integer tok) (error () nil)))
+                      (unit (and tokens (string-downcase (pop tokens)))))
+                  (unless (and val unit)
+                    (return-from %window-parse-interval-parts nil))
+                  (cond
+                    ((member unit '("year" "years") :test #'string=)
+                     (incf months (* val 12)))
+                    ((member unit '("mon" "mons") :test #'string=)
+                     (incf months val))
+                    ((member unit '("day" "days") :test #'string=)
+                     (incf days val))
+                    (t (return-from %window-parse-interval-parts nil))))))))
+         (list :interval months days us))))))
+
+(defun %window-interval-cmp-value (iv)
+  "Standardized PG interval comparison value in exact microseconds (1 mon = 30 days)."
+  (+ (* (+ (* (second iv) 30) (third iv)) 86400000000) (fourth iv)))
+
+(defun %window-parse-interval-offset (raw start-p)
+  "Validate RAW as a non-negative PG interval offset (:pos-inf or (:interval m d u))."
+  (let ((iv (%window-parse-interval-parts raw)))
+    (cond
+      ((eq iv :pos-inf) :pos-inf)
+      ((and (consp iv) (eq (first iv) :interval)
+            (>= (%window-interval-cmp-value iv) 0))
+       iv)
+      ((postgres-dialect-p)
+       (error 'sql-runtime-error :code "22013"
+              :message "invalid preceding or following size in window function"))
+      (t (window-range-offset-error start-p)))))
+
+(defun %window-parse-time-us (s)
+  "Parse a SQL time-without-tz string S into (:time us), or NIL."
+  (unless (stringp s) (return-from %window-parse-time-us nil))
+  (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) s))
+         (us (%window-parse-hms-us trimmed nil)))
+    (when us (list :time us))))
+
+(defun %window-split-time-and-tz (s)
+  "Split S into (values time-part tz-part-or-nil)."
+  (let ((n (length s)))
+    (when (= n 0)
+      (return-from %window-split-time-and-tz (values "" nil)))
+    (when (char-equal (char s (1- n)) #\Z)
+      (return-from %window-split-time-and-tz
+        (values (string-trim '(#\Space #\Tab #\Newline #\Return) (subseq s 0 (1- n))) "Z")))
+    (let ((sp (position #\Space s :from-end t)))
+      (when (and sp (> sp 0) (< (1+ sp) n)
+                 (loop for k from (1+ sp) below n
+                       always (alpha-char-p (char s k))))
+        (return-from %window-split-time-and-tz
+          (values (string-trim '(#\Space #\Tab #\Newline #\Return) (subseq s 0 sp))
+                  (subseq s (1+ sp))))))
+    (let ((tp (position-if (lambda (c) (or (char= c #\+) (char= c #\-))) s :start 1)))
+      (when tp
+        (return-from %window-split-time-and-tz
+          (values (string-trim '(#\Space #\Tab #\Newline #\Return) (subseq s 0 tp))
+                  (subseq s tp)))))
+    (values s nil)))
+
+(defun %window-parse-timetz (s)
+  "Parse a SQL timetz string S into (:timetz utc-us neg-tz-sec), or NIL.
+Matches PG timetz comparison: UTC time-of-day (unwrapped) first, tie-breaking
+by zone-west-of-UTC (-tz-sec)."
+  (unless (stringp s) (return-from %window-parse-timetz nil))
+  (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) s)))
+    (multiple-value-bind (tpart tzpart) (%window-split-time-and-tz trimmed)
+      (let ((local-us (%window-parse-hms-us tpart nil))
+            (tz-sec (if tzpart (%window-parse-tz-offset-sec tzpart) 0)))
+        (when (and local-us tz-sec)
+          (list :timetz (- local-us (* tz-sec 1000000)) (- tz-sec)))))))
+
+(defun %window-parse-ymd (s)
+  "Parse YYYY-MM-DD prefix string S into civil day integer, or NIL."
+  (let ((p1 (position #\- s)))
+    (when (and p1 (> p1 0))
+      (let ((p2 (position #\- s :start (1+ p1))))
+        (when (and p2 (> p2 (1+ p1)) (< (1+ p2) (length s)))
+          (let ((ys (subseq s 0 p1))
+                (ms (subseq s (1+ p1) p2))
+                (ds (subseq s (1+ p2))))
+            (when (and (every #'digit-char-p ys)
+                       (every #'digit-char-p ms)
+                       (every #'digit-char-p ds))
+              (let ((y (parse-integer ys))
+                    (m (parse-integer ms))
+                    (d (parse-integer ds)))
+                (when (and (>= m 1) (<= m 12)
+                           (>= d 1) (<= d (dt-days-in-month y m)))
+                  (dt-days-from-civil y m d))))))))))
+
+(defun %window-parse-timestamp-parts (s tz-aware-p)
+  "Parse SQL date/timestamp/timestamptz string S into :pos-inf, :neg-inf,
+(:ts day us), or NIL.  When TZ-AWARE-P is true, normalizes to UTC."
+  (unless (stringp s) (return-from %window-parse-timestamp-parts nil))
+  (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) s))
+         (low (string-downcase trimmed)))
+    (cond
+      ((= (length trimmed) 0) nil)
+      ((or (string= low "infinity") (string= low "+infinity")) :pos-inf)
+      ((string= low "-infinity") :neg-inf)
+      (t
+       (let ((sep (position-if (lambda (c) (or (char= c #\Space) (char= c #\T) (char= c #\t)))
+                               trimmed)))
+         (let* ((dpart (if sep (subseq trimmed 0 sep) trimmed))
+                (day (%window-parse-ymd dpart)))
+           (unless day (return-from %window-parse-timestamp-parts nil))
+           (if (null sep)
+               (list :ts day 0)
+               (let ((rest (string-trim '(#\Space #\Tab) (subseq trimmed (1+ sep)))))
+                 (multiple-value-bind (tpart tzpart)
+                     (if tz-aware-p
+                         (%window-split-time-and-tz rest)
+                         (values rest nil))
+                   (let ((us (%window-parse-hms-us tpart nil)))
+                     (unless us (return-from %window-parse-timestamp-parts nil))
+                     (when (and tz-aware-p tzpart)
+                       (let ((tz-sec (%window-parse-tz-offset-sec tzpart)))
+                         (unless tz-sec (return-from %window-parse-timestamp-parts nil))
+                         (decf us (* tz-sec 1000000))))
+                     (multiple-value-bind (dd rem-us) (floor us 86400000000)
+                       (list :ts (+ day dd) rem-us))))))))))))
+
+(defun %window-parse-temporal-key (v tkind)
+  "Parse window ORDER BY key value V according to temporal kind TKIND."
+  (when (sql-null-p v) (return-from %window-parse-temporal-key nil))
+  (case tkind
+    (:time (%window-parse-time-us v))
+    (:timetz (%window-parse-timetz v))
+    (:interval (%window-parse-interval-parts v))
+    (:date (%window-parse-timestamp-parts v nil))
+    (:timestamp (%window-parse-timestamp-parts v nil))
+    (:timestamptz (%window-parse-timestamp-parts v t))
+    (t nil)))
+
+(defun %window-temporal-cmp (a b)
+  "Compare two parsed temporal values A and B, returning -1, 0, or 1."
+  (cond
+    ((eq a :neg-inf) (if (eq b :neg-inf) 0 -1))
+    ((eq a :pos-inf) (if (eq b :pos-inf) 0 1))
+    ((eq b :neg-inf) 1)
+    ((eq b :pos-inf) -1)
+    ((eq (first a) :time)
+     (let ((ua (second a)) (ub (second b)))
+       (cond ((< ua ub) -1) ((> ua ub) 1) (t 0))))
+    ((eq (first a) :timetz)
+     (let ((ua (second a)) (ub (second b)))
+       (cond ((< ua ub) -1)
+             ((> ua ub) 1)
+             (t (let ((za (third a)) (zb (third b)))
+                  (cond ((< za zb) -1) ((> za zb) 1) (t 0)))))))
+    ((eq (first a) :interval)
+     (let ((va (%window-interval-cmp-value a))
+           (vb (%window-interval-cmp-value b)))
+       (cond ((< va vb) -1) ((> va vb) 1) (t 0))))
+    ((eq (first a) :ts)
+     (let ((da (second a)) (db (second b)))
+       (cond ((< da db) -1)
+             ((> da db) 1)
+             (t (let ((ua (third a)) (ub (third b)))
+                  (cond ((< ua ub) -1) ((> ua ub) 1) (t 0)))))))
+    (t 0)))
+
+(defun %window-temporal-add (cur off neg-p tkind)
+  "Add (or subtract when NEG-P) finite interval OFF to finite temporal CUR."
+  (let ((dm (if neg-p (- (second off)) (second off)))
+        (dd (if neg-p (- (third off)) (third off)))
+        (du (if neg-p (- (fourth off)) (fourth off))))
+    (case tkind
+      (:time (list :time (+ (second cur) du)))
+      (:timetz (list :timetz (+ (second cur) du) (third cur)))
+      (:interval (list :interval (+ (second cur) dm)
+                       (+ (third cur) dd) (+ (fourth cur) du)))
+      ((:date :timestamp :timestamptz)
+       (multiple-value-bind (y mo da) (dt-civil-from-days (second cur))
+         (let* ((mtot (+ (* y 12) (1- mo) dm))
+                (ny (floor mtot 12))
+                (nmo (1+ (mod mtot 12)))
+                (nda (min da (dt-days-in-month ny nmo)))
+                (base-day (+ (dt-days-from-civil ny nmo nda) dd))
+                (tot-us (+ (third cur) du)))
+           (multiple-value-bind (extra-d rem-us) (floor tot-us 86400000000)
+             (list :ts (+ base-day extra-d) rem-us)))))
+      (t cur))))
+
+(defun %window-temporal-target (cur off bkind start-p desc-p tkind)
+  "Compute the RANGE bound target for parsed temporal CUR and non-negative
+interval OFF (:pos-inf or (:interval m d u)), matching PG 17.12 infinity rules."
+  (let ((moving-up (if (eq bkind :preceding) desc-p (not desc-p))))
+    (cond
+      ((eq cur :neg-inf)
+       (if (and moving-up (eq off :pos-inf))
+           (if start-p
+               (if desc-p :pos-inf :neg-inf)
+               (if desc-p :neg-inf :pos-inf))
+           :neg-inf))
+      ((eq cur :pos-inf)
+       (if (and (not moving-up) (eq off :pos-inf))
+           (if start-p
+               (if desc-p :pos-inf :neg-inf)
+               (if desc-p :neg-inf :pos-inf))
+           :pos-inf))
+      ((eq off :pos-inf)
+       (if moving-up :pos-inf :neg-inf))
+      (t (%window-temporal-add cur off (not moving-up) tkind)))))
+
+(defun %window-interval-agg-finalize (nm cnt inf-state sum-m sum-d sum-u)
+  "Emit final canonical interval string for window SUM/AVG over interval."
+  (cond
+    ((= cnt 0) +sql-null+)
+    ((eq inf-state :pos-inf) "infinity")
+    ((eq inf-state :neg-inf) "-infinity")
+    ((eq inf-state :error)
+     (error 'sql-runtime-error :code "22008"
+            :message "interval out of range"))
+    ((string= nm "avg")
+     (multiple-value-bind (avg-m rem-m) (truncate sum-m cnt)
+       (let ((tot-d (+ sum-d (* rem-m 30))))
+         (multiple-value-bind (avg-d rem-d) (truncate tot-d cnt)
+           (let* ((tot-u (+ sum-u (* rem-d 86400000000)))
+                  (avg-u (round tot-u cnt)))
+             (%pg-format-interval-canon avg-m avg-d avg-u))))))
+    (t (%pg-format-interval-canon sum-m sum-d sum-u))))
+
+(defun %window-interval-agg-step (v cnt inf-state sum-m sum-d sum-u)
+  "Fold one non-null interval value V into (values cnt inf-state sum-m sum-d sum-u)."
+  (let ((iv (%window-parse-interval-parts v)))
+    (cond
+      ((eq iv :pos-inf)
+       (values (1+ cnt)
+               (cond ((eq inf-state :neg-inf) :error)
+                     ((eq inf-state :error) :error)
+                     (t :pos-inf))
+               sum-m sum-d sum-u))
+      ((eq iv :neg-inf)
+       (values (1+ cnt)
+               (cond ((eq inf-state :pos-inf) :error)
+                     ((eq inf-state :error) :error)
+                     (t :neg-inf))
+               sum-m sum-d sum-u))
+      ((and (consp iv) (eq (first iv) :interval))
+       (values (1+ cnt) inf-state
+               (+ sum-m (second iv))
+               (+ sum-d (third iv))
+               (+ sum-u (fourth iv))))
+      (t (values cnt inf-state sum-m sum-d sum-u)))))
+
 (defun window-integer-arg (v start-p)
   "V as a non-negative integer window offset, or a loud error."
   (cond ((integerp v) (if (>= v 0) v (window-frame-offset-error start-p)))
@@ -446,16 +851,19 @@ Preserves sign on overflow and maps underflow / zero mantissa to 0.0d0."
           ((and (numberp num) (>= num 0)) num)
           (t (window-range-offset-error start-p)))))
 
-(defun window-bound-offset (bound fkind start-p db params)
+(defun window-bound-offset (bound fkind start-p db params &optional temp-kind)
   "The non-negative offset of an `N PRECEDING' / `N FOLLOWING' bound.
-RANGE accepts any non-negative finite number (or numeric string); ROWS and
-GROUPS require a non-negative integer."
+RANGE accepts any non-negative finite number (or numeric string), or a
+non-negative interval when TEMP-KIND is set; ROWS and GROUPS require a
+non-negative integer."
   (let ((raw (eval-expr (window-bound-expr bound)
                         (make-ectx :frame (make-rowframe :groups nil)
                                    :db db :params params))))
-    (if (eq fkind :range)
-        (window-range-arg raw start-p)
-        (window-integer-arg raw start-p))))
+    (cond ((and (eq fkind :range) temp-kind)
+           (%window-parse-interval-offset raw start-p))
+          ((eq fkind :range)
+           (window-range-arg raw start-p))
+          (t (window-integer-arg raw start-p)))))
 
 (defun window-order-keys (ec order-items)
   "The window ORDER BY key values of one input row."
@@ -482,9 +890,10 @@ when V is a finite number or canonical PG special float string, else NIL."
            (t nil)))
         (t nil)))
 
-(defun %window-cmp-val (a b dir eff-nulls special-float-p)
+(defun %window-cmp-val (a b dir eff-nulls special-float-p &optional temp-kind)
   "Compare two window ORDER BY key values with fast integer/double paths,
-dialect-aware NULL placement EFF-NULLS, and optional PG special-float ordering."
+dialect-aware NULL placement EFF-NULLS, optional PG special-float ordering,
+and optional temporal ordering TEMP-KIND."
   (cond
     ((and (integerp a) (integerp b))
      (cond ((< a b) (if (eq dir :desc) 1 -1))
@@ -500,6 +909,13 @@ dialect-aware NULL placement EFF-NULLS, and optional PG special-float ordering."
        (cond ((and an bn) 0)
              (an (if (eq eff-nulls :first) -1 1))
              (t (if (eq eff-nulls :first) 1 -1)))))
+    (temp-kind
+     (let ((pa (%window-parse-temporal-key a temp-kind))
+           (pb (%window-parse-temporal-key b temp-kind)))
+       (if (and pa pb)
+           (let ((c (%window-temporal-cmp pa pb)))
+             (if (eq dir :desc) (- c) c))
+           (order-compare-values a b dir eff-nulls))))
     ((and special-float-p
           (or (and (stringp a) (pg-special-float-kind a))
               (and (stringp b) (pg-special-float-kind b))))
@@ -516,12 +932,18 @@ dialect-aware NULL placement EFF-NULLS, and optional PG special-float ordering."
            (order-compare-values a b dir eff-nulls))))
     (t (order-compare-values a b dir eff-nulls))))
 
-(defun %window-same-val-p (a b)
+(defun %window-same-val-p (a b &optional temp-kind)
   "Fast peer equality of two single ORDER BY key values (NULL equals NULL, 1=1.0)."
   (cond ((and (integerp a) (integerp b)) (= a b))
         ((and (floatp a) (floatp b) (= a a) (= b b)) (= a b))
         ((and (sql-null-p a) (sql-null-p b)) t)
         ((or (sql-null-p a) (sql-null-p b)) nil)
+        (temp-kind
+         (let ((pa (%window-parse-temporal-key a temp-kind))
+               (pb (%window-parse-temporal-key b temp-kind)))
+           (if (and pa pb)
+               (= 0 (%window-temporal-cmp pa pb))
+               (= 0 (sql-value-compare a b)))))
         (t (= 0 (sql-value-compare a b)))))
 
 (defun window-same-key-p (ka kb)
@@ -585,9 +1007,11 @@ NULL, 1 equals 1.0)."
             (dolist (k (nreverse keys) (nreverse out))
               (push (nreverse (gethash k tbl)) out)))))))
 
-(defun %window-sort-partition-vec (grp okeys okey0 okey1 order-items dirs eff-nulls sf-flags)
+(defun %window-sort-partition-vec (grp okeys okey0 okey1 order-items dirs eff-nulls sf-flags
+                                   &optional tk0)
   "Stable sort of row indices GRP into a vector using specialized 1-key / 2-key
-or general comparators with dialect-aware NULLS ordering."
+or general comparators with dialect-aware NULLS ordering and optional temporal
+ordering TK0 for the primary ORDER BY key."
   (when (null order-items)
     (return-from %window-sort-partition-vec (coerce grp 'vector)))
   (let* ((n (length grp))
@@ -605,7 +1029,7 @@ or general comparators with dialect-aware NULLS ordering."
              (n0 (aref eff-nulls 0))
              (sf0 (aref sf-flags 0)))
          (stable-sort v (lambda (a b)
-                          (< (%window-cmp-val (aref okey0 a) (aref okey0 b) d0 n0 sf0) 0)))))
+                          (< (%window-cmp-val (aref okey0 a) (aref okey0 b) d0 n0 sf0 tk0) 0)))))
       ((= nk 2)
        (let ((d0 (aref dirs 0))
              (n0 (aref eff-nulls 0))
@@ -614,7 +1038,7 @@ or general comparators with dialect-aware NULLS ordering."
              (n1 (aref eff-nulls 1))
              (sf1 (aref sf-flags 1)))
          (stable-sort v (lambda (a b)
-                          (let ((c0 (%window-cmp-val (aref okey0 a) (aref okey0 b) d0 n0 sf0)))
+                          (let ((c0 (%window-cmp-val (aref okey0 a) (aref okey0 b) d0 n0 sf0 tk0)))
                             (if (/= c0 0)
                                 (< c0 0)
                                 (< (%window-cmp-val (aref okey1 a) (aref okey1 b) d1 n1 sf1) 0)))))))
@@ -652,7 +1076,7 @@ the input order rather than an unspecified one."
                                   0)))
                 'vector))))
 
-(defun %window-peer-info-fast (perm okeys okey0 okey1)
+(defun %window-peer-info-fast (perm okeys okey0 okey1 &optional tk0)
   "Peer-group data for the sorted partition PERM.  Returns three vectors
 indexed by position: the first and last position of the current row's peer
 group, and the 1-based dense-rank of that group."
@@ -675,7 +1099,7 @@ group, and the 1-based dense-rank of that group."
          (let ((q0 p)
                (k0 (aref okey0 (aref perm p))))
            (do () ((or (>= (1+ p) n)
-                       (not (%window-same-val-p k0 (aref okey0 (aref perm (1+ p)))))))
+                       (not (%window-same-val-p k0 (aref okey0 (aref perm (1+ p))) tk0))))
              (incf p))
            (incf group)
            (do ((k q0 (1+ k))) ((> k p))
@@ -690,7 +1114,7 @@ group, and the 1-based dense-rank of that group."
                (k1 (aref okey1 (aref perm p))))
            (do () ((or (>= (1+ p) n)
                        (let ((ri (aref perm (1+ p))))
-                         (not (and (%window-same-val-p k0 (aref okey0 ri))
+                         (not (and (%window-same-val-p k0 (aref okey0 ri) tk0)
                                    (%window-same-val-p k1 (aref okey1 ri)))))))
              (incf p))
            (incf group)
@@ -820,47 +1244,79 @@ with float offsets never drop the current row."
                    (t 0))))
           (t (sql-value-compare nv tgt)))))
 
-(defun window-range-numeric-slice (perm okeys &optional okey0 sf0)
+(defun window-range-numeric-slice (perm okeys &optional okey0 sf0 temp-kind tkey0)
   "Return (values NUM-LO NUM-HI) of the contiguous slice of finite numeric (and
-+-Infinity when SF0 or non-finite float) ORDER BY keys in PERM, or (values 0 -1) when none match."
++-Infinity when SF0 or non-finite float) or valid temporal (when TEMP-KIND is
+non-nil) ORDER BY keys in PERM, or (values 0 -1) when none match."
   (let ((n (length perm))
         (lo nil)
         (hi -1))
-    (dotimes (q n)
-      (let* ((ri (aref perm q))
-             (k (if okey0 (aref okey0 ri) (first (aref okeys ri))))
-             (nk (%window-range-val k sf0)))
-        (when (or (integerp nk)
-                  (and (floatp nk) (finite-double-p nk))
-                  (eq nk :neg-inf)
-                  (eq nk :pos-inf))
-          (unless lo (setq lo q))
-          (setq hi q))))
+    (if temp-kind
+        (dotimes (q n)
+          (let* ((ri (aref perm q))
+                 (tk (if tkey0
+                         (aref tkey0 ri)
+                         (%window-parse-temporal-key
+                          (if okey0 (aref okey0 ri) (first (aref okeys ri)))
+                          temp-kind))))
+            (when tk
+              (unless lo (setq lo q))
+              (setq hi q))))
+        (dotimes (q n)
+          (let* ((ri (aref perm q))
+                 (k (if okey0 (aref okey0 ri) (first (aref okeys ri))))
+                 (nk (%window-range-val k sf0)))
+            (when (or (integerp nk)
+                      (and (floatp nk) (finite-double-p nk))
+                      (eq nk :neg-inf)
+                      (eq nk :pos-inf))
+              (unless lo (setq lo q))
+              (setq hi q)))))
     (if lo (values lo hi) (values 0 -1))))
 
-(defun window-range-first-ge (perm okeys num-lo num-hi desc-p tgt &optional okey0 sf0)
+(defun window-range-first-ge (perm okeys num-lo num-hi desc-p tgt
+                              &optional okey0 sf0 temp-kind tkey0)
   "First position in [NUM-LO, NUM-HI] matching >= TGT (ASC) or <= TGT (DESC).
-Returns (1+ NUM-HI) when no numeric row matches."
+Returns (1+ NUM-HI) when no row matches."
   (let ((lo num-lo)
         (hi (1+ num-hi)))
     (do () ((>= lo hi) lo)
       (let* ((mid (floor (+ lo hi) 2))
              (ri (aref perm mid))
-             (v (if okey0 (aref okey0 ri) (first (aref okeys ri))))
-             (cmp (window-range-cmp-num v tgt sf0))
+             (cmp (if temp-kind
+                      (%window-temporal-cmp
+                       (if tkey0
+                           (aref tkey0 ri)
+                           (%window-parse-temporal-key
+                            (if okey0 (aref okey0 ri) (first (aref okeys ri)))
+                            temp-kind))
+                       tgt)
+                      (window-range-cmp-num
+                       (if okey0 (aref okey0 ri) (first (aref okeys ri)))
+                       tgt sf0)))
              (ok (if desc-p (<= cmp 0) (>= cmp 0))))
         (if ok (setq hi mid) (setq lo (1+ mid)))))))
 
-(defun window-range-last-le (perm okeys num-lo num-hi desc-p tgt &optional okey0 sf0)
+(defun window-range-last-le (perm okeys num-lo num-hi desc-p tgt
+                             &optional okey0 sf0 temp-kind tkey0)
   "Last position in [NUM-LO, NUM-HI] matching <= TGT (ASC) or >= TGT (DESC).
-Returns (1- NUM-LO) when no numeric row matches."
+Returns (1- NUM-LO) when no row matches."
   (let ((lo num-lo)
         (hi (1+ num-hi)))
     (do () ((>= lo hi) (1- lo))
       (let* ((mid (floor (+ lo hi) 2))
              (ri (aref perm mid))
-             (v (if okey0 (aref okey0 ri) (first (aref okeys ri))))
-             (cmp (window-range-cmp-num v tgt sf0))
+             (cmp (if temp-kind
+                      (%window-temporal-cmp
+                       (if tkey0
+                           (aref tkey0 ri)
+                           (%window-parse-temporal-key
+                            (if okey0 (aref okey0 ri) (first (aref okeys ri)))
+                            temp-kind))
+                       tgt)
+                      (window-range-cmp-num
+                       (if okey0 (aref okey0 ri) (first (aref okeys ri)))
+                       tgt sf0)))
              (ok (if desc-p (>= cmp 0) (<= cmp 0))))
         (if ok (setq lo (1+ mid)) (setq hi mid))))))
 
@@ -888,34 +1344,57 @@ returning opposite extreme bounds depending on START-P and DESC-P."
 
 (defun window-range-offset-bounds (p n perm pstart pend okeys desc-p
                                    num-lo num-hi skind ekind soff eoff
-                                   &optional okey0 sf0)
-  "Inclusive frame bounds (values START END) for a RANGE frame with numeric
-offsets over a single ORDER BY expression.  For non-numeric / NaN current keys
-(NULL, TEXT, BLOB, NaN), offset bounds match only the row's own peer group."
+                                   &optional okey0 sf0 temp-kind tkey0)
+  "Inclusive frame bounds (values START END) for a RANGE frame with numeric or
+temporal offsets over a single ORDER BY expression.  For NULL / non-numeric /
+NaN current keys, offset bounds match only the row's own peer group."
   (let* ((ri (aref perm p))
-         (raw-cur (if okey0 (aref okey0 ri) (first (aref okeys ri))))
-         (cur (%window-range-val raw-cur sf0))
-         s e)
-    (if (not (or (sql-number-p cur) (eq cur :neg-inf) (eq cur :pos-inf)))
-        (setq s (if (eq skind :unbounded-preceding) 0 (aref pstart p))
-              e (if (eq ekind :unbounded-following) (1- n) (aref pend p)))
-        (progn
-          (setq s (cond ((eq skind :unbounded-preceding) 0)
-                        ((eq skind :current-row) (aref pstart p))
-                        (t
-                         (let ((tgt (%window-range-target cur soff skind t desc-p)))
-                           (window-range-first-ge perm okeys num-lo num-hi desc-p tgt okey0 sf0)))))
-          (setq e (cond ((eq ekind :unbounded-following) (1- n))
-                        ((eq ekind :current-row) (aref pend p))
-                        (t
-                         (let ((tgt (%window-range-target cur eoff ekind nil desc-p)))
-                           (window-range-last-le perm okeys num-lo num-hi desc-p tgt okey0 sf0)))))))
+         (s nil)
+         (e nil))
+    (if temp-kind
+        (let ((cur (if tkey0
+                       (aref tkey0 ri)
+                       (%window-parse-temporal-key
+                        (if okey0 (aref okey0 ri) (first (aref okeys ri)))
+                        temp-kind))))
+          (if (null cur)
+              (setq s (if (eq skind :unbounded-preceding) 0 (aref pstart p))
+                    e (if (eq ekind :unbounded-following) (1- n) (aref pend p)))
+              (progn
+                (setq s (cond ((eq skind :unbounded-preceding) 0)
+                              ((eq skind :current-row) (aref pstart p))
+                              (t
+                               (let ((tgt (%window-temporal-target cur soff skind t desc-p temp-kind)))
+                                 (window-range-first-ge perm okeys num-lo num-hi desc-p tgt
+                                                        okey0 sf0 temp-kind tkey0)))))
+                (setq e (cond ((eq ekind :unbounded-following) (1- n))
+                              ((eq ekind :current-row) (aref pend p))
+                              (t
+                               (let ((tgt (%window-temporal-target cur eoff ekind nil desc-p temp-kind)))
+                                 (window-range-last-le perm okeys num-lo num-hi desc-p tgt
+                                                       okey0 sf0 temp-kind tkey0))))))))
+        (let* ((raw-cur (if okey0 (aref okey0 ri) (first (aref okeys ri))))
+               (cur (%window-range-val raw-cur sf0)))
+          (if (not (or (sql-number-p cur) (eq cur :neg-inf) (eq cur :pos-inf)))
+              (setq s (if (eq skind :unbounded-preceding) 0 (aref pstart p))
+                    e (if (eq ekind :unbounded-following) (1- n) (aref pend p)))
+              (progn
+                (setq s (cond ((eq skind :unbounded-preceding) 0)
+                              ((eq skind :current-row) (aref pstart p))
+                              (t
+                               (let ((tgt (%window-range-target cur soff skind t desc-p)))
+                                 (window-range-first-ge perm okeys num-lo num-hi desc-p tgt okey0 sf0)))))
+                (setq e (cond ((eq ekind :unbounded-following) (1- n))
+                              ((eq ekind :current-row) (aref pend p))
+                              (t
+                               (let ((tgt (%window-range-target cur eoff ekind nil desc-p)))
+                                 (window-range-last-le perm okeys num-lo num-hi desc-p tgt okey0 sf0)))))))))
     (values (max 0 s) (min (1- n) e))))
 
 (defun window-frame-bounds (p n perm pstart pend dense gstart gend
                             okeys desc-p num-lo num-hi
                             fkind skind ekind soff eoff has-order
-                            &optional okey0 sf0)
+                            &optional okey0 sf0 temp-kind tkey0)
   "Inclusive frame bounds (values START END) for the row at position P of a
 partition of N rows.  START > END denotes the empty frame."
   (let (s e)
@@ -960,7 +1439,7 @@ partition of N rows.  START > END denotes the empty frame."
        (return-from window-frame-bounds
          (window-range-offset-bounds p n perm pstart pend okeys desc-p
                                      num-lo num-hi skind ekind soff eoff
-                                     okey0 sf0)))
+                                     okey0 sf0 temp-kind tkey0)))
       (t                                    ; :range (no numeric offsets)
        (setq s (if (eq skind :current-row) (aref pstart p) 0)
              e (if (eq ekind :unbounded-following) (1- n) (aref pend p)))))
@@ -1165,13 +1644,14 @@ is a number or both are PG special float strings."
                        "radians" "degrees" "pi" "random")
                   :test #'string=)
           t)
-         ((member fn '("sum" "avg" "abs" "round" "trunc" "nullif"
+         ((member fn '("sum" "avg" "abs" "round" "trunc" "floor" "ceil" "ceiling"
+                       "sign" "nullif"
                        "min" "max" "first_value" "last_value" "nth_value"
                        "lag" "lead" "var_pop" "var_samp" "variance"
                        "stddev_pop" "stddev_samp" "stddev")
                   :test #'string=)
           (and args (%window-expr-float-p (first args) db groups)))
-         ((member fn '("coalesce" "ifnull") :test #'string=)
+         ((member fn '("coalesce" "ifnull" "greatest" "least") :test #'string=)
           (some (lambda (a) (%window-expr-float-p a db groups)) args))
          (t nil))))
     ((case-expr-p e)
@@ -1183,7 +1663,8 @@ is a number or both are PG special float strings."
 
 (defun %window-parse-decimal-string (s)
   "Strictly parse decimal number string S into (VALUES mantissa scale) with scale >= 0,
-or (VALUES NIL NIL) if invalid or exponent magnitude exceeds 200."
+or (VALUES NIL NIL) if invalid or resulting scale magnitude exceeds 1000 (PG numeric
+display scale limit)."
   (let ((n (length s))
         (i 0)
         (neg nil)
@@ -1221,7 +1702,7 @@ or (VALUES NIL NIL) if invalid or exponent magnitude exceeds 200."
                    (return-from %window-parse-decimal-string (values nil nil)))
                  (setq exp-val (+ (* exp-val 10) (- (char-code ech) 48)))
                  (incf edig)
-                 (when (> exp-val 200)
+                 (when (> exp-val 2000)
                    (return-from %window-parse-decimal-string (values nil nil)))
                  (incf i)))
              (when (= edig 0)
@@ -1234,10 +1715,10 @@ or (VALUES NIL NIL) if invalid or exponent magnitude exceeds 200."
     (let ((scale (- frac-len exp-val))
           (signed (if neg (- mant) mant)))
       (if (< scale 0)
-          (if (> (- scale) 200)
+          (if (> (- scale) 1000)
               (values nil nil)
               (values (* signed (expt 10 (- scale))) 0))
-          (if (> scale 200)
+          (if (> scale 1000)
               (values nil nil)
               (values signed scale))))))
 
@@ -1268,10 +1749,10 @@ Returns (VALUES result t) when handled, or (VALUES NIL NIL) to fall back."
                (multiple-value-bind (m s) (pg-number-decimal-parts nv)
                  (unless m (return-from %window-pg-exact-numeric-stats (values nil nil)))
                  (when (< s 0)
-                   (when (> (- s) 200)
+                   (when (> (- s) 1000)
                      (return-from %window-pg-exact-numeric-stats (values nil nil)))
                    (setq m (* m (expt 10 (- s))) s 0))
-                 (when (> s 200)
+                 (when (> s 1000)
                    (return-from %window-pg-exact-numeric-stats (values nil nil)))
                  (when (> s max-s) (setq max-s s))
                  (push (cons m s) parts))))
@@ -1340,13 +1821,23 @@ Returns (VALUES result t) when handled, or (VALUES NIL NIL) to fall back."
                     (setq q (floor (1+ (isqrt (* 4 m))) 2))))
                 (values (pg-decimal-format-parts q rscale rscale) t)))))))))
 
-(defun %window-whole-part-agg (node nm star grp argvecs filtvec &optional pg-num-stats-p)
+(defun %window-whole-part-agg (node nm star grp argvecs filtvec
+                                &optional pg-num-stats-p interval-agg-p)
   "Fast O(P) whole-partition evaluation for COUNT/SUM/AVG/TOTAL/MIN/MAX when
 no rows are excluded, iterating row-index list GRP directly without PERM vector
 allocation or per-row aggregate-kind dispatch."
   (let ((a0 (first argvecs))
         (pg-p (postgres-dialect-p)))
     (cond
+      ((and interval-agg-p (member nm '("sum" "avg") :test #'string=))
+       (let ((cnt 0) (inf-state nil) (sum-m 0) (sum-d 0) (sum-u 0))
+         (dolist (ri grp)
+           (when (or (null filtvec) (/= 0 (aref filtvec ri)))
+             (let ((v (aref a0 ri)))
+               (unless (sql-null-p v)
+                 (multiple-value-setq (cnt inf-state sum-m sum-d sum-u)
+                   (%window-interval-agg-step v cnt inf-state sum-m sum-d sum-u))))))
+         (%window-interval-agg-finalize nm cnt inf-state sum-m sum-d sum-u)))
       ((string= nm "count")
        (let ((cnt 0))
          (if filtvec
@@ -1459,7 +1950,7 @@ allocation or per-row aggregate-kind dispatch."
           pg-num-stats-p))))))
 
 (defun window-aggregate-over-frame (node perm s e p ps pe fexcl argvecs filtvec
-                                    &optional pg-num-stats-p)
+                                    &optional pg-num-stats-p interval-agg-p)
   "Evaluate aggregate NODE over the frame positions S..E of the sorted
 partition PERM (applying exclusion mode FEXCL around row P, peer group PS..PE)."
   (let* ((nm (string-downcase (func-expr-name node)))
@@ -1468,6 +1959,18 @@ partition PERM (applying exclusion mode FEXCL around row P, peer group PS..PE)."
          (a1 (second argvecs))
          (pg-p (postgres-dialect-p)))
     (cond
+      ((and interval-agg-p (member nm '("sum" "avg") :test #'string=))
+       (let ((cnt 0) (inf-state nil) (sum-m 0) (sum-d 0) (sum-u 0))
+         (do ((q s (1+ q)))
+             ((> q e))
+           (let ((ri (aref perm q)))
+             (unless (or (and filtvec (= 0 (aref filtvec ri)))
+                         (window-row-excluded-p q p ps pe fexcl))
+               (let ((v (aref a0 ri)))
+                 (unless (sql-null-p v)
+                   (multiple-value-setq (cnt inf-state sum-m sum-d sum-u)
+                     (%window-interval-agg-step v cnt inf-state sum-m sum-d sum-u)))))))
+         (%window-interval-agg-finalize nm cnt inf-state sum-m sum-d sum-u)))
       ((member nm '("bool_and" "every" "bool_or") :test #'string=)
        (let ((is-or (string= nm "bool_or"))
              (saw-non-null nil)
@@ -1640,7 +2143,8 @@ in SQLite mode, offsets must be non-negative integers."
 (defun window-value-at (node kind p n perm pstart pend dense gstart gend
                         okeys desc-p num-lo num-hi ekind
                         fkind skind soff eoff has-order fexcl argvecs filtvec
-                        offvec ecv &optional okey0 sf0 pg-num-stats-p)
+                        offvec ecv &optional okey0 sf0 pg-num-stats-p
+                        temp-kind tkey0 interval-agg-p)
   "The value of window call NODE for the row at position P of its partition."
   (cond
     ((eq kind :row-number) (1+ p))
@@ -1690,7 +2194,7 @@ in SQLite mode, offsets must be non-negative integers."
            (window-frame-bounds p n perm pstart pend dense gstart gend
                                 okeys desc-p num-lo num-hi
                                 fkind skind ekind soff eoff has-order
-                                okey0 sf0)
+                                okey0 sf0 temp-kind tkey0)
          (let ((pos (window-frame-pos-at s e p (aref pstart p) (aref pend p)
                                          fexcl kind nth-k)))
            (if pos
@@ -1712,10 +2216,11 @@ in SQLite mode, offsets must be non-negative integers."
          (window-frame-bounds p n perm pstart pend dense gstart gend
                               okeys desc-p num-lo num-hi
                               fkind skind ekind soff eoff has-order
-                              okey0 sf0)
+                              okey0 sf0 temp-kind tkey0)
        (window-aggregate-over-frame node perm s e p
                                     (aref pstart p) (aref pend p) fexcl
-                                    argvecs filtvec pg-num-stats-p)))))
+                                    argvecs filtvec pg-num-stats-p
+                                    interval-agg-p)))))
 
 (defun window-running-agg-partition (node nm star perm pstart pend peer-mode
                                      argvecs filtvec out)
@@ -1884,20 +2389,20 @@ vector, fast-pathing single-group COLREF-NODE lookups."
           (incf j))))
     flags))
 
-(defun %window-peer-equal-at (perm p q okeys okey0 okey1)
+(defun %window-peer-equal-at (perm p q okeys okey0 okey1 &optional tk0)
   "True when partition positions P and Q of PERM belong to the same peer group."
   (let ((rp (aref perm p))
         (rq (aref perm q)))
     (cond
       ((and okey0 (null okey1))
-       (%window-same-val-p (aref okey0 rp) (aref okey0 rq)))
+       (%window-same-val-p (aref okey0 rp) (aref okey0 rq) tk0))
       ((and okey0 okey1)
-       (and (%window-same-val-p (aref okey0 rp) (aref okey0 rq))
+       (and (%window-same-val-p (aref okey0 rp) (aref okey0 rq) tk0)
             (%window-same-val-p (aref okey1 rp) (aref okey1 rq))))
       (t
        (window-same-key-p (aref okeys rp) (aref okeys rq))))))
 
-(defun %window-emit-rank-direct (kind perm n okeys okey0 okey1 out)
+(defun %window-emit-rank-direct (kind perm n okeys okey0 okey1 out &optional tk0)
   "Compute :RANK, :DENSE-RANK, :PERCENT-RANK, or :CUME-DIST directly into OUT
 without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE-AT."
   (when (and (null okeys) (null okey0))
@@ -1912,14 +2417,14 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
      (let ((rank 1))
        (setf (aref out (aref perm 0)) 1)
        (do ((p 1 (1+ p))) ((>= p n))
-         (unless (%window-peer-equal-at perm (1- p) p okeys okey0 okey1)
+         (unless (%window-peer-equal-at perm (1- p) p okeys okey0 okey1 tk0)
            (setq rank (1+ p)))
          (setf (aref out (aref perm p)) rank))))
     ((eq kind :dense-rank)
      (let ((drank 1))
        (setf (aref out (aref perm 0)) 1)
        (do ((p 1 (1+ p))) ((>= p n))
-         (unless (%window-peer-equal-at perm (1- p) p okeys okey0 okey1)
+         (unless (%window-peer-equal-at perm (1- p) p okeys okey0 okey1 tk0)
            (incf drank))
          (setf (aref out (aref perm p)) drank))))
     ((eq kind :percent-rank)
@@ -1930,7 +2435,7 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
                (pr 0.0d0))
            (setf (aref out (aref perm 0)) 0.0d0)
            (do ((p 1 (1+ p))) ((>= p n))
-             (unless (%window-peer-equal-at perm (1- p) p okeys okey0 okey1)
+             (unless (%window-peer-equal-at perm (1- p) p okeys okey0 okey1 tk0)
                (setq pstart p
                      pr (/ (float pstart 1.0d0) denom)))
              (setf (aref out (aref perm p)) pr)))))
@@ -1940,7 +2445,7 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
        (do () ((>= p n))
          (let ((q0 p))
            (do () ((or (>= (1+ p) n)
-                       (not (%window-peer-equal-at perm p (1+ p) okeys okey0 okey1))))
+                       (not (%window-peer-equal-at perm p (1+ p) okeys okey0 okey1 tk0))))
              (incf p))
            (let ((cd (/ (float (1+ p) 1.0d0) nf)))
              (do ((k q0 (1+ k))) ((> k p))
@@ -1974,6 +2479,12 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
                                    "stddev_pop" "stddev_samp" "stddev")
                         :test #'string=)
                 (not (%window-expr-float-p (first (func-expr-args node)) db groups))))
+         (interval-agg-p
+           (and (postgres-dialect-p)
+                agg-name
+                (member agg-name '("sum" "avg") :test #'string=)
+                (eql (pg-expr-range-static-type (first (func-expr-args node)) db groups)
+                     1186)))
          (order-indep-agg-p
            (and agg-name
                 (member agg-name '("count" "sum" "avg" "total" "min" "max") :test #'string=)))
@@ -1985,12 +2496,14 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
                          (eq ekind :unbounded-following)))))
          (running-rows-agg-p
            (and order-indep-agg-p
+                (not interval-agg-p)
                 no-excl
                 (eq fkind :rows)
                 (eq skind :unbounded-preceding)
                 (eq ekind :current-row)))
          (running-range-agg-p
            (and order-indep-agg-p
+                (not interval-agg-p)
                 no-excl
                 (or (and (null fkind) order-items)
                     (and (eq fkind :range)
@@ -2003,12 +2516,17 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
          (range-off-p (and (eq fkind :range)
                            (or (member skind '(:preceding :following))
                                (member ekind '(:preceding :following)))))
+         (temp-kind (when (and (postgres-dialect-p) order-items)
+                      (multiple-value-bind (oid _nm)
+                          (pg-expr-range-static-type (order-item-expr (first order-items)) db groups)
+                        (declare (ignore _nm))
+                        (%window-temporal-kind oid))))
          (desc-p (and order-items (eq (order-item-dir (first order-items)) :desc)))
          (soff (if (and (> nrows 0) (member skind '(:preceding :following)))
-                   (window-bound-offset sb fkind t db params)
+                   (window-bound-offset sb fkind t db params (and range-off-p temp-kind))
                    0))
          (eoff (if (and (> nrows 0) (member ekind '(:preceding :following)))
-                   (window-bound-offset eb fkind nil db params)
+                   (window-bound-offset eb fkind nil db params (and range-off-p temp-kind))
                    0))
          (out (make-array nrows :initial-element +sql-null+))
          (need-sort (not (and whole-part-agg-p (or (null order-items) order-indep-agg-p))))
@@ -2016,6 +2534,11 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
                    (or corder-exprs (mapcar #'order-item-expr order-items))))
          (okey0 (when (and need-sort order-items (<= nk 2) (> nrows 0))
                   (%window-eval-expr-vector (first oexprs) ecv nrows single-group-p)))
+         (tkey0 (when (and temp-kind okey0)
+                  (let ((tv (make-array nrows)))
+                    (do ((i 0 (1+ i))) ((>= i nrows) tv)
+                      (setf (aref tv i)
+                            (%window-parse-temporal-key (aref okey0 i) temp-kind))))))
          (okey1 (when (and need-sort order-items (= nk 2) (> nrows 0))
                   (%window-eval-expr-vector (second oexprs) ecv nrows single-group-p)))
          (okeys (when (and need-sort order-items (> nk 2))
@@ -2068,11 +2591,13 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
     (dolist (grp part-groups)
       (if (not need-sort)
           (let ((val (%window-whole-part-agg node agg-name (func-expr-star node)
-                                             grp argvecs filtvec pg-num-stats-p)))
+                                             grp argvecs filtvec pg-num-stats-p
+                                             interval-agg-p)))
             (dolist (ri grp)
               (setf (aref out ri) val)))
           (let* ((perm (%window-sort-partition-vec grp okeys okey0 okey1
-                                                   order-items dirs eff-nulls sf-flags))
+                                                   order-items dirs eff-nulls sf-flags
+                                                   temp-kind))
                  (n (length perm)))
             (cond
               ((eq kind :row-number)
@@ -2080,16 +2605,17 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
                  (setf (aref out (aref perm p)) (1+ p))))
               (rank-direct-p
                (when (> n 0)
-                 (%window-emit-rank-direct kind perm n okeys okey0 okey1 out)))
+                 (%window-emit-rank-direct kind perm n okeys okey0 okey1 out temp-kind)))
               (whole-part-agg-p
                (let ((val (window-aggregate-over-frame
-                           node perm 0 (1- n) 0 0 (1- n) nil argvecs filtvec pg-num-stats-p)))
+                           node perm 0 (1- n) 0 0 (1- n) nil argvecs filtvec
+                           pg-num-stats-p interval-agg-p)))
                  (do ((p 0 (1+ p))) ((>= p n))
                    (setf (aref out (aref perm p)) val))))
               (t
                (multiple-value-bind (pstart pend dense)
                    (if need-peers
-                       (%window-peer-info-fast perm okeys okey0 okey1)
+                       (%window-peer-info-fast perm okeys okey0 okey1 temp-kind)
                        (values nil nil nil))
                  (if (or running-rows-agg-p running-range-agg-p)
                      (window-running-agg-partition
@@ -2101,7 +2627,7 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
                              (values nil nil))
                        (multiple-value-bind (num-lo num-hi)
                            (if range-off-p
-                               (window-range-numeric-slice perm okeys okey0 sf0)
+                               (window-range-numeric-slice perm okeys okey0 sf0 temp-kind tkey0)
                                (values 0 -1))
                          (do ((p 0 (1+ p))) ((>= p n))
                            (setf (aref out (aref perm p))
@@ -2110,7 +2636,8 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
                                                   ekind fkind skind soff eoff
                                                   (and order-items t) fexcl
                                                   argvecs filtvec offvec ecv
-                                                  okey0 sf0 pg-num-stats-p))))))))))))
+                                                  okey0 sf0 pg-num-stats-p
+                                                  temp-kind tkey0 interval-agg-p))))))))))))
     out))
 
 (defun compute-window-columns (nodes row-ecs db params &optional groups)
@@ -2183,8 +2710,11 @@ a second value mapping each emitted OROW (by EQ) to its row index in WIN-COLS."
                             (incf i)))))
              (recs nil)
              (ri 0))
-        (do ((i 0 (1+ i))) ((>= i ncols))
+        (do ((i 0 (1+ i))
+             (pr proj (cdr pr)))
+            ((>= i ncols))
           (let* ((e (aref exprs i))
+                 (raw-e (caar pr))
                  (wp (and (window-func-node-p e) (assoc e win-cols :test #'eq))))
             (cond
               (wp
@@ -2196,7 +2726,7 @@ a second value mapping each emitted OROW (by EQ) to its row index in WIN-COLS."
               (t
                (setf (aref slot-kind i) :expr
                      (aref slot-data i) e)
-               (when (expr-has-window-p e)
+               (when (or (expr-has-window-p e) (expr-has-window-p raw-e))
                  (setq need-win-ht t))))))
         (let ((win-ht (when need-win-ht (make-hash-table :test 'eq))))
           (dolist (ec ecs (values (nreverse recs) row-idx-ht))

@@ -271,6 +271,7 @@ holds COALESCE(left.c, right.c) as SQLite requires."
 (defparameter *aggregate-names*
   '("count" "sum" "avg" "total" "min" "max" "group_concat"
     "bool_and" "every" "bool_or"
+    "array_agg" "json_agg" "jsonb_agg" "json_object_agg" "jsonb_object_agg"
     "geopoly_group_bbox"
     "string_agg" "json_group_array" "json_group_object"
     "jsonb_group_array" "jsonb_group_object"
@@ -291,6 +292,12 @@ over the window frame, never by the GROUP BY aggregation)."
                 (or (= nargs 1) (= nargs 2)))
                ((member nm '("min" "max") :test #'string=) (= nargs 1))
                ((member nm '("bool_and" "every" "bool_or") :test #'string=) (= nargs 1))
+               ((and (postgres-dialect-p)
+                     (member nm '("array_agg" "json_agg" "jsonb_agg") :test #'string=))
+                (= nargs 1))
+               ((and (postgres-dialect-p)
+                     (member nm '("json_object_agg" "jsonb_object_agg") :test #'string=))
+                (= nargs 2))
                ((and (string= nm "geopoly_group_bbox")
                      (fboundp 'geopoly-agg-group-bbox))
                 (= nargs 1))
@@ -357,6 +364,7 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
   csep           ; compiled 2nd arg (separator) expr or NIL
   coll           ; pre-resolved collation name (for DISTINCT or MIN/MAX)
   arr-elem-type  ; PG array element type for MIN/MAX array ordering, or NIL
+  val-kind       ; PG semantic value kind (:interval, :timetz, or NIL)
   kind)          ; keyword: :count-star :count :sum :avg :total :min :max :bool-and :bool-or :group-concat :other
 
 (defun %expr-equiv-p (a b)
@@ -382,6 +390,19 @@ SQLite forbids them (an aggregate cannot be nested in a FILTER)."
           (= (length (func-expr-args a)) (length (func-expr-args b)))
           (every #'%expr-equiv-p (func-expr-args a) (func-expr-args b))))
     (t nil)))
+
+(defun %make-schema-ectx (groups db &optional params outers)
+  "Build an execution context holding only schema metadata (GROUPS/DB) for AST type checks."
+  (when (or db groups)
+    (make-ectx
+     :frame (when groups
+              (make-rowframe
+               :groups (mapcar (lambda (g)
+                                 (make-colgroup :alias (car g)
+                                                :names (cdr g)
+                                                :values nil))
+                               groups)))
+     :outers outers :db db :params params)))
 
 (defun %compile-agg-specs (agg-nodes groups db)
   "Pre-compile AGG-NODES once per query into a list of AGG-SPEC structs,
@@ -409,7 +430,7 @@ validating FILTER clauses and deduplicating equivalent nodes."
               (when (and distinct (/= (length args) 1))
                 (error 'sql-runtime-error
                        :message "DISTINCT aggregates must have exactly one argument"))
-              (let ((kind (cond
+              (let* ((kind (cond
                             ((func-expr-order-by node) :other)
                             ((and (string= nm "count") star) :count-star)
                             ((string= nm "count") :count)
@@ -427,21 +448,14 @@ validating FILTER clauses and deduplicating equivalent nodes."
                     (csep (when sep (compile-query-expr sep groups db)))
                     (coll (when (and arg (or distinct (string= nm "min") (string= nm "max")))
                             (expr-collation-name arg db groups)))
-                    (arr-el (when (and (postgres-dialect-p) arg
-                                       (or (string= nm "min") (string= nm "max")))
-                              (let ((arr-ty (%pg-array-declared-type
-                                             arg
-                                             (when (or db groups)
-                                               (make-ectx
-                                                :frame (when groups
-                                                         (make-rowframe
-                                                          :groups (mapcar (lambda (g)
-                                                                            (make-colgroup :alias (car g)
-                                                                                           :names (cdr g)
-                                                                                           :values nil))
-                                                                          groups)))
-                                                :db db)))))
-                                (when arr-ty (%pg-array-elem-type arr-ty))))))
+                    (agg-ec (when (and (postgres-dialect-p) arg)
+                              (%make-schema-ectx groups db)))
+                    (arr-el (when (and agg-ec (or (string= nm "min") (string= nm "max")))
+                              (let ((arr-ty (%pg-array-declared-type arg agg-ec)))
+                                (when arr-ty (%pg-array-elem-type arr-ty)))))
+                    (val-kind (when (and (postgres-dialect-p) arg
+                                         (member nm '("sum" "avg" "min" "max") :test #'string=))
+                                (%pg-expr-val-kind arg agg-ec))))
                 (push node canon-list)
                 (push (make-agg-spec :node node
                                      :canon-node nil
@@ -455,6 +469,7 @@ validating FILTER clauses and deduplicating equivalent nodes."
                                      :csep csep
                                      :coll coll
                                      :arr-elem-type arr-el
+                                     :val-kind val-kind
                                      :kind kind)
                       specs))))))))
 
@@ -470,6 +485,9 @@ validating FILTER clauses and deduplicating equivalent nodes."
   (dec-init nil)
   (dec-m 0)
   (dec-s 0)
+  (iv-months 0)
+  (iv-days 0)
+  (iv-us 0)
   (best +sql-null+)
   (saw-non-null nil)
   (acc nil)
@@ -513,61 +531,70 @@ validating FILTER clauses and deduplicating equivalent nodes."
                    (when (nth-value 1 (gethash k seen))
                      (return-from %update-agg-state nil))
                    (setf (gethash k seen) t)))
-               (let ((sf (and pg-p (pg-special-float-kind v))))
-                 (if sf
-                     (progn
-                       (setf (agg-state-special st)
-                             (pg-special-float-add-kind (agg-state-special st) sf))
-                       (setf (agg-state-dec-ok st) nil)
-                       (setf (agg-state-cnt st) (1+ (agg-state-cnt st))))
-                     (let ((n (if (or (integerp v) (floatp v)) v (sql-to-number v)))
-                           (total (agg-state-total st)))
-                       (cond
-                         ((integerp n)
-                          (when (and pg-p (agg-state-dec-ok st) (agg-state-dec-init st))
-                            (multiple-value-bind (nm ns)
-                                (pg-decimal-add-parts (agg-state-dec-m st) (agg-state-dec-s st) n 0)
-                              (setf (agg-state-dec-m st) nm
-                                    (agg-state-dec-s st) ns)))
-                          (cond
-                            ((sql-null-p total)
-                             (setf (agg-state-total st) n))
-                            ((and (not (agg-state-overflow st)) (not (agg-state-approx st)) (integerp total))
-                             (let ((s (+ total n)))
-                               (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
-                                   (setf (agg-state-total st) s)
-                                   (setf (agg-state-overflow st) t
-                                         (agg-state-total st) (float s 1.0d0)))))
-                            (t
-                             (setf (agg-state-total st) (+ (sql-to-float total) (float n 1.0d0))))))
-                         (t
-                          (when (and pg-p (agg-state-dec-ok st))
-                            (unless (agg-state-dec-init st)
-                              (setf (agg-state-dec-init st) t)
+               (if (and pg-p (eq (agg-spec-val-kind sp) :interval))
+                   (multiple-value-bind (m d u) (%pg-parse-interval-parts (sql-to-text v))
+                     (unless m
+                       (error 'sql-runtime-error :code "22007"
+                              :message "interval overflow/infinity not supported in aggregate"))
+                     (incf (agg-state-iv-months st) m)
+                     (incf (agg-state-iv-days st) d)
+                     (incf (agg-state-iv-us st) u)
+                     (setf (agg-state-cnt st) (1+ (agg-state-cnt st))))
+                   (let ((sf (and pg-p (pg-special-float-kind v))))
+                     (if sf
+                         (progn
+                           (setf (agg-state-special st)
+                                 (pg-special-float-add-kind (agg-state-special st) sf))
+                           (setf (agg-state-dec-ok st) nil)
+                           (setf (agg-state-cnt st) (1+ (agg-state-cnt st))))
+                         (let ((n (if (or (integerp v) (floatp v)) v (sql-to-number v)))
+                               (total (agg-state-total st)))
+                           (cond
+                             ((integerp n)
+                              (when (and pg-p (agg-state-dec-ok st) (agg-state-dec-init st))
+                                (multiple-value-bind (nm ns)
+                                    (pg-decimal-add-parts (agg-state-dec-m st) (agg-state-dec-s st) n 0)
+                                  (setf (agg-state-dec-m st) nm
+                                        (agg-state-dec-s st) ns)))
                               (cond
                                 ((sql-null-p total)
-                                 (setf (agg-state-dec-m st) 0
-                                       (agg-state-dec-s st) 0))
-                                ((and (integerp total) (not (agg-state-approx st)))
-                                 (setf (agg-state-dec-m st) total
-                                       (agg-state-dec-s st) 0))
+                                 (setf (agg-state-total st) n))
+                                ((and (not (agg-state-overflow st)) (not (agg-state-approx st)) (integerp total))
+                                 (let ((s (+ total n)))
+                                   (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
+                                       (setf (agg-state-total st) s)
+                                       (setf (agg-state-overflow st) t
+                                             (agg-state-total st) (float s 1.0d0)))))
                                 (t
-                                 (setf (agg-state-dec-ok st) nil))))
-                            (if (and (floatp n) (zerop n))
-                                nil
-                                (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast n)
-                                  (if mn
-                                      (multiple-value-bind (nm ns)
-                                          (pg-decimal-add-parts (agg-state-dec-m st) (agg-state-dec-s st) mn sn)
-                                        (setf (agg-state-dec-m st) nm
-                                              (agg-state-dec-s st) ns))
-                                      (setf (agg-state-dec-ok st) nil)))))
-                          (setf (agg-state-approx st) t)
-                          (setf (agg-state-total st)
-                                (if (sql-null-p total)
-                                    (sql-to-float n)
-                                    (+ (sql-to-float total) (sql-to-float n))))))
-                       (setf (agg-state-cnt st) (1+ (agg-state-cnt st))))))))))
+                                 (setf (agg-state-total st) (+ (sql-to-float total) (float n 1.0d0))))))
+                             (t
+                              (when (and pg-p (agg-state-dec-ok st))
+                                (unless (agg-state-dec-init st)
+                                  (setf (agg-state-dec-init st) t)
+                                  (cond
+                                    ((sql-null-p total)
+                                     (setf (agg-state-dec-m st) 0
+                                           (agg-state-dec-s st) 0))
+                                    ((and (integerp total) (not (agg-state-approx st)))
+                                     (setf (agg-state-dec-m st) total
+                                           (agg-state-dec-s st) 0))
+                                    (t
+                                     (setf (agg-state-dec-ok st) nil))))
+                                (if (and (floatp n) (zerop n))
+                                    nil
+                                    (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast n)
+                                      (if mn
+                                          (multiple-value-bind (nm ns)
+                                              (pg-decimal-add-parts (agg-state-dec-m st) (agg-state-dec-s st) mn sn)
+                                            (setf (agg-state-dec-m st) nm
+                                                  (agg-state-dec-s st) ns))
+                                          (setf (agg-state-dec-ok st) nil)))))
+                              (setf (agg-state-approx st) t)
+                              (setf (agg-state-total st)
+                                    (if (sql-null-p total)
+                                        (sql-to-float n)
+                                        (+ (sql-to-float total) (sql-to-float n))))))
+                           (setf (agg-state-cnt st) (1+ (agg-state-cnt st)))))))))))
         ((:min :max)
          (let ((v (eval-expr (agg-spec-carg sp) ec)))
            (unless (sql-null-p v)
@@ -575,8 +602,12 @@ validating FILTER clauses and deduplicating equivalent nodes."
                (if (sql-null-p best)
                    (setf (agg-state-best st) v)
                    (let* ((aet (and pg-p (agg-spec-arr-elem-type sp)))
-                          (c (or (and aet (%pg-array-compare-values v best aet))
-                                 (sql-value-compare v best (agg-spec-coll sp)))))
+                          (vk (and pg-p (agg-spec-val-kind sp)))
+                          (c (cond
+                               (aet (%pg-array-compare-values v best aet))
+                               ((eq vk :timetz) (%pg-compare-timetz-strings (sql-to-text v) (sql-to-text best)))
+                               ((eq vk :interval) (%pg-compare-interval-strings (sql-to-text v) (sql-to-text best)))
+                               (t (sql-value-compare v best (agg-spec-coll sp))))))
                      (when (if (eq kind :min) (< c 0) (> c 0))
                        (setf (agg-state-best st) v))))))))
         ((:bool-and :bool-or)
@@ -632,20 +663,30 @@ validating FILTER clauses and deduplicating equivalent nodes."
              (t (sql-to-float (agg-state-total st)))))
       (:avg
        (cond ((= cnt 0) +sql-null+)
+             ((and pg-p (eq (agg-spec-val-kind sp) :interval))
+              (%pg-avg-interval-canon (agg-state-iv-months st) (agg-state-iv-days st) (agg-state-iv-us st) cnt))
              ((agg-state-special st) (pg-special-float-string (agg-state-special st)))
              (t (/ (if (and (agg-state-dec-ok st) (agg-state-approx st) (agg-state-dec-init st))
                        (pg-decimal-parts-to-float (agg-state-dec-m st) (agg-state-dec-s st))
                        (sql-to-float (agg-state-total st)))
                    (float cnt 1.0d0)))))
       (:sum
-       (cond ((agg-state-special st) (pg-special-float-string (agg-state-special st)))
+       (cond ((and pg-p (eq (agg-spec-val-kind sp) :interval))
+              (if (= cnt 0)
+                  +sql-null+
+                  (%pg-format-interval-canon (agg-state-iv-months st) (agg-state-iv-days st) (agg-state-iv-us st))))
+             ((agg-state-special st) (pg-special-float-string (agg-state-special st)))
              (t
               (when (and (agg-state-overflow st) (not (agg-state-approx st)))
                 (error 'sql-runtime-error :code "22003" :message "integer overflow"))
               (if (and (agg-state-approx st) (agg-state-dec-ok st) (agg-state-dec-init st) (> cnt 0))
                   (pg-decimal-parts-to-float (agg-state-dec-m st) (agg-state-dec-s st))
                   (agg-state-total st)))))
-      ((:min :max) (agg-state-best st))
+      ((:min :max)
+       (let ((b (agg-state-best st)))
+         (if (and pg-p (eq (agg-spec-val-kind sp) :interval) (not (sql-null-p b)))
+             (%pg-parse-and-format-interval (sql-to-text b))
+             b)))
       ((:bool-and :bool-or)
        (cond ((not (agg-state-saw-non-null st)) +sql-null+)
              (pg-p (if (agg-state-acc st) "t" "f"))
@@ -757,18 +798,26 @@ returning the hash table mapping AST node -> value."
              +sql-null+
              (apply #'concatenate 'string (nreverse parts)))))
       ((or (string= nm "sum") (string= nm "avg") (string= nm "total"))
-       (let ((arg (first (func-expr-args node)))
-             (coll (and distinct (expr-collation-name (first (func-expr-args node)) db groups)))
-             (total +sql-null+)
-             (overflow nil)
-             (approx nil)
-             (special nil)
-             (dec-ok (postgres-dialect-p))
-             (dec-init nil)
-             (dec-m 0)
-             (dec-s 0)
-             (cnt 0)
-             (seen (when distinct (make-hash-table :test 'equal))))
+       (let* ((arg (first (func-expr-args node)))
+              (coll (and distinct (expr-collation-name arg db groups)))
+              (pg-p (postgres-dialect-p))
+              (val-kind (when pg-p
+                          (%pg-expr-val-kind
+                           arg
+                           (%make-schema-ectx groups db params outers))))
+              (iv-months 0)
+              (iv-days 0)
+              (iv-us 0)
+              (total +sql-null+)
+              (overflow nil)
+              (approx nil)
+              (special nil)
+              (dec-ok pg-p)
+              (dec-init nil)
+              (dec-m 0)
+              (dec-s 0)
+              (cnt 0)
+              (seen (when distinct (make-hash-table :test 'equal))))
          (dolist (r rows)
            (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
                                  :db db :params params))
@@ -777,47 +826,56 @@ returning the hash table mapping AST node -> value."
                (let ((k (if distinct (sql-collate-key v coll) nil)))
                  (when (or (not distinct) (not (nth-value 1 (gethash k seen))))
                    (when distinct (setf (gethash k seen) t))
-                   (let ((sf (and (postgres-dialect-p) (pg-special-float-kind v))))
-                     (if sf
-                         (setq special (pg-special-float-add-kind special sf)
-                               dec-ok nil)
-                         (let ((n (if (or (integerp v) (floatp v)) v (sql-to-number v))))
-                           (cond
-                             ((integerp n)
-                              (when (and dec-ok dec-init)
-                                (multiple-value-bind (nm ns)
-                                    (pg-decimal-add-parts dec-m dec-s n 0)
-                                  (setq dec-m nm dec-s ns)))
-                              (cond
-                                ((sql-null-p total)
-                                 (setq total n))
-                                ((and (not overflow) (not approx) (integerp total))
-                                 (let ((s (+ total n)))
-                                   (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
-                                       (setq total s)
-                                       (setq overflow t
-                                             total (float s 1.0d0)))))
-                                (t
-                                 (setq total (+ (sql-to-float total) (float n 1.0d0))))))
-                             (t
-                              (when dec-ok
-                                (unless dec-init
-                                  (setq dec-init t)
-                                  (cond ((sql-null-p total) (setq dec-m 0 dec-s 0))
-                                        ((and (integerp total) (not approx)) (setq dec-m total dec-s 0))
-                                        (t (setq dec-ok nil))))
-                                (unless (and (floatp n) (zerop n))
-                                  (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast n)
-                                    (if mn
-                                        (multiple-value-bind (nm ns)
-                                            (pg-decimal-add-parts dec-m dec-s mn sn)
-                                          (setq dec-m nm dec-s ns))
-                                        (setq dec-ok nil)))))
-                              (setq approx t)
-                              (setq total (if (sql-null-p total)
-                                              (sql-to-float n)
-                                              (+ (sql-to-float total) (sql-to-float n))))))
-                     (incf cnt)))))))))
+                   (if (and pg-p (eq val-kind :interval))
+                       (multiple-value-bind (m d u) (%pg-parse-interval-parts (sql-to-text v))
+                         (unless m
+                           (error 'sql-runtime-error :code "22007"
+                                  :message "interval overflow/infinity not supported in aggregate"))
+                         (incf iv-months m)
+                         (incf iv-days d)
+                         (incf iv-us u)
+                         (incf cnt))
+                       (let ((sf (and pg-p (pg-special-float-kind v))))
+                         (if sf
+                             (setq special (pg-special-float-add-kind special sf)
+                                   dec-ok nil)
+                             (let ((n (if (or (integerp v) (floatp v)) v (sql-to-number v))))
+                               (cond
+                                 ((integerp n)
+                                  (when (and dec-ok dec-init)
+                                    (multiple-value-bind (nm ns)
+                                        (pg-decimal-add-parts dec-m dec-s n 0)
+                                      (setq dec-m nm dec-s ns)))
+                                  (cond
+                                    ((sql-null-p total)
+                                     (setq total n))
+                                    ((and (not overflow) (not approx) (integerp total))
+                                     (let ((s (+ total n)))
+                                       (if (and (>= s +sql-int64-min+) (<= s +sql-int64-max+))
+                                           (setq total s)
+                                           (setq overflow t
+                                                 total (float s 1.0d0)))))
+                                    (t
+                                     (setq total (+ (sql-to-float total) (float n 1.0d0))))))
+                                 (t
+                                  (when dec-ok
+                                    (unless dec-init
+                                      (setq dec-init t)
+                                      (cond ((sql-null-p total) (setq dec-m 0 dec-s 0))
+                                            ((and (integerp total) (not approx)) (setq dec-m total dec-s 0))
+                                            (t (setq dec-ok nil))))
+                                    (unless (and (floatp n) (zerop n))
+                                      (multiple-value-bind (mn sn) (%pg-number-decimal-parts-fast n)
+                                        (if mn
+                                            (multiple-value-bind (nm ns)
+                                                (pg-decimal-add-parts dec-m dec-s mn sn)
+                                              (setq dec-m nm dec-s ns))
+                                            (setq dec-ok nil)))))
+                                  (setq approx t)
+                                  (setq total (if (sql-null-p total)
+                                                  (sql-to-float n)
+                                                  (+ (sql-to-float total) (sql-to-float n))))))))
+                         (incf cnt))))))))
          (cond ((string= nm "total")
                 (cond ((= cnt 0) 0.0d0)
                       (special (pg-special-float-string special))
@@ -825,13 +883,17 @@ returning the hash table mapping AST node -> value."
                       (t (sql-to-float total))))
                ((string= nm "avg")
                 (cond ((= cnt 0) +sql-null+)
+                      ((and pg-p (eq val-kind :interval))
+                       (%pg-avg-interval-canon iv-months iv-days iv-us cnt))
                       (special (pg-special-float-string special))
                       (t (/ (if (and dec-ok approx dec-init)
                                 (pg-decimal-parts-to-float dec-m dec-s)
                                 (sql-to-float total))
                             (float cnt 1.0d0)))))
                (t
-                (cond (special (pg-special-float-string special))
+                (cond ((and pg-p (eq val-kind :interval))
+                       (if (= cnt 0) +sql-null+ (%pg-format-interval-canon iv-months iv-days iv-us)))
+                      (special (pg-special-float-string special))
                       (t
                        (when (and overflow (not approx))
                          (error 'sql-runtime-error :code "22003"
@@ -840,10 +902,15 @@ returning the hash table mapping AST node -> value."
                            (pg-decimal-parts-to-float dec-m dec-s)
                            total)))))))
       ((or (string= nm "min") (string= nm "max"))
-       (let ((arg (first (func-expr-args node)))
-             (coll (expr-collation-name (first (func-expr-args node)) db groups))
-             (best +sql-null+)
-             (ismin (string= nm "min")))
+       (let* ((arg (first (func-expr-args node)))
+              (coll (expr-collation-name arg db groups))
+              (pg-p (postgres-dialect-p))
+              (val-kind (when pg-p
+                          (%pg-expr-val-kind
+                           arg
+                           (%make-schema-ectx groups db params outers))))
+              (best +sql-null+)
+              (ismin (string= nm "min")))
          (dolist (r rows)
            (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
                                  :db db :params params))
@@ -851,9 +918,143 @@ returning the hash table mapping AST node -> value."
              (unless (sql-null-p v)
                (if (sql-null-p best)
                    (setq best v)
-                   (let ((c (sql-value-compare v best coll)))
+                   (let ((c (cond
+                              ((eq val-kind :timetz)
+                               (%pg-compare-timetz-strings (sql-to-text v) (sql-to-text best)))
+                              ((eq val-kind :interval)
+                               (%pg-compare-interval-strings (sql-to-text v) (sql-to-text best)))
+                              (t (sql-value-compare v best coll)))))
                      (when (if ismin (< c 0) (> c 0)) (setq best v)))))))
-         best))
+         (if (and pg-p (eq val-kind :interval) (not (sql-null-p best)))
+             (%pg-parse-and-format-interval (sql-to-text best))
+             best)))
+      ((and (postgres-dialect-p) (string= nm "array_agg"))
+       (when (null rows)
+         (return-from compute-aggregate +sql-null+))
+       (let* ((arg (first (func-expr-args node)))
+              (coll (and distinct (expr-collation-name arg db groups)))
+              (base-ec (%make-schema-ectx groups db params outers))
+              (arr-ty (%pg-array-declared-type arg base-ec))
+              (bool-p (%pg-bool-ast-p arg base-ec))
+              (seen (when distinct (make-hash-table :test 'equal)))
+              (items nil))
+         (dolist (r rows)
+           (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                                 :db db :params params))
+                  (v (eval-expr arg ec)))
+             (if distinct
+                 (let ((k (sql-collate-key v coll)))
+                   (unless (nth-value 1 (gethash k seen))
+                     (setf (gethash k seen) t)
+                     (push v items)))
+                 (push v items))))
+         (setq items (nreverse items))
+         (if arr-ty
+             ;; Array-of-arrays: combine matching-shape array elements into N+1D array.
+             (let ((elem-dims nil)
+                   (rendered nil))
+               (dolist (v items)
+                 (when (sql-null-p v)
+                   (error 'sql-runtime-error :code "22004"
+                          :message "array_agg of array values cannot contain NULL arrays"))
+                 (multiple-value-bind (tree dims) (%pg-array-parse-with-bounds (sql-to-text v))
+                   (declare (ignore tree))
+                   (when (null dims)
+                     (error 'sql-runtime-error :code "2202E"
+                            :message "cannot accumulate empty arrays"))
+                   (if (null elem-dims)
+                       (setq elem-dims dims)
+                       (unless (equal elem-dims dims)
+                         (error 'sql-runtime-error :code "2202E"
+                                :message "cannot accumulate arrays of different dimensionality")))
+                   (push (nth-value 0 (%pg-extract-array-bounds-nd (pg-trim-ws (sql-to-text v)))) rendered)))
+               (%pg-format-array-values (nreverse rendered)))
+             (let ((formatted nil))
+               (dolist (v items)
+                 (push (if (sql-null-p v)
+                           "NULL"
+                           (%pg-format-array-elem v bool-p))
+                       formatted))
+               (%pg-format-array-values (nreverse formatted))))))
+      ((and (postgres-dialect-p) (member nm '("json_agg" "jsonb_agg") :test #'string=))
+       (when (null rows)
+         (return-from compute-aggregate +sql-null+))
+       (let* ((arg (first (func-expr-args node)))
+              (is-jsonb (string= nm "jsonb_agg"))
+              (coll (and distinct (expr-collation-name arg db groups)))
+              (seen (when distinct (make-hash-table :test 'equal)))
+              (items nil))
+         (dolist (r rows)
+           (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                                 :db db :params params))
+                  (skip nil))
+             (when distinct
+               (let* ((v (eval-expr arg ec))
+                      (k (sql-collate-key v coll)))
+                 (if (nth-value 1 (gethash k seen))
+                     (setq skip t)
+                     (setf (gethash k seen) t))))
+             (unless skip
+               (push (if is-jsonb
+                         (%pg-jsonb-expr->jnode arg ec)
+                         (%pg-json-build-elem->text arg ec))
+                     items))))
+         (setq items (nreverse items))
+         (if is-jsonb
+             (%pg-op-jsonb-render (make-jnode :kind :array :items items))
+             (with-output-to-string (out)
+               (write-char #\[ out)
+               (let ((firstp t))
+                 (dolist (it items)
+                   (if firstp (setq firstp nil) (write-string ", " out))
+                   (write-string it out)))
+               (write-char #\] out)))))
+      ((and (postgres-dialect-p) (member nm '("json_object_agg" "jsonb_object_agg") :test #'string=))
+       (when (null rows)
+         (return-from compute-aggregate +sql-null+))
+       (let* ((args (func-expr-args node))
+              (ke (first args))
+              (ve (second args))
+              (is-jsonb (string= nm "jsonb_object_agg"))
+              (base-ec (%make-schema-ectx groups db params outers))
+              (pairs nil))
+         (when (or (%pg-array-ast-p ke base-ec)
+                   (member (%pg-json-ast-kind ke base-ec) '(:json :jsonb))
+                   (row-expr-p ke))
+           (error 'sql-runtime-error :code "22023"
+                  :message "key value must be scalar, not array, composite, or json"))
+         (dolist (r rows)
+           (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                                 :db db :params params))
+                  (kv (eval-expr ke ec)))
+             (when (sql-null-p kv)
+               (if is-jsonb
+                   (error 'sql-runtime-error :code "22023"
+                          :message "field name must not be null")
+                   (error 'sql-runtime-error :code "22004"
+                          :message "null value not allowed for object key")))
+             (let ((key-str (if (%pg-bool-ast-p ke ec)
+                                (if (sql-truthy-p (%pg-coerce-bool-val kv ke ec)) "true" "false")
+                                (sql-to-text kv)))
+                   (val-rep (if is-jsonb
+                                (%pg-jsonb-expr->jnode ve ec)
+                                (%pg-json-build-elem->text ve ec))))
+               (push (cons key-str val-rep) pairs))))
+         (if is-jsonb
+             (%pg-op-jsonb-render
+              (make-jnode :kind :object
+                          :items (%pg-jsonb-dedup-sort-items pairs)))
+             (with-output-to-string (out)
+               (write-char #\{ out)
+               (let ((firstp t))
+                 (dolist (kv (nreverse pairs))
+                   (if firstp
+                       (progn (setq firstp nil) (write-char #\Space out))
+                       (write-string ", " out))
+                   (%json-write-string (car kv) out)
+                   (write-string " : " out)
+                   (write-string (cdr kv) out)))
+               (write-string " }" out)))))
       ((member nm '("bool_and" "every" "bool_or") :test #'string=)
        (let ((arg (first (func-expr-args node)))
              (coll (and distinct (expr-collation-name (first (func-expr-args node)) db groups)))
@@ -1363,6 +1564,15 @@ unquoted NULL (case-insensitive) vs quoted \"NULL\", and empty elements."
                   :test #'string=))
      "text[]")
     ((and (func-expr-p e)
+          (string-equal (func-expr-name e) "array_agg")
+          (= (length (func-expr-args e)) 1))
+     (let* ((a (first (func-expr-args e)))
+            (sub-arr (%pg-array-declared-type a ec)))
+       (if sub-arr
+           sub-arr
+           (let ((elem (%pg-infer-scalar-type a ec)))
+             (if elem (concatenate 'string elem "[]") "anyarray")))))
+    ((and (func-expr-p e)
           (string-equal (func-expr-name e) "array_fill")
           (>= (length (func-expr-args e)) 1))
      (let ((elem (%pg-infer-scalar-type (first (func-expr-args e)) ec)))
@@ -1824,8 +2034,11 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
        (string= (string-upcase (pg-trim-ws ty)) "NAME")))
 
 (defun %pg-interval-type-name-p (ty)
-  (and (stringp ty)
-       (string= (string-upcase (pg-trim-ws ty)) "INTERVAL")))
+  (when (stringp ty)
+    (let* ((u (string-upcase (pg-trim-ws ty)))
+           (paren (position #\( u))
+           (base (if paren (pg-trim-ws (subseq u 0 paren)) u)))
+      (string= base "INTERVAL"))))
 
 (defun %pg-datetime-type-name-p (ty)
   (and (stringp ty)
@@ -1834,6 +2047,450 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
                  "TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE"
                  "DATE")
                :test #'string=)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL NUMERIC(p,s) / ROUND / TIMETZ / INTERVAL helpers
+;;;; ---------------------------------------------------------------------------
+
+(defun %pg-collapse-ascii-ws (s)
+  (let* ((trimmed (pg-trim-ws s))
+         (n (length trimmed))
+         (acc nil)
+         (in-ws nil))
+    (dotimes (i n (coerce (nreverse acc) 'string))
+      (let ((c (char trimmed i)))
+        (if (sql-ws-p c)
+            (unless in-ws
+              (push #\Space acc)
+              (setq in-ws t))
+            (progn
+              (push c acc)
+              (setq in-ws nil)))))))
+
+(defun %pg-parse-numeric-cast-type (ty)
+  "If TY is NUMERIC/DECIMAL (optionally with (p) or (p,s)), return
+(VALUES T has-typmod-p precision scale), else NIL."
+  (when (stringp ty)
+    (let* ((u (%pg-collapse-ascii-ws (string-upcase ty)))
+           (paren (position #\( u)))
+      (if (null paren)
+          (when (or (string= u "NUMERIC") (string= u "DECIMAL"))
+            (values t nil nil nil))
+          (let ((close (position #\) u :start (1+ paren))))
+            (when (and close (= close (1- (length u))))
+              (let ((base (pg-trim-ws (subseq u 0 paren)))
+                    (inner (pg-trim-ws (subseq u (1+ paren) close))))
+                (when (and (or (string= base "NUMERIC") (string= base "DECIMAL"))
+                           (> (length inner) 0))
+                  (let ((comma (position #\, inner)))
+                    (if comma
+                        (let ((ps (pg-trim-ws (subseq inner 0 comma)))
+                              (ss (pg-trim-ws (subseq inner (1+ comma)))))
+                          (when (and (> (length ps) 0) (every #'digit-char-p ps)
+                                     (> (length ss) 0)
+                                     (let ((s0 (if (or (char= (char ss 0) #\+)
+                                                       (char= (char ss 0) #\-))
+                                                   1 0)))
+                                       (and (< s0 (length ss))
+                                            (every #'digit-char-p (subseq ss s0)))))
+                            (values t t (parse-integer ps) (parse-integer ss))))
+                        (when (every #'digit-char-p inner)
+                          (values t t (parse-integer inner) 0))))))))))))
+
+(defun %pg-number-to-decimal-parts (v)
+  "Convert numeric SQL value V (int, float, or string) to
+(VALUES kind sign sig dec-exp) via %PG-PARSE-NUMERIC-PARTS."
+  (cond
+    ((stringp v) (%pg-parse-numeric-parts v "numeric"))
+    ((integerp v)
+     (if (zerop v)
+         (values :zero 0 "0" 0)
+         (let* ((sgn (if (< v 0) -1 1))
+                (raw (write-to-string (abs v)))
+                (nz2 (position-if (lambda (c) (char/= c #\0)) raw :from-end t))
+                (sig (subseq raw 0 (1+ nz2))))
+           (values :dec sgn sig (1- (length raw))))))
+    ((floatp v)
+     (cond
+       ((/= v v) (values :nan 0 "" 0))
+       ((/= (- v v) 0.0d0) (values (if (> v 0.0d0) :pos-inf :neg-inf) 0 "" 0))
+       ((zerop v) (values :zero 0 "0" 0))
+       (t (%pg-parse-numeric-parts (format nil "~F" v) "numeric"))))
+    ((sql-blob-p v) (%pg-parse-numeric-parts (utf8-to-string v) "numeric"))
+    (t (error 'sql-runtime-error :code "22P02"
+              :message (format nil "invalid input syntax for type numeric: \"~A\"" v)))))
+
+(defun %pg-round-decimal-parts (kind sign sig dec-exp target-scale)
+  "Round decimal (KIND SIGN SIG DEC-EXP) half-away-from-zero to TARGET-SCALE fractional digits.
+Returns (VALUES rounded-kind rounded-sign rounded-mag-int target-scale msb-exp)."
+  (when (or (> target-scale 16383) (< target-scale -1000))
+    (error 'sql-runtime-error :code "22003"
+           :message (format nil "NUMERIC scale ~D is out of range" target-scale)))
+  (case kind
+    ((:nan :pos-inf :neg-inf) (values kind sign 0 target-scale 0))
+    (:zero (values :zero 0 0 target-scale 0))
+    (t
+     (let* ((slen (length sig))
+            (lsd-exp (- dec-exp (1- slen)))
+            (target-lsd-exp (- target-scale))
+            (drop (- target-lsd-exp lsd-exp))
+            (q 0))
+       (cond
+         ((<= drop 0)
+          (setq q (* (parse-integer sig) (expt 10 (- drop)))))
+         ((> drop slen)
+          (setq q 0))
+         (t
+          (let* ((mag (parse-integer sig))
+                 (divisor (expt 10 drop))
+                 (quot (truncate mag divisor))
+                 (remv (rem mag divisor))
+                 (half (truncate divisor 2)))
+            (setq q (if (>= remv half) (1+ quot) quot)))))
+       (if (zerop q)
+           (values :zero 0 0 target-scale 0)
+           (let ((qlen (length (write-to-string q))))
+             (values :dec sign q target-scale (+ target-lsd-exp (1- qlen)))))))))
+
+(defun %pg-format-rounded-decimal (kind sign mag target-scale)
+  "Format rounded decimal (KIND SIGN MAG TARGET-SCALE) as canonical plain decimal string."
+  (case kind
+    (:nan "NaN")
+    (:pos-inf "Infinity")
+    (:neg-inf "-Infinity")
+    (:zero
+     (if (<= target-scale 0)
+         "0"
+         (concatenate 'string "0." (make-string target-scale :initial-element #\0))))
+    (t
+     (let* ((sign-s (if (< sign 0) "-" ""))
+            (qstr (write-to-string mag))
+            (qlen (length qstr)))
+       (cond
+         ((<= target-scale 0)
+          (concatenate 'string sign-s qstr
+                       (make-string (- target-scale) :initial-element #\0)))
+         ((> qlen target-scale)
+          (let ((split (- qlen target-scale)))
+            (concatenate 'string sign-s (subseq qstr 0 split) "." (subseq qstr split))))
+         (t
+          (concatenate 'string sign-s "0."
+                       (make-string (- target-scale qlen) :initial-element #\0)
+                       qstr)))))))
+
+(defun %pg-cast-numeric (v has-typmod-p p s)
+  "Evaluate PostgreSQL CAST(V AS NUMERIC) or CAST(V AS NUMERIC(P,S))."
+  (when (sql-null-p v)
+    (return-from %pg-cast-numeric +sql-null+))
+  (cond
+    ((not has-typmod-p)
+     (if (stringp v)
+         (multiple-value-bind (kind sign sig dec-exp) (%pg-parse-numeric-parts v "numeric")
+           (declare (ignore sign))
+           (case kind
+             (:nan "NaN")
+             (:pos-inf "Infinity")
+             (:neg-inf "-Infinity")
+             (t
+              (if (or (> (length sig) 15)
+                      (> (abs dec-exp) 300))
+                  (%pg-format-array-numeric v "numeric")
+                  (sql-cast v "NUMERIC")))))
+         (sql-cast v "NUMERIC")))
+    (t
+     (when (or (< p 1) (> p 1000))
+       (error 'sql-runtime-error :code "22023"
+              :message (format nil "NUMERIC precision ~D must be between 1 and 1000" p)))
+     (multiple-value-bind (kind sign sig dec-exp) (%pg-number-to-decimal-parts v)
+       (when (or (eq kind :pos-inf) (eq kind :neg-inf))
+         (error 'sql-runtime-error :code "22003"
+                :message "numeric field overflow"))
+       (when (eq kind :nan)
+         (return-from %pg-cast-numeric "NaN"))
+       (multiple-value-bind (rk rs rmag rscale msb-exp)
+           (%pg-round-decimal-parts kind sign sig dec-exp s)
+         (when (and (eq rk :dec) (>= msb-exp (- p s)))
+           (error 'sql-runtime-error :code "22003"
+                  :message "numeric field overflow"))
+         (%pg-format-rounded-decimal rk rs rmag rscale))))))
+
+(defun %pg-float-only-ast-p (e ec)
+  "True when AST expression E is provably PostgreSQL float4/float8 (not numeric/int)."
+  (cond
+    ((null e) nil)
+    ((cast-expr-p e)
+     (%pg-float-only-array-type-p (cast-expr-type e)))
+    ((and (unary-expr-p e) (member (unary-expr-op e) '(:neg :pos :plus)))
+     (%pg-float-only-ast-p (unary-expr-arg e) ec))
+    ((and ec (col-expr-p e) (ectx-db ec))
+     (multiple-value-bind (ci ok)
+         (%resolve-colinfo-scoped (ectx-db ec) (col-expr-table e) (col-expr-name e) nil ec)
+       (and ok ci (colinfo-type ci) (%pg-float-only-array-type-p (colinfo-type ci)))))
+    ((and ec (colref-node-p e) (ectx-db ec) (ectx-frame ec))
+     (let* ((gs (rowframe-groups (ectx-frame ec)))
+            (gi (colref-node-gi e))
+            (g (if (= gi 0) (car gs) (nth gi gs))))
+       (when g
+         (let ((tbl (%cvec-owner-table (ectx-db ec) (colgroup-alias g) (colgroup-names g)))
+               (ci (colref-node-ci e)))
+           (when tbl
+             (let ((tcols (asql-table-columns tbl)))
+               (and (< ci (length tcols))
+                    (%pg-float-only-array-type-p (colinfo-type (aref tcols ci))))))))))
+    (t nil)))
+
+(defun %pg-eval-pg-round (args ec)
+  "Evaluate PostgreSQL ROUND(x) or ROUND(x, n) matching PG 17.12 semantics."
+  (when (or (< (length args) 1) (> (length args) 2))
+    (wrong-arg-count "round"))
+  (let* ((arg0 (first args))
+         (v (eval-expr arg0 ec))
+         (has-scale (= (length args) 2))
+         (n-raw (when has-scale (eval-expr (second args) ec))))
+    (when (or (sql-null-p v) (and has-scale (sql-null-p n-raw)))
+      (return-from %pg-eval-pg-round +sql-null+))
+    (when (and (not has-scale) (%pg-float-only-ast-p arg0 ec))
+      (let ((sf (pg-special-float-kind v)))
+        (when sf (return-from %pg-eval-pg-round (pg-special-float-string sf))))
+      (let ((x (sql-to-float v)))
+        (unless (finite-double-p x)
+          (return-from %pg-eval-pg-round v))
+        (return-from %pg-eval-pg-round
+          (if (<= (abs x) 9007199254740992.0d0)
+              (let ((r (float (round x) 1.0d0)))
+                (if (and (= r 0.0d0) (< x 0.0d0))
+                    -0.0d0
+                    (pg-maybe-int r)))
+              (fround x)))))
+    (let ((n (if has-scale (sql-to-integer n-raw) 0)))
+      (multiple-value-bind (kind sign sig dec-exp) (%pg-number-to-decimal-parts v)
+        (case kind
+          (:nan "NaN")
+          (:pos-inf "Infinity")
+          (:neg-inf "-Infinity")
+          (t
+           (multiple-value-bind (rk rs rmag rscale msb-exp)
+               (%pg-round-decimal-parts kind sign sig dec-exp n)
+             (declare (ignore msb-exp))
+             (cond
+               ((eq rk :zero)
+                (if (<= rscale 0) 0 (%pg-format-rounded-decimal rk rs 0 rscale)))
+               ((<= rscale 0)
+                (let ((val (* rs rmag (expt 10 (- rscale)))))
+                  (if (and (>= val +sql-int64-min+) (<= val +sql-int64-max+))
+                      val
+                      (%pg-format-rounded-decimal rk rs rmag rscale))))
+               (t
+                (let* ((fstr (%pg-format-rounded-decimal rk rs rmag rscale))
+                       (mag-str (write-to-string rmag)))
+                  (if (and (<= (length mag-str) 15)
+                           (/= (rem rmag 10) 0))
+                      (pg-decimal-parts-to-float (* rs rmag) rscale)
+                      fstr)))))))))))
+
+(defun %pg-timetz-type-precision (ty)
+  "If TY denotes TIMETZ / TIME[(p)] WITH TIME ZONE, return (VALUES T precision-or-nil)."
+  (when (stringp ty)
+    (let* ((u (%pg-collapse-ascii-ws (string-upcase ty)))
+           (paren (position #\( u)))
+      (if (null paren)
+          (when (or (string= u "TIMETZ") (string= u "TIME WITH TIME ZONE"))
+            (values t nil))
+          (let ((close (position #\) u :start (1+ paren))))
+            (when close
+              (let* ((before (%pg-collapse-ascii-ws (subseq u 0 paren)))
+                     (inner (pg-trim-ws (subseq u (1+ paren) close)))
+                     (after (%pg-collapse-ascii-ws (subseq u (1+ close)))))
+                (when (and (or (and (string= before "TIMETZ") (= (length after) 0))
+                               (and (string= before "TIME") (string= after "WITH TIME ZONE")))
+                           (> (length inner) 0)
+                           (every #'digit-char-p inner))
+                  (let ((p (parse-integer inner)))
+                    (values t (max 0 (min 6 p))))))))))))
+
+(defun %pg-parse-timetz-parts (s)
+  "Parse PostgreSQL TIMETZ string S into (VALUES hh mm ss frac-us tz-sign tz-h tz-m tz-s)."
+  (let* ((trimmed (pg-trim-ws s))
+         (n (length trimmed)))
+    (labels ((fail22007 ()
+               (error 'sql-runtime-error :code "22007"
+                      :message (format nil "invalid input syntax for type time with time zone: \"~A\"" s)))
+             (fail22008 ()
+               (error 'sql-runtime-error :code "22008"
+                      :message (format nil "date/time field value out of range: \"~A\"" s))))
+      (when (= n 0) (fail22007))
+      (when (string-equal trimmed "allballs")
+        (return-from %pg-parse-timetz-parts (values 0 0 0 0 1 0 0 0)))
+      (let ((time-part trimmed)
+            (tz-sign 1) (tz-h 0) (tz-m 0) (tz-s 0))
+        (cond
+          ((char-equal (char trimmed (1- n)) #\Z)
+           (setq time-part (pg-trim-ws (subseq trimmed 0 (1- n)))))
+          ((let ((sp (position #\Space trimmed :from-end t)))
+             (when (and sp (> sp 0) (< (1+ sp) n)
+                        (loop for k from (1+ sp) below n always (alpha-char-p (char trimmed k))))
+               (let ((abbr (string-upcase (subseq trimmed (1+ sp)))))
+                 (unless (member abbr '("UTC" "GMT" "Z") :test #'string=)
+                   (fail22007))
+                 (setq time-part (pg-trim-ws (subseq trimmed 0 sp)))
+                 t))))
+          (t
+           (let ((tz-pos (position-if (lambda (c) (or (char= c #\+) (char= c #\-)))
+                                      trimmed :start 1)))
+             (when tz-pos
+               (setq tz-sign (if (char= (char trimmed tz-pos) #\-) -1 1))
+               (let* ((tz (subseq trimmed (1+ tz-pos)))
+                      (tz-len (length tz)))
+                 (when (= tz-len 0) (fail22007))
+                 (let ((c1 (position #\: tz)))
+                   (cond
+                     (c1
+                      (let* ((c2 (position #\: tz :start (1+ c1)))
+                             (hs (subseq tz 0 c1))
+                             (ms (subseq tz (1+ c1) (or c2 tz-len)))
+                             (ss (when c2 (subseq tz (1+ c2)))))
+                        (unless (and (> (length hs) 0) (every #'digit-char-p hs)
+                                     (= (length ms) 2) (every #'digit-char-p ms)
+                                     (or (null ss) (and (= (length ss) 2) (every #'digit-char-p ss))))
+                          (fail22007))
+                        (setq tz-h (parse-integer hs)
+                              tz-m (parse-integer ms)
+                              tz-s (if ss (parse-integer ss) 0))))
+                     ((<= tz-len 6)
+                      (unless (and (every #'digit-char-p tz)
+                                   (or (= tz-len 2) (= tz-len 4) (= tz-len 6)))
+                        (fail22007))
+                      (setq tz-h (parse-integer tz :end 2)
+                            tz-m (if (>= tz-len 4) (parse-integer tz :start 2 :end 4) 0)
+                            tz-s (if (= tz-len 6) (parse-integer tz :start 4 :end 6) 0)))
+                     (t (fail22007)))
+                   (when (or (> tz-h 15) (> tz-m 59) (> tz-s 59))
+                     (error 'sql-runtime-error :code "22008"
+                            :message "time zone displacement out of range")))
+                 (setq time-part (pg-trim-ws (subseq trimmed 0 tz-pos))))))))
+        (let ((tlen (length time-part)))
+          (when (= tlen 0) (fail22007))
+          (let ((c1 (position #\: time-part))
+                (hh 0) (mm 0) (ss 0) (frac-str nil))
+            (if c1
+                (let* ((c2 (position #\: time-part :start (1+ c1)))
+                       (hs (subseq time-part 0 c1))
+                       (ms (subseq time-part (1+ c1) (or c2 tlen)))
+                       (sraw (when c2 (subseq time-part (1+ c2))))
+                       (dot (when sraw (position #\. sraw)))
+                       (ss-part (if dot (subseq sraw 0 dot) sraw))
+                       (frac (when dot (subseq sraw (1+ dot)))))
+                  (unless (and (<= 1 (length hs) 2) (every #'digit-char-p hs)
+                               (= (length ms) 2) (every #'digit-char-p ms)
+                               (or (null ss-part) (and (= (length ss-part) 2) (every #'digit-char-p ss-part)))
+                               (or (null frac) (and (> (length frac) 0) (every #'digit-char-p frac))))
+                    (fail22007))
+                  (setq hh (parse-integer hs)
+                        mm (parse-integer ms)
+                        ss (if ss-part (parse-integer ss-part) 0)
+                        frac-str frac))
+                (let* ((dot (position #\. time-part))
+                       (core (if dot (subseq time-part 0 dot) time-part))
+                       (frac (when dot (subseq time-part (1+ dot))))
+                       (clen (length core)))
+                  (unless (and (every #'digit-char-p core)
+                               (or (= clen 4) (= clen 6))
+                               (or (null frac) (and (> (length frac) 0) (every #'digit-char-p frac))))
+                    (fail22007))
+                  (setq hh (parse-integer core :end 2)
+                        mm (parse-integer core :start 2 :end 4)
+                        ss (if (= clen 6) (parse-integer core :start 4 :end 6) 0)
+                        frac-str frac)))
+            (let ((has-frac-nz (and frac-str (position-if (lambda (c) (char/= c #\0)) frac-str))))
+              (when (or (> hh 24) (> mm 59) (> ss 59)
+                        (and (= hh 24) (or (/= mm 0) (/= ss 0) has-frac-nz)))
+                (fail22008)))
+            (let ((frac-us 0))
+              (when frac-str
+                (let ((flen (length frac-str)))
+                  (cond
+                    ((<= flen 6)
+                     (setq frac-us (* (parse-integer frac-str) (expt 10 (- 6 flen)))))
+                    (t
+                     (setq frac-us (parse-integer frac-str :end 6))
+                     (when (char>= (char frac-str 6) #\5)
+                       (incf frac-us))))))
+              (let ((total-us (+ (* (+ (* hh 3600) (* mm 60) ss) 1000000) frac-us)))
+                (when (> total-us 86400000000)
+                  (setq total-us 86400000000))
+                (let* ((tot-s (truncate total-us 1000000))
+                       (fus (rem total-us 1000000))
+                       (nh (truncate tot-s 3600))
+                       (nm (truncate (rem tot-s 3600) 60))
+                       (ns (rem tot-s 60)))
+                  (values nh nm ns fus tz-sign tz-h tz-m tz-s))))))))))
+
+(defun %pg-round-timetz-us (hh mm ss frac-us precision)
+  "Round time (HH MM SS FRAC-US) half-away-from-zero to PRECISION (0..6) fractional digits."
+  (if (or (null precision) (>= precision 6))
+      (values hh mm ss frac-us)
+      (let* ((total-us (+ (* (+ (* hh 3600) (* mm 60) ss) 1000000) frac-us))
+             (step (expt 10 (- 6 precision)))
+             (q (truncate total-us step))
+             (r (rem total-us step))
+             (rounded-us (min 86400000000 (* (if (>= r (truncate step 2)) (1+ q) q) step)))
+             (tot-s (truncate rounded-us 1000000)))
+        (values (truncate tot-s 3600)
+                (truncate (rem tot-s 3600) 60)
+                (rem tot-s 60)
+                (rem rounded-us 1000000)))))
+
+(defun %pg-format-timetz-canon (hh mm ss frac-us tz-sign tz-h tz-m tz-s)
+  "Render parsed TIMETZ parts into canonical PostgreSQL ISO text."
+  (let* ((base (format nil "~2,'0D:~2,'0D:~2,'0D" hh mm ss))
+         (frac-part (if (= frac-us 0)
+                        ""
+                        (concatenate 'string "."
+                                     (string-right-trim '(#\0) (format nil "~6,'0D" frac-us)))))
+         (tz-sgn (if (and (< tz-sign 0) (or (> tz-h 0) (> tz-m 0) (> tz-s 0))) "-" "+"))
+         (tz-part (cond
+                    ((and (= tz-m 0) (= tz-s 0))
+                     (format nil "~A~2,'0D" tz-sgn tz-h))
+                    ((= tz-s 0)
+                     (format nil "~A~2,'0D:~2,'0D" tz-sgn tz-h tz-m))
+                    (t
+                     (format nil "~A~2,'0D:~2,'0D:~2,'0D" tz-sgn tz-h tz-m tz-s)))))
+    (concatenate 'string base frac-part tz-part)))
+
+(defun %pg-cast-timetz (inner v precision ec)
+  "Evaluate PostgreSQL CAST(V AS TIME[(precision)] WITH TIME ZONE)."
+  (when (sql-null-p v)
+    (return-from %pg-cast-timetz +sql-null+))
+  (when (or (integerp v) (floatp v) (%pg-bool-ast-p inner ec) (sql-blob-p v))
+    (let ((src-ty (cond ((%pg-bool-ast-p inner ec) "boolean")
+                        ((integerp v) "integer")
+                        ((floatp v) "double precision")
+                        ((sql-blob-p v) "bytea")
+                        (t "unknown"))))
+      (error 'sql-runtime-error :code "42846"
+             :message (format nil "cannot cast type ~A to time with time zone" src-ty))))
+  (multiple-value-bind (hh mm ss fus tz-sign tz-h tz-m tz-s)
+      (%pg-parse-timetz-parts (sql-to-text v))
+    (multiple-value-bind (rh rm rs rfus)
+        (%pg-round-timetz-us hh mm ss fus precision)
+      (%pg-format-timetz-canon rh rm rs rfus tz-sign tz-h tz-m tz-s))))
+
+(defun %pg-compare-timetz-strings (s1 s2)
+  "Compare two PG TIMETZ strings S1 and S2 by UTC-normalized instant, then zone (-1, 0, 1)."
+  (multiple-value-bind (h1 m1 sc1 f1 sg1 th1 tm1 ts1) (%pg-parse-timetz-parts s1)
+    (multiple-value-bind (h2 m2 sc2 f2 sg2 th2 tm2 ts2) (%pg-parse-timetz-parts s2)
+      (let* ((loc1 (+ (* (+ (* h1 3600) (* m1 60) sc1) 1000000) f1))
+             (loc2 (+ (* (+ (* h2 3600) (* m2 60) sc2) 1000000) f2))
+             (off1 (* sg1 (+ (* th1 3600) (* tm1 60) ts1) 1000000))
+             (off2 (* sg2 (+ (* th2 3600) (* tm2 60) ts2) 1000000))
+             (utc1 (- loc1 off1))
+             (utc2 (- loc2 off2)))
+        (cond ((< utc1 utc2) -1)
+              ((> utc1 utc2) 1)
+              ;; PG timetz stores zone = -offset; larger zone (smaller +offset) sorts higher.
+              ((> off1 off2) -1)
+              ((< off1 off2) 1)
+              (t 0))))))
 
 (defun %pg-truncate-utf8-bytes (s max-bytes)
   "Truncate string S to at most MAX-BYTES UTF-8 octets on a character boundary."
@@ -2101,8 +2758,8 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
               (push (concatenate 'string hms "." trimmed-fs) parts)))))
     (format nil "~{~A~^ ~}" (nreverse parts))))
 
-(defun %pg-parse-and-format-interval (s)
-  "Parse PostgreSQL interval literal S and return canonical postgres-style string."
+(defun %pg-parse-interval-parts (s)
+  "Parse PostgreSQL interval literal S into (VALUES months days us), or (VALUES NIL NIL :pos-inf/:neg-inf)."
   (let* ((trimmed (pg-trim-ws s))
          (low (string-downcase trimmed))
          (n (length trimmed))
@@ -2113,14 +2770,13 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
                       :message (format nil "invalid input syntax for type interval: \"~A\"" s))))
       (when (= n 0) (fail))
       (when (or (string= low "infinity") (string= low "+infinity"))
-        (return-from %pg-parse-and-format-interval "infinity"))
+        (return-from %pg-parse-interval-parts (values nil nil :pos-inf)))
       (when (string= low "-infinity")
-        (return-from %pg-parse-and-format-interval "-infinity"))
+        (return-from %pg-parse-interval-parts (values nil nil :neg-inf)))
       (when (char-equal (char trimmed 0) #\P)
         (multiple-value-bind (m d u) (%pg-parse-iso8601-interval trimmed)
           (unless m (fail))
-          (return-from %pg-parse-and-format-interval
-            (%pg-format-interval-canon m d u))))
+          (return-from %pg-parse-interval-parts (values m d u))))
       (loop while (< i n) do
         (loop while (and (< i n) (sql-ws-p (char trimmed i))) do (incf i))
         (when (< i n)
@@ -2206,7 +2862,88 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
         (unless saw-field (fail))
         (when ago-p
           (setq months (- months) days (- days) us (- us)))
-        (%pg-format-interval-canon months days us)))))
+        (values months days us)))))
+
+(defun %pg-parse-and-format-interval (s)
+  "Parse PostgreSQL interval literal S and return canonical postgres-style string."
+  (multiple-value-bind (months days us) (%pg-parse-interval-parts s)
+    (cond
+      (months (%pg-format-interval-canon months days us))
+      ((eq us :neg-inf) "-infinity")
+      (t "infinity"))))
+
+(defun %pg-compare-interval-strings (s1 s2)
+  "Compare two PG interval strings S1 and S2 using PG 30-day-month rule (-1, 0, 1)."
+  (flet ((iv-key (s)
+           (multiple-value-bind (m d u) (%pg-parse-interval-parts s)
+             (cond
+               ((null m) (if (eq u :neg-inf) :neg-inf :pos-inf))
+               (t (+ (* (+ (* m 30) d) 86400000000) u))))))
+    (let ((k1 (iv-key s1))
+          (k2 (iv-key s2)))
+      (cond
+        ((eq k1 k2) 0)
+        ((eq k1 :neg-inf) -1)
+        ((eq k2 :neg-inf) 1)
+        ((eq k1 :pos-inf) 1)
+        ((eq k2 :pos-inf) -1)
+        ((< k1 k2) -1)
+        ((> k1 k2) 1)
+        (t 0)))))
+
+(defun %pg-avg-interval-canon (months days us cnt)
+  "Compute PostgreSQL interval AVG over accumulated (MONTHS DAYS US) and count CNT."
+  (multiple-value-bind (qm rm) (truncate months cnt)
+    (let ((tot-days (+ days (* rm 30))))
+      (multiple-value-bind (qd rd) (truncate tot-days cnt)
+        (let* ((tot-us (+ us (* rd 86400000000)))
+               (qu (round tot-us cnt)))
+          (%pg-format-interval-canon qm qd qu))))))
+
+(defun %pg-type-val-kind (ty)
+  "Classify declared/cast PG type string TY into :interval, :timetz, or NIL."
+  (when (stringp ty)
+    (cond
+      ((%pg-interval-type-name-p ty) :interval)
+      ((%pg-timetz-type-precision ty) :timetz)
+      (t nil))))
+
+(defun %pg-expr-val-kind (e ec)
+  "Infer semantic PG value kind (:interval, :timetz, or NIL) for AST expression E."
+  (cond
+    ((null e) nil)
+    ((cast-expr-p e) (%pg-type-val-kind (cast-expr-type e)))
+    ((func-expr-p e)
+     (let ((fn (string-downcase (func-expr-name e)))
+           (args (func-expr-args e)))
+       (cond
+         ((member fn '("sum" "avg" "min" "max" "nullif"
+                       "first_value" "last_value" "nth_value" "lag" "lead")
+                  :test #'string=)
+          (and args (%pg-expr-val-kind (first args) ec)))
+         ((member fn '("coalesce" "ifnull") :test #'string=)
+          (some (lambda (a) (%pg-expr-val-kind a ec)) args))
+         (t nil))))
+    ((subquery-expr-p e)
+     (let ((fe (%pg-subquery-first-expr (subquery-expr-query e))))
+       (and fe (%pg-expr-val-kind fe ec))))
+    ((and ec (col-expr-p e) (ectx-db ec))
+     (multiple-value-bind (ci ok)
+         (%resolve-colinfo-scoped (ectx-db ec) (col-expr-table e) (col-expr-name e) nil ec)
+       (when (and ok ci (colinfo-type ci))
+         (%pg-type-val-kind (colinfo-type ci)))))
+    ((and ec (colref-node-p e) (ectx-db ec) (ectx-frame ec))
+     (let* ((gs (rowframe-groups (ectx-frame ec)))
+            (gi (colref-node-gi e))
+            (g (if (= gi 0) (car gs) (nth gi gs))))
+       (when g
+         (let ((tbl (%cvec-owner-table (ectx-db ec) (colgroup-alias g) (colgroup-names g)))
+               (ci (colref-node-ci e)))
+           (when tbl
+             (let ((tcols (asql-table-columns tbl)))
+               (when (< ci (length tcols))
+                 (%pg-type-val-kind (colinfo-type (aref tcols ci))))))))))
+    (t nil)))
 
 (defun %pg-parse-and-format-datetime-elem (s type-u)
   "Parse PG date/timestamp/timestamptz array element S (supporting today/yesterday/tomorrow/now/infinity)."
@@ -2253,6 +2990,15 @@ Matches PG numeric ordering: -Infinity < negative < 0 < positive < Infinity < Na
        (%pg-format-array-elem (%pg-truncate-utf8-bytes (sql-to-text el) 63)))
       ((%pg-interval-type-name-p u)
        (%pg-format-array-elem (%pg-parse-and-format-interval (sql-to-text el))))
+      ((%pg-timetz-type-precision u)
+       (multiple-value-bind (_ prec) (%pg-timetz-type-precision u)
+         (declare (ignore _))
+         (multiple-value-bind (hh mm ss fus tz-sign tz-h tz-m tz-s)
+             (%pg-parse-timetz-parts (sql-to-text el))
+           (multiple-value-bind (rh rm rs rfus)
+               (%pg-round-timetz-us hh mm ss fus prec)
+             (%pg-format-array-elem
+              (%pg-format-timetz-canon rh rm rs rfus tz-sign tz-h tz-m tz-s))))))
       ((%pg-datetime-type-name-p u)
        (%pg-format-array-elem (%pg-parse-and-format-datetime-elem (sql-to-text el) u)))
       ((%pg-text-cast-type-p u)
@@ -2599,6 +3345,7 @@ Returns (VALUES result T) if handled, or (VALUES NIL NIL) to fall back to sql-ca
                      (member u '("BOOL" "BOOLEAN") :test #'string=)
                      (%pg-name-type-name-p u)
                      (%pg-interval-type-name-p u)
+                     (%pg-timetz-type-precision u)
                      (%pg-datetime-type-name-p u)
                      (%pg-text-cast-type-p u)))
       (return-from %pg-cast-array (values nil nil)))
@@ -6293,6 +7040,14 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
          ((and (postgres-dialect-p) (%pg-array-type-name-p ty))
           (multiple-value-bind (res handled) (%pg-cast-array v ty)
             (if handled res (sql-cast v ty))))
+         ((and (postgres-dialect-p) (%pg-timetz-type-precision ty))
+          (multiple-value-bind (_ prec) (%pg-timetz-type-precision ty)
+            (declare (ignore _))
+            (%pg-cast-timetz inner v prec ec)))
+         ((and (postgres-dialect-p) (%pg-parse-numeric-cast-type ty))
+          (multiple-value-bind (_ has-tm p s) (%pg-parse-numeric-cast-type ty)
+            (declare (ignore _))
+            (%pg-cast-numeric v has-tm p s)))
          (t (sql-cast v ty)))))
     ((between-expr-p e)
      (let* ((db (ectx-db ec))
@@ -7152,6 +7907,9 @@ Returns :json, :jsonb, :text, :unknown, or (:disallowed <pg-type-name>)."
       ((and (postgres-dialect-p) (string= raw-name "to_bin")
             (not (func-expr-over e)))
        (return-from eval-func (%pg-eval-to-base "to_bin" 2 (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "round")
+            (not (func-expr-over e)))
+       (return-from eval-func (%pg-eval-pg-round (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "to_oct")
             (not (func-expr-over e)))
        (return-from eval-func (%pg-eval-to-base "to_oct" 8 (func-expr-args e) ec)))))
@@ -8233,6 +8991,9 @@ Excludes synthetic implicit rowid/_rowid_/oid columns recorded in
                                     c)))
           (push (cons lp rp) keys))))))
 
+(defvar *using-group-span-map* (make-hash-table :test 'eq)
+  "Maps a JOIN ... USING synthetic group cons to the count of preceding left+right groups.")
+
 (defun add-using-group (rows lwidth lgroups rgroups using keys)
   "Extend joined ROWS with the COALESCE values of the USING columns.
 KEYS are the (LEFT-POS . RIGHT-POS) column positions of USING.  Returns
@@ -8241,7 +9002,8 @@ the synthetic merged column group."
   (let ((names (coerce using 'vector))
         (n (length using))
         (positions (coerce keys 'vector))
-        (new-rows nil))
+        (new-rows nil)
+        (ugrp nil))
     (dolist (row rows)
       (let ((merged (make-array n)))
         (dotimes (i n)
@@ -8249,9 +9011,12 @@ the synthetic merged column group."
                  (rv (aref row (+ lwidth (cdr (aref positions i))))))
             (setf (aref merged i) (if (sql-null-p lv) rv lv))))
         (push (concat-rows row merged) new-rows)))
+    (setq ugrp (cons *using-group-alias* names))
+    (when (>= (hash-table-count *using-group-span-map*) 4096)
+      (clrhash *using-group-span-map*))
+    (setf (gethash ugrp *using-group-span-map*) (+ (length lgroups) (length rgroups)))
     (values (nreverse new-rows)
-            (append lgroups rgroups
-                    (list (cons *using-group-alias* names))))))
+            (append lgroups rgroups (list ugrp)))))
 
 ;;; --- NATURAL JOIN --------------------------------------------------------
 ;;;
@@ -8794,40 +9559,85 @@ merged columns in GROUPS (later merges shadow earlier ones)."
             (setf (gethash (aref names ci) ht) (cons gi ci)))))
       (incf gi))))
 
+(defun %pg-expand-star-using-order (groups)
+  "Expand unqualified `*' in PostgreSQL mode so each JOIN ... USING places its
+merged USING columns first (in USING list order), followed by remaining left and
+right columns of that join."
+  (let ((stack nil)
+        (gidx 0))
+    (dolist (g groups)
+      (cond
+        ((using-group-p g)
+         (let* ((names (cdr g))
+                (n (length names))
+                (span (or (gethash g *using-group-span-map*) gidx))
+                (scope-start (max 0 (- gidx span)))
+                (popped nil)
+                (merged-items nil)
+                (rest-items nil))
+           (loop while (and stack (>= (caar stack) scope-start))
+                 do (push (pop stack) popped))
+           (dotimes (ci n)
+             (push (cons (make-colref-node :gi gidx :ci ci) (aref names ci))
+                   merged-items))
+           (dolist (entry popped)
+             (dolist (item (cdr entry))
+               (unless (find (cdr item) names :test #'string-equal)
+                 (push item rest-items))))
+           (push (cons scope-start (append (nreverse merged-items) (nreverse rest-items)))
+                 stack)))
+        (t
+         (let* ((names (cdr g))
+                (n (length names))
+                (items nil))
+           (dotimes (i n)
+             (push (cons (make-colref-node :gi gidx :ci i) (aref names i)) items))
+           (push (cons gidx (nreverse items)) stack))))
+      (incf gidx))
+    (let ((out nil))
+      (dolist (entry (nreverse stack))
+        (dolist (item (cdr entry))
+          (push item out)))
+      (nreverse out))))
+
 (defun expand-projection (items groups)
   "Expand `*` / `t.*` items.  Returns an alist of (EXPR . OUTPUT-NAME).
-An unqualified `*` reports each JOIN ... USING merged column once, with the
-merged COALESCE value, at the position of its first copy (like SQLite)."
+An unqualified `*` reports each JOIN ... USING merged column once: in PostgreSQL
+mode, USING columns appear first per join; in SQLite mode, at first copy."
   (let ((out nil)
+        (pg-p (postgres-dialect-p))
         (merged (collect-using-merged groups)))
     (dolist (it items (nreverse out))
       (let ((e (select-item-expr it)))
         (if (star-expr-p e)
-            (let ((tbl (star-expr-table e))
-                  (emitted (make-hash-table :test 'equal))
-                  (gidx 0))
-              (dolist (g groups)
-                (let* ((names (cdr g))
-                       (n (length names)))
-                  (unless (and (null tbl) (using-group-p g))
-                    (when (or (null tbl)
-                              (and (car g) (string= (car g) tbl)))
-                      (dotimes (i n)
-                        (let ((nm (aref names i)))
-                          (multiple-value-bind (mpm mergep)
-                              (if tbl (values nil nil) (gethash nm merged))
-                            (cond
-                              ((and mergep (nth-value 1 (gethash nm emitted))) nil)
-                              (mergep
-                               (setf (gethash nm emitted) t)
-                               (push (cons (make-colref-node :gi (car mpm)
-                                                             :ci (cdr mpm))
-                                           nm)
-                                     out))
-                              (t
-                               (push (cons (make-colref-node :gi gidx :ci i) nm)
-                                     out))))))))
-                  (incf gidx))))
+            (let ((tbl (star-expr-table e)))
+              (if (and pg-p (null tbl))
+                  (dolist (pair (%pg-expand-star-using-order groups))
+                    (push pair out))
+                  (let ((emitted (make-hash-table :test 'equal))
+                        (gidx 0))
+                    (dolist (g groups)
+                      (let* ((names (cdr g))
+                             (n (length names)))
+                        (unless (and (null tbl) (using-group-p g))
+                          (when (or (null tbl)
+                                    (and (car g) (string= (car g) tbl)))
+                            (dotimes (i n)
+                              (let ((nm (aref names i)))
+                                (multiple-value-bind (mpm mergep)
+                                    (if tbl (values nil nil) (gethash nm merged))
+                                  (cond
+                                    ((and mergep (nth-value 1 (gethash nm emitted))) nil)
+                                    (mergep
+                                     (setf (gethash nm emitted) t)
+                                     (push (cons (make-colref-node :gi (car mpm)
+                                                                   :ci (cdr mpm))
+                                                 nm)
+                                           out))
+                                    (t
+                                     (push (cons (make-colref-node :gi gidx :ci i) nm)
+                                           out))))))))
+                        (incf gidx))))))
             (push (cons e (select-item-outname it)) out))))))
 
 ;;;; ---------------------------------------------------------------------------
@@ -9382,7 +10192,12 @@ expression, matching SQLite.  Non-positional terms pass through unchanged."
                     (dolist (it items)
                       (let* ((e (select-item-expr it))
                              (kind (fused-agg-kind e)))
-                        (if (null kind)
+                        (if (or (null kind)
+                                (and (postgres-dialect-p)
+                                     (first (func-expr-args e))
+                                     (%pg-expr-val-kind
+                                      (first (func-expr-args e))
+                                      (%make-schema-ectx groups db))))
                             (setq ok nil)
                             (let ((arg (first (func-expr-args e))))
                               (push (make-facc :kind kind
