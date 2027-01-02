@@ -319,10 +319,12 @@
   (predicate nil) (predicate-text nil)
   ;; expression indexes: KEY-EXPRS holds one expression AST per key (NIL for a
   ;; plain column index, where COLUMNS names the indexed columns), KEY-COLLS the
-  ;; per-key collation name (or NIL), KEY-TEXTS the source text of each key so
-  ;; the catalog can persist and re-parse it.
+  ;; per-key collation name (or NIL), KEY-OPCLASSES the per-key operator class
+  ;; name (or NIL), KEY-TEXTS the source text of each key so the catalog can
+  ;; persist and re-parse it.
   (key-exprs nil)
   (key-colls nil)
+  (key-opclasses nil)
   (key-texts nil))
 
 (defstruct stmt-drop-index name if-exists)
@@ -343,6 +345,10 @@
 ;; DROP DOMAIN [IF EXISTS] [schema.]name [, ...] [CASCADE | RESTRICT]
 ;; NAMES is a list of domain name strings (preserving schema prefix if given).
 (defstruct stmt-drop-domain names if-exists cascade)
+
+;; CREATE [TEMP|TEMPORARY] SEQUENCE [IF NOT EXISTS] [schema.]name [options ...]
+;; OPTIONS holds parsed sequence option entries (NIL when absent).
+(defstruct stmt-create-sequence name temp if-not-exists options)
 
 (defstruct stmt-begin (mode :deferred))
 (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -437,7 +443,12 @@
             join-ref-using-alias
             stmt-set-constraints make-stmt-set-constraints
             stmt-set-constraints-p stmt-set-constraints-names
-            stmt-set-constraints-all-p stmt-set-constraints-deferred-p)
+            stmt-set-constraints-all-p stmt-set-constraints-deferred-p
+            stmt-create-sequence make-stmt-create-sequence
+            stmt-create-sequence-p stmt-create-sequence-name
+            stmt-create-sequence-temp stmt-create-sequence-if-not-exists
+            stmt-create-sequence-options
+            stmt-create-index-key-colls stmt-create-index-key-opclasses)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -506,6 +517,7 @@
       (stmt-drop-table-p x) (stmt-create-index-p x)
       (stmt-create-type-p x) (stmt-drop-type-p x)
       (stmt-create-domain-p x) (stmt-drop-domain-p x)
+      (stmt-create-sequence-p x)
       (stmt-attach-partition-p x) (stmt-detach-partition-p x)
       (stmt-create-function-p x) (stmt-drop-function-p x)
       (stmt-drop-index-p x) (stmt-create-view-p x) (stmt-drop-view-p x)
