@@ -1192,6 +1192,25 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
             (db-mark-schema-dirty db))
           (make-exec-result :command-p t :tag "DROP TABLE")))))))
 
+(defun %validate-index-key-meta (vals label nkeys)
+  "Validate optional per-key index metadata list VALS (collations or opclasses).
+When non-NIL, must be a finite proper list of length NKEYS whose elements are
+NIL or non-empty non-whitespace strings. Signals SQLSTATE 22023 otherwise."
+  (when vals
+    (unless (%pg-proper-list-p vals)
+      (error 'sql-runtime-error :code "22023"
+             :message (format nil "index ~A must be a proper list" label)))
+    (let ((len (length vals)))
+      (unless (= len nkeys)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "index ~A length (~D) does not match key count (~D)"
+                                label len nkeys))))
+    (dolist (v vals)
+      (unless (or (null v) (and (stringp v) (> (length (pg-trim-ws v)) 0)))
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "invalid index ~A entry: ~S" label v)))))
+  t)
+
 (defun validate-create-index-target (db stmt)
   (let* ((iname (stmt-create-index-name stmt))
          (tname (stmt-create-index-table stmt))
@@ -1208,6 +1227,11 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
                  :message (format nil "index ~A already exists" iname))))
     (let* ((cnames (table-col-names tbl))
            (kexprs (asql.sql::stmt-create-index-key-exprs stmt))
+           (kcolls (and (fboundp 'asql.sql::stmt-create-index-key-colls)
+                        (funcall 'asql.sql::stmt-create-index-key-colls stmt)))
+           (kops (and (fboundp 'asql.sql::stmt-create-index-key-opclasses)
+                      (funcall 'asql.sql::stmt-create-index-key-opclasses stmt)))
+           (nkeys (if kexprs (length kexprs) (length (stmt-create-index-columns stmt))))
            (seen (make-hash-table :test 'equal)))
       (if kexprs
           (dolist (e kexprs)
@@ -1220,6 +1244,8 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
             (unless (member c cnames :test #'string=)
               (error 'sql-runtime-error :code "42703"
                      :message (format nil "no such column: ~A" c)))))
+      (%validate-index-key-meta kcolls "key collations" nkeys)
+      (%validate-index-key-meta kops "key opclasses" nkeys)
       (let ((pred (stmt-create-index-predicate stmt)))
         (when pred
           (check-partial-index-predicate pred)
@@ -1231,15 +1257,21 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
   (multiple-value-bind (ih key tbl temp)
       (validate-create-index-target db stmt)
     (when ih
-      (let ((ix (make-asql-index :name (stmt-create-index-name stmt)
-                                 :table (if temp (asql-table-name tbl) key)
-                                 :columns (stmt-create-index-columns stmt)
-                                 :unique (stmt-create-index-unique stmt)
-                                 :predicate (stmt-create-index-predicate stmt)
-                                 :predicate-text (stmt-create-index-predicate-text stmt)
-                                 :seq (incf (asql-db-index-seq db))
-                                 :key-exprs (asql.sql::stmt-create-index-key-exprs stmt)
-                                 :key-texts (asql.sql::stmt-create-index-key-texts stmt))))
+      (let* ((kcolls (and (fboundp 'asql.sql::stmt-create-index-key-colls)
+                          (funcall 'asql.sql::stmt-create-index-key-colls stmt)))
+             (kops (and (fboundp 'asql.sql::stmt-create-index-key-opclasses)
+                        (funcall 'asql.sql::stmt-create-index-key-opclasses stmt)))
+             (ix (make-asql-index :name (stmt-create-index-name stmt)
+                                  :table (if temp (asql-table-name tbl) key)
+                                  :columns (stmt-create-index-columns stmt)
+                                  :unique (stmt-create-index-unique stmt)
+                                  :predicate (stmt-create-index-predicate stmt)
+                                  :predicate-text (stmt-create-index-predicate-text stmt)
+                                  :seq (incf (asql-db-index-seq db))
+                                  :key-exprs (asql.sql::stmt-create-index-key-exprs stmt)
+                                  :key-texts (asql.sql::stmt-create-index-key-texts stmt)
+                                  :key-colls (and kcolls (copy-list kcolls))
+                                  :key-opclasses (and kops (copy-list kops)))))
         (when (asql-index-unique ix)
           (validate-unique-index-on-rows ix tbl (asql-table-rows tbl) db nil))
         (setf (gethash (stmt-create-index-name stmt) ih) ix)
@@ -1774,7 +1806,11 @@ invalidate automatically.")
                                       :entries entries
                                       :seq (asql-index-seq ix)
                                       :key-exprs (asql-index-key-exprs ix)
-                                      :key-texts (asql-index-key-texts ix))))
+                                      :key-texts (asql-index-key-texts ix)
+                                      :key-colls (and (asql-index-key-colls ix)
+                                                      (copy-list (asql-index-key-colls ix)))
+                                      :key-opclasses (and (asql-index-key-opclasses ix)
+                                                          (copy-list (asql-index-key-opclasses ix))))))
           (setf (gethash key ih) newix)
           (%invalidate-index-flags-cache)
           (cond
@@ -2555,6 +2591,530 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
   (and (fboundp 'asql.sql::stmt-drop-domain-p)
        (funcall 'asql.sql::stmt-drop-domain-p stmt)))
 
+(defun %stmt-create-sequence-p (stmt)
+  (and (fboundp 'asql.sql::stmt-create-sequence-p)
+       (funcall 'asql.sql::stmt-create-sequence-p stmt)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL sequences (W50 S246): CREATE [TEMP] SEQUENCE + nextval/currval/lastval
+;;;; ---------------------------------------------------------------------------
+
+(defconstant +pg-seq-int2-min+ -32768)
+(defconstant +pg-seq-int2-max+ 32767)
+(defconstant +pg-seq-int4-min+ -2147483648)
+(defconstant +pg-seq-int4-max+ 2147483647)
+(defconstant +pg-seq-int8-min+ -9223372036854775808)
+(defconstant +pg-seq-int8-max+ 9223372036854775807)
+
+(defstruct asql-pg-sequence
+  name
+  (schema "public")
+  (temp nil)
+  (start 1)
+  (increment 1)
+  (minvalue 1)
+  (maxvalue +pg-seq-int8-max+)
+  (cycle nil)
+  (cache 1)
+  (last-value nil)
+  (called-p nil))
+
+(defstruct pg-seq-session-state
+  (lastval nil)
+  (lastval-set-p nil)
+  (currvals (make-hash-table :test 'eq)))
+
+(defstruct pg-seq-tx-state
+  (snapshot nil)
+  (savepoints nil))
+
+(defvar *db-pg-sequences* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(canon-name -> ASQL-PG-SEQUENCE) for permanent sequences.")
+
+(defvar *db-temp-pg-sequences* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(base-lc -> ASQL-PG-SEQUENCE) for pg_temp/temp sequences.")
+
+(defvar *db-pg-seq-session* (%make-weak-db-table)
+  "Weak map ASQL-DB -> PG-SEQ-SESSION-STATE for per-session currval/lastval.")
+
+(defvar *db-pg-seq-tx-state* (%make-weak-db-table)
+  "Weak map ASQL-DB -> PG-SEQ-TX-STATE holding catalog-membership snapshots (never rolling back nextval).")
+
+(defun %copy-seq-catalog-ht (ht)
+  "Return a shallow copy of sequence catalog HT (preserving ASQL-PG-SEQUENCE object
+identity so sequence advancements survive ROLLBACK), or NIL when HT is NIL."
+  (when ht
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (k v) (setf (gethash k copy) v)) ht)
+      copy)))
+
+(defun %pg-seq-catalog-snap (db)
+  (cons (%copy-seq-catalog-ht (gethash db *db-pg-sequences*))
+        (%copy-seq-catalog-ht (gethash db *db-temp-pg-sequences*))))
+
+(defun %pg-seq-catalog-restore (db snap)
+  (let ((m (car snap))
+        (tmp (cdr snap)))
+    (if m
+        (setf (gethash db *db-pg-sequences*) (%copy-seq-catalog-ht m))
+        (remhash db *db-pg-sequences*))
+    (if tmp
+        (setf (gethash db *db-temp-pg-sequences*) (%copy-seq-catalog-ht tmp))
+        (remhash db *db-temp-pg-sequences*))))
+
+(defun %pg-seq-tx-begin (db)
+  (when db
+    (with-type-catalog-lock
+      (setf (gethash db *db-pg-seq-tx-state*)
+            (make-pg-seq-tx-state :snapshot (%pg-seq-catalog-snap db))))))
+
+(defun %pg-seq-tx-commit (db)
+  (when db
+    (with-type-catalog-lock
+      (remhash db *db-pg-seq-tx-state*))))
+
+(defun %pg-seq-tx-rollback (db)
+  (when db
+    (with-type-catalog-lock
+      (let ((st (gethash db *db-pg-seq-tx-state*)))
+        (when (and st (pg-seq-tx-state-snapshot st))
+          (%pg-seq-catalog-restore db (pg-seq-tx-state-snapshot st)))
+        (remhash db *db-pg-seq-tx-state*)))))
+
+(defun %pg-seq-tx-savepoint (db name)
+  (when db
+    (with-type-catalog-lock
+      (let ((st (or (gethash db *db-pg-seq-tx-state*)
+                    (setf (gethash db *db-pg-seq-tx-state*)
+                          (make-pg-seq-tx-state :snapshot (%pg-seq-catalog-snap db))))))
+        (push (cons name (%pg-seq-catalog-snap db))
+              (pg-seq-tx-state-savepoints st))))))
+
+(defun %pg-seq-tx-release (db name)
+  (when db
+    (with-type-catalog-lock
+      (let ((st (gethash db *db-pg-seq-tx-state*)))
+        (when st
+          (let ((tail (member name (pg-seq-tx-state-savepoints st)
+                              :key #'car :test #'string=)))
+            (when tail
+              (setf (pg-seq-tx-state-savepoints st) (cdr tail)))))))))
+
+(defun %pg-seq-tx-rollback-to (db name)
+  (when db
+    (with-type-catalog-lock
+      (let ((st (gethash db *db-pg-seq-tx-state*)))
+        (when st
+          (let ((tail (member name (pg-seq-tx-state-savepoints st)
+                              :key #'car :test #'string=)))
+            (when tail
+              (setf (pg-seq-tx-state-savepoints st) tail)
+              (%pg-seq-catalog-restore db (cdar tail)))))))))
+
+(defun %pg-seq-name-temp-p (raw-name)
+  "T when RAW-NAME explicitly specifies the temp or pg_temp schema."
+  (when (stringp raw-name)
+    (multiple-value-bind (sc base) (db-schema-qualifier (pg-trim-ws raw-name))
+      (declare (ignore base))
+      (and sc (member (string-downcase sc) '("temp" "pg_temp") :test #'string=) t))))
+
+(defun %parse-pg-seq-ident-part (s start end)
+  "Parse one identifier segment S[START..END), handling optional double-quotes
+and returning (values NORMALIZED-STR OK-P)."
+  (let ((trimmed (pg-trim-ws (subseq s start end))))
+    (when (= (length trimmed) 0)
+      (return-from %parse-pg-seq-ident-part (values nil nil)))
+    (if (char= (char trimmed 0) #\")
+        (let ((len (length trimmed))
+              (out (make-string-output-stream))
+              (i 1))
+          (unless (and (>= len 2) (char= (char trimmed (1- len)) #\"))
+            (return-from %parse-pg-seq-ident-part (values nil nil)))
+          (loop while (< i (1- len)) do
+            (let ((ch (char trimmed i)))
+              (if (char= ch #\")
+                  (if (and (< (1+ i) (1- len)) (char= (char trimmed (1+ i)) #\"))
+                      (progn (write-char #\" out) (incf i 2))
+                      (return-from %parse-pg-seq-ident-part (values nil nil)))
+                  (progn (write-char ch out) (incf i)))))
+          (let ((res (get-output-stream-string out)))
+            (if (> (length res) 0)
+                (values (string-downcase res) t)
+                (values nil nil))))
+        (if (find #\" trimmed)
+            (values nil nil)
+            (values (string-downcase trimmed) t)))))
+
+(defun %split-pg-seq-name (raw-name)
+  "Split RAW-NAME into (values SCHEMA-LC-OR-NIL BASE-LC OK-P), supporting
+optional double-quoted identifiers and rejecting empty names or >1 unquoted dots."
+  (unless (stringp raw-name)
+    (return-from %split-pg-seq-name (values nil nil nil)))
+  (let* ((s (pg-trim-ws raw-name))
+         (len (length s))
+         (dot-pos nil)
+         (in-q nil))
+    (when (= len 0)
+      (return-from %split-pg-seq-name (values nil nil nil)))
+    (dotimes (i len)
+      (let ((ch (char s i)))
+        (cond
+          ((char= ch #\") (setq in-q (not in-q)))
+          ((and (char= ch #\.) (not in-q))
+           (if dot-pos
+               (return-from %split-pg-seq-name (values nil nil nil))
+               (setq dot-pos i))))))
+    (when in-q
+      (return-from %split-pg-seq-name (values nil nil nil)))
+    (if dot-pos
+        (multiple-value-bind (sc ok1) (%parse-pg-seq-ident-part s 0 dot-pos)
+          (multiple-value-bind (bn ok2) (%parse-pg-seq-ident-part s (1+ dot-pos) len)
+            (if (and ok1 ok2)
+                (values sc bn t)
+                (values nil nil nil))))
+        (multiple-value-bind (bn ok) (%parse-pg-seq-ident-part s 0 len)
+          (if ok
+              (values nil bn t)
+              (values nil nil nil))))))
+
+(defun %find-pg-sequence (db raw-name)
+  "Look up an ASQL-PG-SEQUENCE by RAW-NAME in DB (and DB's shared catalog if
+DB is an isolated session view). Returns the sequence struct or NIL."
+  (when (and db (stringp raw-name))
+    (multiple-value-bind (schema-lc base-lc ok) (%split-pg-seq-name raw-name)
+      (when ok
+        (let ((shared (asql-db-shared db)))
+          (with-type-catalog-lock
+            (cond
+              ((null schema-lc)
+               (or (let ((tht (gethash db *db-temp-pg-sequences*)))
+                     (and tht (gethash base-lc tht)))
+                   (let ((mht (gethash db *db-pg-sequences*)))
+                     (and mht (gethash base-lc mht)))
+                   (and shared
+                        (let ((smht (gethash shared *db-pg-sequences*)))
+                          (and smht (gethash base-lc smht))))))
+              ((or (string= schema-lc "temp") (string= schema-lc "pg_temp"))
+               (let ((tht (gethash db *db-temp-pg-sequences*)))
+                 (and tht (gethash base-lc tht))))
+              ((or (string= schema-lc "main") (string= schema-lc "public"))
+               (or (let ((mht (gethash db *db-pg-sequences*)))
+                     (and mht (gethash base-lc mht)))
+                   (and shared
+                        (let ((smht (gethash shared *db-pg-sequences*)))
+                          (and smht (gethash base-lc smht))))))
+              (t
+               (let ((key (concatenate 'string schema-lc "." base-lc)))
+                 (or (let ((mht (gethash db *db-pg-sequences*)))
+                       (and mht (gethash key mht)))
+                     (and shared
+                          (let ((smht (gethash shared *db-pg-sequences*)))
+                            (and smht (gethash key smht))))))))))))))
+
+(defun %pg-sequence-nextval (db seq)
+  "Advance SEQ atomically (non-transactionally), record per-session currval/lastval
+on DB, and return the generated integer value. Signals 2200H when exhausted and NO CYCLE."
+  (with-type-catalog-lock
+    (let* ((inc (asql-pg-sequence-increment seq))
+           (minv (asql-pg-sequence-minvalue seq))
+           (maxv (asql-pg-sequence-maxvalue seq))
+           (next
+             (if (not (asql-pg-sequence-called-p seq))
+                 (asql-pg-sequence-start seq)
+                 (let ((cand (+ (asql-pg-sequence-last-value seq) inc)))
+                   (cond
+                     ((> inc 0)
+                      (cond
+                        ((<= cand maxv) cand)
+                        ((asql-pg-sequence-cycle seq) minv)
+                        (t (error 'sql-runtime-error :code "2200H"
+                                  :message (format nil "nextval: reached maximum value of sequence \"~A\" (~D)"
+                                                   (asql-pg-sequence-name seq) maxv)))))
+                     (t
+                      (cond
+                        ((>= cand minv) cand)
+                        ((asql-pg-sequence-cycle seq) maxv)
+                        (t (error 'sql-runtime-error :code "2200H"
+                                  :message (format nil "nextval: reached minimum value of sequence \"~A\" (~D)"
+                                                   (asql-pg-sequence-name seq) minv))))))))))
+      (setf (asql-pg-sequence-last-value seq) next
+            (asql-pg-sequence-called-p seq) t)
+      (let ((sess (or (gethash db *db-pg-seq-session*)
+                      (setf (gethash db *db-pg-seq-session*)
+                            (make-pg-seq-session-state)))))
+        (setf (pg-seq-session-state-lastval sess) next
+              (pg-seq-session-state-lastval-set-p sess) t
+              (gethash seq (pg-seq-session-state-currvals sess)) next))
+      next)))
+
+(defun %pg-sequence-currval (db seq raw-name)
+  "Return the last value obtained by NEXTVAL on SEQ in this session, or signal 55000."
+  (with-type-catalog-lock
+    (let ((sess (gethash db *db-pg-seq-session*)))
+      (if sess
+          (multiple-value-bind (val found)
+              (gethash seq (pg-seq-session-state-currvals sess))
+            (if found
+                val
+                (error 'sql-runtime-error :code "55000"
+                       :message (format nil "currval of sequence \"~A\" is not yet defined in this session"
+                                        raw-name))))
+          (error 'sql-runtime-error :code "55000"
+                 :message (format nil "currval of sequence \"~A\" is not yet defined in this session"
+                                  raw-name))))))
+
+(defun %pg-sequence-lastval (db)
+  "Return the last value obtained by any NEXTVAL in this session, or signal 55000."
+  (with-type-catalog-lock
+    (let ((sess (gethash db *db-pg-seq-session*)))
+      (if (and sess (pg-seq-session-state-lastval-set-p sess))
+          (pg-seq-session-state-lastval sess)
+          (error 'sql-runtime-error :code "55000"
+                 :message "lastval is not yet defined in this session")))))
+
+(defun %pg-seq-type-bounds (raw-type)
+  "Return (values MIN MAX) for PostgreSQL sequence AS type specifier."
+  (let ((tname (cond ((stringp raw-type) (string-downcase (pg-trim-ws raw-type)))
+                     ((symbolp raw-type) (string-downcase (symbol-name raw-type)))
+                     (t ""))))
+    (cond
+      ((member tname '("smallint" "int2") :test #'string=)
+       (values +pg-seq-int2-min+ +pg-seq-int2-max+))
+      ((member tname '("integer" "int" "int4") :test #'string=)
+       (values +pg-seq-int4-min+ +pg-seq-int4-max+))
+      ((member tname '("bigint" "int8") :test #'string=)
+       (values +pg-seq-int8-min+ +pg-seq-int8-max+))
+      (t (error 'sql-runtime-error :code "22023"
+                :message (format nil "sequence type must be smallint, integer, or bigint, not ~S"
+                                 raw-type))))))
+
+(defun %parse-pg-sequence-options (opts)
+  "Validate and resolve STMT-CREATE-SEQUENCE-OPTIONS alist into
+(values START INCREMENT MINVALUE MAXVALUE CYCLE CACHE)."
+  (unless (%pg-proper-list-p opts)
+    (error 'sql-runtime-error :code "42601"
+           :message "sequence options must be a proper list"))
+  (let ((seen-inc nil) (inc 1)
+        (seen-start nil) (start nil)
+        (seen-min nil) (minv nil)
+        (seen-max nil) (maxv nil)
+        (seen-cycle nil) (cycle nil)
+        (seen-cache nil) (cache 1)
+        (seen-as nil) (type-min +pg-seq-int8-min+) (type-max +pg-seq-int8-max+))
+    (dolist (entry opts)
+      (unless (consp entry)
+        (error 'sql-runtime-error :code "42601"
+               :message (format nil "invalid sequence option entry: ~S" entry)))
+      (let ((k (car entry))
+            (v (cdr entry)))
+        (case k
+          (:increment
+           (when seen-inc
+             (error 'sql-runtime-error :code "42601" :message "conflicting or redundant options"))
+           (unless (integerp v)
+             (error 'sql-runtime-error :code "22023" :message "INCREMENT must be an integer"))
+           (setq seen-inc t inc v))
+          (:start
+           (when seen-start
+             (error 'sql-runtime-error :code "42601" :message "conflicting or redundant options"))
+           (unless (integerp v)
+             (error 'sql-runtime-error :code "22023" :message "START value must be an integer"))
+           (setq seen-start t start v))
+          (:minvalue
+           (when seen-min
+             (error 'sql-runtime-error :code "42601" :message "conflicting or redundant options"))
+           (cond
+             ((or (null v) (eq v :no-minvalue) (eq v :none))
+              (setq seen-min t minv nil))
+             ((integerp v)
+              (setq seen-min t minv v))
+             (t (error 'sql-runtime-error :code "22023" :message "MINVALUE must be an integer"))))
+          (:no-minvalue
+           (when seen-min
+             (error 'sql-runtime-error :code "42601" :message "conflicting or redundant options"))
+           (setq seen-min t minv nil))
+          (:maxvalue
+           (when seen-max
+             (error 'sql-runtime-error :code "42601" :message "conflicting or redundant options"))
+           (cond
+             ((or (null v) (eq v :no-maxvalue) (eq v :none))
+              (setq seen-max t maxv nil))
+             ((integerp v)
+              (setq seen-max t maxv v))
+             (t (error 'sql-runtime-error :code "22023" :message "MAXVALUE must be an integer"))))
+          (:no-maxvalue
+           (when seen-max
+             (error 'sql-runtime-error :code "42601" :message "conflicting or redundant options"))
+           (setq seen-max t maxv nil))
+          (:cycle
+           (when seen-cycle
+             (error 'sql-runtime-error :code "42601" :message "conflicting or redundant options"))
+           (setq seen-cycle t cycle (not (null v))))
+          (:no-cycle
+           (when seen-cycle
+             (error 'sql-runtime-error :code "42601" :message "conflicting or redundant options"))
+           (setq seen-cycle t cycle nil))
+          (:cache
+           (when seen-cache
+             (error 'sql-runtime-error :code "42601" :message "conflicting or redundant options"))
+           (unless (and (integerp v) (>= v 1))
+             (error 'sql-runtime-error :code "22023"
+                    :message (format nil "CACHE (~S) must be at least 1" v)))
+           (setq seen-cache t cache v))
+          (:as
+           (when seen-as
+             (error 'sql-runtime-error :code "42601" :message "conflicting or redundant options"))
+           (multiple-value-bind (lo hi) (%pg-seq-type-bounds v)
+             (setq seen-as t type-min lo type-max hi)))
+          (otherwise
+           (error 'sql-unsupported-error
+                  :message (format nil "unsupported CREATE SEQUENCE option: ~S" k))))))
+    (when (zerop inc)
+      (error 'sql-runtime-error :code "22023" :message "INCREMENT must not be zero"))
+    (when (or (< inc type-min) (> inc type-max))
+      (error 'sql-runtime-error :code "22023"
+             :message (format nil "INCREMENT (~D) is out of range for sequence data type" inc)))
+    (let ((eff-min (if minv minv (if (> inc 0) 1 type-min)))
+          (eff-max (if maxv maxv (if (> inc 0) type-max -1))))
+      (when (or (< eff-min type-min) (> eff-min type-max))
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "MINVALUE (~D) is out of range for sequence data type" eff-min)))
+      (when (or (< eff-max type-min) (> eff-max type-max))
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "MAXVALUE (~D) is out of range for sequence data type" eff-max)))
+      (unless (< eff-min eff-max)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "MINVALUE (~D) must be less than MAXVALUE (~D)"
+                                eff-min eff-max)))
+      (let ((eff-start (if seen-start start (if (> inc 0) eff-min eff-max))))
+        (when (< eff-start eff-min)
+          (error 'sql-runtime-error :code "22023"
+                 :message (format nil "START value (~D) cannot be less than MINVALUE (~D)"
+                                  eff-start eff-min)))
+        (when (> eff-start eff-max)
+          (error 'sql-runtime-error :code "22023"
+                 :message (format nil "START value (~D) cannot be more than MAXVALUE (~D)"
+                                  eff-start eff-max)))
+        (values eff-start inc eff-min eff-max cycle cache)))))
+
+(defun exec-create-sequence (db stmt)
+  "Execute PostgreSQL CREATE [TEMP|TEMPORARY] SEQUENCE [IF NOT EXISTS] [schema.]name [options...]."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE SEQUENCE is only supported in PostgreSQL dialect"))
+  (when (%holding-type-catalog-lock-p)
+    (error 'sql-unsupported-error
+           :message "CREATE SEQUENCE cannot run while holding the type catalog lock"))
+  (let ((raw-name (and (fboundp 'asql.sql::stmt-create-sequence-name)
+                       (funcall 'asql.sql::stmt-create-sequence-name stmt)))
+        (temp-flag (and (fboundp 'asql.sql::stmt-create-sequence-temp)
+                        (funcall 'asql.sql::stmt-create-sequence-temp stmt)))
+        (if-not-exists (and (fboundp 'asql.sql::stmt-create-sequence-if-not-exists)
+                            (funcall 'asql.sql::stmt-create-sequence-if-not-exists stmt)))
+        (opts (and (fboundp 'asql.sql::stmt-create-sequence-options)
+                   (funcall 'asql.sql::stmt-create-sequence-options stmt))))
+    (multiple-value-bind (schema-lc base-lc ok) (%split-pg-seq-name raw-name)
+      (unless ok
+        (error 'sql-runtime-error :code "42601"
+               :message (format nil "invalid sequence name: ~S" raw-name)))
+      (let ((eff-temp nil)
+            (eff-schema "public")
+            (key base-lc))
+        (cond
+          ((and schema-lc (member schema-lc '("temp" "pg_temp") :test #'string=))
+           (setq eff-temp t eff-schema "pg_temp" key base-lc))
+          ((and temp-flag schema-lc)
+           (error 'sql-runtime-error :code "42P16"
+                  :message (format nil "cannot create temporary sequence in non-temporary schema \"~A\""
+                                   schema-lc)))
+          (temp-flag
+           (setq eff-temp t eff-schema "pg_temp" key base-lc))
+          ((or (null schema-lc) (string= schema-lc "main") (string= schema-lc "public"))
+           (setq eff-temp nil eff-schema "public" key base-lc))
+          (t
+           (unless (and (fboundp 'schema-exists-p)
+                        (funcall 'schema-exists-p db schema-lc))
+             (error 'sql-runtime-error :code "3F000"
+                    :message (format nil "schema \"~A\" does not exist" schema-lc)))
+           (setq eff-temp nil
+                 eff-schema schema-lc
+                 key (concatenate 'string schema-lc "." base-lc))))
+        ;; Validate all options before touching the catalog (even for IF NOT EXISTS).
+        (multiple-value-bind (start inc minv maxv cycle cache)
+            (%parse-pg-sequence-options opts)
+          (let ((created-p nil)
+                (shared (and (not eff-temp) (asql-db-shared db))))
+            (with-type-catalog-lock
+              (let* ((target-ht (if eff-temp
+                                    (or (gethash db *db-temp-pg-sequences*)
+                                        (setf (gethash db *db-temp-pg-sequences*)
+                                              (make-hash-table :test 'equal)))
+                                    (or (gethash db *db-pg-sequences*)
+                                        (setf (gethash db *db-pg-sequences*)
+                                              (make-hash-table :test 'equal)))))
+                     (shared-ht (and shared (gethash shared *db-pg-sequences*)))
+                     (rel-ht (if eff-temp (db-temp-tables db) (asql-db-tables db)))
+                     (dup-p (or (nth-value 1 (gethash key target-ht))
+                                (and shared-ht (nth-value 1 (gethash key shared-ht)))
+                                (and rel-ht (nth-value 1 (gethash key rel-ht))))))
+                (cond
+                  ((and dup-p if-not-exists) nil)
+                  (dup-p
+                   (error 'sql-runtime-error :code "42P07"
+                          :message (format nil "relation \"~A\" already exists" raw-name)))
+                  (t
+                   (setf (gethash key target-ht)
+                         (make-asql-pg-sequence
+                          :name key
+                          :schema eff-schema
+                          :temp eff-temp
+                          :start start
+                          :increment inc
+                          :minvalue minv
+                          :maxvalue maxv
+                          :cycle cycle
+                          :cache cache))
+                   (setq created-p t)))))
+            (when (and created-p (not eff-temp))
+              (db-mark-schema-dirty db))
+            (make-exec-result :command-p t :tag "CREATE SEQUENCE")))))))
+
+(defvar *orig-eval-func* (symbol-function 'eval-func))
+
+(defun eval-func (e ec)
+  "Extend EVAL-FUNC with PostgreSQL sequence catalog lookup for nextval/currval/lastval
+while delegating all other calls and error cases to the original EVAL-FUNC."
+  (when (and (postgres-dialect-p)
+             (not (func-expr-over e))
+             (ectx-db ec))
+    (let ((raw-name (string-downcase (func-expr-name e)))
+          (args (func-expr-args e))
+          (db (ectx-db ec)))
+      (cond
+        ((and (string= raw-name "nextval") (= (length args) 1))
+         (let ((arg (eval-expr (first args) ec)))
+           (when (sql-null-p arg)
+             (return-from eval-func +sql-null+))
+           (let* ((name (sql-to-text arg))
+                  (seq (%find-pg-sequence db name)))
+             (if seq
+                 (return-from eval-func (%pg-sequence-nextval db seq))
+                 (error 'sql-runtime-error :code "42P01"
+                        :message (format nil "relation \"~A\" does not exist" name))))))
+        ((and (string= raw-name "currval") (= (length args) 1))
+         (let ((arg (eval-expr (first args) ec)))
+           (when (sql-null-p arg)
+             (return-from eval-func +sql-null+))
+           (let* ((name (sql-to-text arg))
+                  (seq (%find-pg-sequence db name)))
+             (if seq
+                 (return-from eval-func (%pg-sequence-currval db seq name))
+                 (error 'sql-runtime-error :code "42P01"
+                        :message (format nil "relation \"~A\" does not exist" name))))))
+        ((and (string= raw-name "lastval") (null args))
+         (return-from eval-func (%pg-sequence-lastval db))))))
+  (funcall *orig-eval-func* e ec))
+
 (defun %alter-multi-stmt-p (stmt)
   "T when STMT is a multi-action ALTER TABLE node: (cons :alter-multi actions)."
   (and (consp stmt) (eq (car stmt) :alter-multi)))
@@ -2583,6 +3143,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-create-schema-p stmt) (stmt-drop-schema-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
+      (%stmt-create-sequence-p stmt)
       (asql.sql::stmt-attach-partition-p stmt)
       (asql.sql::stmt-detach-partition-p stmt)
       (asql.sql::stmt-create-function-p stmt)
@@ -2609,6 +3170,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-create-schema-p stmt) (stmt-drop-schema-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
+      (%stmt-create-sequence-p stmt)
       (asql.sql::stmt-attach-partition-p stmt)
       (asql.sql::stmt-detach-partition-p stmt)
       (asql.sql::stmt-create-function-p stmt)
@@ -2632,6 +3194,12 @@ during tx-replay-into-shared regardless of later shadowing)."
       (and (%stmt-create-domain-p stmt)
            (fboundp 'asql.sql::stmt-create-domain-temp)
            (funcall 'asql.sql::stmt-create-domain-temp stmt))
+      (and (%stmt-create-sequence-p stmt)
+           (or (and (fboundp 'asql.sql::stmt-create-sequence-temp)
+                    (funcall 'asql.sql::stmt-create-sequence-temp stmt))
+               (and (fboundp 'asql.sql::stmt-create-sequence-name)
+                    (%pg-seq-name-temp-p
+                     (funcall 'asql.sql::stmt-create-sequence-name stmt)))))
       (and (stmt-create-trigger-p stmt) (stmt-create-trigger-temp stmt))
       (and (asql.sql::stmt-create-function-p stmt)
            (asql.sql::stmt-create-function-temp-p stmt))
@@ -3217,6 +3785,7 @@ containing only resolved permanent target names when mixed."
                             (setf (gethash db *tx-drop-domain-perm-names*)
                                   (cons stmt perm-names))))
                         res))
+                     ((%stmt-create-sequence-p stmt) (exec-create-sequence db stmt))
                      ((stmt-create-trigger-p stmt) (exec-create-trigger db stmt))
                      ((stmt-drop-trigger-p stmt) (exec-drop-trigger db stmt))
                      ((%alter-multi-stmt-p stmt)
@@ -3305,7 +3874,8 @@ containing only resolved permanent target names when mixed."
                      ((stmt-begin-p stmt)
                       (prog1 (exec-begin db)
                         (%type-tx-begin db)
-                        (%deferred-constraints-tx-begin db)))
+                        (%deferred-constraints-tx-begin db)
+                        (%pg-seq-tx-begin db)))
                      ((stmt-commit-p stmt)
                       ;; Persist attached dirty DBs BEFORE exec-commit clears tx-active /
                       ;; tx-snapshot, so a 40001/55P03/I/O failure on aux leaves main
@@ -3315,27 +3885,32 @@ containing only resolved permanent target names when mixed."
                         (funcall 'attach-persist-attached-dbs db))
                       (prog1 (exec-commit db)
                         (%type-tx-commit db)
-                        (%deferred-constraints-tx-commit db)))
+                        (%deferred-constraints-tx-commit db)
+                        (%pg-seq-tx-commit db)))
                      ((stmt-rollback-p stmt)
                       (unwind-protect
                            (prog1 (exec-rollback db)
                              (%type-tx-rollback db)
-                             (%deferred-constraints-tx-rollback db))
+                             (%deferred-constraints-tx-rollback db)
+                             (%pg-seq-tx-rollback db))
                         (%invalidate-index-flags-cache)))
                      ((stmt-rollback-to-p stmt)
                       (unwind-protect
                            (prog1 (exec-rollback-to db (stmt-rollback-to-name stmt))
                              (%type-tx-rollback-to db (stmt-rollback-to-name stmt))
-                             (%deferred-constraints-tx-rollback-to db (stmt-rollback-to-name stmt)))
+                             (%deferred-constraints-tx-rollback-to db (stmt-rollback-to-name stmt))
+                             (%pg-seq-tx-rollback-to db (stmt-rollback-to-name stmt)))
                         (%invalidate-index-flags-cache)))
                      ((stmt-savepoint-p stmt)
                       (prog1 (exec-savepoint db (stmt-savepoint-name stmt))
                         (%type-tx-savepoint db (stmt-savepoint-name stmt))
-                        (%deferred-constraints-tx-savepoint db (stmt-savepoint-name stmt))))
+                        (%deferred-constraints-tx-savepoint db (stmt-savepoint-name stmt))
+                        (%pg-seq-tx-savepoint db (stmt-savepoint-name stmt))))
                      ((stmt-release-p stmt)
                       (prog1 (exec-release db (stmt-release-name stmt))
                         (%type-tx-release db (stmt-release-name stmt))
-                        (%deferred-constraints-tx-release db (stmt-release-name stmt))))
+                        (%deferred-constraints-tx-release db (stmt-release-name stmt))
+                        (%pg-seq-tx-release db (stmt-release-name stmt))))
                      ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
                      ((asql.sql::stmt-set-constraints-p stmt) (exec-set-constraints db stmt))
                      ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
@@ -4119,7 +4694,11 @@ TEMP views, and TEMP autoinc entries.  Delegates permanent tables to ddl.lisp."
                                                           (mapcar (lambda (e)
                                                                     (rename-table-in-expr e old new))
                                                                   ks)))
-                                        :key-texts (asql-index-key-texts ix)))
+                                        :key-texts (asql-index-key-texts ix)
+                                        :key-colls (and (asql-index-key-colls ix)
+                                                        (copy-list (asql-index-key-colls ix)))
+                                        :key-opclasses (and (asql-index-key-opclasses ix)
+                                                            (copy-list (asql-index-key-opclasses ix)))))
                                  idx-updates)))
                        ti)
               (when ttrg
