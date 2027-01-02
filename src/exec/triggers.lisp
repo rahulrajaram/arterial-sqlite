@@ -416,6 +416,16 @@ error rolls every table back to its pre-statement rows, unless RAISE(FAIL)."
      (trigger-scan-from fn (join-ref-right ref))
      (when (join-ref-on ref) (trigger-scan-expr fn (join-ref-on ref))))))
 
+(defun %trigger-scan-set-entry (fn entry)
+  "Scan the RHS expression or query of assignment ENTRY (plain or :MULTI-COL)."
+  (let ((e (%assignment-entry-expr entry)))
+    (when e
+      (if (and (%multi-col-set-p entry)
+               (not (subquery-expr-p e))
+               (%multi-col-subquery-stmt e))
+          (trigger-scan-query fn e)
+          (trigger-scan-expr fn e)))))
+
 (defun trigger-scan-query (fn q)
   (cond
     ((stmt-select-p q)
@@ -445,13 +455,15 @@ error rolls every table back to its pre-statement rows, unless RAISE(FAIL)."
      (dolist (row (stmt-insert-rows q))
        (dolist (e row) (trigger-scan-expr fn e)))
      (when (stmt-insert-query q) (trigger-scan-query fn (stmt-insert-query q)))
-     (dolist (s (stmt-insert-upsert-sets q)) (trigger-scan-expr fn (cdr s)))
+     (dolist (s (stmt-insert-upsert-sets q))
+       (%trigger-scan-set-entry fn s))
      (when (stmt-insert-upsert-where q)
        (trigger-scan-expr fn (stmt-insert-upsert-where q)))
      (dolist (it (stmt-insert-returning q))
        (trigger-scan-expr fn (select-item-expr it))))
     ((stmt-update-p q)
-     (dolist (s (stmt-update-sets q)) (trigger-scan-expr fn (cdr s)))
+     (dolist (s (stmt-update-sets q))
+       (%trigger-scan-set-entry fn s))
      (when (stmt-update-from q) (trigger-scan-from fn (stmt-update-from q)))
      (when (stmt-update-where q) (trigger-scan-expr fn (stmt-update-where q)))
      (dolist (it (stmt-update-returning q))
@@ -519,6 +531,16 @@ error rolls every table back to its pre-statement rows, unless RAISE(FAIL)."
      (when (join-ref-on ref)
        (%validate-trigger-expr (join-ref-on ref) cnames allow-new allow-old join-shadowed)))))
 
+(defun %validate-trigger-set-entry (entry cnames allow-new allow-old shadowed)
+  "Validate NEW/OLD references in assignment ENTRY (plain or :MULTI-COL)."
+  (let ((e (%assignment-entry-expr entry)))
+    (when e
+      (if (and (%multi-col-set-p entry)
+               (not (subquery-expr-p e))
+               (%multi-col-subquery-stmt e))
+          (%validate-trigger-query e cnames allow-new allow-old shadowed)
+          (%validate-trigger-expr e cnames allow-new allow-old shadowed)))))
+
 (defun %validate-trigger-query (q cnames allow-new allow-old shadowed)
   (cond
     ((stmt-select-p q)
@@ -563,7 +585,7 @@ error rolls every table back to its pre-statement rows, unless RAISE(FAIL)."
      (when (stmt-insert-query q)
        (%validate-trigger-query (stmt-insert-query q) cnames allow-new allow-old shadowed))
      (dolist (s (stmt-insert-upsert-sets q))
-       (%validate-trigger-expr (cdr s) cnames allow-new allow-old shadowed))
+       (%validate-trigger-set-entry s cnames allow-new allow-old shadowed))
      (when (stmt-insert-upsert-where q)
        (%validate-trigger-expr (stmt-insert-upsert-where q) cnames allow-new allow-old shadowed))
      (dolist (it (stmt-insert-returning q))
@@ -574,7 +596,7 @@ error rolls every table back to its pre-statement rows, unless RAISE(FAIL)."
                         (%trigger-from-aliases (stmt-update-from q))
                         shadowed)))
        (dolist (s (stmt-update-sets q))
-         (%validate-trigger-expr (cdr s) cnames allow-new allow-old sh))
+         (%validate-trigger-set-entry s cnames allow-new allow-old sh))
        (when (stmt-update-from q)
          (%validate-trigger-from (stmt-update-from q) cnames allow-new allow-old shadowed sh))
        (when (stmt-update-where q)

@@ -452,7 +452,7 @@ class TestPgW48S237Engine(unittest.TestCase):
                         (mk-subq "SELECT i.b || ', Correlated', i.a FROM up_t i WHERE i.a = up_t.a"))))
       (let ((res (exec-statement-1 db ins nil)))
         (format t "KV:upsert_corr:~A~%" (fmt-rows (exec-result-rows res)))))
-    ;; S235 (:target-elems ...) guard raises 42P10 instead of bogus 42703 / crash
+    ;; S235/S240 (:target-elems ...) now matches PK (a) cleanly in Wave 49 (was 42P10 stub in S237)
     (capture-err "target_elems_guard"
       (lambda ()
         (let ((ins (p1 "INSERT INTO up_t VALUES (9, 'X') ON CONFLICT(a) DO NOTHING")))
@@ -470,7 +470,7 @@ class TestPgW48S237Engine(unittest.TestCase):
         self.assertEqual(kv["log_after_ok"], "10,20,11;30,40,31")
         self.assertEqual(kv["upsert_uncorr"], "1,Foo")
         self.assertEqual(kv["upsert_corr"], "1,Foo, Correlated;3,Zoo, Correlated")
-        self.assertTrue(kv["target_elems_guard"].startswith("ERR:42P10:"), kv["target_elems_guard"])
+        self.assertEqual(kv["target_elems_guard"], "OK", kv["target_elems_guard"])
 
     def test_astra_audit_regressions(self) -> None:
         expr = r'''

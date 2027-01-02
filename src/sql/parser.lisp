@@ -1193,8 +1193,10 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
                                   left
                                   (progn (expect-kw *kw-false*)
                                          (make-unary-expr :op :not :arg left))))
-                   (then-v (make-lit-expr :value (if neg 0 1)))
-                   (else-v (make-lit-expr :value (if neg 1 0))))
+                   (then-v (make-lit-expr :value (if neg 0 1)
+                                          :bool-p (postgres-dialect-p)))
+                   (else-v (make-lit-expr :value (if neg 1 0)
+                                          :bool-p (postgres-dialect-p))))
               (make-case-expr :operand nil
                               :whens (list (cons cond-expr then-v))
                               :else else-v)))
@@ -3255,12 +3257,9 @@ the whole query."
         ;; an explicit ON / USING would silently contradict it: refuse loudly.
         (when (and natural (or on using))
           (syntax-err "a NATURAL join may not have an ON or USING clause"))
-        ;; Integration note: once join-ref in ast.lisp adds :alias and select.lisp
-        ;; scopes USING alias columns, pass :alias using-alias instead of refusing.
-        (when using-alias
-          (unsupported "JOIN ... USING (...) AS alias is not supported"))
         (setq left (make-join-ref :type jtype :left left :right right
-                                  :on on :using using :natural natural))))))
+                                  :on on :using using :natural natural
+                                  :using-alias using-alias))))))
 
 (defun parse-join-type ()
   "Consume a join introducer.  Returns (KIND . NATURAL-P), or NIL when the next
@@ -6341,15 +6340,25 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
 (defun parse-set ()
   (expect-kw "set")
   (when (and (postgres-dialect-p) (accept-kw "constraints"))
-    (if (accept-kw "all")
-        nil
-        (loop
-          (parse-table-name "constraint name")
-          (unless (accept-punct ",") (return))))
-    (cond ((accept-kw "deferred") nil)
-          ((accept-kw "immediate") nil)
-          (t (syntax-err "expected DEFERRED or IMMEDIATE after SET CONSTRAINTS")))
-    (unsupported "SET CONSTRAINTS is not supported"))
+    (let ((all-p nil)
+          (names nil)
+          (deferred-p nil))
+      (if (accept-kw "all")
+          (setq all-p t)
+          (loop
+            (when (and (or (kw-at-p 0 "deferred")
+                           (kw-at-p 0 "immediate"))
+                       (not (punct-at-p 1 ".")))
+              (syntax-err "expected constraint name after SET CONSTRAINTS"))
+            (push (parse-table-name "constraint name") names)
+            (unless (accept-punct ",") (return))))
+      (cond ((accept-kw "deferred") (setq deferred-p t))
+            ((accept-kw "immediate") (setq deferred-p nil))
+            (t (syntax-err "expected DEFERRED or IMMEDIATE after SET CONSTRAINTS")))
+      (return-from parse-set
+        (make-stmt-set-constraints :names (nreverse names)
+                                   :all-p all-p
+                                   :deferred-p deferred-p))))
   ;; optional scope word: SET SESSION x = 1 / SET LOCAL x = 1
   (let ((saw-session (cond ((accept-kw "session") t)
                            ((accept-kw "local") nil)
