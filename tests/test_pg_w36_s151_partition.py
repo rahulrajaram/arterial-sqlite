@@ -397,6 +397,131 @@ class TestW36S151PartitionCatalog(unittest.TestCase):
         out = _run_lisp(expr, dialect="sqlite")
         self.assertIn("SQLITE_PARITY_OK", out)
 
+    def test_astra_audit_regressions(self) -> None:
+        expr = r'''
+(labels ((assert-true (cond msg)
+           (unless cond (error "ASSERT-FAIL: ~A" msg)))
+         (assert-sqlstate (fn expected msg)
+           (let ((got nil))
+             (handler-case (funcall fn)
+               (sql-runtime-error (e)
+                 (setq got (asql.util:asql-error-code e))))
+             (unless (and got (string= got expected))
+               (error "ASSERT-FAIL: ~A (expected ~A got ~S)" msg expected got))))
+         (exec-sql (db sql)
+           (exec-statement-1 db (asql.sql:parse-sql sql) nil)))
+  (let ((db (open-db ":memory:")))
+    ;; P1 #1: unpartitioned TEMP table shadows public partitioned table
+    (exec-sql db "CREATE TABLE sh_tbl (k INT)")
+    (register-partitioned-table db "sh_tbl" :range '("k"))
+    (exec-sql db "CREATE TEMP TABLE sh_tbl (k INT)")
+    (assert-true (null (find-partition-def db "sh_tbl"))
+                 "unpartitioned temp table must shadow public partitioned table")
+    (assert-true (not (null (find-partition-def db "public.sh_tbl")))
+                 "explicit public.sh_tbl still visible")
+    (assert-sqlstate (lambda () (find-partition-for-row db "sh_tbl" '(1)))
+                     "42P17" "find-partition-for-row shadowed by unpartitioned temp")
+    (assert-sqlstate (lambda () (exec-detach-partition db "sh_tbl" "x"))
+                     "42P17" "detach shadowed by unpartitioned temp")
+
+    ;; P2 #6: :temp t rejects public-only table
+    (exec-sql db "CREATE TABLE pub_only (k INT)")
+    (assert-sqlstate
+     (lambda () (register-partitioned-table db "pub_only" :range '("k") :temp t))
+     "42P01" ":temp t must require table in db-temp-tables")
+
+    ;; P1 #2: child schema identity & cross-persistence rejection
+    (exec-sql db "CREATE TABLE perm_p (k INT)")
+    (register-partitioned-table db "perm_p" :range '("k"))
+    (exec-sql db "CREATE TEMP TABLE temp_c (k INT)")
+    (assert-sqlstate
+     (lambda () (exec-attach-partition db "perm_p" "temp_c"
+                  (make-asql-partition-bound :kind :range :from '(0) :to '(10))))
+     "42P17" "perm parent rejects temp child")
+    (exec-sql db "CREATE TEMP TABLE temp_p (k INT)")
+    (register-partitioned-table db "pg_temp.temp_p" :range '("k"))
+    (exec-sql db "CREATE TABLE perm_c (k INT)")
+    (assert-sqlstate
+     (lambda () (exec-attach-partition db "pg_temp.temp_p" "perm_c"
+                  (make-asql-partition-bound :kind :range :from '(0) :to '(10))))
+     "42P17" "temp parent rejects perm child")
+    ;; Same-persistence temp->temp works and records child-temp-p = T
+    (exec-attach-partition db "pg_temp.temp_p" "pg_temp.temp_c"
+      (make-asql-partition-bound :kind :range :from '(0) :to '(10)))
+    (assert-true (asql-partition-bound-child-temp-p
+                  (first (asql-partition-def-children (find-partition-def db "pg_temp.temp_p"))))
+                 "child-temp-p recorded")
+    (assert-sqlstate
+     (lambda () (exec-detach-partition db "pg_temp.temp_p" "public.temp_c"))
+     "42P17" "detach public.temp_c does not match pg_temp.temp_c")
+    (exec-detach-partition db "pg_temp.temp_p" "pg_temp.temp_c")
+
+    ;; P1 #3: child already attached to another parent & cycle rejection
+    (exec-sql db "CREATE TABLE p_a (k INT)")
+    (exec-sql db "CREATE TABLE p_b (k INT)")
+    (exec-sql db "CREATE TABLE shared_c (k INT)")
+    (register-partitioned-table db "p_a" :range '("k"))
+    (register-partitioned-table db "p_b" :range '("k"))
+    (exec-attach-partition db "p_a" "shared_c"
+      (make-asql-partition-bound :kind :range :from '(0) :to '(10)))
+    (assert-sqlstate
+     (lambda () (exec-attach-partition db "p_b" "shared_c"
+                  (make-asql-partition-bound :kind :range :from '(0) :to '(10))))
+     "42P17" "child already attached to another parent")
+    ;; Sub-partition cycle: p_a -> sub_p -> p_a must fail
+    (exec-sql db "CREATE TABLE sub_p (k INT)")
+    (register-partitioned-table db "sub_p" :range '("k"))
+    (exec-attach-partition db "p_a" "sub_p"
+      (make-asql-partition-bound :kind :range :from '(10) :to '(20)))
+    (assert-sqlstate
+     (lambda () (exec-attach-partition db "sub_p" "p_a"
+                  (make-asql-partition-bound :kind :range :from '(10) :to '(15))))
+     "42P17" "cycle attachment rejected")
+
+    ;; P1 #4: HASH skips NULLs (all-NULL -> seed 0 -> rem 0) and canonicalizes 2 vs 2.0
+    (assert-true (= (%pg-partition-hash-value (list +sql-null+ +sql-null+)) 0)
+                 "all-NULL hashes to 0")
+    (assert-true (= (%pg-partition-hash-value (list 2))
+                    (%pg-partition-hash-value (list 2.0d0)))
+                 "integer 2 and float 2.0 hash identically")
+    (assert-true (= (%pg-partition-hash-value (list +sql-null+ 42))
+                    (%pg-partition-hash-value (list 42)))
+                 "NULL skipped in hash mixing")
+
+    ;; P2 #7: RANGE sentinel suffix validation
+    (exec-sql db "CREATE TABLE rg (a INT, b INT)")
+    (exec-sql db "CREATE TABLE rg_c (a INT, b INT)")
+    (register-partitioned-table db "rg" :range '("a" "b"))
+    (assert-sqlstate
+     (lambda () (exec-attach-partition db "rg" "rg_c"
+                  (make-asql-partition-bound :kind :range :from '(:minvalue 5) :to '(10 10))))
+     "42P17" "MINVALUE followed by value rejected")
+    (assert-sqlstate
+     (lambda () (exec-attach-partition db "rg" "rg_c"
+                  (make-asql-partition-bound :kind :range :from '(0 0) :to '(:maxvalue 5))))
+     "42P17" "MAXVALUE followed by value rejected")
+    (assert-sqlstate
+     (lambda () (exec-attach-partition db "rg" "rg_c"
+                  (make-asql-partition-bound :kind :range :from '(:minvalue :maxvalue) :to '(10 10))))
+     "42P17" "MINVALUE followed by MAXVALUE rejected")
+
+    ;; P2 #8: HASH modulus divisibility rule (4 and 6 incompatible)
+    (exec-sql db "CREATE TABLE hh (id INT)")
+    (exec-sql db "CREATE TABLE hh_0 (id INT)")
+    (exec-sql db "CREATE TABLE hh_1 (id INT)")
+    (register-partitioned-table db "hh" :hash '("id"))
+    (exec-attach-partition db "hh" "hh_0"
+      (make-asql-partition-bound :kind :hash :modulus 4 :remainder 0))
+    (assert-sqlstate
+     (lambda () (exec-attach-partition db "hh" "hh_1"
+                  (make-asql-partition-bound :kind :hash :modulus 6 :remainder 1)))
+     "42P17" "incompatible hash moduli 4 and 6 rejected")
+
+    (format t "ALL_ASTRA_AUDIT_REGRESSIONS_OK~%")))
+'''
+        out = _run_lisp(expr, dialect="pg")
+        self.assertIn("ALL_ASTRA_AUDIT_REGRESSIONS_OK", out)
+
 
 if __name__ == "__main__":
     unittest.main()
