@@ -534,6 +534,173 @@ class TestPgW46S223DdlCore(unittest.TestCase):
         )
         self.assertIn("OK-ROLLBACK", out)
 
+    def test_pg_astra_audit_fixes(self):
+        out = _run_lisp(
+            HELPERS
+            + r'''
+;; 1. P1: Reject attached-schema targets up front before register-schema or any mutation
+(let ((db (open-db ":memory:")))
+  (exec-sql db "ATTACH DATABASE ':memory:' AS aux")
+  (let ((calls-before (length *mock-register-calls*)))
+    (assert-sqlstate
+     (lambda ()
+       (exec-create-schema db
+         (make-stmt-create-schema
+          :name "att_sch"
+          :elements (list (make-stmt-create-table
+                           :name "aux.t1"
+                           :columns (list (make-col-def :name "a" :type "integer" :type-given t)))))))
+     "0A000" "reject attached table target")
+    (assert-eq (length *mock-register-calls*) calls-before "register-schema not called for aux table")
+    (assert-true (not (schema-exists-p db "att_sch")) "schema not created for aux table")
+
+    (assert-sqlstate
+     (lambda ()
+       (exec-create-schema db
+         (make-stmt-create-schema
+          :name "att_idx_sch"
+          :elements (list (make-stmt-create-index :name "idx1" :table "aux.t1" :columns '("a"))))))
+     "0A000" "reject attached index table target")
+    (assert-eq (length *mock-register-calls*) calls-before "register-schema not called for aux index")
+
+    (assert-sqlstate
+     (lambda ()
+       (exec-create-schema db
+         (make-stmt-create-schema
+          :name "att_vw_sch"
+          :elements (list (make-stmt-create-view :name "aux.v1" :query-text "SELECT 1")))))
+     "0A000" "reject attached view target")
+    (assert-eq (length *mock-register-calls*) calls-before "register-schema not called for aux view")))
+
+;; 2. P1: View and CTAS source references qualified using local-names (non-mutating, CTE-safe)
+(let ((db (open-db ":memory:")))
+  (exec-sql db "CREATE TABLE pub_src (id int)")
+  (exec-sql db "INSERT INTO pub_src VALUES (7)")
+  (let* ((tbl-t (make-stmt-create-table
+                 :name "t"
+                 :columns (list (make-col-def :name "id" :type "integer" :type-given t))))
+         (vw-v (make-stmt-create-view
+                :name "v"
+                :query-text "SELECT id FROM t"))
+         (vw-join (make-stmt-create-view
+                   :name "vj"
+                   :query-text "SELECT a.id FROM t a, pub_src b WHERE a.id = b.id AND 'FROM t' <> ''"))
+         (vw-cte (make-stmt-create-view
+                  :name "vc"
+                  :query-text "WITH t AS (SELECT 42 AS id) SELECT id FROM t"))
+         (vw-extract (make-stmt-create-view
+                      :name "ve"
+                      :query-text "SELECT EXTRACT(YEAR FROM t.id) FROM t"))
+         (vw-self (make-stmt-create-view
+                   :name "vself"
+                   :query-text "SELECT * FROM vself"))
+         (ctas-q (parse-one "SELECT id FROM t UNION ALL SELECT id FROM pub_src"))
+         (ctas (make-stmt-create-table-as :name "t2" :query ctas-q))
+         (ctas-cte-q (parse-one "WITH t AS (SELECT 9 AS id) SELECT id FROM t"))
+         (ctas-cte (make-stmt-create-table-as :name "t3" :query ctas-cte-q)))
+    (exec-create-schema db
+      (make-stmt-create-schema
+       :name "s_view"
+       :elements (list tbl-t vw-v vw-join vw-cte vw-extract vw-self ctas ctas-cte)))
+
+    ;; Rewritten view query-text binds local table refs to s_view.t, leaves pub_src/CTEs/literals/EXTRACT alone
+    (assert-eq (asql-view-query-text (gethash "s_view.v" (db-main-views db)))
+               "SELECT id FROM s_view.t" "view source qualified")
+    (assert-eq (asql-view-query-text (gethash "s_view.vj" (db-main-views db)))
+               "SELECT a.id FROM s_view.t a, pub_src b WHERE a.id = b.id AND 'FROM t' <> ''"
+               "view comma-join qualified, literal and pub_src untouched")
+    (assert-eq (asql-view-query-text (gethash "s_view.vc" (db-main-views db)))
+               "WITH t AS (SELECT 42 AS id) SELECT id FROM t" "view CTE not shadowed")
+    (assert-eq (asql-view-query-text (gethash "s_view.ve" (db-main-views db)))
+               "SELECT EXTRACT(YEAR FROM t.id) FROM s_view.t" "EXTRACT FROM untouched, outer FROM qualified")
+    (assert-eq (asql-view-query-text (gethash "s_view.vself" (db-main-views db)))
+               "SELECT * FROM s_view.vself" "view self-reference qualified")
+
+    ;; Executing view and CTAS works end-to-end via relation-resolve!
+    (exec-sql db "INSERT INTO s_view.t VALUES (101)")
+    (let ((vres (exec-sql db "SELECT id FROM s_view.v")))
+      (assert-eq (result-rows vres) '((101)) "SELECT from s_view.v resolves s_view.t"))
+    (let ((cres (exec-sql db "SELECT id FROM s_view.t2 ORDER BY id")))
+      (assert-eq (result-rows cres) '((7)) "CTAS t2 saw empty s_view.t + pub_src=7"))
+    (let ((c3res (exec-sql db "SELECT id FROM s_view.t3")))
+      (assert-eq (result-rows c3res) '((9)) "CTAS t3 respected CTE t=9"))
+
+    ;; Original caller ASTs NOT mutated
+    (assert-eq (stmt-create-view-query-text vw-v) "SELECT id FROM t" "vw-v unmutated")
+    (assert-eq (asql.sql::table-ref-schema
+                (let ((fr (stmt-select-from (stmt-setop-left ctas-q))))
+                  (if (consp fr) (first fr) fr)))
+               nil "ctas-q left table-ref schema unmutated")
+    (assert-eq (asql.sql::table-ref-schema
+                (let ((fr (stmt-select-from (stmt-with-query ctas-cte-q))))
+                  (if (consp fr) (first fr) fr)))
+               nil "ctas-cte-q table-ref schema unmutated")
+    ;; Quoted identifier rewrite uses exact opening-quote start index
+    (let ((lns (make-hash-table :test 'equal)))
+      (setf (gethash "t" lns) t)
+      (setf (gethash "a\"b" lns) t)
+      (assert-eq (%schema-qualify-view-sql "s_view" lns "SELECT id FROM \"t\"")
+                 "SELECT id FROM s_view.\"t\"" "quoted ident rewritten cleanly")
+      (assert-eq (%schema-qualify-view-sql "s_view" lns "SELECT * FROM \"a\"\"b\"")
+                 "SELECT * FROM s_view.\"a\"\"b\"" "escaped quoted ident rewritten cleanly"))))
+
+;; 3. P2: take-type-snap NIL fails before calling register-schema
+(let ((db (open-db ":memory:"))
+      (orig-safe (symbol-function '%safe-type-catalog-snapshot))
+      (calls-before (length *mock-register-calls*)))
+  (setf (fdefinition '%safe-type-catalog-snapshot) (lambda (d) (declare (ignore d)) nil))
+  (unwind-protect
+       (assert-unsupported
+        (lambda () (exec-create-schema db (make-stmt-create-schema :name "nosnap_sch")))
+        "missing take-type-snap aborts before register-schema")
+    (setf (fdefinition '%safe-type-catalog-snapshot) orig-safe))
+  (assert-eq (length *mock-register-calls*) calls-before "register-schema never called")
+  (assert-true (not (schema-exists-p db "nosnap_sch")) "nosnap_sch not created"))
+
+;; 4. P2: Undo restores original slot reference even if an element replaced the hash-table slot
+(let* ((db (open-db ":memory:"))
+       (orig-views-ht (make-hash-table :test 'equal))
+       (orig-exec (symbol-function 'exec-statement-1)))
+  (setf (gethash "existing_v" orig-views-ht)
+        (make-asql-view :name "existing_v" :query-text "SELECT 1"))
+  (setf (asql-db-views db) orig-views-ht)
+  (setf (fdefinition 'exec-statement-1)
+        (lambda (d st p)
+          (declare (ignore d st p))
+          (let ((replacement (make-hash-table :test 'equal)))
+            (setf (gethash "rogue_v" replacement)
+                  (make-asql-view :name "rogue_v" :query-text "SELECT 2"))
+            (setf (asql-db-views db) replacement)
+            (error 'sql-runtime-error :code "XX000" :message "injected failure"))))
+  (unwind-protect
+       (assert-sqlstate
+        (lambda ()
+          (exec-create-schema db
+            (make-stmt-create-schema
+             :name "slot_rb_sch"
+             :elements (list (make-stmt-create-view :name "v1" :query-text "SELECT 1")))))
+        "XX000" "injected failure propagates")
+    (setf (fdefinition 'exec-statement-1) orig-exec))
+  (assert-true (eq (asql-db-views db) orig-views-ht) "original views slot ref restored")
+  (assert-true (not (null (gethash "existing_v" (asql-db-views db)))) "existing view preserved")
+  (assert-true (null (gethash "rogue_v" (asql-db-views db))) "rogue view absent"))
+
+;; 5. P2: find-table PG normalized-key fallback is gated on schema-exists-p
+(let ((db (open-db ":memory:")))
+  (setf (gethash "ghost_sch.t" (asql-db-tables db))
+        (make-asql-table :name "ghost_sch.t" :columns #() :rows nil))
+  (assert-true (null (find-table db "GHOST_SCH.t"))
+               "unregistered schema does not use normalized-key fallback")
+  (register-schema db "ghost_sch")
+  (assert-true (not (null (find-table db "GHOST_SCH.t")))
+               "registered schema uses normalized-key fallback"))
+
+(format t "OK-ASTRA-FIXES~%")
+''',
+            prelude=MOCK_S222,
+        )
+        self.assertIn("OK-ASTRA-FIXES", out)
+
     def test_pg_capability_checks_fail_closed(self):
         out = _run_lisp(
             HELPERS
