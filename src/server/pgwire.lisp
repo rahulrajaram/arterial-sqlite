@@ -1375,7 +1375,7 @@
         (= code 95)
         (>= code 128))))
 
-(defun pg-ident-char-p (ch)
+(defun pg-dollar-ident-char-p (ch)
   "True when CH is a PostgreSQL unquoted identifier character ([A-Za-z0-9_$\\x80-\\xff])."
   (or (char= ch #\$) (pg-dollar-tag-cont-p ch)))
 
@@ -1384,7 +1384,7 @@
 return the index of its closing '$'; otherwise NIL.
 A dollar-quote cannot start immediately after an identifier character."
   (when (and (or (zerop start)
-                 (not (pg-ident-char-p (char sql (1- start)))))
+                 (not (pg-dollar-ident-char-p (char sql (1- start)))))
              (< (1+ start) n))
     (let* ((j (1+ start))
            (c1 (char sql j)))
