@@ -1749,7 +1749,7 @@ program, exactly like SQLite."
     ((func-expr-p e)
      (not (null (member (string-downcase (func-expr-name e))
                         '("jsonb" "to_jsonb" "jsonb_build_array" "jsonb_build_object"
-                          "jsonb_object" "jsonb_set" "jsonb_set_lax" "jsonb_insert"
+                          "jsonb_object" "jsonb_set" "jsonb_set_lax" "__asql_pg_jsonb_sub_set" "jsonb_insert"
                           "jsonb_delete" "jsonb_delete_path" "jsonb_strip_nulls"
                           "jsonb_concat" "jsonb_extract_path"
                           "jsonb_agg" "jsonb_object_agg")
@@ -3640,7 +3640,7 @@ for bare DEFAULT followed by ',', ')', or ';'."
    :type "JSONB"))
 
 (defun %build-pg-jsonb-subscript-expr (base-expr keys rhs)
-  "Rewrite `col[k1]...[kn] = rhs' into nested `jsonb_set_lax' calls so
+  "Rewrite `col[k1]...[kn] = rhs' into nested `__asql_pg_jsonb_sub_set' calls so
 missing intermediate containers are created, NULL columns initialize cleanly,
 NULL RHS values become JSON null, and scalar intermediates raise 22023."
   (let* ((root-target (make-func-expr
@@ -3662,12 +3662,10 @@ NULL RHS values become JSON null, and scalar intermediates raise 22023."
       (mapc (lambda (target k)
               (setq val
                     (make-func-expr
-                     :name "jsonb_set_lax"
+                     :name "__asql_pg_jsonb_sub_set"
                      :args (list target
                                  (make-func-expr :name "__asql_pg_array_lit" :args (list k))
-                                 val
-                                 (make-lit-expr :value 1 :bool-p t)
-                                 (make-lit-expr :value "use_json_null")))))
+                                 val))))
             targets (reverse keys))
       val)))
 
@@ -5700,29 +5698,33 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
 ;;; alias may still be called `vacuum', `explain', and so on.
 
 (defun parse-explain ()
-  "EXPLAIN [QUERY PLAN] <statement>.  The inner statement is parsed by the real
-statement parser, so an invalid or unsupported inner statement is refused
-exactly as it would be on its own."
+  "EXPLAIN [QUERY PLAN | (options...)] <statement>.  The inner statement is
+parsed by the real statement parser, so an invalid or unsupported inner
+statement is refused exactly as it would be on its own."
   (expect-kw "explain")
   (when (and (postgres-dialect-p) (accept-punct *p-lparen*))
-    (unless (punct-at-p 0 *p-rparen*)
-      (loop
-        (parse-name "EXPLAIN option")
-        (when (and (not (punct-at-p 0 *p-comma*))
-                   (not (punct-at-p 0 *p-rparen*))
-                   (not (eof-now-p)))
-          (next-tok))
-        (unless (accept-punct *p-comma*) (return))))
-    (expect-punct *p-rparen*)
-    (cond
-      ((or (eof-p (peek)) (punct-p (peek) ";"))
-       (syntax-err "expected a statement after EXPLAIN"))
-      ((kw-p (peek) "explain")
-       (syntax-err "nested EXPLAIN is not allowed")))
-    (parse-statement)
-    (unless (or (eof-p (peek)) (punct-p (peek) ";"))
-      (syntax-err "EXPLAIN takes exactly one statement"))
-    (unsupported "PostgreSQL EXPLAIN options are not supported"))
+    (let ((opts nil))
+      (unless (punct-at-p 0 *p-rparen*)
+        (loop
+          (let ((opt-name (parse-name "EXPLAIN option"))
+                (opt-val nil))
+            (when (and (not (punct-at-p 0 *p-comma*))
+                       (not (punct-at-p 0 *p-rparen*))
+                       (not (eof-now-p)))
+              (setq opt-val (token-val (next-tok))))
+            (push (cons opt-name opt-val) opts))
+          (unless (accept-punct *p-comma*) (return))))
+      (expect-punct *p-rparen*)
+      (cond
+        ((or (eof-p (peek)) (punct-p (peek) ";"))
+         (syntax-err "expected a statement after EXPLAIN"))
+        ((kw-p (peek) "explain")
+         (syntax-err "nested EXPLAIN is not allowed")))
+      (let ((inner (parse-statement)))
+        (unless (or (eof-p (peek)) (punct-p (peek) ";"))
+          (syntax-err "EXPLAIN takes exactly one statement"))
+        (return-from parse-explain
+          (make-stmt-explain :inner inner :query-plan nil :options (nreverse opts))))))
   (let ((qp nil))
     (when (accept-kw "query")
       (expect-kw "plan")
