@@ -777,51 +777,65 @@ class TestPgW46S223DdlCore(unittest.TestCase):
         out = _run_lisp(
             HELPERS
             + '''
-(let ((db (open-db ":memory:")))
-  ;; No S222 helpers bound at all
-  (assert-unsupported
-   (lambda () (exec-create-schema db (make-stmt-create-schema :name "s1")))
-   "missing both register-schema and schema-exists-p")
+(let ((db (open-db ":memory:"))
+      (orig-reg (and (fboundp 'register-schema) (symbol-function 'register-schema)))
+      (orig-ex (and (fboundp 'schema-exists-p) (symbol-function 'schema-exists-p))))
+  (unwind-protect
+       (progn
+         ;; Explicitly unbind S222 helpers (they are bound when S222 is merged)
+         (when (fboundp 'register-schema) (fmakunbound 'register-schema))
+         (when (fboundp 'schema-exists-p) (fmakunbound 'schema-exists-p))
 
-  ;; Only register-schema bound
-  (setf (fdefinition 'register-schema) (lambda (db name &key if-not-exists authorization)
-                                         (declare (ignore db name if-not-exists authorization))
-                                         (error "should not be called")))
-  (assert-unsupported
-   (lambda () (exec-create-schema db (make-stmt-create-schema :name "s1")))
-   "partial: missing schema-exists-p")
-
-  ;; Both bound, but missing %type-catalog-restore
-  (setf (fdefinition 'schema-exists-p) (lambda (db name) (declare (ignore db name)) nil))
-  (let ((saved-restore (symbol-function '%type-catalog-restore)))
-    (fmakunbound '%type-catalog-restore)
-    (unwind-protect
+         ;; No S222 helpers bound at all
          (assert-unsupported
           (lambda () (exec-create-schema db (make-stmt-create-schema :name "s1")))
-          "partial: missing %type-catalog-restore")
-      (setf (fdefinition '%type-catalog-restore) saved-restore)))
+          "missing both register-schema and schema-exists-p")
 
-  ;; Both bound, but missing %type-catalog-snapshot
-  (let ((saved-snap (symbol-function '%type-catalog-snapshot)))
-    (fmakunbound '%type-catalog-snapshot)
-    (unwind-protect
+         ;; Only register-schema bound
+         (setf (fdefinition 'register-schema) (lambda (db name &key if-not-exists authorization)
+                                                (declare (ignore db name if-not-exists authorization))
+                                                (error "should not be called")))
          (assert-unsupported
           (lambda () (exec-create-schema db (make-stmt-create-schema :name "s1")))
-          "partial: missing %type-catalog-snapshot")
-      (setf (fdefinition '%type-catalog-snapshot) saved-snap)))
+          "partial: missing schema-exists-p")
 
-  ;; Held *db-type-catalog-lock* with missing -locked snapshot/restore pair
-  ;; (applies on SBCL where %holding-type-catalog-lock-p tracks mutex owner;
-  ;; on single-threaded Arterial %holding-type-catalog-lock-p is always NIL).
-  #+sbcl
-  (let ((saved-restore-l (symbol-function '%type-catalog-restore-locked)))
-    (fmakunbound '%type-catalog-restore-locked)
-    (unwind-protect
-         (with-type-catalog-lock
-           (assert-unsupported
-            (lambda () (exec-create-schema db (make-stmt-create-schema :name "s1")))
-            "partial: held lock missing -locked restore"))
-      (setf (fdefinition '%type-catalog-restore-locked) saved-restore-l)))
+         ;; Both bound, but missing %type-catalog-restore
+         (setf (fdefinition 'schema-exists-p) (lambda (db name) (declare (ignore db name)) nil))
+         (let ((saved-restore (symbol-function '%type-catalog-restore)))
+           (fmakunbound '%type-catalog-restore)
+           (unwind-protect
+                (assert-unsupported
+                 (lambda () (exec-create-schema db (make-stmt-create-schema :name "s1")))
+                 "partial: missing %type-catalog-restore")
+             (setf (fdefinition '%type-catalog-restore) saved-restore)))
+
+         ;; Both bound, but missing %type-catalog-snapshot
+         (let ((saved-snap (symbol-function '%type-catalog-snapshot)))
+           (fmakunbound '%type-catalog-snapshot)
+           (unwind-protect
+                (assert-unsupported
+                 (lambda () (exec-create-schema db (make-stmt-create-schema :name "s1")))
+                 "partial: missing %type-catalog-snapshot")
+             (setf (fdefinition '%type-catalog-snapshot) saved-snap)))
+
+         ;; Held *db-type-catalog-lock* with missing -locked snapshot/restore pair
+         ;; (applies on SBCL where %holding-type-catalog-lock-p tracks mutex owner;
+         ;; on single-threaded Arterial %holding-type-catalog-lock-p is always NIL).
+         #+sbcl
+         (let ((saved-restore-l (symbol-function '%type-catalog-restore-locked)))
+           (fmakunbound '%type-catalog-restore-locked)
+           (unwind-protect
+                (with-type-catalog-lock
+                  (assert-unsupported
+                   (lambda () (exec-create-schema db (make-stmt-create-schema :name "s1")))
+                   "partial: held lock missing -locked restore"))
+             (setf (fdefinition '%type-catalog-restore-locked) saved-restore-l))))
+    (if orig-reg
+        (setf (fdefinition 'register-schema) orig-reg)
+        (when (fboundp 'register-schema) (fmakunbound 'register-schema)))
+    (if orig-ex
+        (setf (fdefinition 'schema-exists-p) orig-ex)
+        (when (fboundp 'schema-exists-p) (fmakunbound 'schema-exists-p))))
 
   ;; Only schema-exists-p bound (missing register-schema)
   (fmakunbound 'register-schema)
