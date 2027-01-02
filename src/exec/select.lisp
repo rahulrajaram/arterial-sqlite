@@ -77,6 +77,40 @@ to PostgreSQL's default output column name."
         ((<= i 0) out)
       (push (format nil "column~D" i) out))))
 
+(defun %pg-values-column-cast-types (rexprs ncols)
+  "Infer per-column PostgreSQL target cast type strings from explicit CAST
+expressions in VALUES rows REXPRS.  Returns a vector of length NCOLS where
+each element is a type string when all explicit casts in that column agree
+canonically (and are not \"unknown\"), or NIL otherwise.  When typmods differ
+within the same base type (e.g. varchar(3) vs varchar(5)), falls back to the
+typmod-free canonical base type so uncast literals are not wrongly truncated."
+  (when (and (postgres-dialect-p) (> ncols 0) rexprs)
+    (let ((types (make-array ncols :initial-element nil))
+          (canons (make-array ncols :initial-element nil))
+          (conflicts (make-array ncols :initial-element nil)))
+      (dolist (r rexprs)
+        (when (= (length r) ncols)
+          (let ((i 0))
+            (dolist (e r)
+              (when (and (not (aref conflicts i)) (cast-expr-p e))
+                (let* ((raw (cast-expr-type e))
+                       (trimmed (if (stringp raw)
+                                    (string-trim '(#\Space #\Tab #\Newline #\Return) raw)
+                                    (princ-to-string raw)))
+                       (canon (%pg-canon-col-type trimmed)))
+                  (when (and canon (not (string= canon "")) (not (string= canon "unknown")))
+                    (cond
+                      ((null (aref canons i))
+                       (setf (aref types i) trimmed
+                             (aref canons i) canon))
+                      ((not (string= (aref canons i) canon))
+                       (setf (aref types i) nil
+                             (aref conflicts i) t))
+                      ((not (string-equal (aref types i) trimmed))
+                       (setf (aref types i) canon))))))
+              (incf i)))))
+      types)))
+
 (defun exec-values (stmt db params outer-ectx)
   "Execute a standalone VALUES statement.  Returns (values COLUMN-NAMES ROWS);
 every row must carry the same number of terms."
@@ -87,6 +121,7 @@ every row must carry the same number of terms."
                      nil))
          (ec (make-ectx :frame (make-rowframe :groups nil) :outers outers
                         :db db :params params))
+         (col-types (%pg-values-column-cast-types rexprs ncols))
          (rows nil))
     (dolist (r rexprs)
       (unless (= (length r) ncols)
@@ -95,7 +130,11 @@ every row must carry the same number of terms."
       (let ((vals (make-array ncols))
             (i 0))
         (dolist (e r)
-          (setf (aref vals i) (eval-expr e ec))
+          (let* ((ct (and col-types (aref col-types i)))
+                 (eff (if (and ct (lit-expr-p e) (stringp (lit-expr-value e)))
+                          (make-cast-expr :arg e :type ct)
+                          e)))
+            (setf (aref vals i) (eval-expr eff ec)))
           (incf i))
         (push vals rows)))
     (values (list-to-vec (values-column-names ncols)) (nreverse rows))))
