@@ -713,8 +713,10 @@ main/TEMP table maps (e.g. an updatable view or schema-qualified reference)."
                     (%ensure-all-tables-owned db)))))))))
 
 (defvar *current-insert-overriding* nil
-  "Active PostgreSQL INSERT OVERRIDING mode (NIL, :SYSTEM, or :USER) for the
-currently executing INSERT statement.")
+  "Cons cell (TARGET-STMT . MODE) for the active PostgreSQL INSERT OVERRIDING
+statement, or NIL.  Keyed by EQ identity of the unwrapped STMT-INSERT so nested
+INSERTs from triggers, writable CTEs, or sub-statements never inherit an outer
+OVERRIDING mode.")
 
 (defun %insert-overriding-stmt-p (stmt)
   "True when STMT is a (:insert-overriding :system|:user <stmt-insert>) wrapper."
@@ -727,10 +729,11 @@ currently executing INSERT statement.")
        (stmt-insert-p (third stmt))))
 
 (defun %unwrap-insert-overriding (stmt)
-  "Return (values inner-stmt overriding-mode) for STMT."
+  "Return (values inner-stmt overriding-mode) for STMT.
+Unwrapped statements always return overriding-mode NIL."
   (if (%insert-overriding-stmt-p stmt)
       (values (third stmt) (second stmt))
-      (values stmt *current-insert-overriding*)))
+      (values stmt nil)))
 
 (defun %pg-identity-table-key (db tbl)
   "Canonical key for TBL in *DB-PG-IDENTITIES*, using pg_temp. prefix for
@@ -747,24 +750,25 @@ TEMP tables to match S283."
   "True when DB has any registered PostgreSQL identity column for ID-TKEY."
   (when (and db id-tkey (postgres-dialect-p)
              (boundp '*db-pg-identities*))
-    (let ((ht (symbol-value '*db-pg-identities*)))
-      (when (and ht (> (hash-table-count ht) 0))
-        (let ((tkey (if (fboundp '%pg-identity-canon-table-key)
-                        (funcall '%pg-identity-canon-table-key id-tkey)
-                        id-tkey))
-              (found nil))
-          (flet ((probe ()
+    (let ((tkey (if (fboundp '%pg-identity-canon-table-key)
+                    (funcall '%pg-identity-canon-table-key id-tkey)
+                    id-tkey))
+          (found nil))
+      (flet ((probe ()
+               (let ((ht (symbol-value '*db-pg-identities*)))
+                 (when (and ht (> (hash-table-count ht) 0))
                    (let* ((cat-ht (gethash db ht))
                           (col-ht (and cat-ht (gethash tkey cat-ht))))
-                     (setq found (and col-ht (> (hash-table-count col-ht) 0))))))
-            #+sbcl
-            (if (boundp '*db-type-catalog-lock*)
-                (sb-thread:with-mutex ((symbol-value '*db-type-catalog-lock*))
-                  (probe))
-                (probe))
-            #-sbcl
-            (probe))
-          found)))))
+                     (setq found (and col-ht (> (hash-table-count col-ht) 0))))))))
+        #+sbcl
+        (if (boundp '*db-type-catalog-lock*)
+            (sb-thread:with-mutex ((symbol-value '*db-type-catalog-lock*))
+              (probe))
+            (error 'sql-runtime-error :code "XX000"
+                   :message "*db-type-catalog-lock* is unbound"))
+        #-sbcl
+        (probe))
+      found)))
 
 (defun %pg-identity-col-mask (db tbl id-tkey)
   "When DB has registered PostgreSQL identity columns on TBL (keyed by ID-TKEY),
@@ -2784,9 +2788,10 @@ from hitting or lingering in the plain single-row prepared INSERT cache)."
 
 (defun %exec-stmt-1-checked (db stmt params)
   "Execute STMT via EXEC-STATEMENT-1, ensuring subscripted INSERTs are never left
-in *PREPARED-INSERT-CACHE* and unwrapping (:insert-overriding :system|:user stmt)."
+in *PREPARED-INSERT-CACHE* and scoping *CURRENT-INSERT-OVERRIDING* to the exact
+unwrapped STMT-INSERT identity so nested INSERTs never inherit it."
   (multiple-value-bind (inner overriding) (%unwrap-insert-overriding stmt)
-    (let ((*current-insert-overriding* overriding))
+    (let ((*current-insert-overriding* (when overriding (cons inner overriding))))
       (if (%insert-stmt-has-subscript-p inner)
           (unwind-protect
                (progn
@@ -3080,7 +3085,10 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
          (has-sub (some #'%insert-col-subscript-p (stmt-insert-columns stmt)))
          (id-tkey (when (postgres-dialect-p) (%pg-identity-table-key db tbl)))
          (id-mask (when id-tkey (%pg-identity-col-mask db tbl id-tkey)))
-         (overriding *current-insert-overriding*)
+         (overriding (let ((cur *current-insert-overriding*))
+                       (when (and (consp cur) (eq (car cur) stmt))
+                         (cdr cur))))
+         (*current-insert-overriding* nil)
          (all-col-names (when id-mask
                           (map 'list #'colinfo-name (asql-table-columns tbl)))))
     (cond
@@ -3140,10 +3148,32 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                  (return-from insert-candidate-rows (list row))))))
          (let ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params))
                (first-len (length (car srows)))
-               (tbl-cols (asql-table-columns tbl))
-               (evaled-list nil))
-           ;; Validate arity and evaluate VALUES lists.  When identity columns exist,
-           ;; validate all rows with pg-identity-check-insert before advancing any sequence.
+               (tbl-cols (asql-table-columns tbl)))
+           ;; When the table has identity columns, preflight arity and identity rules
+           ;; against unevaluated VALUES expressions before evaluating any row or
+           ;; advancing any sequence counter.
+           (when id-mask
+             (dolist (rexprs srows)
+               (let ((nvals (length rexprs))
+                     (nidxs (length idxs)))
+                 (when (and allow-short-p (/= nvals first-len))
+                   (error 'sql-runtime-error :code "42601"
+                          :message "VALUES lists must all be the same length"))
+                 (unless (if allow-short-p
+                             (and (> nvals 0) (<= nvals nidxs))
+                             (= nvals nidxs))
+                   (error 'sql-runtime-error :code "42601"
+                          :message (format nil "INSERT has ~D values for ~D columns"
+                                           nvals nidxs))))
+               (let ((row-cols nil)
+                     (row-markers nil))
+                 (do ((is idxs (cdr is))
+                      (es rexprs (cdr es)))
+                     ((or (null is) (null es)))
+                   (push (colinfo-name (aref tbl-cols (car is))) row-cols)
+                   (push (if (eq (car es) :default) :default :explicit) row-markers))
+                 (funcall 'pg-identity-check-insert
+                          db id-tkey (nreverse row-cols) overriding (nreverse row-markers)))))
            (dolist (rexprs srows)
              (let ((nvals (length rexprs))
                    (nidxs (length idxs)))
@@ -3163,18 +3193,7 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                                             :default
                                             (eval-expr e ec)))
                                       rexprs)
-                              (eval-row-values rexprs ec))))
-               (when id-mask
-                 (let ((row-cols (let ((acc nil))
-                                   (do ((is idxs (cdr is))
-                                        (vs vals (cdr vs)))
-                                       ((or (null is) (null vs)) (nreverse acc))
-                                     (push (colinfo-name (aref tbl-cols (car is))) acc)))))
-                   (funcall 'pg-identity-check-insert db id-tkey row-cols overriding vals)))
-               (push (cons rexprs vals) evaled-list)))
-           (dolist (pair (nreverse evaled-list))
-             (let* ((rexprs (car pair))
-                    (vals (cdr pair))
+                              (eval-row-values rexprs ec)))
                     (row (if has-def-gen
                              (if has-sub
                                  ;; Preserve DEFAULT evaluation on subscripted target columns.
