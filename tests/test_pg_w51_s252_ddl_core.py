@@ -380,12 +380,23 @@ class TestPgW51S252DdlCore(unittest.TestCase):
 (assert-err (lambda () (ex-ast (list :alter-type "gc" "x" "BIGINT" (pexpr "x + 3")))) "23503" "dep gen fk violation")
 (assert-eq (q "SELECT id, x, g FROM gc") '((1 2 4)) "dep gen rolled back cleanly")
 (ex "ROLLBACK")
-;; 4. Existing DEFAULT compatibility on TYPE change (42804 when incompatible; compatible succeeds; seq untouched).
-(ex "CREATE TABLE dt (id INT PRIMARY KEY, v TEXT DEFAULT 'abc', n TEXT DEFAULT '42')")
-(assert-err (lambda () (ex-ast (list :alter-type "dt" "v" "INTEGER" nil))) "42804" "incompatible default")
+;; 4. Existing DEFAULT automatic/assignment compatibility on TYPE change (matching live PG 17.12).
+(ex "CREATE TABLE dt (id INT PRIMARY KEY, v TEXT DEFAULT 'abc', n TEXT DEFAULT '42', nt TEXT DEFAULT '42'::text, i INT DEFAULT 42, ib INT DEFAULT 1, z INT DEFAULT NULL)")
+(assert-err (lambda () (ex-ast (list :alter-type "dt" "v" "INTEGER" (pexpr "0")))) "42804" "text 'abc' default->int")
 (assert-eq (colinfo-type (col "dt" "v")) "TEXT" "dt.v untouched")
-(ex-ast (list :alter-type "dt" "n" "INTEGER" nil))
-(assert-eq (colinfo-type (col "dt" "n")) "INTEGER" "compatible default ok")
+(assert-err (lambda () (ex-ast (list :alter-type "dt" "n" "INTEGER" (pexpr "n::integer")))) "42804" "text '42' default->int")
+(assert-eq (colinfo-type (col "dt" "n")) "TEXT" "dt.n untouched")
+(assert-err (lambda () (ex-ast (list :alter-type "dt" "nt" "INTEGER" (pexpr "nt::integer")))) "42804" "text '42'::text default->int")
+(assert-eq (colinfo-type (col "dt" "nt")) "TEXT" "dt.nt untouched")
+(assert-err (lambda () (ex-ast (list :alter-type "dt" "ib" "BOOLEAN" (pexpr "ib <> 0")))) "42804" "int 1 default->bool")
+(assert-eq (colinfo-type (col "dt" "ib")) "INT" "dt.ib untouched")
+(ex-ast (list :alter-type "dt" "i" "TEXT" nil))
+(assert-eq (colinfo-type (col "dt" "i")) "TEXT" "int 42 default->text ok")
+(ex-ast (list :alter-type "dt" "z" "TEXT" nil))
+(assert-eq (colinfo-type (col "dt" "z")) "TEXT" "int NULL default->text ok")
+(ex "CREATE TABLE dz (id INT PRIMARY KEY, z INT DEFAULT NULL)")
+(ex-ast (list :alter-type "dz" "z" "BOOLEAN" (pexpr "z <> 0")))
+(assert-eq (colinfo-type (col "dz" "z")) "BOOLEAN" "int NULL default->bool ok")
 (ex "CREATE SEQUENCE s_def START 1")
 (ex "CREATE TABLE ds (id INT PRIMARY KEY, v INT DEFAULT nextval('s_def'))")
 (ex-ast (list :alter-type "ds" "v" "BIGINT" nil))
@@ -401,13 +412,13 @@ class TestPgW51S252DdlCore(unittest.TestCase):
 (ex "CREATE TABLE mc (id INT PRIMARY KEY, pid INT, v TEXT)")
 (ex "ALTER TABLE mc ADD CONSTRAINT mc_fk FOREIGN KEY (pid) REFERENCES mp(id)")
 (ex "INSERT INTO mc VALUES (1, 1, '7')")
-;; Failing trailing action rolls back ALTER CONSTRAINT + SET DEFAULT + ALTER TYPE.
+;; Failing trailing action rolls back ALTER CONSTRAINT + ALTER TYPE + SET DEFAULT.
 (assert-err
  (lambda ()
    (ex-ast (list :alter-multi
                  (list :alter-constraint "mc" "mc_fk" t t)
-                 (list :set-default "mc" "v" (pexpr "'9'") "'9'")
                  (list :alter-type "mc" "v" "INTEGER" nil)
+                 (list :set-default "mc" "v" (pexpr "9") "9")
                  (list :drop-default "mc" "no_such_col"))))
  "42703"
  "multi rollback")
@@ -420,12 +431,12 @@ class TestPgW51S252DdlCore(unittest.TestCase):
 ;; Successful multi-action commits all together.
 (ex-ast (list :alter-multi
               (list :alter-constraint "mc" "mc_fk" t t)
-              (list :set-default "mc" "v" (pexpr "'99'") "'99'")
-              (list :alter-type "mc" "v" "INTEGER" nil)))
+              (list :alter-type "mc" "v" "INTEGER" nil)
+              (list :set-default "mc" "v" (pexpr "99") "99")))
 (let* ((tbl (find-table-for-query db "mc"))
        (reg (%lookup-table-constraint db tbl "mc_fk")))
   (assert-true (asql.sql::fk-def-deferrable (second (third reg))) "fk committed")
-  (assert-eq (colinfo-default-text (col "mc" "v")) "'99'" "default committed")
+  (assert-eq (colinfo-default-text (col "mc" "v")) "99" "default committed")
   (assert-eq (colinfo-type (col "mc" "v")) "INTEGER" "type committed")
   (assert-eq (q "SELECT id, v FROM mc") '((1 7)) "row converted"))
 ''')

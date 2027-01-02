@@ -6229,18 +6229,67 @@ Copies COLINFO cleanly without mutating existing rows."
        (db-mark-schema-dirty db)
        (make-exec-result :command-p t :tag "ALTER TABLE")))))
 
-(defun %pg-default-has-volatile-seq-p (expr)
-  "T when EXPR calls NEXTVAL/SETVAL/RANDOM so type-checking avoids side effects."
-  (let ((found nil))
-    (when expr
-      (walk-expr
-       (lambda (x)
-         (when (and (not found) (asql.sql::func-expr-p x))
-           (let ((nm (string-downcase (asql.sql::func-expr-name x))))
-             (when (member nm '("nextval" "setval" "random" "randomblob") :test #'string=)
-               (setq found t)))))
-       expr))
-    found))
+(defun %pg-default-type-family (type-str)
+  "Canonical PG type family for TYPE-STR (reusing %PG-FK-TYPE-FAMILY-NAME)."
+  (when (stringp type-str)
+    (let* ((raw (pg-trim-ws type-str))
+           (len (length raw)))
+      (cond
+        ((zerop len) nil)
+        ((and (>= len 2) (string= (subseq raw (- len 2)) "[]"))
+         (let ((efam (%pg-fk-type-family-name (%pg-base-type-name (subseq raw 0 (- len 2))))))
+           (and efam (cons :array efam))))
+        (t (%pg-fk-type-family-name (%pg-base-type-name raw)))))))
+
+(defun %pg-default-expr-type-family (dflt orig-type-str)
+  "Determine the effective PG type family of column default AST DFLT on a column
+whose original declared type is ORIG-TYPE-STR.  Returns (values FAM NULL-LIT-P).
+Never evaluates DFLT (so volatile defaults like NEXTVAL are never consumed)."
+  (cond
+    ((and (asql.sql::lit-expr-p dflt)
+          (let ((lv (asql.sql::lit-expr-value dflt)))
+            (or (eq lv :null) (sql-null-p lv))))
+     (values nil t))
+    ((asql.sql::cast-expr-p dflt)
+     (values (or (%pg-default-type-family (asql.sql::cast-expr-type dflt))
+                 (%pg-default-type-family orig-type-str))
+             nil))
+    ((and (asql.sql::lit-expr-p dflt)
+          (integerp (asql.sql::lit-expr-value dflt)))
+     (values (or (%pg-default-type-family orig-type-str) :int) nil))
+    ((and (asql.sql::lit-expr-p dflt)
+          (floatp (asql.sql::lit-expr-value dflt)))
+     (values (or (%pg-default-type-family orig-type-str) :float) nil))
+    (t
+     (values (%pg-default-type-family orig-type-str) nil))))
+
+(defun %pg-default-assignment-compatible-p (src-fam dst-fam)
+  "T when PostgreSQL 17 permits automatic/assignment conversion of an existing
+column DEFAULT from SRC-FAM to DST-FAM during ALTER COLUMN ... TYPE.
+Matches live PG 17.12:
+  - identical family: OK (e.g. int2/4/8, varchar/text)
+  - any type -> :text: OK (assignment cast via type output)
+  - numeric <-> numeric (:int, :numeric, :float): OK
+  - :date <-> :timestamp, :json <-> :jsonb, :cidr <-> :inet: OK
+  - :text -> non-:text (e.g. int/numeric/bool/date/json/bytea): REJECT (42804)
+  - :int <-> :bool, :int -> :date: REJECT (42804)."
+  (cond
+    ((or (null src-fam) (null dst-fam)) t)
+    ((equal src-fam dst-fam) t)
+    ((eq dst-fam :text) t)
+    ((and (member src-fam '(:int :numeric :float))
+          (member dst-fam '(:int :numeric :float)))
+     t)
+    ((and (member src-fam '(:date :timestamp))
+          (member dst-fam '(:date :timestamp)))
+     t)
+    ((and (member src-fam '(:json :jsonb))
+          (member dst-fam '(:json :jsonb)))
+     t)
+    ((and (member src-fam '(:cidr :inet))
+          (member dst-fam '(:cidr :inet)))
+     t)
+    (t nil)))
 
 (defun %pg-collect-dependent-gen-cols (newcols root-cname)
   "Return the fixed-point list of generated column names transitively depending on ROOT-CNAME."
@@ -6436,6 +6485,7 @@ tables), and incoming FKs (including self-referencing FKs) before committing ato
                 :message (format nil "cannot alter type of generated column \"~A\"" cname)))
        (%pg-check-alter-expr-restrictions using-expr t "transform expression")
        (let* ((newcols (%clone-table-columns cols))
+              (orig-type (colinfo-type (aref cols pos)))
               (newcol (aref newcols pos))
               (dflt (colinfo-default newcol))
               (dep-gen-names (%pg-collect-dependent-gen-cols newcols cname))
@@ -6448,15 +6498,18 @@ tables), and incoming FKs (including self-referencing FKs) before committing ato
               (newrows nil))
          (setf (colinfo-type newcol) new-type-str
                (colinfo-type-given newcol) t)
-         ;; Phase 0: verify existing DEFAULT expression coerces to NEW-TYPE-STR (skip volatile seq calls).
-         (when (and dflt (not (%pg-default-has-volatile-seq-p dflt)))
-           (handler-case
-               (eval-expr (asql.sql::make-cast-expr :arg dflt :type new-type-str)
-                          (make-ectx :frame (make-rowframe :groups nil) :db db :params params))
-             ((or sql-runtime-error sql-unsupported-error) ()
-               (error 'sql-runtime-error :code "42804"
-                      :message (format nil "default for column \"~A\" cannot be cast automatically to type ~A"
-                                       cname new-type-str)))))
+         ;; Phase 0: verify existing DEFAULT has an automatic/assignment cast to NEW-TYPE-STR
+         ;; (never evaluates DFLT, so explicit-only casts like text '42' -> int fail with 42804
+         ;; and volatile sequence defaults like nextval() are never consumed).
+         (when dflt
+           (multiple-value-bind (src-fam null-lit-p)
+               (%pg-default-expr-type-family dflt orig-type)
+             (let ((dst-fam (%pg-default-type-family new-type-str)))
+               (unless (or null-lit-p
+                           (%pg-default-assignment-compatible-p src-fam dst-fam))
+                 (error 'sql-runtime-error :code "42804"
+                        :message (format nil "default for column \"~A\" cannot be cast automatically to type ~A"
+                                         cname new-type-str))))))
          ;; Phase 1: coerce every existing row into a fresh vector (zero mutation of TBL).
          (dolist (r (asql-table-rows tbl))
            (let* ((ec (make-ectx :frame (row->frame groups r) :db db :params params))
