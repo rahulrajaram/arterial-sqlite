@@ -214,6 +214,27 @@ class TestW38S182PartitionDDL(unittest.TestCase):
                 :if-not-exists t)))
       (assert-true (string= (exec-result-tag res) "CREATE TABLE") "if-not-exists tag"))
 
+    ;; IF NOT EXISTS on an existing child succeeds as a no-op even when parent
+    ;; is missing, unpartitioned, or mismatched persistence (no 42P01/42809/42P17)
+    (let ((b (make-asql-partition-bound :kind :range :from '(0) :to '(100))))
+      (assert-true (string= (exec-result-tag
+                             (exec-pg-create-partition-of
+                              db "metrics_2025" "no_such_parent" b :if-not-exists t))
+                            "CREATE TABLE")
+                   "if-not-exists existing child missing parent")
+      (assert-true (string= (exec-result-tag
+                             (exec-pg-create-partition-of
+                              db "metrics_2025" "plain_tbl" b :if-not-exists t))
+                            "CREATE TABLE")
+                   "if-not-exists existing child unpartitioned parent")
+      (exec-pg-create-partitioned-table
+       db (asql.sql:parse-sql "CREATE TEMP TABLE t_parent (ts int NOT NULL)") :range '("ts"))
+      (assert-true (string= (exec-result-tag
+                             (exec-pg-create-partition-of
+                              db "metrics_2025" "t_parent" b :if-not-exists t))
+                            "CREATE TABLE")
+                   "if-not-exists existing child mismatched persistence"))
+
     ;; Duplicate child -> 42P07
     (assert-sqlstate
      (lambda ()
