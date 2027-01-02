@@ -9364,6 +9364,302 @@ and `__asql_pg_slice_index(idx)' (treated as `[:idx]' when slicing, matching PG)
                                          sub))))))
               (%pg-render-array-tree (slice-tree tree ranges) ndim))))))))
 
+;;; ---- Wave 44 S213: PG subscripted UPDATE array assignment helpers ----
+
+(defun %pg-array-null-tree (dims)
+  "Build a nested rectangular list tree of +SQL-NULL+ with shape DIMS."
+  (if (null dims)
+      +sql-null+
+      (let ((d (first dims))
+            (rest (rest dims)))
+        (if (null rest)
+            (make-list d :initial-element +sql-null+)
+            (loop repeat d collect (%pg-array-null-tree rest))))))
+
+(defun %pg-array-wrap-singleton-tree (val ndim)
+  "Wrap scalar VAL in NDIM singleton lists."
+  (if (<= ndim 0)
+      val
+      (list (%pg-array-wrap-singleton-tree val (1- ndim)))))
+
+(defun %pg-array-format-with-bounds (tree dims lbs)
+  "Render TREE of shape DIMS and lower bounds LBS with PG [lb:ub]= prefix
+only when at least one dimension has lower bound /= 1."
+  (let ((body (%pg-render-array-tree tree (length dims))))
+    (if (some (lambda (lb) (/= lb 1)) lbs)
+        (with-output-to-string (out)
+          (loop for lb in lbs
+                for d in dims
+                do (format out "[~D:~D]" lb (+ lb d -1)))
+          (write-char #\= out)
+          (write-string body out))
+        body)))
+
+(defun %pg-array-check-max-size (dims)
+  "Signal SQLSTATE 54000 if product of DIMS exceeds PG 17.12 MaxArraySize (134217727)."
+  (let ((total 1))
+    (dolist (d dims)
+      (when (<= d 0)
+        (return-from %pg-array-check-max-size nil))
+      (setq total (* total d))
+      (when (> total 134217727)
+        (error 'sql-runtime-error :code "54000"
+               :message "array size exceeds the maximum allowed (134217727)")))))
+
+(defun %pg-array-pad-nd-tree (node dims lbs new-lbs new-dims)
+  "Return a fresh ND tree padded with +SQL-NULL+ from (LBS, DIMS) to (NEW-LBS, NEW-DIMS)."
+  (if (null dims)
+      node
+      (let* ((d (first dims))
+             (lb (first lbs))
+             (nlb (first new-lbs))
+             (nd (first new-dims))
+             (pre (- lb nlb))
+             (post (- (+ nlb nd) (+ lb d)))
+             (rest-dims (rest dims))
+             (rest-lbs (rest lbs))
+             (rest-nlbs (rest new-lbs))
+             (rest-ndims (rest new-dims))
+             (pre-list (if (null rest-dims)
+                           (make-list pre :initial-element +sql-null+)
+                           (loop repeat pre collect (%pg-array-null-tree rest-ndims))))
+             (mid-list (if (null rest-dims)
+                           (copy-list node)
+                           (mapcar (lambda (ch)
+                                     (%pg-array-pad-nd-tree ch rest-dims rest-lbs
+                                                            rest-nlbs rest-ndims))
+                                   node)))
+             (post-list (if (null rest-dims)
+                            (make-list post :initial-element +sql-null+)
+                            (loop repeat post collect (%pg-array-null-tree rest-ndims)))))
+        (nconc pre-list mid-list post-list))))
+
+(defun %pg-array-set-nd-tree (node offsets new-val)
+  "Return a fresh tree with element at 0-based OFFSETS replaced by NEW-VAL."
+  (let ((idx (first offsets))
+        (rest (rest offsets)))
+    (loop for el in node
+          for i from 0
+          collect (if (= i idx)
+                      (if (null rest)
+                          new-val
+                          (%pg-array-set-nd-tree el rest new-val))
+                      el))))
+
+(defun %pg-array-chunk-tree (flat dims)
+  "Build an ND tree of shape DIMS from row-major FLAT list (or vector)."
+  (if (null dims)
+      (first flat)
+      (let ((d (first dims))
+            (rest (rest dims)))
+        (if (null rest)
+            (subseq flat 0 d)
+            (let ((stride (reduce #'* rest :initial-value 1)))
+              (loop for i from 0 below d
+                    for off = (* i stride)
+                    collect (%pg-array-chunk-tree (subseq flat off (+ off stride)) rest)))))))
+
+(defun %pg-array-sub-set (args)
+  "Implement PG 17.12 `__asql_pg_array_sub_set(arr, val, idx1 [, idx2 ...])'.
+Updates a 1D or ND PG array literal at 1-based subscript(s), auto-extending
+with NULLs when idx > ub or idx < lb. Preserves/emits [lb:ub]= prefix when
+any lower bound /= 1."
+  (when (< (length args) 3)
+    (error 'sql-runtime-error :code "42883"
+           :message "function __asql_pg_array_sub_set does not exist for given argument count"))
+  (let* ((arr (first args))
+         (val (second args))
+         (raw-idxs (cddr args))
+         (ndim (length raw-idxs)))
+    (when (> ndim 6)
+      (error 'sql-runtime-error :code "54000"
+             :message (format nil "number of array dimensions (~D) exceeds the maximum allowed (6)"
+                              ndim)))
+    (let ((sub-ints (mapcar (lambda (s)
+                              (when (sql-null-p s)
+                                (error 'sql-runtime-error :code "22004"
+                                       :message "array subscript in assignment must not be null"))
+                              (%pg-coerce-subscript-int s))
+                            raw-idxs))
+          (elem-val (if (sql-null-p val) +sql-null+ val)))
+      (multiple-value-bind (tree dims has-bounds bounds)
+          (if (sql-null-p arr)
+              (values nil nil nil nil)
+              (%pg-array-parse-with-bounds arr))
+        (cond
+          ((null dims)
+           (let ((new-dims (make-list ndim :initial-element 1))
+                 (new-tree (%pg-array-wrap-singleton-tree elem-val ndim)))
+             (%pg-array-format-with-bounds new-tree new-dims sub-ints)))
+          ((/= ndim (length dims))
+           (error 'sql-runtime-error :code "2202E"
+                  :message (format nil "wrong number of array subscripts (~D for ~D-dimensional array)"
+                                   ndim (length dims))))
+          (t
+           (let* ((lbs (loop for dim-idx from 0 below ndim
+                             collect (if has-bounds (car (nth dim-idx bounds)) 1)))
+                  (ubs (loop for lb in lbs for d in dims collect (+ lb d -1)))
+                  (new-lbs (mapcar #'min lbs sub-ints))
+                  (new-ubs (mapcar #'max ubs sub-ints))
+                  (new-dims (loop for nlb in new-lbs for nub in new-ubs collect (1+ (- nub nlb))))
+                  (offsets (mapcar #'- sub-ints new-lbs)))
+             (%pg-array-check-max-size new-dims)
+             (let* ((padded (%pg-array-pad-nd-tree tree dims lbs new-lbs new-dims))
+                    (updated (%pg-array-set-nd-tree padded offsets elem-val)))
+               (%pg-array-format-with-bounds updated new-dims new-lbs)))))))))
+
+(defun %pg-array-write-slice-nd (node rel-los slice-dims src-vec src-pos)
+  "Return a fresh ND tree where elements in [REL-LOS .. REL-LOS+SLICE-DIMS-1]
+are replaced in row-major order from SRC-VEC starting at SRC-POS."
+  (let* ((lo (first rel-los))
+         (cnt (first slice-dims))
+         (hi (+ lo cnt))
+         (rest-los (rest rel-los))
+         (rest-dims (rest slice-dims))
+         (sub-stride (if rest-dims (reduce #'* rest-dims :initial-value 1) 1)))
+    (loop for el in node
+          for i from 0
+          collect (if (and (>= i lo) (< i hi))
+                      (let ((off (+ src-pos (* (- i lo) sub-stride))))
+                        (if (null rest-dims)
+                            (aref src-vec off)
+                            (%pg-array-write-slice-nd el rest-los rest-dims src-vec off)))
+                      el))))
+
+(defun %pg-array-slice-set (args)
+  "Implement PG 17.12 `__asql_pg_array_slice_set(arr, val, lo1, hi1 [, lo2, hi2 ...])'.
+Updates single- or multi-dimensional slice (lo or hi may be NULL for omitted
+bound), auto-extending with NULLs when out of bounds and raising PG 17.12
+SQLSTATEs for missing bounds on NULL/empty target (2202E), inverted bounds
+(2202E), source array too small (2202E), dimension mismatch (2202E), and
+array size overflow (54000)."
+  (let ((nargs (length args)))
+    (when (or (< nargs 4) (oddp nargs))
+      (error 'sql-runtime-error :code "42883"
+             :message "function __asql_pg_array_slice_set does not exist for given argument count"))
+    (let* ((arr (first args))
+           (val (second args))
+           (raw-bounds (cddr args))
+           (nspec (/ (length raw-bounds) 2)))
+      (when (> nspec 6)
+        (error 'sql-runtime-error :code "54000"
+               :message (format nil "number of array dimensions (~D) exceeds the maximum allowed (6)"
+                                nspec)))
+      (when (sql-null-p val)
+        (return-from %pg-array-slice-set
+          (if (sql-null-p arr) +sql-null+ (sql-to-text arr))))
+      (multiple-value-bind (src-tree src-dims)
+          (%pg-array-parse-with-bounds val)
+        (let* ((src-flat (if src-dims
+                             (%pg-flatten-array-tree src-tree (length src-dims))
+                             nil))
+               (src-len (length src-flat))
+               (src-vec (coerce src-flat 'vector)))
+          (multiple-value-bind (target-tree target-dims target-has-bounds target-bounds)
+              (if (sql-null-p arr)
+                  (values nil nil nil nil)
+                  (%pg-array-parse-with-bounds arr))
+            (labels ((omitted-p (x)
+                       (or (sql-null-p x) (eq x :__asql_omitted__))))
+              (cond
+                ((null target-dims)
+                 (let ((eff-los nil)
+                       (eff-his nil)
+                       (slice-dims nil))
+                   (loop for k from 0 below nspec
+                         for raw-lo = (nth (* 2 k) raw-bounds)
+                         for raw-hi = (nth (1+ (* 2 k)) raw-bounds) do
+                     (when (or (omitted-p raw-lo) (omitted-p raw-hi))
+                       (error 'sql-runtime-error :code "2202E"
+                              :message "array slice subscript must provide both boundaries"))
+                     (let ((lo (%pg-coerce-subscript-int raw-lo))
+                           (hi (%pg-coerce-subscript-int raw-hi)))
+                       (when (< hi lo)
+                         (error 'sql-runtime-error :code "2202E"
+                                :message "upper bound cannot be less than lower bound"))
+                       (push lo eff-los)
+                       (push hi eff-his)
+                       (push (1+ (- hi lo)) slice-dims)))
+                   (setq eff-los (nreverse eff-los)
+                         eff-his (nreverse eff-his)
+                         slice-dims (nreverse slice-dims))
+                   (%pg-array-check-max-size slice-dims)
+                   (let ((needed (reduce #'* slice-dims :initial-value 1)))
+                     (when (< src-len needed)
+                       (error 'sql-runtime-error :code "2202E"
+                              :message "source array too small"))
+                     (%pg-array-format-with-bounds
+                      (%pg-array-chunk-tree (subseq src-flat 0 needed) slice-dims)
+                      slice-dims
+                      eff-los))))
+                ((> nspec (length target-dims))
+                 (error 'sql-runtime-error :code "2202E"
+                        :message (format nil "wrong number of array subscripts (~D for ~D-dimensional array)"
+                                         nspec (length target-dims))))
+                (t
+                 (let* ((ndim (length target-dims))
+                        (lbs (loop for dim-idx from 0 below ndim
+                                   collect (if target-has-bounds (car (nth dim-idx target-bounds)) 1)))
+                        (ubs (loop for lb in lbs for d in target-dims collect (+ lb d -1)))
+                        (eff-los nil)
+                        (eff-his nil))
+                   (loop for k from 0 below ndim
+                         for lb in lbs
+                         for ub in ubs do
+                     (let* ((has-spec (< k nspec))
+                            (raw-lo (when has-spec (nth (* 2 k) raw-bounds)))
+                            (raw-hi (when has-spec (nth (1+ (* 2 k)) raw-bounds)))
+                            (lo (if (or (not has-spec) (omitted-p raw-lo))
+                                    lb
+                                    (%pg-coerce-subscript-int raw-lo)))
+                            (hi (if (or (not has-spec) (omitted-p raw-hi))
+                                    ub
+                                    (%pg-coerce-subscript-int raw-hi))))
+                       (when (< hi lo)
+                         (error 'sql-runtime-error :code "2202E"
+                                :message "upper bound cannot be less than lower bound"))
+                       (push lo eff-los)
+                       (push hi eff-his)))
+                   (setq eff-los (nreverse eff-los)
+                         eff-his (nreverse eff-his))
+                   (let* ((slice-dims (loop for lo in eff-los for hi in eff-his collect (1+ (- hi lo))))
+                          (new-lbs (mapcar #'min lbs eff-los))
+                          (new-ubs (mapcar #'max ubs eff-his))
+                          (new-dims (loop for nlb in new-lbs for nub in new-ubs collect (1+ (- nub nlb))))
+                          (rel-los (mapcar #'- eff-los new-lbs))
+                          (needed (reduce #'* slice-dims :initial-value 1)))
+                     (%pg-array-check-max-size new-dims)
+                     (when (< src-len needed)
+                       (error 'sql-runtime-error :code "2202E"
+                              :message "source array too small"))
+                     (let* ((padded (%pg-array-pad-nd-tree target-tree target-dims lbs new-lbs new-dims))
+                            (updated (%pg-array-write-slice-nd padded rel-los slice-dims src-vec 0)))
+                       (%pg-array-format-with-bounds updated new-dims new-lbs)))))))))))))
+
+(defun %pg-eval-array-sub-set (args ec)
+  (when (< (length args) 3)
+    (error 'sql-runtime-error :code "42883"
+           :message "function __asql_pg_array_sub_set does not exist for given argument count"))
+  (let* ((target-ast (first args))
+         (target-val (eval-expr target-ast ec))
+         (rhs-val (eval-expr (second args) ec))
+         (idx-vals (mapcar (lambda (a) (eval-expr a ec)) (cddr args))))
+    (if (and (eq (%pg-json-ast-kind target-ast ec) :jsonb)
+             (fboundp '%fn-pg-jsonb-sub-set))
+        (let ((path-elems
+                (loop for iv in idx-vals
+                      for pos from 1
+                      when (sql-null-p iv)
+                        do (error 'sql-runtime-error :code "22004"
+                                  :message "jsonb subscript in assignment must not be null")
+                      collect (%pg-format-array-elem iv))))
+          (%fn-pg-jsonb-sub-set
+           (list target-val (%pg-format-array-values path-elems) rhs-val)))
+        (%pg-array-sub-set (list* target-val rhs-val idx-vals)))))
+
+(defun %pg-eval-array-slice-set (args ec)
+  (%pg-array-slice-set (mapcar (lambda (a) (eval-expr a ec)) args)))
+
 ;;; ---- Wave 38 S175: pg_typeof, regexp_matches, tsquery/to_tsquery, ts_headline ----
 
 (defun %pg-strip-type-mod (s)
@@ -10099,6 +10395,10 @@ Looks up view definition text in the catalog or signals SQLSTATE 42P01."
       ((and (postgres-dialect-p) (string= raw-name "__asql_pg_array_slice")
             (>= (length (func-expr-args e)) 2))
        (return-from eval-func (%pg-eval-array-slice e ec)))
+      ((and (postgres-dialect-p) (string= raw-name "__asql_pg_array_sub_set"))
+       (return-from eval-func (%pg-eval-array-sub-set (func-expr-args e) ec)))
+      ((and (postgres-dialect-p) (string= raw-name "__asql_pg_array_slice_set"))
+       (return-from eval-func (%pg-eval-array-slice-set (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "__asql_pg_array_lit"))
        (return-from eval-func (%pg-eval-array-lit (func-expr-args e) ec)))
       ((and (postgres-dialect-p) (string= raw-name "__asql_pg_any_all"))
