@@ -754,12 +754,23 @@ partitioned parent or a child partition in S151's catalog."
                             (%pg-find-child-owner-locked db tbl-lc (not (null tbl-temp-p))))
                     (return t)))))))))))
 
+(defun %inherits-snapshot-pair-available-p ()
+  "True when a usable catalog snapshot/restore pair is bound for the current
+*DB-TYPE-CATALOG-LOCK* ownership state."
+  (if (%holding-type-catalog-lock-p)
+      (and (fboundp '%type-catalog-snapshot-locked)
+           (fboundp '%type-catalog-restore-locked))
+      (and (fboundp '%type-catalog-snapshot)
+           (fboundp '%type-catalog-restore))))
+
 (defun %inherits-helpers-available-p ()
-  "True when all four S216 table inheritance catalog helpers are bound."
+  "True when all four S216 table inheritance catalog helpers and a usable
+snapshot/restore pair for the active locking context are bound."
   (and (fboundp 'merge-inherited-columns)
        (fboundp 'register-inherits)
        (fboundp 'collect-inherits-descendants)
-       (fboundp 'cleanup-inherits-on-drop)))
+       (fboundp 'cleanup-inherits-on-drop)
+       (%inherits-snapshot-pair-available-p)))
 
 (defun %inherits-helpers-partial-p ()
   "True when only a subset of S216 table inheritance helpers are bound."
@@ -790,22 +801,18 @@ or only partially loaded."
 re-acquiring *DB-TYPE-CATALOG-LOCK* when already held by the current thread.
 Returns (VALUES snapshot captured-p)."
   (when (and (postgres-dialect-p)
-             (fboundp '%type-catalog-snapshot)
-             (fboundp '%type-catalog-restore))
+             (%inherits-snapshot-pair-available-p))
     (if (%holding-type-catalog-lock-p)
-        (if (fboundp '%type-catalog-snapshot-locked)
-            (values (funcall '%type-catalog-snapshot-locked db) t)
-            (values nil nil))
+        (values (funcall '%type-catalog-snapshot-locked db) t)
         (values (funcall '%type-catalog-snapshot db) t))))
 
 (defun %safe-type-catalog-restore (db snap)
   "Restore DB's type/domain/partition/function/inherits catalog from SNAP
 without deadlocking if *DB-TYPE-CATALOG-LOCK* is already held."
   (when (and (postgres-dialect-p)
-             (fboundp '%type-catalog-restore))
+             (%inherits-snapshot-pair-available-p))
     (if (%holding-type-catalog-lock-p)
-        (when (fboundp '%type-catalog-restore-locked)
-          (funcall '%type-catalog-restore-locked db snap))
+        (funcall '%type-catalog-restore-locked db snap)
         (funcall '%type-catalog-restore db snap))))
 
 (defun %canonical-drop-id (name temp-p)
@@ -1012,95 +1019,143 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
             (%safe-type-catalog-snapshot db)
           (let ((phase4-ok nil)
                 (undo-ops nil)
-                (dropped-perm-keys nil))
-            (unwind-protect
-                 (progn
-                   ;; Phase 4a: clean up S216 inheritance catalog entries.
-                   (when (and (postgres-dialect-p)
-                              (%inherits-helpers-available-p))
+                (dropped-perm-keys nil)
+                (pending-fts5-drops nil))
+            (flet ((snapshot-triggers (ht tbl-name)
+                     (when ht
+                       (let ((saved nil))
+                         (maphash (lambda (k v)
+                                    (when (string= (asql-trigger-table v) tbl-name)
+                                      (push (cons k v) saved)))
+                                  ht)
+                         (when saved
+                           (push (lambda ()
+                                   (dolist (kv saved)
+                                     (setf (gethash (car kv) ht) (cdr kv))))
+                                 undo-ops)))))
+                   (snapshot-child-fks (excluded-keys)
+                     (let ((all-tables (asql-db-tables db)))
+                       (when all-tables
+                         (let ((saved nil))
+                           (maphash (lambda (tn tbl)
+                                      (unless (member tn excluded-keys :test #'string=)
+                                        (let* ((cols (asql-table-columns tbl))
+                                               (col-copy (make-array (length cols))))
+                                          (dotimes (i (length cols))
+                                            (setf (aref col-copy i) (aref cols i)))
+                                          (push (list tbl col-copy (asql-table-foreign-keys tbl))
+                                                saved))))
+                                    all-tables)
+                           (when saved
+                             (push (lambda ()
+                                     (dolist (ent saved)
+                                       (let ((tbl (first ent))
+                                             (col-copy (second ent))
+                                             (orig-tfks (third ent)))
+                                         (let ((cols (asql-table-columns tbl)))
+                                           (dotimes (i (length col-copy))
+                                             (setf (aref cols i) (aref col-copy i))))
+                                         (setf (asql-table-foreign-keys tbl) orig-tfks)
+                                         (clear-table-row-caches tbl))))
+                                   undo-ops)))))))
+              (unwind-protect
+                   (progn
+                     ;; Phase 4a: clean up S216 inheritance catalog entries.
+                     (when (and (postgres-dialect-p)
+                                (%inherits-helpers-available-p))
+                       (dolist (tgt targets)
+                         (multiple-value-bind (tkey ttemp) (%drop-target-key-and-temp tgt)
+                           (let* ((cid (%drop-target-canonical-id tgt))
+                                  (eff-cascade (or cascade
+                                                   (and inherits-coverage
+                                                        (gethash cid inherits-coverage)
+                                                        t))))
+                             (funcall 'cleanup-inherits-on-drop
+                                      db tkey :temp ttemp :cascade eff-cascade)))))
+                     ;; Phase 4b: physical drops (with undo closures for atomicity).
+                     ;; FTS5 drops are deferred until after Phase 4a+4b succeed.
                      (dolist (tgt targets)
-                       (multiple-value-bind (tkey ttemp) (%drop-target-key-and-temp tgt)
-                         (let* ((cid (%drop-target-canonical-id tgt))
-                                (eff-cascade (or cascade
-                                                 (and inherits-coverage
-                                                      (gethash cid inherits-coverage)
-                                                      t))))
-                           (funcall 'cleanup-inherits-on-drop
-                                    db tkey :temp ttemp :cascade eff-cascade)))))
-                   ;; Phase 4b: physical drops (with undo closures for atomicity).
-                   (dolist (tgt targets)
-                     (if (eq (first tgt) :temp)
-                         (let* ((name (second tgt))
-                                (tbl-ht (db-temp-tables db))
-                                (idx-ht (db-temp-indexes db))
-                                (ai-ht (db-temp-autoinc db)))
-                           (multiple-value-bind (val found) (gethash name tbl-ht)
-                             (when found
-                               (push (lambda () (setf (gethash name tbl-ht) val)) undo-ops)
-                               (remhash name tbl-ht)))
-                           (let ((dead nil))
-                             (maphash (lambda (k v)
-                                        (when (string= (asql-index-table v) name)
-                                          (push (cons k v) dead)))
-                                      idx-ht)
-                             (dolist (kv dead)
-                               (let ((k (car kv)) (v (cdr kv)))
-                                 (push (lambda () (setf (gethash k idx-ht) v)) undo-ops)
-                                 (remhash k idx-ht))))
-                           (multiple-value-bind (val found) (gethash name ai-ht)
-                             (when found
-                               (push (lambda () (setf (gethash name ai-ht) val)) undo-ops)
-                               (remhash name ai-ht)))
-                           (drop-triggers-for-table (asql-db-temp-triggers db) name)
-                           (fts5-drop-table db name))
-                         (let* ((name (second tgt))
-                                (key (third tgt))
-                                (tbl-ht (db-tables-for db name))
-                                (ai-ht (db-main-autoinc db)))
-                           (push key dropped-perm-keys)
-                           (multiple-value-bind (val found) (gethash key tbl-ht)
-                             (when found
-                               (push (lambda () (setf (gethash key tbl-ht) val)) undo-ops)
-                               (remhash key tbl-ht)))
-                           (dolist (ih (db-index-hashes db))
+                       (if (eq (first tgt) :temp)
+                           (let* ((name (second tgt))
+                                  (tbl-ht (db-temp-tables db))
+                                  (idx-ht (db-temp-indexes db))
+                                  (ai-ht (db-temp-autoinc db))
+                                  (trig-ht (asql-db-temp-triggers db)))
+                             (multiple-value-bind (val found) (gethash name tbl-ht)
+                               (when found
+                                 (push (lambda () (setf (gethash name tbl-ht) val)) undo-ops)
+                                 (remhash name tbl-ht)))
                              (let ((dead nil))
                                (maphash (lambda (k v)
-                                          (when (string= (asql-index-table v) key)
+                                          (when (string= (asql-index-table v) name)
                                             (push (cons k v) dead)))
-                                        ih)
+                                        idx-ht)
                                (dolist (kv dead)
-                                 (let ((k (car kv)) (v (cdr kv)) (h ih))
-                                   (push (lambda () (setf (gethash k h) v)) undo-ops)
-                                   (remhash k h)))))
-                           (multiple-value-bind (val found) (gethash key ai-ht)
+                                 (let ((k (car kv)) (v (cdr kv)))
+                                   (push (lambda () (setf (gethash k idx-ht) v)) undo-ops)
+                                   (remhash k idx-ht))))
+                             (multiple-value-bind (val found) (gethash name ai-ht)
+                               (when found
+                                 (push (lambda () (setf (gethash name ai-ht) val)) undo-ops)
+                                 (remhash name ai-ht)))
+                             (snapshot-triggers trig-ht name)
+                             (drop-triggers-for-table trig-ht name)
+                             (push name pending-fts5-drops))
+                           (let* ((name (second tgt))
+                                  (key (third tgt))
+                                  (tbl-ht (db-tables-for db name))
+                                  (ai-ht (db-main-autoinc db))
+                                  (trig-ht (%main-trigger-hash db)))
+                             (push key dropped-perm-keys)
+                             (multiple-value-bind (val found) (gethash key tbl-ht)
+                               (when found
+                                 (push (lambda () (setf (gethash key tbl-ht) val)) undo-ops)
+                                 (remhash key tbl-ht)))
+                             (dolist (ih (db-index-hashes db))
+                               (let ((dead nil))
+                                 (maphash (lambda (k v)
+                                            (when (string= (asql-index-table v) key)
+                                              (push (cons k v) dead)))
+                                          ih)
+                                 (dolist (kv dead)
+                                   (let ((k (car kv)) (v (cdr kv)) (h ih))
+                                     (push (lambda () (setf (gethash k h) v)) undo-ops)
+                                     (remhash k h)))))
+                             (multiple-value-bind (val found) (gethash key ai-ht)
+                               (when found
+                                 (push (lambda () (setf (gethash key ai-ht) val)) undo-ops)
+                                 (remhash key ai-ht)))
+                             (snapshot-triggers trig-ht key)
+                             (drop-triggers-for-table trig-ht key)
+                             (push key pending-fts5-drops))))
+                     (when cascade
+                       (when dropped-perm-keys
+                         (snapshot-child-fks dropped-perm-keys)
+                         (%drop-table-strip-child-fks db dropped-perm-keys))
+                       (let ((mv (db-main-views db))
+                             (tv (db-temp-views db)))
+                         (dolist (vn dep-main)
+                           (multiple-value-bind (val found) (gethash vn mv)
                              (when found
-                               (push (lambda () (setf (gethash key ai-ht) val)) undo-ops)
-                               (remhash key ai-ht)))
-                           (drop-triggers-for-table (%main-trigger-hash db) key)
-                           (fts5-drop-table db key))))
-                   (when cascade
-                     (when dropped-perm-keys
-                       (%drop-table-strip-child-fks db dropped-perm-keys))
-                     (let ((mv (db-main-views db))
-                           (tv (db-temp-views db)))
-                       (dolist (vn dep-main)
-                         (multiple-value-bind (val found) (gethash vn mv)
-                           (when found
-                             (push (lambda () (setf (gethash vn mv) val)) undo-ops)
-                             (remhash vn mv))))
-                       (dolist (vn dep-temp)
-                         (multiple-value-bind (val found) (gethash vn tv)
-                           (when found
-                             (push (lambda () (setf (gethash vn tv) val)) undo-ops)
-                             (remhash vn tv))))))
-                   (setq phase4-ok t))
-              (unless phase4-ok
-                (dolist (undo undo-ops)
-                  (funcall undo))
-                (when take-type-snap
-                  (%safe-type-catalog-restore db type-snap))
-                (%invalidate-index-flags-cache)
-                (clrhash *prepared-insert-cache*))))
+                               (push (lambda () (setf (gethash vn mv) val)) undo-ops)
+                               (remhash vn mv))))
+                         (dolist (vn dep-temp)
+                           (multiple-value-bind (val found) (gethash vn tv)
+                             (when found
+                               (push (lambda () (setf (gethash vn tv) val)) undo-ops)
+                               (remhash vn tv))))))
+                     (setq phase4-ok t))
+                (unless phase4-ok
+                  (dolist (undo undo-ops)
+                    (handler-case (funcall undo) (error () nil)))
+                  (when take-type-snap
+                    (handler-case (%safe-type-catalog-restore db type-snap)
+                      (error () nil)))
+                  (handler-case (%invalidate-index-flags-cache) (error () nil))
+                  (handler-case (clrhash *prepared-insert-cache*) (error () nil)))))
+            ;; Defer FTS5 drops until after Phase 4a+4b succeed cleanly.
+            (dolist (fkey (nreverse pending-fts5-drops))
+              (fts5-drop-table db fkey)))
           (%invalidate-index-flags-cache)
           (clrhash *prepared-insert-cache*)
           (when (or has-perm dep-main)
@@ -5378,20 +5433,27 @@ Returns a list of ASQL-TABLE objects in declaration order."
                     :message (format nil "\"~A\" is not a table" pname))))
           (schema
            (setq ptbl (find-table db pname)
-                 parent-temp-p nil))
+                 parent-temp-p nil)
+           (when (and (null ptbl) (db-lookup-view db schema local))
+             (error 'sql-runtime-error :code "42809"
+                    :message (format nil "\"~A\" is not a table" pname))))
           (t
            (let ((tt (gethash pname (db-temp-tables db))))
              (if tt
                  (setq ptbl tt
                        parent-temp-p t)
-                 (let ((mt (find-table db pname)))
-                   (if mt
-                       (setq ptbl mt
-                             parent-temp-p nil)
-                       (when (or (gethash pname (db-temp-views db))
-                                 (db-lookup-view db nil pname))
-                         (error 'sql-runtime-error :code "42809"
-                                :message (format nil "\"~A\" is not a table" pname)))))))))
+                 (cond
+                   ((gethash pname (db-temp-views db))
+                    (error 'sql-runtime-error :code "42809"
+                           :message (format nil "\"~A\" is not a table" pname)))
+                   ((let ((mt (find-table db pname)))
+                      (when mt
+                        (setq ptbl mt
+                              parent-temp-p nil)
+                        t)))
+                   ((db-lookup-view db nil pname)
+                    (error 'sql-runtime-error :code "42809"
+                           :message (format nil "\"~A\" is not a table" pname))))))))
         (unless ptbl
           (error 'sql-runtime-error :code "42P01"
                  :message (format nil "relation \"~A\" does not exist" pname)))

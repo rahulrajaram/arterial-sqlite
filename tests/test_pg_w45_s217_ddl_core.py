@@ -359,6 +359,20 @@ class TestPgW45S217DdlCore(unittest.TestCase):
   (assert-eq (col-names-list db "ok_public") '("a")
              "explicit public.shadow_p bypassed temp shadow")
 
+  ;; Temp view shadowing permanent table raises 42809 for unqualified parent name
+  (exec-sql db "CREATE TABLE tv_shadow_p (a int)")
+  (exec-sql db "CREATE TEMP VIEW tv_shadow_p AS SELECT 1 AS x")
+  (assert-sqlstate
+   (lambda ()
+     (exec-statement-1 db
+       (mock-set-inherits
+        (asql.sql::make-stmt-create-table :name "bad_tv_shadow" :temp t :columns nil)
+        '("tv_shadow_p"))
+       nil))
+   "42809" "temp view shadows permanent parent table")
+  (assert-true (null (gethash "bad_tv_shadow" (db-temp-tables db)))
+               "bad_tv_shadow not created")
+
   ;; 4. merge-inherited-columns with deferred UNIQUE & FK referencing inherited column base1
   (let* ((fk (asql.sql::make-fk-def :parent "other_parent" :cols '("op1")))
          (s-ok (mock-set-inherits
