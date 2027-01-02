@@ -6024,7 +6024,9 @@ replace `public.t` with `main.t` when `t` resolves as a real main relation."
         (values nil (string-downcase (string-trim '(#\Space #\") s))))))
 
 (defun %tvf-resolve-table-cols (db type-name)
-  "Resolve TYPE-NAME (from NULL::tbl) to a list of COLINFO structs."
+  "Resolve TYPE-NAME (from NULL::tbl) to a list of COLINFO structs.
+In PostgreSQL dialect, falls back to registered CREATE TYPE composite types
+when no matching table exists."
   (multiple-value-bind (schema tname) (%tvf-split-type-schema type-name)
     (let ((tbl (cond
                  ((and schema (string-equal schema "pg_temp"))
@@ -6035,10 +6037,28 @@ replace `public.t` with `main.t` when `t` resolves as a real main relation."
                     (when (eq kind :table) obj))))))
       (when (and (null tbl) (null schema))
         (setq tbl (find-table-for-query db tname)))
+      (when (and (null tbl)
+                 (postgres-dialect-p)
+                 (fboundp 'resolve-composite-type-fields))
+        (let* ((lookup-name (if schema (format nil "~A.~A" schema tname) tname))
+               (resolved (funcall 'resolve-composite-type-fields db lookup-name)))
+          (when (and (consp resolved) (eq (car resolved) :composite))
+            (return-from %tvf-resolve-table-cols
+              (mapcar (lambda (f)
+                        (make-colinfo :name (car f) :type (cdr f)))
+                      (second resolved))))))
       (unless tbl
         (error 'sql-runtime-error :code "42704"
                :message (format nil "type \"~A\" does not exist" type-name)))
       (coerce (asql-table-columns tbl) 'list))))
+
+(defun %tvf-record-cast-p (base-arg)
+  "True when BASE-ARG is a cast to anonymous PostgreSQL RECORD type."
+  (and (cast-expr-p base-arg)
+       (stringp (cast-expr-type base-arg))
+       (string-equal (string-trim '(#\Space #\Tab #\Newline #\Return #\")
+                                  (cast-expr-type base-arg))
+                     "record")))
 
 (defun %tvf-resolve-record-specs (ref has-base-p base-arg db)
   "Resolve (values col-specs default-col-names) for json(b)_populate_record* /
@@ -6046,13 +6066,16 @@ json(b)_to_record* calls."
   (let ((col-aliases (tvf-ref-col-aliases ref))
         (col-types (tvf-ref-col-types ref)))
     (cond
-      ((and has-base-p col-aliases col-types)
+      ((and has-base-p col-aliases col-types (not (%tvf-record-cast-p base-arg)))
        (error 'sql-runtime-error :code "42601"
               :message "a column definition list is redundant for a function returning a named composite type"))
       ((and col-aliases col-types (= (length col-aliases) (length col-types)))
        (values (mapcar #'cons col-aliases col-types)
                (copy-list col-aliases)))
       ((and has-base-p (cast-expr-p base-arg))
+       (when (%tvf-record-cast-p base-arg)
+         (error 'sql-runtime-error :code "0A000"
+                :message "record type has not been registered"))
        (let* ((cols (%tvf-resolve-table-cols db (cast-expr-type base-arg)))
               (names (mapcar #'colinfo-name cols)))
          (values cols names)))
@@ -6160,6 +6183,31 @@ json(b)_to_record* calls."
            :message (format nil "function ~A with ~D arguments does not exist"
                             fname (length args)))))
 
+(defun %tvf-eval-populate-base-row (base-arg ec)
+  "Evaluate BASE-ARG for json(b)_populate_record*(base, doc).
+Avoids failing on NULL::composite_type or ROW(...)::composite_type casts
+after %tvf-resolve-record-specs has already validated the target type."
+  (cond
+    ((and (cast-expr-p base-arg)
+          (lit-expr-p (cast-expr-arg base-arg))
+          (sql-null-p (lit-expr-value (cast-expr-arg base-arg))))
+     nil)
+    ((and (postgres-dialect-p)
+          (cast-expr-p base-arg)
+          (let ((inner (cast-expr-arg base-arg)))
+            (or (row-expr-p inner)
+                (and (func-expr-p inner)
+                     (stringp (func-expr-name inner))
+                     (string-equal (func-expr-name inner) "row")))))
+     (let ((inner (cast-expr-arg base-arg)))
+       (if (func-expr-p inner)
+           (map 'vector (lambda (a) (eval-expr a ec)) (func-expr-args inner))
+           (let ((val (eval-expr inner ec)))
+             (unless (sql-null-p val) val)))))
+    (t
+     (let ((base-val (eval-expr base-arg ec)))
+       (unless (sql-null-p base-val) base-val)))))
+
 (defun %select-exec-tvf (ref db params outers)
   "Execute a `tvf-ref' AST node and return an RSource."
   (let* ((schema (tvf-ref-schema ref))
@@ -6182,16 +6230,14 @@ json(b)_to_record* calls."
            (%tvf-expect-arity fname args 2)
            (multiple-value-bind (specs names)
                (%tvf-resolve-record-specs ref t (first args) db)
-             (let* ((base-val (eval-expr (first args) ec))
-                    (base-row (unless (sql-null-p base-val) base-val))
+             (let* ((base-row (%tvf-eval-populate-base-row (first args) ec))
                     (doc (eval-expr (second args) ec)))
                (values names (list (%pg-json-populate-record-row base-row doc specs))))))
           ((string= fname "json_populate_recordset")
            (%tvf-expect-arity fname args 2)
            (multiple-value-bind (specs names)
                (%tvf-resolve-record-specs ref t (first args) db)
-             (let* ((base-val (eval-expr (first args) ec))
-                    (base-row (unless (sql-null-p base-val) base-val))
+             (let* ((base-row (%tvf-eval-populate-base-row (first args) ec))
                     (doc (eval-expr (second args) ec)))
                (values names (%pg-json-populate-recordset-rows base-row doc specs)))))
           ((string= fname "json_to_record")
@@ -6226,16 +6272,14 @@ json(b)_to_record* calls."
            (%tvf-expect-arity fname args 2)
            (multiple-value-bind (specs names)
                (%tvf-resolve-record-specs ref t (first args) db)
-             (let* ((base-val (eval-expr (first args) ec))
-                    (base-row (unless (sql-null-p base-val) base-val))
+             (let* ((base-row (%tvf-eval-populate-base-row (first args) ec))
                     (doc (eval-expr (second args) ec)))
                (values names (list (%pg-jsonb-populate-record-row base-row doc specs))))))
           ((string= fname "jsonb_populate_recordset")
            (%tvf-expect-arity fname args 2)
            (multiple-value-bind (specs names)
                (%tvf-resolve-record-specs ref t (first args) db)
-             (let* ((base-val (eval-expr (first args) ec))
-                    (base-row (unless (sql-null-p base-val) base-val))
+             (let* ((base-row (%tvf-eval-populate-base-row (first args) ec))
                     (doc (eval-expr (second args) ec)))
                (values names (%pg-jsonb-populate-recordset-rows base-row doc specs)))))
           ((string= fname "jsonb_to_record")
@@ -7117,12 +7161,80 @@ output column aliases only as bare top-level COL-EXPRs."
               (or (string-equal nm "unnest")
                   (string-equal nm "pg_catalog.unnest"))))))
 
+(defun %pg-json-srf-func-kind (e)
+  "Return the keyword kind when E is a supported PG JSON/JSONB SELECT-list SRF call, else NIL."
+  (when (and (postgres-dialect-p)
+             (func-expr-p e)
+             (not (func-expr-distinct e))
+             (not (func-expr-star e))
+             (not (func-expr-filter e))
+             (not (func-expr-over e))
+             (not (func-expr-order-by e))
+             (stringp (func-expr-name e)))
+    (let* ((raw (string-downcase (func-expr-name e)))
+           (nm (cond
+                 ((and (> (length raw) 11) (string= raw "pg_catalog." :end1 11))
+                  (subseq raw 11))
+                 ((and (> (length raw) 7) (string= raw "public." :end1 7))
+                  (subseq raw 7))
+                 (t raw))))
+      (cond
+        ((string= nm "json_object_keys") :json-object-keys)
+        ((string= nm "jsonb_object_keys") :jsonb-object-keys)
+        ((string= nm "json_array_elements") :json-array-elements)
+        ((string= nm "json_array_elements_text") :json-array-elements-text)
+        ((string= nm "jsonb_array_elements") :jsonb-array-elements)
+        ((string= nm "jsonb_array_elements_text") :jsonb-array-elements-text)
+        ((string= nm "json_each") :json-each)
+        ((string= nm "json_each_text") :json-each-text)
+        ((string= nm "jsonb_each") :jsonb-each)
+        ((string= nm "jsonb_each_text") :jsonb-each-text)
+        (t nil)))))
+
+(defun %pg-json-srf-name (kind)
+  (ecase kind
+    (:json-object-keys "json_object_keys")
+    (:jsonb-object-keys "jsonb_object_keys")
+    (:json-array-elements "json_array_elements")
+    (:json-array-elements-text "json_array_elements_text")
+    (:jsonb-array-elements "jsonb_array_elements")
+    (:jsonb-array-elements-text "jsonb_array_elements_text")
+    (:json-each "json_each")
+    (:json-each-text "json_each_text")
+    (:jsonb-each "jsonb_each")
+    (:jsonb-each-text "jsonb_each_text")))
+
+(defun %pg-eval-json-srf-vec (kind args ec)
+  "Evaluate a PostgreSQL JSON/JSONB set-returning function in a SELECT list
+and return a vector of single-column values."
+  (let* ((val (eval-expr (first args) ec))
+         (rows (ecase kind
+                 (:json-object-keys (%pg-json-object-keys-rows val))
+                 (:jsonb-object-keys (%pg-jsonb-object-keys-rows val))
+                 (:json-array-elements (%pg-json-array-elements-rows val nil))
+                 (:json-array-elements-text (%pg-json-array-elements-rows val t))
+                 (:jsonb-array-elements (%pg-jsonb-array-elements-rows val nil))
+                 (:jsonb-array-elements-text (%pg-jsonb-array-elements-rows val t))
+                 (:json-each (%pg-json-each-rows val nil))
+                 (:json-each-text (%pg-json-each-rows val t))
+                 (:jsonb-each (%pg-jsonb-each-rows val nil))
+                 (:jsonb-each-text (%pg-jsonb-each-rows val t))))
+         (composite-p (member kind '(:json-each :json-each-text :jsonb-each :jsonb-each-text))))
+    (coerce
+     (mapcar (lambda (rv)
+               (if composite-p
+                   (%pg-json-format-composite-row rv)
+                   (aref rv 0)))
+             rows)
+     'vector)))
+
 (defun %pg-srf-func-kind (e)
-  "Return :GENERATE-SERIES or :UNNEST when E is a supported SELECT-list SRF call, else NIL."
+  "Return :GENERATE-SERIES, :UNNEST, or a JSON SRF keyword when E is a supported
+SELECT-list SRF call, else NIL."
   (cond
     ((%pg-gs-func-node-p e) :generate-series)
     ((%pg-unnest-func-node-p e) :unnest)
-    (t nil)))
+    (t (%pg-json-srf-func-kind e))))
 
 (defun %pg-expr-has-gs-p (expr)
   "True when EXPR contains a generate_series(...) or unnest(...) call outside nested subqueries."
@@ -7259,7 +7371,20 @@ generate_series(...) or unnest(...) calls.  Returns (values col-specs srf-specs)
                                               (length args))))
                     (when (%pg-expr-has-gs-p (first args))
                       (error 'sql-unsupported-error :code "0A000"
-                             :message "set-returning functions cannot be nested inside unnest arguments"))))
+                             :message "set-returning functions cannot be nested inside unnest arguments")))
+                   ((member kind '(:json-object-keys :jsonb-object-keys
+                                   :json-array-elements :json-array-elements-text
+                                   :jsonb-array-elements :jsonb-array-elements-text
+                                   :json-each :json-each-text
+                                   :jsonb-each :jsonb-each-text))
+                    (unless (= (length args) 1)
+                      (error 'sql-runtime-error :code "42883"
+                             :message (format nil "function ~A with ~D arguments does not exist"
+                                              (%pg-json-srf-name kind) (length args))))
+                    (when (%pg-expr-has-gs-p (first args))
+                      (error 'sql-unsupported-error :code "0A000"
+                             :message (format nil "set-returning functions cannot be nested inside ~A arguments"
+                                              (%pg-json-srf-name kind))))))
                  (let ((idx srf-idx)
                        (cargs (mapcar (lambda (a) (compile-query-expr a groups db)) args)))
                    (incf srf-idx)
@@ -7400,9 +7525,14 @@ Returns the number of emitted rows; stops once REMAINING-CAP rows are emitted."
          (emitted 0))
     (dotimes (si nsrf)
       (let* ((s (aref srf-specs si))
-             (vec (if (eq (fourth s) :unnest)
-                      (%pg-eval-unnest-vec (third s) ec)
-                      (%pg-eval-gs-vec (third s) ec)))
+             (kind (fourth s))
+             (vec (cond
+                    ((eq kind :unnest)
+                     (%pg-eval-unnest-vec (third s) ec))
+                    ((eq kind :generate-series)
+                     (%pg-eval-gs-vec (third s) ec))
+                    (t
+                     (%pg-eval-json-srf-vec kind (third s) ec))))
              (len (length vec)))
         (setf (aref srf-vecs si) vec)
         (when (> len max-len) (setq max-len len))))

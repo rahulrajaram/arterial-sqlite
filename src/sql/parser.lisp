@@ -2754,6 +2754,14 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
        (member (token-val tok) '("union" "intersect" "except") :test #'string=)
        t))
 
+(defun %pg-check-unsupported-group-by-item ()
+  "In PostgreSQL mode, reject GROUPING SETS (...) with 0A000 instead of 42601."
+  (when (and (postgres-dialect-p)
+             (kw-at-p 0 "grouping")
+             (kw-at-p 1 "sets")
+             (punct-at-p 2 *p-lparen*))
+    (unsupported "GROUPING SETS is not supported")))
+
 (defun parse-select-core ()
   "Parse a single SELECT, VALUES, or PG parenthesized query without set operations or ORDER BY / LIMIT."
   (when (and (postgres-dialect-p) (punct-at-p 0 *p-lparen*))
@@ -2764,6 +2772,9 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
   (when (and (eq (svref *tkinds* *tpos*) :ident)
              (eq (svref *tvals* *tpos*) *kw-values*))
     (return-from parse-select-core (parse-values-statement)))
+  (when (and (postgres-dialect-p)
+             (kw-at-p 0 "table"))
+    (return-from parse-select-core (parse-pg-table-query)))
   (expect-ckw *kw-select*)
   (let ((*saw-named-window-ref* nil)
         (distinct nil)
@@ -2787,7 +2798,15 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
     (when (accept-ckw *kw-where*) (setq where (parse-expr)))
     (when (accept-ckw *kw-group*)
       (expect-ckw *kw-by*)
-      (setq group-by (parse-expr-list)))
+      (if (postgres-dialect-p)
+          (progn
+            (%pg-check-unsupported-group-by-item)
+            (setq group-by (let ((items (list (parse-expr))))
+                             (loop while (accept-punct *p-comma*)
+                                   do (%pg-check-unsupported-group-by-item)
+                                      (push (parse-expr) items))
+                             (nreverse items))))
+          (setq group-by (parse-expr-list))))
     (when (accept-ckw *kw-having*) (setq having (parse-expr)))
     (when (and (eq (svref *tkinds* *tpos*) :ident)
                (eq (svref *tvals* *tpos*) *kw-window*)

@@ -3544,13 +3544,29 @@ Returns (VALUES elems null-array-p array-p has-bounds lb)."
                nil nil nil nil)))))
 
 (defun %pg-eval-array-concat (le l re r ec)
-  "Concatenate PostgreSQL 1D arrays/scalars for `||', preserving PG NULL/unknown
+  "Concatenate PostgreSQL 0D..6D arrays/scalars for `||', preserving PG NULL/unknown
 rules and explicit array lower bounds:
 - NULL array || NULL array -> NULL
 - untyped NULL || array (or array || untyped NULL) -> array
 - typed NULL scalar || array (or array || typed NULL scalar) -> appends NULL element
 - untyped string literal is parsed as an array literal (22P02 if malformed)
-- non-empty left array sets result lower bound; otherwise non-empty right array does."
+- non-empty left array sets result lower bound; otherwise non-empty right array does.
+- multidimensional array concatenation delegates to %pg-array-cat."
+  (let* ((l-unk-null (and (lit-expr-p le) (eq (lit-expr-value le) :null)))
+         (r-unk-null (and (lit-expr-p re) (eq (lit-expr-value re) :null)))
+         (l-unk-str (and (lit-expr-p le) (stringp (lit-expr-value le))))
+         (r-unk-str (and (lit-expr-p re) (stringp (lit-expr-value re))))
+         (l-arr-like (or l-unk-null l-unk-str (%pg-array-ast-p le ec)))
+         (r-arr-like (or r-unk-null r-unk-str (%pg-array-ast-p re ec))))
+    (when (and l-arr-like r-arr-like)
+      (let* ((l-val (if (or l-unk-null (sql-null-p l)) +sql-null+ l))
+             (r-val (if (or r-unk-null (sql-null-p r)) +sql-null+ r))
+             (l-dims (and (not (sql-null-p l-val))
+                          (nth-value 1 (%pg-array-parse-with-bounds l-val))))
+             (r-dims (and (not (sql-null-p r-val))
+                          (nth-value 1 (%pg-array-parse-with-bounds r-val)))))
+        (when (or (> (length l-dims) 1) (> (length r-dims) 1))
+          (return-from %pg-eval-array-concat (%pg-array-cat l-val r-val))))))
   (multiple-value-bind (l-elems l-null-arr l-arr-p l-has-b l-lb)
       (%pg-eval-array-concat-operand le l ec)
     (multiple-value-bind (r-elems r-null-arr r-arr-p r-has-b r-lb)
@@ -8777,7 +8793,7 @@ and `__asql_pg_slice_index(idx)' (treated as `[:idx]' when slicing, matching PG)
               ((string= dname "__asql_pg_slice_index")
                (multiple-value-bind (hi hi-null) (eval-bound (first dargs))
                  (when hi-null (setq any-null t))
-                 (push (cons :omitted hi) dim-specs)))
+                 (push (cons 1 hi) dim-specs)))
               (t (error 'sql-runtime-error :code "42601"
                         :message "invalid array slice AST node")))))
         (setq dim-specs (nreverse dim-specs))
