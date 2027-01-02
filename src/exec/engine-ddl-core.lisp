@@ -4308,7 +4308,19 @@ containing only resolved permanent target names when mixed."
                      ((and (consp stmt) (eq (car stmt) :create-index-on-only))
                       (exec-statement-1 db (second stmt) params))
                      ((and (consp stmt) (eq (car stmt) :for-lock))
-                      (exec-statement-1 db (second stmt) params))
+                      (let ((inner (second stmt))
+                            (locks (third stmt)))
+                        (when (and (stmt-select-p inner) locks)
+                          (dolist (lc locks)
+                            (dolist (tn (second lc))
+                              (when (some (lambda (fr)
+                                            (and (asql.sql::join-ref-p fr)
+                                                 (let ((al (asql.sql::join-ref-alias fr)))
+                                                   (and al (string-equal al tn)))))
+                                          (asql.sql::stmt-select-from inner))
+                                (error 'sql-unsupported-error
+                                       :message "FOR UPDATE cannot be applied to a join")))))
+                        (exec-statement-1 db inner params)))
                      ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
                      ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
                      (t (error 'sql-unsupported-error
@@ -11497,9 +11509,10 @@ Returns (VALUES updated-infos clean-uniques)."
                               :collation (string-upcase
                                           (or (asql.sql::col-def-collation cd) "BINARY"))
                               :generated-expr (let ((ge (asql.sql::col-def-generated-expr cd)))
-                                                (if (and (consp ge) (eq (car ge) :identity))
-                                                    nil
-                                                    ge))
+                                                (when (and (consp ge) (eq (car ge) :identity))
+                                                  (error 'sql-unsupported-error
+                                                         :message "GENERATED AS IDENTITY columns are not supported"))
+                                                ge)
                               :generated-text (asql.sql::col-def-generated-text cd)
                               :generated-stored-p (asql.sql::col-def-generated-stored-p cd)
                               :checks (mapcar (lambda (c)
