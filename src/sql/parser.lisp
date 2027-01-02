@@ -910,6 +910,7 @@ instead of the normalized type name that CAST uses."
 (defparameter *add-prec* 60)
 (defparameter *mul-prec* 70)
 (defparameter *concat-prec* 80)
+(defparameter *pg-concat-prec* 50)
 (defparameter *unary-prec* 90)
 (defparameter *collate-prec* 95)
 
@@ -971,6 +972,7 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
 
 (defparameter *infix-cmp-info* (cons :cmp *cmp-prec*))
 (defparameter *infix-concat-info* (cons :concat *concat-prec*))
+(defparameter *pg-infix-concat-info* (cons :concat *pg-concat-prec*))
 (defparameter *infix-arrow-info* (cons :json-arrow *concat-prec*))
 (defparameter *infix-arrow2-info* (cons :json-arrow2 *concat-prec*))
 (defparameter *infix-shift-info* (cons :shift 55))
@@ -989,7 +991,9 @@ mapping (CHAR-CODE (CHAR KEY 0)) -> list of (KEY . VAL) pairs."
                    (%abs-kw-at-p (1+ idx) "to"))
           '(:pg-similar . 40))
         (if (eq (svref *tkinds* idx) :punct)
-            kw
+            (if (and (postgres-dialect-p) (eq (car kw) :concat))
+                *pg-infix-concat-info*
+                kw)
             (let ((entry (kw-entry-infix-info kw)))
               (let ((res (if (eq entry :not)
                              (let ((idx2 (if (< (1+ idx) *tlen*) (1+ idx) (1- *tlen*))))
@@ -3637,7 +3641,7 @@ raises SQLSTATE 42804 / 0A000 for slices, float keys, DEFAULT RHS, or non-JSONB 
                  :message "cannot subscript type jsonb because key is not integer or text")))
       (values keys rhs (make-col-expr :table tbl-qual :name col)))))
 
-(defun parse-assignment-list ()
+(defun parse-assignment-list (&optional target-table)
   "Parse `col = expr [, col = expr ...]' (and PG `(col1, col2) = [ROW](e1, e2)')
 into a list of (COLUMN . EXPRESSION).  In PostgreSQL dialect mode, bare
 `col = DEFAULT' is parsed as :DEFAULT, duplicate target columns are rejected,
@@ -3703,6 +3707,13 @@ and JSONB subscripted assignments `col['k']... = expr' are rewritten."
                                        (%build-pg-jsonb-subscript-expr base-col-expr keys rhs))
                                  out)))))
                  (progn
+                   (when (and (postgres-dialect-p) tbl-qual)
+                     (error 'sql-runtime-error :code "42703"
+                            :message (if target-table
+                                         (format nil "column ~S of relation ~S does not exist"
+                                                 tbl-qual target-table)
+                                         (format nil "column ~S does not exist"
+                                                 tbl-qual))))
                    (record-plain-col col)
                    (expect-punct "=")
                    (push (cons col (%parse-pg-set-rhs-expr)) out))))))
@@ -3736,7 +3747,7 @@ source text."
 (defun parse-returning-list ()
   (parse-comma-list #'parse-returning-item))
 
-(defun parse-one-upsert-clause ()
+(defun parse-one-upsert-clause (&optional target-table)
   "Parse a single `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ... [WHERE expr]'
 after the leading ON keyword has already been consumed.
 Returns (list TARGET ACTION SETS WHERE)."
@@ -3783,21 +3794,21 @@ Returns (list TARGET ACTION SETS WHERE)."
       ((accept-kw "update")
        (setq action :update)
        (expect-kw "set")
-       (setq sets (parse-assignment-list))
+       (setq sets (parse-assignment-list target-table))
        ;; the WHERE binds to the DO UPDATE action (never to a following
        ;; RETURNING or next ON CONFLICT: neither is an expression operator)
        (when (accept-kw "where") (setq where (parse-expr))))
       (t (syntax-err "expected NOTHING or UPDATE after DO")))
     (list target action sets where)))
 
-(defun parse-upsert-clause ()
+(defun parse-upsert-clause (&optional target-table)
   "Parse zero or more chained `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ...
 [WHERE expr]' clauses.  Returns (values TARGET ACTION SETS WHERE EXTRA) where
 TARGET..WHERE describe the first clause and EXTRA is a list of
 (target action sets where) for any subsequent chained clauses."
   (unless (accept-kw "on")
     (return-from parse-upsert-clause (values nil nil nil nil nil)))
-  (let* ((first (parse-one-upsert-clause))
+  (let* ((first (parse-one-upsert-clause target-table))
          (prev-target (first first))
          (extra nil))
     (do ()
@@ -3805,7 +3816,7 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
       (when (eq prev-target :any)
         (syntax-err "ON CONFLICT without a target must be the last clause"))
       (next-tok)
-      (let ((cl (parse-one-upsert-clause)))
+      (let ((cl (parse-one-upsert-clause target-table)))
         (setq prev-target (first cl))
         (push cl extra)))
     (values (first first) (second first) (third first) (fourth first)
@@ -3960,7 +3971,7 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
     (when (and (eq (svref kinds pos) :ident)
                (eq (svref vals pos) *kw-on*))
       (setq *tpos* pos)
-      (multiple-value-setq (target action sets uwhere extra) (parse-upsert-clause))
+      (multiple-value-setq (target action sets uwhere extra) (parse-upsert-clause table))
       (setq pos *tpos*))
     (when (and (eq (svref kinds pos) :ident)
                (eq (svref vals pos) *kw-returning*))
@@ -3997,7 +4008,7 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
         (alias nil) (sets nil) (from nil) (where nil) (returning nil))
     (setq alias (parse-opt-alias))
     (expect-kw "set")
-    (setq sets (parse-assignment-list))
+    (setq sets (parse-assignment-list table))
     (when (accept-kw "from") (setq from (parse-from-clause)))
     (when (accept-kw "where") (setq where (parse-expr)))
     (when (accept-kw "returning") (setq returning (parse-returning-list)))
