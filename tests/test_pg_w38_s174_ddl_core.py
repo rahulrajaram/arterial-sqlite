@@ -248,6 +248,46 @@ class TestSqliteDdlCoreSanityS174(unittest.TestCase):
                 "ALTER TABLE k4 ADD CHECK (xmax = 0);",
                 "42P10",
             ),
+            (
+                "CREATE TABLE k5 (a int, CHECK (k5.ctid IS NOT NULL));",
+                "42P10",
+            ),
+            (
+                "CREATE TABLE k6 (a int);"
+                "ALTER TABLE k6 ADD CHECK (k6.xmin > 0);",
+                "42P10",
+            ),
+            (
+                "CREATE TABLE pn (a numeric PRIMARY KEY);"
+                "CREATE TABLE cn (x int REFERENCES pn);"
+                "SELECT 1;",
+                None,
+            ),
+            (
+                "CREATE TABLE pf (a float8 PRIMARY KEY);"
+                "CREATE TABLE cf1 (x int REFERENCES pf);"
+                "CREATE TABLE cf2 (x numeric REFERENCES pf);"
+                "SELECT 1;",
+                None,
+            ),
+            (
+                "CREATE TABLE pi_f (a int PRIMARY KEY);"
+                "CREATE TABLE ci_f (x float8 REFERENCES pi_f);",
+                "42804",
+            ),
+            (
+                "CREATE TABLE pn_f (a numeric PRIMARY KEY);"
+                "CREATE TABLE cn_f (x float8 REFERENCES pn_f);",
+                "42804",
+            ),
+            (
+                "CREATE TABLE pdt (a timestamp PRIMARY KEY);"
+                "CREATE TABLE cdt (x date REFERENCES pdt);"
+                "CREATE TABLE pd2 (a date PRIMARY KEY);"
+                "CREATE TABLE cd2 (x timestamp REFERENCES pd2);"
+                "SELECT 1;",
+                None,
+            ),
         ]
         for sql, expected_err in cases:
             with self.subTest(sql=sql):

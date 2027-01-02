@@ -4286,7 +4286,8 @@ PG 17 allows tableoid in CHECK constraints, but rejects ctid/xmin/cmin/xmax/cmax
 
 (defun %pg-find-forbidden-check-syscol (expr user-cnames)
   "Return the first forbidden PG system column name referenced in EXPR that is
-not shadowed by USER-CNAMES, or NIL."
+not shadowed by USER-CNAMES, or NIL.  Checks both unqualified and table-qualified
+references (e.g. ctid and t.ctid)."
   (when expr
     (let ((found nil))
       (labels ((scan (e)
@@ -4294,8 +4295,7 @@ not shadowed by USER-CNAMES, or NIL."
                    (cond
                      ((asql.sql::col-expr-p e)
                       (let ((cn (asql.sql::col-expr-name e)))
-                        (when (and (null (asql.sql::col-expr-table e))
-                                   (%pg-check-sys-col-name-p cn)
+                        (when (and (%pg-check-sys-col-name-p cn)
                                    (not (member cn user-cnames :test #'string=)))
                           (setq found cn))))
                      (t (dolist (c (asql.sql::expr-subexprs e)) (scan c)))))))
@@ -4361,12 +4361,19 @@ while numeric, inet, cidr, timestamp, and arrays are distinct families)."
 
 (defun %pg-fk-types-compatible-p (child-col parent-col)
   "T when CHILD-COL and PARENT-COL can participate in a PG 17 foreign key.
-Conservative: returns T when either column type is omitted or unrecognized."
+Conservative: returns T when either column type is omitted or unrecognized.
+Allows PG 17 implicit-cast / cross-type-opfamily FK pairs (int->numeric,
+int->float, numeric->float, date<->timestamp) while rejecting incompatible
+pairs such as numeric->int, float->int, float->numeric, inet<->int, etc."
   (let ((cf (%pg-fk-type-family child-col))
         (pf (%pg-fk-type-family parent-col)))
     (or (null cf)
         (null pf)
-        (equal cf pf))))
+        (equal cf pf)
+        (and (eq cf :int) (member pf '(:numeric :float)))
+        (and (eq cf :numeric) (eq pf :float))
+        (and (eq cf :date) (eq pf :timestamp))
+        (and (eq cf :timestamp) (eq pf :date)))))
 
 (defun %pg-validate-create-table-fks (db new-tbl temp)
   "Validate FOREIGN KEY definitions at CREATE TABLE time in PostgreSQL dialect.
