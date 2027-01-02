@@ -128,8 +128,8 @@ class TestPgW39S185DdlCore(unittest.TestCase):
     (exec-create-table db (asql.sql:make-stmt-create-table
                            :name "ev_range" :columns cols :if-not-exists t
                            :partition-by '(:strategy :range :keys ("id"))))
-    ;; both partition-by and partition-of rejected
-    (assert-sqlstate (lambda () (exec-create-table db p-both)) "42601" "both partition clauses")
+    ;; both partition-by and partition-of now supported (sub-partitioning); missing bound raises 42P17
+    (assert-sqlstate (lambda () (exec-create-table db p-both)) "42P17" "sub-partition missing bound")
     ;; PARTITION OF via AST plists
     (exec-create-table db (asql.sql:make-stmt-create-table
                            :name "ev_r1" :columns nil :if-not-exists nil

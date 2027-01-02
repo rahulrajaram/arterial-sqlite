@@ -3192,6 +3192,7 @@ Never signals; returns (values NIL NIL) for anything dynamic or out-of-range."
                                        (%pg-encode-gs-token stv))))
                   (make-subquery-ref
                    :alias table-alias
+                   :lateral t
                    :query (make-stmt-select
                            :columns (list (make-select-item
                                            :expr (make-col-expr :name "generate_series")
@@ -3250,6 +3251,7 @@ Never signals; returns (values NIL NIL) for anything dynamic or out-of-range."
                                :from (make-table-ref :name "__asql_gs_r"))))
                   (make-subquery-ref
                    :alias table-alias
+                   :lateral t
                    :query (make-stmt-with :ctes (list p-cte r-cte) :query outer))))))))))
 
 (defun %pg-select-item-known-name (item)
@@ -4607,12 +4609,15 @@ FOR VALUES {IN (...) | FROM (...) TO (...) | WITH (MODULUS m, REMAINDER r)}."
               (cond ((accept-punct "(") (incf depth))
                     ((accept-punct ")") (decf depth))
                     (t (advance-tok))))))
-        (let ((bound (parse-partition-bound-spec)))
+        (let ((bound (parse-partition-bound-spec))
+              (sub-partition-by (when (accept-kw "partition")
+                                  (parse-partition-by-clause))))
           (return-from parse-create-table
             (make-stmt-create-table :name name :columns nil :if-not-exists ine
                                     :temp temp
                                     :partition-of parent
-                                    :partition-bound bound)))))
+                                    :partition-bound bound
+                                    :partition-by sub-partition-by)))))
     (when (accept-kw "as")
       ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
       (return-from parse-create-table
@@ -5118,7 +5123,30 @@ after CREATE [OR REPLACE] [TEMP|TEMPORARY]."
     (expect-punct ")")
     (setq args (nreverse args))
     (when (accept-kw "returns")
-      (setq return-type (parse-type-name-raw)))
+      (cond
+        ((accept-kw "setof")
+         (setq return-type
+               (concatenate 'string "setof " (parse-type-name-raw))))
+        ((accept-kw "table")
+         (expect-punct "(")
+         (let ((start *tpos*)
+               (depth 1))
+           (loop while (> depth 0) do
+             (when (eof-now-p)
+               (syntax-err "unterminated RETURNS TABLE (...)"))
+             (cond ((accept-punct "(") (incf depth))
+                   ((accept-punct ")") (decf depth))
+                   (t (advance-tok))))
+           (let ((raw (token-span-full-text start)))
+             (setq return-type
+                   (format nil "table(~A)"
+                           (if (and (stringp raw) (> (length raw) 0)
+                                    (char= (char raw (1- (length raw))) #\)))
+                               (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                            (subseq raw 0 (1- (length raw))))
+                               raw))))))
+        (t
+         (setq return-type (parse-type-name-raw)))))
     (loop
       (cond
         ((accept-kw "language")
@@ -5132,7 +5160,19 @@ after CREATE [OR REPLACE] [TEMP|TEMPORARY]."
         ((accept-kw "as")
          (unless (eq (token-kind (peek)) :str)
            (syntax-err "expected function body string after AS"))
-         (setq body (token-val (next-tok))))
+         (let ((part1 (token-val (next-tok))))
+           (if (accept-punct ",")
+               (progn
+                 (unless (eq (token-kind (peek)) :str)
+                   (syntax-err "expected link symbol string after \",\" in AS clause"))
+                 (setq body (format nil "~A,~A" part1 (token-val (next-tok)))))
+               (setq body part1))))
+        ((accept-kw "return")
+         (let ((start *tpos*))
+           (parse-expr)
+           (setq body (format nil "RETURN ~A"
+                              (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                           (token-span-full-text start))))))
         ((accept-kw "immutable")
          (setq volatility :immutable))
         ((accept-kw "stable")
@@ -5141,6 +5181,32 @@ after CREATE [OR REPLACE] [TEMP|TEMPORARY]."
          (setq volatility :volatile))
         ((accept-kw "strict")
          (setq strict-p t))
+        ((accept-kw "window")
+         ;; accepted PG attribute
+         nil)
+        ((accept-kw "leakproof")
+         nil)
+        ((and (kw-at-p 0 "not") (kw-at-p 1 "leakproof"))
+         (advance-tok) (advance-tok))
+        ((accept-kw "parallel")
+         (let ((tok (peek)))
+           (unless (name-token-p tok)
+             (syntax-err "expected SAFE, RESTRICTED, or UNSAFE after PARALLEL"))
+           (let ((mode (string-downcase (token-val (next-tok)))))
+             (unless (member mode '("safe" "restricted" "unsafe") :test #'string=)
+               (syntax-err "expected SAFE, RESTRICTED, or UNSAFE after PARALLEL (got ~S)" mode)))))
+        ((accept-kw "cost")
+         (let ((tok (peek)))
+           (unless (or (eq (token-kind tok) :int)
+                       (eq (token-kind tok) :float))
+             (syntax-err "expected numeric value after COST"))
+           (next-tok)))
+        ((accept-kw "rows")
+         (let ((tok (peek)))
+           (unless (or (eq (token-kind tok) :int)
+                       (eq (token-kind tok) :float))
+             (syntax-err "expected numeric value after ROWS"))
+           (next-tok)))
         ((and (kw-at-p 0 "returns") (kw-at-p 1 "null"))
          (advance-tok) (advance-tok)
          (expect-kw "on")

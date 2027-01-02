@@ -2655,13 +2655,18 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
       (t (error 'sql-syntax-error :message "INSERT requires VALUES or SELECT")))
     (nreverse rows)))
 
-(defun resolve-upsert-target (tbl target &optional db)
+(defun resolve-upsert-target (tbl target &optional db action)
   "Conflict target columns of an ON CONFLICT clause: :ANY when the target was
 omitted, else the sorted column indexes of the matching PRIMARY KEY / UNIQUE
 constraint (or non-expression UNIQUE index when DB is supplied).  A target that
-names no unique constraint is refused like SQLite."
+names no unique constraint is refused like SQLite.  In PostgreSQL dialect,
+ON CONFLICT DO UPDATE without a target is refused with SQLSTATE 42601."
   (if (eq target :any)
-      :any
+      (progn
+        (when (and (eq action :update) (postgres-dialect-p))
+          (error 'sql-runtime-error :code "42601"
+                 :message "ON CONFLICT DO UPDATE requires inference specification or constraint name"))
+        :any)
       (progn
         (when (null target)
           (error 'sql-runtime-error :code "42601"
@@ -2806,6 +2811,27 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
     (signal-violation (row-unique-violation tbl row (ins-state-rows st) db params))
     (insert-install-row st row)))
 
+(defun %check-pg-excluded-ambiguity (alias sets where)
+  "In PostgreSQL dialect, reject referencing excluded.<col> in ON CONFLICT DO
+UPDATE SET/WHERE when the target table's base name/alias is \"excluded\"."
+  (when (postgres-dialect-p)
+    (let* ((dot (position #\. alias :from-end t))
+           (base (if dot (subseq alias (1+ dot)) alias)))
+      (when (string-equal base "excluded")
+        (flet ((expr-refs-excluded-p (expr)
+                 (when expr
+                   (walk-expr (lambda (e)
+                                (when (and (col-expr-p e)
+                                           (col-expr-table e)
+                                           (string-equal (col-expr-table e) "excluded"))
+                                  (error 'sql-runtime-error :code "42P09"
+                                         :message "table reference \"excluded\" is ambiguous")))
+                              expr))))
+          (expr-refs-excluded-p where)
+          (dolist (s sets)
+            (unless (eq (cdr s) :default)
+              (expr-refs-excluded-p (cdr s)))))))))
+
 (defun upsert-do-update (st cand existing &optional (sets nil sets-p) (uwhere nil uwhere-p))
   "ON CONFLICT DO UPDATE: rewrite the conflicting row EXISTING from CAND."
   (let* ((tbl (ins-state-tbl st))
@@ -2941,11 +2967,12 @@ restores the pre-statement rows."
          (resolved-clauses nil)
          (update-setcols-list nil))
     (dolist (cl raw-clauses)
-      (let* ((c-target (resolve-upsert-target tbl (first cl) db))
+      (let* ((c-target (resolve-upsert-target tbl (first cl) db (second cl)))
              (c-action (second cl))
              (c-sets (resolve-assignment-columns tbl (third cl)))
              (c-where (fourth cl)))
         (when (eq c-action :update)
+          (%check-pg-excluded-ambiguity name c-sets c-where)
           (push (set-column-names tbl c-sets) update-setcols-list))
         (push (list c-target c-action c-sets c-where) resolved-clauses)))
     (setq resolved-clauses (nreverse resolved-clauses)
@@ -6243,6 +6270,39 @@ Returns ROW directly when column names match positionally."
            :message (format nil "INSERT triggers on partitioned table \"~A\" are not supported"
                             (asql-table-name tbl)))))
 
+(defun %pg-remap-upsert-clauses (parent-tbl leaf-tbl clauses)
+  "Remap parent-table column indices in resolved ON CONFLICT CLAUSES
+((target-cols action sets where) ...) to LEAF-TBL's column layout."
+  (let* ((pcols (asql-table-columns parent-tbl))
+         (lcols (asql-table-columns leaf-tbl))
+         (pn (length pcols))
+         (ln (length lcols))
+         (same-order (and (= pn ln)
+                          (loop for i below pn
+                                always (string-equal (colinfo-name (aref pcols i))
+                                                     (colinfo-name (aref lcols i)))))))
+    (if same-order
+        clauses
+        (flet ((map-idx (pidx)
+                 (let ((pname (colinfo-name (aref pcols pidx))))
+                   (dotimes (j ln
+                             (error 'sql-runtime-error :code "42703"
+                                    :message (format nil "no such column: ~A" pname)))
+                     (when (string-equal (colinfo-name (aref lcols j)) pname)
+                       (return j))))))
+          (mapcar (lambda (cl)
+                    (let* ((tcols (first cl))
+                           (mapped-target
+                             (if (eq tcols :any)
+                                 :any
+                                 (sort (mapcar #'map-idx tcols) #'<)))
+                           (mapped-sets
+                             (mapcar (lambda (s)
+                                       (cons (map-idx (car s)) (cdr s)))
+                                     (third cl))))
+                      (list mapped-target (second cl) mapped-sets (fourth cl))))
+                  clauses)))))
+
 (defun %pg-exec-partition-insert (db stmt params)
   "Execute INSERT into a declaratively partitioned table in PostgreSQL dialect.
 Evaluates all candidate rows against the parent table definition, resolves every
@@ -6256,8 +6316,25 @@ caches, index flags, and dirty tracking on any error)."
                          (require-table db parent-name)))
          (idxs (resolve-insert-columns parent-tbl (stmt-insert-columns stmt)))
          (nidxs (length idxs))
-         (returning (stmt-insert-returning stmt)))
+         (returning (stmt-insert-returning stmt))
+         (upsert-action (stmt-insert-upsert-action stmt))
+         (resolved-clauses nil))
     (%pg-reject-partition-triggers db parent-tbl)
+    (when upsert-action
+      (let ((raw-clauses (cons (list (stmt-insert-upsert-target stmt)
+                                     upsert-action
+                                     (stmt-insert-upsert-sets stmt)
+                                     (stmt-insert-upsert-where stmt))
+                               (stmt-insert-extra-conflicts stmt))))
+        (dolist (cl raw-clauses)
+          (let* ((c-target (resolve-upsert-target parent-tbl (first cl) db (second cl)))
+                 (c-action (second cl))
+                 (c-sets (resolve-assignment-columns parent-tbl (third cl)))
+                 (c-where (fourth cl)))
+            (when (eq c-action :update)
+              (%check-pg-excluded-ambiguity parent-name c-sets c-where))
+            (push (list c-target c-action c-sets c-where) resolved-clauses)))
+        (setq resolved-clauses (nreverse resolved-clauses))))
     (validate-insert-values-arity stmt nidxs)
     (let* ((cand-rows (insert-candidate-rows db stmt parent-tbl idxs params))
            (nrows (length cand-rows)))
@@ -6277,9 +6354,8 @@ caches, index flags, and dirty tracking on any error)."
         (dolist (row cand-rows)
           (multiple-value-bind (leaf-name leaf-tbl leaf-row)
               (%pg-resolve-leaf-partition db parent-name parent-tbl row)
-            (declare (ignore leaf-name))
             (%pg-reject-partition-triggers db leaf-tbl)
-            (push (list leaf-tbl leaf-row) assignments)
+            (push (list leaf-name leaf-tbl leaf-row) assignments)
             (unless (assoc leaf-tbl snaps :test #'eq)
               (push (list leaf-tbl
                           (copy-list (asql-table-rows leaf-tbl))
@@ -6287,43 +6363,127 @@ caches, index flags, and dirty tracking on any error)."
                     snaps))))
         (setq assignments (nreverse assignments))
         ;; Atomically apply inserts AND evaluate RETURNING before committing counters.
-        (handler-case
+        (if upsert-action
+            (let* ((leaf-states nil)
+                   (shared-affected (when (some (lambda (cl) (eq (second cl) :update))
+                                                resolved-clauses)
+                                      (make-hash-table :test 'eq)))
+                   (parent-ret-plan (when returning
+                                      (returning-plan returning parent-name
+                                                      (table-col-name-vec parent-tbl))))
+                   (ret-cols (when parent-ret-plan
+                               (mapcar #'cdr parent-ret-plan)))
+                   (ret-rows nil)
+                   (total-tally 0))
+              (handler-case
+                  (progn
+                    (dolist (a assignments)
+                      (let* ((leaf-name (first a))
+                             (leaf-tbl (second a))
+                             (leaf-row (third a))
+                             (entry (assoc leaf-tbl leaf-states :test #'eq))
+                             (lst (if entry
+                                      (cdr entry)
+                                      (let* ((lclauses (%pg-remap-upsert-clauses
+                                                        parent-tbl leaf-tbl resolved-clauses))
+                                             (first-cl (first lclauses))
+                                             (lcnames (table-col-name-vec leaf-tbl))
+                                             (lrows (copy-list (asql-table-rows leaf-tbl)))
+                                             (new-st (make-ins-state
+                                                      :db db :tbl leaf-tbl
+                                                      :name leaf-name :alias parent-name
+                                                      :cnames lcnames :params params
+                                                      :or-clause (stmt-insert-or-clause stmt)
+                                                      :upsert-action upsert-action
+                                                      :target-cols (first first-cl)
+                                                      :sets (third first-cl)
+                                                      :uwhere (fourth first-cl)
+                                                      :upsert-clauses lclauses
+                                                      :affected-rows shared-affected
+                                                      :ret-plan parent-ret-plan
+                                                      :rows lrows
+                                                      :tail (last lrows)
+                                                      :tally 0)))
+                                        (%ensure-table-rows-owned leaf-tbl db)
+                                        (push (cons leaf-tbl new-st) leaf-states)
+                                        new-st)))
+                             (prev-tally (ins-state-tally lst)))
+                        (insert-upsert-row lst leaf-row)
+                        (when (and returning (> (ins-state-tally lst) prev-tally))
+                          (push (first (ins-state-ret-rows lst)) ret-rows))))
+                    (dolist (entry leaf-states)
+                      (let ((ltbl (car entry))
+                            (lst (cdr entry)))
+                        (incf total-tally (ins-state-tally lst))
+                        (when (> (ins-state-tally lst) 0)
+                          (setf (asql-table-rows ltbl)
+                                (sort-without-rowid-row-list ltbl (ins-state-rows lst)))
+                          (clear-table-row-caches ltbl)
+                          (unless (table-temp-p db ltbl)
+                            (db-mark-table-dirty db (asql-table-name ltbl))))))
+                    (setq result
+                          (if returning
+                              (make-exec-result :columns ret-cols
+                                                :rows (nreverse ret-rows)
+                                                :command-p t
+                                                :tag (format nil "INSERT 0 ~D" total-tally))
+                              (if (= total-tally 1)
+                                  *insert-0-1-result*
+                                  (make-exec-result :command-p t
+                                                    :tag (format nil "INSERT 0 ~D" total-tally))))))
+                (error (e)
+                  (dolist (s snaps)
+                    (let ((ltbl (first s))
+                          (old-rows (second s))
+                          (old-max-rowid (third s)))
+                      (setf (asql-table-rows ltbl) old-rows
+                            (asql-table-max-rowid ltbl) old-max-rowid)
+                      (clear-table-row-caches ltbl)))
+                  (when (fboundp '%invalidate-index-flags-cache)
+                    (funcall '%invalidate-index-flags-cache))
+                  (db-invalidate-dirty-rows db)
+                  (error e)))
+              (setf (asql-db-last-changes db) total-tally
+                    (asql-db-total-changes db) (+ (or (asql-db-total-changes db) 0) total-tally))
+              result)
             (progn
-              (dolist (a assignments)
-                (let ((leaf-tbl (first a))
-                      (leaf-row (second a)))
-                  (%ensure-table-rows-owned leaf-tbl db)
-                  (insert-append-rows-fast leaf-tbl (list leaf-row) db params)))
-              (setq result
-                    (if returning
-                        (let* ((cnamev (table-col-name-vec parent-tbl))
-                               (plan (returning-plan returning parent-name cnamev)))
-                          (multiple-value-bind (rcnames rrows)
-                              (returning-result plan parent-name cnamev cand-rows db params)
-                            (make-exec-result :columns rcnames :rows rrows :command-p t
-                                              :tag (%insert-tag nrows))))
-                        (if (= nrows 1)
-                            *insert-0-1-result*
-                            (make-exec-result :command-p t :tag (%insert-tag nrows)))))
-              (dolist (s snaps)
-                (let ((ltbl (first s)))
-                  (unless (table-temp-p db ltbl)
-                    (db-mark-table-dirty db (asql-table-name ltbl))))))
-          (error (e)
-            (dolist (s snaps)
-              (let ((ltbl (first s))
-                    (old-rows (second s))
-                    (old-max-rowid (third s)))
-                (setf (asql-table-rows ltbl) old-rows
-                      (asql-table-max-rowid ltbl) old-max-rowid)
-                (clear-table-row-caches ltbl)))
-            (when (fboundp '%invalidate-index-flags-cache)
-              (funcall '%invalidate-index-flags-cache))
-            (db-invalidate-dirty-rows db)
-            (error e)))
-        (setf (asql-db-last-changes db) nrows
-              (asql-db-total-changes db) (+ (or (asql-db-total-changes db) 0) nrows))
-        result))))
+              (handler-case
+                  (progn
+                    (dolist (a assignments)
+                      (let ((leaf-tbl (second a))
+                            (leaf-row (third a)))
+                        (%ensure-table-rows-owned leaf-tbl db)
+                        (insert-append-rows-fast leaf-tbl (list leaf-row) db params)))
+                    (setq result
+                          (if returning
+                              (let* ((cnamev (table-col-name-vec parent-tbl))
+                                     (plan (returning-plan returning parent-name cnamev)))
+                                (multiple-value-bind (rcnames rrows)
+                                    (returning-result plan parent-name cnamev cand-rows db params)
+                                  (make-exec-result :columns rcnames :rows rrows :command-p t
+                                                    :tag (%insert-tag nrows))))
+                              (if (= nrows 1)
+                                  *insert-0-1-result*
+                                  (make-exec-result :command-p t :tag (%insert-tag nrows)))))
+                    (dolist (s snaps)
+                      (let ((ltbl (first s)))
+                        (unless (table-temp-p db ltbl)
+                          (db-mark-table-dirty db (asql-table-name ltbl))))))
+                (error (e)
+                  (dolist (s snaps)
+                    (let ((ltbl (first s))
+                          (old-rows (second s))
+                          (old-max-rowid (third s)))
+                      (setf (asql-table-rows ltbl) old-rows
+                            (asql-table-max-rowid ltbl) old-max-rowid)
+                      (clear-table-row-caches ltbl)))
+                  (when (fboundp '%invalidate-index-flags-cache)
+                    (funcall '%invalidate-index-flags-cache))
+                  (db-invalidate-dirty-rows db)
+                  (error e)))
+              (setf (asql-db-last-changes db) nrows
+                    (asql-db-total-changes db) (+ (or (asql-db-total-changes db) 0) nrows))
+              result))))))
 
 (defun exec-statement (db stmt params)
   (let* ((file-backed (and (asql-db-pager db)
