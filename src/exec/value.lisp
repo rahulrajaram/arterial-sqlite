@@ -1331,6 +1331,21 @@ Raises sql-runtime-error 22P02 on invalid syntax and 22003 on overflow/underflow
             (replace res out)
             res)))))
 
+(defun pg-truncate-name (s)
+  "Truncate string S to at most 63 UTF-8 bytes (NAMEDATALEN - 1) without
+splitting a multi-byte UTF-8 sequence, matching PostgreSQL name semantics."
+  (let ((bytes 0)
+        (len (length s)))
+    (dotimes (i len s)
+      (let* ((code (char-code (char s i)))
+             (w (cond ((< code #x80) 1)
+                      ((< code #x800) 2)
+                      ((< code #x10000) 3)
+                      (t 4))))
+        (when (> (+ bytes w) 63)
+          (return-from pg-truncate-name (subseq s 0 i)))
+        (incf bytes w)))))
+
 (defun sql-cast-pg (v type)
   "PostgreSQL strict CAST semantics (assumes V is non-NULL)."
   (let ((ty (string-upcase (pg-trim-ws type))))
@@ -1406,6 +1421,8 @@ Raises sql-runtime-error 22P02 on invalid syntax and 22003 on overflow/underflow
                         (error 'sql-runtime-error :code "22007"
                                :message (format nil "invalid input syntax for type ~A: \"~A\"" ty s)))
                       s)))))
+          ((string= ty "NAME")
+           (pg-truncate-name (sql-to-text v)))
           ((member ty '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER")
                    :test #'string=)
            (sql-to-text v))
