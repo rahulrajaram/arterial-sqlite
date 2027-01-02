@@ -170,7 +170,9 @@
   (extra-conflicts nil)
   (default-values nil)
   (ctes nil)
-  (returning nil))
+  (returning nil)
+  ;; Optional target table alias: INSERT INTO tbl AS alias ...
+  (alias nil))
 
 ;; UPDATE tbl [alias] SET col = expr [, ...] [FROM from-clause] [WHERE expr]
 (defstruct stmt-update table alias sets where
@@ -199,7 +201,16 @@
   (uniques nil)
   ;; table options written after the column list
   (strict nil)
-  (without-rowid nil))
+  (without-rowid nil)
+  ;; PostgreSQL declarative partitioning:
+  ;;   PARTITION-BY: plist (:strategy :list|:range|:hash :keys key-list) or NIL
+  ;;   PARTITION-OF: parent table name string or NIL
+  ;;   PARTITION-BOUND: plist (:kind :default|:in|:from-to|:modulus-remainder
+  ;;                           :values ... :from ... :to ...
+  ;;                           :modulus ... :remainder ...) or NIL
+  (partition-by nil)
+  (partition-of nil)
+  (partition-bound nil))
 
 ;; CREATE TABLE [IF NOT EXISTS] name AS SELECT ... : the column definitions come
 ;; from the query's output columns and every returned row is inserted.
@@ -237,6 +248,28 @@
 ;; ALTER TABLE tbl DROP COLUMN col
 (defstruct stmt-alter-drop-column table col)
 
+;; ALTER TABLE parent ATTACH PARTITION child (FOR VALUES ... | DEFAULT)
+;; BOUND holds a partition-bound plist (:kind :default|:in|:from-to|:modulus-remainder ...).
+(defstruct stmt-attach-partition parent child (bound nil))
+
+;; ALTER TABLE parent DETACH PARTITION child [CONCURRENTLY | FINALIZE]
+(defstruct stmt-detach-partition parent child (concurrently nil) (finalize nil))
+
+;; CREATE [OR REPLACE] [TEMP|TEMPORARY] FUNCTION name([args])
+;;   RETURNS return-type LANGUAGE lang AS $$body$$ [VOLATILITY] [STRICT]
+(defstruct stmt-create-function name args return-type language body
+  (volatility nil)
+  (strict-p nil)
+  (or-replace-p nil)
+  (temp-p nil))
+
+;; DROP FUNCTION [IF EXISTS] name[(arg-types)] [CASCADE | RESTRICT]
+(defstruct stmt-drop-function name
+  (arg-types nil)
+  (arg-types-p nil)
+  (if-exists nil)
+  (cascade nil))
+
 ;; CREATE VIRTUAL TABLE [IF NOT EXISTS] name USING module[(args)]
 ;; MODULE is the lower-case module name ("fts5").  COLUMNS lists the declared
 ;; column names and OPTIONS the `key=value' module arguments as (key . value).
@@ -251,7 +284,10 @@
 ;;   name [(col, ...)] AS (query)
 ;; RECURSIVE is T when the CTE belongs to a `WITH RECURSIVE' clause, which is
 ;; what permits the query to reference the CTE itself.
-(defstruct cte-def name columns query recursive)
+(defstruct cte-def name columns query recursive
+  ;; Optional PostgreSQL CTE SEARCH / CYCLE clauses (NIL when absent)
+  (search-clause nil)
+  (cycle-clause nil))
 
 ;; WITH name1 AS (...), name2 AS (...) <query>
 (defstruct stmt-with ctes query)
@@ -347,7 +383,28 @@
             stmt-create-domain-checks
             stmt-drop-domain make-stmt-drop-domain stmt-drop-domain-p
             stmt-drop-domain-names stmt-drop-domain-if-exists
-            stmt-drop-domain-cascade)
+            stmt-drop-domain-cascade
+            stmt-create-table-partition-by stmt-create-table-partition-of
+            stmt-create-table-partition-bound
+            stmt-attach-partition make-stmt-attach-partition
+            stmt-attach-partition-p stmt-attach-partition-parent
+            stmt-attach-partition-child stmt-attach-partition-bound
+            stmt-detach-partition make-stmt-detach-partition
+            stmt-detach-partition-p stmt-detach-partition-parent
+            stmt-detach-partition-child stmt-detach-partition-concurrently
+            stmt-detach-partition-finalize
+            stmt-create-function make-stmt-create-function
+            stmt-create-function-p stmt-create-function-name
+            stmt-create-function-args stmt-create-function-return-type
+            stmt-create-function-language stmt-create-function-body
+            stmt-create-function-volatility stmt-create-function-strict-p
+            stmt-create-function-or-replace-p stmt-create-function-temp-p
+            stmt-drop-function make-stmt-drop-function
+            stmt-drop-function-p stmt-drop-function-name
+            stmt-drop-function-arg-types stmt-drop-function-arg-types-p
+            stmt-drop-function-if-exists stmt-drop-function-cascade
+            cte-def-search-clause cte-def-cycle-clause
+            stmt-insert-alias)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -411,6 +468,8 @@
       (stmt-drop-table-p x) (stmt-create-index-p x)
       (stmt-create-type-p x) (stmt-drop-type-p x)
       (stmt-create-domain-p x) (stmt-drop-domain-p x)
+      (stmt-attach-partition-p x) (stmt-detach-partition-p x)
+      (stmt-create-function-p x) (stmt-drop-function-p x)
       (stmt-drop-index-p x) (stmt-create-view-p x) (stmt-drop-view-p x)
       (stmt-create-trigger-p x) (stmt-drop-trigger-p x)
       (stmt-create-virtual-table-p x)

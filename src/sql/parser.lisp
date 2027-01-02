@@ -3411,6 +3411,46 @@ COL-ALIASES after executing INNER with its original column scope intact."
          (t (%pg-col-alias-sentinel-ref inner alias col-aliases)))))
     (t (make-subquery-ref :query inner :alias alias))))
 
+(defun %pg-preserve-tvf-col-type (type-start norm)
+  "In PostgreSQL mode, preserve CHAR(N) / CHARACTER(N) / BPCHAR(N) (and their
+array `[]' forms) for TVF column definition lists instead of collapsing to TEXT."
+  (if (not (postgres-dialect-p))
+      norm
+      (let ((idx type-start))
+        ;; Skip optional `pg_catalog.' schema qualifier.
+        (when (and (< (+ idx 2) *tlen*)
+                   (stringp (svref *tvals* idx))
+                   (string-equal (svref *tvals* idx) "pg_catalog")
+                   (eq (svref *tkinds* (1+ idx)) :punct)
+                   (equal (svref *tvals* (1+ idx)) "."))
+          (incf idx 2))
+        (let ((base-tok (and (< idx *tlen*)
+                             (stringp (svref *tvals* idx))
+                             (string-downcase (svref *tvals* idx)))))
+          (if (and base-tok
+                   (or (string= base-tok "char")
+                       (string= base-tok "bpchar")
+                       (and (string= base-tok "character")
+                            (not (and (< (1+ idx) *tlen*)
+                                      (stringp (svref *tvals* (1+ idx)))
+                                      (string-equal (svref *tvals* (1+ idx)) "varying"))))))
+              (let ((base-upper (string-upcase base-tok))
+                    (typmod "")
+                    (end (length norm)))
+                (when (and (< (+ idx 3) *tlen*)
+                           (eq (svref *tkinds* (1+ idx)) :punct)
+                           (equal (svref *tvals* (1+ idx)) "(")
+                           (eq (svref *tkinds* (+ idx 2)) :int)
+                           (eq (svref *tkinds* (+ idx 3)) :punct)
+                           (equal (svref *tvals* (+ idx 3)) ")"))
+                  (setq typmod (format nil "(~D)" (svref *tvals* (+ idx 2)))))
+                (loop while (and (>= end 2)
+                                 (char= (char norm (- end 2)) #\[)
+                                 (char= (char norm (1- end)) #\]))
+                      do (decf end 2))
+                (concatenate 'string base-upper typmod (subseq norm end)))
+              norm)))))
+
 (defun %parse-pg-tvf-alias-and-cols ()
   "Parse `[WITH ORDINALITY] [AS] [alias [(col1 [type1], ...)]]' for a FROM TVF.
 Returns (values ALIAS COL-ALIASES COL-TYPES ORDINALITY-P)."
@@ -3441,7 +3481,9 @@ Returns (values ALIAS COL-ALIASES COL-TYPES ORDINALITY-P)."
                    (not (punct-at-p 0 *p-rparen*)))
               (progn
                 (setq has-any-type t)
-                (push (parse-type-name) types)
+                (let* ((type-start *tpos*)
+                       (norm (parse-type-name)))
+                  (push (%pg-preserve-tvf-col-type type-start norm) types))
                 (when (accept-kw "collate")
                   (parse-collation-name)))
               (push nil types))
@@ -4427,8 +4469,11 @@ after the FOREIGN keyword; return (list child-column-names FK-DEF)."
     (let* ((ref (parse-references-clause))
            (pcols (fk-def-cols ref)))
       (when (and pcols (/= (length fcols) (length pcols)))
-        (error 'sql-runtime-error :code "42000"
-               :message "number of columns in foreign key does not match the number of columns in the referenced table"))
+        (error 'sql-runtime-error
+               :code (if (postgres-dialect-p) "42830" "42000")
+               :message (if (postgres-dialect-p)
+                            "number of referencing and referenced columns for foreign key disagree"
+                            "number of columns in foreign key does not match the number of columns in the referenced table")))
       (list fcols ref))))
 
 (defun parse-create-table (temp)
@@ -4588,12 +4633,18 @@ after the FOREIGN keyword; return (list child-column-names FK-DEF)."
     (let ((composite-fks nil))
       (dolist (fk (nreverse table-fks))
         (let ((fcols (first fk))
-              (ref (second fk)))
+              (ref (second fk))
+              (defer-to-engine nil))
           (dolist (nm fcols)
             (unless (find nm cols :key #'col-def-name :test #'string=)
-              (error 'sql-runtime-error :code "42703"
-                     :message (format nil "unknown column \"~A\" in foreign key definition" nm))))
-          (if (= (length fcols) 1)
+              (if (and (postgres-dialect-p)
+                       (member (string-downcase nm)
+                               '("tableoid" "ctid" "xmin" "cmin" "xmax" "cmax")
+                               :test #'string=))
+                  (setq defer-to-engine t)
+                  (error 'sql-runtime-error :code "42703"
+                         :message (format nil "unknown column \"~A\" in foreign key definition" nm)))))
+          (if (and (not defer-to-engine) (= (length fcols) 1))
               (let ((col (find (first fcols) cols :key #'col-def-name :test #'string=)))
                 (setf (col-def-references col)
                       (append (col-def-references col) (list ref))))

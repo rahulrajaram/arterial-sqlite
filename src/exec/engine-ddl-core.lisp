@@ -1291,14 +1291,8 @@ invalidate automatically.")
            (upsert-action (stmt-insert-upsert-action stmt))
            (returning (stmt-insert-returning stmt))
            (idxs (resolve-insert-columns tbl stmt-cols))
-           (nidxs (length idxs))
-           (srows (stmt-insert-rows stmt)))
-      (if (and srows (null (cdr srows)) (not (stmt-insert-default-values stmt)))
-          (unless (= (length (car srows)) nidxs)
-            (error 'sql-runtime-error :code "42601"
-                   :message (format nil "INSERT has ~D values for ~D columns"
-                                    (length (car srows)) nidxs)))
-          (validate-insert-values-arity stmt nidxs))
+           (nidxs (length idxs)))
+      (validate-insert-values-arity stmt nidxs)
       (let* ((has-fts-ht (%db-has-fts-tables-p db))
              (is-fts-p (and has-fts-ht
                             (gethash (asql-table-name tbl) (db-fts-tables db))))
@@ -4065,6 +4059,7 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
          (unless check-expr
            (error 'sql-runtime-error :code "42601"
                   :message "CHECK constraint missing expression"))
+         (%pg-validate-check-expr-syscols check-expr cnames)
          (let ((bare-cols (make-array (length cols))))
            (dotimes (i (length cols))
              (let ((nc (copy-colinfo (aref cols i))))
@@ -4281,14 +4276,115 @@ referenced by a constraint, generated column, index, trigger, or view."
                '("tableoid" "ctid" "xmin" "cmin" "xmax" "cmax")
                :test #'string=)))
 
+(defun %pg-check-sys-col-name-p (name)
+  "T when NAME matches a PostgreSQL system column forbidden in CHECK constraints.
+PG 17 allows tableoid in CHECK constraints, but rejects ctid/xmin/cmin/xmax/cmax (42P10)."
+  (and (stringp name)
+       (member (string-downcase name)
+               '("ctid" "xmin" "cmin" "xmax" "cmax")
+               :test #'string=)))
+
+(defun %pg-find-forbidden-check-syscol (expr user-cnames)
+  "Return the first forbidden PG system column name referenced in EXPR that is
+not shadowed by USER-CNAMES, or NIL.  Checks both unqualified and table-qualified
+references (e.g. ctid and t.ctid)."
+  (when expr
+    (let ((found nil))
+      (labels ((scan (e)
+                 (when (and e (not found))
+                   (cond
+                     ((asql.sql::col-expr-p e)
+                      (let ((cn (asql.sql::col-expr-name e)))
+                        (when (and (%pg-check-sys-col-name-p cn)
+                                   (not (member cn user-cnames :test #'string=)))
+                          (setq found cn))))
+                     (t (dolist (c (asql.sql::expr-subexprs e)) (scan c)))))))
+        (scan expr))
+      found)))
+
+(defun %pg-validate-check-expr-syscols (expr user-cnames)
+  "Raise SQLSTATE 42P10 when CHECK expression EXPR references a forbidden PG system column."
+  (when (postgres-dialect-p)
+    (let ((bad (%pg-find-forbidden-check-syscol expr user-cnames)))
+      (when bad
+        (error 'sql-runtime-error :code "42P10"
+               :message (format nil "system column \"~A\" reference in check constraint is invalid"
+                                (string-downcase bad)))))))
+
+(defun %pg-fk-type-family-name (base)
+  "Map an uppercase PG base type name BASE to its FK equality family keyword, or NIL."
+  (cond
+    ((zerop (length base)) nil)
+    ((member base '("INT" "INTEGER" "INT2" "INT4" "INT8"
+                    "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
+             :test #'string=)
+     :int)
+    ((member base '("NUMERIC" "DECIMAL") :test #'string=) :numeric)
+    ((member base '("REAL" "FLOAT4" "DOUBLE PRECISION" "FLOAT8" "FLOAT")
+             :test #'string=)
+     :float)
+    ((member base '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER" "BPCHAR" "NAME")
+             :test #'string=)
+     :text)
+    ((member base '("BOOL" "BOOLEAN") :test #'string=) :bool)
+    ((string= base "INET") :inet)
+    ((string= base "CIDR") :cidr)
+    ((member base '("MACADDR" "MACADDR8") :test #'string=) :macaddr)
+    ((string= base "UUID") :uuid)
+    ((string= base "BYTEA") :bytea)
+    ((string= base "JSONB") :jsonb)
+    ((string= base "JSON") :json)
+    ((string= base "DATE") :date)
+    ((member base '("TIMESTAMP" "TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE"
+                    "TIMESTAMP WITHOUT TIME ZONE")
+             :test #'string=)
+     :timestamp)
+    ((member base '("TIME" "TIMETZ" "TIME WITH TIME ZONE" "TIME WITHOUT TIME ZONE")
+             :test #'string=)
+     :time)
+    ((string= base "INTERVAL") :interval)
+    (t nil)))
+
+(defun %pg-fk-type-family (col)
+  "Return a canonical PG type family for COL's declared type, or NIL if unknown/untyped.
+Families reflect PG 17 cross-type btree equality operators (e.g. int2/int4/int8 share :int,
+while numeric, inet, cidr, timestamp, and arrays are distinct families)."
+  (when (and col (colinfo-type-given col) (stringp (colinfo-type col)))
+    (let* ((raw (pg-trim-ws (colinfo-type col)))
+           (len (length raw)))
+      (cond
+        ((zerop len) nil)
+        ((and (>= len 2) (string= (subseq raw (- len 2)) "[]"))
+         (let ((efam (%pg-fk-type-family-name (%pg-base-type-name (subseq raw 0 (- len 2))))))
+           (and efam (cons :array efam))))
+        (t (%pg-fk-type-family-name (%pg-base-type-name raw)))))))
+
+(defun %pg-fk-types-compatible-p (child-col parent-col)
+  "T when CHILD-COL and PARENT-COL can participate in a PG 17 foreign key.
+Conservative: returns T when either column type is omitted or unrecognized.
+Allows PG 17 implicit-cast / cross-type-opfamily FK pairs (int->numeric,
+int->float, numeric->float, date<->timestamp) while rejecting incompatible
+pairs such as numeric->int, float->int, float->numeric, inet<->int, etc."
+  (let ((cf (%pg-fk-type-family child-col))
+        (pf (%pg-fk-type-family parent-col)))
+    (or (null cf)
+        (null pf)
+        (equal cf pf)
+        (and (eq cf :int) (member pf '(:numeric :float)))
+        (and (eq cf :numeric) (eq pf :float))
+        (and (eq cf :date) (eq pf :timestamp))
+        (and (eq cf :timestamp) (eq pf :date))
+        (and (eq cf :cidr) (eq pf :inet)))))
+
 (defun %pg-validate-create-table-fks (db new-tbl temp)
   "Validate FOREIGN KEY definitions at CREATE TABLE time in PostgreSQL dialect.
 Checks parent relation existence (42P01), temp-to-permanent restriction (42P16),
 system columns when not shadowed by a real user column (0A000), child and parent
 column existence (42703), omitted parent column list requires PRIMARY KEY
-(42704), matching column counts (42830), and parent PRIMARY KEY / UNIQUE
-constraint coverage (42830).  Handles self-referencing FKs against NEW-TBL
-before catalog registration.  Preserves SQLite dialect behavior untouched."
+(42704), matching column counts (42830), parent PRIMARY KEY / UNIQUE
+constraint coverage (42830), and referencing/referenced column type compatibility
+(42804).  Handles self-referencing FKs against NEW-TBL before catalog registration.
+Preserves SQLite dialect behavior untouched."
   (when (postgres-dialect-p)
     (let* ((cols (asql-table-columns new-tbl))
            (child-cnames (table-col-names new-tbl))
@@ -4347,6 +4443,7 @@ before catalog registration.  Preserves SQLite dialect behavior untouched."
                            :message (format nil "column \"~A\" referenced in foreign key constraint does not exist"
                                             cc)))))
             (let* ((pcnames (table-col-names vptbl))
+                   (pcols (asql-table-columns vptbl))
                    (pcols-eff
                      (if pcols-req
                          (progn
@@ -4373,7 +4470,16 @@ before catalog registration.  Preserves SQLite dialect behavior untouched."
                 (unless (fk-parent-key-ok-p (if (eq vptbl new-tbl) nil db) vptbl positions)
                   (error 'sql-runtime-error :code "42830"
                          :message (format nil "there is no unique constraint matching given keys for referenced table \"~A\""
-                                          ptname)))))))))))
+                                          ptname)))
+                (loop for cc in child-cols
+                      for pidx in positions
+                      for cidx = (position cc child-cnames :test #'string=)
+                      do (let ((child-col (aref cols cidx))
+                               (parent-col (aref pcols pidx)))
+                           (unless (%pg-fk-types-compatible-p child-col parent-col)
+                             (error 'sql-runtime-error :code "42804"
+                                    :message (format nil "foreign key constraint \"~A_~{~A~^_~}_fkey\" cannot be implemented"
+                                                     tname child-cols)))))))))))))
 
 (defun exec-create-table (db stmt)
   (let* ((name (stmt-create-table-name stmt))
@@ -4453,6 +4559,12 @@ before catalog registration.  Preserves SQLite dialect behavior untouched."
                                       :foreign-keys (asql.sql::stmt-create-table-foreign-keys stmt)
                                       :strict strict
                                       :without-rowid without-rowid)))
+        (let ((cnames (table-col-names new-tbl)))
+          (dolist (ci infos)
+            (dolist (cexpr (colinfo-checks ci))
+              (%pg-validate-check-expr-syscols cexpr cnames)))
+          (dolist (cexpr (asql-table-checks new-tbl))
+            (%pg-validate-check-expr-syscols cexpr cnames)))
         (%pg-validate-create-table-fks db new-tbl temp)
         (setf (gethash key (if temp (db-temp-tables db) (db-tables-for db name)))
               new-tbl))

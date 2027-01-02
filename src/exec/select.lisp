@@ -6418,6 +6418,47 @@ json(b)_to_record* calls."
         (values (make-list nargs :initial-element "unnest")
                 (nreverse rows))))))
 
+(defun %tvf-eval-string-to-table (args ec)
+  "Execute string_to_table(str, delim [, null_str]) as a FROM table-valued function."
+  (let ((n (length args)))
+    (unless (or (= n 2) (= n 3))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function string_to_table with ~D arguments does not exist" n)))
+    (let ((str (eval-expr (first args) ec))
+          (delim (eval-expr (second args) ec))
+          (null-str (when (= n 3) (eval-expr (third args) ec))))
+      (when (sql-null-p str)
+        (return-from %tvf-eval-string-to-table
+          (values (list "string_to_table") nil)))
+      (let* ((s (sql-to-text str))
+             (slen (length s))
+             (ns (when (and null-str (not (sql-null-p null-str)))
+                   (sql-to-text null-str)))
+             (rows nil))
+        (cond
+          ((zerop slen)
+           nil)
+          ((sql-null-p delim)
+           (dotimes (i slen)
+             (let ((ch (subseq s i (1+ i))))
+               (push (vector (if (and ns (string= ch ns)) +sql-null+ ch)) rows))))
+          (t
+           (let* ((d (sql-to-text delim))
+                  (dlen (length d)))
+             (if (zerop dlen)
+                 (push (vector (if (and ns (string= s ns)) +sql-null+ s)) rows)
+                 (let ((pos 0))
+                   (loop
+                     (let ((hit (search d s :start2 pos)))
+                       (if hit
+                           (let ((part (subseq s pos hit)))
+                             (push (vector (if (and ns (string= part ns)) +sql-null+ part)) rows)
+                             (setq pos (+ hit dlen)))
+                           (let ((part (subseq s pos slen)))
+                             (push (vector (if (and ns (string= part ns)) +sql-null+ part)) rows)
+                             (return))))))))))
+        (values (list "string_to_table") (nreverse rows))))))
+
 (defun %tvf-apply-ordinality-and-aliases (ref base-cols rows)
   "Apply optional WITH ORDINALITY and AS alias(col1, ...) to TVF output."
   (let* ((ord-p (tvf-ref-ordinality ref))
@@ -6499,6 +6540,8 @@ after %tvf-resolve-record-specs has already validated the target type."
            (%tvf-eval-generate-series args ec))
           ((string= fname "unnest")
            (%tvf-eval-unnest args ec))
+          ((string= fname "string_to_table")
+           (%tvf-eval-string-to-table args ec))
           ;; json_* record helpers
           ((string= fname "json_populate_record")
            (%tvf-expect-arity fname args 2)
@@ -6675,6 +6718,11 @@ expressions (used for empty-left LATERAL schema discovery)."
                     (error 'sql-runtime-error :code "42883"
                            :message "function unnest() does not exist"))
                   (make-list (length args) :initial-element "unnest"))
+                 ((string= fname "string_to_table")
+                  (unless (or (= (length args) 2) (= (length args) 3))
+                    (error 'sql-runtime-error :code "42883"
+                           :message (format nil "function string_to_table with ~D arguments does not exist" (length args))))
+                  '("string_to_table"))
                  ((member fname '("json_populate_record" "json_populate_recordset"
                                   "jsonb_populate_record" "jsonb_populate_recordset")
                           :test #'string=)

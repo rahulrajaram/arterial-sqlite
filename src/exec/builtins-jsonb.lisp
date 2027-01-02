@@ -33,6 +33,7 @@
             %pg-to-jsonb-typed
             %pg-jsonb-populate-record-row
             %pg-jsonb-populate-recordset-rows
+            %pg-jsonb-populate-record-valid
             %pg-jsonb-to-record-row
             %pg-jsonb-to-recordset-rows
             %pg-jsonb-each-rows
@@ -2183,6 +2184,47 @@ __asql_pg_jsonb_sub_set(doc, path-array, new-val)."
       (let ((root (%pg-jsonb-parse doc "jsonb_populate_record")))
         (%pg-json-populate-record-row-from-node base-row root nil col-specs t resolve-type))))
 
+(defun %pg-jsonb-soft-error-p (code)
+  "Return T if SQLSTATE CODE is a PG soft-error class for jsonb_populate_record_valid
+(data exceptions 22xxx or integrity constraint violations 23xxx)."
+  (and (stringp code)
+       (>= (length code) 2)
+       (let ((cls (subseq code 0 2)))
+         (or (string= cls "22") (string= cls "23")))))
+
+(defun %pg-jsonb-populate-record-valid (base-row doc col-specs &key resolve-type)
+  "Validate DOC against BASE-ROW and COL-SPECS per PostgreSQL 17.12
+jsonb_populate_record_valid(anyelement, jsonb) -> boolean.
+Returns SQL NULL when DOC is SQL NULL, \"t\" if jsonb_populate_record would
+succeed, and \"f\" on non-object JSONB or soft data/constraint errors."
+  (when (sql-null-p doc)
+    (return-from %pg-jsonb-populate-record-valid +sql-null+))
+  (let ((root (%pg-jsonb-parse doc "jsonb_populate_record_valid")))
+    (unless (eq (jnode-kind root) :object)
+      (return-from %pg-jsonb-populate-record-valid "f"))
+    (handler-case
+        (progn
+          (%pg-json-populate-record-row-from-node
+           base-row root nil col-specs t resolve-type)
+          "t")
+      (sql-runtime-error (c)
+        (if (%pg-jsonb-soft-error-p (asql-error-code c))
+            "f"
+            (error c))))))
+
+(defun %fn-jsonb-populate-record-valid-pg (args)
+  "Scalar fallback for PostgreSQL 17.12 jsonb_populate_record_valid(anyelement, jsonb).
+Validates arity, NULL-doc handling, JSONB syntax, and object shape when the caller
+does not supply resolved composite COL-SPECS. Full field/domain/array validation
+is performed by %PG-JSONB-POPULATE-RECORD-VALID when called with COL-SPECS."
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_populate_record_valid does not exist for given argument count"))
+  (when (sql-null-p (second args))
+    (return-from %fn-jsonb-populate-record-valid-pg +sql-null+))
+  (let ((root (%pg-jsonb-parse (second args) "jsonb_populate_record_valid")))
+    (if (eq (jnode-kind root) :object) "t" "f")))
+
 (defun %pg-jsonb-populate-recordset-rows (base-row doc col-specs &key resolve-type)
   "Populate a list of record row vectors for PG jsonb_populate_recordset(base, doc)."
   (if (sql-null-p doc)
@@ -2262,4 +2304,6 @@ Returns (values result handled-p)."
       ((string= nm "jsonb_delete")            (values (%fn-jsonb-delete-pg args) t))
       ((string= nm "jsonb_delete_path")       (values (%fn-jsonb-delete-path-pg args) t))
       ((string= nm "jsonb_concat")            (values (%fn-jsonb-concat-pg args) t))
+      ((string= nm "jsonb_populate_record_valid")
+       (values (%fn-jsonb-populate-record-valid-pg args) t))
       (t (values nil nil)))))
