@@ -165,6 +165,10 @@ Returns (VALUES base-type array-p)."
 (defvar *db-temp-inherits* (%make-weak-db-table)
   "Weak map ASQL-DB -> hash-table(lower-child-name -> list of (parent-lc . parent-temp-p)) for pg_temp/temp.")
 
+(defvar *db-schemas* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(lower-name -> plist (:name canon-lower :authorization auth-str-or-nil))
+for user-defined schemas (and internal :dropped t tombstones for dropped built-in `public').")
+
 (defvar *db-type-tx-state* (%make-weak-db-table)
   "Weak map ASQL-DB -> (tx-snapshot . savepoint-alist) for atomic ROLLBACK/SAVEPOINT.")
 
@@ -248,6 +252,14 @@ Returns (VALUES base-type array-p)."
           (setf (gethash db *db-temp-inherits*)
                 (make-hash-table :test 'equal))))))
 
+(defun db-main-schemas (db &optional (create-p t))
+  "Return the main schema catalog hash table for DB."
+  (with-type-catalog-lock
+    (or (gethash db *db-schemas*)
+        (when create-p
+          (setf (gethash db *db-schemas*)
+                (make-hash-table :test 'equal))))))
+
 (defun %copy-type-ht (ht)
   (when (and ht (> (hash-table-count ht) 0))
     (let ((copy (make-hash-table :test 'equal :size (hash-table-count ht))))
@@ -274,11 +286,35 @@ Returns (VALUES base-type array-p)."
                ht)
       copy)))
 
+(defun %copy-schema-entry (entry)
+  "Deep-copy a schema plist entry, duplicating the plist spine and all strings."
+  (when entry
+    (let ((name (getf entry :name))
+          (auth (getf entry :authorization))
+          (dropped (getf entry :dropped)))
+      (if dropped
+          (list :name (if (stringp name) (copy-seq name) name)
+                :authorization (if (stringp auth) (copy-seq auth) auth)
+                :dropped t)
+          (list :name (if (stringp name) (copy-seq name) name)
+                :authorization (if (stringp auth) (copy-seq auth) auth))))))
+
+(defun %copy-schema-ht (ht)
+  "Deep-copy a schema catalog hash table (keys, plists, and strings)."
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal :size (hash-table-count ht))))
+      (maphash (lambda (k v)
+                 (setf (gethash (if (stringp k) (copy-seq k) k) copy)
+                       (%copy-schema-entry v)))
+               ht)
+      copy)))
+
 (defun %type-catalog-snapshot-locked (db)
   "Return a lightweight snapshot of DB's composite type, domain, partition,
-function, and table-inheritance catalogs, or NIL if all are empty. Caller holds
-*DB-TYPE-CATALOG-LOCK*. Returns a 10-element list when inheritance entries exist,
-or an 8-element list otherwise for backwards compatibility."
+function, table-inheritance, and schema catalogs, or NIL if all are empty.
+Caller holds *DB-TYPE-CATALOG-LOCK*. Returns an 11-element list when schema
+entries exist, a 10-element list when inheritance entries exist (and schemas
+are empty), or an 8-element list otherwise for backwards compatibility."
   (let ((m (%copy-type-ht (gethash db *db-composite-types*)))
         (tp (%copy-type-ht (gethash db *db-temp-composite-types*)))
         (dm (%copy-type-ht (gethash db *db-domains*)))
@@ -288,8 +324,11 @@ or an 8-element list otherwise for backwards compatibility."
         (fm (%copy-type-ht (gethash db *db-functions*)))
         (ftp (%copy-type-ht (gethash db *db-temp-functions*)))
         (im (%copy-inherits-ht (gethash db *db-inherits*)))
-        (itp (%copy-inherits-ht (gethash db *db-temp-inherits*))))
+        (itp (%copy-inherits-ht (gethash db *db-temp-inherits*)))
+        (sm (%copy-schema-ht (gethash db *db-schemas*))))
     (cond
+      (sm
+       (list m tp dm dtp pm ptp fm ftp im itp sm))
       ((or im itp)
        (list m tp dm dtp pm ptp fm ftp im itp))
       ((or m tp dm dtp pm ptp fm ftp)
@@ -298,14 +337,14 @@ or an 8-element list otherwise for backwards compatibility."
 
 (defun %type-catalog-snapshot (db)
   "Return a lightweight snapshot of DB's composite type, domain, partition,
-function, and table-inheritance catalogs, or NIL if empty."
+function, table-inheritance, and schema catalogs, or NIL if empty."
   (with-type-catalog-lock
     (%type-catalog-snapshot-locked db)))
 
 (defun %type-catalog-restore-locked (db snap)
-  "Restore DB's composite type, domain, partition, function, and table-inheritance
-catalogs from SNAP (caller holds *DB-TYPE-CATALOG-LOCK*). Backwards compatible
-with 2/4/6/8/10-element snapshots and legacy dotted pairs."
+  "Restore DB's composite type, domain, partition, function, table-inheritance,
+and schema catalogs from SNAP (caller holds *DB-TYPE-CATALOG-LOCK*). Backwards
+compatible with 2/4/6/8/10/11/12-element snapshots and legacy dotted pairs."
   (let* ((list4-p (and (consp snap) (consp (cdr snap))))
          (m (and snap (car snap)))
          (tp (and snap (if list4-p (second snap) (cdr snap))))
@@ -316,7 +355,8 @@ with 2/4/6/8/10-element snapshots and legacy dotted pairs."
          (fm (and list4-p (seventh snap)))
          (ftp (and list4-p (eighth snap)))
          (im (and list4-p (ninth snap)))
-         (itp (and list4-p (tenth snap))))
+         (itp (and list4-p (tenth snap)))
+         (sm (and list4-p (nth 10 snap))))
     (if m
         (setf (gethash db *db-composite-types*) (%copy-type-ht m))
         (remhash db *db-composite-types*))
@@ -346,7 +386,10 @@ with 2/4/6/8/10-element snapshots and legacy dotted pairs."
         (remhash db *db-inherits*))
     (if itp
         (setf (gethash db *db-temp-inherits*) (%copy-inherits-ht itp))
-        (remhash db *db-temp-inherits*))))
+        (remhash db *db-temp-inherits*))
+    (if sm
+        (setf (gethash db *db-schemas*) (%copy-schema-ht sm))
+        (remhash db *db-schemas*))))
 
 (defun %type-catalog-restore (db snap)
   "Restore DB's composite type and domain catalogs from SNAP (NIL clears all)."
@@ -3302,6 +3345,249 @@ of descendant (LOWER-NAME . TEMP-P) conses when CASCADE is true (NIL otherwise).
             (db-mark-schema-dirty db)))
         (when cascade
           descendants)))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL Schema Catalog (Wave 46 S222)
+;;;; ---------------------------------------------------------------------------
+
+(defparameter *pg-builtin-schemas*
+  '("information_schema" "pg_catalog" "pg_temp" "public")
+  "Built-in PostgreSQL schemas recognized by the schema catalog.")
+
+(defparameter *pg-system-schemas*
+  '("information_schema" "pg_catalog" "pg_temp")
+  "System PostgreSQL schemas that cannot be dropped.")
+
+(defun %pg-schema-reserved-prefix-p (lower-name)
+  "True when LOWER-NAME begins with the reserved PostgreSQL `pg_' prefix."
+  (and (stringp lower-name)
+       (>= (length lower-name) 3)
+       (string= lower-name "pg_" :end1 3)))
+
+(defun %pg-schema-exists-locked (db lower-name)
+  "Return T if LOWER-NAME is an active built-in or registered schema in DB.
+Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (let* ((ht (gethash db *db-schemas*))
+         (entry (and ht (gethash lower-name ht))))
+    (if entry
+        (not (getf entry :dropped))
+        (not (null (member lower-name *pg-builtin-schemas* :test #'string=))))))
+
+(defun %pg-key-in-schema-p (key schema-lc)
+  "True when catalog KEY belongs to schema SCHEMA-LC.
+Matches `<schema-lc>.' prefix (case-insensitive); for `public', also matches
+unqualified keys (no `.' separator)."
+  (when (stringp key)
+    (let ((dot (position #\. key)))
+      (if dot
+          (and (= dot (length schema-lc))
+               (string-equal key schema-lc :end1 dot))
+          (string= schema-lc "public")))))
+
+(defun %pg-collect-schema-dependents-locked (db schema-lc)
+  "Collect dependent (KIND . NAME) specs belonging to SCHEMA-LC in DB across
+main tables, views, composite types, domains, partitions, functions, and
+inherits. Returns freshly copied name strings in deterministic sorted order per
+kind. Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (let ((deps nil))
+    (flet ((scan-ht (ht kind)
+             (when ht
+               (let ((matched nil))
+                 (maphash (lambda (k v)
+                            (declare (ignore v))
+                            (when (%pg-key-in-schema-p k schema-lc)
+                              (push (copy-seq k) matched)))
+                          ht)
+                 (dolist (k (sort matched #'string<))
+                   (push (cons kind k) deps))))))
+      (scan-ht (asql-db-tables db) :table)
+      (scan-ht (asql-db-views db) :view)
+      (scan-ht (gethash db *db-composite-types*) :type)
+      (scan-ht (gethash db *db-domains*) :domain)
+      (scan-ht (gethash db *db-partitions*) :partition)
+      (scan-ht (gethash db *db-functions*) :function)
+      (scan-ht (gethash db *db-inherits*) :inherits))
+    (nreverse deps)))
+
+(defun register-schema (db name &key if-not-exists authorization)
+  "Register a PostgreSQL schema NAME in DB.
+Validates non-empty string NAME (42601), rejects schema-qualified names (42601),
+rejects reserved `pg_' prefix (42939), and validates optional non-empty string
+AUTHORIZATION (42601). If the schema already exists (built-in or registered),
+returns NIL when IF-NOT-EXISTS is true, otherwise raises 42P06. Stores a
+deep-copied plist (:name canon-lower :authorization auth-str-or-nil), calls
+DB-MARK-SCHEMA-DIRTY, and returns a fresh deep copy."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE SCHEMA is only supported in PostgreSQL dialect"))
+  (unless (and (stringp name) (> (length (pg-trim-ws name)) 0))
+    (error 'sql-runtime-error :code "42601"
+           :message "schema name must be a non-empty string"))
+  (let ((lower (string-downcase (pg-trim-ws name)))
+        (auth-copy nil))
+    (when (position #\. lower)
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "invalid schema name \"~A\"" lower)))
+    (when (%pg-schema-reserved-prefix-p lower)
+      (error 'sql-runtime-error :code "42939"
+             :message (format nil "unacceptable schema name \"~A\"" lower)))
+    (when authorization
+      (unless (and (stringp authorization) (> (length (pg-trim-ws authorization)) 0))
+        (error 'sql-runtime-error :code "42601"
+               :message "schema authorization role must be a non-empty string"))
+      (setq auth-copy (copy-seq (pg-trim-ws authorization))))
+    (with-type-catalog-lock
+      (when (%pg-schema-exists-locked db lower)
+        (if if-not-exists
+            (return-from register-schema nil)
+            (error 'sql-runtime-error :code "42P06"
+                   :message (format nil "schema \"~A\" already exists" lower))))
+      (let ((ht (or (gethash db *db-schemas*)
+                    (setf (gethash db *db-schemas*)
+                          (make-hash-table :test 'equal))))
+            (entry (list :name (copy-seq lower)
+                         :authorization auth-copy)))
+        ;; Copy-on-write entry keeps transaction snapshots isolated.
+        (setf (gethash (copy-seq lower) ht) entry)
+        (db-mark-schema-dirty db)
+        (%copy-schema-entry entry)))))
+
+(defun schema-exists-p (db name)
+  "Return T if NAME names an active built-in or registered schema in DB.
+Returns NIL in non-PostgreSQL dialects or for NIL/empty/non-string NAME."
+  (unless (postgres-dialect-p)
+    (return-from schema-exists-p nil))
+  (unless (and (stringp name) (> (length (pg-trim-ws name)) 0))
+    (return-from schema-exists-p nil))
+  (let ((lower (string-downcase (pg-trim-ws name))))
+    (with-type-catalog-lock
+      (%pg-schema-exists-locked db lower))))
+
+(defun list-schemas (db)
+  "Return a sorted list of freshly copied active schema name strings in DB
+(built-ins plus registered schemas, excluding any dropped built-in).
+Returns NIL in non-PostgreSQL dialects."
+  (unless (postgres-dialect-p)
+    (return-from list-schemas nil))
+  (with-type-catalog-lock
+    (let ((ht (gethash db *db-schemas*))
+          (names (make-hash-table :test 'equal)))
+      (dolist (b *pg-builtin-schemas*)
+        (setf (gethash b names) t))
+      (when ht
+        (maphash (lambda (k v)
+                   (if (getf v :dropped)
+                       (remhash k names)
+                       (setf (gethash k names) t)))
+                 ht))
+      (let ((out nil))
+        (maphash (lambda (k v)
+                   (declare (ignore v))
+                   (push (copy-seq k) out))
+                 names)
+        (sort out #'string<)))))
+
+(defun drop-schema (db names &key if-exists cascade)
+  "Drop one or more PostgreSQL schemas NAMES atomically from DB's schema catalog.
+All validation completes before any mutation:
+- Non-list NAMES or non-string/empty/dot-containing name -> 42601.
+- System schemas (pg_catalog, pg_temp, information_schema) -> 42501.
+- Missing schema -> 3F000 unless IF-EXISTS is true.
+- Existing objects belonging to a target schema (main tables, views, composite
+  types, domains, partitions, functions, inherits; unqualified entries also
+  belong to `public') -> 2BP01 unless CASCADE is true.
+
+When CASCADE is true, removes matching catalog-owned entries (:type, :domain,
+:partition, :function, :inherits) and the schema entry atomically under
+*DB-TYPE-CATALOG-LOCK* (marking `public' with an internal :dropped t tombstone).
+Physical table and view drops (:table, :view) are NOT performed here and remain
+the caller/engine's responsibility. Marks schema dirty if any schema was dropped
+and returns the list of dependent (KIND . NAME) specs (freshly copied strings)."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DROP SCHEMA is only supported in PostgreSQL dialect"))
+  (unless (listp names)
+    (error 'sql-runtime-error :code "42601"
+           :message "schema names must be a list"))
+  (when (null names)
+    (return-from drop-schema nil))
+  (let ((normalized nil))
+    (dolist (raw names)
+      (unless (and (stringp raw) (> (length (pg-trim-ws raw)) 0))
+        (error 'sql-runtime-error :code "42601"
+               :message "schema name must be a non-empty string"))
+      (let ((lower (string-downcase (pg-trim-ws raw))))
+        (when (position #\. lower)
+          (error 'sql-runtime-error :code "42601"
+                 :message (format nil "invalid schema name \"~A\"" lower)))
+        (push lower normalized)))
+    (setq normalized (nreverse normalized))
+    (with-type-catalog-lock
+      ;; Phase 1: validate every target schema before mutating anything.
+      (let ((targets nil)
+            (seen (make-hash-table :test 'equal)))
+        (dolist (lower normalized)
+          (when (member lower *pg-system-schemas* :test #'string=)
+            (error 'sql-runtime-error :code "42501"
+                   :message (format nil "permission denied to drop schema \"~A\"" lower)))
+          (cond
+            ((not (%pg-schema-exists-locked db lower))
+             (unless if-exists
+               (error 'sql-runtime-error :code "3F000"
+                      :message (format nil "schema \"~A\" does not exist" lower))))
+            ((not (gethash lower seen))
+             (setf (gethash lower seen) t)
+             (push lower targets))))
+        (setq targets (nreverse targets))
+        (when (null targets)
+          (return-from drop-schema nil))
+        ;; Phase 2: collect all dependents and enforce RESTRICT atomically.
+        (let ((all-deps nil))
+          (dolist (lower targets)
+            (let ((deps (%pg-collect-schema-dependents-locked db lower)))
+              (when (and deps (not cascade))
+                (error 'sql-runtime-error :code "2BP01"
+                       :message (format nil "cannot drop schema ~A because other objects depend on it"
+                                        lower)))
+              (when deps
+                (setq all-deps (nconc all-deps deps)))))
+          ;; Phase 3: remove catalog-owned dependent entries and schema entries.
+          (when cascade
+            (dolist (dep all-deps)
+              (let ((kind (car dep))
+                    (key (cdr dep)))
+                (let ((cat-var (case kind
+                                 (:type *db-composite-types*)
+                                 (:domain *db-domains*)
+                                 (:partition *db-partitions*)
+                                 (:function *db-functions*)
+                                 (:inherits *db-inherits*)
+                                 (otherwise nil))))
+                  (when cat-var
+                    (let ((ht (gethash db cat-var)))
+                      (when ht
+                        (remhash key ht))))))))
+          (let ((ht (gethash db *db-schemas*)))
+            (dolist (lower targets)
+              (if (string= lower "public")
+                  (let ((target-ht (or ht
+                                       (setq ht (setf (gethash db *db-schemas*)
+                                                      (make-hash-table :test 'equal))))))
+                    (setf (gethash (copy-seq "public") target-ht)
+                          (list :name (copy-seq "public")
+                                :authorization nil
+                                :dropped t)))
+                  (when ht
+                    (remhash lower ht)))))
+          (db-mark-schema-dirty db)
+          all-deps)))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export '(register-schema
+            schema-exists-p
+            list-schemas
+            drop-schema)
+          '#:asql.exec))
 
 (defun %pg-valid-array-elem-type-p (db elem)
   "True when ELEM names a known builtin type, composite type, domain, or existing relation (including TEMP)."
