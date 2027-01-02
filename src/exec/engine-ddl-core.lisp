@@ -754,82 +754,144 @@ partitioned parent or a child partition in S151's catalog."
                             (%pg-find-child-owner-locked db tbl-lc (not (null tbl-temp-p))))
                     (return t)))))))))))
 
+(defun %inherits-helpers-available-p ()
+  "True when all four S216 table inheritance catalog helpers are bound."
+  (and (fboundp 'merge-inherited-columns)
+       (fboundp 'register-inherits)
+       (fboundp 'collect-inherits-descendants)
+       (fboundp 'cleanup-inherits-on-drop)))
+
+(defun %inherits-helpers-partial-p ()
+  "True when only a subset of S216 table inheritance helpers are bound."
+  (let ((any (or (fboundp 'merge-inherited-columns)
+                 (fboundp 'register-inherits)
+                 (fboundp 'collect-inherits-descendants)
+                 (fboundp 'cleanup-inherits-on-drop))))
+    (and any (not (%inherits-helpers-available-p)))))
+
+(defun %require-inherits-helpers ()
+  "Fail explicitly before mutating state if S216 inheritance helpers are missing
+or only partially loaded."
+  (unless (%inherits-helpers-available-p)
+    (error 'sql-unsupported-error
+           :message "table inheritance catalog helpers are incomplete or unavailable")))
+
+(defun %inherits-catalog-nonempty-p (db)
+  "True when DB has any registered permanent or temp inheritance entries."
+  (or (and (boundp '*db-inherits*)
+           (let ((ht (gethash db (symbol-value '*db-inherits*))))
+             (and ht (> (hash-table-count ht) 0))))
+      (and (boundp '*db-temp-inherits*)
+           (let ((ht (gethash db (symbol-value '*db-temp-inherits*))))
+             (and ht (> (hash-table-count ht) 0))))))
+
+(defun %safe-type-catalog-snapshot (db)
+  "Capture DB's type/domain/partition/function/inherits catalog snapshot without
+re-acquiring *DB-TYPE-CATALOG-LOCK* when already held by the current thread.
+Returns (VALUES snapshot captured-p)."
+  (when (and (postgres-dialect-p)
+             (fboundp '%type-catalog-snapshot)
+             (fboundp '%type-catalog-restore))
+    (if (%holding-type-catalog-lock-p)
+        (if (fboundp '%type-catalog-snapshot-locked)
+            (values (funcall '%type-catalog-snapshot-locked db) t)
+            (values nil nil))
+        (values (funcall '%type-catalog-snapshot db) t))))
+
+(defun %safe-type-catalog-restore (db snap)
+  "Restore DB's type/domain/partition/function/inherits catalog from SNAP
+without deadlocking if *DB-TYPE-CATALOG-LOCK* is already held."
+  (when (and (postgres-dialect-p)
+             (fboundp '%type-catalog-restore))
+    (if (%holding-type-catalog-lock-p)
+        (when (fboundp '%type-catalog-restore-locked)
+          (funcall '%type-catalog-restore-locked db snap))
+        (funcall '%type-catalog-restore db snap))))
+
+(defun %canonical-drop-id (name temp-p)
+  "Canonical identity (TEMP-P . LOWER-KEY) for DROP TABLE and INHERITS."
+  (cons (not (null temp-p)) (string-downcase name)))
+
 (defun %drop-target-key-and-temp (tgt)
   "Return (VALUES key temp-p) for an EXEC-DROP-TABLE target entry TGT."
   (if (eq (first tgt) :temp)
       (values (second tgt) t)
       (values (third tgt) nil)))
 
+(defun %drop-target-canonical-id (tgt)
+  "Return canonical (TEMP-P . LOWER-KEY) identity for EXEC-DROP-TABLE target TGT."
+  (multiple-value-bind (tkey ttemp) (%drop-target-key-and-temp tgt)
+    (%canonical-drop-id tkey ttemp)))
+
 (defun %inherits-spec->drop-target (db spec seen)
   "Resolve an inheritance descendant SPEC (LOWER-NAME . TEMP-P) to an
 EXEC-DROP-TABLE target entry when it still exists and is not yet in SEEN.
+Uses canonical (TEMP-P . LOWER-KEY) keys in SEEN.
 Returns (VALUES target-entry perm-p)."
-  (let* ((dname (car spec))
-         (dtemp (cdr spec)))
-    (if dtemp
-        (let ((tbl (gethash dname (db-temp-tables db)))
-              (id (cons :temp dname)))
-          (when (and tbl (not (gethash id seen)))
-            (setf (gethash id seen) t)
-            (values (list :temp dname tbl) nil)))
-        (let* ((key (db-catalog-key db dname))
-               (tbl (find-table db dname))
-               (id (cons :main key)))
-          (when (and tbl (not (gethash id seen)))
-            (setf (gethash id seen) t)
-            (values (list :main dname key tbl) t))))))
+  (let* ((dname (string-downcase (car spec)))
+         (dtemp (not (null (cdr spec))))
+         (cid (%canonical-drop-id dname dtemp)))
+    (unless (gethash cid seen)
+      (if dtemp
+          (let ((tbl (gethash dname (db-temp-tables db))))
+            (when tbl
+              (setf (gethash cid seen) t)
+              (values (list :temp dname tbl) nil)))
+          (let* ((key (db-catalog-key db dname))
+                 (tbl (find-table db dname)))
+            (when tbl
+              (let ((kcid (%canonical-drop-id key nil)))
+                (unless (gethash kcid seen)
+                  (setf (gethash cid seen) t
+                        (gethash kcid seen) t)
+                  (values (list :main dname key tbl) t)))))))))
 
 (defun %inherits-drop-preflight (db targets seen cascade)
-  "Phase 1b for EXEC-DROP-TABLE in PostgreSQL dialect when S216's
-COLLECT-INHERITS-DESCENDANTS is available.
-- Without CASCADE: records targets whose descendants are all already listed in
-  TARGETS.  If any target has an unlisted descendant, calls
-  CLEANUP-INHERITS-ON-DROP with :CASCADE NIL (so it signals 2BP01) or signals
-  2BP01 directly without mutating any catalog state.
-- With CASCADE: appends resolved descendant tables to TARGETS (deduped via SEEN)
-  so Phase 2 (dependent views) and Phase 4 (physical drops) include them.
-Returns (VALUES expanded-targets added-perm-p desc-coverage-alist)."
-  (when (and (postgres-dialect-p)
-             (fboundp 'collect-inherits-descendants))
-    (let ((explicit-ids (make-hash-table :test 'equal))
-          (added-perm nil)
-          (coverage nil)
-          (expanded (copy-list targets)))
-      (dolist (tgt targets)
-        (multiple-value-bind (tkey ttemp) (%drop-target-key-and-temp tgt)
-          (setf (gethash (cons (not (null ttemp)) (string-downcase tkey))
-                         explicit-ids)
-                t)))
-      (if cascade
-          (let ((extra nil))
-            (dolist (tgt targets)
-              (multiple-value-bind (tkey ttemp) (%drop-target-key-and-temp tgt)
-                (dolist (spec (funcall 'collect-inherits-descendants db tkey :temp ttemp))
-                  (multiple-value-bind (dtgt dperm)
-                      (%inherits-spec->drop-target db spec seen)
-                    (when dtgt
-                      (when dperm (setq added-perm t))
-                      (push dtgt extra))))))
-            (setq expanded (nconc expanded (nreverse extra)))
-            (return-from %inherits-drop-preflight (values expanded added-perm nil)))
-          (dolist (tgt targets)
-            (multiple-value-bind (tkey ttemp) (%drop-target-key-and-temp tgt)
-              (let ((descs (funcall 'collect-inherits-descendants db tkey :temp ttemp)))
-                (when descs
-                  (let ((missing (some (lambda (spec)
-                                         (not (gethash (cons (not (null (cdr spec)))
-                                                             (string-downcase (car spec)))
-                                                       explicit-ids)))
-                                       descs)))
-                    (if missing
-                        (progn
-                          (when (fboundp 'cleanup-inherits-on-drop)
-                            (funcall 'cleanup-inherits-on-drop db tkey :temp ttemp :cascade nil))
-                          (error 'sql-runtime-error :code "2BP01"
-                                 :message (format nil "cannot drop table ~A because other objects depend on it"
-                                                  (second tgt))))
-                        (push (cons tgt t) coverage))))))))
-      (return-from %inherits-drop-preflight (values expanded added-perm coverage))))
+  "Phase 1b for EXEC-DROP-TABLE in PostgreSQL dialect.
+Finalizes the complete deduplicated target set before Phase 2 (views) and
+validates RESTRICT across ALL targets before any Phase 4 mutation:
+- Without CASCADE: if any target has a descendant whose canonical ID is not in
+  TARGETS, signals SQLSTATE 2BP01 immediately with zero mutation. Otherwise
+  records covered canonical IDs in COVERAGE-HT so Phase 4a cleans up safely.
+- With CASCADE: appends all resolved descendant tables to TARGETS (deduped via
+  canonical SEEN IDs) so Phase 2 and Phase 4 operate on a fixed target set.
+Returns (VALUES finalized-targets added-perm-p coverage-ht)."
+  (when (postgres-dialect-p)
+    (cond
+      ((%inherits-helpers-available-p)
+       (let ((explicit-ids (make-hash-table :test 'equal))
+             (coverage-ht (make-hash-table :test 'equal))
+             (added-perm nil)
+             (expanded (copy-list targets)))
+         (dolist (tgt targets)
+           (setf (gethash (%drop-target-canonical-id tgt) explicit-ids) t))
+         (if cascade
+             (let ((extra nil))
+               (dolist (tgt targets)
+                 (multiple-value-bind (tkey ttemp) (%drop-target-key-and-temp tgt)
+                   (dolist (spec (funcall 'collect-inherits-descendants db tkey :temp ttemp))
+                     (multiple-value-bind (dtgt dperm)
+                         (%inherits-spec->drop-target db spec seen)
+                       (when dtgt
+                         (when dperm (setq added-perm t))
+                         (push dtgt extra))))))
+               (setq expanded (nconc expanded (nreverse extra)))
+               (return-from %inherits-drop-preflight (values expanded added-perm nil)))
+             (dolist (tgt targets)
+               (multiple-value-bind (tkey ttemp) (%drop-target-key-and-temp tgt)
+                 (let ((descs (funcall 'collect-inherits-descendants db tkey :temp ttemp)))
+                   (when descs
+                     (dolist (spec descs)
+                       (let ((dcid (%canonical-drop-id (car spec) (cdr spec))))
+                         (unless (gethash dcid explicit-ids)
+                           (error 'sql-runtime-error :code "2BP01"
+                                  :message (format nil "cannot drop table ~A because other objects depend on it"
+                                                   (second tgt))))))
+                     (setf (gethash (%drop-target-canonical-id tgt) coverage-ht) t))))))
+         (return-from %inherits-drop-preflight (values expanded added-perm coverage-ht))))
+      ((or (%inherits-catalog-nonempty-p db)
+           (%inherits-helpers-partial-p))
+       (%require-inherits-helpers))))
   (values targets nil nil))
 
 (defun exec-drop-table (db stmt)
@@ -861,12 +923,12 @@ Returns (VALUES expanded-targets added-perm-p desc-coverage-alist)."
              (mt (and (not tt) (find-table db name))))
         (cond
           (tt
-           (let ((id (cons :temp tt)))
+           (let ((id (%canonical-drop-id tt t)))
              (unless (gethash id seen)
                (setf (gethash id seen) t)
                (push (list :temp tt (gethash tt (db-temp-tables db))) targets))))
           (mt
-           (let ((id (cons :main key)))
+           (let ((id (%canonical-drop-id key nil)))
              (unless (gethash id seen)
                (setf (gethash id seen) t)
                (setq has-perm t)
@@ -944,62 +1006,101 @@ Returns (VALUES expanded-targets added-perm-p desc-coverage-alist)."
               (error (e)
                 (when snap (restore-table-rows-snapshot snap))
                 (error e)))))
-        ;; Phase 4: perform all drops.
-        ;; Phase 4a: clean up S216 inheritance catalog before physical drops so
-        ;; any 2BP01 raised when COLLECT-INHERITS-DESCENDANTS is unavailable
-        ;; leaves every table intact.
-        (when (and (postgres-dialect-p)
-                   (fboundp 'cleanup-inherits-on-drop))
-          (let ((extra nil)
-                (to-clean (copy-list targets)))
-            (dolist (tgt to-clean)
-              (multiple-value-bind (tkey ttemp) (%drop-target-key-and-temp tgt)
-                (let* ((eff-cascade (or cascade
-                                        (and (cdr (assoc tgt inherits-coverage :test #'eq)) t)))
-                       (descs (funcall 'cleanup-inherits-on-drop
-                                       db tkey :temp ttemp :cascade eff-cascade)))
-                  (when (and cascade (consp descs))
-                    (dolist (spec descs)
-                      (multiple-value-bind (dtgt dperm)
-                          (%inherits-spec->drop-target db spec seen)
-                        (when dtgt
-                          (when dperm (setq has-perm t))
-                          (push dtgt extra))))))))
-            (when extra
-              (setq targets (nconc targets (nreverse extra))))))
-        (let ((dropped-perm-keys nil))
-          (dolist (tgt targets)
-            (if (eq (first tgt) :temp)
-                (let ((name (second tgt)))
-                  (remhash name (db-temp-tables db))
-                  (let ((dead nil))
-                    (maphash (lambda (k v)
-                               (when (string= (asql-index-table v) name) (push k dead)))
-                             (db-temp-indexes db))
-                    (dolist (k dead) (remhash k (db-temp-indexes db))))
-                  (remhash name (db-temp-autoinc db))
-                  (drop-triggers-for-table (asql-db-temp-triggers db) name)
-                  (fts5-drop-table db name))
-                (let ((name (second tgt))
-                      (key (third tgt)))
-                  (push key dropped-perm-keys)
-                  (remhash key (db-tables-for db name))
-                  (dolist (ih (db-index-hashes db))
-                    (let ((dead nil))
-                      (maphash (lambda (k v)
-                                 (when (string= (asql-index-table v) key) (push k dead)))
-                               ih)
-                      (dolist (k dead) (remhash k ih))))
-                  (remhash key (db-main-autoinc db))
-                  (drop-triggers-for-table (%main-trigger-hash db) key)
-                  (fts5-drop-table db key))))
-          (when cascade
-            (when dropped-perm-keys
-              (%drop-table-strip-child-fks db dropped-perm-keys))
-            (dolist (vn dep-main)
-              (remhash vn (db-main-views db)))
-            (dolist (vn dep-temp)
-              (remhash vn (db-temp-views db))))
+        ;; Phase 4: perform all drops atomically on the fixed TARGETS set
+        ;; finalized in Phase 1b (no late target expansion).
+        (multiple-value-bind (type-snap take-type-snap)
+            (%safe-type-catalog-snapshot db)
+          (let ((phase4-ok nil)
+                (undo-ops nil)
+                (dropped-perm-keys nil))
+            (unwind-protect
+                 (progn
+                   ;; Phase 4a: clean up S216 inheritance catalog entries.
+                   (when (and (postgres-dialect-p)
+                              (%inherits-helpers-available-p))
+                     (dolist (tgt targets)
+                       (multiple-value-bind (tkey ttemp) (%drop-target-key-and-temp tgt)
+                         (let* ((cid (%drop-target-canonical-id tgt))
+                                (eff-cascade (or cascade
+                                                 (and inherits-coverage
+                                                      (gethash cid inherits-coverage)
+                                                      t))))
+                           (funcall 'cleanup-inherits-on-drop
+                                    db tkey :temp ttemp :cascade eff-cascade)))))
+                   ;; Phase 4b: physical drops (with undo closures for atomicity).
+                   (dolist (tgt targets)
+                     (if (eq (first tgt) :temp)
+                         (let* ((name (second tgt))
+                                (tbl-ht (db-temp-tables db))
+                                (idx-ht (db-temp-indexes db))
+                                (ai-ht (db-temp-autoinc db)))
+                           (multiple-value-bind (val found) (gethash name tbl-ht)
+                             (when found
+                               (push (lambda () (setf (gethash name tbl-ht) val)) undo-ops)
+                               (remhash name tbl-ht)))
+                           (let ((dead nil))
+                             (maphash (lambda (k v)
+                                        (when (string= (asql-index-table v) name)
+                                          (push (cons k v) dead)))
+                                      idx-ht)
+                             (dolist (kv dead)
+                               (let ((k (car kv)) (v (cdr kv)))
+                                 (push (lambda () (setf (gethash k idx-ht) v)) undo-ops)
+                                 (remhash k idx-ht))))
+                           (multiple-value-bind (val found) (gethash name ai-ht)
+                             (when found
+                               (push (lambda () (setf (gethash name ai-ht) val)) undo-ops)
+                               (remhash name ai-ht)))
+                           (drop-triggers-for-table (asql-db-temp-triggers db) name)
+                           (fts5-drop-table db name))
+                         (let* ((name (second tgt))
+                                (key (third tgt))
+                                (tbl-ht (db-tables-for db name))
+                                (ai-ht (db-main-autoinc db)))
+                           (push key dropped-perm-keys)
+                           (multiple-value-bind (val found) (gethash key tbl-ht)
+                             (when found
+                               (push (lambda () (setf (gethash key tbl-ht) val)) undo-ops)
+                               (remhash key tbl-ht)))
+                           (dolist (ih (db-index-hashes db))
+                             (let ((dead nil))
+                               (maphash (lambda (k v)
+                                          (when (string= (asql-index-table v) key)
+                                            (push (cons k v) dead)))
+                                        ih)
+                               (dolist (kv dead)
+                                 (let ((k (car kv)) (v (cdr kv)) (h ih))
+                                   (push (lambda () (setf (gethash k h) v)) undo-ops)
+                                   (remhash k h)))))
+                           (multiple-value-bind (val found) (gethash key ai-ht)
+                             (when found
+                               (push (lambda () (setf (gethash key ai-ht) val)) undo-ops)
+                               (remhash key ai-ht)))
+                           (drop-triggers-for-table (%main-trigger-hash db) key)
+                           (fts5-drop-table db key))))
+                   (when cascade
+                     (when dropped-perm-keys
+                       (%drop-table-strip-child-fks db dropped-perm-keys))
+                     (let ((mv (db-main-views db))
+                           (tv (db-temp-views db)))
+                       (dolist (vn dep-main)
+                         (multiple-value-bind (val found) (gethash vn mv)
+                           (when found
+                             (push (lambda () (setf (gethash vn mv) val)) undo-ops)
+                             (remhash vn mv))))
+                       (dolist (vn dep-temp)
+                         (multiple-value-bind (val found) (gethash vn tv)
+                           (when found
+                             (push (lambda () (setf (gethash vn tv) val)) undo-ops)
+                             (remhash vn tv))))))
+                   (setq phase4-ok t))
+              (unless phase4-ok
+                (dolist (undo undo-ops)
+                  (funcall undo))
+                (when take-type-snap
+                  (%safe-type-catalog-restore db type-snap))
+                (%invalidate-index-flags-cache)
+                (clrhash *prepared-insert-cache*))))
           (%invalidate-index-flags-cache)
           (clrhash *prepared-insert-cache*)
           (when (or has-perm dep-main)
@@ -5245,21 +5346,129 @@ present, or NIL otherwise."
              (fboundp 'asql.sql::stmt-create-table-inherits))
     (funcall 'asql.sql::stmt-create-table-inherits stmt)))
 
-(defun %inherits-resolve-parents (db parent-names)
-  "Resolve each table name in PARENT-NAMES for CREATE TABLE ... INHERITS.
-Signals SQLSTATE 42P01 if any parent table does not exist.
+(defun %inherits-resolve-parents (db child-name parent-names child-temp-p)
+  "Resolve each table name in PARENT-NAMES for CREATE TABLE ... INHERITS using
+exact schema/temp namespace identity (pg_temp shadows public only for
+unqualified names; explicit public./main. never resolves temp and explicit
+pg_temp./temp. never resolves permanent).
+Signals:
+- 42809 if the target resolves to a view rather than a table.
+- 42P16 if a permanent child attempts to inherit from a temporary parent.
+- 42P01 if any parent table does not exist.
 Returns a list of ASQL-TABLE objects in declaration order."
   (let ((parents nil))
     (dolist (pname parent-names (nreverse parents))
-      (let ((ptbl (find-table-for-query db pname)))
+      (let* ((dot (and (stringp pname) (position #\. pname)))
+             (schema (and dot (string-downcase (subseq pname 0 dot))))
+             (local (if dot (subseq pname (1+ dot)) pname))
+             (ptbl nil)
+             (parent-temp-p nil))
+        (cond
+          ((and schema (or (string= schema "temp") (string= schema "pg_temp")))
+           (setq ptbl (gethash local (db-temp-tables db))
+                 parent-temp-p t)
+           (when (and (null ptbl) (gethash local (db-temp-views db)))
+             (error 'sql-runtime-error :code "42809"
+                    :message (format nil "\"~A\" is not a table" pname))))
+          ((and schema (or (string= schema "main") (string= schema "public")))
+           (setq ptbl (find-table db pname)
+                 parent-temp-p nil)
+           (when (and (null ptbl) (db-lookup-view db schema local))
+             (error 'sql-runtime-error :code "42809"
+                    :message (format nil "\"~A\" is not a table" pname))))
+          (schema
+           (setq ptbl (find-table db pname)
+                 parent-temp-p nil))
+          (t
+           (let ((tt (gethash pname (db-temp-tables db))))
+             (if tt
+                 (setq ptbl tt
+                       parent-temp-p t)
+                 (let ((mt (find-table db pname)))
+                   (if mt
+                       (setq ptbl mt
+                             parent-temp-p nil)
+                       (when (or (gethash pname (db-temp-views db))
+                                 (db-lookup-view db nil pname))
+                         (error 'sql-runtime-error :code "42809"
+                                :message (format nil "\"~A\" is not a table" pname)))))))))
         (unless ptbl
           (error 'sql-runtime-error :code "42P01"
                  :message (format nil "relation \"~A\" does not exist" pname)))
+        (when (and (not child-temp-p) parent-temp-p)
+          (error 'sql-runtime-error :code "42P16"
+                 :message (format nil "permanent relation \"~A\" cannot inherit from temporary relation \"~A\""
+                                  child-name pname)))
         (push ptbl parents)))))
+
+(defun %inherits-apply-deferred-constraints (tname infos raw-uniques)
+  "Decode S215's deferred (:INHERITED-PK col-list) entries alongside plain UNIQUE
+column-name lists in RAW-UNIQUES against the merged column list INFOS.
+Validates column existence (42703), duplicate columns in PK/UNIQUE lists (42701),
+and multiple primary keys (42P16). Applies PK metadata (COLINFO-PRIMARY-KEY,
+COLINFO-NOT-NULL, COLINFO-PK-ORDINAL) onto fresh COPY-COLINFO entries and strips
+(:INHERITED-PK ...) tags from the returned UNIQUE list.
+Returns (VALUES updated-infos clean-uniques)."
+  (let* ((cnames (mapcar #'colinfo-name infos))
+         (inherited-pks nil)
+         (plain-uniques nil)
+         (updated (mapcar #'copy-colinfo infos)))
+    (dolist (entry raw-uniques)
+      (if (and (consp entry) (eq (first entry) :inherited-pk))
+          (push (second entry) inherited-pks)
+          (push entry plain-uniques)))
+    (setq inherited-pks (nreverse inherited-pks)
+          plain-uniques (nreverse plain-uniques))
+    ;; Validate plain UNIQUE lists against merged columns and reject duplicates.
+    (dolist (ulist plain-uniques)
+      (let ((seen (make-hash-table :test 'equal)))
+        (dolist (cn ulist)
+          (when (nth-value 1 (gethash cn seen))
+            (error 'sql-runtime-error :code "42701"
+                   :message (format nil "duplicate column name: ~A" cn)))
+          (setf (gethash cn seen) t)
+          (unless (member cn cnames :test #'string=)
+            (error 'sql-runtime-error :code "42703"
+                   :message (format nil "column \"~A\" named in key does not exist" cn))))))
+    ;; Decode and apply deferred (:INHERITED-PK col-list).
+    (when inherited-pks
+      (when (or (> (length inherited-pks) 1)
+                (some #'colinfo-primary-key updated))
+        (error 'sql-runtime-error :code "42P16"
+               :message (format nil "multiple primary keys for table \"~A\" are not allowed"
+                                tname)))
+      (let ((pk-cols (first inherited-pks))
+            (seen (make-hash-table :test 'equal))
+            (ord 0))
+        (unless (and (consp pk-cols) (every #'stringp pk-cols))
+          (error 'sql-runtime-error :code "42601"
+                 :message "invalid PRIMARY KEY column list"))
+        (dolist (cn pk-cols)
+          (when (nth-value 1 (gethash cn seen))
+            (error 'sql-runtime-error :code "42701"
+                   :message (format nil "duplicate column name: ~A" cn)))
+          (setf (gethash cn seen) t)
+          (let ((ci (find cn updated :key #'colinfo-name :test #'string=)))
+            (unless ci
+              (error 'sql-runtime-error :code "42703"
+                     :message (format nil "column \"~A\" named in key does not exist" cn)))
+            (incf ord)
+            (setf (colinfo-primary-key ci) t
+                  (colinfo-not-null ci) t
+                  (colinfo-pk-ordinal ci) ord)))))
+    (values updated plain-uniques)))
 
 (defun exec-create-table (db stmt)
   (let ((pby (asql.sql::stmt-create-table-partition-by stmt))
-        (pof (asql.sql::stmt-create-table-partition-of stmt)))
+        (pof (asql.sql::stmt-create-table-partition-of stmt))
+        (inherits (%stmt-create-table-inherits stmt)))
+    (when inherits
+      (unless (postgres-dialect-p)
+        (error 'sql-unsupported-error
+               :message "table inheritance (INHERITS) is only supported in PostgreSQL dialect"))
+      (when (or pby pof)
+        (error 'sql-unsupported-error
+               :message "INHERITS cannot be combined with PARTITION BY or PARTITION OF")))
     (when pof
       (let* ((name (stmt-create-table-name stmt))
              (temp (stmt-create-table-temp stmt))
@@ -5328,11 +5537,7 @@ Returns a list of ASQL-TABLE objects in declaration order."
         (return-from exec-create-table
           (exec-pg-create-partitioned-table db plain
                                             (getf pby :strategy)
-                                            (getf pby :keys))))))
-  (let ((inherits (%stmt-create-table-inherits stmt)))
-    (when (and inherits (not (postgres-dialect-p)))
-      (error 'sql-unsupported-error
-             :message "table inheritance (INHERITS) is only supported in PostgreSQL dialect"))
+                                            (getf pby :keys)))))
   (let* ((name (stmt-create-table-name stmt))
          (temp (stmt-create-table-temp stmt))
          (key (if temp name (db-catalog-key db name)))
@@ -5349,9 +5554,12 @@ Returns a list of ASQL-TABLE objects in declaration order."
             (make-exec-result :command-p t :tag "CREATE TABLE"))
           (error 'sql-runtime-error :code "42P07"
                  :message (format nil "table ~A already exists" name))))
+    (when inherits
+      (%require-inherits-helpers))
     (let ((parent-tbls (when inherits
-                         (%inherits-resolve-parents db inherits)))
+                         (%inherits-resolve-parents db name inherits temp)))
           (table-checks (stmt-create-table-checks stmt))
+          (table-uniques (stmt-create-table-uniques stmt))
           (defs (stmt-create-table-columns stmt))
           (infos nil)
           (seen (make-hash-table :test 'equal)))
@@ -5404,29 +5612,30 @@ Returns a list of ASQL-TABLE objects in declaration order."
                               :fks (col-def-references cd))
                 infos)))
       (setq infos (nreverse infos))
-      (when (and inherits (fboundp 'merge-inherited-columns))
+      (when inherits
         (multiple-value-bind (merged-infos inherited-checks)
             (funcall 'merge-inherited-columns db infos parent-tbls)
           (setq infos (if (vectorp merged-infos)
                           (coerce merged-infos 'list)
                           merged-infos))
           (setq table-checks (append inherited-checks table-checks))))
+      (when (or inherits
+                (some (lambda (u) (and (consp u) (eq (first u) :inherited-pk)))
+                      table-uniques))
+        (multiple-value-bind (updated-infos clean-uniques)
+            (%inherits-apply-deferred-constraints name infos table-uniques)
+          (setq infos updated-infos
+                table-uniques clean-uniques)))
       (validate-generated-columns name infos)
       (let ((new-tbl (make-asql-table :name key
                                       :columns (coerce infos 'vector)
                                       :rows nil
-                                      :uniques (stmt-create-table-uniques stmt)
+                                      :uniques table-uniques
                                       :checks table-checks
                                       :foreign-keys (asql.sql::stmt-create-table-foreign-keys stmt)
                                       :strict strict
                                       :without-rowid without-rowid)))
         (let ((cnames (table-col-names new-tbl)))
-          (when inherits
-            (dolist (ulist (stmt-create-table-uniques stmt))
-              (dolist (cn ulist)
-                (unless (member cn cnames :test #'string=)
-                  (error 'sql-runtime-error :code "42703"
-                         :message (format nil "column \"~A\" named in key does not exist" cn))))))
           (dolist (ci infos)
             (dolist (cexpr (colinfo-checks ci))
               (%pg-validate-check-expr-syscols cexpr cnames)))
@@ -5434,16 +5643,20 @@ Returns a list of ASQL-TABLE objects in declaration order."
             (%pg-validate-check-expr-syscols cexpr cnames)))
         (%pg-validate-create-table-fks db new-tbl temp)
         (let ((target-ht (if temp (db-temp-tables db) (db-tables-for db name))))
-          (setf (gethash key target-ht) new-tbl)
-          (when (and inherits (fboundp 'register-inherits))
-            (let ((reg-ok nil))
-              (unwind-protect
-                   (progn
-                     (funcall 'register-inherits db key inherits :temp temp)
-                     (setq reg-ok t))
-                (unless reg-ok
-                  (remhash key target-ht)
-                  (clear-table-row-caches new-tbl)
-                  (%invalidate-index-flags-cache)))))))
+          (multiple-value-bind (type-snap take-type-snap)
+              (when inherits (%safe-type-catalog-snapshot db))
+            (setf (gethash key target-ht) new-tbl)
+            (when inherits
+              (let ((reg-ok nil))
+                (unwind-protect
+                     (progn
+                       (funcall 'register-inherits db key inherits :temp (not (null temp)))
+                       (setq reg-ok t))
+                  (unless reg-ok
+                    (remhash key target-ht)
+                    (when take-type-snap
+                      (%safe-type-catalog-restore db type-snap))
+                    (clear-table-row-caches new-tbl)
+                    (%invalidate-index-flags-cache))))))))
       (unless temp (db-mark-schema-dirty db))
       (make-exec-result :command-p t :tag "CREATE TABLE")))))
