@@ -240,10 +240,14 @@ Signals SQL-RUNTIME-ERROR when the counts disagree."
         cols
         (let ((nv (list-to-vec names)))
           (unless (= (length nv) (length cols))
-            (error 'sql-runtime-error :code "42601"
-                   :message (format nil "table ~A has ~D values for ~D columns"
-                                    (cte-def-name def) (length cols)
-                                    (length nv))))
+            (error 'sql-runtime-error
+                   :code (if (postgres-dialect-p) "42P10" "42601")
+                   :message (if (postgres-dialect-p)
+                                (format nil "WITH query \"~A\" has ~D columns available but ~D columns specified"
+                                        (cte-def-name def) (length cols) (length nv))
+                                (format nil "table ~A has ~D values for ~D columns"
+                                        (cte-def-name def) (length cols)
+                                        (length nv)))))
           nv))))
 
 (defun %cte-safe-pass-through-p (stmt cte-name)
@@ -525,6 +529,18 @@ inner WITH shadowing and expression subqueries)."
               (walk-f (join-ref-left ref) shadowed)
               (walk-f (join-ref-right ref) shadowed)
               (when (join-ref-on ref) (walk-e (join-ref-on ref) shadowed)))))
+         (walk-dml-ctes (ctes shadowed)
+           (let ((sh shadowed))
+             (if (some #'cte-def-recursive ctes)
+                 (progn
+                   (dolist (c ctes)
+                     (push (cte-def-name c) sh))
+                   (dolist (c ctes)
+                     (walk-s (cte-def-query c) sh)))
+                 (dolist (c ctes)
+                   (walk-s (cte-def-query c) sh)
+                   (push (cte-def-name c) sh)))
+             sh))
          (walk-s (s shadowed)
            (cond
              ((null s) nil)
@@ -537,22 +553,32 @@ inner WITH shadowing and expression subqueries)."
               (dolist (oi (stmt-select-order-by s)) (walk-e (order-item-expr oi) shadowed)))
              ((stmt-setop-p s)
               (walk-s (stmt-setop-left s) shadowed)
-              (walk-s (stmt-setop-right s) shadowed))
+              (walk-s (stmt-setop-right s) shadowed)
+              (dolist (oi (stmt-setop-order-by s)) (walk-e (order-item-expr oi) shadowed))
+              (walk-e (stmt-setop-offset s) shadowed)
+              (walk-e (stmt-setop-limit s) shadowed))
              ((stmt-with-p s)
-              (let ((ctes (stmt-with-ctes s))
-                    (sh shadowed))
-                (if (some #'cte-def-recursive ctes)
-                    (progn
-                      (dolist (c ctes)
-                        (push (cte-def-name c) sh))
-                      (dolist (c ctes)
-                        (walk-s (cte-def-query c) sh))
-                      (walk-s (stmt-with-query s) sh))
-                    (progn
-                      (dolist (c ctes)
-                        (walk-s (cte-def-query c) sh)
-                        (push (cte-def-name c) sh))
-                      (walk-s (stmt-with-query s) sh)))))
+              (let ((sh (walk-dml-ctes (stmt-with-ctes s) shadowed)))
+                (walk-s (stmt-with-query s) sh)))
+             ((stmt-insert-p s)
+              (let ((sh (walk-dml-ctes (stmt-insert-ctes s) shadowed)))
+                (dolist (row (stmt-insert-rows s))
+                  (dolist (e row) (walk-e e sh)))
+                (walk-s (stmt-insert-query s) sh)
+                (dolist (st (stmt-insert-upsert-sets s)) (walk-e (cdr st) sh))
+                (walk-e (stmt-insert-upsert-where s) sh)
+                (dolist (it (stmt-insert-returning s)) (walk-e (select-item-expr it) sh))))
+             ((stmt-update-p s)
+              (let ((sh (walk-dml-ctes (stmt-update-ctes s) shadowed)))
+                (dolist (st (stmt-update-sets s)) (walk-e (cdr st) sh))
+                (walk-f (stmt-update-from s) sh)
+                (walk-e (stmt-update-where s) sh)
+                (dolist (it (stmt-update-returning s)) (walk-e (select-item-expr it) sh))))
+             ((stmt-delete-p s)
+              (let ((sh (walk-dml-ctes (stmt-delete-ctes s) shadowed)))
+                (walk-f (stmt-delete-using s) sh)
+                (walk-e (stmt-delete-where s) sh)
+                (dolist (it (stmt-delete-returning s)) (walk-e (select-item-expr it) sh))))
              ((stmt-values-p s)
               (dolist (row (stmt-values-rows s))
                 (dolist (e row) (walk-e e shadowed)))))))
@@ -617,6 +643,24 @@ its side effects and returns empty (values #() nil)."
                   (mapcar (lambda (r) (if (vectorp r) r (coerce r 'vector))) rows)))
         (values (vector) nil))))
 
+(defun %cte-contains-dml-p (stmt)
+  "True when STMT is a data-modifying statement (INSERT / UPDATE / DELETE) or a
+WITH statement whose body or any CTE contains one."
+  (cond
+    ((null stmt) nil)
+    ((or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)) t)
+    ((stmt-with-p stmt)
+     (or (some (lambda (c) (%cte-contains-dml-p (cte-def-query c)))
+               (stmt-with-ctes stmt))
+         (%cte-contains-dml-p (stmt-with-query stmt))))
+    (t nil)))
+
+(defun %cte-dml-without-returning-p (stmt)
+  "True when STMT is a data-modifying statement without a RETURNING clause."
+  (or (and (stmt-insert-p stmt) (null (stmt-insert-returning stmt)))
+      (and (stmt-update-p stmt) (null (stmt-update-returning stmt)))
+      (and (stmt-delete-p stmt) (null (stmt-delete-returning stmt)))))
+
 (defun exec-cte-def (def db params env &optional row-limit)
   "Evaluate one CTE definition DEF.  A CTE of a WITH RECURSIVE clause whose
 body is an anchor UNION [ALL] recursive-term chain is evaluated as a fixpoint:
@@ -632,6 +676,14 @@ Returns (values COLUMN-NAMES ROWS)."
          (ops (second split))
          (last-arm (and arms (car (last arms)))))
     (cond
+      ;; PG 42P19: recursive CTE body that references itself and contains DML
+      ((and (postgres-dialect-p)
+            (cte-def-recursive def)
+            (%cte-contains-dml-p body)
+            (member name (%cte-stmt-refs body (list name)) :test #'string-equal))
+       (error 'sql-runtime-error :code "42P19"
+              :message (format nil "recursive query \"~A\" must not contain data-modifying statements"
+                               name)))
       ;; data-modifying CTE body (INSERT/UPDATE/DELETE [RETURNING])
       ((or (stmt-insert-p body) (stmt-update-p body) (stmt-delete-p body))
        (let ((*cte-env* env)) (exec-dml-with-ctes body db params)))
@@ -640,10 +692,28 @@ Returns (values COLUMN-NAMES ROWS)."
       ;; self-reference falls through to a base table of that name or errors
       ;; ("no such table"), exactly like a non-recursive WITH.
       ((null split)
+       (when (and (postgres-dialect-p)
+                  (cte-def-recursive def)
+                  (member name (%cte-stmt-refs body (list name)) :test #'string-equal))
+         (error 'sql-runtime-error :code "42P19"
+                :message (format nil "recursive query \"~A\" does not have the form non-recursive-term UNION [ALL] recursive-term"
+                                 name)))
        (let ((*cte-env* env)) (exec-select body db params nil)))
       ((not (if (postgres-dialect-p)
                 (member name (%cte-stmt-refs last-arm (list name)) :test #'string-equal)
                 (stmt-references-name-p last-arm name)))
+       (when (and (postgres-dialect-p)
+                  (stmt-setop-p body)
+                  (member name (%cte-stmt-refs body (list name)) :test #'string-equal))
+         (when (stmt-setop-order-by body)
+           (error 'sql-unsupported-error :code "0A000"
+                  :message "ORDER BY in a recursive query is not implemented"))
+         (when (stmt-setop-offset body)
+           (error 'sql-unsupported-error :code "0A000"
+                  :message "OFFSET in a recursive query is not implemented"))
+         (when (stmt-setop-limit body)
+           (error 'sql-unsupported-error :code "0A000"
+                  :message "LIMIT in a recursive query is not implemented")))
        (dolist (a (butlast arms))
          (when (if (postgres-dialect-p)
                    (member name (%cte-stmt-refs a (list name)) :test #'string-equal)
@@ -754,6 +824,29 @@ written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
          (query (stmt-with-query stmt))
          (tail-ctes ctes))
     (setq tail-ctes (%check-mutual-recursion ctes))
+    (when (postgres-dialect-p)
+      (loop for rem on tail-ctes do
+        (let* ((c (car rem))
+               (rest (cdr rem))
+               (cname (cte-def-name c)))
+          (when (%cte-dml-without-returning-p (cte-def-query c))
+            (let ((referenced nil)
+                  (shadowed nil))
+              (dolist (other rest)
+                (when (%cte-stmt-refs (cte-def-query other) (list cname))
+                  (setq referenced t)
+                  (return))
+                (when (string-equal (cte-def-name other) cname)
+                  (setq shadowed t)
+                  (return)))
+              (when (and (not referenced)
+                         (not shadowed)
+                         (%cte-stmt-refs query (list cname)))
+                (setq referenced t))
+              (when referenced
+                (error 'sql-unsupported-error :code "0A000"
+                       :message (format nil "WITH query \"~A\" does not have a RETURNING clause"
+                                        cname))))))))
     (loop while tail-ctes do
       (let* ((c (car tail-ctes))
              (rest (cdr tail-ctes))
@@ -772,10 +865,14 @@ written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
               (when names
                 (let ((nv (list-to-vec names)))
                   (unless (= (length nv) (length cols))
-                    (error 'sql-runtime-error :code "42601"
-                           :message (format nil "table ~A has ~D values for ~D columns"
-                                            cname (length cols)
-                                            (length nv))))
+                    (error 'sql-runtime-error
+                           :code (if (postgres-dialect-p) "42P10" "42601")
+                           :message (if (postgres-dialect-p)
+                                        (format nil "WITH query \"~A\" has ~D columns available but ~D columns specified"
+                                                cname (length cols) (length nv))
+                                        (format nil "table ~A has ~D values for ~D columns"
+                                                cname (length cols)
+                                                (length nv)))))
                   (setq cols nv))))
             (setq env (acons cname
                              (cons (vec-copy cols) (mapcar #'vec-copy rows))

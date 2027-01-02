@@ -271,6 +271,14 @@
 
 (defstruct stmt-drop-index name if-exists)
 
+;; CREATE [TEMP|TEMPORARY] TYPE [IF NOT EXISTS] [schema.]name AS (col type [, ...])
+;; FIELDS is a list of (col-name . declared-type-str) cons pairs.
+(defstruct stmt-create-type name fields temp if-not-exists (kind :composite))
+
+;; DROP TYPE [IF EXISTS] [schema.]name [, ...] [CASCADE | RESTRICT]
+;; NAMES is a list of type name strings (preserving schema prefix if given).
+(defstruct stmt-drop-type names if-exists cascade)
+
 (defstruct stmt-begin (mode :deferred))
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (export '(stmt-begin-mode
@@ -315,7 +323,14 @@
             stmt-alter-add-constraint-not-valid stmt-alter-add-constraint-deferrable
             stmt-alter-add-constraint-initially-deferred
             stmt-alter-add-constraint-nulls-not-distinct
-            stmt-drop-table-extra-names stmt-drop-table-cascade)
+            stmt-drop-table-extra-names stmt-drop-table-cascade
+            stmt-create-type make-stmt-create-type stmt-create-type-p
+            stmt-create-type-name stmt-create-type-fields
+            stmt-create-type-temp stmt-create-type-if-not-exists
+            stmt-create-type-kind
+            stmt-drop-type make-stmt-drop-type stmt-drop-type-p
+            stmt-drop-type-names stmt-drop-type-if-exists
+            stmt-drop-type-cascade)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -374,6 +389,7 @@
       (stmt-create-table-p x) (stmt-create-table-as-p x)
       (stmt-alter-rename-table-p x) (stmt-alter-rename-column-p x)
       (stmt-drop-table-p x) (stmt-create-index-p x)
+      (stmt-create-type-p x) (stmt-drop-type-p x)
       (stmt-drop-index-p x) (stmt-create-view-p x) (stmt-drop-view-p x)
       (stmt-create-trigger-p x) (stmt-drop-trigger-p x)
       (stmt-create-virtual-table-p x)

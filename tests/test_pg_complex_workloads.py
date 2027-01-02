@@ -1093,19 +1093,6 @@ SCENARIOS: tuple[Scenario, ...] = (
 # Populated after verifying the baseline gap profile against live PG 17.12 and arterial-sql.
 # Maps step_id -> short expected gap reason.
 EXPECTED_GAPS: dict[str, str] = {
-    # S3: jsonpath ops, populate_record
-    "s3_05b_jsonpath_ops": "0A000: operator @? not supported",
-    "s3_07_populate_record": "0A000: jsonb_populate_record TVF in FROM not supported",
-    # S5: data-modifying CTEs, subscripted UPDATE, cascading view row count
-    "s5_05_wcte_update_insert_returning": "0A000: data-modifying statements in WITH not supported",
-    "s5_06_update_from_subscript": "0A000: subscripted column assignment in UPDATE not supported",
-    "s5_07a_delete_using_wcte": "0A000: data-modifying statements in WITH not supported",
-    "s5_10_select_view": "SILENT_DIV: cascade from unexecuted s5_05 wCTE update",
-    # S9: INTERSECT ALL, EXCEPT ALL
-    "s9_10_setops_union_intersect_except": "0A000: INTERSECT ALL not supported",
-    "s9_11_setops_except_all_nulls": "0A000: EXCEPT ALL not supported",
-    # S10: json(b)_each
-    "s10_09_json_jsonb_each": "0A000: table-valued function jsonb_each() in FROM not supported",
     # S12: isolated TX perm-view TEMP insert
     "s12_25_insert_perm_view_from_temp_in_tx": "0A000: INSERT through view involving TEMP object blocked in isolated TX",
 }
