@@ -708,6 +708,16 @@ the implicit commit of an autocommit statement."
     (and (> (length base) 0)
          (not (null (member base *pg-strict-types* :test #'string=))))))
 
+(defun %pg-int-type-label (base)
+  (cond ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=) "smallint")
+        ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=) "integer")
+        (t "bigint")))
+
+(defun %pg-float-nan-p (v)
+  #+sbcl (sb-ext:float-nan-p v)
+  #-sbcl (or (and (fboundp 'rtree-nan-p) (rtree-nan-p v))
+             (handler-case (not (= v v)) (arithmetic-error () t))))
+
 (defun %pg-check-int-range (base val)
   "Verify integer VAL fits in PostgreSQL integer column type BASE.
 Signals SQLSTATE 22003 on overflow; returns VAL otherwise."
@@ -744,27 +754,25 @@ and SQLSTATE 22003 on out-of-range integer values."
                :test #'string=)
        (cond ((integerp v) (%pg-check-int-range base v))
              ((floatp v)
-              (cond ((and (= v v) (<= (abs v) 9007199254740992d0)
-                          (= v (float (truncate v) 1.0d0)))
-                     (%pg-check-int-range base (truncate v)))
-                    ((and (= v v)
-                          (or (< v -9223372036854775808d0)
-                              (>= v 9223372036854775808d0)))
-                     (error 'sql-runtime-error :code "22003"
-                            :message (cond ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=)
-                                            "smallint out of range")
-                                           ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=)
-                                            "integer out of range")
-                                           (t "bigint out of range"))))
-                    (t
-                     (error 'sql-runtime-error :code "22P02"
-                            :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
-                                             base tname (colinfo-name c) v)))))
+              (cond
+                ((or (%pg-float-nan-p v)
+                     (< v -9223372036854775808d0)
+                     (>= v 9223372036854775808d0))
+                 (error 'sql-runtime-error :code "22003"
+                        :message (format nil "~A out of range" (%pg-int-type-label base))))
+                ((or (>= (abs v) 4503599627370496d0)
+                     (= v (float (truncate v) 1.0d0)))
+                 (%pg-check-int-range base (truncate v)))
+                (t
+                 ;; Check bounds on the rounded value (PG uses round-half-to-even)
+                 ;; so out-of-range fractional floats report 22003; keep 22P02
+                 ;; for in-range fractional floats per test_pg_ddl.py.
+                 (%pg-check-int-range base (round v))
+                 (error 'sql-runtime-error :code "22P02"
+                        :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
+                                         base tname (colinfo-name c) v)))))
              ((stringp v)
-              (let ((pg-type (cond ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=) "smallint")
-                                   ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=) "integer")
-                                   (t "bigint"))))
-                (%pg-check-int-range base (pg-parse-integer v pg-type))))
+              (%pg-check-int-range base (pg-parse-integer v (%pg-int-type-label base))))
              (t (error 'sql-runtime-error :code "22P02"
                        :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
                                         base tname (colinfo-name c) v)))))
