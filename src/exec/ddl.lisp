@@ -939,57 +939,58 @@ Returns (VALUES dep-dom-specs dep-type-specs dep-table-refs)."
           (error 'sql-runtime-error :code "2BP01"
                  :message (format nil "cannot drop domain ~A because other objects depend on it"
                                   (caar targets))))
-        ;; Phase 3: apply drops atomically (restore catalogs & tables on error).
+        ;; Phase 3: apply drops atomically under a single catalog lock
+        ;; so no concurrent CREATE can interleave between snapshot, remhash,
+        ;; dependent-table mutations, dirty-marking, and rollback restore.
         (let ((dmht (db-main-domains db nil))
               (dtht (db-temp-domains db nil))
               (tmht (db-main-types db nil))
-              (ttht (db-temp-types db nil))
-              (type-snap (%type-catalog-snapshot db))
-              (tbl-snaps (mapcar (lambda (tref)
-                                   (let ((tbl (third tref)))
-                                     (list tbl
-                                           (asql-table-columns tbl)
-                                           (asql-table-col-names-cache tbl)
-                                           (asql-table-col-hash tbl)
-                                           (asql-table-unique-cache tbl)
-                                           (copy-list (asql-table-rows tbl)))))
-                                 dep-table-refs))
-              (committed nil)
-              (main-dirty nil))
-          (unwind-protect
-               (progn
-                 (with-type-catalog-lock
-                   (dolist (spec (append targets dep-doms))
-                     (if (cdr spec)
-                         (when dtht (remhash (car spec) dtht))
-                         (when dmht
-                           (remhash (car spec) dmht)
+              (ttht (db-temp-types db nil)))
+          (with-type-catalog-lock
+            (let ((type-snap (%type-catalog-snapshot-locked db))
+                  (tbl-snaps (mapcar (lambda (tref)
+                                       (let ((tbl (third tref)))
+                                         (list tbl
+                                               (asql-table-columns tbl)
+                                               (asql-table-col-names-cache tbl)
+                                               (asql-table-col-hash tbl)
+                                               (asql-table-unique-cache tbl)
+                                               (copy-list (asql-table-rows tbl)))))
+                                     dep-table-refs))
+                  (committed nil)
+                  (main-dirty nil))
+              (unwind-protect
+                   (progn
+                     (dolist (spec (append targets dep-doms))
+                       (if (cdr spec)
+                           (when dtht (remhash (car spec) dtht))
+                           (when dmht
+                             (remhash (car spec) dmht)
+                             (setq main-dirty t))))
+                     (dolist (spec dep-types)
+                       (if (cdr spec)
+                           (when ttht (remhash (car spec) ttht))
+                           (when tmht
+                             (remhash (car spec) tmht)
+                             (setq main-dirty t))))
+                     (dolist (tref dep-table-refs)
+                       (destructuring-bind (tkey owner-temp-p tbl drop-cols) tref
+                         (declare (ignore tkey))
+                         (%pg-strip-table-cols tbl drop-cols)
+                         (unless owner-temp-p
                            (setq main-dirty t))))
-                   (dolist (spec dep-types)
-                     (if (cdr spec)
-                         (when ttht (remhash (car spec) ttht))
-                         (when tmht
-                           (remhash (car spec) tmht)
-                           (setq main-dirty t)))))
-                 (dolist (tref dep-table-refs)
-                   (destructuring-bind (tkey owner-temp-p tbl drop-cols) tref
-                     (declare (ignore tkey))
-                     (%pg-strip-table-cols tbl drop-cols)
-                     (unless owner-temp-p
-                       (setq main-dirty t))))
-                 (when main-dirty
-                   (db-mark-schema-dirty db))
-                 (setq committed t))
-            (unless committed
-              (with-type-catalog-lock
-                (%type-catalog-restore-locked db type-snap))
-              (dolist (ts tbl-snaps)
-                (destructuring-bind (tbl cols cache chash ucache rows) ts
-                  (setf (asql-table-columns tbl) cols
-                        (asql-table-col-names-cache tbl) cache
-                        (asql-table-col-hash tbl) chash
-                        (asql-table-unique-cache tbl) ucache
-                        (asql-table-rows tbl) rows))))))))
+                     (when main-dirty
+                       (db-mark-schema-dirty db))
+                     (setq committed t))
+                (unless committed
+                  (%type-catalog-restore-locked db type-snap)
+                  (dolist (ts tbl-snaps)
+                    (destructuring-bind (tbl cols cache chash ucache rows) ts
+                      (setf (asql-table-columns tbl) cols
+                            (asql-table-col-names-cache tbl) cache
+                            (asql-table-col-hash tbl) chash
+                            (asql-table-unique-cache tbl) ucache
+                            (asql-table-rows tbl) rows))))))))))
     (make-exec-result :command-p t :tag "DROP DOMAIN")))
 
 (defun exec-drop-domain (db name &key if-exists cascade)
