@@ -339,38 +339,36 @@ class TestPgW56S271DdlCore(unittest.TestCase):
             """
             ;; Non-HOLD cursor requires active transaction (25P01)
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-declare-cursor
-                                            :name "no_tx_cur" :options nil :query '(:select 1))))
+                                            :name "no_tx_cur" :options nil :query (p1 "SELECT 1"))))
                         "25P01" "non-HOLD cursor outside tx rejected")
 
             ;; WITH HOLD cursor works outside tx and survives COMMIT
             (let* ((opts (list :scroll t :hold (copy-seq "yes")))
-                   (qry (list :select (copy-seq "t1")))
+                   (qry (p1 "SELECT 1"))
                    (st (asql.sql:make-stmt-declare-cursor :name "MyCur" :options opts :query qry)))
               (assert-true (stmt-schema-mutating-p st) "cursor schema mutating")
-              (assert-true (tx-replayable-p st) "cursor tx replayable")
+              (assert-true (not (tx-replayable-p st)) "cursor session-local not tx replayable")
               (assert-eq (exec-result-tag (ex-ast st)) "DECLARE CURSOR" "declare cursor tag")
-              (setf (char (fourth opts) 0) #\\Z
-                    (char (second qry) 0) #\\Z))
+              (setf (char (fourth opts) 0) #\\Z))
 
             (let ((def (pg-lookup-cursor db "mycur")))
               (assert-true def "cursor found case-insensitive")
               (assert-eq (pg-cursor-def-name def) "mycur" "cursor name lowercased")
               (assert-eq (pg-cursor-def-options def) '(:scroll t :hold "yes") "options intact")
-              (assert-eq (pg-cursor-def-query def) '(:select "t1") "query intact")
-              (setf (char (fourth (pg-cursor-def-options def)) 0) #\\X)
-              (setf (char (second (pg-cursor-def-query def)) 0) #\\X))
+              (assert-true (asql.sql:stmt-select-p (pg-cursor-def-query def)) "query intact")
+              (setf (char (fourth (pg-cursor-def-options def)) 0) #\\X))
             (assert-eq (pg-cursor-def-options (pg-lookup-cursor db "MYCUR"))
                        '(:scroll t :hold "yes") "options copy isolated")
-            (assert-eq (pg-cursor-def-query (pg-lookup-cursor db "MYCUR"))
-                       '(:select "t1") "query copy isolated")
+            (assert-true (asql.sql:stmt-select-p (pg-cursor-def-query (pg-lookup-cursor db "MYCUR")))
+                         "query copy intact")
 
             ;; Duplicate cursor -> 42P03
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-declare-cursor
-                                            :name "mycur" :options '(:hold t) :query '(:select 1))))
+                                            :name "mycur" :options '(:hold t) :query (p1 "SELECT 1"))))
                         "42P03" "duplicate cursor")
             ;; Validation errors
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-declare-cursor
-                                            :name "" :options '(:hold t) :query '(:select 1))))
+                                            :name "" :options '(:hold t) :query (p1 "SELECT 1"))))
                         "42601" "empty cursor name")
             (assert-err (lambda () (ex-ast (asql.sql:make-stmt-declare-cursor
                                             :name "c_empty" :options '(:hold t) :query nil)))
@@ -378,13 +376,13 @@ class TestPgW56S271DdlCore(unittest.TestCase):
 
             ;; Non-HOLD cursor is pruned on COMMIT so redeclaring succeeds
             (ex "BEGIN")
-            (ex-ast (asql.sql:make-stmt-declare-cursor :name "tx_only_c" :options nil :query '(:select 1)))
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "tx_only_c" :options nil :query (p1 "SELECT 1")))
             (assert-true (pg-lookup-cursor db "tx_only_c") "tx cursor exists in tx")
             (ex "COMMIT")
             (assert-eq (pg-lookup-cursor db "tx_only_c") nil "non-HOLD cursor pruned on COMMIT")
             (assert-true (pg-lookup-cursor db "mycur") "WITH HOLD cursor survives COMMIT")
             (ex "BEGIN")
-            (ex-ast (asql.sql:make-stmt-declare-cursor :name "tx_only_c" :options nil :query '(:select 2)))
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "tx_only_c" :options nil :query (p1 "SELECT 2")))
             (ex "COMMIT")
             """
         )
@@ -508,16 +506,16 @@ class TestPgW56S271DdlCore(unittest.TestCase):
             """
             (ex-ast (asql.sql:make-stmt-create-enum :name "base_e" :labels '("a")))
             (ex-ast (asql.sql:make-stmt-create-operator :name "~=" :options '((:function . "base_fn"))))
-            (ex-ast (asql.sql:make-stmt-declare-cursor :name "base_c" :options '(:hold t) :query '(:select 1)))
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "base_c" :options '(:hold t) :query (p1 "SELECT 1")))
 
             (ex "BEGIN")
             (ex-ast (asql.sql:make-stmt-create-enum :name "tx_e" :labels '("b")))
             (ex-ast (asql.sql:make-stmt-create-operator :name "~~=" :options '((:function . "tx_fn"))))
-            (ex-ast (asql.sql:make-stmt-declare-cursor :name "tx_c" :options '(:hold t) :query '(:select 2)))
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "tx_c" :options '(:hold t) :query (p1 "SELECT 2")))
             (ex "SAVEPOINT sp1")
             (ex-ast (asql.sql:make-stmt-create-enum :name "sp_e" :labels '("c")))
             (ex-ast (asql.sql:make-stmt-create-operator :name "~~~=" :options '((:function . "sp_fn"))))
-            (ex-ast (asql.sql:make-stmt-declare-cursor :name "sp_c" :options '(:hold t) :query '(:select 3)))
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "sp_c" :options '(:hold t) :query (p1 "SELECT 3")))
             (ex "ROLLBACK TO SAVEPOINT sp1")
             (assert-eq (pg-lookup-enum db "sp_e") nil "sp_e rolled back")
             (assert-eq (pg-lookup-operator db "~~~=") nil "sp op rolled back")
@@ -537,7 +535,7 @@ class TestPgW56S271DdlCore(unittest.TestCase):
             (ex "BEGIN")
             (ex-ast (asql.sql:make-stmt-create-enum :name "cm_e" :labels '("z")))
             (ex-ast (asql.sql:make-stmt-create-operator :name "<->" :options '((:function . "dist"))))
-            (ex-ast (asql.sql:make-stmt-declare-cursor :name "cm_c" :options '(:hold t) :query '(:select 9)))
+            (ex-ast (asql.sql:make-stmt-declare-cursor :name "cm_c" :options '(:hold t) :query (p1 "SELECT 9")))
             (ex "COMMIT")
             (assert-true (pg-lookup-enum db "cm_e") "committed enum persists")
             (assert-true (pg-lookup-operator db "<->") "committed op persists")

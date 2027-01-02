@@ -3434,7 +3434,7 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
       (asql.sql:stmt-create-enum-p stmt)
       (asql.sql:stmt-create-operator-p stmt)
       (asql.sql:stmt-alter-index-p stmt)
-      (asql.sql:stmt-declare-cursor-p stmt)
+      ;; Note: stmt-declare-cursor-p is session-local (NOT replayed on isolated tx COMMIT).
       (asql.sql:stmt-merge-p stmt)
       (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)
       (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
@@ -4243,7 +4243,9 @@ containing only resolved permanent target names when mixed."
                                (%deferred-constraints-tx-commit db)
                                (%pg-seq-tx-commit db)
                                (%pg-role-tx-commit db)
-                               (%pg-ddl-side-tx-commit db))
+                               (%pg-ddl-side-tx-commit db)
+                               (when (fboundp 'pg-cursor-on-tx-commit)
+                                 (funcall 'pg-cursor-on-tx-commit db)))
                           (when (and *pg-seq-commit-added*
                                      (not committed-p)
                                      (cdr *pg-seq-commit-added*))
@@ -4259,7 +4261,9 @@ containing only resolved permanent target names when mixed."
                              (%deferred-constraints-tx-rollback db)
                              (%pg-seq-tx-rollback db)
                              (%pg-role-tx-rollback db)
-                             (%pg-ddl-side-tx-rollback db))
+                             (%pg-ddl-side-tx-rollback db)
+                             (when (fboundp 'pg-cursor-on-tx-rollback)
+                               (funcall 'pg-cursor-on-tx-rollback db)))
                         (%invalidate-index-flags-cache)))
                      ((stmt-rollback-to-p stmt)
                       (unwind-protect
@@ -4268,7 +4272,9 @@ containing only resolved permanent target names when mixed."
                              (%deferred-constraints-tx-rollback-to db (stmt-rollback-to-name stmt))
                              (%pg-seq-tx-rollback-to db (stmt-rollback-to-name stmt))
                              (%pg-role-tx-rollback-to db (stmt-rollback-to-name stmt))
-                             (%pg-ddl-side-tx-rollback-to db (stmt-rollback-to-name stmt)))
+                             (%pg-ddl-side-tx-rollback-to db (stmt-rollback-to-name stmt))
+                             (when (fboundp 'pg-cursor-on-savepoint-rollback)
+                               (funcall 'pg-cursor-on-savepoint-rollback db (stmt-rollback-to-name stmt))))
                         (%invalidate-index-flags-cache)))
                      ((stmt-savepoint-p stmt)
                       (prog1 (exec-savepoint db (stmt-savepoint-name stmt))
@@ -4276,14 +4282,18 @@ containing only resolved permanent target names when mixed."
                         (%deferred-constraints-tx-savepoint db (stmt-savepoint-name stmt))
                         (%pg-seq-tx-savepoint db (stmt-savepoint-name stmt))
                         (%pg-role-tx-savepoint db (stmt-savepoint-name stmt))
-                        (%pg-ddl-side-tx-savepoint db (stmt-savepoint-name stmt))))
+                        (%pg-ddl-side-tx-savepoint db (stmt-savepoint-name stmt))
+                        (when (fboundp 'pg-cursor-on-savepoint)
+                          (funcall 'pg-cursor-on-savepoint db (stmt-savepoint-name stmt)))))
                      ((stmt-release-p stmt)
                       (prog1 (exec-release db (stmt-release-name stmt))
                         (%type-tx-release db (stmt-release-name stmt))
                         (%deferred-constraints-tx-release db (stmt-release-name stmt))
                         (%pg-seq-tx-release db (stmt-release-name stmt))
                         (%pg-role-tx-release db (stmt-release-name stmt))
-                        (%pg-ddl-side-tx-release db (stmt-release-name stmt))))
+                        (%pg-ddl-side-tx-release db (stmt-release-name stmt))
+                        (when (fboundp 'pg-cursor-on-release-savepoint)
+                          (funcall 'pg-cursor-on-release-savepoint db (stmt-release-name stmt)))))
                      ((asql.sql::stmt-set-p stmt) (exec-set db stmt))
                      ((asql.sql::stmt-set-constraints-p stmt) (exec-set-constraints db stmt))
                      ((asql.sql::stmt-create-role-p stmt) (exec-create-role db stmt))
@@ -4299,7 +4309,13 @@ containing only resolved permanent target names when mixed."
                      ((asql.sql:stmt-create-operator-p stmt) (exec-create-operator db stmt))
                      ((asql.sql:stmt-alter-index-p stmt)
                       (unwind-protect (exec-alter-index db stmt) (%invalidate-index-flags-cache)))
-                     ((asql.sql:stmt-declare-cursor-p stmt) (exec-declare-cursor db stmt))
+                     ((asql.sql:stmt-declare-cursor-p stmt) (exec-declare-cursor db stmt params))
+                     ((and (consp stmt) (eq (car stmt) :fetch))
+                      (funcall 'exec-fetch db stmt params))
+                     ((and (consp stmt) (eq (car stmt) :move))
+                      (funcall 'exec-move db stmt params))
+                     ((and (consp stmt) (eq (car stmt) :close))
+                      (funcall 'exec-close db stmt))
                      ((asql.sql:stmt-merge-p stmt) (exec-merge db stmt))
                      ((%create-policy-stmt-p stmt) (exec-create-policy db stmt))
                      ((%drop-policy-stmt-p stmt) (exec-drop-policy db stmt))
@@ -9307,11 +9323,11 @@ args and refuses unimplemented actions loudly with SQL-UNSUPPORTED-ERROR (0A000)
                   :message (format nil "ALTER INDEX action ~S is not supported" action))))))
     (make-exec-result :command-p t :tag "ALTER INDEX")))
 
-(defun exec-declare-cursor (db stmt)
+(defun exec-declare-cursor (db stmt &optional params)
   "Execute PostgreSQL DECLARE name [options] CURSOR [WITH|WITHOUT HOLD] FOR query.
 Validates non-empty name & query (42601), requires an active transaction for
-non-HOLD cursors (25P01), and rejects duplicate cursor name (42P03).
-Stores copy-on-write in *DB-PG-CURSORS*."
+non-HOLD cursors (25P01), and delegates atomic snapshot + registration to
+PG-CURSOR-ON-DECLARE (from src/exec/pg-cursors.lisp)."
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "DECLARE CURSOR is only supported in PostgreSQL dialect"))
@@ -9327,19 +9343,21 @@ Stores copy-on-write in *DB-PG-CURSORS*."
     (unless (or (%pg-w56-cursor-hold-p options) (asql-db-tx-active db))
       (error 'sql-runtime-error :code "25P01"
              :message "DECLARE CURSOR can only be used in transaction blocks"))
-    (let ((key (string-downcase (pg-trim-ws raw-name))))
-      (with-type-catalog-lock
-        (let ((cur (gethash db *db-pg-cursors*)))
-          (when (and cur (nth-value 1 (gethash key cur)))
-            (error 'sql-runtime-error :code "42P03"
-                   :message (format nil "cursor \"~A\" already exists" key)))
-          (let ((ht (or (%copy-cursors-ht cur)
-                        (make-hash-table :test 'equal)))
-                (def (make-pg-cursor-def :name (copy-seq key)
-                                         :options (%pg-w55-deep-copy-value options)
-                                         :query (%pg-w55-deep-copy-value query))))
-            (setf (gethash key ht) def
-                  (gethash db *db-pg-cursors*) ht)))))
+    (if (fboundp 'pg-cursor-on-declare)
+        (funcall 'pg-cursor-on-declare db raw-name options query params)
+        (let ((key (string-downcase (pg-trim-ws raw-name))))
+          (with-type-catalog-lock
+            (let ((cur (gethash db *db-pg-cursors*)))
+              (when (and cur (nth-value 1 (gethash key cur)))
+                (error 'sql-runtime-error :code "42P03"
+                       :message (format nil "cursor \"~A\" already exists" key)))
+              (let ((ht (or (%copy-cursors-ht cur)
+                            (make-hash-table :test 'equal)))
+                    (def (make-pg-cursor-def :name (copy-seq key)
+                                             :options (%pg-w55-deep-copy-value options)
+                                             :query (%pg-w55-deep-copy-value query))))
+                (setf (gethash key ht) def
+                      (gethash db *db-pg-cursors*) ht))))))
     (make-exec-result :command-p t :tag "DECLARE CURSOR")))
 
 (defun pg-lookup-cursor (db name)
