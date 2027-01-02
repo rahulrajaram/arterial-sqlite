@@ -1124,6 +1124,39 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
                                  (remhash name ai-ht)))
                              (snapshot-triggers trig-ht name)
                              (drop-triggers-for-table trig-ht name)
+                             (let ((tkey (concatenate 'string "pg_temp." name)))
+                               (multiple-value-bind (sv sf)
+                                   (with-type-catalog-lock
+                                     (let ((ht (gethash db *db-col-storage*)))
+                                       (if ht
+                                           (multiple-value-bind (v f) (gethash tkey ht)
+                                             (when f (remhash tkey ht))
+                                             (values v f))
+                                           (values nil nil))))
+                                 (when sf
+                                   (push (lambda ()
+                                           (with-type-catalog-lock
+                                             (let ((ht (or (gethash db *db-col-storage*)
+                                                           (setf (gethash db *db-col-storage*)
+                                                                 (make-hash-table :test 'equal)))))
+                                               (setf (gethash tkey ht) sv))))
+                                         undo-ops)))
+                               (multiple-value-bind (nv nf)
+                                   (with-type-catalog-lock
+                                     (let ((ht (gethash db *db-unique-nnd*)))
+                                       (if ht
+                                           (multiple-value-bind (v f) (gethash tkey ht)
+                                             (when f (remhash tkey ht))
+                                             (values v f))
+                                           (values nil nil))))
+                                 (when nf
+                                   (push (lambda ()
+                                           (with-type-catalog-lock
+                                             (let ((ht (or (gethash db *db-unique-nnd*)
+                                                           (setf (gethash db *db-unique-nnd*)
+                                                                 (make-hash-table :test 'equal)))))
+                                               (setf (gethash tkey ht) nv))))
+                                         undo-ops))))
                              (push name pending-fts5-drops))
                            (let* ((name (second tgt))
                                   (key (third tgt))
@@ -1151,6 +1184,38 @@ Returns (VALUES finalized-targets added-perm-p coverage-ht)."
                                  (remhash key ai-ht)))
                              (snapshot-triggers trig-ht key)
                              (drop-triggers-for-table trig-ht key)
+                             (multiple-value-bind (sv sf)
+                                 (with-type-catalog-lock
+                                   (let ((ht (gethash db *db-col-storage*)))
+                                     (if ht
+                                         (multiple-value-bind (v f) (gethash key ht)
+                                           (when f (remhash key ht))
+                                           (values v f))
+                                         (values nil nil))))
+                               (when sf
+                                 (push (lambda ()
+                                         (with-type-catalog-lock
+                                           (let ((ht (or (gethash db *db-col-storage*)
+                                                         (setf (gethash db *db-col-storage*)
+                                                               (make-hash-table :test 'equal)))))
+                                             (setf (gethash key ht) sv))))
+                                       undo-ops)))
+                             (multiple-value-bind (nv nf)
+                                 (with-type-catalog-lock
+                                   (let ((ht (gethash db *db-unique-nnd*)))
+                                     (if ht
+                                         (multiple-value-bind (v f) (gethash key ht)
+                                           (when f (remhash key ht))
+                                           (values v f))
+                                         (values nil nil))))
+                               (when nf
+                                 (push (lambda ()
+                                         (with-type-catalog-lock
+                                           (let ((ht (or (gethash db *db-unique-nnd*)
+                                                         (setf (gethash db *db-unique-nnd*)
+                                                               (make-hash-table :test 'equal)))))
+                                             (setf (gethash key ht) nv))))
+                                       undo-ops)))
                              (push key pending-fts5-drops))))
                      (when cascade
                        (when dropped-perm-keys
@@ -3848,7 +3913,9 @@ containing only resolved permanent target names when mixed."
                              (lambda ()
                                (%exec-with-unique-nnd-check
                                 db (stmt-insert-table stmt)
-                                (lambda () (exec-insert db stmt pv))))))))))
+                                (lambda (&optional (eff-stmt stmt))
+                                  (exec-insert db eff-stmt pv))
+                                stmt pv))))))))
                      ((stmt-update-p stmt)
                       (%exec-dml-with-counters
                        db stmt
@@ -4055,9 +4122,30 @@ containing only resolved permanent target names when mixed."
                      ((asql.sql::stmt-detach-p stmt)
                       (unwind-protect (exec-detach db stmt) (%invalidate-index-flags-cache)))
                      ((stmt-alter-rename-table-p stmt)
-                      (unwind-protect (exec-alter-rename-table db stmt) (%invalidate-index-flags-cache)))
+                      (unwind-protect
+                           (let* ((old-name (stmt-alter-rename-table-table stmt))
+                                  (new-name (stmt-alter-rename-table-new-name stmt))
+                                  (old-tbl (find-table-for-query db old-name))
+                                  (old-temp-p (and old-tbl (table-temp-p db old-tbl)))
+                                  (old-tkey (and old-tbl (%table-constraint-key db old-tbl)))
+                                  (res (exec-alter-rename-table db stmt)))
+                             (when old-tkey
+                               (let ((new-tkey (if old-temp-p
+                                                   (concatenate 'string "pg_temp." new-name)
+                                                   (db-catalog-key db new-name))))
+                                 (%ddl-side-rename-table db old-tkey new-tkey)))
+                             res)
+                        (%invalidate-index-flags-cache)))
                      ((stmt-alter-rename-column-p stmt)
-                      (unwind-protect (exec-alter-rename-column db stmt) (%invalidate-index-flags-cache)))
+                      (unwind-protect
+                           (let ((res (exec-alter-rename-column db stmt)))
+                             (%col-storage-rename-column
+                              db
+                              (stmt-alter-rename-column-table stmt)
+                              (stmt-alter-rename-column-old-name stmt)
+                              (stmt-alter-rename-column-new-name stmt))
+                             res)
+                        (%invalidate-index-flags-cache)))
                      ((stmt-drop-table-p stmt) (exec-drop-table db stmt))
                      ((asql.sql::stmt-truncate-p stmt) (exec-truncate db stmt))
                      ((stmt-create-index-p stmt) (exec-create-index db stmt))
@@ -5516,9 +5604,140 @@ all current rows, treating NULL values as equal (SQLSTATE 23505 on duplicate)."
                                             (asql-table-name tbl))))
                   (setf (gethash key seen) t))))))))))
 
-(defun %exec-with-unique-nnd-check (db tname thunk)
+(defun %nnd-val->lit-expr (v)
+  (cond
+    ((sql-null-p v) (asql.sql::make-lit-expr :value :null))
+    ((or (eq v t) (eq v nil)) (asql.sql::make-lit-expr :value v :bool-p t))
+    (t (asql.sql::make-lit-expr :value v))))
+
+(defun %nnd-row-key (row idxs colls)
+  (mapcar (lambda (i coll)
+            (let ((v (aref row i)))
+              (if (sql-null-p v)
+                  :sql-null
+                  (sql-collate-key v coll))))
+          idxs colls))
+
+(defun %nnd-matching-do-nothing-entries (db tbl stmt nnd-entries)
+  "Partition NND-ENTRIES on TBL into (VALUES covered-entries uncovered-entries)
+for an INSERT ... ON CONFLICT DO NOTHING statement STMT."
+  (let* ((target (asql.sql::stmt-insert-upsert-target stmt))
+         (alias (or (asql.sql::stmt-insert-alias stmt) (asql.sql::stmt-insert-table stmt)))
+         (cnames (table-col-names tbl)))
+    (if (or (null target) (eq target :any))
+        (values nnd-entries nil)
+        (let* ((resolved (resolve-upsert-target tbl target db :nothing alias))
+               (cs-list (cond
+                          ((and (consp resolved) (eq (first resolved) :arbiter))
+                           (mapcar (lambda (cs) (sort (copy-list cs) #'<))
+                                   (getf (cdr resolved) :constraints)))
+                          ((and (consp resolved) (every #'integerp resolved))
+                           (list (sort (copy-list resolved) #'<)))
+                          (t nil)))
+               (covered nil)
+               (uncovered nil))
+          (dolist (uc nnd-entries (values (nreverse covered) (nreverse uncovered)))
+            (let* ((idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) uc))
+                   (sorted (when (every #'integerp idxs) (sort (copy-list idxs) #'<))))
+              (if (and sorted (member sorted cs-list :test #'equal))
+                  (push uc covered)
+                  (push uc uncovered))))))))
+
+(defun %exec-insert-nnd-do-nothing (db tbl stmt params nnd-entries thunk)
+  "Handle INSERT ... ON CONFLICT DO NOTHING when active UNIQUE NULLS NOT DISTINCT
+constraints exist on TBL. Filters rows colliding on covered NND constraints
+(treating NULL as equal) before invoking THUNK, then validates any uncovered
+NND constraints atomically."
+  (multiple-value-bind (covered uncovered)
+      (%nnd-matching-do-nothing-entries db tbl stmt nnd-entries)
+    (when (null covered)
+      (return-from %exec-insert-nnd-do-nothing
+        (let ((snap (if (asql-db-shared db)
+                        (take-session-snapshot db)
+                        (take-snapshot db)))
+              (txlog-len (length (asql-db-txlog db))))
+          (%ensure-table-rows-owned tbl db)
+          (handler-case
+              (let ((res (funcall thunk stmt)))
+                (let ((live-tbl (find-table-for-query db (asql.sql::stmt-insert-table stmt))))
+                  (when live-tbl
+                    (%validate-table-unique-nnd live-tbl uncovered)))
+                res)
+            (error (e)
+              (restore-snapshot db snap)
+              (tx-log-truncate db txlog-len)
+              (error e))))))
+    (let* ((cols (asql-table-columns tbl))
+           (cnames (table-col-names tbl))
+           (stmt-idxs (resolve-insert-columns tbl (asql.sql::stmt-insert-columns stmt)))
+           (cand-rows (insert-candidate-rows db stmt tbl stmt-idxs params))
+           (check-specs nil)
+           (kept nil))
+      (dolist (uc covered)
+        (let ((idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) uc)))
+          (when (every #'integerp idxs)
+            (let ((colls (mapcar (lambda (i) (colinfo-collation (aref cols i))) idxs))
+                  (ht (make-hash-table :test 'equal)))
+              (dolist (r (asql-table-rows tbl))
+                (setf (gethash (%nnd-row-key r idxs colls) ht) t))
+              (push (list idxs colls ht) check-specs)))))
+      (dolist (r cand-rows)
+        (let ((dup nil))
+          (dolist (sp check-specs)
+            (when (nth-value 1 (gethash (%nnd-row-key r (first sp) (second sp)) (third sp)))
+              (setq dup t)
+              (return)))
+          (unless dup
+            (dolist (sp check-specs)
+              (setf (gethash (%nnd-row-key r (first sp) (second sp)) (third sp)) t))
+            (push r kept))))
+      (setq kept (nreverse kept))
+      (when (null kept)
+        (let ((ret (asql.sql::stmt-insert-returning stmt)))
+          (return-from %exec-insert-nnd-do-nothing
+            (if ret
+                (let* ((alias (or (asql.sql::stmt-insert-alias stmt)
+                                  (asql.sql::stmt-insert-table stmt)))
+                       (plan (returning-plan ret alias (table-col-name-vec tbl))))
+                  (make-exec-result :columns (mapcar #'cdr plan)
+                                    :rows nil
+                                    :command-p t
+                                    :tag "INSERT 0 0"))
+                (make-exec-result :command-p t :tag "INSERT 0 0")))))
+      (let* ((non-gen-idxs (loop for i below (length cols)
+                                 unless (colinfo-generated-expr (aref cols i))
+                                   collect i))
+             (non-gen-names (mapcar (lambda (i) (colinfo-name (aref cols i))) non-gen-idxs))
+             (lit-rows (mapcar (lambda (r)
+                                 (mapcar (lambda (i) (%nnd-val->lit-expr (aref r i)))
+                                         non-gen-idxs))
+                               kept))
+             (rewritten (asql.sql::copy-stmt-insert stmt))
+             (snap (if (asql-db-shared db)
+                       (take-session-snapshot db)
+                       (take-snapshot db)))
+             (txlog-len (length (asql-db-txlog db))))
+        (setf (asql.sql::stmt-insert-columns rewritten) non-gen-names
+              (asql.sql::stmt-insert-rows rewritten) lit-rows
+              (asql.sql::stmt-insert-query rewritten) nil
+              (asql.sql::stmt-insert-default-values rewritten) nil)
+        (%ensure-table-rows-owned tbl db)
+        (handler-case
+            (let ((res (funcall thunk rewritten)))
+              (when uncovered
+                (let ((live-tbl (find-table-for-query db (asql.sql::stmt-insert-table stmt))))
+                  (when live-tbl
+                    (%validate-table-unique-nnd live-tbl uncovered))))
+              res)
+          (error (e)
+            (restore-snapshot db snap)
+            (tx-log-truncate db txlog-len)
+            (error e)))))))
+
+(defun %exec-with-unique-nnd-check (db tname thunk &optional stmt params)
   "Run DML THUNK with atomic rollback if any active UNIQUE NULLS NOT DISTINCT
-constraint on TNAME is violated post-statement."
+constraint on TNAME is violated post-statement. For INSERT ... ON CONFLICT DO NOTHING,
+suppresses rows colliding on covered NND constraints instead of raising 23505."
   (let ((nnd-ht (with-type-catalog-lock (gethash db *db-unique-nnd*))))
     (unless (and nnd-ht (> (hash-table-count nnd-ht) 0))
       (return-from %exec-with-unique-nnd-check (funcall thunk)))
@@ -5526,6 +5745,11 @@ constraint on TNAME is violated post-statement."
            (entries (and tbl (%unique-nnd-entries db tbl))))
       (unless entries
         (return-from %exec-with-unique-nnd-check (funcall thunk)))
+      (when (and stmt (stmt-insert-p stmt)
+                 (eq (asql.sql::stmt-insert-upsert-action stmt) :nothing)
+                 (null (asql.sql::stmt-insert-extra-conflicts stmt)))
+        (return-from %exec-with-unique-nnd-check
+          (%exec-insert-nnd-do-nothing db tbl stmt params entries thunk)))
       (let ((snap (if (asql-db-shared db)
                       (take-session-snapshot db)
                       (take-snapshot db)))
@@ -5566,6 +5790,46 @@ constraint on TNAME is violated post-statement."
                (entries (and ht (gethash (%table-constraint-key db tbl) ht))))
           (cdr (assoc cname entries :test #'string=)))))))
 
+(defun %col-storage-drop-column (db tbl cname)
+  "Remove CNAME's stored TOAST storage metadata from TBL on DB."
+  (when (and db tbl cname)
+    (with-type-catalog-lock
+      (let* ((ht (gethash db *db-col-storage*))
+             (tkey (and ht (%table-constraint-key db tbl)))
+             (entries (and ht (gethash tkey ht))))
+        (when entries
+          (let ((kept (remove cname entries :key #'car :test #'string=)))
+            (if kept
+                (setf (gethash tkey ht) kept)
+                (remhash tkey ht))))))))
+
+(defun %col-storage-rename-column (db tname old-col new-col)
+  "Rename OLD-COL -> NEW-COL in TBL's stored TOAST storage metadata on DB."
+  (let ((tbl (and db tname (find-table-for-query db tname))))
+    (when (and tbl old-col new-col (not (string= old-col new-col)))
+      (with-type-catalog-lock
+        (let* ((ht (gethash db *db-col-storage*))
+               (tkey (and ht (%table-constraint-key db tbl)))
+               (entries (and ht (gethash tkey ht))))
+          (when entries
+            (let ((found (assoc old-col entries :test #'string=)))
+              (when found
+                (setf (gethash tkey ht)
+                      (cons (cons new-col (cdr found))
+                            (remove old-col entries :key #'car :test #'string=)))))))))))
+
+(defun %ddl-side-rename-table (db old-tkey new-tkey)
+  "Move side-table entries (*DB-COL-STORAGE*, *DB-UNIQUE-NND*) from OLD-TKEY to NEW-TKEY."
+  (when (and db old-tkey new-tkey (not (string= old-tkey new-tkey)))
+    (with-type-catalog-lock
+      (dolist (side (list *db-col-storage* *db-unique-nnd*))
+        (let ((ht (gethash db side)))
+          (when ht
+            (multiple-value-bind (val found) (gethash old-tkey ht)
+              (when found
+                (remhash old-tkey ht)
+                (setf (gethash new-tkey ht) val)))))))))
+
 (defun exec-alter-column-set-storage (db tname cname mode)
   "ALTER TABLE tname ALTER [COLUMN] cname SET STORAGE mode.
 Requires table (42P01), column (42703), and mode in PLAIN/EXTERNAL/EXTENDED/MAIN
@@ -5603,7 +5867,8 @@ case-insensitive (22023 invalid mode, 42601 malformed spec)."
   (login-p nil)
   (replication-p nil)
   (bypassrls-p nil)
-  (connlimit -1))
+  (connlimit -1)
+  (memberships nil))  ; immutable alist: ((member-name . admin-option-p) ...)
 
 (defstruct pg-role-session-state
   (authenticated-user "postgres" :type string)
@@ -5770,11 +6035,98 @@ Caller must hold *DB-TYPE-CATALOG-LOCK*."
     (t (error 'sql-runtime-error :code "42601"
               :message (format nil "invalid role option key: ~S" raw)))))
 
+(defun %role-set-membership-locked (ht target-name member-name admin-p)
+  "Grant MEMBER-NAME membership in TARGET-NAME (upgrading ADMIN-P with OR).
+Replaces TARGET-NAME's entry with a fresh copy and fresh alist spine so
+%COPY-ROLE-CATALOG-HT snapshots stay immutable. Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (let ((target (gethash target-name ht)))
+    (when target
+      (let* ((old-m (pg-role-entry-memberships target))
+             (existing (assoc member-name old-m :test #'string=))
+             (eff-admin (or (and existing (cdr existing)) (not (null admin-p))))
+             (new-m (cons (cons member-name eff-admin)
+                          (remove member-name old-m :key #'car :test #'string=)))
+             (new-entry (copy-pg-role-entry target)))
+        (setf (pg-role-entry-memberships new-entry) new-m
+              (gethash target-name ht) new-entry)))))
+
+(defun %role-is-member-p-locked (ht member target)
+  "True when MEMBER equals TARGET or is directly/transitively a member of TARGET.
+Cycle-safe. Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (when (and (stringp member) (stringp target))
+    (when (string= member target)
+      (return-from %role-is-member-p-locked t))
+    (let ((visited (make-hash-table :test 'equal))
+          (queue (list target)))
+      (setf (gethash target visited) t)
+      (loop while queue do
+        (let* ((cur (pop queue))
+               (entry (gethash cur ht)))
+          (when entry
+            (dolist (m (pg-role-entry-memberships entry))
+              (let ((mn (car m)))
+                (when (string= mn member)
+                  (return-from %role-is-member-p-locked t))
+                (unless (gethash mn visited)
+                  (setf (gethash mn visited) t)
+                  (push mn queue)))))))))
+  nil)
+
+(defun %role-has-admin-p-locked (ht role target)
+  "True when ROLE is superuser or holds ADMIN OPTION directly/transitively on TARGET.
+Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (let ((caller (gethash role ht)))
+    (when (and caller (pg-role-entry-superuser-p caller))
+      (return-from %role-has-admin-p-locked t))
+    (let ((target-entry (gethash target ht)))
+      (when target-entry
+        (dolist (m (pg-role-entry-memberships target-entry))
+          (when (and (cdr m) (%role-is-member-p-locked ht role (car m)))
+            (return-from %role-has-admin-p-locked t))))))
+  nil)
+
+(defun %role-prune-memberships-locked (ht dropped-names)
+  "Remove every name in DROPPED-NAMES from remaining roles' memberships immutably.
+Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (when dropped-names
+    (let ((updates nil))
+      (maphash (lambda (k entry)
+                 (let ((old-m (pg-role-entry-memberships entry)))
+                   (when (some (lambda (m) (member (car m) dropped-names :test #'string=))
+                               old-m)
+                     (let ((ne (copy-pg-role-entry entry)))
+                       (setf (pg-role-entry-memberships ne)
+                             (remove-if (lambda (m)
+                                          (member (car m) dropped-names :test #'string=))
+                                        old-m))
+                       (push (cons k ne) updates)))))
+               ht)
+      (dolist (u updates)
+        (setf (gethash (car u) ht) (cdr u))))))
+
+(defun pg-role-members (db name)
+  "Return a copy of the membership alist ((member . admin-p) ...) for role NAME on DB."
+  (when (and db (stringp name))
+    (with-type-catalog-lock
+      (let* ((ht (%pg-roles-ensure-ht-locked db))
+             (entry (gethash name ht)))
+        (when entry (copy-alist (pg-role-entry-memberships entry)))))))
+
+(defun pg-role-admin-p (db role target)
+  "True when ROLE is superuser or holds ADMIN OPTION on TARGET on DB."
+  (when (and db (stringp role) (stringp target))
+    (with-type-catalog-lock
+      (%role-has-admin-p-locked (%pg-roles-ensure-ht-locked db) role target))))
+
 (defun %parse-pg-role-options (name options)
-  "Parse CREATE ROLE OPTIONS (alist, plist, or keyword flag list) into a fresh
-PG-ROLE-ENTRY. Rejects malformed, conflicting/redundant, or unknown options (42601)
+  "Parse CREATE ROLE OPTIONS (alist, plist, or keyword flag list) into
+(VALUES entry in-role-names member-names admin-names).
+Rejects malformed, conflicting/redundant, or unknown options (42601)
 and invalid option values (22023)."
   (let ((entry (make-pg-role-entry :name name))
+        (in-role-names nil)
+        (member-names nil)
+        (admin-names nil)
         (seen nil))
     (labels ((mark-seen (slot)
              (when (member slot seen :test #'eq)
@@ -5853,7 +6205,15 @@ and invalid option values (22023)."
                               (and (%drop-schema-proper-list-p val)
                                    (every #'stringp val)))
                     (error 'sql-runtime-error :code "22023"
-                           :message (format nil "invalid ~A option value" k))))
+                           :message (format nil "invalid ~A option value" k)))
+                  (let ((lst (if (stringp val) (list val) (copy-list val))))
+                    (cond
+                      ((string= k "in-role")
+                       (setq in-role-names (append in-role-names lst)))
+                      ((string= k "admin")
+                       (setq admin-names (append admin-names lst)))
+                      (t
+                       (setq member-names (append member-names lst))))))
                  (t
                   (error 'sql-runtime-error :code "42601"
                          :message (format nil "unrecognized role option: ~S" raw-key)))))))
@@ -5896,11 +6256,14 @@ and invalid option values (22023)."
                    (t
                     (error 'sql-runtime-error :code "42601"
                            :message (format nil "unrecognized role option: ~S" raw-k)))))))))))
-    entry))
+    (values entry in-role-names member-names admin-names)))
 
 (defun exec-create-role (db stmt)
   "Execute PostgreSQL CREATE ROLE / CREATE USER.
-Rejects duplicate role (42710), non-privileged caller (42501), malformed options (42601/22023)."
+Rejects duplicate role (42710), missing membership target (42704),
+attribute escalation / unprivileged caller (42501), malformed options (42601/22023).
+Matches PG 17.12: non-superuser CREATEROLE receives automatic ADMIN OPTION on
+the newly created role."
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "CREATE ROLE is only supported in PostgreSQL dialect"))
@@ -5909,26 +6272,58 @@ Rejects duplicate role (42710), non-privileged caller (42501), malformed options
     (unless (and (stringp name) (> (length name) 0))
       (error 'sql-runtime-error :code "42601"
              :message "CREATE ROLE requires a non-empty role name"))
-    (let ((entry (%parse-pg-role-options name options)))
+    (multiple-value-bind (entry in-role-names member-names admin-names)
+        (%parse-pg-role-options name options)
       (with-type-catalog-lock
         (let* ((ht (%pg-roles-ensure-ht-locked db))
                (sess (%pg-role-session-ensure-locked db))
-               (caller (gethash (pg-role-session-state-current-role sess) ht))
+               (cur-role (pg-role-session-state-current-role sess))
+               (caller (gethash cur-role ht))
                (caller-super-p (and caller (pg-role-entry-superuser-p caller)))
-               (caller-createrole-p (and caller (pg-role-entry-createrole-p caller))))
+               (caller-createrole-p (and caller (pg-role-entry-createrole-p caller)))
+               (caller-createdb-p (and caller (pg-role-entry-createdb-p caller)))
+               (caller-replication-p (and caller (pg-role-entry-replication-p caller)))
+               (caller-bypassrls-p (and caller (pg-role-entry-bypassrls-p caller))))
           (unless (or caller-super-p caller-createrole-p)
             (error 'sql-runtime-error :code "42501"
                    :message "permission denied to create role"))
           (when (and (not caller-super-p)
-                     (or (pg-role-entry-superuser-p entry)
-                         (pg-role-entry-bypassrls-p entry)
-                         (pg-role-entry-replication-p entry)))
+                     (pg-role-entry-superuser-p entry))
             (error 'sql-runtime-error :code "42501"
-                   :message "must be superuser to create superusers or assign privileged attributes"))
+                   :message "permission denied to create role"))
+          (when (and (not caller-super-p)
+                     (pg-role-entry-createdb-p entry)
+                     (not caller-createdb-p))
+            (error 'sql-runtime-error :code "42501"
+                   :message "permission denied to create role"))
+          (when (and (not caller-super-p)
+                     (pg-role-entry-replication-p entry)
+                     (not caller-replication-p))
+            (error 'sql-runtime-error :code "42501"
+                   :message "permission denied to create role"))
+          (when (and (not caller-super-p)
+                     (pg-role-entry-bypassrls-p entry)
+                     (not caller-bypassrls-p))
+            (error 'sql-runtime-error :code "42501"
+                   :message "permission denied to create role"))
           (when (nth-value 1 (gethash name ht))
             (error 'sql-runtime-error :code "42710"
                    :message (format nil "role \"~A\" already exists" name)))
-          (setf (gethash name ht) entry)))
+          ;; Validate all referenced membership roles exist atomically before mutating.
+          (dolist (ref (append in-role-names member-names admin-names))
+            (unless (gethash ref ht)
+              (error 'sql-runtime-error :code "42704"
+                     :message (format nil "role \"~A\" does not exist" ref))))
+          (setf (gethash name ht) entry)
+          ;; Non-superuser creator automatically holds ADMIN OPTION on new role (PG 17).
+          (unless caller-super-p
+            (%role-set-membership-locked ht name cur-role t))
+          (dolist (g in-role-names)
+            (%role-set-membership-locked ht g name nil))
+          (dolist (m member-names)
+            (%role-set-membership-locked ht name m nil))
+          (dolist (m admin-names)
+            (%role-set-membership-locked ht name m t))))
       (make-exec-result :command-p t :tag "CREATE ROLE"))))
 
 (defun exec-drop-role (db stmt)
@@ -5978,11 +6373,16 @@ unprivileged callers with 42501."
               ((and (pg-role-entry-superuser-p entry) (not caller-super-p))
                (error 'sql-runtime-error :code "42501"
                       :message "must be superuser to drop superusers"))
+              ((and (not caller-super-p)
+                    (not (%role-has-admin-p-locked ht cur-role rname)))
+               (error 'sql-runtime-error :code "42501"
+                      :message (format nil "permission denied to drop role \"~A\"" rname)))
               (t
                (pushnew rname to-drop :test #'string=)))))
-        ;; Phase 2: delete validated roles.
+        ;; Phase 2: delete validated roles and prune stale memberships.
         (dolist (rname to-drop)
-          (remhash rname ht))))
+          (remhash rname ht))
+        (%role-prune-memberships-locked ht to-drop)))
     (make-exec-result :command-p t :tag "DROP ROLE")))
 
 (defun exec-set-role (db stmt)
@@ -6005,7 +6405,9 @@ invalid syntax/kind 42601."
              (sess-user (pg-role-session-state-session-user sess))
              (auth-user (pg-role-session-state-authenticated-user sess))
              (sess-entry (gethash sess-user ht))
-             (sess-super-p (and sess-entry (pg-role-entry-superuser-p sess-entry))))
+             (sess-super-p (and sess-entry (pg-role-entry-superuser-p sess-entry)))
+             (auth-entry (gethash auth-user ht))
+             (auth-super-p (and auth-entry (pg-role-entry-superuser-p auth-entry))))
         (ecase kind
           (:role
            (cond
@@ -6024,7 +6426,8 @@ invalid syntax/kind 42601."
              ((null (gethash name ht))
               (error 'sql-runtime-error :code "22023"
                      :message (format nil "role \"~A\" does not exist" name)))
-             ((not (or sess-super-p (string= name sess-user)))
+             ((not (or sess-super-p
+                       (%role-is-member-p-locked ht sess-user name)))
               (error 'sql-runtime-error :code "42501"
                      :message (format nil "permission denied to set role \"~A\"" name)))
              (t
@@ -6048,7 +6451,7 @@ invalid syntax/kind 42601."
              ((null (gethash name ht))
               (error 'sql-runtime-error :code "22023"
                      :message (format nil "role \"~A\" does not exist" name)))
-             ((not (or sess-super-p (string= name auth-user)))
+             ((not (or auth-super-p (string= name auth-user)))
               (error 'sql-runtime-error :code "42501"
                      :message "permission denied to set session authorization"))
              (t
@@ -7560,6 +7963,7 @@ referenced by a constraint, generated column, index, trigger, or view."
           (push nr newrows)))
       (setf (asql-table-rows tbl) (nreverse newrows))
       (clear-table-row-caches tbl))
+    (%col-storage-drop-column db tbl cname)
     (setf (asql-table-col-hash tbl) nil
           (asql-table-col-names-cache tbl) nil)
     (db-mark-table-dirty db tname)
@@ -8173,15 +8577,20 @@ Returns (VALUES updated-infos clean-uniques)."
           (multiple-value-bind (type-snap take-type-snap)
               (when inherits (%safe-type-catalog-snapshot db))
             (setf (gethash key target-ht) new-tbl)
-            (let ((reg-ok (not inherits)))
+            (let ((reg-ok nil)
+                  (registered-nnd nil))
               (unwind-protect
                    (progn
                      (when inherits
-                       (funcall 'register-inherits db key inherits :temp (not (null temp)))
-                       (setq reg-ok t))
+                       (funcall 'register-inherits db key inherits :temp (not (null temp))))
                      (dolist (uc nnd-uniques)
-                       (%unique-nnd-register db new-tbl uc)))
+                       (%unique-nnd-register db new-tbl uc)
+                       (push uc registered-nnd))
+                     (setq reg-ok t))
                 (unless reg-ok
+                  (dolist (uc registered-nnd)
+                    (handler-case (%unique-nnd-unregister db new-tbl uc)
+                      (error () nil)))
                   (remhash key target-ht)
                   (when take-type-snap
                     (%safe-type-catalog-restore db type-snap))

@@ -227,34 +227,56 @@ class TestPgW52S256DdlCore(unittest.TestCase):
              "55006" "cannot drop current user sup")
             (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :role :reset-p t))
 
-            ;; CREATEROLE role can create/drop non-superusers, cannot grant superuser or drop self
+            ;; CREATEROLE role: attribute escalation checks + automatic ADMIN OPTION on created roles
+            (ex-ast (asql.sql:make-stmt-create-role :name "victim"))
+            (ex-ast (asql.sql:make-stmt-create-role :name "mgr_db" :options '((:createrole . t) (:createdb . t))))
             (ex-ast (asql.sql:make-stmt-set-role :name "mgr" :kind :role))
             (ex-ast (asql.sql:make-stmt-create-role :name "sub_role"))
+            (assert-true (pg-role-admin-p db "mgr" "sub_role") "creator holds ADMIN OPTION on sub_role")
+            (assert-true (not (pg-role-admin-p db "mgr" "victim")) "mgr lacks ADMIN OPTION on victim")
             (assert-err
              (lambda () (ex-ast (asql.sql:make-stmt-create-role :name "bad_sup" :options '((:superuser . t)))))
              "42501" "createrole cannot create superuser")
             (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-create-role :name "bad_db" :options '((:createdb . t)))))
+             "42501" "createrole without createdb cannot create createdb role")
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-create-role :name "bad_rep" :options '((:replication . t)))))
+             "42501" "createrole without replication cannot create replication role")
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-create-role :name "bad_rls" :options '((:bypassrls . t)))))
+             "42501" "createrole without bypassrls cannot create bypassrls role")
+            (assert-err
              (lambda () (ex-ast (asql.sql:make-stmt-drop-role :names '("sup"))))
              "42501" "createrole cannot drop superuser")
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-drop-role :names '("victim"))))
+             "42501" "createrole without ADMIN OPTION cannot drop victim")
             (assert-err
              (lambda () (ex-ast (asql.sql:make-stmt-drop-role :names '("mgr"))))
              "55006" "createrole cannot drop current user")
             (ex-ast (asql.sql:make-stmt-drop-role :names '("sub_role")))
             (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :role :reset-p t))
 
-            ;; SET SESSION AUTHORIZATION r1 -> both session_user and current_role change
+            ;; CREATEROLE + CREATEDB can create CREATEDB role
+            (ex-ast (asql.sql:make-stmt-set-role :name "mgr_db" :kind :role))
+            (ex-ast (asql.sql:make-stmt-create-role :name "ok_db" :options '((:createdb . t))))
+            (ex-ast (asql.sql:make-stmt-drop-role :names '("ok_db")))
+            (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :role :reset-p t))
+
+            ;; SET SESSION AUTHORIZATION r1 -> authenticated superuser postgres can still switch directly to r2
             (ex-ast (asql.sql:make-stmt-set-role :name "r1" :kind :session-authorization))
             (assert-eq (pg-session-user db) "r1" "session user r1")
             (assert-eq (pg-current-role db) "r1" "current role r1 after session auth")
             (assert-err
              (lambda () (ex-ast (asql.sql:make-stmt-set-role :name "r2" :kind :role)))
              "42501" "non-super session user cannot set role r2")
-            (assert-err
-             (lambda () (ex-ast (asql.sql:make-stmt-set-role :name "r2" :kind :session-authorization)))
-             "42501" "non-super session user cannot set session auth r2")
-            ;; RESET ROLE returns to r1, not postgres
+            (ex-ast (asql.sql:make-stmt-set-role :name "r2" :kind :session-authorization))
+            (assert-eq (pg-session-user db) "r2" "auth superuser switched session auth r1 -> r2")
+            (assert-eq (pg-current-role db) "r2" "current role follows session auth r2")
+            ;; RESET ROLE returns to r2, not postgres
             (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :role :reset-p t))
-            (assert-eq (pg-current-role db) "r1" "reset role stays at session user r1")
+            (assert-eq (pg-current-role db) "r2" "reset role stays at session user r2")
             ;; RESET SESSION AUTHORIZATION and DEFAULT return to postgres
             (assert-eq (exec-result-tag
                         (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :session-authorization :reset-p t)))
@@ -265,6 +287,35 @@ class TestPgW52S256DdlCore(unittest.TestCase):
             (ex-ast (asql.sql:make-stmt-set-role :name "r1" :kind :session-authorization))
             (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :session-authorization :reset-p nil))
             (assert-eq (pg-session-user db) "postgres" "session auth DEFAULT (nil) resets")
+
+            ;; Role memberships (IN ROLE, ROLE/USER, ADMIN) + transitive SET ROLE & DROP ROLE ADMIN
+            (assert-err
+             (lambda () (ex-ast (asql.sql:make-stmt-create-role :name "bad_mem" :options '((:in-role . ("no_such_grp"))))))
+             "42704" "missing in-role target rejected atomically")
+            (assert-true (not (pg-role-exists-p db "bad_mem")) "bad_mem not created")
+            (ex-ast (asql.sql:make-stmt-create-role :name "grp"))
+            (ex-ast (asql.sql:make-stmt-create-role :name "mem1" :options '((:in-role . ("grp")))))
+            (ex-ast (asql.sql:make-stmt-create-role :name "mem2" :options '((:in-role . ("mem1")))))
+            (ex-ast (asql.sql:make-stmt-create-role :name "admin_grp" :options '((:createrole . t))))
+            (ex-ast (asql.sql:make-stmt-create-role :name "managed" :options '((:admin . ("admin_grp")))))
+            (ex-ast (asql.sql:make-stmt-create-role :name "adm_mgr" :options '((:createrole . t) (:in-role . ("admin_grp")))))
+            (ex-ast (asql.sql:make-stmt-set-role :name "mem1" :kind :session-authorization))
+            (ex-ast (asql.sql:make-stmt-set-role :name "grp" :kind :role))
+            (assert-eq (pg-current-role db) "grp" "mem1 assumed grp via membership")
+            (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :session-authorization :reset-p t))
+            (ex-ast (asql.sql:make-stmt-set-role :name "mem2" :kind :session-authorization))
+            (ex-ast (asql.sql:make-stmt-set-role :name "grp" :kind :role))
+            (assert-eq (pg-current-role db) "grp" "mem2 assumed grp transitively")
+            (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :session-authorization :reset-p t))
+            ;; Transitive ADMIN OPTION lets adm_mgr drop managed
+            (assert-true (pg-role-admin-p db "adm_mgr" "managed") "adm_mgr has transitive ADMIN on managed")
+            (ex-ast (asql.sql:make-stmt-set-role :name "adm_mgr" :kind :role))
+            (ex-ast (asql.sql:make-stmt-drop-role :names '("managed")))
+            (assert-true (not (pg-role-exists-p db "managed")) "managed dropped by transitive admin")
+            (ex-ast (asql.sql:make-stmt-set-role :name nil :kind :role :reset-p t))
+            ;; Dropping mem1 prunes it from grp memberships
+            (ex-ast (asql.sql:make-stmt-drop-role :names '("mem1")))
+            (assert-true (not (assoc "mem1" (pg-role-members db "grp") :test #'string=)) "mem1 pruned from grp")
             """
         )
         self.assertIn("OK", out)
@@ -417,14 +468,34 @@ class TestPgW52S256DdlCore(unittest.TestCase):
             ;; Single-col NND with col-def-unique t (exact S255 emission)
             (let ((ct1 (asql.sql::make-stmt-create-table
                         :name "nnd_ct1"
-                        :columns (list (asql.sql::make-col-def :name "k" :type "INT" :type-given t :unique t))
+                        :columns (list (asql.sql::make-col-def :name "k" :type "INT" :type-given t :unique t)
+                                       (asql.sql::make-col-def :name "t" :type "TEXT" :type-given t))
                         :uniques '((:unique-nnd ("k"))))))
               (ex-ast ct1))
-            (ex "INSERT INTO nnd_ct1 VALUES (NULL)")
+            (ex "INSERT INTO nnd_ct1 (t) VALUES ('six')")
             (assert-err
-             (lambda () (ex "INSERT INTO nnd_ct1 VALUES (NULL)"))
+             (lambda () (ex "INSERT INTO nnd_ct1 (t) VALUES ('seven')"))
              "23505" "single-col create-table NND rejects dup NULL")
             (assert-eq (length (q "SELECT k FROM nnd_ct1")) 1 "single-col row count unchanged")
+
+            ;; ON CONFLICT DO NOTHING suppresses duplicate NULL cleanly (constraints.sql:318)
+            (let ((r (ex "INSERT INTO nnd_ct1 (t) VALUES ('eight') ON CONFLICT DO NOTHING")))
+              (assert-eq (exec-result-tag r) "INSERT 0 0" "untargeted DO NOTHING tag"))
+            (assert-eq (length (q "SELECT t FROM nnd_ct1")) 1 "untargeted DO NOTHING row count")
+            ;; Mixed batch with duplicate non-NULL, duplicate NULL, and fresh rows
+            (let ((r (ex "INSERT INTO nnd_ct1 (k, t) VALUES (1, 'a'), (NULL, 'b'), (2, 'c'), (2, 'd') ON CONFLICT DO NOTHING")))
+              (assert-eq (exec-result-tag r) "INSERT 0 2" "mixed batch DO NOTHING tag"))
+            (assert-eq (length (q "SELECT t FROM nnd_ct1")) 3 "mixed batch row count")
+            ;; Targeted ON CONFLICT (k) DO NOTHING suppresses duplicate NULL too
+            (let ((r (ex "INSERT INTO nnd_ct1 (k, t) VALUES (NULL, 'z') ON CONFLICT (k) DO NOTHING")))
+              (assert-eq (exec-result-tag r) "INSERT 0 0" "targeted DO NOTHING tag"))
+            (assert-eq (length (q "SELECT t FROM nnd_ct1")) 3 "targeted DO NOTHING row count")
+            ;; Duplicate NULL targeting a DIFFERENT unique constraint still raises 23505
+            (ex-ast (asql.sql:make-stmt-alter-add-constraint
+                     :table "nnd_ct1" :cname "uq_t" :kind :unique :columns '("t")))
+            (assert-err
+             (lambda () (ex "INSERT INTO nnd_ct1 (k, t) VALUES (NULL, 'fresh') ON CONFLICT (t) DO NOTHING"))
+             "23505" "mismatched conflict target still raises 23505")
             """
         )
         self.assertIn("OK", out)
@@ -483,6 +554,25 @@ class TestPgW52S256DdlCore(unittest.TestCase):
             (assert-eq (pg-column-storage db "st" "a") "MAIN" "sp1 restored MAIN")
             (ex "ROLLBACK")
             (assert-eq (pg-column-storage db "st" "a") "EXTERNAL" "tx rollback restored EXTERNAL")
+
+            ;; RENAME COLUMN preserves storage, DROP COLUMN clears it, RENAME TABLE moves it, DROP TABLE clears it
+            (ex "ALTER TABLE st RENAME COLUMN a TO a_ren")
+            (assert-eq (pg-column-storage db "st" "a") nil "old col cleared after rename")
+            (assert-eq (pg-column-storage db "st" "a_ren") "EXTERNAL" "new col preserved storage after rename")
+            (ex "ALTER TABLE st DROP COLUMN a_ren")
+            (assert-eq (pg-column-storage db "st" "a_ren") nil "storage cleared after drop column")
+            (assert-eq (pg-column-storage db "st" "b") "PLAIN" "sibling col storage intact")
+            (ex "ALTER TABLE st RENAME TO st_ren")
+            (assert-eq (pg-column-storage db "st_ren" "b") "PLAIN" "storage moved after rename table")
+            (ex "BEGIN")
+            (ex "DROP TABLE st_ren")
+            (ex "ROLLBACK")
+            (assert-eq (pg-column-storage db "st_ren" "b") "PLAIN" "storage restored after rollback of drop table")
+            (ex "DROP TABLE st_ren")
+            (assert-eq (with-type-catalog-lock
+                         (let ((ht (gethash db *db-col-storage*)))
+                           (and ht (gethash (db-catalog-key db "st_ren") ht))))
+                       nil "storage cleared after drop table")
             """
         )
         self.assertIn("OK", out)
