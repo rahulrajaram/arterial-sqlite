@@ -513,14 +513,46 @@ Non-numeric text yields 0."
 (defparameter *supported-collations* '("BINARY" "NOCASE" "RTRIM")
   "Collation names this engine understands (SQLite's full built-in set).")
 
+(defun %strip-ident-quotes (s)
+  "Remove one pair of surrounding double quotes from S when present."
+  (let ((n (length s)))
+    (if (and (>= n 2)
+             (char= (char s 0) #\")
+             (char= (char s (1- n)) #\"))
+        (subseq s 1 (1- n))
+        s)))
+
+(defun %pg-normalize-collation-name (raw)
+  "Normalize a PostgreSQL collation name (optional pg_catalog. prefix and
+double quotes).  Maps C, POSIX, and DEFAULT to \"BINARY\"; returns NIL if
+unknown."
+  (let* ((dot (position #\. raw))
+         (unqual (if dot
+                     (let ((schema (%strip-ident-quotes (subseq raw 0 dot))))
+                       (if (string-equal schema "pg_catalog")
+                           (subseq raw (1+ dot))
+                           raw))
+                     raw))
+         (name (string-upcase (%strip-ident-quotes unqual))))
+    (cond ((member name '("C" "POSIX" "DEFAULT") :test #'string=) "BINARY")
+          ((member name *supported-collations* :test #'string=) name)
+          (t nil))))
+
 (defun sql-collation-name (name)
-  "Canonical upper-case collation name; NIL becomes BINARY.  An unknown name is
-refused loudly instead of silently behaving like BINARY."
-  (let ((s (cond ((null name) "BINARY")
-                 ((stringp name) (string-upcase name))
-                 (t (string-upcase (format nil "~A" name))))))
-    (if (member s *supported-collations* :test #'string=)
-        s
+  "Canonical upper-case collation name; NIL becomes BINARY.  In PostgreSQL
+dialect mode, C, POSIX, DEFAULT (and pg_catalog-qualified forms) map to
+BINARY.  An unknown name is refused loudly instead of silently behaving
+like BINARY."
+  (let* ((raw (cond ((null name) "BINARY")
+                    ((stringp name) name)
+                    (t (format nil "~A" name))))
+         (resolved (if (postgres-dialect-p)
+                       (%pg-normalize-collation-name raw)
+                       (let ((s (string-upcase raw)))
+                         (and (member s *supported-collations* :test #'string=)
+                              s)))))
+    (if resolved
+        resolved
         (error 'sql-runtime-error :code "42704"
                :message (format nil "no such collation sequence: ~A" name)))))
 
