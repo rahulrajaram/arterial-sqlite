@@ -2467,6 +2467,62 @@ and return the canonical composite literal string."
       (incf i))
     (%pg-json-format-composite-row row-vec)))
 
+(defun %pg-json-eval-domain-ast-checks (target-type val)
+  "Evaluate declarative AST CHECK constraints stored on PG domain TARGET-TYPE
+(and its base domains, base-to-derived) against VAL when no compiled CHECK-FN
+is already attached to the domain."
+  (when (and (postgres-dialect-p)
+             (boundp '*current-exec-db*)
+             *current-exec-db*
+             (fboundp 'find-domain))
+    (let* ((db *current-exec-db*)
+           (dom (funcall 'find-domain db target-type)))
+      (when dom
+        (let ((dmht (db-main-domains db nil))
+              (dtht (db-temp-domains db nil))
+              (visited (make-hash-table :test 'equal))
+              (chain nil)
+              (cur dom))
+          (loop while cur do
+            (let ((key (cons (asql-domain-name cur) (asql-domain-temp cur))))
+              (when (gethash key visited) (return))
+              (setf (gethash key visited) t))
+            (push cur chain)
+            (let ((bd (asql-domain-base-dep cur)))
+              (setq cur
+                    (when (and bd (eq (first bd) :domain))
+                      (let ((ht (if (third bd) dtht dmht)))
+                        (and ht (gethash (second bd) ht)))))))
+          (dolist (d chain)
+            (when (and (asql-domain-checks d)
+                       (null (asql-domain-check-fn d)))
+              (let* ((dname (asql-domain-name d))
+                     (ec (make-ectx
+                          :frame (make-rowframe
+                                  :groups (list (make-colgroup
+                                                 :alias nil
+                                                 :names #("value")
+                                                 :values (vector val))))
+                          :db db)))
+                (dolist (ck (asql-domain-checks d))
+                  (let ((v (eval-expr ck ec)))
+                    (when (and (not (sql-null-p v)) (not (sql-truthy-p v)))
+                      (error 'sql-runtime-error :code "23514"
+                             :message (format nil
+                                              "value for domain ~A violates check constraint \"~A_check\""
+                                              dname dname)))))))))))))
+
+(defun %pg-json-validate-missing-field-domain (ctype val resolve-type)
+  "Validate a field's existing/base value VAL against any PG domain constraints
+on CTYPE when the corresponding key is absent from the JSON object."
+  (let ((resolver (%pg-json-effective-resolve-type resolve-type)))
+    (when resolver
+      (let ((resolved (funcall resolver ctype)))
+        (when (and (consp resolved) (eq (car resolved) :domain))
+          (let ((check-fn (third resolved)))
+            (when check-fn (funcall check-fn val)))
+          (%pg-json-eval-domain-ast-checks ctype val))))))
+
 (defun %pg-json-populate-jnode->field (node src target-type jsonb-p &optional resolve-type)
   "Coerce JSON/JSONB JNODE into a SQL value for TARGET-TYPE per PG populate_record rules."
   (let ((resolver (%pg-json-effective-resolve-type resolve-type)))
@@ -2479,6 +2535,7 @@ and return the canonical composite literal string."
                     (check-fn (third resolved))
                     (val (%pg-json-populate-jnode->field node src base-ty jsonb-p resolver)))
                (when check-fn (funcall check-fn val))
+               (%pg-json-eval-domain-ast-checks target-type val)
                (return-from %pg-json-populate-jnode->field val)))
             ((and (consp resolved) (eq (car resolved) :composite))
              (when (eq (jnode-kind node) :null)
@@ -2531,9 +2588,10 @@ and return the canonical composite literal string."
     (dolist (spec col-specs row)
       (multiple-value-bind (cname ctype) (%pg-json-col-spec-parts spec)
         (multiple-value-bind (jval found) (gethash cname ht)
-          (when found
-            (setf (aref row i)
-                  (%pg-json-populate-jnode->field jval src ctype jsonb-p resolve-type)))))
+          (if found
+              (setf (aref row i)
+                    (%pg-json-populate-jnode->field jval src ctype jsonb-p resolve-type))
+              (%pg-json-validate-missing-field-domain ctype (aref row i) resolve-type))))
       (incf i))))
 
 (defun %pg-json-populate-record-row-from-node (base-row root src col-specs jsonb-p &optional resolve-type)
