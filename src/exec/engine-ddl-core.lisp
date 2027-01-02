@@ -6229,24 +6229,135 @@ Copies COLINFO cleanly without mutating existing rows."
        (db-mark-schema-dirty db)
        (make-exec-result :command-p t :tag "ALTER TABLE")))))
 
-(defun %pg-validate-col-fks-immediate (db target cname pos newrows)
-  "Immediately validate (with force-deferred=T) only the outgoing FKs on TARGET
-that involve column CNAME at index POS, leaving unrelated deferred FKs untouched."
+(defun %pg-default-has-volatile-seq-p (expr)
+  "T when EXPR calls NEXTVAL/SETVAL/RANDOM so type-checking avoids side effects."
+  (let ((found nil))
+    (when expr
+      (walk-expr
+       (lambda (x)
+         (when (and (not found) (asql.sql::func-expr-p x))
+           (let ((nm (string-downcase (asql.sql::func-expr-name x))))
+             (when (member nm '("nextval" "setval" "random" "randomblob") :test #'string=)
+               (setq found t)))))
+       expr))
+    found))
+
+(defun %pg-collect-dependent-gen-cols (newcols root-cname)
+  "Return the fixed-point list of generated column names transitively depending on ROOT-CNAME."
+  (let ((affected (list root-cname))
+        (dep-gens nil)
+        (changed t))
+    (loop while changed do
+      (setq changed nil)
+      (dotimes (i (length newcols))
+        (let* ((ci (aref newcols i))
+               (gname (colinfo-name ci))
+               (ge (colinfo-generated-expr ci)))
+          (when (and ge
+                     (not (member gname affected :test #'string=))
+                     (some (lambda (an) (expr-mentions-column-p ge an)) affected))
+            (push gname affected)
+            (push gname dep-gens)
+            (setq changed t)))))
+    (nreverse dep-gens)))
+
+(defun %pg-validate-fk-types-for-type-change (db orig-tbl target newcols affected-cols)
+  "Check outgoing and incoming (including self-referencing) FK column-type
+compatibility (42804) against candidate NEWCOLS on TARGET before any row-level
+FK checks run (so type mismatches report 42804 instead of 23503, including on
+empty tables)."
   (let* ((cols (asql-table-columns target))
-         (col-fks (colinfo-fks (aref cols pos)))
+         (tnames (table-col-names target))
+         (orig-is-temp (table-temp-p db orig-tbl))
+         (pkey (if orig-is-temp
+                   (asql-table-name orig-tbl)
+                   (db-catalog-key db (asql-table-name orig-tbl))))
+         (out-specs nil))
+    ;; Outgoing FKs (column-level + table-level) touching AFFECTED-COLS.
+    (dotimes (i (length cols))
+      (let* ((ci (aref cols i))
+             (cn (colinfo-name ci))
+             (fks (colinfo-fks ci)))
+        (when (and fks (member cn affected-cols :test #'string=))
+          (dolist (fk fks)
+            (when (fk-def-p fk)
+              (push (cons (list cn) fk) out-specs))))))
+    (dolist (tfk (asql-table-foreign-keys target))
+      (when (and (consp tfk)
+                 (some (lambda (cn) (member cn affected-cols :test #'string=))
+                       (first tfk)))
+        (push (cons (first tfk) (second tfk)) out-specs)))
+    (dolist (pair (nreverse out-specs))
+      (let* ((child-cnames (car pair))
+             (fk (cdr pair))
+             (ptname (asql.sql::fk-def-parent fk))
+             (resolved (if orig-is-temp
+                           (find-table-for-query db ptname)
+                           (find-table db ptname)))
+             (ptbl (if (eq resolved orig-tbl) target resolved)))
+        (when (and ptbl (fk-def-p fk))
+          (let ((pcols (or (asql.sql::fk-def-cols fk) (%fk-parent-pk-cols ptbl)))
+                (pcol-vec (asql-table-columns ptbl))
+                (pnames (table-col-names ptbl)))
+            (when (and pcols (= (length child-cnames) (length pcols)))
+              (loop for ccn in child-cnames
+                    for pcn in pcols
+                    do (let ((cpos (position ccn tnames :test #'string=))
+                             (ppos (position pcn pnames :test #'string=)))
+                         (when (and cpos ppos
+                                    (not (%pg-fk-types-compatible-p
+                                          (aref cols cpos) (aref pcol-vec ppos))))
+                           (error 'sql-runtime-error :code "42804"
+                                  :message (format nil "foreign key constraint on \"~A\" cannot be implemented: incompatible types for column \"~A\""
+                                                   (asql-table-name target) ccn))))))))))
+    ;; Incoming FKs (including self-referencing FKs) referencing AFFECTED-COLS.
+    (let ((pnames (table-col-names orig-tbl)))
+      (dolist (spec (fk-child-specs-referencing db pkey orig-tbl))
+        (let* ((ctbl (first spec))
+               (cidx (second spec))
+               (fk-spec (third spec))
+               (pcols (fk-parent-col-names db fk-spec (asql-table-name ctbl)))
+               (cidxs (if (listp cidx) cidx (list cidx))))
+          (when (and pcols
+                     (= (length pcols) (length cidxs))
+                     (some (lambda (pc) (member pc affected-cols :test #'string=)) pcols))
+            (let ((ccols (if (eq ctbl orig-tbl) newcols (asql-table-columns ctbl))))
+              (loop for pc in pcols
+                    for ci in cidxs
+                    when (member pc affected-cols :test #'string=)
+                    do (let ((ppos (position pc pnames :test #'string=)))
+                         (when (and ppos
+                                    (not (%pg-fk-types-compatible-p
+                                          (aref ccols ci) (aref newcols ppos))))
+                           (error 'sql-runtime-error :code "42804"
+                                  :message (format nil "foreign key constraint on \"~A\" cannot be implemented: incompatible types for column \"~A\""
+                                                   (asql-table-name ctbl) pc))))))))))))
+
+(defun %pg-validate-col-fks-immediate (db target affected-cols newrows)
+  "Immediately validate (with force-deferred=T) only the outgoing FKs on TARGET
+that involve any column in AFFECTED-COLS, leaving unrelated deferred FKs untouched."
+  (let* ((cols (asql-table-columns target))
+         (affected-idxs nil)
          (tbl-fks (remove-if-not (lambda (tfk)
                                    (and (consp tfk)
-                                        (member cname (first tfk) :test #'string=)))
+                                        (some (lambda (cn) (member cn affected-cols :test #'string=))
+                                              (first tfk))))
                                  (asql-table-foreign-keys target))))
-    (when (and newrows (or col-fks tbl-fks))
+    (dotimes (i (length cols))
+      (let* ((ci (aref cols i))
+             (cn (colinfo-name ci)))
+        (when (and (colinfo-fks ci) (member cn affected-cols :test #'string=))
+          (push i affected-idxs))))
+    (setq affected-idxs (nreverse affected-idxs))
+    (when (and newrows (or affected-idxs tbl-fks))
       (let ((bare-cols (make-array (length cols)))
             (prev-fk (asql-db-foreign-keys db)))
         (dotimes (i (length cols))
           (let ((nc (copy-colinfo (aref cols i))))
             (setf (colinfo-fks nc) nil)
             (setf (aref bare-cols i) nc)))
-        (when col-fks
-          (setf (colinfo-fks (aref bare-cols pos)) col-fks))
+        (dolist (idx affected-idxs)
+          (setf (colinfo-fks (aref bare-cols idx)) (colinfo-fks (aref cols idx))))
         (unwind-protect
              (progn
                (when (postgres-dialect-p)
@@ -6268,10 +6379,9 @@ that involve column CNAME at index POS, leaving unrelated deferred FKs untouched
                      (validate-foreign-keys probe newrows db t :replace newrows))))
           (setf (asql-db-foreign-keys db) prev-fk))))))
 
-(defun %pg-validate-incoming-fks-for-type-change (db tbl cname newcol newrows)
-  "Check incoming child FKs (including self-referencing FKs) referencing
-TBL.CNAME for type compatibility (42804) and referential integrity against
-NEWROWS (23503)."
+(defun %pg-validate-incoming-fks-for-type-change (db tbl affected-cols newrows)
+  "Check incoming child FK referential integrity (including self-referencing FKs)
+against NEWROWS (23503) for FKs referencing any column in AFFECTED-COLS on TBL."
   (let* ((pkey (if (table-temp-p db tbl)
                    (asql-table-name tbl)
                    (db-catalog-key db (asql-table-name tbl))))
@@ -6284,14 +6394,7 @@ NEWROWS (23503)."
              (cidxs (if (listp cidx) cidx (list cidx))))
         (when (and pcols
                    (= (length pcols) (length cidxs))
-                   (member cname pcols :test #'string=))
-          (loop for pc in pcols
-                for ci in cidxs
-                when (string= pc cname)
-                do (unless (%pg-fk-types-compatible-p (aref (asql-table-columns ctbl) ci) newcol)
-                     (error 'sql-runtime-error :code "42804"
-                            :message (format nil "foreign key constraint on \"~A\" cannot be implemented: incompatible types for column \"~A\""
-                                             (asql-table-name ctbl) cname))))
+                   (some (lambda (pc) (member pc affected-cols :test #'string=)) pcols))
           (let ((pidxs (mapcar (lambda (pc) (position pc pnames :test #'string=)) pcols))
                 (crows (if (eq ctbl tbl) newrows (asql-table-rows ctbl))))
             (when (every #'integerp pidxs)
@@ -6309,8 +6412,10 @@ NEWROWS (23503)."
 (defun exec-alter-column-type (db tname cname new-type-str using-expr &optional params)
   "ALTER TABLE tname ALTER COLUMN cname [SET DATA] TYPE new-type-str [USING using-expr].
 Coerces every existing row value via EVAL-EXPR / SQL-CAST-PG into fresh row
-vectors and validates NOT NULL, CHECK, UNIQUE/PK, unique/expression indexes,
-outgoing FKs, and incoming FKs before committing atomically to TBL."
+vectors, verifies any existing DEFAULT expression coerces to NEW-TYPE-STR (42804),
+recomputes dependent generated columns, and validates FK type compatibility (42804),
+NOT NULL, CHECK, UNIQUE/PK, unique/expression indexes, outgoing FKs (including empty
+tables), and incoming FKs (including self-referencing FKs) before committing atomically."
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "ALTER TABLE ... ALTER COLUMN ... TYPE is only supported in PostgreSQL dialect"))
@@ -6332,7 +6437,9 @@ outgoing FKs, and incoming FKs before committing atomically to TBL."
        (%pg-check-alter-expr-restrictions using-expr t "transform expression")
        (let* ((newcols (%clone-table-columns cols))
               (newcol (aref newcols pos))
-              (has-dep-gen nil)
+              (dflt (colinfo-default newcol))
+              (dep-gen-names (%pg-collect-dependent-gen-cols newcols cname))
+              (affected-cols (cons cname dep-gen-names))
               (groups (list (cons (base-table-name (asql-table-name tbl))
                                   (table-col-name-vec tbl))))
               (cast-ast (asql.sql::make-cast-expr
@@ -6341,11 +6448,15 @@ outgoing FKs, and incoming FKs before committing atomically to TBL."
               (newrows nil))
          (setf (colinfo-type newcol) new-type-str
                (colinfo-type-given newcol) t)
-         (dotimes (i (length newcols))
-           (when (/= i pos)
-             (let ((ge (colinfo-generated-expr (aref newcols i))))
-               (when (and ge (expr-mentions-column-p ge cname))
-                 (setq has-dep-gen t)))))
+         ;; Phase 0: verify existing DEFAULT expression coerces to NEW-TYPE-STR (skip volatile seq calls).
+         (when (and dflt (not (%pg-default-has-volatile-seq-p dflt)))
+           (handler-case
+               (eval-expr (asql.sql::make-cast-expr :arg dflt :type new-type-str)
+                          (make-ectx :frame (make-rowframe :groups nil) :db db :params params))
+             ((or sql-runtime-error sql-unsupported-error) ()
+               (error 'sql-runtime-error :code "42804"
+                      :message (format nil "default for column \"~A\" cannot be cast automatically to type ~A"
+                                       cname new-type-str)))))
          ;; Phase 1: coerce every existing row into a fresh vector (zero mutation of TBL).
          (dolist (r (asql-table-rows tbl))
            (let* ((ec (make-ectx :frame (row->frame groups r) :db db :params params))
@@ -6354,14 +6465,16 @@ outgoing FKs, and incoming FKs before committing atomically to TBL."
              (setf (aref nr pos) val)
              (push nr newrows)))
          (setq newrows (nreverse newrows))
-         ;; Phase 2: recompute dependent generated columns and validate all constraints.
+         ;; Phase 2: validate FK type compatibility (42804), recompute dependent generated
+         ;; columns, and validate row-level constraints & FK integrity (23503).
          (flet ((validate-on (target)
-                  (when has-dep-gen
+                  (%pg-validate-fk-types-for-type-change db tbl target newcols affected-cols)
+                  (when dep-gen-names
                     (dolist (nr newrows)
                       (compute-generated-columns target nr db params)))
                   (validate-rows target newrows db params)
-                  (%pg-validate-col-fks-immediate db target cname pos newrows)
-                  (%pg-validate-incoming-fks-for-type-change db tbl cname newcol newrows)))
+                  (%pg-validate-col-fks-immediate db target affected-cols newrows)
+                  (%pg-validate-incoming-fks-for-type-change db tbl affected-cols newrows)))
            (if (table-temp-p db tbl)
                (let ((orig-cols cols)
                      (orig-rows (asql-table-rows tbl))

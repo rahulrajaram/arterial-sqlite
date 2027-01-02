@@ -343,6 +343,57 @@ class TestPgW51S252DdlCore(unittest.TestCase):
 ''')
         self.assertIn("OK", out)
 
+    def test_alter_type_astra_regressions(self) -> None:
+        out = _run_test('''
+;; 1. Permanent self-FK uses candidate newcols (never stale old cols) on both empty and non-empty tables.
+(ex "CREATE TABLE s_self (id INT PRIMARY KEY, parent_id INT REFERENCES s_self(id))")
+(assert-err (lambda () (ex-ast (list :alter-type "s_self" "id" "TEXT" nil))) "42804" "perm self-fk parent->text empty")
+(assert-err (lambda () (ex-ast (list :alter-type "s_self" "parent_id" "TEXT" nil))) "42804" "perm self-fk child->text empty")
+(assert-eq (colinfo-type (col "s_self" "id")) "INT" "s_self id untouched")
+(assert-eq (colinfo-type (col "s_self" "parent_id")) "INT" "s_self parent_id untouched")
+(ex "INSERT INTO s_self VALUES (1, 1)")
+(assert-err (lambda () (ex-ast (list :alter-type "s_self" "id" "TEXT" nil))) "42804" "perm self-fk parent->text non-empty")
+(ex-ast (list :alter-type "s_self" "id" "BIGINT" nil))
+(assert-eq (colinfo-type (col "s_self" "id")) "BIGINT" "perm self-fk parent widening ok")
+;; 2. Empty child table outgoing FK incompatible type (column-level and table-level) raises 42804.
+(ex "CREATE TABLE ep (id INT PRIMARY KEY, a INT, b INT, UNIQUE (a, b))")
+(ex "CREATE TABLE ec_col (id INT PRIMARY KEY, pid INT REFERENCES ep(id))")
+(assert-err (lambda () (ex-ast (list :alter-type "ec_col" "pid" "TEXT" nil))) "42804" "empty child col fk->text")
+(assert-eq (colinfo-type (col "ec_col" "pid")) "INT" "ec_col untouched")
+(ex "CREATE TABLE ec_tbl (id INT PRIMARY KEY, a INT, b INT)")
+(ex "ALTER TABLE ec_tbl ADD CONSTRAINT ec_ab_fk FOREIGN KEY (a, b) REFERENCES ep(a, b)")
+(assert-err (lambda () (ex-ast (list :alter-type "ec_tbl" "a" "TEXT" nil))) "42804" "empty child tbl fk->text")
+(assert-eq (colinfo-type (col "ec_tbl" "a")) "INT" "ec_tbl untouched")
+;; 3. Recomputed dependent generated column participating in an FK (even when deferrable) is validated.
+(ex "CREATE TABLE gp (id INT PRIMARY KEY)")
+(ex "CREATE TABLE gp2 (id INT PRIMARY KEY)")
+(ex "INSERT INTO gp VALUES (2), (4)")
+(ex "INSERT INTO gp2 VALUES (1)")
+(ex "CREATE TABLE gc (id INT PRIMARY KEY, x INT, g INT GENERATED ALWAYS AS (x * 2) STORED REFERENCES gp(id) DEFERRABLE INITIALLY DEFERRED, u INT REFERENCES gp2(id) DEFERRABLE INITIALLY DEFERRED)")
+(ex "INSERT INTO gc (id, x, u) VALUES (1, 1, 1)")
+(ex "BEGIN")
+(ex "UPDATE gc SET u = 999 WHERE id = 1")
+;; Valid USING x=2 -> g=4 (in gp) must NOT trigger unrelated deferred u->gp2 violation.
+(ex-ast (list :alter-type "gc" "x" "BIGINT" (pexpr "x + 1")))
+(assert-eq (q "SELECT id, x, g FROM gc") '((1 2 4)) "dep gen recomputed validly")
+;; Invalid USING x=5 -> g=10 (not in gp) MUST fail immediately with 23503.
+(assert-err (lambda () (ex-ast (list :alter-type "gc" "x" "BIGINT" (pexpr "x + 3")))) "23503" "dep gen fk violation")
+(assert-eq (q "SELECT id, x, g FROM gc") '((1 2 4)) "dep gen rolled back cleanly")
+(ex "ROLLBACK")
+;; 4. Existing DEFAULT compatibility on TYPE change (42804 when incompatible; compatible succeeds; seq untouched).
+(ex "CREATE TABLE dt (id INT PRIMARY KEY, v TEXT DEFAULT 'abc', n TEXT DEFAULT '42')")
+(assert-err (lambda () (ex-ast (list :alter-type "dt" "v" "INTEGER" nil))) "42804" "incompatible default")
+(assert-eq (colinfo-type (col "dt" "v")) "TEXT" "dt.v untouched")
+(ex-ast (list :alter-type "dt" "n" "INTEGER" nil))
+(assert-eq (colinfo-type (col "dt" "n")) "INTEGER" "compatible default ok")
+(ex "CREATE SEQUENCE s_def START 1")
+(ex "CREATE TABLE ds (id INT PRIMARY KEY, v INT DEFAULT nextval('s_def'))")
+(ex-ast (list :alter-type "ds" "v" "BIGINT" nil))
+(ex "INSERT INTO ds (id) VALUES (1)")
+(assert-eq (q "SELECT id, v FROM ds") '((1 1)) "volatile seq default not consumed by type check")
+''')
+        self.assertIn("OK", out)
+
     def test_alter_multi_atomicity(self) -> None:
         out = _run_test('''
 (ex "CREATE TABLE mp (id INT PRIMARY KEY)")
