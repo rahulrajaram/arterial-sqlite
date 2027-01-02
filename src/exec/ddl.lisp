@@ -914,35 +914,36 @@ Returns (VALUES dep-dom-specs dep-type-specs dep-table-refs)."
       (values (nreverse dep-doms) (nreverse dep-types) (nreverse dep-tables)))))
 
 (defun %domain-ast-check-p (ck)
-  "True when CK is a parsed SQL AST expression struct rather than legacy metadata."
-  (and ck (not (consp ck)) (not (stringp ck)) (not (numberp ck)) (not (symbolp ck))))
+  "True when CK is a parsed SQL AST expression node rather than legacy metadata."
+  (and ck (fboundp 'asql.sql::expr-node-p) (funcall 'asql.sql::expr-node-p ck)))
 
 (defun %resolve-domain-composite-fields (db base-dep)
   "Follow BASE-DEP transitively through domains and return the underlying
 composite type's field alist ((name . type) ...), or NIL if not composite."
-  (let ((dmht (db-main-domains db nil))
-        (dtht (db-temp-domains db nil))
-        (tmht (db-main-types db nil))
-        (ttht (db-temp-types db nil))
-        (visited (make-hash-table :test 'equal))
-        (cur base-dep))
-    (loop while cur do
-      (let ((kind (first cur))
-            (local-lc (second cur))
-            (temp-p (third cur)))
-        (cond
-          ((eq kind :composite)
-           (let* ((ht (if temp-p ttht tmht))
-                  (ty (and ht (gethash local-lc ht))))
-             (return (and ty (asql-type-fields ty)))))
-          ((eq kind :domain)
-           (let ((key (cons local-lc temp-p)))
-             (when (gethash key visited) (return nil))
-             (setf (gethash key visited) t)
-             (let* ((ht (if temp-p dtht dmht))
-                    (d (and ht (gethash local-lc ht))))
-               (setq cur (and d (asql-domain-base-dep d))))))
-          (t (return nil)))))))
+  (with-type-catalog-lock
+    (let ((dmht (gethash db *db-domains*))
+          (dtht (gethash db *db-temp-domains*))
+          (tmht (gethash db *db-composite-types*))
+          (ttht (gethash db *db-temp-composite-types*))
+          (visited (make-hash-table :test 'equal))
+          (cur base-dep))
+      (loop while cur do
+        (let ((kind (first cur))
+              (local-lc (second cur))
+              (temp-p (third cur)))
+          (cond
+            ((eq kind :composite)
+             (let* ((ht (if temp-p ttht tmht))
+                    (ty (and ht (gethash local-lc ht))))
+               (return (and ty (asql-type-fields ty)))))
+            ((eq kind :domain)
+             (let ((key (cons local-lc temp-p)))
+               (when (gethash key visited) (return nil))
+               (setf (gethash key visited) t)
+               (let* ((ht (if temp-p dtht dmht))
+                      (d (and ht (gethash local-lc ht))))
+                 (setq cur (and d (asql-domain-base-dep d))))))
+            (t (return nil))))))))
 
 (defun %domain-coerce-composite-values (fields val)
   "Extract a vector of coerced field values matching composite FIELDS from VAL.
