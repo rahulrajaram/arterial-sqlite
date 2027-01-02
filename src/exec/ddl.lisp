@@ -423,6 +423,43 @@ Returns (VALUES schema-kind local-lc raw-schema)."
             (t
              (values :unknown unqual schema)))))))
 
+(defun %pg-schema-known-locked-p (db raw-schema)
+  "True when RAW-SCHEMA names an active built-in or user-registered schema in DB.
+Caller holds *DB-TYPE-CATALOG-LOCK*."
+  (and (stringp raw-schema)
+       (> (length raw-schema) 0)
+       (%pg-schema-exists-locked db (string-downcase (pg-trim-ws raw-schema)))))
+
+(defun %pg-parse-relation-schema-locked (db name)
+  "Parse optional schema qualifier on relation NAME against DB's schema catalog.
+Caller holds *DB-TYPE-CATALOG-LOCK*.
+Returns (VALUES skind key-lc local-lc raw-schema), where SKIND is one of
+:unqualified, :temp, :main, :pg-catalog, :user, or :unknown; KEY-LC is
+`local-lc' for unqualified/public/temp and `<schema>.<local>' for :user."
+  (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name name)
+    (if (and (eq skind :unknown)
+             raw-schema
+             (not (string= raw-schema "information_schema"))
+             (%pg-schema-known-locked-p db raw-schema))
+        (values :user
+                (concatenate 'string raw-schema "." local-lc)
+                local-lc
+                raw-schema)
+        (values skind local-lc local-lc raw-schema))))
+
+(defun %pg-parse-relation-schema (db name)
+  "Locked wrapper around %PG-PARSE-RELATION-SCHEMA-LOCKED."
+  (with-type-catalog-lock
+    (%pg-parse-relation-schema-locked db name)))
+
+(defun %pg-qualify-perm-key (key)
+  "Return a schema-qualified name for permanent catalog KEY (preserving
+already-qualified user-schema keys like `fkpart0.fk_part', and prefixing
+unqualified keys with `public.')."
+  (if (and (stringp key) (position #\. key))
+      key
+      (concatenate 'string "public." key)))
+
 (defun find-composite-type (db name)
   "Look up composite type NAME in DB respecting PostgreSQL search order
 (pg_temp shadows public for unqualified names)."
@@ -1295,25 +1332,33 @@ when CHECKS contains no AST expressions."
 ;;;; PostgreSQL Declarative Partitioning Catalog (Wave 36 S151)
 ;;;; ---------------------------------------------------------------------------
 
-(defun %pg-lookup-part-table (db name)
+(defun %pg-lookup-part-table-locked (db name)
   "Resolve relation NAME for declarative partitioning respecting PG search order.
-Returns (VALUES table-obj temp-p local-lc skind)."
-  (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name name)
-    (declare (ignore raw-schema))
+Caller holds *DB-TYPE-CATALOG-LOCK*.
+Returns (VALUES table-obj temp-p key-lc skind)."
+  (multiple-value-bind (skind key-lc local-lc raw-schema)
+      (%pg-parse-relation-schema-locked db name)
+    (declare (ignore local-lc raw-schema))
     (let ((tht (asql-db-temp-tables db))
           (mht (asql-db-tables db)))
       (case skind
         (:unqualified
-         (let ((ttbl (and tht (gethash local-lc tht))))
+         (let ((ttbl (and tht (gethash key-lc tht))))
            (if ttbl
-               (values ttbl t local-lc skind)
-               (values (and mht (gethash local-lc mht)) nil local-lc skind))))
+               (values ttbl t key-lc skind)
+               (values (and mht (gethash key-lc mht)) nil key-lc skind))))
         (:temp
-         (values (and tht (gethash local-lc tht)) t local-lc skind))
-        (:main
-         (values (and mht (gethash local-lc mht)) nil local-lc skind))
+         (values (and tht (gethash key-lc tht)) t key-lc skind))
+        ((:main :user)
+         (values (and mht (gethash key-lc mht)) nil key-lc skind))
         (otherwise
-         (values nil nil local-lc skind))))))
+         (values nil nil key-lc skind))))))
+
+(defun %pg-lookup-part-table (db name)
+  "Resolve relation NAME for declarative partitioning respecting PG search order.
+Returns (VALUES table-obj temp-p key-lc skind)."
+  (with-type-catalog-lock
+    (%pg-lookup-part-table-locked db name)))
 
 (defun %pg-range-elem-compare (a b)
   "Compare two range partition bound elements, supporting :MINVALUE and :MAXVALUE."
@@ -1571,30 +1616,30 @@ RANGE bound tuple, all subsequent elements must repeat that same sentinel."
   "Resolve PARENT partition definition while holding *DB-TYPE-CATALOG-LOCK*.
 For unqualified names, an unpartitioned pg_temp table shadows public and
 prevents falling through to *DB-PARTITIONS*.
-Returns (VALUES pdef temp-p local-lc)."
-  (multiple-value-bind (skind local-lc) (%pg-parse-type-name parent)
+Returns (VALUES pdef temp-p key-lc)."
+  (multiple-value-bind (skind key-lc) (%pg-parse-relation-schema-locked db parent)
     (let ((mht (gethash db *db-partitions*))
           (tht (gethash db *db-temp-partitions*))
           (ttbl-ht (asql-db-temp-tables db)))
       (case skind
         (:unqualified
          (cond
-           ((and tht (gethash local-lc tht))
-            (values (gethash local-lc tht) t local-lc))
-           ((and ttbl-ht (gethash local-lc ttbl-ht))
-            (values nil nil local-lc))
-           ((and mht (gethash local-lc mht))
-            (values (gethash local-lc mht) nil local-lc))
-           (t (values nil nil local-lc))))
+           ((and tht (gethash key-lc tht))
+            (values (gethash key-lc tht) t key-lc))
+           ((and ttbl-ht (gethash key-lc ttbl-ht))
+            (values nil nil key-lc))
+           ((and mht (gethash key-lc mht))
+            (values (gethash key-lc mht) nil key-lc))
+           (t (values nil nil key-lc))))
         (:temp
-         (if (and tht (gethash local-lc tht))
-             (values (gethash local-lc tht) t local-lc)
-             (values nil nil local-lc)))
-        (:main
-         (if (and mht (gethash local-lc mht))
-             (values (gethash local-lc mht) nil local-lc)
-             (values nil nil local-lc)))
-        (otherwise (values nil nil local-lc))))))
+         (if (and tht (gethash key-lc tht))
+             (values (gethash key-lc tht) t key-lc)
+             (values nil nil key-lc)))
+        ((:main :user)
+         (if (and mht (gethash key-lc mht))
+             (values (gethash key-lc mht) nil key-lc)
+             (values nil nil key-lc)))
+        (otherwise (values nil nil key-lc))))))
 
 (defun %pg-find-child-owner-locked (db child-lc child-temp-p)
   "Scan both partition catalogs for any parent that currently owns
@@ -1626,8 +1671,8 @@ all descendant partitions in the partition catalogs. Caller holds
     (setf (gethash key seen) t)
     (let* ((qual (if tp
                      (concatenate 'string "pg_temp." rel-lc)
-                     (concatenate 'string "public." rel-lc)))
-           (tbl (%pg-lookup-part-table db qual))
+                     (%pg-qualify-perm-key rel-lc)))
+           (tbl (%pg-lookup-part-table-locked db qual))
            (acc nil))
       (when tbl
         (dolist (row (asql-table-rows tbl))
@@ -1675,14 +1720,16 @@ STRATEGY is :RANGE, :LIST, or :HASH; KEY-COLS is a non-empty list of column name
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "declarative partitioning is only supported in PostgreSQL dialect"))
-  (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name parent)
+  (multiple-value-bind (skind key-lc local-lc raw-schema)
+      (%pg-parse-relation-schema db parent)
+    (declare (ignore key-lc))
     (when (eq skind :pg-catalog)
       (error 'sql-runtime-error :code "42501"
              :message (format nil "permission denied for schema \"pg_catalog\" (~A)" local-lc)))
     (when (eq skind :unknown)
       (error 'sql-runtime-error :code "3F000"
              :message (format nil "schema \"~A\" does not exist" raw-schema)))
-    (when (and temp (eq skind :main))
+    (when (and temp (member skind '(:main :user) :test #'eq))
       (error 'sql-runtime-error :code "42601"
              :message "cannot create temporary partitioned table in non-temporary schema"))
     (unless (member strategy '(:range :list :hash) :test #'eq)
@@ -1735,15 +1782,15 @@ STRATEGY is :RANGE, :LIST, or :HASH; KEY-COLS is a non-empty list of column name
              :message (format nil "\"~A\" is not partitioned" pl-lc)))
     (let ((target-ht (gethash db (if parent-temp-p *db-temp-partitions* *db-partitions*))))
       (multiple-value-bind (ptbl p-tbl-temp)
-          (%pg-lookup-part-table db (if parent-temp-p
-                                        (concatenate 'string "pg_temp." pl-lc)
-                                        (concatenate 'string "public." pl-lc)))
+          (%pg-lookup-part-table-locked db (if parent-temp-p
+                                               (concatenate 'string "pg_temp." pl-lc)
+                                               (%pg-qualify-perm-key pl-lc)))
         (declare (ignore p-tbl-temp))
         (unless ptbl
           (error 'sql-runtime-error :code "42P01"
                  :message (format nil "relation \"~A\" does not exist" pl-lc)))
         (multiple-value-bind (ctbl c-tbl-temp cl-lc)
-            (%pg-lookup-part-table db child)
+            (%pg-lookup-part-table-locked db child)
           (unless ctbl
             (error 'sql-runtime-error :code "42P01"
                    :message (format nil "relation \"~A\" does not exist" cl-lc)))
@@ -1846,14 +1893,18 @@ cycles / double-attach (42P17), and existing row constraints (23514) atomically.
   (unless (asql-partition-bound-p bound)
     (error 'sql-runtime-error :code "42P17"
            :message "partition bound must be an ASQL-PARTITION-BOUND struct"))
-  (multiple-value-bind (pskind plocal raw-pschema) (%pg-parse-type-name parent)
+  (multiple-value-bind (pskind pkey plocal raw-pschema)
+      (%pg-parse-relation-schema db parent)
+    (declare (ignore pkey))
     (when (eq pskind :unknown)
       (error 'sql-runtime-error :code "3F000"
              :message (format nil "schema \"~A\" does not exist" raw-pschema)))
     (when (eq pskind :pg-catalog)
       (error 'sql-runtime-error :code "42501"
              :message (format nil "permission denied for schema \"pg_catalog\" (~A)" plocal))))
-  (multiple-value-bind (cskind clocal raw-cschema) (%pg-parse-type-name child)
+  (multiple-value-bind (cskind ckey clocal raw-cschema)
+      (%pg-parse-relation-schema db child)
+    (declare (ignore ckey))
     (when (eq cskind :unknown)
       (error 'sql-runtime-error :code "3F000"
              :message (format nil "schema \"~A\" does not exist" raw-cschema)))
@@ -1877,7 +1928,7 @@ cycles / double-attach (42P17), and existing row constraints (23514) atomically.
            (child-temp-p
              (case cskind
                (:temp t)
-               (:main nil)
+               ((:main :user) nil)
                (:unqualified (not (null (and ttbl-ht (gethash clocal ttbl-ht)))))
                (otherwise nil)))
            (match-fn (lambda (b)
@@ -1902,14 +1953,17 @@ cycles / double-attach (42P17), and existing row constraints (23514) atomically.
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "DETACH PARTITION is only supported in PostgreSQL dialect"))
-  (multiple-value-bind (pskind plocal raw-pschema) (%pg-parse-type-name parent)
+  (multiple-value-bind (pskind pkey plocal raw-pschema)
+      (%pg-parse-relation-schema db parent)
+    (declare (ignore pkey))
     (when (eq pskind :unknown)
       (error 'sql-runtime-error :code "3F000"
              :message (format nil "schema \"~A\" does not exist" raw-pschema)))
     (when (eq pskind :pg-catalog)
       (error 'sql-runtime-error :code "42501"
              :message (format nil "permission denied for schema \"pg_catalog\" (~A)" plocal))))
-  (multiple-value-bind (cskind clocal raw-cschema) (%pg-parse-type-name child)
+  (multiple-value-bind (cskind ckey clocal raw-cschema)
+      (%pg-parse-relation-schema db child)
     (when (eq cskind :unknown)
       (error 'sql-runtime-error :code "3F000"
              :message (format nil "schema \"~A\" does not exist" raw-cschema)))
@@ -1917,7 +1971,7 @@ cycles / double-attach (42P17), and existing row constraints (23514) atomically.
       (error 'sql-runtime-error :code "42501"
              :message (format nil "permission denied for schema \"pg_catalog\" (~A)" clocal)))
     (with-type-catalog-lock
-      (%exec-detach-partition-locked db parent child cskind clocal)))
+      (%exec-detach-partition-locked db parent child cskind ckey)))
   (make-exec-result :command-p t :tag "ALTER TABLE"))
 
 (defun find-partition-for-row (db parent row)
@@ -1970,8 +2024,8 @@ to preserve a strict lock order.")
 (defun %pg-assert-partitioned-parent-locked (db parent)
   "Verify PARENT exists (42P01) and is a partitioned table (42809).
 Caller must hold *DB-TYPE-CATALOG-LOCK*.
-Returns (VALUES parent-tbl parent-temp-p parent-local-lc pdef)."
-  (multiple-value-bind (ptbl parent-temp-p pl-lc) (%pg-lookup-part-table db parent)
+Returns (VALUES parent-tbl parent-temp-p parent-key-lc pdef)."
+  (multiple-value-bind (ptbl parent-temp-p pl-lc) (%pg-lookup-part-table-locked db parent)
     (unless ptbl
       (error 'sql-runtime-error :code "42P01"
              :message (format nil "relation \"~A\" does not exist" pl-lc)))
@@ -1981,31 +2035,44 @@ Returns (VALUES parent-tbl parent-temp-p parent-local-lc pdef)."
                :message (format nil "\"~A\" is not partitioned" pl-lc)))
       (values ptbl (not (null parent-temp-p)) pl-lc pdef))))
 
-(defun %pg-validate-part-parent-schema (parent)
-  "Validate PARENT schema prefix (3F000 unknown, 42501 pg_catalog)."
-  (multiple-value-bind (pskind plocal raw-pschema) (%pg-parse-type-name parent)
+(defun %pg-validate-part-parent-schema-locked (db parent)
+  "Validate PARENT schema prefix (3F000 unknown, 42501 pg_catalog).
+Caller holds *DB-TYPE-CATALOG-LOCK*. Returns (VALUES schema-kind key-lc local-lc)."
+  (multiple-value-bind (pskind pkey plocal raw-pschema)
+      (%pg-parse-relation-schema-locked db parent)
     (when (eq pskind :unknown)
       (error 'sql-runtime-error :code "3F000"
              :message (format nil "schema \"~A\" does not exist" raw-pschema)))
     (when (eq pskind :pg-catalog)
       (error 'sql-runtime-error :code "42501"
              :message (format nil "permission denied for schema \"pg_catalog\" (~A)" plocal)))
-    (values pskind plocal)))
+    (values pskind pkey plocal)))
 
-(defun %pg-validate-part-child-schema (child &optional temp-p)
-  "Validate CHILD schema prefix (3F000 unknown, 42501 pg_catalog, 42601 temp in public).
-Returns (VALUES schema-kind local-lc)."
-  (multiple-value-bind (cskind clocal raw-cschema) (%pg-parse-type-name child)
+(defun %pg-validate-part-parent-schema (db parent)
+  "Validate PARENT schema prefix (3F000 unknown, 42501 pg_catalog)."
+  (with-type-catalog-lock
+    (%pg-validate-part-parent-schema-locked db parent)))
+
+(defun %pg-validate-part-child-schema-locked (db child &optional temp-p)
+  "Validate CHILD schema prefix (3F000 unknown, 42501 pg_catalog, 42601 temp in non-temp schema).
+Caller holds *DB-TYPE-CATALOG-LOCK*. Returns (VALUES schema-kind key-lc local-lc)."
+  (multiple-value-bind (cskind ckey clocal raw-cschema)
+      (%pg-parse-relation-schema-locked db child)
     (when (eq cskind :unknown)
       (error 'sql-runtime-error :code "3F000"
              :message (format nil "schema \"~A\" does not exist" raw-cschema)))
     (when (eq cskind :pg-catalog)
       (error 'sql-runtime-error :code "42501"
              :message (format nil "permission denied for schema \"pg_catalog\" (~A)" clocal)))
-    (when (and temp-p (eq cskind :main))
+    (when (and temp-p (member cskind '(:main :user) :test #'eq))
       (error 'sql-runtime-error :code "42601"
              :message "cannot create temporary partition in non-temporary schema"))
-    (values cskind clocal)))
+    (values cskind ckey clocal)))
+
+(defun %pg-validate-part-child-schema (db child &optional temp-p)
+  "Validate CHILD schema prefix (3F000 unknown, 42501 pg_catalog, 42601 temp in non-temp schema)."
+  (with-type-catalog-lock
+    (%pg-validate-part-child-schema-locked db child temp-p)))
 
 (defun exec-pg-create-partitioned-table (db stmt strategy key-cols)
   "Atomically execute CREATE TABLE STMT and register it as declaratively
@@ -2029,22 +2096,27 @@ by this call is removed (never a concurrent creator's table). Respects IF NOT EX
   (let* ((raw-name (stmt-create-table-name stmt))
          (temp (not (null (stmt-create-table-temp stmt))))
          (if-not-exists (stmt-create-table-if-not-exists stmt)))
-    (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name raw-name)
+    (multiple-value-bind (skind key-lc local-lc raw-schema)
+        (%pg-parse-relation-schema db raw-name)
       (when (eq skind :pg-catalog)
         (error 'sql-runtime-error :code "42501"
                :message (format nil "permission denied for schema \"pg_catalog\" (~A)" local-lc)))
       (when (eq skind :unknown)
         (error 'sql-runtime-error :code "3F000"
                :message (format nil "schema \"~A\" does not exist" raw-schema)))
-      (when (and temp (eq skind :main))
+      (when (and temp (member skind '(:main :user) :test #'eq))
         (error 'sql-runtime-error :code "42601"
                :message "cannot create temporary partitioned table in non-temporary schema"))
       (let* ((is-temp (or temp (eq skind :temp)))
              (cat-ht (if is-temp (asql-db-temp-tables db) (asql-db-tables db)))
-             (cat-key (if is-temp local-lc (db-catalog-key db local-lc)))
-             (lookup-name (if is-temp
-                              (concatenate 'string "pg_temp." local-lc)
-                              (concatenate 'string "public." local-lc))))
+             (cat-key (cond
+                        (is-temp local-lc)
+                        ((eq skind :user) key-lc)
+                        (t (db-catalog-key db local-lc))))
+             (lookup-name (cond
+                            (is-temp (concatenate 'string "pg_temp." local-lc))
+                            ((eq skind :user) key-lc)
+                            (t (concatenate 'string "public." local-lc)))))
         ;; Serialize pre-tbl -> exec-create-table -> register -> rollback outside
         ;; *db-type-catalog-lock* so exec-create-table can acquire the catalog lock
         ;; freely while preventing a concurrent creator from racing post-tbl.
@@ -2087,17 +2159,21 @@ and 42P17 (bound/persistence)."
   (unless (asql-partition-bound-p bound)
     (error 'sql-runtime-error :code "42P17"
            :message "partition bound must be an ASQL-PARTITION-BOUND struct"))
-  (multiple-value-bind (cskind clocal)
-      (%pg-validate-part-child-schema name temp)
+  (multiple-value-bind (cskind ckey clocal)
+      (%pg-validate-part-child-schema db name temp)
     (when (= (length clocal) 0)
       (error 'sql-runtime-error :code "42601"
              :message "partition table name must be non-empty"))
     (let* ((child-temp-p (or (eq cskind :temp) (not (null temp))))
            (cat-ht (if child-temp-p (asql-db-temp-tables db) (asql-db-tables db)))
-           (cat-key (if child-temp-p clocal (db-catalog-key db clocal)))
-           (lookup-child (if child-temp-p
-                             (concatenate 'string "pg_temp." clocal)
-                             (concatenate 'string "public." clocal))))
+           (cat-key (cond
+                      (child-temp-p clocal)
+                      ((eq cskind :user) ckey)
+                      (t (db-catalog-key db clocal))))
+           (lookup-child (cond
+                           (child-temp-p (concatenate 'string "pg_temp." clocal))
+                           ((eq cskind :user) ckey)
+                           (t (concatenate 'string "public." clocal)))))
       (with-type-catalog-lock
         ;; Check destination existence FIRST for IF NOT EXISTS so an existing
         ;; relation succeeds as a no-op even if parent is missing/unpartitioned.
@@ -2107,7 +2183,7 @@ and 42P17 (bound/persistence)."
                 (make-exec-result :command-p t :tag "CREATE TABLE"))
               (error 'sql-runtime-error :code "42P07"
                      :message (format nil "relation \"~A\" already exists" clocal))))
-        (%pg-validate-part-parent-schema parent)
+        (%pg-validate-part-parent-schema-locked db parent)
         (multiple-value-bind (ptbl parent-temp-p pl-lc)
             (%pg-assert-partitioned-parent-locked db parent)
           (unless (eq (not (null parent-temp-p)) child-temp-p)
@@ -2144,8 +2220,8 @@ bounds/cross-persistence, and 23514 on existing row violations. Holds a single
   (unless (asql-partition-bound-p bound)
     (error 'sql-runtime-error :code "42P17"
            :message "partition bound must be an ASQL-PARTITION-BOUND struct"))
-  (%pg-validate-part-parent-schema parent)
-  (%pg-validate-part-child-schema child)
+  (%pg-validate-part-parent-schema db parent)
+  (%pg-validate-part-child-schema db child)
   (with-type-catalog-lock
     (%pg-assert-partitioned-parent-locked db parent)
     (%exec-attach-partition-locked db parent child bound))
@@ -2159,12 +2235,12 @@ single *DB-TYPE-CATALOG-LOCK* across parent validation and detachment."
   (unless (postgres-dialect-p)
     (error 'sql-unsupported-error
            :message "DETACH PARTITION is only supported in PostgreSQL dialect"))
-  (%pg-validate-part-parent-schema parent)
-  (multiple-value-bind (cskind clocal)
-      (%pg-validate-part-child-schema child)
+  (%pg-validate-part-parent-schema db parent)
+  (multiple-value-bind (cskind ckey)
+      (%pg-validate-part-child-schema db child)
     (with-type-catalog-lock
       (%pg-assert-partitioned-parent-locked db parent)
-      (%exec-detach-partition-locked db parent child cskind clocal)))
+      (%exec-detach-partition-locked db parent child cskind ckey)))
   (make-exec-result :command-p t :tag "ALTER TABLE"))
 
 (defun %pg-collect-partition-descendants-locked (db rel-lc rel-temp-p &optional visited)
@@ -2243,13 +2319,13 @@ When TEMP-P-SUPPLIED-P is true, honors TEMP explicitly (useful when the table
 hash entry has already been removed by EXEC-DROP-TABLE). Otherwise follows
 PostgreSQL search order (pg_temp shadows public, including unpartitioned temp
 tables)."
-  (multiple-value-bind (skind local-lc) (%pg-parse-type-name rel-name)
+  (multiple-value-bind (skind key-lc) (%pg-parse-relation-schema db rel-name)
     (case skind
-      (:temp (values local-lc t))
-      (:main (values local-lc nil))
+      (:temp (values key-lc t))
+      ((:main :user) (values key-lc nil))
       (:unqualified
        (if temp-p-supplied-p
-           (values local-lc (not (null temp)))
+           (values key-lc (not (null temp)))
            (multiple-value-bind (tbl tbl-temp-p tbl-lc) (%pg-lookup-part-table db rel-name)
              (declare (ignore tbl))
              (values tbl-lc (not (null tbl-temp-p))))))
@@ -2294,7 +2370,7 @@ Returns (VALUES resolved-targets expanded-names)."
     ;; expansion never duplicates a child also listed in RAW-NAMES (e.g.
     ;; DROP TABLE parent, child).
     (dolist (name raw-names)
-      (multiple-value-bind (tbl tbl-temp-p tbl-lc) (%pg-lookup-part-table db name)
+      (multiple-value-bind (tbl tbl-temp-p tbl-lc) (%pg-lookup-part-table-locked db name)
         (when tbl
           (let ((spec (cons tbl-lc (not (null tbl-temp-p)))))
             (unless (gethash spec seen-expanded)
@@ -2306,9 +2382,9 @@ Returns (VALUES resolved-targets expanded-names)."
       (dolist (dspec (%pg-collect-partition-descendants-locked db (car spec) (cdr spec)))
         (unless (gethash dspec seen-expanded)
           (setf (gethash dspec seen-expanded) t)
-          (push (concatenate 'string
-                             (if (cdr dspec) "pg_temp." "public.")
-                             (car dspec))
+          (push (if (cdr dspec)
+                    (concatenate 'string "pg_temp." (car dspec))
+                    (%pg-qualify-perm-key (car dspec)))
                 expanded-names))))
     (values resolved-targets expanded-names)))
 
@@ -2617,23 +2693,25 @@ inheritance catalog. Caller holds *DB-TYPE-CATALOG-LOCK*. When TEMP-P-SUPPLIED-P
 is true, honors TEMP for unqualified names; otherwise follows PostgreSQL search
 order (pg_temp shadows public when a temp table, temp view, or temp inheritance
 entry exists)."
-  (multiple-value-bind (skind local-lc raw-schema) (%pg-parse-type-name rel-name)
+  (multiple-value-bind (skind key-lc local-lc raw-schema)
+      (%pg-parse-relation-schema-locked db rel-name)
+    (declare (ignore local-lc))
     (case skind
-      (:temp (values local-lc t skind raw-schema))
-      (:main (values local-lc nil skind raw-schema))
-      (:pg-catalog (values local-lc nil skind raw-schema))
-      (:unknown (values local-lc nil skind raw-schema))
+      (:temp (values key-lc t skind raw-schema))
+      ((:main :user) (values key-lc nil skind raw-schema))
+      (:pg-catalog (values key-lc nil skind raw-schema))
+      (:unknown (values key-lc nil skind raw-schema))
       (:unqualified
        (if temp-p-supplied-p
-           (values local-lc (not (null temp)) skind raw-schema)
+           (values key-lc (not (null temp)) skind raw-schema)
            (let ((tht (asql-db-temp-tables db))
                  (tvht (asql-db-temp-views db))
                  (tiht (gethash db *db-temp-inherits*)))
-             (if (or (and tht (gethash local-lc tht))
-                     (and tvht (gethash local-lc tvht))
-                     (and tiht (gethash local-lc tiht)))
-                 (values local-lc t skind raw-schema)
-                 (values local-lc nil skind raw-schema))))))))
+             (if (or (and tht (gethash key-lc tht))
+                     (and tvht (gethash key-lc tvht))
+                     (and tiht (gethash key-lc tiht)))
+                 (values key-lc t skind raw-schema)
+                 (values key-lc nil skind raw-schema))))))))
 
 (defun %pg-inherits-ancestor-p-locked (db target-lc target-temp-p start-lc start-temp-p
                                        &optional visited)
@@ -2722,7 +2800,7 @@ dirty for permanent entries, and returns a fresh deep copy."
         ((eq cskind :unknown)
          (error 'sql-runtime-error :code "3F000"
                 :message (format nil "schema \"~A\" does not exist" craw-schema)))
-        ((and temp (eq cskind :main))
+        ((and temp (member cskind '(:main :user) :test #'eq))
          (error 'sql-runtime-error :code "42601"
                 :message "cannot create temporary relation in non-temporary schema"))
         ((zerop (length child-lc))

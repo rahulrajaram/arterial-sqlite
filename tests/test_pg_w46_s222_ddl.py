@@ -454,6 +454,124 @@ class TestW46S222SchemaCatalog(unittest.TestCase):
         out = _run_lisp(expr, dialect="sqlite")
         self.assertIn("SCHEMA_SQLITE_PARITY_OK", out)
 
+    def test_user_schema_partitions_and_inherits(self) -> None:
+        expr = r'''
+(labels ((assert-true (cond msg)
+           (unless cond
+             (error "ASSERT FAILED: ~A" msg)))
+         (assert-err-code (thunk expected-code msg)
+           (let ((got nil))
+             (handler-case (funcall thunk)
+               (sql-runtime-error (c)
+                 (setq got (asql.util:asql-error-code c))))
+             (unless (and got (string= got expected-code))
+               (error "ASSERT ERR FAILED (~A): expected ~A got ~A"
+                      msg expected-code got))))
+         (make-int-tbl (name)
+           (make-asql-table
+            :name name
+            :columns (vector (make-colinfo :name "id" :type "INT"))
+            :rows nil)))
+  (let ((db (open-db ":memory:"))
+        (b1 (make-asql-partition-bound :kind :range :from '(1) :to '(10)))
+        (bad-stmt (asql.sql:parse-sql "CREATE TABLE nosuch.t (id INT)")))
+    (register-schema db "fkpart0")
+    (setf (gethash "fkpart0.fk_part" (asql-db-tables db)) (make-int-tbl "fk_part"))
+    (setf (gethash "fkpart0.base" (asql-db-tables db)) (make-int-tbl "base"))
+    (setf (gethash "fkpart0.child" (asql-db-tables db)) (make-int-tbl "child"))
+
+    ;; 1. Partitioned table + partition in user-registered schema fkpart0
+    (let ((pdef (register-partitioned-table db "fkpart0.fk_part" :range '("id"))))
+      (assert-true (equal (asql-partition-def-parent pdef) "fkpart0.fk_part")
+                   "partitioned parent keyed as fkpart0.fk_part"))
+    (assert-true (find-partition-def db "FKPART0.FK_PART")
+                 "case-insensitive lookup in fkpart0")
+
+    (exec-pg-create-partition-of db "fkpart0.fk_part_1" "fkpart0.fk_part" b1)
+    (assert-true (gethash "fkpart0.fk_part_1" (asql-db-tables db))
+                 "fkpart0.fk_part_1 created in main tables")
+    (assert-true (equal (find-partition-for-row db "fkpart0.fk_part" '(5))
+                        "fkpart0.fk_part_1")
+                 "row routing finds fkpart0.fk_part_1")
+    (assert-true (equal (pg-collect-partition-descendants db "fkpart0.fk_part")
+                        '(("fkpart0.fk_part_1" . nil)))
+                 "descendants report fkpart0.fk_part_1")
+    (multiple-value-bind (targets expanded)
+        (with-type-catalog-lock
+          (%pg-expand-drop-table-names-locked db '("fkpart0.fk_part")))
+      (assert-true (equal targets '(("fkpart0.fk_part" . nil))) "drop target fkpart0.fk_part")
+      (assert-true (member "fkpart0.fk_part_1" expanded :test #'string=)
+                   "drop expansion preserves fkpart0. prefix"))
+
+    ;; Detach & re-attach in user schema
+    (exec-pg-detach-partition db "fkpart0.fk_part" "fkpart0.fk_part_1")
+    (assert-true (null (pg-collect-partition-descendants db "fkpart0.fk_part"))
+                 "detached fkpart0.fk_part_1")
+    (exec-pg-attach-partition db "fkpart0.fk_part" "fkpart0.fk_part_1" b1)
+    (assert-true (equal (pg-collect-partition-descendants db "fkpart0.fk_part")
+                        '(("fkpart0.fk_part_1" . nil)))
+                 "re-attached fkpart0.fk_part_1")
+
+    ;; 2. Inheritance in user schema
+    (register-inherits db "fkpart0.child" '("fkpart0.base"))
+    (assert-true (equal (find-inherits-parents db "fkpart0.child")
+                        '(("fkpart0.base" . nil)))
+                 "inherits parent keyed as fkpart0.base")
+    (assert-true (equal (collect-inherits-descendants db "fkpart0.base")
+                        '(("fkpart0.child" . nil)))
+                 "inherits descendant keyed as fkpart0.child")
+
+    ;; 3. TEMP forbidden in user schema (42601)
+    (assert-err-code
+     (lambda () (register-partitioned-table db "fkpart0.fk_part" :range '("id") :temp t))
+     "42601" "temp partitioned table in user schema rejected")
+    (assert-err-code
+     (lambda () (exec-pg-create-partition-of db "fkpart0.fk_part_t" "fkpart0.fk_part" b1 :temp t))
+     "42601" "temp partition in user schema rejected")
+    (assert-err-code
+     (lambda () (register-inherits db "fkpart0.child_t" '("fkpart0.base") :temp t))
+     "42601" "temp inherits in user schema rejected")
+
+    ;; 4. Unregistered schema & information_schema still raise 3F000
+    (dolist (bad '("nosuch.t" "information_schema.t"))
+      (assert-err-code
+       (lambda () (register-partitioned-table db bad :range '("id")))
+       "3F000" (format nil "register-partitioned-table rejects ~A" bad))
+      (assert-err-code
+       (lambda () (exec-pg-create-partition-of db bad "fkpart0.fk_part" b1))
+       "3F000" (format nil "create-partition-of child rejects ~A" bad))
+      (assert-err-code
+       (lambda () (exec-pg-create-partition-of db "fkpart0.fk_part_2" bad b1))
+       "3F000" (format nil "create-partition-of parent rejects ~A" bad))
+      (assert-err-code
+       (lambda () (exec-pg-attach-partition db bad "fkpart0.fk_part_1" b1))
+       "3F000" (format nil "attach-partition parent rejects ~A" bad))
+      (assert-err-code
+       (lambda () (exec-pg-detach-partition db "fkpart0.fk_part" bad))
+       "3F000" (format nil "detach-partition child rejects ~A" bad))
+      (assert-err-code
+       (lambda () (register-inherits db bad '("fkpart0.base")))
+       "3F000" (format nil "register-inherits child rejects ~A" bad))
+      (assert-err-code
+       (lambda () (register-inherits db "fkpart0.child2" (list bad)))
+       "3F000" (format nil "register-inherits parent rejects ~A" bad)))
+    (assert-err-code
+     (lambda () (exec-pg-create-partitioned-table db bad-stmt :range '("id")))
+     "3F000" "exec-pg-create-partitioned-table rejects nosuch.t")
+
+    ;; 5. CASCADE drop of fkpart0 cleans partition and inherits catalog entries
+    (let ((deps (drop-schema db '("fkpart0") :cascade t)))
+      (assert-true (member '(:partition . "fkpart0.fk_part") deps :test #'equal)
+                   "drop-schema reports fkpart0.fk_part partition")
+      (assert-true (member '(:inherits . "fkpart0.child") deps :test #'equal)
+                   "drop-schema reports fkpart0.child inherits"))
+    (assert-true (null (find-partition-def db "fkpart0.fk_part")) "partition removed on drop-schema")
+    (assert-true (null (find-inherits-parents db "fkpart0.child")) "inherits removed on drop-schema")
+    (format t "USER_SCHEMA_PART_INHERITS_OK~%")))
+'''
+        out = _run_lisp(expr, dialect="pg")
+        self.assertIn("USER_SCHEMA_PART_INHERITS_OK", out)
+
 
 if __name__ == "__main__":
     unittest.main()
