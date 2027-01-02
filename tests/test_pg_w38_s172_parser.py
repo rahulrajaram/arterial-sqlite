@@ -92,7 +92,7 @@ class TestWave38S172Parser(unittest.TestCase):
         self.assertEqual(lines["CHAR5_KW_ARR"], "CHAR(5)[]")
         self.assertEqual(lines["CHAR5_SCALAR"], "CHAR(5)")
         self.assertEqual(lines["CHAR_BARE"], "CHAR")
-        self.assertEqual(lines["VARCHAR5_ARR"], "CHARACTER VARYING[]")
+        self.assertEqual(lines["VARCHAR5_ARR"], "CHARACTER VARYING(5)[]")
 
     def test_json_and_jsonb_to_record_char5_padding(self) -> None:
         out = _run_lisp(

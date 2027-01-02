@@ -1346,6 +1346,57 @@ splitting a multi-byte UTF-8 sequence, matching PostgreSQL name semantics."
           (return-from pg-truncate-name (subseq s 0 i)))
         (incf bytes w)))))
 
+(defun pg-parse-char-cast-type (ty)
+  "Parse PG CHAR/CHARACTER/BPCHAR/VARCHAR/CHARACTER VARYING [(n)] cast type.
+Returns (VALUES kind has-mod max-len) where KIND is :bpchar or :varchar,
+HAS-MOD is T when a parenthesized integer length was supplied, and MAX-LEN is
+that integer (possibly <= 0) or NIL; returns NIL otherwise."
+  (when (stringp ty)
+    (let* ((u (string-upcase (pg-trim-ws ty)))
+           (paren (position #\( u))
+           (base (if paren (pg-trim-ws (subseq u 0 paren)) u))
+           (kind (cond
+                   ((member base '("CHAR" "CHARACTER" "BPCHAR") :test #'string=) :bpchar)
+                   ((member base '("VARCHAR" "CHARACTER VARYING") :test #'string=) :varchar)
+                   (t nil))))
+      (when kind
+        (if (null paren)
+            (values kind nil nil)
+            (let ((close (position #\) u :start (1+ paren))))
+              (when (and close (= close (1- (length u))))
+                (let* ((inner (pg-trim-ws (subseq u (1+ paren) close)))
+                       (n (length inner)))
+                  (when (> n 0)
+                    (let ((start (if (or (char= (char inner 0) #\-)
+                                         (char= (char inner 0) #\+))
+                                     1
+                                     0))
+                          (ok t))
+                      (when (< start n)
+                        (do ((i start (1+ i)))
+                            ((>= i n))
+                          (unless (digit-char-p (char inner i))
+                            (setq ok nil)
+                            (return)))
+                        (when ok
+                          (values kind t (parse-integer inner))))))))))))))
+
+(defun pg-format-char-cast (s kind has-mod max-len)
+  "Apply explicit PostgreSQL CHAR(N)/BPCHAR(N)/VARCHAR(N) cast semantics to string S.
+Unbounded types (HAS-MOD NIL) return S unchanged. MAX-LEN <= 0 raises SQLSTATE 22023.
+Longer strings are silently truncated to MAX-LEN characters (explicit CAST semantics,
+not implicit/column 22001). Shorter :bpchar values are right-padded with ASCII spaces."
+  (cond
+    ((not has-mod) s)
+    ((<= max-len 0)
+     (error 'sql-runtime-error :code "22023"
+            :message (format nil "length for type ~A must be at least 1"
+                             (if (eq kind :bpchar) "char" "varchar"))))
+    ((> (length s) max-len) (subseq s 0 max-len))
+    ((and (eq kind :bpchar) (< (length s) max-len))
+     (concatenate 'string s (make-string (- max-len (length s)) :initial-element #\Space)))
+    (t s)))
+
 (defun sql-cast-pg (v type)
   "PostgreSQL strict CAST semantics (assumes V is non-NULL)."
   (let ((ty (string-upcase (pg-trim-ws type))))
@@ -1423,15 +1474,18 @@ splitting a multi-byte UTF-8 sequence, matching PostgreSQL name semantics."
                       s)))))
           ((string= ty "NAME")
            (pg-truncate-name (sql-to-text v)))
-          ((member ty '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER")
-                   :test #'string=)
+          ((string= ty "TEXT")
            (sql-to-text v))
           ((member ty '("BLOB" "BYTEA") :test #'string=)
            (cond ((sql-blob-p v) v)
                  ((stringp v) (pg-parse-bytea v))
                  (t (pg-parse-bytea (sql-to-text v)))))
-          (t (error 'sql-unsupported-error
-                    :message (format nil "CAST to ~A is not supported" type))))))
+          (t
+           (multiple-value-bind (kind has-mod max-len) (pg-parse-char-cast-type ty)
+             (if kind
+                 (pg-format-char-cast (sql-to-text v) kind has-mod max-len)
+                 (error 'sql-unsupported-error
+                        :message (format nil "CAST to ~A is not supported" type))))))))
 
 (defun sql-cast (v type)
   (if (sql-null-p v)
