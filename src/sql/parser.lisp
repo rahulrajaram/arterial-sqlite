@@ -5843,8 +5843,6 @@ and raise 0A000."
                         ((eq tag :unsupported)
                          (unsupported "statement ~A is not supported" (string-upcase (svref *tvals* pos))))
                         (t (syntax-err "expected a SQL statement"))))))))))
-    (when (and (postgres-dialect-p) (%pg-zero-col-query-p stmt))
-      (unsupported "zero-column SELECT output is not supported"))
     stmt))
 
 (defun skip-semicolons ()

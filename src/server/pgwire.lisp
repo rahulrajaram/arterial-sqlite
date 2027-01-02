@@ -1375,21 +1375,28 @@
         (= code 95)
         (>= code 128))))
 
+(defun pg-dollar-ident-char-p (ch)
+  "True when CH is a PostgreSQL unquoted identifier character ([A-Za-z0-9_$\\x80-\\xff])."
+  (or (char= ch #\$) (pg-dollar-tag-cont-p ch)))
+
 (defun pg-match-dollar-tag-end (sql start n)
   "If SQL[START..] begins a PostgreSQL dollar-quote delimiter ($$ or $tag$),
-return the index of its closing '$'; otherwise NIL."
-  (let ((j (1+ start)))
-    (when (< j n)
-      (let ((c1 (char sql j)))
-        (cond
-          ((char= c1 #\$) j)
-          ((pg-dollar-tag-start-p c1)
-           (incf j)
-           (loop while (and (< j n) (pg-dollar-tag-cont-p (char sql j)))
-                 do (incf j))
-           (when (and (< j n) (char= (char sql j) #\$))
-             j))
-          (t nil))))))
+return the index of its closing '$'; otherwise NIL.
+A dollar-quote cannot start immediately after an identifier character."
+  (when (and (or (zerop start)
+                 (not (pg-dollar-ident-char-p (char sql (1- start)))))
+             (< (1+ start) n))
+    (let* ((j (1+ start))
+           (c1 (char sql j)))
+      (cond
+        ((char= c1 #\$) j)
+        ((pg-dollar-tag-start-p c1)
+         (incf j)
+         (loop while (and (< j n) (pg-dollar-tag-cont-p (char sql j)))
+               do (incf j))
+         (when (and (< j n) (char= (char sql j) #\$))
+           j))
+        (t nil)))))
 
 (defun pg-skip-dollar-quoted (sql start delim-end n)
   "Return the index just past the closing delimiter matching SQL[START..DELIM-END],

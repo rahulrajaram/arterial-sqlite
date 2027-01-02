@@ -2290,6 +2290,12 @@ during tx-replay-into-shared regardless of later shadowing)."
                              (and (gethash b (db-temp-tables db)) t)))
                          names))))
     ((stmt-drop-view-p stmt) (and (gethash (stmt-drop-view-name stmt) (db-temp-views db)) t))
+    ((%stmt-drop-type-p stmt)
+     (let ((names (and (fboundp 'asql.sql::stmt-drop-type-names)
+                       (funcall 'asql.sql::stmt-drop-type-names stmt))))
+       (and names
+            (every (lambda (tn) (%type-name-temp-p db tn))
+                   names))))
     ((stmt-create-trigger-p stmt)
      (or (and (stmt-create-trigger-temp stmt) t)
          (%stmt-target-temp-p db (stmt-create-trigger-table stmt))))
@@ -2399,6 +2405,42 @@ own definition reads a temp table IS caught."
              (%query-touches-temp-p db (stmt-with-query query) inner))))
       (t nil))))
 
+(defun %type-name-temp-p (db tn)
+  "T when type name TN is pg_temp./temp.-qualified or resolves to a TEMP composite type in DB."
+  (when (stringp tn)
+    (or (eq (%pg-parse-type-name tn) :temp)
+        (let ((ty (find-composite-type db tn)))
+          (and ty (asql-type-temp ty) t)))))
+
+(defvar *tx-drop-type-perm-names* (%make-weak-db-table)
+  "Weak map ASQL-DB -> (stmt . perm-names) captured pre-drop for mixed DROP TYPE replay.")
+
+(defun %tx-rewrite-drop-type-perm (db stmt)
+  "For STMT-DROP-TYPE in an isolated tx, return NIL if all targets are temp,
+the original STMT if all targets are permanent, or a rewritten STMT-DROP-TYPE
+containing only permanent target names when mixed."
+  (multiple-value-bind (saved saved-found)
+      (with-type-catalog-lock
+        (let ((entry (gethash db *tx-drop-type-perm-names*)))
+          (remhash db *tx-drop-type-perm-names*)
+          (if (and entry (eq (car entry) stmt))
+              (values (cdr entry) t)
+              (values nil nil))))
+    (let* ((names (and (fboundp 'asql.sql::stmt-drop-type-names)
+                       (funcall 'asql.sql::stmt-drop-type-names stmt)))
+           (perm-names (if saved-found
+                           saved
+                           (remove-if (lambda (tn) (%type-name-temp-p db tn)) names))))
+      (cond
+        ((null perm-names) nil)
+        ((= (length perm-names) (length names)) stmt)
+        (t (asql.sql::make-stmt-drop-type
+            :names perm-names
+            :if-exists (and (fboundp 'asql.sql::stmt-drop-type-if-exists)
+                            (funcall 'asql.sql::stmt-drop-type-if-exists stmt))
+            :cascade (and (fboundp 'asql.sql::stmt-drop-type-cascade)
+                          (funcall 'asql.sql::stmt-drop-type-cascade stmt))))))))
+
 (defun %tx-rewrite-truncate-perm (db stmt)
   "For STMT-TRUNCATE in an isolated tx, return NIL if all targets are temp,
 the original STMT if all targets are permanent, or a rewritten STMT-TRUNCATE
@@ -2422,9 +2464,12 @@ containing only resolved permanent target names when mixed."
   (when (and (db-isolated-p db) (asql-db-tx-active db)
              (tx-replayable-p stmt)
              (not (stmt-touches-temp-p db stmt)))
-    (let ((rec-stmt (if (asql.sql::stmt-truncate-p stmt)
-                        (%tx-rewrite-truncate-perm db stmt)
-                        stmt)))
+    (let ((rec-stmt (cond
+                      ((asql.sql::stmt-truncate-p stmt)
+                       (%tx-rewrite-truncate-perm db stmt))
+                      ((%stmt-drop-type-p stmt)
+                       (%tx-rewrite-drop-type-perm db stmt))
+                      (t stmt))))
       (when rec-stmt
         (let ((serials (and (consp *tx-serial-allocs*)
                             (cdr *tx-serial-allocs*)
@@ -2486,14 +2531,16 @@ containing only resolved permanent target names when mixed."
 
 (defun %type-tx-commit (db)
   (with-type-catalog-lock
-    (remhash db *db-type-tx-state*)))
+    (remhash db *db-type-tx-state*)
+    (remhash db *tx-drop-type-perm-names*)))
 
 (defun %type-tx-rollback (db)
   (with-type-catalog-lock
     (multiple-value-bind (state present-p) (gethash db *db-type-tx-state*)
       (when present-p
         (%type-catalog-restore-locked db (car state))
-        (remhash db *db-type-tx-state*)))))
+        (remhash db *db-type-tx-state*)))
+    (remhash db *tx-drop-type-perm-names*)))
 
 (defun %type-tx-savepoint (db name)
   (let* ((key (string-downcase name))
@@ -2674,13 +2721,24 @@ containing only resolved permanent target names when mixed."
                          :if-not-exists (and (fboundp 'asql.sql::stmt-create-type-if-not-exists)
                                              (funcall 'asql.sql::stmt-create-type-if-not-exists stmt)))))
                      ((%stmt-drop-type-p stmt)
-                      (exec-drop-types-multi
-                       db
-                       (funcall 'asql.sql::stmt-drop-type-names stmt)
-                       :if-exists (and (fboundp 'asql.sql::stmt-drop-type-if-exists)
-                                       (funcall 'asql.sql::stmt-drop-type-if-exists stmt))
-                       :cascade (and (fboundp 'asql.sql::stmt-drop-type-cascade)
-                                     (funcall 'asql.sql::stmt-drop-type-cascade stmt))))
+                      (let* ((names (funcall 'asql.sql::stmt-drop-type-names stmt))
+                             (isolated-tx-p (and (db-isolated-p db) (asql-db-tx-active db)))
+                             (perm-names (when isolated-tx-p
+                                           (with-type-catalog-lock
+                                             (remhash db *tx-drop-type-perm-names*))
+                                           (remove-if (lambda (tn) (%type-name-temp-p db tn)) names)))
+                             (res (exec-drop-types-multi
+                                   db
+                                   names
+                                   :if-exists (and (fboundp 'asql.sql::stmt-drop-type-if-exists)
+                                                   (funcall 'asql.sql::stmt-drop-type-if-exists stmt))
+                                   :cascade (and (fboundp 'asql.sql::stmt-drop-type-cascade)
+                                                 (funcall 'asql.sql::stmt-drop-type-cascade stmt)))))
+                        (when (and isolated-tx-p (< (length perm-names) (length names)))
+                          (with-type-catalog-lock
+                            (setf (gethash db *tx-drop-type-perm-names*)
+                                  (cons stmt perm-names))))
+                        res))
                      ((stmt-create-trigger-p stmt) (exec-create-trigger db stmt))
                      ((stmt-drop-trigger-p stmt) (exec-drop-trigger db stmt))
                      ((stmt-alter-add-p stmt)

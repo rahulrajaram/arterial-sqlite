@@ -90,7 +90,6 @@ class TestW33S130UnderscoreArrayAliases(unittest.TestCase):
             ("c_bool" . "boolean[]")
             ("c_numeric" . "numeric[]")
             ("c_varchar" . "varchar[]")
-            ("c_char" . "char[]")
             ("c_bytea" . "bytea[]")
             ("c_date" . "date[]")
             ("c_timestamp" . "timestamp[]")
@@ -110,7 +109,6 @@ class TestW33S130UnderscoreArrayAliases(unittest.TestCase):
                  c_bool _bool,
                  c_numeric _numeric,
                  c_varchar _varchar,
-                 c_char _char,
                  c_bytea _bytea,
                  c_date _date,
                  c_timestamp _timestamp,
@@ -148,6 +146,9 @@ class TestW33S130UnderscoreArrayAliases(unittest.TestCase):
     (assert-sqlstate
      (lambda () (exec-sql db "CREATE TYPE bad_unknown_alias AS (a _no_such_type)"))
      "42704" "_no_such_type in CREATE TYPE")
+    (assert-sqlstate
+     (lambda () (exec-sql db "CREATE TYPE bad_internal_char AS (a _char)"))
+     "42704" "_char (internal \"char\"[]) omitted until supported")
     (assert-true (null (find-composite-type db "bad_arr_of_arr")) "bad_arr_of_arr not stored")
     (assert-true (null (find-composite-type db "bad_pub_alias")) "bad_pub_alias not stored")
 

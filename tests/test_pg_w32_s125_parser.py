@@ -4,9 +4,9 @@
 Verifies directly via `arterial eval` (loading only package/util/lexer/ast/parser):
   - CREATE TYPE jsrec / jsbrec / jpop parse cleanly into stmt-create-type
     (runtime failures are 42704 type lookup / CREATE DOMAIN gaps, not parser bugs)
-  - Zero-column SELECT queries remain cleanly gated with 0A000 in PG mode
-    (pending pgwire.lisp RowDescription(0)/DataRow(0) emission for NIL columns)
-    and rejected with 42601 in SQLite mode
+  - Zero-column SELECT queries parse cleanly in PG mode (Wave 34 S135 unlocked
+    the parser gate after Wave 33 S133 verified RowDescription(0)/DataRow(0))
+    and remain rejected with 42601 in SQLite mode
   - GROUP BY GROUPING SETS (...) and EXPLAIN (COSTS OFF) ... GROUP BY GROUPING SETS (...)
     raise 0A000 instead of 42601 in PG mode, including after a leading grouping expression
   - Plain column named `grouping` in GROUP BY still parses cleanly in PG and SQLite modes
@@ -102,20 +102,29 @@ class TestPgW32S125Parser(unittest.TestCase):
         )
         self.assertEqual(out_jsbrec, "OK create-type name=jsbrec nfields=17")
 
-    def test_zero_col_select_remains_gated_pg_and_syntax_err_sqlite(self):
-        for sql in (
-            "select union select",
-            "select intersect select",
-            "select except select",
-            "select from generate_series(1,5) union all select from generate_series(1,3)",
-            "with cte as materialized (select s from generate_series(1,5) s) "
-            "select from cte union select from cte",
+    def test_zero_col_select_unlocked_pg_and_syntax_err_sqlite(self):
+        for sql, expected in (
+            ("select union select", "OK setop op=union"),
+            ("select intersect select", "OK setop op=intersect"),
+            ("select except select", "OK setop op=except"),
+            (
+                "select from generate_series(1,5) union all select from generate_series(1,3)",
+                "OK setop op=union-all",
+            ),
+            (
+                "with cte as materialized (select s from generate_series(1,5) s) "
+                "select from cte union select from cte",
+                "OK other=",
+            ),
         ):
             out_pg = self._parse_probe(sql, dialect=":postgres")
-            self.assertTrue(
-                out_pg.startswith("ERR 0A000") and "zero-column" in out_pg,
-                f"expected 0A000 zero-column for {sql!r}, got {out_pg!r}",
-            )
+            if expected.endswith("="):
+                self.assertTrue(
+                    out_pg.startswith(expected),
+                    f"expected prefix {expected!r} for {sql!r}, got {out_pg!r}",
+                )
+            else:
+                self.assertEqual(out_pg, expected, f"unexpected parse result for {sql!r}")
 
         out_sq = self._parse_probe("select from t", dialect=":sqlite")
         self.assertTrue(out_sq.startswith("ERR 42601"), out_sq)
