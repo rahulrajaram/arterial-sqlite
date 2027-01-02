@@ -469,7 +469,7 @@ class TestUniqueDeferredHardening(unittest.TestCase):
     (setf (asql-table-rows tbl) (list (vector +sql-null+)))
     (clear-table-row-caches tbl))
 
-  ;; Actual OR IGNORE / OR REPLACE in SQLite dialect remain immediate
+  ;; Actual OR IGNORE / OR REPLACE in PG mode remain immediate (SQLite checked below)
   (s288-exec db "CREATE TABLE oi (i INT4 UNIQUE, t TEXT)")
   (s288-exec db "INSERT INTO oi VALUES (1, 'old')")
   (s288-reg "oi" '(0) "oi_i_key" t t)

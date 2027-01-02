@@ -6184,6 +6184,13 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
                 (values nil nil))))
         (values nil nil))))
 
+(defun %copy-unique-deferrable-plist (plist)
+  (when plist
+    (let ((nm (getf plist :name)))
+      (list :name (if (stringp nm) (copy-seq nm) nm)
+            :deferrable (getf plist :deferrable)
+            :initially-deferred (getf plist :initially-deferred)))))
+
 (defun %unique-deferrable-put-table (db raw-tkey inner-ht)
   "Restore INNER-HT for RAW-TKEY in DB's *DB-UNIQUE-DEFERRABLE* (CoW, for DROP TABLE undo)."
   (let ((canon (and (stringp raw-tkey) (%pg-w54-norm-ident-key raw-tkey))))
@@ -6194,7 +6201,7 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
                             (make-hash-table :test 'equal)))
                (icopy (make-hash-table :test 'equal)))
           (maphash (lambda (idxs plist)
-                     (setf (gethash (copy-list idxs) icopy) (copy-list plist)))
+                     (setf (gethash (copy-list idxs) icopy) (%copy-unique-deferrable-plist plist)))
                    inner-ht)
           (setf (gethash canon ht-copy) icopy)
           (setf (gethash db *db-unique-deferrable*) ht-copy))))))
@@ -6286,7 +6293,7 @@ When DEFERRABLE is NIL, unregisters any existing entry for COL-IDXS."
                                                         (if (> i dropped-pos) (1- i) i))
                                                       idxs)))
                                  (setf (gethash (sort shifted #'<) new-inner)
-                                       (copy-list plist)))))
+                                       (%copy-unique-deferrable-plist plist)))))
                            inner)
                   (if (> (hash-table-count new-inner) 0)
                       (setf (gethash canon ht-copy) new-inner)
@@ -6308,7 +6315,7 @@ or NIL otherwise (including in SQLite dialect mode)."
                  (inner (and ht (gethash canon ht)))
                  (plist (and inner (gethash sorted inner))))
             (when plist
-              (copy-list plist))))))))
+              (%copy-unique-deferrable-plist plist))))))))
 
 (export 'pg-unique-constraint-deferrable-info '#:asql.exec)
 
