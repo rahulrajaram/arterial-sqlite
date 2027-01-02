@@ -550,7 +550,23 @@ inner WITH shadowing and expression subqueries)."
               (walk-e (stmt-select-where s) shadowed)
               (dolist (g (stmt-select-group-by s)) (walk-e g shadowed))
               (walk-e (stmt-select-having s) shadowed)
-              (dolist (oi (stmt-select-order-by s)) (walk-e (order-item-expr oi) shadowed)))
+              (dolist (oi (stmt-select-order-by s)) (walk-e (order-item-expr oi) shadowed))
+              (walk-e (stmt-select-limit s) shadowed)
+              (walk-e (stmt-select-offset s) shadowed)
+              (dolist (d (stmt-select-distinct-on s)) (walk-e d shadowed))
+              (dolist (w (stmt-select-windows s))
+                (let ((spec (cdr w)))
+                  (when spec
+                    (dolist (p (asql.sql::window-spec-partition spec))
+                      (walk-e p shadowed))
+                    (dolist (oi (asql.sql::window-spec-order-by spec))
+                      (walk-e (order-item-expr oi) shadowed))
+                    (let ((sb (asql.sql::window-spec-start spec))
+                          (eb (asql.sql::window-spec-end spec)))
+                      (when (and sb (window-bound-expr sb))
+                        (walk-e (window-bound-expr sb) shadowed))
+                      (when (and eb (window-bound-expr eb))
+                        (walk-e (window-bound-expr eb) shadowed)))))))
              ((stmt-setop-p s)
               (walk-s (stmt-setop-left s) shadowed)
               (walk-s (stmt-setop-right s) shadowed)
@@ -723,7 +739,11 @@ Returns (values COLUMN-NAMES ROWS)."
        (let ((*cte-env* env)) (exec-select body db params nil)))
       (t
        (when (postgres-dialect-p)
-         (%validate-recursive-cte-term body last-arm name))
+         (%validate-recursive-cte-term body last-arm name)
+         (dolist (a (butlast arms))
+           (when (member name (%cte-stmt-refs a (list name)) :test #'string-equal)
+             (error 'sql-runtime-error :code "42P19"
+                    :message (format nil "circular reference: ~A" name)))))
        ;; ---- anchor: the arms before the recursive one, evaluated once ------
        (let ((cols nil)
              (anchor nil)
@@ -7659,6 +7679,97 @@ TIMESTAMP or TIMESTAMPTZ."
                       (return t)))))))))))
     (t nil)))
 
+(defun %pg-ast-expr-json-type (expr from db)
+  "Return \"json\" or \"jsonb\" when SELECT-list AST expression EXPR in a query
+with FROM/DB is provably a PostgreSQL JSON or JSONB value, else NIL."
+  (cond
+    ((null expr) nil)
+    ((cast-expr-p expr)
+     (let ((ty (cast-expr-type expr)))
+       (cond
+         ((and (fboundp '%pg-jsonb-type-name-p) (%pg-jsonb-type-name-p ty)) "jsonb")
+         ((and (fboundp '%pg-json-type-name-p) (%pg-json-type-name-p ty)) "json")
+         (t nil))))
+    ((func-expr-p expr)
+     (let ((fn (string-downcase (func-expr-name expr))))
+       (cond
+         ((member fn '("to_json" "array_to_json" "row_to_json"
+                       "json_build_object" "json_build_array"
+                       "json_object" "json_agg" "json_object_agg"
+                       "json_strip_nulls")
+                  :test #'string=)
+          "json")
+         ((member fn '("to_jsonb" "jsonb_build_object" "jsonb_build_array"
+                       "jsonb_object" "jsonb_agg" "jsonb_object_agg"
+                       "jsonb_strip_nulls" "jsonb_set" "jsonb_set_lax"
+                       "jsonb_insert")
+                  :test #'string=)
+          "jsonb")
+         ((member fn '("coalesce" "nullif" "ifnull") :test #'string=)
+          (some (lambda (a) (%pg-ast-expr-json-type a from db))
+                (func-expr-args expr)))
+         (t nil))))
+    ((col-expr-p expr)
+     (let ((tbl-alias (col-expr-table expr))
+           (cname (col-expr-name expr)))
+       (if tbl-alias
+           (%pg-from-col-json-type (%pg-find-from-node-by-alias from tbl-alias)
+                                   cname db)
+           (%pg-from-col-json-type from cname db))))
+    (t nil)))
+
+(defun %pg-from-col-json-type (from cname db)
+  "Return \"json\" or \"jsonb\" when output column CNAME from FROM subtree is
+provably a PostgreSQL JSON or JSONB column, else NIL."
+  (cond
+    ((or (null from) (null cname)) nil)
+    ((join-ref-p from)
+     (or (%pg-from-col-json-type (join-ref-left from) cname db)
+         (%pg-from-col-json-type (join-ref-right from) cname db)))
+    ((table-ref-p from)
+     (let* ((schema (asql.sql::table-ref-schema from))
+            (tname (table-ref-name from))
+            (tbl (when (and db (db-schema-visible-p db schema))
+                   (find-table db (db-qual-name schema tname)))))
+       (when tbl
+         (let ((ci (find cname (asql-table-columns tbl)
+                         :key #'colinfo-name :test #'string-equal)))
+           (when ci
+             (let ((ty (colinfo-type ci)))
+               (cond
+                 ((and (fboundp '%pg-jsonb-type-name-p) (%pg-jsonb-type-name-p ty)) "jsonb")
+                 ((and (fboundp '%pg-json-type-name-p) (%pg-json-type-name-p ty)) "json")
+                 (t nil))))))))
+    ((subquery-ref-p from)
+     (multiple-value-bind (subq col-aliases wrapped-p)
+         (%pg-unwrap-col-alias-subquery (subquery-ref-query from))
+       (let ((target-name cname))
+         (when (and wrapped-p col-aliases (stmt-select-p subq))
+           (let ((pos (position cname col-aliases :test #'string-equal)))
+             (when (and pos (< pos (length (stmt-select-columns subq))))
+               (let ((it (nth pos (stmt-select-columns subq))))
+                 (return-from %pg-from-col-json-type
+                   (%pg-ast-expr-json-type (select-item-expr it)
+                                           (stmt-select-from subq) db))))))
+         (when (stmt-select-p subq)
+           (dolist (it (stmt-select-columns subq) nil)
+             (let ((ex (select-item-expr it))
+                   (al (select-item-alias it)))
+               (cond
+                 ((and al (string-equal al target-name))
+                  (return (%pg-ast-expr-json-type ex (stmt-select-from subq) db)))
+                 ((and (null al) (col-expr-p ex)
+                       (string-equal (col-expr-name ex) target-name))
+                  (return (%pg-ast-expr-json-type ex (stmt-select-from subq) db)))
+                 ((star-expr-p ex)
+                  (let* ((st (star-expr-table ex))
+                         (src (if st
+                                  (%pg-find-from-node-by-alias (stmt-select-from subq) st)
+                                  (stmt-select-from subq))))
+                    (let ((hit (%pg-from-col-json-type src target-name db)))
+                      (when hit (return hit))))))))))))
+    (t nil)))
+
 (defun %pg-compile-row-to-json-proj (expr groups db &optional from)
   "When EXPR is `row_to_json(alias [, pretty])' where ALIAS is a table/subquery
 alias in GROUPS (not a column name), return a closure (lambda (ec) ...) that
@@ -7687,8 +7798,9 @@ renders that group's row as a compact JSON object.  Otherwise return NIL."
                 (let* ((cn (aref cnames i))
                        (ce (make-col-expr :table (car grp) :name cn))
                        (cce (compile-query-expr ce groups db))
-                       (ts-p (when from-node (%pg-from-col-timestamp-p from-node cn db))))
-                  (setf (aref col-specs i) (list cn cce ts-p))))
+                       (ts-p (when from-node (%pg-from-col-timestamp-p from-node cn db)))
+                       (json-ty (when from-node (%pg-from-col-json-type from-node cn db))))
+                  (setf (aref col-specs i) (list cn cce ts-p json-ty))))
               (lambda (ec)
                 (let ((pretty-val (when pretty-expr (eval-expr pretty-expr ec))))
                   (if (and pretty-expr (sql-null-p pretty-val))
@@ -7700,9 +7812,13 @@ renders that group's row as a compact JSON object.  Otherwise return NIL."
                                  (cn (first spec))
                                  (cce (second spec))
                                  (ts-p (third spec))
+                                 (json-ty (fourth spec))
                                  (val (eval-expr cce ec))
                                  (jn (cond
                                        ((sql-null-p val) (make-jnode :kind :null))
+                                       ((and json-ty (fboundp '%pg-to-json-typed))
+                                        (make-jnode :kind :raw-num
+                                                    :val (%pg-to-json-typed val json-ty)))
                                        ((or ts-p
                                             (and (fboundp '%pg-timestamp-ast-p)
                                                  (%pg-timestamp-ast-p cce ec)))
