@@ -2439,6 +2439,86 @@ installs a fresh column vector, so entries invalidate automatically.")
   "T when any column of TBL has a DEFAULT expression or generated-column expression."
   (svref (%cached-table-col-meta (asql-table-columns tbl)) 3))
 
+(defun %pg-normalize-insert-array-val (col v)
+  "Normalize a PostgreSQL array literal string V for array column COL.
+Enforces CHAR(N)/CHARACTER(N)/BPCHAR(N)/VARCHAR(N)/CHARACTER VARYING(N) length
+limits (SQLSTATE 22001) and CHAR(N) space-padding; delegates other supported
+array element types to %PG-CAST-ARRAY."
+  (when (and (stringp v) (fboundp '%pg-array-type-name-p))
+    (let ((ct (colinfo-type col)))
+      (when (and (stringp ct) (%pg-array-type-name-p ct))
+        (let* ((elem-type (%pg-array-elem-type ct))
+               (u (and elem-type (string-upcase (pg-trim-ws elem-type)))))
+          (when u
+            (when (and (fboundp '%pg-json-parse-type-mod)
+                       (fboundp '%pg-json-pad-or-check-char)
+                       (fboundp '%pg-extract-array-bounds-nd)
+                       (fboundp '%pg-parse-array-tree))
+              (multiple-value-bind (base mod) (%pg-json-parse-type-mod elem-type)
+                (let ((bpchar-p (member base '("CHAR" "CHARACTER" "BPCHAR") :test #'string=))
+                      (varchar-p (member base '("VARCHAR" "CHARACTER VARYING") :test #'string=)))
+                  (when (and (or bpchar-p varchar-p)
+                             (or mod (member base '("CHAR" "CHARACTER") :test #'string=)))
+                    (let* ((effective-mod (or mod (if bpchar-p 1 nil)))
+                           (pretty (if bpchar-p "character" "character varying"))
+                           (trimmed (pg-trim-ws v)))
+                      (multiple-value-bind (body has-bounds bounds)
+                          (%pg-extract-array-bounds-nd trimmed)
+                        (multiple-value-bind (tree dims)
+                            (%pg-parse-array-tree body v)
+                          (when has-bounds
+                            (when (or (null dims)
+                                      (/= (length bounds) (length dims)))
+                              (error 'sql-runtime-error :code "22P02"
+                                     :message (format nil "malformed array literal: \"~A\"" v)))
+                            (loop for (lb . ub) in bounds
+                                  for d in dims do
+                              (when (/= (1+ (- ub lb)) d)
+                                (error 'sql-runtime-error :code "22P02"
+                                       :message (format nil "malformed array literal: \"~A\"" v)))))
+                          (when (null dims)
+                            (return-from %pg-normalize-insert-array-val "{}"))
+                          (labels ((render-node (node depth-rem)
+                                     (if (= depth-rem 0)
+                                         (if (sql-null-p node)
+                                             "NULL"
+                                             (%pg-format-array-elem
+                                              (%pg-json-pad-or-check-char
+                                               (sql-to-text node) effective-mod bpchar-p pretty)))
+                                         (%pg-format-array-values
+                                          (mapcar (lambda (ch) (render-node ch (1- depth-rem)))
+                                                  node)))))
+                            (let ((formatted (render-node tree (length dims)))
+                                  (emit-bounds (and has-bounds
+                                                    (some (lambda (b) (/= (car b) 1)) bounds))))
+                              (return-from %pg-normalize-insert-array-val
+                                (if emit-bounds
+                                    (with-output-to-string (out)
+                                      (dolist (b bounds)
+                                        (format out "[~D:~D]" (car b) (cdr b)))
+                                      (write-char #\= out)
+                                      (write-string formatted out))
+                                    formatted)))))))))))
+            (when (fboundp '%pg-cast-array)
+              (multiple-value-bind (res handled) (%pg-cast-array v ct)
+                (when handled
+                  (return-from %pg-normalize-insert-array-val res)))))))))
+  v)
+
+(defun %pg-normalize-insert-array-row (tbl row idxs)
+  "In PostgreSQL dialect, normalize array-literal values in ROW for columns IDXS."
+  (when (and (postgres-dialect-p) (fboundp '%pg-array-type-name-p))
+    (let ((cols (asql-table-columns tbl)))
+      (dolist (i idxs)
+        (let* ((col (aref cols i))
+               (ct (colinfo-type col))
+               (ov (aref row i)))
+          (when (and (stringp ov) (stringp ct) (%pg-array-type-name-p ct))
+            (let ((nv (%pg-normalize-insert-array-val col ov)))
+              (unless (eq nv ov)
+                (setf (aref row i) nv))))))))
+  row)
+
 (defun insert-candidate-rows (db stmt tbl idxs params)
   "Evaluate the VALUES / SELECT / DEFAULT VALUES source of STMT into the list of
 proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritten)."
@@ -2490,6 +2570,7 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                    (error 'sql-runtime-error :code "42601"
                           :message (format nil "INSERT has ~D values for ~D columns"
                                            (length rexprs) (length idxs))))
+                 (%pg-normalize-insert-array-row tbl row idxs)
                  (return-from insert-candidate-rows (list row))))))
          (let ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
            (dolist (rexprs srows)
@@ -2514,6 +2595,7 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                    ((null is))
                  (unless (eq (car vs) :default)
                    (setf (aref row (car is)) (car vs))))
+               (%pg-normalize-insert-array-row tbl row idxs)
                (when has-def-gen
                  (compute-generated-columns tbl row db params))
                (push row rows))))))
@@ -2534,6 +2616,7 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                   (i 0 (1+ i)))
                  ((null is))
                (setf (aref row (car is)) (aref r i)))
+             (%pg-normalize-insert-array-row tbl row idxs)
              (compute-generated-columns tbl row db params)
              (push row rows)))))
       (t (error 'sql-syntax-error :message "INSERT requires VALUES or SELECT")))
