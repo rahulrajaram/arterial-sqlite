@@ -207,13 +207,13 @@ class TestW57S273Parser(unittest.TestCase):
     (assert-true (join-ref-p rhs) "rhs join-ref")
     (assert-equal (join-ref-using-alias rhs) "j" "implicit alias j"))
 
-  ;; Column alias list -> crisp 0A000 (join:89, join:93, join:3097)
-  (assert-err "SELECT ii, tt, kk FROM (J1_TBL CROSS JOIN J2_TBL) AS tx (ii, jj, tt, ii2, kk)"
-              "0A000" "join:89 col alias list 0A000")
-  (assert-err "SELECT tx.ii, tx.jj, tx.kk FROM (J1_TBL t1 (a, b, c) CROSS JOIN J2_TBL t2 (d, e)) AS tx (ii, jj, tt, ii2, kk)"
-              "0A000" "join:93 col alias list 0A000")
-  (assert-err "SELECT * FROM (int8_tbl i cross join int4_tbl j) ss(a,b,c,d)"
-              "0A000" "join:3097 col alias list 0A000")
+  ;; Column alias list on paren join parses cleanly via %pg-col-alias-sentinel-ref (W60 S285)
+  (let ((st (parse-sql "SELECT ii, tt, kk FROM (J1_TBL CROSS JOIN J2_TBL) AS tx (ii, jj, tt, ii2, kk)")))
+    (assert-true (subquery-ref-p (stmt-select-from st)) "join:89 wrapped subquery-ref"))
+  (let ((st (parse-sql "SELECT tx.ii, tx.jj, tx.kk FROM (J1_TBL t1 (a, b, c) CROSS JOIN J2_TBL t2 (d, e)) AS tx (ii, jj, tt, ii2, kk)")))
+    (assert-true (subquery-ref-p (stmt-select-from st)) "join:93 wrapped subquery-ref"))
+  (let ((st (parse-sql "SELECT * FROM (int8_tbl i cross join int4_tbl j) ss(a,b,c,d)")))
+    (assert-true (subquery-ref-p (stmt-select-from st)) "join:3097 wrapped subquery-ref"))
 
   ;; Outer alias over inner USING (...) AS x preserves 0A000 (join:135, join:664)
   (assert-err "SELECT * FROM (J1_TBL JOIN J2_TBL USING (i) AS x) AS xx WHERE x.i = 1"
@@ -251,7 +251,7 @@ class TestW57S273Parser(unittest.TestCase):
                     # Read untruncated line if wave56 truncated with "..."
                     if "..." in sql and os.path.exists(os.path.join(PG17_SQL_DIR, f"{suite}.sql")):
                         sql = _read_sql_stmt(f"{suite}.sql", int(ln))
-                    if (suite, ln) in {("join", 89), ("join", 93), ("join", 3097), ("join", 135), ("join", 664)}:
+                    if (suite, ln) in {("join", 135), ("join", 664)}:
                         expect_0a000.append((label, sql))
                     elif (suite, ln) == ("subselect", 471):
                         # Gets past parenthesized join alias; hits unrelated TABLESAMPLE SYSTEM (...) 42601.
@@ -263,7 +263,7 @@ class TestW57S273Parser(unittest.TestCase):
         parse_ok.append(("transactions:L284", "CLOSE c"))
 
         self.assertGreaterEqual(len(parse_ok), 35, f"expected >=35 parse_ok cases, got {len(parse_ok)}")
-        self.assertEqual(len(expect_0a000), 5, f"expected 5 0A000 cases, got {expect_0a000}")
+        self.assertEqual(len(expect_0a000), 2, f"expected 2 0A000 cases, got {expect_0a000}")
 
         forms = []
         for label, sql in parse_ok:

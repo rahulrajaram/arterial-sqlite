@@ -3939,11 +3939,15 @@ table factor starting at the LATERAL keyword."
                  (when alias
                    (cond
                      ((and (postgres-dialect-p) *pg-enable-next-ast* (join-ref-p inner))
-                      (when col-aliases
-                        (unsupported "column alias list on a parenthesized join is not supported"))
                       (when (join-ref-using-alias inner)
                         (unsupported "alias on a parenthesized join is not supported"))
-                      (setf (join-ref-using-alias inner) alias))
+                      (if col-aliases
+                          (setq inner (%pg-col-alias-sentinel-ref
+                                       (make-stmt-select
+                                        :columns (list (make-select-item :expr (make-star-expr)))
+                                        :from inner)
+                                       alias col-aliases))
+                          (setf (join-ref-using-alias inner) alias)))
                      (t
                       (unsupported "alias on a parenthesized join is not supported"))))
                  inner)))))

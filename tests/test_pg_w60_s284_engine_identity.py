@@ -348,8 +348,10 @@ class TestPgW60S284EngineIdentity(unittest.TestCase):
                        "trigger tgt_bd preserved explicit 42")
 
             ;; Writable CTE INSERT into ALWAYS must NOT inherit outer OVERRIDING SYSTEM VALUE.
+            ;; Use trigger-free outer target so only the CTE's own 428C9 triggers failure.
+            (run-sql "CREATE TABLE src_clean (id INT GENERATED ALWAYS AS IDENTITY, v TEXT)")
             (assert-err (lambda ()
-                          (run-sql "WITH w AS (INSERT INTO tgt_a (id, v) VALUES (88, 'cte') RETURNING id) INSERT INTO src_t (id, v) OVERRIDING SYSTEM VALUE SELECT id, 'x' FROM w"))
+                          (run-sql "WITH w AS (INSERT INTO tgt_a (id, v) VALUES (88, 'cte') RETURNING id) INSERT INTO src_clean (id, v) OVERRIDING SYSTEM VALUE SELECT id, 'x' FROM w"))
                         "428C9" "writable CTE INSERT into ALWAYS still raises 428C9 under outer SYSTEM VALUE")
 
             ;; Unevaluated VALUES preflight: 428C9 fires before division-by-zero in another column.

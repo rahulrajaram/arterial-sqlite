@@ -267,9 +267,15 @@ class TestPgFailedCommitAutoRollbackPgwire(unittest.TestCase):
                 for t, p in frames[err_idx + 1 : -1]
                 if t == b"S"
             ]
-            self.assertEqual(ps_after_err.count(("TimeZone", orig_tz)), 1, frames)
             self.assertEqual(
-                ps_after_err.count(("standard_conforming_strings", orig_scs)), 1, frames
+                [p for p in ps_after_err if p[0] == "TimeZone"],
+                [("TimeZone", orig_tz)],
+                frames,
+            )
+            self.assertEqual(
+                [p for p in ps_after_err if p[0] == "standard_conforming_strings"],
+                [("standard_conforming_strings", orig_scs)],
+                frames,
             )
             self.assertEqual(self._q(c, "SHOW TimeZone")["rows"], [[orig_tz]])
             self.assertEqual(self._q(c, "SHOW standard_conforming_strings")["rows"], [[orig_scs]])
@@ -478,7 +484,11 @@ class TestPgFailedCommitAutoRollbackPgwire(unittest.TestCase):
                 for t, p in frames[err_idx + 1 : -1]
                 if t == b"S"
             ]
-            self.assertEqual(ps_after_err.count(("TimeZone", orig_tz)), 1, frames)
+            self.assertEqual(
+                [p for p in ps_after_err if p[0] == "TimeZone"],
+                [("TimeZone", orig_tz)],
+                frames,
+            )
 
             # Next statement runs normally (NOT 25P02); both sessions see (1,0) and (2,1).
             tz = self._q(c2, "SHOW TimeZone")

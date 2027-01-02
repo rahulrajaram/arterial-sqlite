@@ -294,10 +294,10 @@ class TestW60S285Parser(unittest.TestCase):
                     else:
                         expect_0a000.append((label, sql))
                 elif msg == "column alias list on a parenthesized join is not supported":
-                    expect_0a000.append((label, sql))
+                    expect_42p01.append((label, sql))
 
-        self.assertEqual(len(expect_42p01), 12, f"expected 12 42P01 cases, got {expect_42p01}")
-        self.assertEqual(len(expect_0a000), 17, f"expected 17 0A000 cases, got {expect_0a000}")
+        self.assertEqual(len(expect_42p01), 15, f"expected 15 42P01 cases, got {expect_42p01}")
+        self.assertEqual(len(expect_0a000), 14, f"expected 14 0A000 cases, got {expect_0a000}")
 
         forms = []
         for label, sql in expect_42p01:
@@ -326,7 +326,7 @@ class TestW60S285Parser(unittest.TestCase):
             '    (close-db db)))'
         )
         out = _run_lisp(expr, package="asql.exec")
-        self.assertIn("WAVE59_42P01=12 WAVE59_0A000=17", out)
+        self.assertIn("WAVE59_42P01=15 WAVE59_0A000=14", out)
 
     def test_flag_off_and_sqlite_fail_closed(self) -> None:
         cases = [

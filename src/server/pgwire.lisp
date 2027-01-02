@@ -2173,7 +2173,9 @@ Returns :ROLLBACK-TO for a single `ROLLBACK [TRANSACTION] TO [SAVEPOINT] <name>'
                        :rollback)
                       ((or (asql.sql:stmt-commit-p st)
                            (and (consp st) (eq (car st) :commit-chain)))
-                       :commit)
+                       (if (and (consp st) (eq (car st) :commit-chain))
+                           :commit-chain
+                           :commit))
                       (t nil)))))
         (error () nil)))))
 
@@ -2598,9 +2600,10 @@ SAVEPOINT, COMMIT, and ROLLBACK."
       (pg-raise "25P02"
                 "current transaction is aborted, commands ignored until end of transaction block"))
     (let* ((exec-sql-text
-             (if (and in-failed-tx (eq tx-kind :commit))
-                 "ROLLBACK"
-                 sql))
+             (cond
+               ((and in-failed-tx (eq tx-kind :commit-chain)) "ROLLBACK AND CHAIN")
+               ((and in-failed-tx (eq tx-kind :commit)) "ROLLBACK")
+               (t sql)))
            (was-tx (pg-db-tx-active-p sess))
            (old-effective-tz (pg-session-effective-tz sess))
            (old-effective-scs (pg-session-effective-scs sess))
@@ -2656,8 +2659,18 @@ SAVEPOINT, COMMIT, and ROLLBACK."
                        (pg-reset-tx-gucs-on-rollback
                         sess old-effective-tz old-effective-scs))
                      (error e)))))
-        (when (eq tx-kind :rollback-to)
+        (when (or (eq tx-kind :rollback-to)
+                  (and in-failed-tx (eq tx-kind :commit-chain)))
           (setf (pg-session-failed-tx sess) nil))
+        (when (and in-failed-tx (eq tx-kind :commit-chain))
+          (setf (pg-session-session-tz sess) (pg-session-tx-entry-tz sess)
+                (pg-session-session-scs sess) (pg-session-tx-entry-scs sess)
+                (pg-session-local-tz sess) nil
+                (pg-session-tz-savepoints sess) nil
+                (pg-session-local-scs sess) :unset
+                (pg-session-scs-savepoints sess) nil)
+          (pg-sync-session-tz-to-db sess)
+          (pg-sync-session-scs-to-db sess))
         (let ((now-tx (pg-db-tx-active-p sess)))
           (cond
             ((and (not was-tx) now-tx)
