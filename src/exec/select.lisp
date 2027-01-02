@@ -6334,12 +6334,66 @@ when no matching table exists."
                                   (cast-expr-type base-arg))
                      "record")))
 
+(defun %tvf-anon-row-arg-p (base-arg)
+  "True when BASE-ARG is an uncast ROW(...) constructor."
+  (or (row-expr-p base-arg)
+      (and (func-expr-p base-arg)
+           (stringp (func-expr-name base-arg))
+           (string-equal (func-expr-name base-arg) "row"))))
+
+(defun %tvf-norm-type-name (ty)
+  "Normalize common PG type aliases for anonymous-record column-def matching."
+  (let ((s (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return #\") (or ty "")))))
+    (cond
+      ((member s '("int" "int4" "integer") :test #'string=) "integer")
+      ((member s '("int8" "bigint") :test #'string=) "bigint")
+      ((member s '("int2" "smallint") :test #'string=) "smallint")
+      ((member s '("bool" "boolean") :test #'string=) "boolean")
+      ((member s '("float8" "double precision") :test #'string=) "double precision")
+      ((member s '("float4" "real") :test #'string=) "real")
+      (t s))))
+
+(defun %tvf-anon-row-expr-type (e)
+  "Best-effort PG type name for an element of an anonymous ROW(...) argument."
+  (cond
+    ((cast-expr-p e) (%tvf-norm-type-name (cast-expr-type e)))
+    ((lit-expr-p e)
+     (let ((v (lit-expr-value e)))
+       (cond
+         ((integerp v) "integer")
+         ((stringp v) "text")
+         ((floatp v) "double precision")
+         (t "unknown"))))
+    (t nil)))
+
+(defun %tvf-check-anon-row-col-types (base-arg col-types)
+  "Raise SQLSTATE 42804 when an anonymous ROW(...) base argument's arity or
+known element types do not match query-specified COL-TYPES."
+  (let ((items (if (func-expr-p base-arg)
+                   (func-expr-args base-arg)
+                   (%row-like-items base-arg))))
+    (unless (= (length items) (length col-types))
+      (error 'sql-runtime-error :code "42804"
+             :message "function return row and query-specified return row do not match"))
+    (loop for item in items
+          for cty in col-types
+          for ity = (%tvf-anon-row-expr-type item)
+          when (and ity
+                    (not (string= ity "unknown"))
+                    (not (string= ity (%tvf-norm-type-name cty))))
+            do (error 'sql-runtime-error :code "42804"
+                      :message "function return row and query-specified return row do not match"))))
+
 (defun %tvf-resolve-record-specs (ref has-base-p base-arg db)
   "Resolve (values col-specs default-col-names) for json(b)_populate_record* /
 json(b)_to_record* calls."
   (let ((col-aliases (tvf-ref-col-aliases ref))
         (col-types (tvf-ref-col-types ref)))
     (cond
+      ((and has-base-p col-aliases col-types (%tvf-anon-row-arg-p base-arg))
+       (%tvf-check-anon-row-col-types base-arg col-types)
+       (values (mapcar #'cons col-aliases col-types)
+               (copy-list col-aliases)))
       ((and has-base-p col-aliases col-types (not (%tvf-record-cast-p base-arg)))
        (error 'sql-runtime-error :code "42601"
               :message "a column definition list is redundant for a function returning a named composite type"))
@@ -7525,6 +7579,8 @@ output column aliases only as bare top-level COL-EXPRs."
         ((string= nm "json_each_text") :json-each-text)
         ((string= nm "jsonb_each") :jsonb-each)
         ((string= nm "jsonb_each_text") :jsonb-each-text)
+        ((string= nm "json_populate_recordset") :json-populate-recordset)
+        ((string= nm "jsonb_populate_recordset") :jsonb-populate-recordset)
         (t nil)))))
 
 (defun %pg-json-srf-name (kind)
@@ -7538,11 +7594,52 @@ output column aliases only as bare top-level COL-EXPRs."
     (:json-each "json_each")
     (:json-each-text "json_each_text")
     (:jsonb-each "jsonb_each")
-    (:jsonb-each-text "jsonb_each_text")))
+    (:jsonb-each-text "jsonb_each_text")
+    (:json-populate-recordset "json_populate_recordset")
+    (:jsonb-populate-recordset "jsonb_populate_recordset")))
+
+(defun %pg-eval-json-populate-recordset-vec (kind args ec)
+  "Evaluate PG json_populate_recordset(base, doc) or
+jsonb_populate_recordset(base, doc) in a SELECT list and return a vector of
+formatted composite record strings."
+  (let* ((fname (%pg-json-srf-name kind))
+         (jsonb-p (eq kind :jsonb-populate-recordset))
+         (base-arg (first args))
+         (doc (eval-expr (second args) ec))
+         (db (ectx-db ec))
+         (resolver (%pg-make-catalog-type-resolver db)))
+    (when (%pg-anon-record-cast-p base-arg)
+      (error 'sql-runtime-error :code "0A000"
+             :message (format nil "could not determine row type for result of ~A" fname)))
+    (multiple-value-bind (base-row col-specs check-fn)
+        (if (cast-expr-p base-arg)
+            (multiple-value-bind (specs cfn)
+                (%pg-resolve-populate-record-type db (cast-expr-type base-arg))
+              (values (%pg-eval-populate-base-row-safe base-arg ec) specs cfn))
+            (let ((brow (%pg-eval-populate-base-row-safe base-arg ec)))
+              (unless (and brow (vectorp brow) (not (stringp brow)) (not (sql-blob-p brow)))
+                (error 'sql-runtime-error :code "0A000"
+                       :message (format nil "could not determine row type for result of ~A" fname)))
+              (values brow (%pg-anon-row-col-specs brow) nil)))
+      (let ((rows (if jsonb-p
+                      (%pg-jsonb-populate-recordset-rows
+                       base-row doc col-specs :resolve-type resolver)
+                      (%pg-json-populate-recordset-rows
+                       base-row doc col-specs :resolve-type resolver))))
+        (coerce
+         (mapcar (lambda (rv)
+                   (let ((formatted (%pg-json-format-composite-row rv)))
+                     (when check-fn (funcall check-fn formatted))
+                     formatted))
+                 rows)
+         'vector)))))
 
 (defun %pg-eval-json-srf-vec (kind args ec)
   "Evaluate a PostgreSQL JSON/JSONB set-returning function in a SELECT list
 and return a vector of single-column values."
+  (when (member kind '(:json-populate-recordset :jsonb-populate-recordset))
+    (return-from %pg-eval-json-srf-vec
+      (%pg-eval-json-populate-recordset-vec kind args ec)))
   (let* ((val (eval-expr (first args) ec))
          (rows (ecase kind
                  (:json-object-keys (%pg-json-object-keys-rows val))
@@ -7730,7 +7827,17 @@ generate_series(...) or unnest(...) calls.  Returns (values col-specs srf-specs)
                     (when (%pg-expr-has-gs-p (first args))
                       (error 'sql-unsupported-error :code "0A000"
                              :message (format nil "set-returning functions cannot be nested inside ~A arguments"
-                                              (%pg-json-srf-name kind))))))
+                                              (%pg-json-srf-name kind)))))
+                   ((member kind '(:json-populate-recordset :jsonb-populate-recordset))
+                    (unless (= (length args) 2)
+                      (error 'sql-runtime-error :code "42883"
+                             :message (format nil "function ~A with ~D arguments does not exist"
+                                              (%pg-json-srf-name kind) (length args))))
+                    (dolist (a args)
+                      (when (%pg-expr-has-gs-p a)
+                        (error 'sql-unsupported-error :code "0A000"
+                               :message (format nil "set-returning functions cannot be nested inside ~A arguments"
+                                                (%pg-json-srf-name kind)))))))
                  (let ((idx srf-idx)
                        (cargs (mapcar (lambda (a) (compile-query-expr a groups db)) args)))
                    (incf srf-idx)
