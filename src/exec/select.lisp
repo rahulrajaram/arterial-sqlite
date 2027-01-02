@@ -393,9 +393,96 @@ with NULLs-equal for :INTERSECT-ALL (min(cL, cR)) and :EXCEPT-ALL (max(0, cL - c
                (push r acc))))))
     (t (setop-combine op lrows rrows))))
 
+(defun %setop-collect-select-exprs (stmt)
+  "Collect the SELECT-ITEM expression lists of plain STMT-SELECT arms in a
+setop tree, or NIL if any arm is not a plain STMT-SELECT or contains a star."
+  (cond
+    ((stmt-select-p stmt)
+     (let ((items (stmt-select-columns stmt)))
+       (when (and items
+                  (every (lambda (it)
+                           (and (select-item-p it)
+                                (select-item-expr it)
+                                (not (asql.sql::star-expr-p (select-item-expr it)))))
+                         items))
+         (list (mapcar #'select-item-expr items)))))
+    ((stmt-setop-p stmt)
+     (let ((ls (%setop-collect-select-exprs (stmt-setop-left stmt)))
+           (rs (%setop-collect-select-exprs (stmt-setop-right stmt))))
+       (when (and ls rs)
+         (append ls rs))))
+    (t nil)))
+
+(defun %setop-pg-numeric-target-type (raw)
+  "Return the canonical typmod-free PostgreSQL numeric type name for RAW when
+it belongs to the numeric family, or NIL otherwise."
+  (let ((canon (%pg-canon-col-type raw)))
+    (when (member canon '("integer" "bigint" "smallint" "real"
+                          "double precision" "numeric")
+                  :test #'string=)
+      canon)))
+
+(defun %setop-pg-rewrite-casts (stmt col-types)
+  "Return a shallow copy of STMT with untyped string literal SELECT items
+wrapped in CAST(... AS numeric-type) according to COL-TYPES."
+  (cond
+    ((stmt-select-p stmt)
+     (let* ((items (stmt-select-columns stmt))
+            (changed nil)
+            (new-items
+              (let ((i 0) (acc nil))
+                (dolist (it items (nreverse acc))
+                  (let* ((e (select-item-expr it))
+                         (raw-ct (aref col-types i))
+                         (ct (and raw-ct (%setop-pg-numeric-target-type raw-ct))))
+                    (if (and ct (lit-expr-p e)
+                             (not (lit-expr-bool-p e))
+                             (stringp (lit-expr-value e)))
+                        (progn
+                          (setq changed t)
+                          (push (make-select-item
+                                 :expr (make-cast-expr :arg e :type ct)
+                                 :alias (select-item-alias it))
+                                acc))
+                        (push it acc)))
+                  (incf i)))))
+       (if changed
+           (let ((cp (asql.sql::copy-stmt-select stmt)))
+             (setf (stmt-select-columns cp) new-items)
+             cp)
+           stmt)))
+    ((stmt-setop-p stmt)
+     (let ((nl (%setop-pg-rewrite-casts (stmt-setop-left stmt) col-types))
+           (nr (%setop-pg-rewrite-casts (stmt-setop-right stmt) col-types)))
+       (if (and (eq nl (stmt-setop-left stmt)) (eq nr (stmt-setop-right stmt)))
+           stmt
+           (make-stmt-setop :op (stmt-setop-op stmt)
+                            :left nl
+                            :right nr
+                            :order-by (stmt-setop-order-by stmt)
+                            :limit (stmt-setop-limit stmt)
+                            :offset (stmt-setop-offset stmt)))))
+    (t stmt)))
+
+(defun %setop-pg-coerce-untyped-literals (stmt)
+  "In PostgreSQL mode, coerce untyped string literals in compound SELECT arms
+to the matching explicit numeric cast type from sibling arms
+(e.g. SELECT '3.4'::numeric UNION SELECT 'foo' -> 22P02)."
+  (when (postgres-dialect-p)
+    (let ((expr-rows (%setop-collect-select-exprs stmt)))
+      (when (and expr-rows (cdr expr-rows))
+        (let* ((ncols (length (first expr-rows)))
+               (col-types (when (every (lambda (r) (= (length r) ncols)) expr-rows)
+                            (%pg-values-column-cast-types expr-rows ncols))))
+          (when (and col-types (some #'identity col-types))
+            (return-from %setop-pg-coerce-untyped-literals
+              (%setop-pg-rewrite-casts stmt col-types)))))))
+  stmt)
+
 (defun %exec-setop-select (stmt db params outer-ectx)
   "Execute a compound SELECT including INTERSECT ALL and EXCEPT ALL bag semantics."
-  (let ((op (stmt-setop-op stmt)))
+  (let* ((stmt (%setop-pg-coerce-untyped-literals stmt))
+         (op (stmt-setop-op stmt)))
     (if (not (or (eq op :intersect-all) (eq op :except-all)))
         (exec-setop stmt db params outer-ectx)
         (let ((outers (if outer-ectx
@@ -1234,6 +1321,11 @@ Returns (values COLUMN-NAMES ROWS)."
        (let ((*cte-env* env)) (exec-select body db params nil)))
       (t
        (when (postgres-dialect-p)
+         (when (and (or (cte-def-search-clause def) (cte-def-cycle-clause def))
+                    (stmt-setop-p body)
+                    (not (stmt-select-p (stmt-setop-left body))))
+           (error 'sql-unsupported-error :code "0A000"
+                  :message "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT"))
          (when (and (or (cte-def-search-clause def) (cte-def-cycle-clause def))
                     (not (stmt-select-p last-arm)))
            (error 'sql-runtime-error :code "42601"
@@ -9291,7 +9383,17 @@ never entering subqueries."
       (t
        (unless (and (>= nargs 1) (= nargs nwg))
          (error 'sql-runtime-error :code "42883"
-                :message (format nil "hypothetical-set aggregate ~A requires matching direct and WITHIN GROUP argument counts" nm)))))))
+                :message (format nil "hypothetical-set aggregate ~A requires matching direct and WITHIN GROUP argument counts" nm)))
+       (when (postgres-dialect-p)
+         (do ((a-it args (cdr a-it))
+              (w-it wg-items (cdr w-it)))
+             ((null a-it))
+           (let ((d-coll (expr-explicit-collation (car a-it)))
+                 (w-coll (expr-explicit-collation (order-item-expr (car w-it)))))
+             (when (and d-coll w-coll (not (string= d-coll w-coll)))
+               (error 'sql-runtime-error :code "42P21"
+                      :message (format nil "collation mismatch between explicit collations ~S and ~S"
+                                       d-coll w-coll))))))))))
 
 (defun %select-collect-agg-and-wg-nodes (stmt)
   "Collect (VALUES REGULAR-AGG-NODES WITHIN-GROUP-NODES) for STMT, validating
@@ -9354,28 +9456,94 @@ WITHIN GROUP usage without delegating to operators.lisp COLLECT-AGG-NODES."
                      (and p1 p2 (equal p1 p2))))))
         group-by))
 
-(defun %wg-validate-direct-arg-grouping (wg-nodes group-by groups)
-  "In PostgreSQL mode, reject ungrouped local columns in direct arguments of
-WITHIN GROUP ordered-set / hypothetical-set aggregates (42803)."
-  (when (and (postgres-dialect-p) groups)
-    (labels ((check (e)
+(defun %wg-resolve-col-in-frame (col frame)
+  "True when COL-EXPR resolves to a column in ROWFRAME FRAME."
+  (let ((tbl (col-expr-table col))
+        (nm (col-expr-name col))
+        (eq-fn (if (postgres-dialect-p) #'string= #'string-equal)))
+    (some (lambda (cg)
+            (and (or (null tbl)
+                     (and (colgroup-alias cg) (funcall eq-fn (colgroup-alias cg) tbl)))
+                 (let ((names (colgroup-names cg)))
+                   (dotimes (i (length names) nil)
+                     (when (funcall eq-fn (aref names i) nm)
+                       (return t))))))
+          (rowframe-groups frame))))
+
+(defun %wg-col-level (col groups outers)
+  "Return the nesting level of COL-EXPR: 0 for current GROUPS, 1+ for OUTER
+frames, or NIL if unresolved."
+  (cond
+    ((and groups (%wg-resolve-col-pos col groups)) 0)
+    (t
+     (let ((lvl 1))
+       (dolist (frame outers nil)
+         (when (and (rowframe-p frame) (%wg-resolve-col-in-frame col frame))
+           (return lvl))
+         (incf lvl))))))
+
+(defun %wg-agg-level (node groups outers)
+  "Compute the nesting level of a WITHIN GROUP aggregate NODE: the minimum
+(innermost) variable level referenced in its WITHIN GROUP ORDER BY items and
+FILTER clause, or 0 if none resolve."
+  (let ((min-lvl nil))
+    (labels ((scan (e)
                (when e
                  (cond
-                   ((%wg-expr-in-group-by-p e group-by groups) nil)
                    ((col-expr-p e)
-                    (when (%wg-resolve-col-pos e groups)
-                      (let ((label (if (col-expr-table e)
-                                       (format nil "~A.~A" (col-expr-table e) (col-expr-name e))
-                                       (col-expr-name e))))
-                        (error 'sql-runtime-error :code "42803"
-                               :message (format nil "column \"~A\" must appear in the GROUP BY clause or be used in an aggregate function"
-                                                label)))))
+                    (let ((lvl (%wg-col-level e groups outers)))
+                      (when (and lvl (or (null min-lvl) (< lvl min-lvl)))
+                        (setq min-lvl lvl))))
                    (t
                     (dolist (c (expr-subexprs e))
-                      (check c)))))))
+                      (scan c)))))))
+      (dolist (oi (%func-expr-within-group-safe node))
+        (scan (order-item-expr oi)))
+      (scan (func-expr-filter node)))
+    (or min-lvl 0)))
+
+(defun %wg-validate-direct-arg-grouping (wg-nodes group-by groups &optional outers)
+  "In PostgreSQL mode, reject (42803) either:
+(a) a direct argument containing a variable at a strictly lower query level
+    than an outer-level WITHIN GROUP aggregate, or
+(b) ungrouped local columns in direct arguments of WITHIN GROUP aggregates."
+  (when (postgres-dialect-p)
+    (when outers
       (dolist (node wg-nodes)
-        (dolist (a (func-expr-args node))
-          (check a))))))
+        (let ((agg-lvl (%wg-agg-level node groups outers)))
+          (when (> agg-lvl 0)
+            (labels ((check-level (e)
+                       (when e
+                         (cond
+                           ((col-expr-p e)
+                            (let ((lvl (%wg-col-level e groups outers)))
+                              (when (and lvl (< lvl agg-lvl))
+                                (error 'sql-runtime-error :code "42803"
+                                       :message "outer-level aggregate cannot contain a lower-level variable in its direct arguments"))))
+                           (t
+                            (dolist (c (expr-subexprs e))
+                              (check-level c)))))))
+              (dolist (a (func-expr-args node))
+                (check-level a)))))))
+    (when groups
+      (labels ((check (e)
+                 (when e
+                   (cond
+                     ((%wg-expr-in-group-by-p e group-by groups) nil)
+                     ((col-expr-p e)
+                      (when (%wg-resolve-col-pos e groups)
+                        (let ((label (if (col-expr-table e)
+                                         (format nil "~A.~A" (col-expr-table e) (col-expr-name e))
+                                         (col-expr-name e))))
+                          (error 'sql-runtime-error :code "42803"
+                                 :message (format nil "column \"~A\" must appear in the GROUP BY clause or be used in an aggregate function"
+                                                  label)))))
+                     (t
+                      (dolist (c (expr-subexprs e))
+                        (check c)))))))
+        (dolist (node wg-nodes)
+          (dolist (a (func-expr-args node))
+            (check a)))))))
 
 (defun %wg-parse-fraction (val)
   "Parse and validate a single percentile fraction in [0, 1].
@@ -9618,9 +9786,11 @@ Returns (VALUES SORTED-VEC HAS-NAN)."
                                  :nulls (agg-order-nulls-effective
                                          dir (order-item-nulls oi)))))
                             wg-items))
-         (colls (mapcar (lambda (oi)
-                          (expr-collation-name (order-item-expr oi) db groups))
-                        wg-items))
+         (colls (mapcar (lambda (oi a)
+                          (or (expr-explicit-collation (order-item-expr oi))
+                              (expr-explicit-collation a)
+                              (expr-collation-name (order-item-expr oi) db groups)))
+                        wg-items (func-expr-args node)))
          (hyp-raw (mapcar (lambda (a) (eval-expr a direct-ec))
                           (func-expr-args node)))
          (row-keys nil))
@@ -10163,7 +10333,7 @@ Returns (values COLUMN-NAMES ROWS)."
                                (agg-specs (%compile-agg-specs agg-nodes groups db))
                                (buckets nil))
                         (when wg-nodes
-                          (%wg-validate-direct-arg-grouping wg-nodes group-by groups))
+                          (%wg-validate-direct-arg-grouping wg-nodes group-by groups outers))
                         (if group-by
                             (let* ((tbl (make-hash-table :test 'equal))
                                    (cgby (mapcar (lambda (e) (compile-query-expr e groups db)) group-by))
