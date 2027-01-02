@@ -3945,6 +3945,7 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
          (pos *tpos*)
          (max-pos (1- tlen))
          (table nil)
+         (alias nil)
          (columns nil) (rows nil) (query nil) (default-values nil)
          (target nil) (action nil) (sets nil) (uwhere nil) (extra nil)
          (returning nil))
@@ -3969,8 +3970,8 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
                (eq (svref vals pos) *kw-as*))
       (setq *tpos* pos)
       (advance-tok)
-      (parse-name "table alias")
-      (unsupported "table alias in INSERT INTO ... AS is not supported"))
+      (setq alias (parse-name "table alias"))
+      (setq pos *tpos*))
     ;; Fast optional column list: (c1, c2, ...) without closure/funcall.
     (when (and (eq (svref kinds pos) :punct)
                (eq (svref vals pos) *p-lparen*)
@@ -4097,7 +4098,8 @@ TARGET..WHERE describe the first clause and EXTRA is a list of
                       :or-clause or-clause :upsert-target target
                       :upsert-action action :upsert-sets sets
                       :upsert-where uwhere :extra-conflicts extra
-                      :default-values default-values :returning returning)))
+                      :default-values default-values :returning returning
+                      :alias alias)))
 
 (defun parse-insert ()
   (let ((or-clause nil))
@@ -4566,7 +4568,10 @@ FOR VALUES {IN (...) | FROM (...) TO (...) | WITH (MODULUS m, REMAINDER r)}."
     (t (syntax-err "expected FOR VALUES or DEFAULT for partition bound"))))
 
 (defun parse-partition-by-clause ()
-  "Parse PostgreSQL `BY {RANGE|LIST|HASH} (col [, ...])' after PARTITION."
+  "Parse PostgreSQL `BY {RANGE|LIST|HASH} (elem [, ...])' after PARTITION.
+Plain column keys return `(:strategy S :keys (col ...))'.  Expression keys,
+COLLATE, and custom operator classes are parsed cleanly and rejected with
+explicit 0A000 (`sql-unsupported-error') instead of a 42601 syntax error."
   (expect-kw "by")
   (let* ((raw-strat (string-downcase (parse-name "partitioning strategy")))
          (strategy (cond ((string= raw-strat "range") :range)
@@ -4576,11 +4581,39 @@ FOR VALUES {IN (...) | FROM (...) TO (...) | WITH (MODULUS m, REMAINDER r)}."
     (expect-punct "(")
     (when (punct-p (peek) ")")
       (syntax-err "expected partition key"))
-    (let ((keys nil))
+    (let ((keys nil)
+          (unsupported-reason nil))
       (loop
-        (push (parse-name "partition key column") keys)
+        (cond
+          ((punct-p (peek) "(")
+           (parse-expr)
+           (unless unsupported-reason
+             (setq unsupported-reason "expression partition keys are not supported")))
+          (t
+           (let ((elem-pos *tpos*)
+                 (nm (parse-name "partition key column")))
+             (cond
+               ((or (punct-p (peek) "(") (punct-p (peek) "."))
+                (setq *tpos* elem-pos)
+                (parse-expr)
+                (unless unsupported-reason
+                  (setq unsupported-reason "expression partition keys are not supported")))
+               (t
+                (push nm keys))))))
+        (when (accept-kw "collate")
+          (parse-table-name "collation name")
+          (unless unsupported-reason
+            (setq unsupported-reason "COLLATE in PARTITION BY is not supported")))
+        (when (and (not (punct-p (peek) ","))
+                   (not (punct-p (peek) ")"))
+                   (member (token-kind (peek)) '(:ident :qident) :test #'eq))
+          (parse-table-name "operator class name")
+          (unless unsupported-reason
+            (setq unsupported-reason "custom operator classes in PARTITION BY are not supported")))
         (unless (accept-punct ",") (return)))
       (expect-punct ")")
+      (when unsupported-reason
+        (unsupported "~A" unsupported-reason))
       (list :strategy strategy :keys (nreverse keys)))))
 
 (defun parse-create-table (temp)
