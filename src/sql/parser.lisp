@@ -4059,33 +4059,51 @@ and JSONB subscripted assignments `col['k']... = expr' are rewritten."
           ((not more) (nreverse out))
         (cond
           ((and (postgres-dialect-p) (accept-punct "("))
+           (when (punct-at-p 0 *p-rparen*)
+             (error 'sql-runtime-error :code "42601"
+                    :message "empty column list in SET clause"))
            (let ((cols (parse-name-list)))
              (expect-punct ")")
              (expect-punct "=")
              (let ((has-row (accept-kw "row")))
                (expect-punct "(")
-               (when (or (kw-at-p 0 *kw-select*)
-                         (kw-at-p 0 *kw-with*)
-                         (kw-at-p 0 *kw-values*))
-                 (unsupported "multi-column SET from subquery is not supported"))
-               (let ((exprs nil))
-                 (do ((em t))
-                     ((not em))
-                   (push (%parse-pg-set-rhs-expr) exprs)
-                   (setq em (accept-punct ",")))
-                 (expect-punct ")")
-                 (setq exprs (nreverse exprs))
-                 (when (and has-row (some #'star-expr-p exprs))
-                   (unsupported "ROW(.*) in multi-column UPDATE is not supported"))
-                 (when (and (not has-row) (= (length exprs) 1))
-                   (unsupported "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"))
-                 (unless (= (length cols) (length exprs))
-                   (error 'sql-runtime-error :code "42601"
-                          :message "number of columns does not match number of values"))
-                 (mapc (lambda (c e)
-                         (record-plain-col c)
-                         (push (cons c e) out))
-                       cols exprs)))))
+               (if (and (not has-row)
+                        (or (kw-at-p 0 *kw-select*)
+                            (kw-at-p 0 *kw-with*)
+                            (kw-at-p 0 *kw-values*)
+                            (%pg-paren-query-follows-p)))
+                   (let ((local-seen nil))
+                     (dolist (c cols)
+                       (when (member c local-seen :test #'string=)
+                         (error 'sql-runtime-error :code "42701"
+                                :message (format nil "column ~S specified more than once" c)))
+                       (when (assoc c seen :test #'string=)
+                         (error 'sql-runtime-error :code "42701"
+                                :message (format nil "multiple assignments to same column ~S" c)))
+                       (push c local-seen))
+                     (let ((q (parse-select)))
+                       (expect-punct ")")
+                       (dolist (c cols)
+                         (push (cons c :plain) seen))
+                       (push (list :multi-col cols (make-subquery-expr :query q)) out)))
+                   (let ((exprs nil))
+                     (do ((em t))
+                         ((not em))
+                       (push (%parse-pg-set-rhs-expr) exprs)
+                       (setq em (accept-punct ",")))
+                     (expect-punct ")")
+                     (setq exprs (nreverse exprs))
+                     (when (and has-row (some #'star-expr-p exprs))
+                       (unsupported "ROW(.*) in multi-column UPDATE is not supported"))
+                     (when (and (not has-row) (= (length exprs) 1))
+                       (unsupported "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"))
+                     (unless (= (length cols) (length exprs))
+                       (error 'sql-runtime-error :code "42601"
+                              :message "number of columns does not match number of values"))
+                     (mapc (lambda (c e)
+                             (record-plain-col c)
+                             (push (cons c e) out))
+                           cols exprs))))))
           (t
            (let ((col (parse-name "column name"))
                  (tbl-qual nil))
@@ -4151,9 +4169,17 @@ source text."
   (parse-comma-list #'parse-returning-item))
 
 (defun parse-one-upsert-clause (&optional target-table)
-  "Parse a single `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ... [WHERE expr]'
+  "Parse a single `ON CONFLICT [(elems)] [WHERE pred] DO NOTHING | DO UPDATE SET ... [WHERE expr]'
 after the leading ON keyword has already been consumed.
-Returns (list TARGET ACTION SETS WHERE)."
+Returns (list TARGET ACTION SETS WHERE).
+
+TARGET is:
+  - :any when no conflict target list was given;
+  - a list of column-name strings for plain column-only targets without WHERE;
+  - (list :target-elems ELEMS :where TARGET-WHERE) in PostgreSQL dialect when
+    any target element uses an expression, COLLATE, or operator class, or when
+    a partial-index WHERE predicate is supplied.  Each item in ELEMS is
+    (list :expr EXPR :collation COLLATION :opclass OPCLASS)."
   (let ((target nil) (action nil) (sets nil) (where nil))
     (expect-kw "conflict")
     (when (and (postgres-dialect-p) (accept-kw "on"))
@@ -4163,34 +4189,61 @@ Returns (list TARGET ACTION SETS WHERE)."
     (if (accept-punct "(")
         (if (postgres-dialect-p)
             (let ((cols nil)
-                  (complex-p nil))
+                  (elems nil)
+                  (complex-p nil)
+                  (target-where nil))
+              (when (punct-at-p 0 *p-rparen*)
+                (syntax-err "empty ON CONFLICT target column list"))
               (loop
                 (cond
                   ((and (name-at-p 0)
                         (or (punct-at-p 1 *p-comma*) (punct-at-p 1 *p-rparen*)))
-                   (push (parse-name "column name") cols))
+                   (let ((col (parse-name "column name")))
+                     (push col cols)
+                     (push (list :expr (make-col-expr :name col)
+                                 :collation nil
+                                 :opclass nil)
+                           elems)))
                   (t
                    (setq complex-p t)
-                   (parse-expr)
-                   (when (accept-kw "collate")
-                     (parse-name "collation name"))
-                   (when (and (name-at-p 0)
-                              (not (punct-at-p 0 *p-comma*))
-                              (not (punct-at-p 0 *p-rparen*)))
-                     (parse-name "operator class"))))
+                   (let* ((expr (let ((*index-key-context* t)) (parse-expr)))
+                          (collation nil)
+                          (opclass nil))
+                     (when (collate-expr-p expr)
+                       (when (collate-expr-p (collate-expr-arg expr))
+                         (syntax-err "multiple COLLATE clauses in ON CONFLICT target"))
+                       (setq collation (collate-expr-collation expr)
+                             expr (collate-expr-arg expr)))
+                     (when (and (null collation) (accept-kw "collate"))
+                       (setq collation (parse-collation-name)))
+                     (when (and (name-at-p 0)
+                                (not (kw-at-p 0 "collate"))
+                                (not (punct-at-p 0 *p-comma*))
+                                (not (punct-at-p 0 *p-rparen*)))
+                       (setq opclass (parse-table-name "operator class")))
+                     (push (list :expr expr
+                                 :collation collation
+                                 :opclass opclass)
+                           elems))))
                 (unless (accept-punct *p-comma*) (return)))
               (expect-punct ")")
-              (when complex-p
-                (unsupported "ON CONFLICT with expression, collation, or operator class is not supported"))
-              (setq target (nreverse cols)))
+              (when (accept-kw "where")
+                (setq target-where (parse-expr)))
+              (setq target
+                    (if (or complex-p target-where)
+                        (list :target-elems (nreverse elems)
+                              :where target-where)
+                        (nreverse cols))))
             (progn
               (setq target (parse-name-list))
               (expect-punct ")")))
         (setq target :any))
-    ;; SQLite's optional conflict target `WHERE expr' (a partial index filter)
-    ;; has no meaning here: refuse loudly instead of ignoring it.
+    ;; In PostgreSQL mode, target-list WHERE is parsed above; reject bare
+    ;; `ON CONFLICT WHERE ...' (no target) with 42601, and keep SQLite's 0A000.
     (when (kw-p (peek) "where")
-      (unsupported "ON CONFLICT ... WHERE (partial index target) is not supported"))
+      (if (postgres-dialect-p)
+          (syntax-err "ON CONFLICT without a target cannot have a WHERE clause")
+          (unsupported "ON CONFLICT ... WHERE (partial index target) is not supported")))
     (expect-kw "do")
     (cond
       ((accept-kw "nothing") (setq action :nothing))

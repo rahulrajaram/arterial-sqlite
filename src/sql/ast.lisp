@@ -91,7 +91,9 @@
 ;; names (USING); the two are mutually exclusive.  NATURAL marks a
 ;; `NATURAL [INNER | LEFT | RIGHT | FULL] JOIN': the USING column list is
 ;; derived at run time from the two input schemas (never from the parse).
-(defstruct join-ref type left right on using natural)
+;; USING-ALIAS holds the optional alias from `JOIN ... USING (...) AS alias'
+;; (NIL when absent).
+(defstruct join-ref type left right on using natural (using-alias nil))
 ;; A column definition.  CHECKS holds the column's CHECK constraint expressions
 ;; (each must not evaluate to FALSE for any stored row) and REFERENCES holds the
 ;; column's FOREIGN KEY specs as (parent-table . parent-column-names) pairs
@@ -431,7 +433,11 @@
             stmt-drop-schema make-stmt-drop-schema stmt-drop-schema-p
             stmt-drop-schema-names stmt-drop-schema-if-exists
             stmt-drop-schema-cascade
-            func-expr-within-group)
+            func-expr-within-group
+            join-ref-using-alias
+            stmt-set-constraints make-stmt-set-constraints
+            stmt-set-constraints-p stmt-set-constraints-names
+            stmt-set-constraints-all-p stmt-set-constraints-deferred-p)
           '#:asql.sql))
 (defstruct stmt-commit)
 (defstruct stmt-rollback)
@@ -446,6 +452,10 @@
 (defstruct stmt-set name value)
 (defstruct stmt-show name)
 (defstruct stmt-reset name)
+
+;; SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }
+;; NAMES is a list of constraint name strings (NIL when ALL-P is true).
+(defstruct stmt-set-constraints names all-p deferred-p)
 
 ;; SQLite compatibility: EXPLAIN [QUERY PLAN] <statement>.
 ;; PostgreSQL compatibility: EXPLAIN (opt [val], ...) <statement>, where
@@ -503,7 +513,8 @@
       (stmt-create-virtual-table-p x)
       (stmt-begin-p x) (stmt-commit-p x)
       (stmt-rollback-p x) (stmt-rollback-to-p x) (stmt-savepoint-p x)
-      (stmt-release-p x) (stmt-set-p x) (stmt-show-p x) (stmt-reset-p x)
+      (stmt-release-p x) (stmt-set-p x) (stmt-set-constraints-p x)
+      (stmt-show-p x) (stmt-reset-p x)
       (stmt-explain-p x) (stmt-vacuum-p x) (stmt-reindex-p x)
       (stmt-analyze-p x) (stmt-attach-p x) (stmt-detach-p x)
       (stmt-truncate-p x)))
