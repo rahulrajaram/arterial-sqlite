@@ -1232,6 +1232,10 @@ Returns (values COLUMN-NAMES ROWS)."
        (let ((*cte-env* env)) (exec-select body db params nil)))
       (t
        (when (postgres-dialect-p)
+         (when (and (or (cte-def-search-clause def) (cte-def-cycle-clause def))
+                    (not (stmt-select-p last-arm)))
+           (error 'sql-runtime-error :code "42601"
+                  :message "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT"))
          (%validate-recursive-cte-term body last-arm name)
          (dolist (a (butlast arms))
            (when (member name (%cte-stmt-refs a (list name)) :test #'string-equal)
