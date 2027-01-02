@@ -145,7 +145,7 @@ class TestPgW46S221Parser(unittest.TestCase):
             ),
             (
                 "CREATE SCHEMA s_seq CREATE SEQUENCE seq1",
-                "ERR 0A000",
+                'OK name="s_seq" ine=NIL auth=NIL elems=1 types=("stmt-create-sequence")',
             ),
             (
                 "CREATE SCHEMA s_nest CREATE SCHEMA s_inner",
