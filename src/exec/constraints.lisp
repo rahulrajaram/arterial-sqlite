@@ -393,19 +393,33 @@ column index in COL-IDXS of TBL."
                 (if d (eval-expr d ec) +sql-null+)))
             col-idxs)))
 
+(defun %fk-float-sign-changed-p (orow nrow idx-list)
+  "True when any column in IDX-LIST is a float whose sign bit changed between
+OROW and NROW (e.g. -0.0d0 -> +0.0d0, which share SQL-VALUE-KEY 0)."
+  (some (lambda (ci)
+          (let ((ov (aref orow ci))
+                (nv (aref nrow ci)))
+            (and (floatp ov) (floatp nv)
+                 (= ov nv)
+                 (not (eql (float-sign ov) (float-sign nv))))))
+        idx-list))
+
 (defun fk-key-change-map (old-rows new-rows pidxs)
   "Compare OLD-ROWS and NEW-ROWS across parent key indices PIDXS.
 Returns (values REMOVED-HT UPDATED-HT) where:
 - REMOVED-HT maps each non-NULL key present in OLD-ROWS but absent in NEW-ROWS to T.
 - UPDATED-HT maps each old non-NULL key to the list of new column values when
   OLD-ROWS and NEW-ROWS have equal length and pair positionally with a changed
-  non-NULL key.
+  non-NULL key.  In PostgreSQL dialect mode, a float sign-bit change such as
+  -0.0d0 -> +0.0d0 (same SQL-VALUE-KEY) is also recorded so ON UPDATE CASCADE
+  propagates the new representation.
 Note: callers performing UPDATE must pass OLD-ROWS and NEW-ROWS in matching
 positional row order (as EXEC-UPDATE does); when row counts differ (e.g. DELETE
 or INSERT), UPDATED-HT is empty and only REMOVED-HT is populated."
   (let ((idx-list (cond ((listp pidxs) pidxs)
                         ((vectorp pidxs) (coerce pidxs 'list))
                         (t (list pidxs))))
+        (pg-p (postgres-dialect-p))
         (gone (make-hash-table :test 'equal))
         (live (make-hash-table :test 'equal))
         (removed (make-hash-table :test 'equal))
@@ -425,7 +439,10 @@ or INSERT), UPDATED-HT is empty and only REMOVED-HT is populated."
       (mapc (lambda (orow nrow)
               (let ((ok (%fk-row-key orow idx-list))
                     (nk (%fk-row-key nrow idx-list)))
-                (when (and ok nk (not (equal ok nk)))
+                (when (and ok nk
+                           (or (not (equal ok nk))
+                               (and pg-p
+                                    (%fk-float-sign-changed-p orow nrow idx-list))))
                   (setf (gethash ok updated)
                         (mapcar (lambda (pidx) (aref nrow pidx)) idx-list)))))
             old-rows new-rows))
