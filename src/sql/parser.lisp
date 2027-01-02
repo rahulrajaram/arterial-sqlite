@@ -2835,9 +2835,11 @@ the whole query."
     (when (eq (svref *tkinds* *tpos*) :ident)
       (when (and (let ((v (svref *tvals* *tpos*)))
                    (or (eq v *kw-order*) (eq v *kw-limit*) (eq v *kw-offset*)))
-                 (stmt-values-p (if (stmt-setop-p left)
-                                    (stmt-setop-right left)
-                                    left)))
+                 (if (postgres-dialect-p)
+                     (stmt-values-p left)
+                     (stmt-values-p (if (stmt-setop-p left)
+                                        (stmt-setop-right left)
+                                        left))))
         (let ((v (svref *tvals* *tpos*)))
           (syntax-err "~A is not allowed on a VALUES query"
                       (cond ((eq v *kw-order*) "ORDER BY")
@@ -4710,6 +4712,43 @@ CREATE [TEMP] VIRTUAL."
                                     :options (nreverse opts)
                                     :if-not-exists ine :temp temp)))
 
+(defun parse-create-type (temp)
+  "Parse PostgreSQL `TYPE [IF NOT EXISTS] [schema.]name AS (col type [, ...])'
+after CREATE [TEMP|TEMPORARY].  Non-composite forms (AS ENUM, AS RANGE,
+base types, shell types) signal unsupported (0A000)."
+  (let ((ine (parse-if-not-exists))
+        (name (parse-table-name "type name")))
+    (cond
+      ((accept-kw "as")
+       (cond
+         ((accept-kw "enum")
+          (unsupported "CREATE TYPE ... AS ENUM is not supported"))
+         ((accept-kw "range")
+          (unsupported "CREATE TYPE ... AS RANGE is not supported"))
+         ((accept-punct "(")
+          (let ((fields nil))
+            (unless (punct-p (peek) ")")
+              (do ((more t))
+                  ((not more))
+                (let ((col-name (parse-name "attribute name"))
+                      (col-type (parse-type-name-raw)))
+                  (when (accept-kw "collate")
+                    (parse-collation-name))
+                  (push (cons col-name col-type) fields))
+                (setq more (accept-punct ","))))
+            (expect-punct ")")
+            (make-stmt-create-type :name name
+                                   :fields (nreverse fields)
+                                   :temp temp
+                                   :if-not-exists ine
+                                   :kind :composite)))
+         (t
+          (unsupported "CREATE TYPE variant is not supported"))))
+      ((punct-p (peek) "(")
+       (unsupported "CREATE TYPE (base type) is not supported"))
+      (t
+       (unsupported "CREATE TYPE (shell/base type) is not supported")))))
+
 (defun parse-create ()
   (let ((start (progn (expect-kw "create") (1- *tpos*)))
         (or-replace nil)
@@ -4790,10 +4829,15 @@ CREATE [TEMP] VIRTUAL."
               (kw-at-p 0 "constraint")
               (kw-at-p 1 "trigger"))
          (unsupported "CREATE CONSTRAINT TRIGGER is not supported"))
+        ((and (postgres-dialect-p) (accept-kw "type"))
+         (when or-replace (unsupported "CREATE OR REPLACE TYPE is not supported"))
+         (when recursive (syntax-err "RECURSIVE is not valid for TYPE"))
+         (when unique (syntax-err "UNIQUE is not valid before TYPE"))
+         (parse-create-type temp))
         ((and (postgres-dialect-p)
               (eq (svref *tkinds* *tpos*) :ident)
               (member (svref *tvals* *tpos*)
-                      '("rule" "sequence" "domain" "role" "user" "schema" "type"
+                      '("rule" "sequence" "domain" "role" "user" "schema"
                         "cast" "policy" "operator" "function" "procedure" "aggregate"
                         "extension" "collation" "conversion" "publication"
                         "subscription" "server" "tablespace" "statistics"
@@ -5046,10 +5090,23 @@ after `ALTER TABLE [ONLY] <table> ADD' into a `stmt-alter-add-constraint' AST."
          (parse-table-name "table name")
          (or (accept-kw "restrict") (accept-kw "cascade")))
        (make-stmt-drop-trigger :name name :if-exists ie)))
+    ((and (postgres-dialect-p) (accept-kw "type"))
+     (let ((ie (parse-if-exists))
+           (names nil)
+           (cascade nil))
+       (loop
+         (push (parse-table-name "type name") names)
+         (unless (accept-punct ",") (return)))
+       (cond
+         ((accept-kw "cascade") (setq cascade t))
+         ((accept-kw "restrict") (setq cascade nil)))
+       (make-stmt-drop-type :names (nreverse names)
+                            :if-exists ie
+                            :cascade cascade)))
     ((and (postgres-dialect-p)
           (eq (svref *tkinds* *tpos*) :ident)
           (member (svref *tvals* *tpos*)
-                  '("rule" "sequence" "domain" "role" "user" "schema" "type"
+                  '("rule" "sequence" "domain" "role" "user" "schema"
                     "cast" "policy" "operator" "function" "procedure" "aggregate"
                     "extension" "collation" "conversion" "publication"
                     "subscription" "server" "tablespace" "statistics"
