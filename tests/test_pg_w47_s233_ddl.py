@@ -103,6 +103,8 @@ class TestW47S233DroppedPublicAndDropSchema(unittest.TestCase):
         (b1 (make-asql-partition-bound :kind :range :from '(1) :to '(10)))
         (b2 (make-asql-partition-bound :kind :range :from '(10) :to '(20)))
         (pub-stmt (asql.sql:parse-sql "CREATE TABLE public.pub_p (id INT)"))
+        (unqual-stmt (asql.sql:parse-sql "CREATE TABLE unqual_p (id INT)"))
+        (unqual-temp-stmt (asql.sql:parse-sql "CREATE TEMP TABLE unqual_tp (id INT)"))
         (main-stmt (asql.sql:parse-sql "CREATE TABLE main.mp2 (id INT)")))
     (register-schema db "app")
     ;; Active public resolves to :main
@@ -147,6 +149,27 @@ class TestW47S233DroppedPublicAndDropSchema(unittest.TestCase):
      "exec-pg-create-partitioned-table public.pub_p")
     (assert-true (null (gethash "pub_p" (asql-db-tables db)))
                  "failed create-partitioned-table did not leave table behind")
+    ;; Unqualified permanent creation also fails with 3F000 while public is dropped
+    (assert-err-3f000-public
+     (lambda () (exec-pg-create-partitioned-table db unqual-stmt :range '("id")))
+     "exec-pg-create-partitioned-table unqualified unqual_p")
+    (assert-true (null (gethash "unqual_p" (asql-db-tables db)))
+                 "failed unqualified create-partitioned-table did not leave table behind")
+    (assert-err-3f000-public
+     (lambda () (exec-pg-create-partition-of db "unqual_p1" "main.mp" b1))
+     "exec-pg-create-partition-of unqualified permanent unqual_p1")
+    (assert-err-3f000-public
+     (lambda () (exec-pg-create-partition-of db "unqual_p1" "main.mp" b1 :if-not-exists t))
+     "exec-pg-create-partition-of unqualified permanent with if-not-exists")
+    (assert-true (null (gethash "unqual_p1" (asql-db-tables db)))
+                 "failed unqualified create-partition-of did not leave table behind")
+    ;; Unqualified TEMP partitioned table + TEMP partition still work while public is dropped
+    (exec-pg-create-partitioned-table db unqual-temp-stmt :range '("id"))
+    (assert-true (find-partition-def db "pg_temp.unqual_tp")
+                 "unqualified temp partitioned table succeeds while public dropped")
+    (exec-pg-create-partition-of db "unqual_tp1" "pg_temp.unqual_tp" b1 :temp t)
+    (assert-true (gethash "unqual_tp1" (asql-db-temp-tables db))
+                 "unqualified temp partition succeeds while public dropped")
     (assert-err-3f000-public
      (lambda () (exec-pg-create-partition-of db "public.mp_1" "main.mp" b1))
      "exec-pg-create-partition-of child public.mp_1")
@@ -234,6 +257,12 @@ class TestW47S233DroppedPublicAndDropSchema(unittest.TestCase):
     (exec-pg-create-partitioned-table db pub-stmt :range '("id"))
     (assert-true (find-partition-def db "public.pub_p")
                  "exec-pg-create-partitioned-table public.pub_p succeeds after recreate")
+    (exec-pg-create-partitioned-table db unqual-stmt :range '("id"))
+    (assert-true (find-partition-def db "unqual_p")
+                 "exec-pg-create-partitioned-table unqualified unqual_p succeeds after recreate")
+    (exec-pg-create-partition-of db "unqual_p1" "unqual_p" b1)
+    (assert-true (gethash "unqual_p1" (asql-db-tables db))
+                 "exec-pg-create-partition-of unqualified unqual_p1 succeeds after recreate")
     (register-inherits db "public.mc_tbl" '("public.base_tbl"))
     (assert-true (equal (find-inherits-parents db "public.mc_tbl")
                         '(("base_tbl" . nil)))

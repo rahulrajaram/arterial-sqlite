@@ -2101,16 +2101,25 @@ by this call is removed (never a concurrent creator's table). Respects IF NOT EX
          (temp (not (null (stmt-create-table-temp stmt))))
          (if-not-exists (stmt-create-table-if-not-exists stmt)))
     (multiple-value-bind (skind key-lc local-lc raw-schema)
-        (%pg-parse-relation-schema db raw-name)
-      (when (eq skind :pg-catalog)
-        (error 'sql-runtime-error :code "42501"
-               :message (format nil "permission denied for schema \"pg_catalog\" (~A)" local-lc)))
-      (when (eq skind :unknown)
-        (error 'sql-runtime-error :code "3F000"
-               :message (format nil "schema \"~A\" does not exist" raw-schema)))
-      (when (and temp (member skind '(:main :user) :test #'eq))
-        (error 'sql-runtime-error :code "42601"
-               :message "cannot create temporary partitioned table in non-temporary schema"))
+        (with-type-catalog-lock
+          (multiple-value-bind (s k l r) (%pg-parse-relation-schema-locked db raw-name)
+            (when (eq s :pg-catalog)
+              (error 'sql-runtime-error :code "42501"
+                     :message (format nil "permission denied for schema \"pg_catalog\" (~A)" l)))
+            (when (eq s :unknown)
+              (error 'sql-runtime-error :code "3F000"
+                     :message (format nil "schema \"~A\" does not exist" r)))
+            (when (and temp (member s '(:main :user) :test #'eq))
+              (error 'sql-runtime-error :code "42601"
+                     :message "cannot create temporary partitioned table in non-temporary schema"))
+            ;; Unqualified permanent relations belong to `public'; reject with 3F000
+            ;; if `public' has been dropped (matching PG 17.12).
+            (when (and (not temp)
+                       (eq s :unqualified)
+                       (not (%pg-schema-known-locked-p db "public")))
+              (error 'sql-runtime-error :code "3F000"
+                     :message "schema \"public\" does not exist"))
+            (values s k l r)))
       (let* ((is-temp (or temp (eq skind :temp)))
              (cat-ht (if is-temp (asql-db-temp-tables db) (asql-db-tables db)))
              (cat-key (cond
@@ -2181,6 +2190,13 @@ and 42P17 (bound/persistence)."
                              ((eq cskind :user) ckey)
                              ((eq cskind :main) (concatenate 'string raw-cschema "." clocal))
                              (t (concatenate 'string "public." clocal)))))
+        ;; Unqualified permanent partitions belong to `public'; reject with 3F000
+        ;; if `public' has been dropped (matching PG 17.12).
+        (when (and (not child-temp-p)
+                   (eq cskind :unqualified)
+                   (not (%pg-schema-known-locked-p db "public")))
+          (error 'sql-runtime-error :code "3F000"
+                 :message "schema \"public\" does not exist"))
         ;; Check destination existence FIRST for IF NOT EXISTS so an existing
         ;; relation succeeds as a no-op even if parent is missing/unpartitioned.
         (when (and cat-ht (gethash cat-key cat-ht))
