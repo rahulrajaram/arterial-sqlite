@@ -200,7 +200,9 @@ so nested or failing triggers never leak transition state.  Each row vector is
 copied so callbacks cannot mutate live table rows."
   (multiple-value-bind (old-name new-name) (%referencing-table-names referencing)
     (if (and (null old-name) (null new-name))
-        (funcall fn)
+        (let ((*trigger-transition-tables* nil)
+              (*cte-env* nil))
+          (funcall fn))
         (let* ((saved-tt *trigger-transition-tables*)
                (saved-cte *cte-env*)
                (entries nil)
@@ -319,7 +321,9 @@ Signals sql-runtime-error with SQLSTATE 0A000 when missing or not callable."
                      :message (format nil "trigger function ~A has no executable statements"
                                       func-name)))
             (dolist (s stmts)
-              (exec-statement-1 db s params))))))))
+              (exec-statement-1 db s params))
+            (let ((ret-row (if (eq event :delete) old-row new-row)))
+              (if (vectorp ret-row) (copy-seq ret-row) ret-row))))))))
 
 ;;;; ---------------------------------------------------------------------------
 ;;;; Matching / ordering
@@ -1037,15 +1041,18 @@ before creating or replacing a catalog trigger entry."
     (error 'sql-runtime-error :code "42601"
            :message (format nil "invalid timing ~S for trigger ~A" timing name)))
   (let ((for-each (%pg-trigger-get desc :for-each))
-        (events (%pg-trigger-get desc :events)))
+        (events (getf (cdr desc) :events :%missing%)))
     (when (and for-each (not (member for-each '(:row :statement) :test #'eq)))
       (error 'sql-runtime-error :code "42601"
              :message (format nil "invalid FOR EACH level ~S for trigger ~A" for-each name)))
-    (let ((eff-events (cond ((and events (listp events)) events)
-                            ((consp event) event)
-                            (event (list event))
-                            (t nil))))
-      (unless (and eff-events
+    (let ((eff-events (if (eq events :%missing%)
+                          (cond ((and (consp event) (null (cdr (last event)))) event)
+                                ((consp event) :%invalid%)
+                                (event (list event))
+                                (t nil))
+                          events)))
+      (unless (and (consp eff-events)
+                   (null (cdr (last eff-events)))
                    (every (lambda (ev)
                             (member ev '(:insert :update :delete :truncate) :test #'eq))
                           eff-events))

@@ -610,7 +610,45 @@ class TestPgW53S262Triggers(unittest.TestCase):
       (mk-pg-stmt "tr_no_ret" "log" :after
         '(:pg-trigger :for-each :statement :events (:truncate)
                       :referencing nil :exec-func "no_ret_fn" :exec-args nil :or-replace nil)))
-    (capture-err "no_ret_err" (lambda () (fire-statement-triggers db "log" :after :truncate)))'''
+    (capture-err "no_ret_err" (lambda () (fire-statement-triggers db "log" :after :truncate)))
+
+    ;; Astra r2 #1: SQL BEFORE ROW trigger returning normally must NOT skip row.
+    (ex "CREATE TABLE sq (id int PRIMARY KEY, v int)")
+    (ex "CREATE TABLE sq_log (msg text)")
+    (ex "CREATE FUNCTION sq_audit() RETURNS trigger LANGUAGE sql AS $$ INSERT INTO sq_log VALUES ('sq_before') $$")
+    (exec-create-trigger db
+      (mk-pg-stmt "tr_sq_br" "sq" :before
+        '(:pg-trigger :for-each :row :events (:insert)
+                      :referencing nil :exec-func "sq_audit" :exec-args nil :or-replace nil)))
+    (ex "INSERT INTO sq VALUES (1, 100)")
+    (format t "KV:sq_rows:~A~%" (fmt-rows (qrows "SELECT id, v FROM sq")))
+    (format t "KV:sq_log:~A~%" (fmt-rows (qrows "SELECT msg FROM sq_log")))
+
+    ;; Astra r2 #2: Present but malformed :events (empty, dotted, non-list) must fail closed (42601).
+    (capture-err "bad_events_nil"
+      (lambda ()
+        (%validate-pg-trigger-descriptor
+          '(:pg-trigger :for-each :row :events nil :exec-func "sq_audit") :before :insert "tr_e1")))
+    (capture-err "bad_events_atom"
+      (lambda ()
+        (%validate-pg-trigger-descriptor
+          '(:pg-trigger :for-each :row :events :insert :exec-func "sq_audit") :before :insert "tr_e2")))
+    (capture-err "bad_events_dotted"
+      (lambda ()
+        (%validate-pg-trigger-descriptor
+          '(:pg-trigger :for-each :row :events (:insert . :update) :exec-func "sq_audit") :before :insert "tr_e3")))
+
+    ;; Astra r2 #3: call-with-transition-tables with empty/malformed :referencing
+    ;; still isolates *trigger-transition-tables* and *cte-env*.
+    (call-with-transition-tables
+      '(:new "outer_t") #("id" "v") nil '(#(1 2))
+      (lambda ()
+        (call-with-transition-tables
+          '((:bogus "x")) #("id" "v") nil nil
+          (lambda ()
+            (format t "KV:malformed_ref_tt:~A~%" (if *trigger-transition-tables* "T" "NIL"))
+            (format t "KV:malformed_ref_cte:~A~%" (if *cte-env* "T" "NIL"))))
+        (format t "KV:outer_restored:~A~%" (if (cte-lookup "outer_t") "T" "NIL"))))'''
         kv = _parse_kv(_run_lisp(expr))
         self.assertEqual(kv["inner_ref_saw_parent"], "NIL")
         self.assertEqual(kv["inner_ref_saw_own"], "T")
@@ -628,6 +666,14 @@ class TestPgW53S262Triggers(unittest.TestCase):
         self.assertTrue(kv["special_err"].startswith("ERR:0A000:"), kv["special_err"])
         self.assertTrue(kv["comment_err"].startswith("ERR:0A000:"), kv["comment_err"])
         self.assertTrue(kv["no_ret_err"].startswith("ERR:0A000:"), kv["no_ret_err"])
+        self.assertEqual(kv["sq_rows"], "1,100")
+        self.assertEqual(kv["sq_log"], "sq_before")
+        self.assertTrue(kv["bad_events_nil"].startswith("ERR:42601:"), kv["bad_events_nil"])
+        self.assertTrue(kv["bad_events_atom"].startswith("ERR:42601:"), kv["bad_events_atom"])
+        self.assertTrue(kv["bad_events_dotted"].startswith("ERR:42601:"), kv["bad_events_dotted"])
+        self.assertEqual(kv["malformed_ref_tt"], "NIL")
+        self.assertEqual(kv["malformed_ref_cte"], "NIL")
+        self.assertEqual(kv["outer_restored"], "T")
 
 
 if __name__ == "__main__":
