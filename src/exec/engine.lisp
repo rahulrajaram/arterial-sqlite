@@ -2309,27 +2309,38 @@ EXPLICIT-EXPRS is :EXPLICIT)."
 ;;;; ---------------------------------------------------------------------------
 
 (defun %multi-col-set-p (entry)
-  "True when assignment ENTRY uses the S235 multi-column subquery form:
-(:multi-col (col1 col2 ...) <subquery-expr>)."
+  "True when assignment ENTRY uses the S235 :MULTI-COL tag."
   (and (consp entry) (eq (car entry) :multi-col)))
+
+(defun %valid-multi-col-entry-p (entry)
+  "True when ENTRY is a proper 3-element (:multi-col (col...) subq) list."
+  (and (consp entry)
+       (eq (car entry) :multi-col)
+       (consp (cdr entry))
+       (consp (cddr entry))
+       (null (cdddr entry))))
 
 (defun %multi-col-subquery-stmt (subq)
   "Extract the query statement from a (:multi-col cols SUBQ) RHS.
-Accepts a SUBQUERY-EXPR wrapper (the standard AST) or a direct query stmt."
-  (cond
-    ((asql.sql::subquery-expr-p subq)
-     (asql.sql::subquery-expr-query subq))
-    ((or (asql.sql::stmt-select-p subq)
-         (asql.sql::stmt-values-p subq)
-         (asql.sql::stmt-with-p subq)
-         (asql.sql::stmt-setop-p subq))
-     subq)
-    (t nil)))
+Accepts a SUBQUERY-EXPR wrapping a query statement, or a direct query stmt;
+returns NIL for any non-query payload."
+  (let ((q (if (asql.sql::subquery-expr-p subq)
+               (asql.sql::subquery-expr-query subq)
+               subq)))
+    (when (or (asql.sql::stmt-select-p q)
+              (asql.sql::stmt-values-p q)
+              (asql.sql::stmt-with-p q)
+              (asql.sql::stmt-setop-p q))
+      q)))
 
 (defun %assignment-entry-expr (entry)
-  "Return the expression AST for assignment ENTRY, or NIL for :DEFAULT."
+  "Return the expression AST for assignment ENTRY, or NIL for :DEFAULT or
+malformed entries."
   (cond
-    ((%multi-col-set-p entry) (third entry))
+    ((%multi-col-set-p entry)
+     (when (%valid-multi-col-entry-p entry)
+       (third entry)))
+    ((not (consp entry)) nil)
     ((eq (cdr entry) :default) nil)
     (t (cdr entry))))
 
@@ -2337,7 +2348,7 @@ Accepts a SUBQUERY-EXPR wrapper (the standard AST) or a direct query stmt."
   "Flat list of target column indices across plain and :MULTI-COL entries."
   (let ((out nil))
     (dolist (s resolved (nreverse out))
-      (if (%multi-col-set-p s)
+      (if (%valid-multi-col-entry-p s)
           (dolist (ci (second s)) (push ci out))
           (push (car s) out)))))
 
@@ -2357,11 +2368,12 @@ Accepts a SUBQUERY-EXPR wrapper (the standard AST) or a direct query stmt."
 optional column info vector COLS for generated-column rejection).
 Supports plain (col . expr/:default) and S235 multi-column subquery entries
 (:multi-col (col1 col2 ...) <subquery-expr>)."
-  (let ((has-multi (some #'%multi-col-set-p sets)))
-    (when (and has-multi (not (postgres-dialect-p)))
+  (let ((has-multi (some #'%multi-col-set-p sets))
+        (pg-p (postgres-dialect-p)))
+    (when (and has-multi (not pg-p))
       (error 'sql-unsupported-error
              :message "multi-column SET from subquery is not supported in SQLite mode"))
-    (let ((seen (when has-multi (make-hash-table :test 'equal))))
+    (let ((seen (when pg-p (make-hash-table :test 'equal))))
       (flet ((resolve-one (cn)
                (unless (stringp cn)
                  (error 'sql-runtime-error :code "42601"
@@ -2382,9 +2394,7 @@ Supports plain (col . expr/:default) and S235 multi-column subquery entries
         (mapcar (lambda (s)
                   (if (%multi-col-set-p s)
                       (progn
-                        (unless (and (consp (cdr s))
-                                     (consp (cddr s))
-                                     (null (cdddr s))
+                        (unless (and (%valid-multi-col-entry-p s)
                                      (consp (second s))
                                      (null (cdr (last (second s)))))
                           (error 'sql-runtime-error :code "42601"
@@ -2395,7 +2405,11 @@ Supports plain (col . expr/:default) and S235 multi-column subquery entries
                         (list :multi-col
                               (mapcar #'resolve-one (second s))
                               (third s)))
-                      (cons (resolve-one (car s)) (cdr s))))
+                      (progn
+                        (unless (consp s)
+                          (error 'sql-runtime-error :code "42601"
+                                 :message "malformed UPDATE assignment"))
+                        (cons (resolve-one (car s)) (cdr s)))))
                 sets)))))
 
 (defun %validate-multi-col-subqueries (resolved alias cnamev db &optional extra-groups)
@@ -3113,6 +3127,9 @@ restores the pre-statement rows."
              (c-where (fourth cl)))
         (when (eq c-action :update)
           (%check-pg-excluded-ambiguity alias c-sets c-where)
+          (when (some #'%multi-col-set-p c-sets)
+            (%validate-multi-col-subqueries c-sets alias cnames db
+                                            (list (cons "excluded" cnames))))
           (push (%resolved-set-column-names tbl c-sets) update-setcols-list))
         (push (list c-target c-action c-sets c-where) resolved-clauses)))
     (setq resolved-clauses (nreverse resolved-clauses)
@@ -4046,27 +4063,27 @@ Any trigger or constraint error rolls back all tables via CALL-TRIGGERED-STATEME
            (let ((r (first item))
                  (newrow (second item))
                  (match-fr (third item)))
-             (when (fboundp 'fts5-reject-locale-blob)
-               (funcall 'fts5-reject-locale-blob db tbl (list newrow)))
-             (unless (eq (%fire-trigger-list db before-trs tkey :update setcols params
-                                             r newrow)
-                         :ignore)
-               (let ((rows (asql-table-rows tbl)))
-                 (if (member r rows :test #'eq)
+             (when (member r (asql-table-rows tbl) :test #'eq)
+               (when (fboundp 'fts5-reject-locale-blob)
+                 (funcall 'fts5-reject-locale-blob db tbl (list newrow)))
+               (unless (eq (%fire-trigger-list db before-trs tkey :update setcols params
+                                               r newrow)
+                           :ignore)
+                 (let ((rows (asql-table-rows tbl)))
+                   (when (member r rows :test #'eq)
                      (setf (asql-table-rows tbl) (substitute newrow r rows :test #'eq))
-                     (setf (asql-table-rows tbl) (append rows (list newrow)))))
-               (clear-table-row-caches tbl)
-               (validate-row-set tbl (asql-table-rows tbl) (list newrow) db params)
-               (incf count)
-               (push newrow changed)
-               (when (and pg-ret-from rplan)
-                 (let ((ret-ec (make-ectx
-                                :frame (row->frame allgroups (concat-rows newrow match-fr))
-                                :outers nil :db db :params params)))
-                   (push (mapcar (lambda (p) (eval-expr (car p) ret-ec)) rplan)
-                         ret-rows)))
-               (%fire-trigger-list db after-trs tkey :update setcols params
-                                   r newrow)))))
+                     (clear-table-row-caches tbl)
+                     (validate-row-set tbl (asql-table-rows tbl) (list newrow) db params)
+                     (incf count)
+                     (push newrow changed)
+                     (when (and pg-ret-from rplan)
+                       (let ((ret-ec (make-ectx
+                                      :frame (row->frame allgroups (concat-rows newrow match-fr))
+                                      :outers nil :db db :params params)))
+                         (push (mapcar (lambda (p) (eval-expr (car p) ret-ec)) rplan)
+                               ret-rows)))
+                     (%fire-trigger-list db after-trs tkey :update setcols params
+                                         r newrow))))))))
        (when (> count 0)
          (fk-enforce-parent-change db tname orig (asql-table-rows tbl) params :update)
          (when (fboundp 'sort-without-rowid-rows)
@@ -4157,7 +4174,7 @@ Any trigger or constraint error rolls back all tables via CALL-TRIGGERED-STATEME
           (when (and returning from (not (postgres-dialect-p)))
             (setq rplan (returning-plan returning alias cnamev)))
           (when (trigger-fire-enabled-p db (asql-table-name tbl) :update setcols)
-            (when (and (postgres-dialect-p) returning from)
+            (when (and (not has-multi) (postgres-dialect-p) returning from)
               (let ((src (build-from from db params nil)))
                 (validate-returning-subqueries returning alias cnamev db (rsource-groups src))))
             (return-from exec-update
@@ -4311,6 +4328,14 @@ Any trigger or constraint error rolls back all tables via CALL-TRIGGERED-STATEME
                     (validate-checks tbl changed db params))
                   (when touches-child-fk
                     (validate-foreign-keys tbl changed db nil :replace new-rows self-fk-cascade-p))))
+            (when (and from (postgres-dialect-p) rplan)
+              (setq ret-rows
+                    (mapcar (lambda (pr)
+                              (let ((ret-ec (make-ectx
+                                             :frame (row->frame from-allgroups (concat-rows (car pr) (cdr pr)))
+                                             :outers nil :db db :params params)))
+                                (mapcar (lambda (p) (eval-expr (car p) ret-ec)) rplan)))
+                            ret-pairs)))
             (if touches-parent-fk
                 (let ((snap (snapshot-all-table-rows db))
                       (old (asql-table-rows tbl))
@@ -4327,15 +4352,7 @@ Any trigger or constraint error rolls back all tables via CALL-TRIGGERED-STATEME
                   (sort-without-rowid-rows tbl))
                 (progn
                   (setf (asql-table-rows tbl) (sort-without-rowid-row-list tbl new-rows))
-                  (clear-table-row-caches tbl)))
-            (when (and from (postgres-dialect-p) rplan)
-              (setq ret-rows
-                    (mapcar (lambda (pr)
-                              (let ((ret-ec (make-ectx
-                                             :frame (row->frame from-allgroups (concat-rows (car pr) (cdr pr)))
-                                             :outers nil :db db :params params)))
-                                (mapcar (lambda (p) (eval-expr (car p) ret-ec)) rplan)))
-                            ret-pairs)))))
+                  (clear-table-row-caches tbl)))))
         (when (zerop count)
           (setf (asql-table-rows tbl) (sort-without-rowid-row-list tbl new-rows)))
         (clear-table-row-caches tbl)
@@ -6579,7 +6596,11 @@ caches, index flags, and dirty tracking on any error)."
                  (c-sets (resolve-assignment-columns parent-tbl (third cl)))
                  (c-where (fourth cl)))
             (when (eq c-action :update)
-              (%check-pg-excluded-ambiguity alias c-sets c-where))
+              (%check-pg-excluded-ambiguity alias c-sets c-where)
+              (when (some #'%multi-col-set-p c-sets)
+                (let ((pcnames (table-col-name-vec parent-tbl)))
+                  (%validate-multi-col-subqueries c-sets alias pcnames db
+                                                  (list (cons "excluded" pcnames))))))
             (push (list c-target c-action c-sets c-where) resolved-clauses)))
         (setq resolved-clauses (nreverse resolved-clauses))))
     (validate-insert-values-arity stmt nidxs)

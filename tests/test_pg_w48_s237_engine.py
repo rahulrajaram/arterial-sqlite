@@ -472,6 +472,107 @@ class TestPgW48S237Engine(unittest.TestCase):
         self.assertEqual(kv["upsert_corr"], "1,Foo, Correlated;3,Zoo, Correlated")
         self.assertTrue(kv["target_elems_guard"].startswith("ERR:42P10:"), kv["target_elems_guard"])
 
+    def test_astra_audit_regressions(self) -> None:
+        expr = r'''
+    ;; 1. P1: No-conflict UPSERT still validates multi-col subquery arity (42601)
+    (ex "CREATE TABLE au_up (a int PRIMARY KEY, b text)")
+    (ex "INSERT INTO au_up VALUES (1, 'keep')")
+    (capture-err "upsert_no_conflict_arity"
+      (lambda ()
+        (let ((ins (p1 "INSERT INTO au_up VALUES (99, 'new') ON CONFLICT(a) DO UPDATE SET b = 'tmp'")))
+          (setf (asql.sql::stmt-insert-upsert-sets ins)
+                (list (list :multi-col '("b" "a") (mk-subq "SELECT 'only_one'"))))
+          (exec-statement-1 db ins nil))))
+    (format t "KV:upsert_rows:~A~%" (fmt-rows (qrows "SELECT a, b FROM au_up ORDER BY a")))
+
+    ;; 2. P1: Trigger deleting a later planned row must NOT resurrect/duplicate it
+    (ex "CREATE TABLE au_del (id int PRIMARY KEY, a int, b int)")
+    (ex "INSERT INTO au_del VALUES (1, 10, 20), (2, 30, 40)")
+    (ex "CREATE TRIGGER tr_del_next AFTER UPDATE OF a ON au_del WHEN OLD.id = 1 BEGIN DELETE FROM au_del WHERE id = 2; END")
+    (let ((res (exec-statement-1 db
+                 (mk-update "au_del"
+                            (list (list :multi-col '("a" "b")
+                                        (mk-subq "SELECT o.a+1, o.b+1")))
+                            :alias "o"
+                            :returning "id, a, b")
+                 nil)))
+      (format t "KV:del_tag:~A~%" (exec-result-tag res))
+      (format t "KV:del_ret:~A~%" (fmt-rows (exec-result-rows res))))
+    (format t "KV:del_rows:~A~%" (fmt-rows (qrows "SELECT id, a, b FROM au_del ORDER BY id")))
+
+    ;; 3. P1: UPDATE ... FROM ... RETURNING 1/0 leaves table untouched
+    (ex "CREATE TABLE au_ret (id int PRIMARY KEY, a int, b int)")
+    (ex "INSERT INTO au_ret VALUES (1, 10, 20)")
+    (capture-err "from_ret_div0"
+      (lambda ()
+        (exec-statement-1 db
+          (mk-update "au_ret"
+                     (list (list :multi-col '("a" "b") (mk-subq "SELECT 99, 88")))
+                     :from "(VALUES (1)) AS v(x)"
+                     :where "au_ret.id = v.x"
+                     :returning "1 / 0")
+          nil)))
+    (format t "KV:ret_rows:~A~%" (fmt-rows (qrows "SELECT id, a, b FROM au_ret ORDER BY id")))
+
+    ;; 4. P2: Dotted (:multi-col . 17) and non-query subquery payload raise 42601 cleanly
+    (capture-err "dotted_entry"
+      (lambda ()
+        (exec-statement-1 db
+          (mk-update "au_ret" (list (cons :multi-col 17)))
+          nil)))
+    (capture-err "bad_subq_payload"
+      (lambda ()
+        (exec-statement-1 db
+          (mk-update "au_ret"
+                     (list (list :multi-col '("a" "b")
+                                 (asql.sql::make-subquery-expr :query 42))))
+          nil)))
+
+    ;; 5. P2: Plain-only duplicate target column in PG mode raises 42701
+    (capture-err "pg_plain_dup"
+      (lambda ()
+        (exec-statement-1 db
+          (mk-update "au_ret"
+                     (list (cons "a" (asql.sql:make-lit-expr :value 1))
+                           (cons "a" (asql.sql:make-lit-expr :value 2))))
+          nil)))
+
+    ;; 6. P2: Triggered UPDATE ... FROM ... RETURNING calls build-from on stmt-update-from exactly once
+    (ex "CREATE TABLE au_bf (id int PRIMARY KEY, a int, b int)")
+    (ex "INSERT INTO au_bf VALUES (1, 5, 6)")
+    (ex "CREATE TRIGGER tr_bf AFTER UPDATE OF a ON au_bf BEGIN UPDATE au_ret SET b = b WHERE id = 999; END")
+    (let* ((orig-bf (symbol-function 'build-from))
+           (stmt-bf (mk-update "au_bf"
+                               (list (list :multi-col '("a" "b") (mk-subq "SELECT 7, 8")))
+                               :from "(VALUES (1)) AS v(x)"
+                               :where "au_bf.id = v.x"
+                               :returning "au_bf.id, au_bf.a, au_bf.b"))
+           (target-from (asql.sql::stmt-update-from stmt-bf))
+           (bf-calls 0))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'build-from)
+                   (lambda (f d p &optional g)
+                     (when (eq f target-from)
+                       (incf bf-calls))
+                     (funcall orig-bf f d p g)))
+             (exec-statement-1 db stmt-bf nil))
+        (setf (symbol-function 'build-from) orig-bf))
+      (format t "KV:bf_calls:~D~%" bf-calls))
+'''
+        kv = _parse_kv(_run_lisp(expr, dialect="pg"))
+        self.assertTrue(kv["upsert_no_conflict_arity"].startswith("ERR:42601:"), kv["upsert_no_conflict_arity"])
+        self.assertEqual(kv["upsert_rows"], "1,keep")
+        self.assertEqual(kv["del_tag"], "UPDATE 1")
+        self.assertEqual(kv["del_ret"], "1,11,21")
+        self.assertEqual(kv["del_rows"], "1,11,21")
+        self.assertTrue(kv["from_ret_div0"].startswith("ERR:22012:"), kv["from_ret_div0"])
+        self.assertEqual(kv["ret_rows"], "1,10,20")
+        self.assertTrue(kv["dotted_entry"].startswith("ERR:42601:"), kv["dotted_entry"])
+        self.assertTrue(kv["bad_subq_payload"].startswith("ERR:42601:"), kv["bad_subq_payload"])
+        self.assertTrue(kv["pg_plain_dup"].startswith("ERR:42701:"), kv["pg_plain_dup"])
+        self.assertEqual(kv["bf_calls"], "1")
+
 
 if __name__ == "__main__":
     unittest.main()
