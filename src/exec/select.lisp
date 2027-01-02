@@ -1332,6 +1332,38 @@ Returns (values COLUMN-NAMES ROWS)."
            (error 'sql-runtime-error :code "42601"
                   :message "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT"))
          (%validate-recursive-cte-term body last-arm name)
+         ;; PG 0A000: recursive UNION DISTINCT on varbit/bit (unhashable in PG recursive union).
+         (when (member :union ops)
+           (labels ((bit-type-p (ty)
+                      (and (stringp ty)
+                           (let ((u (string-upcase (pg-trim-ws ty))))
+                             (or (search "VARBIT" u)
+                                 (string= u "BIT")
+                                 (and (>= (length u) 4) (string= (subseq u 0 4) "BIT("))
+                                 (and (>= (length u) 11) (string= (subseq u 0 11) "BIT VARYING"))))))
+                    (expr-bit-p (e)
+                      (let ((found nil))
+                        (when e
+                          (walk-expr (lambda (x)
+                                       (when (and (not found)
+                                                  (asql.sql::cast-expr-p x)
+                                                  (bit-type-p (asql.sql::cast-expr-type x)))
+                                         (setq found t)))
+                                     e))
+                        found))
+                    (arm-has-bit-p (arm)
+                      (cond
+                        ((stmt-values-p arm)
+                         (some (lambda (row) (some #'expr-bit-p row)) (stmt-values-rows arm)))
+                        ((stmt-select-p arm)
+                         (some (lambda (it)
+                                 (and (select-item-p it)
+                                      (expr-bit-p (select-item-expr it))))
+                               (stmt-select-items arm)))
+                        (t nil))))
+             (when (some #'arm-has-bit-p (butlast arms))
+               (error 'sql-unsupported-error :code "0A000"
+                      :message "could not implement recursive UNION"))))
          (dolist (a (butlast arms))
            (when (member name (%cte-stmt-refs a (list name)) :test #'string-equal)
              (error 'sql-runtime-error :code "42P19"

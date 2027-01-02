@@ -7421,18 +7421,35 @@ current_role, and session_user)."
               initcond
               pairs))))
 
+(defun %pg-w54-norm-agg-arg (a)
+  (cond
+    ((stringp a)
+     (let ((s (pg-trim-ws a)))
+       (if (string= s "*") "*" (%pg-normalize-func-type s))))
+    ((eq a :star) "*")
+    ((symbolp a)
+     (let ((s (string-downcase (symbol-name a))))
+       (if (string= s "*") "*" (%pg-normalize-func-type s))))
+    ((and (consp a) (getf a :type))
+     (let ((ty (getf a :type)))
+       (if (and (stringp ty) (> (length (pg-trim-ws ty)) 0))
+           (%pg-normalize-func-type (pg-trim-ws ty))
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "invalid aggregate argument type: ~S" a)))))
+    (t
+     (error 'sql-runtime-error :code "42601"
+            :message (format nil "invalid aggregate argument type: ~S" a)))))
+
 (defun %pg-w54-norm-agg-args (raw-args)
   (cond
     ((null raw-args) nil)
     ((and (stringp raw-args) (string= (pg-trim-ws raw-args) "*")) '("*"))
-    ((and (consp raw-args))
-     (mapcar (lambda (a)
-               (let ((s (cond ((stringp a) (pg-trim-ws a))
-                              ((symbolp a) (string-downcase (symbol-name a)))
-                              (t (error 'sql-runtime-error :code "42601"
-                                        :message (format nil "invalid aggregate argument type: ~S" a))))))
-                 (if (string= s "*") "*" (%pg-normalize-func-type s))))
-             raw-args))
+    ((equal raw-args '(:star)) '("*"))
+    ((and (consp raw-args) (eq (car raw-args) :direct))
+     (append (mapcar #'%pg-w54-norm-agg-arg (getf raw-args :direct))
+             (mapcar #'%pg-w54-norm-agg-arg (getf raw-args :order-by))))
+    ((consp raw-args)
+     (mapcar #'%pg-w54-norm-agg-arg raw-args))
     (t
      (error 'sql-runtime-error :code "42601"
             :message (format nil "invalid aggregate argument list: ~S" raw-args)))))
