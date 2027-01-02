@@ -3345,6 +3345,12 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
       (%alter-col-set-storage-stmt-p stmt)
       (asql.sql::stmt-create-role-p stmt)
       (asql.sql::stmt-drop-role-p stmt)
+      (asql.sql::stmt-grant-p stmt)
+      (asql.sql::stmt-revoke-p stmt)
+      (asql.sql::stmt-create-aggregate-p stmt)
+      (asql.sql::stmt-create-rule-p stmt)
+      (asql.sql::stmt-drop-rule-p stmt)
+      (asql.sql::stmt-create-cast-p stmt)
       (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
@@ -3378,6 +3384,12 @@ while delegating all other calls and error cases to the original EVAL-FUNC."
       (%alter-col-set-storage-stmt-p stmt)
       (asql.sql::stmt-create-role-p stmt)
       (asql.sql::stmt-drop-role-p stmt)
+      (asql.sql::stmt-grant-p stmt)
+      (asql.sql::stmt-revoke-p stmt)
+      (asql.sql::stmt-create-aggregate-p stmt)
+      (asql.sql::stmt-create-rule-p stmt)
+      (asql.sql::stmt-drop-rule-p stmt)
+      (asql.sql::stmt-create-cast-p stmt)
       (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)
       (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
       (stmt-drop-table-p stmt)
@@ -4222,6 +4234,12 @@ containing only resolved permanent target names when mixed."
                      ((asql.sql::stmt-create-role-p stmt) (exec-create-role db stmt))
                      ((asql.sql::stmt-drop-role-p stmt) (exec-drop-role db stmt))
                      ((asql.sql::stmt-set-role-p stmt) (exec-set-role db stmt))
+                     ((asql.sql::stmt-grant-p stmt) (exec-grant db stmt))
+                     ((asql.sql::stmt-revoke-p stmt) (exec-revoke db stmt))
+                     ((asql.sql::stmt-create-aggregate-p stmt) (exec-create-aggregate db stmt))
+                     ((asql.sql::stmt-create-rule-p stmt) (exec-create-rule db stmt))
+                     ((asql.sql::stmt-drop-rule-p stmt) (exec-drop-rule db stmt))
+                     ((asql.sql::stmt-create-cast-p stmt) (exec-create-cast db stmt))
                      ((asql.sql::stmt-show-p stmt) (exec-show db stmt))
                      ((asql.sql::stmt-reset-p stmt) (exec-reset db stmt))
                      (t (error 'sql-unsupported-error
@@ -5414,13 +5432,108 @@ marking UNIQUE constraints created with NULLS NOT DISTINCT.")
   "Weak map DB -> hash-table(table-key -> alist ((col-name . mode-str) ...))
 storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
 
+;;;; ---------------------------------------------------------------------------
+;;;; Wave 54 S264: PostgreSQL ACLs, aggregates, rules, and casts catalogs
+;;;; ---------------------------------------------------------------------------
+
+(defstruct pg-acl-entry
+  (obj-kind :table :type symbol)
+  (object "" :type string)
+  (grantee "" :type string)
+  (privilege "" :type string)
+  (grantor "postgres" :type string)
+  (grant-option-p nil))
+
+(defstruct pg-aggregate-def
+  (name "" :type string)
+  (args nil)
+  (sfunc "" :type string)
+  (stype "" :type string)
+  (finalfunc nil)
+  (initcond nil)
+  (options nil))
+
+(defstruct pg-rule-def
+  (name "" :type string)
+  (table "" :type string)
+  (event :select :type symbol)
+  (where-expr nil)
+  (instead-p nil)
+  (actions nil))
+
+(defstruct pg-cast-def
+  (src-type "" :type string)
+  (dst-type "" :type string)
+  (func nil)
+  (context :explicit :type symbol)
+  (inout-p nil))
+
+(defvar *db-pg-acls* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table((obj-kind . canon-obj-key) -> list of PG-ACL-ENTRY).")
+
+(defvar *db-pg-aggregates* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table((norm-name . norm-args) -> PG-AGGREGATE-DEF).")
+
+(defvar *db-pg-rules* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table(canon-table-key -> list of PG-RULE-DEF).")
+
+(defvar *db-pg-casts* (%make-weak-db-table)
+  "Weak map ASQL-DB -> hash-table((norm-src . norm-dst) -> PG-CAST-DEF).")
+
+(defun %copy-acl-ht (ht)
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (k v)
+                 (setf (gethash k copy) (mapcar #'copy-pg-acl-entry v)))
+               ht)
+      copy)))
+
+(defun %copy-aggregate-def (def)
+  (let ((c (copy-pg-aggregate-def def)))
+    (setf (pg-aggregate-def-args c) (copy-list (pg-aggregate-def-args def))
+          (pg-aggregate-def-options c) (copy-alist (pg-aggregate-def-options def)))
+    c))
+
+(defun %copy-aggregates-ht (ht)
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (k v)
+                 (setf (gethash k copy) (%copy-aggregate-def v)))
+               ht)
+      copy)))
+
+(defun %copy-rule-def (def)
+  (let ((c (copy-pg-rule-def def)))
+    (setf (pg-rule-def-actions c) (copy-list (pg-rule-def-actions def)))
+    c))
+
+(defun %copy-rules-ht (ht)
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (k v)
+                 (setf (gethash k copy) (mapcar #'%copy-rule-def v)))
+               ht)
+      copy)))
+
+(defun %copy-casts-ht (ht)
+  (when (and ht (> (hash-table-count ht) 0))
+    (let ((copy (make-hash-table :test 'equal)))
+      (maphash (lambda (k v)
+                 (setf (gethash k copy) (copy-pg-cast-def v)))
+               ht)
+      copy)))
+
 (defstruct pg-ddl-side-tx-state
   (nnd-snap nil)
   (storage-snap nil)
+  (acl-snap nil)
+  (agg-snap nil)
+  (rule-snap nil)
+  (cast-snap nil)
   (savepoints nil))
 
 (defvar *db-pg-ddl-side-tx-state* (%make-weak-db-table)
-  "Weak map DB -> PG-DDL-SIDE-TX-STATE snapshotting NND and column storage metadata.")
+  "Weak map DB -> PG-DDL-SIDE-TX-STATE snapshotting NND, column storage, ACL, aggregate, rule, and cast catalogs.")
 
 (defun %copy-list-map-ht (ht)
   "Return a fresh shallow copy of HT (copying each list value), or NIL when HT is NIL/empty."
@@ -5449,13 +5562,37 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
         (setf (gethash db *db-col-storage*) (%copy-list-map-ht snap))
         (remhash db *db-col-storage*))))
 
+(defun %restore-pg-ddl-side-maps-locked (db nnd-s st-s acl-s agg-s rule-s cast-s)
+  (if nnd-s
+      (setf (gethash db *db-unique-nnd*) (%copy-list-map-ht nnd-s))
+      (remhash db *db-unique-nnd*))
+  (if st-s
+      (setf (gethash db *db-col-storage*) (%copy-list-map-ht st-s))
+      (remhash db *db-col-storage*))
+  (if acl-s
+      (setf (gethash db *db-pg-acls*) (%copy-acl-ht acl-s))
+      (remhash db *db-pg-acls*))
+  (if agg-s
+      (setf (gethash db *db-pg-aggregates*) (%copy-aggregates-ht agg-s))
+      (remhash db *db-pg-aggregates*))
+  (if rule-s
+      (setf (gethash db *db-pg-rules*) (%copy-rules-ht rule-s))
+      (remhash db *db-pg-rules*))
+  (if cast-s
+      (setf (gethash db *db-pg-casts*) (%copy-casts-ht cast-s))
+      (remhash db *db-pg-casts*)))
+
 (defun %pg-ddl-side-tx-begin (db)
   (when db
     (with-type-catalog-lock
       (setf (gethash db *db-pg-ddl-side-tx-state*)
             (make-pg-ddl-side-tx-state
              :nnd-snap (%copy-list-map-ht (gethash db *db-unique-nnd*))
-             :storage-snap (%copy-list-map-ht (gethash db *db-col-storage*)))))))
+             :storage-snap (%copy-list-map-ht (gethash db *db-col-storage*))
+             :acl-snap (%copy-acl-ht (gethash db *db-pg-acls*))
+             :agg-snap (%copy-aggregates-ht (gethash db *db-pg-aggregates*))
+             :rule-snap (%copy-rules-ht (gethash db *db-pg-rules*))
+             :cast-snap (%copy-casts-ht (gethash db *db-pg-casts*)))))))
 
 (defun %pg-ddl-side-tx-commit (db)
   (when db
@@ -5467,14 +5604,14 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
     (with-type-catalog-lock
       (let ((st (gethash db *db-pg-ddl-side-tx-state*)))
         (when st
-          (if (pg-ddl-side-tx-state-nnd-snap st)
-              (setf (gethash db *db-unique-nnd*)
-                    (%copy-list-map-ht (pg-ddl-side-tx-state-nnd-snap st)))
-              (remhash db *db-unique-nnd*))
-          (if (pg-ddl-side-tx-state-storage-snap st)
-              (setf (gethash db *db-col-storage*)
-                    (%copy-list-map-ht (pg-ddl-side-tx-state-storage-snap st)))
-              (remhash db *db-col-storage*)))
+          (%restore-pg-ddl-side-maps-locked
+           db
+           (pg-ddl-side-tx-state-nnd-snap st)
+           (pg-ddl-side-tx-state-storage-snap st)
+           (pg-ddl-side-tx-state-acl-snap st)
+           (pg-ddl-side-tx-state-agg-snap st)
+           (pg-ddl-side-tx-state-rule-snap st)
+           (pg-ddl-side-tx-state-cast-snap st)))
         (remhash db *db-pg-ddl-side-tx-state*)))))
 
 (defun %pg-ddl-side-tx-savepoint (db name)
@@ -5482,11 +5619,19 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
     (with-type-catalog-lock
       (let* ((nnd-s (%copy-list-map-ht (gethash db *db-unique-nnd*)))
              (st-s (%copy-list-map-ht (gethash db *db-col-storage*)))
+             (acl-s (%copy-acl-ht (gethash db *db-pg-acls*)))
+             (agg-s (%copy-aggregates-ht (gethash db *db-pg-aggregates*)))
+             (rule-s (%copy-rules-ht (gethash db *db-pg-rules*)))
+             (cast-s (%copy-casts-ht (gethash db *db-pg-casts*)))
              (st (or (gethash db *db-pg-ddl-side-tx-state*)
                      (setf (gethash db *db-pg-ddl-side-tx-state*)
                            (make-pg-ddl-side-tx-state :nnd-snap nnd-s
-                                                      :storage-snap st-s)))))
-        (push (cons name (cons nnd-s st-s))
+                                                      :storage-snap st-s
+                                                      :acl-snap acl-s
+                                                      :agg-snap agg-s
+                                                      :rule-snap rule-s
+                                                      :cast-snap cast-s)))))
+        (push (cons name (list nnd-s st-s acl-s agg-s rule-s cast-s))
               (pg-ddl-side-tx-state-savepoints st))))))
 
 (defun %pg-ddl-side-tx-release (db name)
@@ -5509,12 +5654,7 @@ storing column TOAST storage modes (PLAIN, EXTERNAL, EXTENDED, MAIN).")
             (when tail
               (let ((snap (cdar tail)))
                 (setf (pg-ddl-side-tx-state-savepoints st) tail)
-                (if (car snap)
-                    (setf (gethash db *db-unique-nnd*) (%copy-list-map-ht (car snap)))
-                    (remhash db *db-unique-nnd*))
-                (if (cdr snap)
-                    (setf (gethash db *db-col-storage*) (%copy-list-map-ht (cdr snap)))
-                    (remhash db *db-col-storage*))))))))))
+                (apply #'%restore-pg-ddl-side-maps-locked db snap)))))))))
 
 (defun %unique-nnd-register (db tbl uc)
   "Mark exact UNIQUE constraint column-list UC on TBL as NULLS NOT DISTINCT."
@@ -6598,10 +6738,616 @@ invalid syntax/kind 42601."
              ((not (or auth-super-p (string= name auth-user)))
               (error 'sql-runtime-error :code "42501"
                      :message "permission denied to set session authorization"))
-             (t
-              (setf (pg-role-session-state-session-user sess) name
-                    (pg-role-session-state-current-role sess) name)
-              (make-exec-result :command-p t :tag "SET")))))))))
+              (t
+               (setf (pg-role-session-state-session-user sess) name
+                     (pg-role-session-state-current-role sess) name)
+               (make-exec-result :command-p t :tag "SET")))))))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; Wave 54 S264: GRANT/REVOKE, CREATE AGGREGATE, CREATE/DROP RULE, CREATE CAST
+;;;; ---------------------------------------------------------------------------
+
+(defun %pg-w54-norm-ident-key (raw)
+  "Trim RAW, fold schema prefix to lowercase, strip public./main. prefix,
+and map temp. -> pg_temp.  Returns canonical lowercase string or NIL."
+  (when (and (stringp raw) (> (length (pg-trim-ws raw)) 0))
+    (multiple-value-bind (sc base) (db-schema-qualifier (pg-trim-ws raw))
+      (let ((sc-lc (and sc (string-downcase (pg-trim-ws sc))))
+            (b-lc (string-downcase (pg-trim-ws base))))
+        (when (> (length b-lc) 0)
+          (cond
+            ((or (null sc-lc) (string= sc-lc "public") (string= sc-lc "main"))
+             b-lc)
+            ((or (string= sc-lc "temp") (string= sc-lc "pg_temp"))
+             (concatenate 'string "pg_temp." b-lc))
+            (t
+             (concatenate 'string sc-lc "." b-lc))))))))
+
+(defun %pg-w54-norm-kw (raw allowed err-msg)
+  "Normalize keyword/string RAW to one of ALLOWED keywords, or signal 42601."
+  (let* ((s (cond ((symbolp raw) (string-downcase (symbol-name raw)))
+                  ((stringp raw) (string-downcase (pg-trim-ws raw)))
+                  (t nil)))
+         (kw (and s (> (length s) 0) (find s allowed :key (lambda (k) (string-downcase (symbol-name k))) :test #'string=))))
+    (unless kw
+      (error 'sql-runtime-error :code "42601" :message err-msg))
+    kw))
+
+(defun %pg-w54-norm-privilege (raw)
+  (let ((s (cond ((stringp raw) (string-upcase (pg-trim-ws raw)))
+                 ((symbolp raw) (string-upcase (symbol-name raw)))
+                 (t nil))))
+    (unless (and s (> (length s) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "invalid privilege name: ~S" raw)))
+    (cond
+      ((or (string= s "ALL") (string= s "ALL PRIVILEGES") (string= s "ALL-PRIVILEGES"))
+       "ALL")
+      (t s))))
+
+(defun %pg-w54-norm-obj-kind (raw)
+  (cond
+    ((null raw) :table)
+    ((keywordp raw) raw)
+    ((symbolp raw) (intern (string-upcase (symbol-name raw)) :keyword))
+    ((and (stringp raw) (> (length (pg-trim-ws raw)) 0))
+     (intern (string-upcase (pg-trim-ws raw)) :keyword))
+    (t (error 'sql-runtime-error :code "42601"
+              :message (format nil "invalid object kind: ~S" raw)))))
+
+(defun %pg-w54-resolve-rel (db raw-name)
+  "Resolve relation RAW-NAME via RELATION-RESOLVE.
+Returns (values KIND OBJ CANON-KEY) or (values NIL NIL NIL)."
+  (when (and db (stringp raw-name) (> (length (pg-trim-ws raw-name)) 0))
+    (multiple-value-bind (sc base) (db-schema-qualifier (pg-trim-ws raw-name))
+      (let ((sc-t (and sc (pg-trim-ws sc)))
+            (b-t (pg-trim-ws base)))
+        (multiple-value-bind (kind obj) (relation-resolve db sc-t b-t)
+          (when kind
+            (let* ((is-temp (and sc-t (or (string-equal sc-t "temp")
+                                          (string-equal sc-t "pg_temp"))))
+                   (raw-canon (cond
+                                ((eq kind :table)
+                                 (let ((tn (asql-table-name obj)))
+                                   (if (or is-temp (table-temp-p db obj))
+                                       (concatenate 'string "pg_temp." tn)
+                                       tn)))
+                                ((eq kind :view)
+                                 (let ((vn (asql-view-name obj)))
+                                   (if (or is-temp (asql-view-temp obj))
+                                       (concatenate 'string "pg_temp." vn)
+                                       vn)))
+                                (t b-t))))
+              (values kind obj (%pg-w54-norm-ident-key raw-canon)))))))))
+
+(defun %pg-w54-canon-acl-key (db obj-kind raw-obj)
+  "Canonicalize OBJ-KIND/RAW-OBJ for ACL storage/lookup without mutating state."
+  (case obj-kind
+    ((:table :view)
+     (multiple-value-bind (kind obj canon) (%pg-w54-resolve-rel db raw-obj)
+       (declare (ignore kind obj))
+       (or canon (%pg-w54-norm-ident-key raw-obj))))
+    (:sequence
+     (let ((seq (%find-pg-sequence db raw-obj)))
+       (if seq
+           (let ((sc (asql-pg-sequence-schema seq))
+                 (bn (asql-pg-sequence-name seq)))
+             (if (string= sc "public")
+                 bn
+                 (concatenate 'string sc "." bn)))
+           (%pg-w54-norm-ident-key raw-obj))))
+    (:schema (string-downcase (pg-trim-ws raw-obj)))
+    (:role (pg-trim-ws raw-obj))
+    (otherwise (%pg-w54-norm-ident-key raw-obj))))
+
+(defun %pg-w54-validate-acl-objects (db obj-kind objects)
+  "Validate all ACL target objects outside *DB-TYPE-CATALOG-LOCK*.
+Signals 42P01 for missing tables/views/sequences/schemas.
+Returns alist ((raw . canon-key) ...)."
+  (let ((out nil))
+    (dolist (raw objects (nreverse out))
+      (unless (and (stringp raw) (> (length (pg-trim-ws raw)) 0))
+        (error 'sql-runtime-error :code "42601"
+               :message "GRANT/REVOKE requires non-empty object names"))
+      (let ((canon
+              (case obj-kind
+                (:table
+                 (multiple-value-bind (kind obj ck) (%pg-w54-resolve-rel db raw)
+                   (declare (ignore obj))
+                   (unless kind
+                     (error 'sql-runtime-error :code "42P01"
+                            :message (format nil "relation \"~A\" does not exist" raw)))
+                   ck))
+                (:view
+                 (multiple-value-bind (kind obj ck) (%pg-w54-resolve-rel db raw)
+                   (declare (ignore obj))
+                   (unless (eq kind :view)
+                     (error 'sql-runtime-error :code "42P01"
+                            :message (format nil "relation \"~A\" does not exist" raw)))
+                   ck))
+                (:sequence
+                 (let ((seq (%find-pg-sequence db raw)))
+                   (unless seq
+                     (error 'sql-runtime-error :code "42P01"
+                            :message (format nil "relation \"~A\" does not exist" raw)))
+                   (let ((sc (asql-pg-sequence-schema seq))
+                         (bn (asql-pg-sequence-name seq)))
+                     (if (string= sc "public")
+                         bn
+                         (concatenate 'string sc "." bn)))))
+                (:schema
+                 (let ((sn (string-downcase (pg-trim-ws raw))))
+                   (unless (schema-exists-p db sn)
+                     (error 'sql-runtime-error :code "42P01"
+                            :message (format nil "schema \"~A\" does not exist" raw)))
+                   sn))
+                (:role (pg-trim-ws raw))
+                (otherwise (%pg-w54-norm-ident-key raw)))))
+        (push (cons raw canon) out)))))
+
+(defun %pg-w54-validate-acl-stmt (db stmt op-name)
+  (let* ((raw-privs (if (eq op-name :grant)
+                        (asql.sql::stmt-grant-privileges stmt)
+                        (asql.sql::stmt-revoke-privileges stmt)))
+         (raw-kind (if (eq op-name :grant)
+                       (asql.sql::stmt-grant-obj-kind stmt)
+                       (asql.sql::stmt-revoke-obj-kind stmt)))
+         (objects (if (eq op-name :grant)
+                      (asql.sql::stmt-grant-objects stmt)
+                      (asql.sql::stmt-revoke-objects stmt)))
+         (grantees (if (eq op-name :grant)
+                       (asql.sql::stmt-grant-grantees stmt)
+                       (asql.sql::stmt-revoke-grantees stmt)))
+         (label (if (eq op-name :grant) "GRANT" "REVOKE")))
+    (unless (and (%drop-schema-proper-list-p raw-privs) (consp raw-privs))
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "~A requires a non-empty privilege list" label)))
+    (unless (and (%drop-schema-proper-list-p objects) (consp objects))
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "~A requires a non-empty object list" label)))
+    (unless (and (%drop-schema-proper-list-p grantees) (consp grantees)
+                 (every (lambda (g) (and (stringp g) (> (length (pg-trim-ws g)) 0))) grantees))
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "~A requires a non-empty grantee list" label)))
+    (let* ((privs (mapcar #'%pg-w54-norm-privilege raw-privs))
+           (obj-kind (%pg-w54-norm-obj-kind raw-kind))
+           (obj-pairs (%pg-w54-validate-acl-objects db obj-kind objects))
+           (canon-grantees (mapcar (lambda (g)
+                                     (let ((gt (pg-trim-ws g)))
+                                       (if (string-equal gt "PUBLIC") "PUBLIC" gt)))
+                                   grantees)))
+      (values privs obj-kind obj-pairs canon-grantees))))
+
+(defun %pg-w54-validate-grantees-and-roles-locked (db role-ht obj-kind obj-pairs canon-grantees)
+  (when (eq obj-kind :schema)
+    (dolist (pair obj-pairs)
+      (unless (%pg-schema-exists-locked db (cdr pair))
+        (error 'sql-runtime-error :code "42P01"
+               :message (format nil "schema \"~A\" does not exist" (car pair))))))
+  (when (eq obj-kind :role)
+    (dolist (pair obj-pairs)
+      (unless (gethash (cdr pair) role-ht)
+        (error 'sql-runtime-error :code "42704"
+               :message (format nil "role \"~A\" does not exist" (car pair))))))
+  (dolist (g canon-grantees)
+    (unless (or (string= g "PUBLIC") (gethash g role-ht))
+      (error 'sql-runtime-error :code "42704"
+             :message (format nil "role \"~A\" does not exist" g)))))
+
+(defun exec-grant (db stmt)
+  "Execute PostgreSQL GRANT privileges ON [obj-kind] objects TO grantees [WITH GRANT OPTION].
+Rejects non-PG dialect with sql-unsupported-error, missing roles with 42704,
+and missing table/view/sequence/schema targets with 42P01."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "GRANT is only supported in PostgreSQL dialect"))
+  (let ((wgo (not (null (asql.sql::stmt-grant-with-grant-option stmt)))))
+    (multiple-value-bind (privs obj-kind obj-pairs canon-grantees)
+        (%pg-w54-validate-acl-stmt db stmt :grant)
+      (with-type-catalog-lock
+        (let* ((role-ht (%pg-roles-ensure-ht-locked db))
+               (sess (%pg-role-session-ensure-locked db))
+               (grantor (pg-role-session-state-current-role sess)))
+          (%pg-w54-validate-grantees-and-roles-locked db role-ht obj-kind obj-pairs canon-grantees)
+          (let ((acl-ht (or (gethash db *db-pg-acls*)
+                            (setf (gethash db *db-pg-acls*)
+                                  (make-hash-table :test 'equal)))))
+            (dolist (pair obj-pairs)
+              (let* ((key (cons obj-kind (cdr pair)))
+                     (entries (copy-list (gethash key acl-ht))))
+                (dolist (g canon-grantees)
+                  (dolist (p privs)
+                    (let ((existing (find-if (lambda (e)
+                                               (and (string= (pg-acl-entry-grantee e) g)
+                                                    (string= (pg-acl-entry-privilege e) p)))
+                                             entries)))
+                      (if existing
+                          (let ((updated (copy-pg-acl-entry existing)))
+                            (when (and wgo (not (pg-acl-entry-grant-option-p updated)))
+                              (setf (pg-acl-entry-grant-option-p updated) t
+                                    (pg-acl-entry-grantor updated) grantor))
+                            (setq entries (cons updated (remove existing entries :test #'eq :count 1))))
+                          (push (make-pg-acl-entry :obj-kind obj-kind
+                                                   :object (cdr pair)
+                                                   :grantee g
+                                                   :privilege p
+                                                   :grantor grantor
+                                                   :grant-option-p wgo)
+                                entries)))))
+                (setf (gethash key acl-ht) entries))))))
+      (make-exec-result :command-p t :tag "GRANT"))))
+
+(defun exec-revoke (db stmt)
+  "Execute PostgreSQL REVOKE [GRANT OPTION FOR] privileges ON [obj-kind] objects FROM grantees.
+Rejects non-PG dialect with sql-unsupported-error, missing roles with 42704,
+and missing table/view/sequence/schema targets with 42P01."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "REVOKE is only supported in PostgreSQL dialect"))
+  (let ((gof (not (null (asql.sql::stmt-revoke-grant-option-for stmt)))))
+    (multiple-value-bind (privs obj-kind obj-pairs canon-grantees)
+        (%pg-w54-validate-acl-stmt db stmt :revoke)
+      (with-type-catalog-lock
+        (let ((role-ht (%pg-roles-ensure-ht-locked db)))
+          (%pg-w54-validate-grantees-and-roles-locked db role-ht obj-kind obj-pairs canon-grantees)
+          (let ((acl-ht (gethash db *db-pg-acls*)))
+            (when acl-ht
+              (dolist (pair obj-pairs)
+                (let* ((key (cons obj-kind (cdr pair)))
+                       (entries (gethash key acl-ht)))
+                  (when entries
+                    (let ((next (copy-list entries)))
+                      (dolist (g canon-grantees)
+                        (dolist (p privs)
+                          (let ((all-p (string= p "ALL")))
+                            (if gof
+                                (setq next
+                                      (mapcar (lambda (e)
+                                                (if (and (string= (pg-acl-entry-grantee e) g)
+                                                         (or all-p (string= (pg-acl-entry-privilege e) p)))
+                                                    (let ((c (copy-pg-acl-entry e)))
+                                                      (setf (pg-acl-entry-grant-option-p c) nil)
+                                                      c)
+                                                    e))
+                                              next))
+                                (setq next
+                                      (remove-if (lambda (e)
+                                                   (and (string= (pg-acl-entry-grantee e) g)
+                                                        (or all-p (string= (pg-acl-entry-privilege e) p))))
+                                                 next))))))
+                      (if next
+                          (setf (gethash key acl-ht) next)
+                          (remhash key acl-ht))))))))))
+      (make-exec-result :command-p t :tag "REVOKE"))))
+
+(defun pg-lookup-acls (db obj-kind object &optional grantee)
+  "Return fresh copies of PG-ACL-ENTRY structs for OBJ-KIND and OBJECT on DB
+(optionally filtered to GRANTEE, matching \"PUBLIC\" case-insensitively)."
+  (when (and db (stringp object) (> (length (pg-trim-ws object)) 0))
+    (let* ((kind (%pg-w54-norm-obj-kind obj-kind))
+           (canon (%pg-w54-canon-acl-key db kind object))
+           (g-norm (when grantee
+                     (let ((gt (pg-trim-ws grantee)))
+                       (if (string-equal gt "PUBLIC") "PUBLIC" gt)))))
+      (with-type-catalog-lock
+        (let* ((ht (gethash db *db-pg-acls*))
+               (entries (and ht (gethash (cons kind canon) ht))))
+          (when entries
+            (let ((matched (if g-norm
+                               (remove-if-not (lambda (e)
+                                                (string= (pg-acl-entry-grantee e) g-norm))
+                                              entries)
+                               entries)))
+              (mapcar #'copy-pg-acl-entry matched))))))))
+
+(defun %pg-w54-parse-agg-options (raw-options)
+  "Normalize aggregate options (alist or plist) into an ordered alist of
+(keyword . value) pairs.  Validates SFUNC and STYPE are present and non-empty (42P17)."
+  (let ((pairs nil))
+    (cond
+      ((null raw-options) nil)
+      ((and (consp raw-options) (consp (car raw-options)))
+       (dolist (cell raw-options)
+         (unless (and (consp cell) (or (symbolp (car cell)) (stringp (car cell))))
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "malformed aggregate option: ~S" cell)))
+         (let ((k (intern (string-upcase (if (symbolp (car cell))
+                                             (symbol-name (car cell))
+                                             (pg-trim-ws (car cell))))
+                          :keyword)))
+           (push (cons k (cdr cell)) pairs))))
+      ((consp raw-options)
+       (let ((cur raw-options))
+         (loop while cur do
+           (let ((kraw (pop cur)))
+             (unless (or (symbolp kraw) (stringp kraw))
+               (error 'sql-runtime-error :code "42601"
+                      :message (format nil "malformed aggregate option key: ~S" kraw)))
+             (unless cur
+               (error 'sql-runtime-error :code "42601"
+                      :message (format nil "missing value for aggregate option: ~S" kraw)))
+             (let ((k (intern (string-upcase (if (symbolp kraw)
+                                                 (symbol-name kraw)
+                                                 (pg-trim-ws kraw)))
+                              :keyword))
+                   (v (pop cur)))
+               (push (cons k v) pairs))))))
+      (t
+       (error 'sql-runtime-error :code "42601"
+              :message (format nil "invalid aggregate options: ~S" raw-options))))
+    (setq pairs (nreverse pairs))
+    (let ((sfunc (cdr (assoc :sfunc pairs :test #'eq)))
+          (stype (cdr (assoc :stype pairs :test #'eq)))
+          (finalfunc (cdr (assoc :finalfunc pairs :test #'eq)))
+          (initcond (cdr (assoc :initcond pairs :test #'eq))))
+      (unless (and (stringp sfunc) (> (length (pg-trim-ws sfunc)) 0))
+        (error 'sql-runtime-error :code "42P17"
+               :message "aggregate transition function (SFUNC) must be specified"))
+      (unless (and (stringp stype) (> (length (pg-trim-ws stype)) 0))
+        (error 'sql-runtime-error :code "42P17"
+               :message "aggregate transition data type (STYPE) must be specified"))
+      (when (and finalfunc (not (and (stringp finalfunc) (> (length (pg-trim-ws finalfunc)) 0))))
+        (error 'sql-runtime-error :code "42P17"
+               :message "aggregate FINALFUNC must be a non-empty string"))
+      (values (pg-trim-ws sfunc)
+              (%pg-normalize-func-type stype)
+              (and finalfunc (pg-trim-ws finalfunc))
+              initcond
+              pairs))))
+
+(defun %pg-w54-norm-agg-args (raw-args)
+  (cond
+    ((null raw-args) nil)
+    ((and (stringp raw-args) (string= (pg-trim-ws raw-args) "*")) '("*"))
+    ((and (consp raw-args))
+     (mapcar (lambda (a)
+               (let ((s (cond ((stringp a) (pg-trim-ws a))
+                              ((symbolp a) (string-downcase (symbol-name a)))
+                              (t (error 'sql-runtime-error :code "42601"
+                                        :message (format nil "invalid aggregate argument type: ~S" a))))))
+                 (if (string= s "*") "*" (%pg-normalize-func-type s))))
+             raw-args))
+    (t
+     (error 'sql-runtime-error :code "42601"
+            :message (format nil "invalid aggregate argument list: ~S" raw-args)))))
+
+(defun exec-create-aggregate (db stmt)
+  "Execute PostgreSQL CREATE [OR REPLACE] AGGREGATE name (args) (options...).
+Requires SFUNC and STYPE (42P17 if missing) and rejects duplicates without
+OR REPLACE (42723)."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE AGGREGATE is only supported in PostgreSQL dialect"))
+  (let* ((raw-name (asql.sql::stmt-create-aggregate-name stmt))
+         (norm-name (%pg-w54-norm-ident-key raw-name))
+         (or-replace (not (null (asql.sql::stmt-create-aggregate-or-replace stmt)))))
+    (unless norm-name
+      (error 'sql-runtime-error :code "42601"
+             :message "CREATE AGGREGATE requires a non-empty name"))
+    (let ((norm-args (%pg-w54-norm-agg-args (asql.sql::stmt-create-aggregate-args stmt))))
+      (multiple-value-bind (sfunc stype finalfunc initcond norm-opts)
+          (%pg-w54-parse-agg-options (asql.sql::stmt-create-aggregate-options stmt))
+        (let ((def (make-pg-aggregate-def :name norm-name
+                                          :args norm-args
+                                          :sfunc sfunc
+                                          :stype stype
+                                          :finalfunc finalfunc
+                                          :initcond initcond
+                                          :options norm-opts))
+              (key (cons norm-name norm-args)))
+          (with-type-catalog-lock
+            (let ((ht (or (gethash db *db-pg-aggregates*)
+                          (setf (gethash db *db-pg-aggregates*)
+                                (make-hash-table :test 'equal)))))
+              (when (and (nth-value 1 (gethash key ht)) (not or-replace))
+                (error 'sql-runtime-error :code "42723"
+                       :message (format nil "function \"~A\" already exists with same argument types"
+                                        (%pg-format-func-sig norm-name norm-args))))
+              (setf (gethash key ht) def)))))
+      (make-exec-result :command-p t :tag "CREATE AGGREGATE"))))
+
+(defun pg-lookup-aggregate (db name &optional (args nil args-p))
+  "Return a fresh copy of PG-AGGREGATE-DEF for NAME (and optional ARGS) on DB, or NIL."
+  (when db
+    (let ((norm-name (%pg-w54-norm-ident-key name)))
+      (when norm-name
+        (let ((norm-args (when args-p (%pg-w54-norm-agg-args args))))
+          (with-type-catalog-lock
+            (let ((ht (gethash db *db-pg-aggregates*)))
+              (when ht
+                (if args-p
+                    (let ((def (gethash (cons norm-name norm-args) ht)))
+                      (when def (%copy-aggregate-def def)))
+                    (block found
+                      (maphash (lambda (k v)
+                                 (when (string= (car k) norm-name)
+                                   (return-from found (%copy-aggregate-def v))))
+                               ht)
+                      nil))))))))))
+
+(defun exec-create-rule (db stmt)
+  "Execute PostgreSQL CREATE [OR REPLACE] RULE name AS ON event TO table ...
+Requires target table/view exists (42P01) and rejects duplicate rule name on
+that table without OR REPLACE (42710)."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE RULE is only supported in PostgreSQL dialect"))
+  (let* ((raw-name (asql.sql::stmt-create-rule-name stmt))
+         (norm-name (and (stringp raw-name)
+                         (> (length (pg-trim-ws raw-name)) 0)
+                         (string-downcase (pg-trim-ws raw-name))))
+         (raw-table (asql.sql::stmt-create-rule-table stmt))
+         (event (%pg-w54-norm-kw (asql.sql::stmt-create-rule-event stmt)
+                                 '(:select :insert :update :delete)
+                                 "CREATE RULE requires event SELECT, INSERT, UPDATE, or DELETE"))
+         (where-expr (asql.sql::stmt-create-rule-where-expr stmt))
+         (instead-p (not (null (asql.sql::stmt-create-rule-instead-p stmt))))
+         (actions (asql.sql::stmt-create-rule-actions stmt))
+         (or-replace (not (null (asql.sql::stmt-create-rule-or-replace stmt)))))
+    (unless norm-name
+      (error 'sql-runtime-error :code "42601"
+             :message "CREATE RULE requires a non-empty rule name"))
+    (unless (and (stringp raw-table) (> (length (pg-trim-ws raw-table)) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message "CREATE RULE requires a non-empty table name"))
+    (unless (%drop-schema-proper-list-p actions)
+      (error 'sql-runtime-error :code "42601"
+             :message "CREATE RULE actions must be a list"))
+    (multiple-value-bind (kind obj tkey) (%pg-w54-resolve-rel db raw-table)
+      (declare (ignore obj))
+      (unless kind
+        (error 'sql-runtime-error :code "42P01"
+               :message (format nil "relation \"~A\" does not exist" raw-table)))
+      (let ((def (make-pg-rule-def :name norm-name
+                                   :table tkey
+                                   :event event
+                                   :where-expr where-expr
+                                   :instead-p instead-p
+                                   :actions (copy-list actions))))
+        (with-type-catalog-lock
+          (let* ((ht (or (gethash db *db-pg-rules*)
+                         (setf (gethash db *db-pg-rules*)
+                               (make-hash-table :test 'equal))))
+                 (entries (gethash tkey ht))
+                 (existing (find norm-name entries :key #'pg-rule-def-name :test #'string=)))
+            (cond
+              ((and existing (not or-replace))
+               (error 'sql-runtime-error :code "42710"
+                      :message (format nil "rule \"~A\" for relation \"~A\" already exists"
+                                       norm-name raw-table)))
+              (existing
+               (setf (gethash tkey ht)
+                     (mapcar (lambda (r) (if (eq r existing) def r)) entries)))
+              (t
+               (setf (gethash tkey ht)
+                     (append entries (list def))))))))
+      (make-exec-result :command-p t :tag "CREATE RULE"))))
+
+(defun exec-drop-rule (db stmt)
+  "Execute PostgreSQL DROP RULE [IF EXISTS] name ON table [CASCADE | RESTRICT].
+Requires target table/view exists (42P01) and rejects missing rule without
+IF EXISTS (42704)."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DROP RULE is only supported in PostgreSQL dialect"))
+  (let* ((raw-name (asql.sql::stmt-drop-rule-name stmt))
+         (norm-name (and (stringp raw-name)
+                         (> (length (pg-trim-ws raw-name)) 0)
+                         (string-downcase (pg-trim-ws raw-name))))
+         (raw-table (asql.sql::stmt-drop-rule-table stmt))
+         (if-exists (not (null (asql.sql::stmt-drop-rule-if-exists stmt)))))
+    (unless norm-name
+      (error 'sql-runtime-error :code "42601"
+             :message "DROP RULE requires a non-empty rule name"))
+    (unless (and (stringp raw-table) (> (length (pg-trim-ws raw-table)) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message "DROP RULE requires a non-empty table name"))
+    (multiple-value-bind (kind obj tkey) (%pg-w54-resolve-rel db raw-table)
+      (declare (ignore obj))
+      (unless kind
+        (error 'sql-runtime-error :code "42P01"
+               :message (format nil "relation \"~A\" does not exist" raw-table)))
+      (with-type-catalog-lock
+        (let* ((ht (gethash db *db-pg-rules*))
+               (entries (and ht (gethash tkey ht)))
+               (existing (find norm-name entries :key #'pg-rule-def-name :test #'string=)))
+          (cond
+            ((null existing)
+             (unless if-exists
+               (error 'sql-runtime-error :code "42704"
+                      :message (format nil "rule \"~A\" for relation \"~A\" does not exist"
+                                       norm-name raw-table))))
+            (t
+             (let ((kept (remove existing entries :test #'eq :count 1)))
+               (if kept
+                   (setf (gethash tkey ht) kept)
+                   (remhash tkey ht)))))))
+      (make-exec-result :command-p t :tag "DROP RULE"))))
+
+(defun pg-lookup-rules (db table &optional event)
+  "Return a fresh list of copied PG-RULE-DEF structs for TABLE on DB,
+optionally filtered by EVENT (:select, :insert, :update, :delete)."
+  (when (and db (stringp table) (> (length (pg-trim-ws table)) 0))
+    (let ((ev (when event
+                (%pg-w54-norm-kw event
+                                 '(:select :insert :update :delete)
+                                 "invalid rule event")))
+          (tkey (multiple-value-bind (kind obj ck) (%pg-w54-resolve-rel db table)
+                  (declare (ignore kind obj))
+                  (or ck (%pg-w54-norm-ident-key table)))))
+      (with-type-catalog-lock
+        (let* ((ht (gethash db *db-pg-rules*))
+               (entries (and ht (gethash tkey ht))))
+          (when entries
+            (let ((matched (if ev
+                               (remove-if-not (lambda (r) (eq (pg-rule-def-event r) ev))
+                                              entries)
+                               entries)))
+              (mapcar #'%copy-rule-def matched))))))))
+
+(defun exec-create-cast (db stmt)
+  "Execute PostgreSQL CREATE CAST (src AS dst) ...
+Rejects empty types (42601), self-casts (42P17), duplicate casts (42710),
+and invalid context or conflicting WITH FUNCTION / WITH INOUT (42601)."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE CAST is only supported in PostgreSQL dialect"))
+  (let* ((raw-src (asql.sql::stmt-create-cast-src-type stmt))
+         (raw-dst (asql.sql::stmt-create-cast-dst-type stmt))
+         (func (asql.sql::stmt-create-cast-func stmt))
+         (raw-ctx (asql.sql::stmt-create-cast-context stmt))
+         (inout-p (not (null (asql.sql::stmt-create-cast-inout-p stmt)))))
+    (unless (and (stringp raw-src) (> (length (pg-trim-ws raw-src)) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message "CREATE CAST requires a non-empty source type"))
+    (unless (and (stringp raw-dst) (> (length (pg-trim-ws raw-dst)) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message "CREATE CAST requires a non-empty target type"))
+    (when (and func inout-p)
+      (error 'sql-runtime-error :code "42601"
+             :message "CREATE CAST cannot specify both WITH FUNCTION and WITH INOUT"))
+    (when (and func (not (and (stringp func) (> (length (pg-trim-ws func)) 0))))
+      (error 'sql-runtime-error :code "42601"
+             :message "CREATE CAST WITH FUNCTION requires a non-empty function name"))
+    (let* ((src (%pg-normalize-func-type raw-src))
+           (dst (%pg-normalize-func-type raw-dst))
+           (ctx (if raw-ctx
+                    (%pg-w54-norm-kw raw-ctx
+                                     '(:explicit :assignment :implicit)
+                                     "CREATE CAST context must be :explicit, :assignment, or :implicit")
+                    :explicit))
+           (func-clean (and func (pg-trim-ws func))))
+      (when (string= src dst)
+        (error 'sql-runtime-error :code "42P17"
+               :message (format nil "source data type and target data type are the same: ~A" src)))
+      (let ((key (cons src dst))
+            (def (make-pg-cast-def :src-type src
+                                   :dst-type dst
+                                   :func func-clean
+                                   :context ctx
+                                   :inout-p inout-p)))
+        (with-type-catalog-lock
+          (let ((ht (or (gethash db *db-pg-casts*)
+                        (setf (gethash db *db-pg-casts*)
+                              (make-hash-table :test 'equal)))))
+            (when (nth-value 1 (gethash key ht))
+              (error 'sql-runtime-error :code "42710"
+                     :message (format nil "cast from type ~A to type ~A already exists"
+                                      src dst)))
+            (setf (gethash key ht) def)))))
+    (make-exec-result :command-p t :tag "CREATE CAST")))
+
+(defun pg-lookup-cast (db src-type dst-type)
+  "Return a fresh copy of PG-CAST-DEF for (SRC-TYPE -> DST-TYPE) on DB, or NIL."
+  (when (and db
+             (stringp src-type) (> (length (pg-trim-ws src-type)) 0)
+             (stringp dst-type) (> (length (pg-trim-ws dst-type)) 0))
+    (let ((src (%pg-normalize-func-type src-type))
+          (dst (%pg-normalize-func-type dst-type)))
+      (with-type-catalog-lock
+        (let* ((ht (gethash db *db-pg-casts*))
+               (def (and ht (gethash (cons src dst) ht))))
+          (when def (copy-pg-cast-def def)))))))
 
 (defun %table-constraint-key (db tbl)
   "Stable key for TBL inside *DB-TABLE-CONSTRAINTS*, isolating TEMP tables."
