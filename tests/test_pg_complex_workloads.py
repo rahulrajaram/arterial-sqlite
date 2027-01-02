@@ -1097,14 +1097,11 @@ EXPECTED_GAPS: dict[str, str] = {
     "s2_03_lateral_gs_having_corr": "0A000: LATERAL in FROM not supported",
     "s2_04_distinct_on_lateral": "0A000: LATERAL in FROM not supported",
     "s2_06_left_lateral_empty": "0A000: LATERAL in FROM not supported",
-    # S3: jsonb aggs, jsonpath ops, populate_record
-    "s3_04_aggs_strip": "42883: jsonb_object_agg not implemented",
+    # S3: jsonpath ops, populate_record
     "s3_05b_jsonpath_ops": "0A000: operator @? not supported",
     "s3_07_populate_record": "0A000: jsonb_populate_record TVF in FROM not supported",
-    "s3_09_object_agg_null_key_22004": "42883 vs 22023: jsonb_object_agg not implemented",
-    # S4: array slices, array_agg, LATERAL unnest
+    # S4: array slices, LATERAL unnest
     "s4_03b_array_slice": "0A000: array slices not supported",
-    "s4_04a_array_agg_filter": "42883: array_agg not implemented",
     "s4_04b_array_agg_lateral_unnest": "0A000: LATERAL in FROM not supported",
     "s4_05_custom_bounds_slice_literal": "0A000: array slices not supported",
     # S5: data-modifying CTEs, subscripted UPDATE, cascading view row count
@@ -1120,34 +1117,21 @@ EXPECTED_GAPS: dict[str, str] = {
     "s6_07_add_fk_cascade": "0A000: ALTER TABLE ADD CONSTRAINT not supported",
     "s6_14_verify_cascades": "SILENT_DIV: cascade from unsupported s6_07 ALTER ADD FK",
     "s6_19_multi_drop_table": "0A000: DROP TABLE with multiple tables not supported",
-    # S7: ROLLBACK TO SAVEPOINT leaves tx_status='E' instead of 'T' (cascades to s7_08..s7_17)
-    "s7_07_rollback_sp1": "TX_STATUS_DIFF: ROLLBACK TO SAVEPOINT leaves tx_status=E instead of T",
-    "s7_08_sp2": "25P02: cascade from s7_07 aborted state",
-    "s7_09_insert_t2": "25P02: cascade from s7_07 aborted state",
-    "s7_10_rollback_sp2": "3B001: cascade from s7_07 aborted state",
-    "s7_11_insert_t3": "25P02: cascade from s7_07 aborted state",
-    "s7_13_serial_nontx_check": "SILENT_DIV: missing t3 due to s7_07 aborted state",
-    "s7_17_perm_read_via_schema": "SILENT_DIV: missing t3 due to s7_07 aborted state",
-    # S8: INTERVAL cast/agg, TIME TZ MAX, pg_input_is_valid typmods, NUMERIC rounding/precision
+    # S8: INTERVAL cast/agg, TIME TZ MAX, NUMERIC rounding/precision
     "s8_01_interval_timetz_cast": "0A000: CAST to INTERVAL not supported",
-    "s8_02_pg_input_is_valid": "SILENT_DIV: pg_input_is_valid ignores typmod/date validation",
     "s8_05_numeric_precision_rounding": "SILENT_DIV: NUMERIC(5,2)/ROUND half-away-from-zero/high-precision",
     "s8_09_temporal_table_query": "SILENT_DIV: SUM(interval)/MAX(timetz)/AVG(numeric)::NUMERIC(8,3)",
     # S9: INTERSECT ALL, EXCEPT ALL, IS UNKNOWN
     "s9_10_setops_union_intersect_except": "0A000: INTERSECT ALL not supported",
     "s9_11_setops_except_all_nulls": "0A000: EXCEPT ALL not supported",
     "s9_13_is_unknown_3vl": "42703: IS UNKNOWN parsed as column reference",
-    # S10: SET LOCAL TIME ZONE + to_json(timestamptz), row_to_json(alias), json(b)_each, json(b)_array_elements, jsonb_object_agg
+    # S10: SET LOCAL TIME ZONE + to_json(timestamptz), row_to_json(alias), json(b)_each, json(b)_array_elements
     "s10_05_tz_to_json_in_tx": "SILENT_DIV: SET LOCAL TIME ZONE ignored and to_json(timestamptz) lacks ISO T",
     "s10_08_row_to_json_subquery": "42703: row_to_json(table_alias) fails with no such column",
     "s10_09_json_jsonb_each": "0A000: table-valued function jsonb_each() in FROM not supported",
     "s10_10_json_jsonb_array_elements": "0A000: table-valued function json_array_elements() in FROM not supported",
-    "s10_12_jsonb_object_agg_with_array_to_json": "42883: jsonb_object_agg not implemented",
-    # S11: temporal RANGE interval offsets, INTERVAL ORDER BY / formatting
-    "s11_03_range_date_time_timetz": "22013: window RANGE with interval offset on date/time/timetz rejected",
-    "s11_04_range_ts_tstz_finite_iv": "22013: window RANGE with interval offset on timestamp/timestamptz/interval rejected",
+    # S11: INTERVAL ORDER BY / formatting
     "s11_05_interval_infinity_range_order": "SILENT_DIV: INTERVAL ORDER BY sorts text lexicographically and unnormalized iv::text",
-    "s11_06_interval_infinity_range_offset": "22013: window RANGE with interval offset on +-infinity interval rejected",
     # S12: pg_temp.t lookup, DROP RESTRICT, isolated TX perm-view TEMP insert, ADD COLUMN SERIAL, aborted-TX DROP leak
     "s12_13_pg_temp_qualified_read": "42P01: pg_temp.<table> schema qualification not resolved",
     "s12_22_drop_restrict_2bp01": "PG_ERR_ART_OK: DROP TABLE ... RESTRICT ignores dependent view (expected 2BP01)",

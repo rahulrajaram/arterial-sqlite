@@ -160,7 +160,7 @@ collation (NOCASE / RTRIM / BINARY).  Returns :NULL if any key part is NULL."
 
 (defun relation-resolve (db schema name)
   (let* ((s (and schema (string-downcase schema)))
-         (allow-temp (or (null s) (string= s "temp")))
+         (allow-temp (or (null s) (string= s "temp") (string= s "pg_temp")))
          (allow-main (or (null s) (string= s "main") (string= s "public")))
          (attached-p (and s (not allow-temp) (not allow-main)
                           (attached-schema db s)))
@@ -519,43 +519,299 @@ Restores all table rows if any constraint fails."
               (setf (asql-table-rows ptbl) orig-rows)))))))
   t)
 
+(defun %view-direct-rel-refs (view)
+  "Return a list of (SCHEMA . NAME) relation references found in VIEW's query AST."
+  (let ((refs nil))
+    (labels ((visit-expr (e ctes)
+               (when e
+                 (cond
+                   ((asql.sql::subquery-expr-p e)
+                    (visit-query (asql.sql::subquery-expr-query e) ctes))
+                   ((asql.sql::exists-expr-p e)
+                    (visit-query (asql.sql::exists-expr-query e) ctes))
+                   ((asql.sql::in-expr-p e)
+                    (visit-expr (asql.sql::in-expr-arg e) ctes)
+                    (dolist (it (asql.sql::in-expr-items e)) (visit-expr it ctes))
+                    (when (asql.sql::in-expr-query e)
+                      (visit-query (asql.sql::in-expr-query e) ctes)))
+                   ((asql.sql::quantified-expr-p e)
+                    (visit-expr (asql.sql::quantified-expr-left e) ctes)
+                    (when (asql.sql::quantified-expr-query e)
+                      (visit-query (asql.sql::quantified-expr-query e) ctes)))
+                   (t (dolist (c (asql.sql::expr-subexprs e)) (visit-expr c ctes))))))
+             (visit-from (ref ctes)
+               (when ref
+                 (cond
+                   ((consp ref)
+                    (dolist (f ref) (visit-from f ctes)))
+                   ((asql.sql::table-ref-p ref)
+                    (let* ((nm (asql.sql::table-ref-name ref))
+                           (sc (asql.sql::table-ref-schema ref))
+                           (nsc (and sc (string-downcase sc))))
+                      (unless (and nm (null nsc)
+                                   (member (string-downcase nm) ctes :test #'string=))
+                        (when nm (push (cons nsc nm) refs)))))
+                   ((asql.sql::subquery-ref-p ref)
+                    (visit-query (asql.sql::subquery-ref-query ref) ctes))
+                   ((asql.sql::join-ref-p ref)
+                    (visit-from (asql.sql::join-ref-left ref) ctes)
+                    (visit-from (asql.sql::join-ref-right ref) ctes)
+                    (visit-expr (asql.sql::join-ref-on ref) ctes)))))
+             (visit-query (q ctes)
+               (when q
+                 (cond
+                   ((stmt-select-p q)
+                    (visit-from (stmt-select-from q) ctes)
+                    (dolist (si (stmt-select-columns q))
+                      (visit-expr (select-item-expr si) ctes))
+                    (visit-expr (stmt-select-where q) ctes)
+                    (dolist (g (stmt-select-group-by q)) (visit-expr g ctes))
+                    (visit-expr (stmt-select-having q) ctes)
+                    (dolist (oi (stmt-select-order-by q))
+                      (visit-expr (order-item-expr oi) ctes)))
+                   ((stmt-setop-p q)
+                    (visit-query (stmt-setop-left q) ctes)
+                    (visit-query (stmt-setop-right q) ctes))
+                   ((stmt-with-p q)
+                    (let ((seen ctes))
+                      (dolist (c (stmt-with-ctes q))
+                        (let* ((nm (string-downcase (asql.sql::cte-def-name c)))
+                               (qs (if (asql.sql::cte-def-recursive c)
+                                       (cons nm seen)
+                                       seen)))
+                          (visit-query (asql.sql::cte-def-query c) qs)
+                          (push nm seen)))
+                      (visit-query (stmt-with-query q) seen)))))))
+      (let ((q (view-parse-query view)))
+        (visit-query q nil)))
+    refs))
+
+(defun %ref-matches-target-p (db ref target-name target-temp-p view-temp-p)
+  "T when (SCHEMA . NAME) REF inside a view (VIEW-TEMP-P) resolves to
+TARGET-NAME (with TARGET-TEMP-P).  Permanent views resolve permanent targets
+only; TEMP views resolve TEMP first (shadowing permanent)."
+  (let* ((sc (car ref))
+         (nm (cdr ref))
+         (bname (base-table-name target-name)))
+    (and (stringp nm)
+         (string= nm bname)
+         (cond
+           ((and sc (or (string= sc "temp") (string= sc "pg_temp")))
+            target-temp-p)
+           ((and sc (or (string= sc "main") (string= sc "public")))
+            (not target-temp-p))
+           ((null sc)
+            (cond
+              (view-temp-p
+               (if target-temp-p
+                   t
+                   (and (not (gethash bname (db-temp-tables db)))
+                        (not (gethash bname (db-temp-views db))))))
+              (t (not target-temp-p))))
+           (t nil)))))
+
+(defun %collect-dependent-views (db target-specs)
+  "Return (values MAIN-VIEW-NAMES TEMP-VIEW-NAMES) transitively depending on
+TARGET-SPECS (list of (NAME . TEMP-P))."
+  (let ((main-deps (make-hash-table :test 'equal))
+        (temp-deps (make-hash-table :test 'equal))
+        (queue (copy-list target-specs))
+        (main-views (db-main-views db))
+        (temp-views (db-temp-views db)))
+    (labels ((scan-views (ht target-name target-temp-p out-ht out-temp-p)
+               (when ht
+                 (maphash (lambda (vname v)
+                            (unless (gethash vname out-ht)
+                              (when (some (lambda (ref)
+                                            (%ref-matches-target-p db ref target-name target-temp-p out-temp-p))
+                                          (%view-direct-rel-refs v))
+                                (setf (gethash vname out-ht) t)
+                                (push (cons vname out-temp-p) queue))))
+                          ht))))
+      (loop while queue do
+        (let* ((cur (pop queue))
+               (cname (car cur))
+               (ctemp (cdr cur)))
+          (unless ctemp
+            (scan-views main-views cname nil main-deps nil))
+          (scan-views temp-views cname ctemp temp-deps t))))
+    (let ((mn nil) (tn nil))
+      (maphash (lambda (k v) (declare (ignore v)) (push k mn)) main-deps)
+      (maphash (lambda (k v) (declare (ignore v)) (push k tn)) temp-deps)
+      (values (nreverse mn) (nreverse tn)))))
+
+(defun %drop-table-strip-child-fks (db dropped-keys)
+  "Remove FOREIGN KEY definitions referencing any table in DROPPED-KEYS from all
+remaining permanent tables (used by DROP TABLE ... CASCADE)."
+  (let ((all-tables (asql-db-tables db)))
+    (when all-tables
+      (maphash (lambda (tname tbl)
+                 (unless (member tname dropped-keys :test #'string=)
+                   (let ((cols (asql-table-columns tbl))
+                         (changed nil))
+                     (dotimes (i (length cols))
+                       (let* ((c (aref cols i))
+                              (fks (colinfo-fks c)))
+                         (when fks
+                           (let ((kept (remove-if
+                                        (lambda (fk)
+                                          (member (db-catalog-key db (asql.sql::fk-def-parent fk))
+                                                  dropped-keys :test #'string=))
+                                        fks)))
+                             (when (/= (length kept) (length fks))
+                               (let ((nc (copy-colinfo c)))
+                                 (setf (colinfo-fks nc) kept
+                                       (aref cols i) nc
+                                       changed t)))))))
+                     (let ((tfks (asql-table-foreign-keys tbl)))
+                       (when tfks
+                         (let ((kept (remove-if
+                                      (lambda (entry)
+                                        (member (db-catalog-key db (asql.sql::fk-def-parent (second entry)))
+                                                dropped-keys :test #'string=))
+                                      tfks)))
+                           (when (/= (length kept) (length tfks))
+                             (setf (asql-table-foreign-keys tbl) kept
+                                   changed t)))))
+                     (when changed
+                       (clear-table-row-caches tbl)
+                       (db-mark-table-dirty db tname)))))
+               all-tables))))
+
 (defun exec-drop-table (db stmt)
-  (let* ((name (stmt-drop-table-name stmt))
-         (key (db-catalog-key db name))
-         (tt (gethash name (db-temp-tables db))))
-    (cond
-      (tt
-       (remhash name (db-temp-tables db))
-       (let ((dead nil))
-         (maphash (lambda (k v) (when (string= (asql-index-table v) name) (push k dead)))
-                  (db-temp-indexes db))
-         (dolist (k dead) (remhash k (db-temp-indexes db))))
-       (remhash name (db-temp-autoinc db))
-       (drop-triggers-for-table (asql-db-temp-triggers db) name)
-       (fts5-drop-table db name)
-       (%invalidate-index-flags-cache)
-       (make-exec-result :command-p t :tag "DROP TABLE"))
-      ((find-table db name)
-       (fk-enforce-drop-table db key (find-table db name))
-       (remhash key (db-tables-for db name))
-       (dolist (ih (db-index-hashes db))
-         (let ((dead nil))
-           (maphash (lambda (k v) (when (string= (asql-index-table v) key) (push k dead))) ih)
-           (dolist (k dead) (remhash k ih))))
-       (remhash key (db-main-autoinc db))
-       (drop-triggers-for-table (%main-trigger-hash db) key)
-       (fts5-drop-table db key)
-       (%invalidate-index-flags-cache)
-       (clrhash *prepared-insert-cache*)
-       (db-mark-schema-dirty db)
-       (make-exec-result :command-p t :tag "DROP TABLE"))
-      ((db-lookup-view db nil name)
-       (error 'sql-runtime-error :code "42809"
-              :message (format nil "use DROP VIEW to delete view ~A" name)))
-      ((stmt-drop-table-if-exists stmt)
-       (make-exec-result :command-p t :tag "DROP TABLE"))
-      (t (error 'sql-runtime-error :code "42P01"
-                :message (format nil "no such table: ~A" name))))))
+  (let* ((raw-names (cons (stmt-drop-table-name stmt)
+                          (asql.sql::stmt-drop-table-extra-names stmt)))
+         (if-exists (stmt-drop-table-if-exists stmt))
+         (cascade (asql.sql::stmt-drop-table-cascade stmt))
+         (seen (make-hash-table :test 'equal))
+         (targets nil)
+         (has-perm nil))
+    ;; Phase 1: resolve and validate every target atomically before mutating.
+    (dolist (name raw-names)
+      (let* ((key (db-catalog-key db name))
+             (tt (let ((len (if (stringp name) (length name) 0)))
+                   (cond
+                     ((and (>= len 5) (string-equal (subseq name 0 5) "temp."))
+                      (let ((b (subseq name 5)))
+                        (and (gethash b (db-temp-tables db)) b)))
+                     ((and (>= len 8) (string-equal (subseq name 0 8) "pg_temp."))
+                      (let ((b (subseq name 8)))
+                        (and (gethash b (db-temp-tables db)) b)))
+                     (t (and (gethash name (db-temp-tables db)) name)))))
+             (mt (and (not tt) (find-table db name))))
+        (cond
+          (tt
+           (let ((id (cons :temp tt)))
+             (unless (gethash id seen)
+               (setf (gethash id seen) t)
+               (push (list :temp tt (gethash tt (db-temp-tables db))) targets))))
+          (mt
+           (let ((id (cons :main key)))
+             (unless (gethash id seen)
+               (setf (gethash id seen) t)
+               (setq has-perm t)
+               (push (list :main name key mt) targets))))
+          ((multiple-value-bind (sc base) (db-schema-qualifier name)
+             (db-lookup-view db sc base))
+           (error 'sql-runtime-error :code "42809"
+                  :message (format nil "use DROP VIEW to delete view ~A" name)))
+          (if-exists nil)
+          (t
+           (error 'sql-runtime-error :code "42P01"
+                  :message (format nil "no such table: ~A" name))))))
+    (setq targets (nreverse targets))
+    (unless targets
+      (return-from exec-drop-table (make-exec-result :command-p t :tag "DROP TABLE")))
+    ;; Phase 2: check dependent views (PG RESTRICT raises 2BP01; CASCADE drops them).
+    (let ((target-specs (mapcar (lambda (tgt)
+                                  (if (eq (first tgt) :temp)
+                                      (cons (second tgt) t)
+                                      (cons (third tgt) nil)))
+                                targets)))
+      (multiple-value-bind (dep-main dep-temp)
+          (%collect-dependent-views db target-specs)
+        (when (and (or dep-main dep-temp)
+                   (not cascade)
+                   (postgres-dialect-p))
+          (let ((first-tbl (let ((tgt (first targets)))
+                             (if (eq (first tgt) :temp) (second tgt) (second tgt)))))
+            (error 'sql-runtime-error :code "2BP01"
+                   :message (format nil "cannot drop table ~A because other objects depend on it"
+                                    first-tbl))))
+        ;; Phase 3: FK enforcement (when not CASCADE).
+        (unless cascade
+          (let ((dropped-keys (loop for tgt in targets
+                                    when (eq (first tgt) :main)
+                                    collect (third tgt)))
+                (snap (and has-perm (asql-db-foreign-keys db)
+                           (snapshot-all-table-rows db))))
+            (handler-case
+                (dolist (tgt targets)
+                  (when (eq (first tgt) :main)
+                    (let ((key (third tgt))
+                          (tbl (fourth tgt))
+                          (removed-others nil))
+                      ;; Temporarily remove other dropped tables from the catalog
+                      ;; so FK-ENFORCE-DROP-TABLE ignores FKs from children that
+                      ;; are being dropped in the same DROP TABLE statement.
+                      (unwind-protect
+                           (progn
+                             (dolist (dk dropped-keys)
+                               (unless (string= dk key)
+                                 (let ((ht (db-tables-for db dk)))
+                                   (multiple-value-bind (val found) (gethash dk ht)
+                                     (when found
+                                       (push (list ht dk val) removed-others)
+                                       (remhash dk ht))))))
+                             (let ((other-specs (remove-if
+                                                 (lambda (spec) (eq (first spec) tbl))
+                                                 (fk-child-specs-referencing db key tbl))))
+                               (when other-specs
+                                 (fk-enforce-drop-table db key tbl))))
+                        (dolist (ent removed-others)
+                          (setf (gethash (second ent) (first ent)) (third ent)))))))
+              (error (e)
+                (when snap (restore-table-rows-snapshot snap))
+                (error e)))))
+        ;; Phase 4: perform all drops.
+        (let ((dropped-perm-keys nil))
+          (dolist (tgt targets)
+            (if (eq (first tgt) :temp)
+                (let ((name (second tgt)))
+                  (remhash name (db-temp-tables db))
+                  (let ((dead nil))
+                    (maphash (lambda (k v)
+                               (when (string= (asql-index-table v) name) (push k dead)))
+                             (db-temp-indexes db))
+                    (dolist (k dead) (remhash k (db-temp-indexes db))))
+                  (remhash name (db-temp-autoinc db))
+                  (drop-triggers-for-table (asql-db-temp-triggers db) name)
+                  (fts5-drop-table db name))
+                (let ((name (second tgt))
+                      (key (third tgt)))
+                  (push key dropped-perm-keys)
+                  (remhash key (db-tables-for db name))
+                  (dolist (ih (db-index-hashes db))
+                    (let ((dead nil))
+                      (maphash (lambda (k v)
+                                 (when (string= (asql-index-table v) key) (push k dead)))
+                               ih)
+                      (dolist (k dead) (remhash k ih))))
+                  (remhash key (db-main-autoinc db))
+                  (drop-triggers-for-table (%main-trigger-hash db) key)
+                  (fts5-drop-table db key))))
+          (when cascade
+            (when dropped-perm-keys
+              (%drop-table-strip-child-fks db dropped-perm-keys))
+            (dolist (vn dep-main)
+              (remhash vn (db-main-views db)))
+            (dolist (vn dep-temp)
+              (remhash vn (db-temp-views db))))
+          (%invalidate-index-flags-cache)
+          (clrhash *prepared-insert-cache*)
+          (when (or has-perm dep-main)
+            (db-mark-schema-dirty db))
+          (make-exec-result :command-p t :tag "DROP TABLE"))))))
 
 (defun validate-create-index-target (db stmt)
   (let* ((iname (stmt-create-index-name stmt))
@@ -1917,6 +2173,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-create-trigger-p stmt) (stmt-drop-trigger-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
       (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)
+      (asql.sql::stmt-alter-add-constraint-p stmt)
       (stmt-create-virtual-table-p stmt)
       (stmt-pragma-p stmt)
       (asql.sql::stmt-analyze-p stmt)
@@ -1932,6 +2189,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-create-virtual-table-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
       (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)
+      (asql.sql::stmt-alter-add-constraint-p stmt)
       (asql.sql::stmt-truncate-p stmt)))
 
 (defun stmt-declares-temp-p (stmt)
@@ -1954,12 +2212,26 @@ during tx-replay-into-shared regardless of later shadowing)."
     ((stmt-update-p stmt) (%stmt-target-temp-p db (stmt-update-table stmt)))
     ((stmt-delete-p stmt) (%stmt-target-temp-p db (stmt-delete-table stmt)))
     ((stmt-alter-add-p stmt) (%stmt-target-temp-p db (stmt-alter-add-table stmt)))
+    ((asql.sql::stmt-alter-add-constraint-p stmt)
+     (%stmt-target-temp-p db (asql.sql::stmt-alter-add-constraint-table stmt)))
     ((stmt-alter-drop-column-p stmt) (%stmt-target-temp-p db (stmt-alter-drop-column-table stmt)))
     ((stmt-alter-rename-column-p stmt) (%stmt-target-temp-p db (stmt-alter-rename-column-table stmt)))
     ((stmt-alter-rename-table-p stmt) (%stmt-target-temp-p db (stmt-alter-rename-table-table stmt)))
     ((stmt-create-index-p stmt) (%stmt-target-temp-p db (stmt-create-index-table stmt)))
     ((stmt-drop-index-p stmt) (and (gethash (stmt-drop-index-name stmt) (db-temp-indexes db)) t))
-    ((stmt-drop-table-p stmt) (and (gethash (stmt-drop-table-name stmt) (db-temp-tables db)) t))
+    ((stmt-drop-table-p stmt)
+     (let ((names (cons (stmt-drop-table-name stmt)
+                        (asql.sql::stmt-drop-table-extra-names stmt))))
+       (and names (every (lambda (tn)
+                           (let* ((len (if (stringp tn) (length tn) 0))
+                                  (b (cond
+                                       ((and (>= len 5) (string-equal (subseq tn 0 5) "temp."))
+                                        (subseq tn 5))
+                                       ((and (>= len 8) (string-equal (subseq tn 0 8) "pg_temp."))
+                                        (subseq tn 8))
+                                       (t tn))))
+                             (and (gethash b (db-temp-tables db)) t)))
+                         names))))
     ((stmt-drop-view-p stmt) (and (gethash (stmt-drop-view-name stmt) (db-temp-views db)) t))
     ((stmt-create-trigger-p stmt)
      (or (and (stmt-create-trigger-temp stmt) t)
@@ -2289,6 +2561,8 @@ containing only resolved permanent target names when mixed."
                      ((stmt-drop-trigger-p stmt) (exec-drop-trigger db stmt))
                      ((stmt-alter-add-p stmt)
                       (unwind-protect (exec-alter-add-column db stmt) (%invalidate-index-flags-cache)))
+                     ((asql.sql::stmt-alter-add-constraint-p stmt)
+                      (unwind-protect (exec-alter-add-constraint db stmt) (%invalidate-index-flags-cache)))
                      ((stmt-alter-drop-column-p stmt)
                       (unwind-protect (exec-alter-drop-column db stmt) (%invalidate-index-flags-cache)))
                      ((stmt-pragma-p stmt) (exec-pragma db stmt))
@@ -3248,43 +3522,62 @@ SQLite by refusing non-constant DEFAULT expressions on non-empty tables."
                (asql.sql::col-def-generated-stored-p cd))
       (error 'sql-runtime-error :code "42000"
              :message "cannot add a STORED generated column"))
-    (let ((dflt (col-def-default cd)))
+    (let ((dflt (col-def-default cd))
+          (is-serial (and (postgres-dialect-p)
+                          (asql.sql::col-def-type-given cd)
+                          (stringp (col-def-type cd))
+                          (member (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                                                (col-def-type cd)))
+                                  '("serial" "bigserial" "smallserial" "serial2" "serial4" "serial8")
+                                  :test #'string=)
+                          t)))
       (when (and dflt
                  (asql-table-rows tbl)
                  (not (sqlite-const-default-expr-p dflt)))
         (error 'sql-runtime-error :code "42000"
                :message "Cannot add a column with non-constant default"))
       (let* ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params nil))
-             (dval (if dflt (eval-expr dflt ec) +sql-null+)))
-        (when (and (col-def-not-null cd) (sql-null-p dval))
+             (dval (if dflt (eval-expr dflt ec) +sql-null+))
+             (backfill-serial-p (and is-serial (null dflt)))
+             (seq-val 0))
+        (when (and (col-def-not-null cd) (sql-null-p dval) (not backfill-serial-p))
           (error 'sql-runtime-error :code "23502"
                  :message (format nil "Cannot add a NOT NULL column with default value NULL: ~A"
                                   cname)))
-        (let ((newcols (make-array (1+ ncols)))
-              (newrows nil))
+        (let* ((newcols (make-array (1+ ncols)))
+               (newrows nil)
+               (newcol (make-colinfo :name cname
+                                     :type (col-def-type cd)
+                                     :not-null (col-def-not-null cd)
+                                     :primary-key nil
+                                     :unique nil
+                                     :default dflt
+                                     :default-text (asql.sql::col-def-default-text cd)
+                                     :not-null-declared (asql.sql::col-def-not-null-declared cd)
+                                     :type-given (asql.sql::col-def-type-given cd)
+                                     :collation (string-upcase
+                                                 (or (asql.sql::col-def-collation cd) "BINARY"))
+                                     :generated-expr (asql.sql::col-def-generated-expr cd)
+                                     :generated-text (asql.sql::col-def-generated-text cd)
+                                     :generated-stored-p (asql.sql::col-def-generated-stored-p cd)
+                                     :pk-ordinal 0
+                                     :checks (col-def-checks cd)
+                                     :fks (col-def-references cd)))
+               (max-serial (when backfill-serial-p (%pg-serial-max-val newcol))))
           (dotimes (i ncols) (setf (aref newcols i) (aref cols i)))
-          (setf (aref newcols ncols)
-                (make-colinfo :name cname
-                              :type (col-def-type cd)
-                              :not-null (col-def-not-null cd)
-                              :primary-key nil
-                              :unique nil
-                              :default dflt
-                              :default-text (asql.sql::col-def-default-text cd)
-                              :not-null-declared (asql.sql::col-def-not-null-declared cd)
-                              :type-given (asql.sql::col-def-type-given cd)
-                              :collation (string-upcase
-                                          (or (asql.sql::col-def-collation cd) "BINARY"))
-                              :generated-expr (asql.sql::col-def-generated-expr cd)
-                              :generated-text (asql.sql::col-def-generated-text cd)
-                              :generated-stored-p (asql.sql::col-def-generated-stored-p cd)
-                              :pk-ordinal 0
-                              :checks (col-def-checks cd)
-                              :fks (col-def-references cd)))
+          (setf (aref newcols ncols) newcol)
           (dolist (r (asql-table-rows tbl))
             (let ((nr (make-array (1+ ncols))))
               (dotimes (i ncols) (setf (aref nr i) (aref r i)))
-              (setf (aref nr ncols) dval)
+              (if backfill-serial-p
+                  (progn
+                    (incf seq-val)
+                    (when (> seq-val max-serial)
+                      (error 'sql-runtime-error :code "2200H"
+                             :message (format nil "nextval: reached maximum value of sequence \"~A_~A_seq\" (~D)"
+                                              (asql-table-name tbl) cname max-serial)))
+                    (setf (aref nr ncols) seq-val))
+                  (setf (aref nr ncols) dval))
               (push nr newrows)))
           (setq newrows (nreverse newrows))
           (when (asql.sql::col-def-generated-expr cd)
@@ -3308,10 +3601,164 @@ SQLite by refusing non-constant DEFAULT expressions on non-empty tables."
                 (setf (asql-table-serial-seqs tbl)
                       (remove cname (asql-table-serial-seqs tbl) :key #'car :test #'string=))))
           (%bump-serial-col-epoch tbl cname)
+          (when (and backfill-serial-p (> seq-val 0))
+            (push (cons cname seq-val) (asql-table-serial-seqs tbl)))
           (clear-table-row-caches tbl))))
     (db-mark-table-dirty db name)
     (db-mark-schema-dirty db)
     (make-exec-result :command-p t :tag "ALTER TABLE")))
+
+(defun exec-alter-add-constraint (db stmt)
+  "ALTER TABLE tbl ADD [CONSTRAINT cname] (PRIMARY KEY | UNIQUE | CHECK | FOREIGN KEY) ...
+Validates existing rows (unless NOT VALID), updates catalog metadata, and clears caches."
+  (let* ((tname (asql.sql::stmt-alter-add-constraint-table stmt))
+         (cname (asql.sql::stmt-alter-add-constraint-cname stmt))
+         (kind (asql.sql::stmt-alter-add-constraint-kind stmt))
+         (req-cols (asql.sql::stmt-alter-add-constraint-columns stmt))
+         (fk-def (asql.sql::stmt-alter-add-constraint-fk-def stmt))
+         (check-expr (asql.sql::stmt-alter-add-constraint-check-expr stmt))
+         (not-valid (asql.sql::stmt-alter-add-constraint-not-valid stmt))
+         (nnd (asql.sql::stmt-alter-add-constraint-nulls-not-distinct stmt))
+         (tbl (require-table db tname))
+         (cols (asql-table-columns tbl))
+         (cnames (table-col-names tbl))
+         (rows (asql-table-rows tbl)))
+    (labels ((resolve-col-idxs (names)
+               (let ((seen (make-hash-table :test 'equal))
+                     (idxs nil))
+                 (dolist (cn names (nreverse idxs))
+                   (let ((pos (position cn cnames :test #'string=)))
+                     (unless pos
+                       (error 'sql-runtime-error :code "42703"
+                              :message (format nil "column \"~A\" of relation \"~A\" does not exist"
+                                               cn tname)))
+                     (when (gethash cn seen)
+                       (error 'sql-runtime-error :code "42701"
+                              :message (format nil "column \"~A\" appears twice in constraint" cn)))
+                     (setf (gethash cn seen) t)
+                     (push pos idxs)))))
+             (validate-unique-on-rows (idxs nulls-not-distinct-p err-label)
+               (let ((seen (make-hash-table :test 'equal)))
+                 (dolist (r rows)
+                   (let ((key (mapcar (lambda (i) (aref r i)) idxs)))
+                     (unless (and (not nulls-not-distinct-p)
+                                  (some #'sql-null-p key))
+                       (when (nth-value 1 (gethash key seen))
+                         (error 'sql-runtime-error :code "23505"
+                                :message (format nil "duplicate key value violates ~A constraint~@[ \"~A\"~]"
+                                                 err-label cname)))
+                       (setf (gethash key seen) t)))))))
+      (ecase kind
+        (:primary-key
+         (when not-valid
+           (error 'sql-runtime-error :code "0A000"
+                  :message "PRIMARY KEY constraints cannot be marked NOT VALID"))
+         (when (some #'colinfo-primary-key cols)
+           (error 'sql-runtime-error :code "42P16"
+                  :message (format nil "multiple primary keys for table \"~A\" are not allowed"
+                                   tname)))
+         (let ((idxs (resolve-col-idxs req-cols)))
+           (dolist (r rows)
+             (dolist (idx idxs)
+               (when (sql-null-p (aref r idx))
+                 (error 'sql-runtime-error :code "23502"
+                        :message (format nil "column \"~A\" contains null values"
+                                         (colinfo-name (aref cols idx)))))))
+           (validate-unique-on-rows idxs t "primary key")
+           (let ((newcols (make-array (length cols))))
+             (dotimes (i (length cols))
+               (setf (aref newcols i) (copy-colinfo (aref cols i))))
+             (let ((ord 1))
+               (dolist (idx idxs)
+                 (let ((ci (aref newcols idx)))
+                   (setf (colinfo-primary-key ci) t
+                         (colinfo-not-null ci) t
+                         (colinfo-pk-ordinal ci) ord)
+                   (incf ord))))
+             (setf (asql-table-columns tbl) newcols))))
+        (:unique
+         (when not-valid
+           (error 'sql-runtime-error :code "0A000"
+                  :message "UNIQUE constraints cannot be marked NOT VALID"))
+         (when nnd
+           (error 'sql-runtime-error :code "0A000"
+                  :message "UNIQUE NULLS NOT DISTINCT is not supported"))
+         (let ((idxs (resolve-col-idxs req-cols)))
+           (validate-unique-on-rows idxs nil "unique")
+           (push (copy-list req-cols) (asql-table-uniques tbl))))
+        (:check
+         (unless check-expr
+           (error 'sql-runtime-error :code "42601"
+                  :message "CHECK constraint missing expression"))
+         (let ((bare-cols (make-array (length cols))))
+           (dotimes (i (length cols))
+             (let ((nc (copy-colinfo (aref cols i))))
+               (setf (colinfo-checks nc) nil)
+               (setf (aref bare-cols i) nc)))
+           (let ((probe (make-asql-table :name (asql-table-name tbl)
+                                         :columns bare-cols
+                                         :rows rows
+                                         :checks (list check-expr))))
+             (unless not-valid
+               (validate-checks probe rows db nil))))
+         (push check-expr (asql-table-checks tbl)))
+        (:foreign-key
+         (unless fk-def
+           (error 'sql-runtime-error :code "42601"
+                  :message "FOREIGN KEY constraint missing REFERENCES clause"))
+         (let* ((idxs (resolve-col-idxs req-cols))
+                (ptname (asql.sql::fk-def-parent fk-def))
+                (ptbl (or (find-table-for-query db ptname)
+                          (error 'sql-runtime-error :code "42P01"
+                                 :message (format nil "relation \"~A\" does not exist" ptname))))
+                (pcols-req (asql.sql::fk-def-cols fk-def))
+                (pcols-eff (or pcols-req
+                               (let ((pk nil))
+                                 (dotimes (i (length (asql-table-columns ptbl)))
+                                   (let ((c (aref (asql-table-columns ptbl) i)))
+                                     (when (colinfo-primary-key c)
+                                       (push (cons (if (> (colinfo-pk-ordinal c) 0)
+                                                       (colinfo-pk-ordinal c) 1)
+                                                   (colinfo-name c))
+                                             pk))))
+                                 (mapcar #'cdr (sort pk #'< :key #'car)))))
+                (pcnames (table-col-names ptbl)))
+           (declare (ignore idxs))
+           (unless pcols-eff
+             (error 'sql-runtime-error :code "42830"
+                    :message (format nil "there is no primary key for referenced table \"~A\"" ptname)))
+           (unless (= (length req-cols) (length pcols-eff))
+             (error 'sql-runtime-error :code "42830"
+                    :message "number of referencing and referenced columns for foreign key disagrees"))
+           (dolist (pc pcols-eff)
+             (unless (member pc pcnames :test #'string=)
+               (error 'sql-runtime-error :code "42703"
+                      :message (format nil "column \"~A\" referenced in foreign key constraint does not exist" pc))))
+           (let* ((fk-entry (list (copy-list req-cols) fk-def))
+                  (bare-cols (make-array (length cols))))
+             (dotimes (i (length cols))
+               (let ((nc (copy-colinfo (aref cols i))))
+                 (setf (colinfo-fks nc) nil)
+                 (setf (aref bare-cols i) nc)))
+             (let ((probe (make-asql-table :name (asql-table-name tbl)
+                                           :columns bare-cols
+                                           :rows rows
+                                           :foreign-keys (list fk-entry))))
+               (unless not-valid
+                 (let ((prev-fk (asql-db-foreign-keys db)))
+                   (unwind-protect
+                        (progn
+                          (when (postgres-dialect-p)
+                            (setf (asql-db-foreign-keys db) t))
+                          (validate-foreign-keys probe rows db t))
+                     (setf (asql-db-foreign-keys db) prev-fk))))
+               (push fk-entry (asql-table-foreign-keys tbl)))))))
+      (setf (asql-table-col-hash tbl) nil
+            (asql-table-col-names-cache tbl) nil)
+      (clear-table-row-caches tbl)
+      (db-mark-table-dirty db tname)
+      (db-mark-schema-dirty db)
+      (make-exec-result :command-p t :tag "ALTER TABLE"))))
 
 (defun %check-views-survive-drop-column (db tbl newcols)
   "Refuse DROP COLUMN if any currently valid view (main or temp) fails to
