@@ -454,6 +454,181 @@ class TestPgW53S262Triggers(unittest.TestCase):
         self.assertEqual(kv["t"], "3,50")
         self.assertEqual(kv["log"], "I,NULL,1;I,NULL,3;U,3,3;D,1,NULL")
 
+    def test_astra_r1_fixes(self) -> None:
+        expr = r'''
+    (ex "CREATE TABLE a (id int PRIMARY KEY, v int)")
+    (ex "CREATE TABLE b (id int PRIMARY KEY, v int)")
+    (ex "CREATE TABLE log (msg text)")
+
+    ;; Fix 1 & 6: Nested row triggers with REFERENCING stage fresh transition
+    ;; tables (never reuse parent's), and triggers without REFERENCING isolate
+    ;; *trigger-transition-tables* and *cte-env* BEFORE evaluating WHEN.
+    (let ((inner-ref-saw-parent nil)
+          (inner-ref-saw-own nil)
+          (inner-noref-when-saw nil))
+      (setf (gethash "inner_ref_fn" *pg-trigger-functions*)
+            (lambda (db ctx)
+              (declare (ignore db ctx))
+              (setq inner-ref-saw-parent (not (null (cte-lookup "a_new"))))
+              (setq inner-ref-saw-own (and (cte-lookup "b_new")
+                                           (= (aref (first (cdr (cte-lookup "b_new"))) 1) 77)))))
+      (setf (gethash "outer_ref_fn" *pg-trigger-functions*)
+            (lambda (db ctx)
+              (declare (ignore ctx))
+              (let ((*trigger-source-table* "a"))
+                (exec-statement-1 db (p1 "INSERT INTO b VALUES (1, 77)") nil))
+              ;; Outer's own transition table must still be intact after nested call.
+              (format t "KV:outer_after_nested:~D~%"
+                      (aref (first (cdr (cte-lookup "a_new"))) 1))))
+      (exec-create-trigger db
+        (mk-pg-stmt "tr_a_ref" "a" :after
+          '(:pg-trigger :for-each :statement :events (:insert)
+                        :referencing (:new-table "a_new")
+                        :exec-func "outer_ref_fn" :exec-args nil :or-replace nil)))
+      (exec-create-trigger db
+        (mk-pg-stmt "tr_b_ref" "b" :after
+          '(:pg-trigger :for-each :row :events (:insert)
+                        :referencing (:new-table "b_new")
+                        :exec-func "inner_ref_fn" :exec-args nil :or-replace nil)))
+      (ex "INSERT INTO a VALUES (10, 55)")
+      (format t "KV:inner_ref_saw_parent:~A~%" (if inner-ref-saw-parent "T" "NIL"))
+      (format t "KV:inner_ref_saw_own:~A~%" (if inner-ref-saw-own "T" "NIL"))
+      ;; Fix 6: WHEN clause on nested trigger without REFERENCING cannot see parent a_new
+      (let ((when-subq (asql.sql::stmt-select-where
+                        (p1 "SELECT 1 WHERE EXISTS (SELECT 1 FROM a_new)"))))
+        (exec-create-trigger db
+          (mk-pg-stmt "tr_b_when" "b" :after
+            '(:pg-trigger :for-each :statement :events (:insert)
+                          :referencing nil
+                          :exec-func "inner_ref_fn" :exec-args nil :or-replace nil)
+            :when when-subq))
+        (call-with-transition-tables
+          '(:new "a_new") #("id" "v") nil '(#(10 55))
+          (lambda ()
+            (handler-case
+                (fire-one-trigger db (gethash "tr_b_when" (db-main-triggers db))
+                                  nil nil nil #("id" "v") :insert)
+              (sql-runtime-error (e)
+                (setq inner-noref-when-saw (asql-error-code e)))))))
+      (format t "KV:noref_when_err:~A~%" inner-noref-when-saw))
+
+    ;; Fix 2: Transition tables and *trigger-context* copy row vectors so
+    ;; callbacks cannot mutate live stored rows or RETURNING results.
+    (ex "CREATE TABLE m (id int PRIMARY KEY, v int)")
+    (setf (gethash "mut_fn" *pg-trigger-functions*)
+          (lambda (db ctx)
+            (declare (ignore db))
+            (when (getf ctx :new) (setf (aref (getf ctx :new) 1) 9999))
+            (when (getf ctx :new-rows) (setf (aref (first (getf ctx :new-rows)) 1) 8888))
+            (let ((nt (cte-lookup "m_new")))
+              (when (and nt (cdr nt)) (setf (aref (first (cdr nt)) 1) 7777)))
+            t))
+    (exec-create-trigger db
+      (mk-pg-stmt "tr_mut_row" "m" :after
+        '(:pg-trigger :for-each :row :events (:insert)
+                      :referencing nil :exec-func "mut_fn" :exec-args nil :or-replace nil)))
+    (exec-create-trigger db
+      (mk-pg-stmt "tr_mut_stmt" "m" :after
+        '(:pg-trigger :for-each :statement :events (:insert)
+                      :referencing (:new-table "m_new")
+                      :exec-func "mut_fn" :exec-args nil :or-replace nil)))
+    (let ((ret (exec-result-rows (ex "INSERT INTO m VALUES (1, 10) RETURNING id, v"))))
+      (format t "KV:m_ret:~A~%" (fmt-rows ret)))
+    (format t "KV:m_stored:~A~%" (fmt-rows (qrows "SELECT id, v FROM m")))
+
+    ;; Fix 3: PG BEFORE ROW trigger returning NIL skips row; returning vector
+    ;; replaces row; wrong column count raises 42601; false WHEN does NOT skip.
+    (ex "CREATE TABLE br (id int PRIMARY KEY, v int)")
+    (setf (gethash "br_fn" *pg-trigger-functions*)
+          (lambda (db ctx)
+            (declare (ignore db))
+            (let* ((nr (getf ctx :new))
+                   (v (aref nr 1)))
+              (cond ((= v 0) nil)                    ; skip row (RETURN NULL)
+                    ((= v 1) (vector (aref nr 0) 42)) ; modify row
+                    ((= v 2) (vector 1 2 3))          ; wrong column count
+                    (t nr)))))
+    (exec-create-trigger db
+      (mk-pg-stmt "tr_br" "br" :before
+        '(:pg-trigger :for-each :row :events (:insert)
+                      :referencing nil :exec-func "br_fn" :exec-args nil :or-replace nil)
+        :when (asql.sql::stmt-select-where (p1 "SELECT 1 WHERE NEW.v < 100"))))
+    (ex "INSERT INTO br VALUES (1, 0), (2, 1), (3, 200)")
+    (format t "KV:br_rows:~A~%" (fmt-rows (qrows "SELECT id, v FROM br ORDER BY id")))
+    (capture-err "br_bad_arity" (lambda () (ex "INSERT INTO br VALUES (4, 2)")))
+
+    ;; Fix 4: :or-replace t rejects table mismatch with 42710 and validates
+    ;; descriptor/timing/event before replacing, keeping original trigger intact.
+    (capture-err "or_replace_tbl_mismatch"
+      (lambda ()
+        (exec-create-trigger db
+          (mk-pg-stmt "tr_br" "a" :before
+            '(:pg-trigger :for-each :row :events (:insert)
+                          :referencing nil :exec-func "br_fn" :exec-args nil :or-replace t)))))
+    (capture-err "or_replace_bad_events"
+      (lambda ()
+        (exec-create-trigger db
+          (mk-pg-stmt "tr_br" "br" :before
+            '(:pg-trigger :for-each :row :events (:bogus)
+                          :referencing nil :exec-func "br_fn" :exec-args nil :or-replace t)))))
+    (capture-err "or_replace_bad_level"
+      (lambda ()
+        (exec-create-trigger db
+          (mk-pg-stmt "tr_br" "br" :before
+            '(:pg-trigger :for-each :table :events (:insert)
+                          :referencing nil :exec-func "br_fn" :exec-args nil :or-replace t)))))
+    (format t "KV:tr_br_preserved:~A:~{~A~^,~}~%"
+            (asql-trigger-table (gethash "tr_br" (db-main-triggers db)))
+            (trigger-events (gethash "tr_br" (db-main-triggers db))))
+
+    ;; Fix 5: Reject empty/missing return type, comment-only body, and
+    ;; macro/special-operator symbols in *pg-trigger-functions*.
+    (setf (gethash "macro_fn" *pg-trigger-functions*) 'when)
+    (setf (gethash "special_fn" *pg-trigger-functions*) 'let)
+    (exec-create-trigger db
+      (mk-pg-stmt "tr_macro" "log" :after
+        '(:pg-trigger :for-each :statement :events (:insert)
+                      :referencing nil :exec-func "macro_fn" :exec-args nil :or-replace nil)))
+    (capture-err "macro_err" (lambda () (fire-statement-triggers db "log" :after :insert)))
+    (exec-create-trigger db
+      (mk-pg-stmt "tr_special" "log" :after
+        '(:pg-trigger :for-each :statement :events (:update)
+                      :referencing nil :exec-func "special_fn" :exec-args nil :or-replace nil)))
+    (capture-err "special_err" (lambda () (fire-statement-triggers db "log" :after :update)))
+    (ex "CREATE FUNCTION comment_fn() RETURNS trigger LANGUAGE sql AS $$ -- only a comment $$")
+    (exec-create-trigger db
+      (mk-pg-stmt "tr_comment" "log" :after
+        '(:pg-trigger :for-each :statement :events (:delete)
+                      :referencing nil :exec-func "comment_fn" :exec-args nil :or-replace nil)))
+    (capture-err "comment_err" (lambda () (fire-statement-triggers db "log" :after :delete)))
+    (let ((ht (or (gethash db *db-functions*)
+                  (setf (gethash db *db-functions*) (make-hash-table :test 'equal)))))
+      (setf (gethash "no_ret_fn" ht)
+            (list (make-asql-func-def :name "no_ret_fn" :return-type "" :language "sql"
+                                      :body "SELECT 1"))))
+    (exec-create-trigger db
+      (mk-pg-stmt "tr_no_ret" "log" :after
+        '(:pg-trigger :for-each :statement :events (:truncate)
+                      :referencing nil :exec-func "no_ret_fn" :exec-args nil :or-replace nil)))
+    (capture-err "no_ret_err" (lambda () (fire-statement-triggers db "log" :after :truncate)))'''
+        kv = _parse_kv(_run_lisp(expr))
+        self.assertEqual(kv["inner_ref_saw_parent"], "NIL")
+        self.assertEqual(kv["inner_ref_saw_own"], "T")
+        self.assertEqual(kv["outer_after_nested"], "55")
+        self.assertEqual(kv["noref_when_err"], "42P01")
+        self.assertEqual(kv["m_ret"], "1,10")
+        self.assertEqual(kv["m_stored"], "1,10")
+        self.assertEqual(kv["br_rows"], "2,42;3,200")
+        self.assertTrue(kv["br_bad_arity"].startswith("ERR:42601:"), kv["br_bad_arity"])
+        self.assertTrue(kv["or_replace_tbl_mismatch"].startswith("ERR:42710:"), kv["or_replace_tbl_mismatch"])
+        self.assertTrue(kv["or_replace_bad_events"].startswith("ERR:42601:"), kv["or_replace_bad_events"])
+        self.assertTrue(kv["or_replace_bad_level"].startswith("ERR:42601:"), kv["or_replace_bad_level"])
+        self.assertEqual(kv["tr_br_preserved"], "br:INSERT")
+        self.assertTrue(kv["macro_err"].startswith("ERR:0A000:"), kv["macro_err"])
+        self.assertTrue(kv["special_err"].startswith("ERR:0A000:"), kv["special_err"])
+        self.assertTrue(kv["comment_err"].startswith("ERR:0A000:"), kv["comment_err"])
+        self.assertTrue(kv["no_ret_err"].startswith("ERR:0A000:"), kv["no_ret_err"])
+
 
 if __name__ == "__main__":
     unittest.main()
