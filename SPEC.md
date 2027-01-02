@@ -102,7 +102,7 @@ Phase 3 extends `arterial-sql` from SQLite 3.53.1 SQL parity + minimal `pgwire` 
 ### 6.1 Dialect Separation & Default Flip
 
 - A runtime dialect selector (`*sql-dialect*` / `ASQL_DIALECT`, values `sqlite` and `pg`) separates PostgreSQL semantics from SQLite 3.53.1 semantics so Phase 1 never regresses.
-- During Wave 1 rollout, `ASQL_DIALECT=sqlite` remains the default while slices land behind `ASQL_DIALECT=pg`. **Once Wave 1 core slices pass their acceptance gates, the default flips to `pg`**, with `ASQL_DIALECT=sqlite` permanently retained for 100% SQLite 3.53.1 parity.
+- `ASQL_DIALECT=pg` is now the **default** dialect, with `ASQL_DIALECT=sqlite` permanently retained for 100% SQLite 3.53.1 parity. All four Phase 1 non-regression gates (`oracles/gate_build.sh`, SQLite `sqllogictest`, `tests/test_shell.py`, `tests/test_pgwire_m4.py`) remain required checkpoints alongside PostgreSQL 17.12 verification.
 
 ### 6.2 Wave 1 — Wire, Catalog, SQL & Strict Semantics (Required Exit Bar)
 
@@ -151,7 +151,7 @@ Phase 3 extends `arterial-sql` from SQLite 3.53.1 SQL parity + minimal `pgwire` 
 - **Parity Exit Criteria (Phase 3 complete):** Zero crashes (`CRASH=0`), zero silent divergences (`SILENT_DIVERGENCE=0`), zero `PG_ERROR_ART_OK` validation gaps on supported DDL/types, and tracked coverage across all 24 upstream `src/test/regress/sql/` suites (with any intentional exclusions documented explicitly, e.g., `CREATE RULE`, custom C operators, `pg_stat_*` internals).
 - **Anti-echo & negative controls:** Golden transcripts must originate from PostgreSQL 17, never frozen `arterial-sql` output. Every oracle change must verify failure on a planted defect (wrong value, wrong SQLSTATE, broken `'E'` tx transition).
 - **Non-regression:** Every batch must keep `oracles/gate_build.sh`, SQLite `sqllogictest` (`ASQL_DIALECT=sqlite`), `tests/test_shell.py`, `tests/test_wal_crash_m3.py`, and `tests/test_pgwire_m4.py` 100% green.
-- **Review cadence:** Consolidated feature-branch PRs (~2,000 lines per PR, staying under reviewer hunk/file caps) reviewed automatically on GitHub before merging to `main`; high-risk storage/WAL/SQL-semantics changes additionally run through independent model pushback before landing.
+- **Review cadence:** Consolidated wave-batch PRs (targeting ~2,000–3,500 lines per batch, kept strictly file-disjoint and stacked cleanly on `main` when possible) merged bottom-up without blocking on async GitHub reviews; high-risk storage/WAL/MVCC/DDL/trigger/security slices undergo blocking independent Astra (`gpt-6.3-astra`, `medium`) static diff audits before merge. New PostgreSQL subsystems should live in focused modules under `src/exec/` rather than further expanding `src/exec/engine-ddl-core.lisp`.
 
 ### 6.5 Phase 3 Performance Target vs PostgreSQL 17.12
 
