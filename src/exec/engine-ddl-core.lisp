@@ -2209,11 +2209,20 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
         (db-clear-dirty db))))
   db)
 
+(defun %stmt-create-type-p (stmt)
+  (and (fboundp 'asql.sql::stmt-create-type-p)
+       (funcall 'asql.sql::stmt-create-type-p stmt)))
+
+(defun %stmt-drop-type-p (stmt)
+  (and (fboundp 'asql.sql::stmt-drop-type-p)
+       (funcall 'asql.sql::stmt-drop-type-p stmt)))
+
 (defun stmt-schema-mutating-p (stmt)
   (or (stmt-create-table-p stmt) (stmt-create-table-as-p stmt)
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
+      (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (stmt-create-trigger-p stmt) (stmt-drop-trigger-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
       (stmt-alter-rename-column-p stmt) (stmt-alter-drop-column-p stmt)
@@ -2229,6 +2238,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
+      (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (stmt-create-trigger-p stmt) (stmt-drop-trigger-p stmt)
       (stmt-create-virtual-table-p stmt)
       (stmt-alter-add-p stmt) (stmt-alter-rename-table-p stmt)
@@ -2242,6 +2252,9 @@ during tx-replay-into-shared regardless of later shadowing)."
   (or (and (stmt-create-table-p stmt) (stmt-create-table-temp stmt))
       (and (stmt-create-table-as-p stmt) (stmt-create-table-as-temp stmt))
       (and (stmt-create-view-p stmt) (stmt-create-view-temp stmt))
+      (and (%stmt-create-type-p stmt)
+           (fboundp 'asql.sql::stmt-create-type-temp)
+           (funcall 'asql.sql::stmt-create-type-temp stmt))
       (and (stmt-create-trigger-p stmt) (stmt-create-trigger-temp stmt))
       (and (stmt-create-virtual-table-p stmt) (stmt-create-virtual-table-temp stmt))))
 
@@ -2643,6 +2656,31 @@ containing only resolved permanent target names when mixed."
                      ((stmt-create-virtual-table-p stmt) (exec-create-virtual-table db stmt))
                      ((stmt-create-view-p stmt) (exec-create-view db stmt))
                      ((stmt-drop-view-p stmt) (exec-drop-view db stmt))
+                     ((%stmt-create-type-p stmt)
+                      (unless (postgres-dialect-p)
+                        (error 'sql-unsupported-error
+                               :message "CREATE TYPE is only supported in PostgreSQL dialect"))
+                      (let ((kind (and (fboundp 'asql.sql::stmt-create-type-kind)
+                                       (funcall 'asql.sql::stmt-create-type-kind stmt))))
+                        (unless (or (null kind) (eq kind :composite))
+                          (error 'sql-unsupported-error
+                                 :message (format nil "CREATE TYPE kind ~S is not supported" kind)))
+                        (exec-create-type-composite
+                         db
+                         (funcall 'asql.sql::stmt-create-type-name stmt)
+                         (funcall 'asql.sql::stmt-create-type-fields stmt)
+                         :temp (and (fboundp 'asql.sql::stmt-create-type-temp)
+                                    (funcall 'asql.sql::stmt-create-type-temp stmt))
+                         :if-not-exists (and (fboundp 'asql.sql::stmt-create-type-if-not-exists)
+                                             (funcall 'asql.sql::stmt-create-type-if-not-exists stmt)))))
+                     ((%stmt-drop-type-p stmt)
+                      (exec-drop-types-multi
+                       db
+                       (funcall 'asql.sql::stmt-drop-type-names stmt)
+                       :if-exists (and (fboundp 'asql.sql::stmt-drop-type-if-exists)
+                                       (funcall 'asql.sql::stmt-drop-type-if-exists stmt))
+                       :cascade (and (fboundp 'asql.sql::stmt-drop-type-cascade)
+                                     (funcall 'asql.sql::stmt-drop-type-cascade stmt))))
                      ((stmt-create-trigger-p stmt) (exec-create-trigger db stmt))
                      ((stmt-drop-trigger-p stmt) (exec-drop-trigger db stmt))
                      ((stmt-alter-add-p stmt)
