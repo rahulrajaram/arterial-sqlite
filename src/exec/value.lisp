@@ -330,7 +330,10 @@ Returns (VALUES neg-p digits exp10) matching C snprintf(\"%.*g\", ndig, x)."
   (cond ((sql-null-p v) null-text)
         ((stringp v) v)
         ((integerp v) (format nil "~D" v))
-        ((floatp v) (format-sql-float v))
+        ((floatp v)
+         (if (postgres-dialect-p)
+             (pg-format-float v nil 1)
+             (format-sql-float v)))
         ((sql-blob-p v) (concatenate 'string "0x" (bytes-to-hex v)))
         (t (format nil "~A" v))))
 
@@ -1041,27 +1044,68 @@ ESC is NIL or a character."
         (subseq s start end))))
 
 (defun pg-parse-integer (s &optional (type-name "bigint"))
-  "Strict PostgreSQL integer parser. Raises sql-runtime-error 22P02 on invalid syntax
-and 22003 with TYPE-NAME when outside signed 64-bit range."
+  "Strict PostgreSQL integer parser (PG 16+ non-decimal prefixes and underscores).
+Raises sql-runtime-error 22P02 on invalid syntax and 22003 with TYPE-NAME when
+outside signed 64-bit range."
   (let* ((trimmed (pg-trim-ws s))
          (n (length trimmed))
          (i 0)
-         (digits 0))
+         (neg nil)
+         (base 10)
+         (non-decimal nil)
+         (digits 0)
+         (prev-underscore nil)
+         (acc nil))
     (when (= n 0)
       (error 'sql-runtime-error :code "22P02"
              :message (format nil "invalid input syntax for type integer: \"~A\"" s)))
-    (when (or (char= (char trimmed i) #\-) (char= (char trimmed i) #\+))
+    (let ((c (char trimmed i)))
+      (cond ((char= c #\-) (setq neg t) (incf i))
+            ((char= c #\+) (incf i))))
+    (when (and (< (1+ i) n) (char= (char trimmed i) #\0))
+      (let ((p (char trimmed (1+ i))))
+        (cond ((or (char= p #\x) (char= p #\X))
+               (setq base 16 non-decimal t i (+ i 2)))
+              ((or (char= p #\o) (char= p #\O))
+               (setq base 8 non-decimal t i (+ i 2)))
+              ((or (char= p #\b) (char= p #\B))
+               (setq base 2 non-decimal t i (+ i 2))))))
+    (when (and non-decimal (< i n) (char= (char trimmed i) #\_))
+      ;; PG allows a single underscore immediately after 0x/0o/0b prefix.
       (incf i))
-    (do () ((or (>= i n) (not (digit-char-p (char trimmed i)))))
-      (incf i)
-      (incf digits))
-    (when (or (= digits 0) (/= i n))
+    (do () ((>= i n))
+      (let ((ch (char trimmed i)))
+        (cond
+          ((char= ch #\_)
+           (when (or (= digits 0) prev-underscore)
+             (error 'sql-runtime-error :code "22P02"
+                    :message (format nil "invalid input syntax for type integer: \"~A\"" s)))
+           (setq prev-underscore t)
+           (incf i))
+          ((digit-char-p ch base)
+           (push ch acc)
+           (incf digits)
+           (setq prev-underscore nil)
+           (incf i))
+          (t
+           (error 'sql-runtime-error :code "22P02"
+                  :message (format nil "invalid input syntax for type integer: \"~A\"" s))))))
+    (when (or (= digits 0) prev-underscore)
       (error 'sql-runtime-error :code "22P02"
              :message (format nil "invalid input syntax for type integer: \"~A\"" s)))
-    (let ((val (handler-case (parse-integer trimmed)
-                 (error ()
-                   (error 'sql-runtime-error :code "22P02"
-                          :message (format nil "invalid input syntax for type integer: \"~A\"" s))))))
+    (let* ((chars (nreverse acc))
+           (clean (make-string digits))
+           (val (progn
+                  (do ((l chars (cdr l))
+                       (k 0 (1+ k)))
+                      ((null l))
+                    (setf (char clean k) (car l)))
+                  (handler-case
+                      (let ((mag (parse-integer clean :radix base)))
+                        (if neg (- mag) mag))
+                    (error ()
+                      (error 'sql-runtime-error :code "22P02"
+                             :message (format nil "invalid input syntax for type integer: \"~A\"" s)))))))
       (when (or (< val -9223372036854775808) (> val 9223372036854775807))
         (error 'sql-runtime-error :code "22003"
                :message (format nil "value \"~A\" is out of range for type ~A" s type-name)))
