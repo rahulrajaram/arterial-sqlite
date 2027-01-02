@@ -285,7 +285,7 @@ class TestPgW46S221Parser(unittest.TestCase):
                 'OV name="__asql_pg_overlay" argc=3',
                 'OV name="__asql_pg_overlay" argc=4',
                 'CAST outer="TEXT" inner="NAME" val="namefield"',
-                'CAST outer="TEXT" inner="NAME" val="namefield"',
+                'CAST outer="CHAR(10)" inner="NAME" val="namefield"',
                 'CAST outer="VARCHAR" inner="NAME" val="namefield"',
                 'CAST type="NAME" val="abc"',
                 'CAST type="NAME" val="abc"',
