@@ -644,6 +644,10 @@ TARGET-NAME (with TARGET-TEMP-P).  Permanent views resolve permanent targets
 only; TEMP views resolve TEMP first (shadowing permanent)."
   (let* ((sc (car ref))
          (nm (cdr ref))
+         (target-sc (and (not target-temp-p)
+                         (multiple-value-bind (ts tb) (db-schema-qualifier target-name)
+                           (declare (ignore tb))
+                           (db-normal-schema-name ts))))
          (bname (base-table-name target-name)))
     (and (stringp nm)
          (string= nm bname)
@@ -651,16 +655,20 @@ only; TEMP views resolve TEMP first (shadowing permanent)."
            ((and sc (or (string= sc "temp") (string= sc "pg_temp")))
             target-temp-p)
            ((and sc (or (string= sc "main") (string= sc "public")))
-            (not target-temp-p))
+            (and (not target-temp-p) (null target-sc)))
            ((null sc)
-            (cond
-              (view-temp-p
-               (if target-temp-p
-                   t
-                   (and (not (gethash bname (db-temp-tables db)))
-                        (not (gethash bname (db-temp-views db))))))
-              (t (not target-temp-p))))
-           (t nil)))))
+            (and (null target-sc)
+                 (cond
+                   (view-temp-p
+                    (if target-temp-p
+                        t
+                        (and (not (gethash bname (db-temp-tables db)))
+                             (not (gethash bname (db-temp-views db))))))
+                   (t (not target-temp-p)))))
+           (t
+            (and (not target-temp-p)
+                 target-sc
+                 (string-equal sc target-sc)))))))
 
 (defun %collect-dependent-views (db target-specs)
   "Return (values MAIN-VIEW-NAMES TEMP-VIEW-NAMES) transitively depending on
@@ -2558,7 +2566,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
-      (stmt-create-schema-p stmt)
+      (stmt-create-schema-p stmt) (stmt-drop-schema-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
       (asql.sql::stmt-attach-partition-p stmt)
@@ -2584,7 +2592,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
-      (stmt-create-schema-p stmt)
+      (stmt-create-schema-p stmt) (stmt-drop-schema-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
       (asql.sql::stmt-attach-partition-p stmt)
@@ -3118,6 +3126,7 @@ containing only resolved permanent target names when mixed."
                      ((stmt-create-view-p stmt) (exec-create-view db stmt))
                      ((stmt-drop-view-p stmt) (exec-drop-view db stmt))
                      ((stmt-create-schema-p stmt) (exec-create-schema db stmt))
+                     ((stmt-drop-schema-p stmt) (exec-drop-schema db stmt))
                      ((%stmt-create-type-p stmt)
                       (unless (postgres-dialect-p)
                         (error 'sql-unsupported-error
@@ -6503,3 +6512,256 @@ rolls back the schema catalog entry and all objects created in this call."
               (handler-case (%invalidate-index-flags-cache) (error () nil))
               (handler-case (clrhash *prepared-insert-cache*) (error () nil))))))
       (make-exec-result :command-p t :tag "CREATE SCHEMA"))))
+
+(defun %drop-schema-helpers-available-p ()
+  "True when S222 DROP SCHEMA catalog helpers and a usable snapshot/restore pair
+for the active *DB-TYPE-CATALOG-LOCK* ownership state are bound."
+  (and (fboundp 'drop-schema)
+       (fboundp 'schema-exists-p)
+       (%inherits-snapshot-pair-available-p)))
+
+(defun %require-drop-schema-helpers ()
+  "Fail explicitly before mutating state if S222 drop-schema helpers or
+snapshot/restore hooks are missing or only partially loaded."
+  (unless (%drop-schema-helpers-available-p)
+    (error 'sql-unsupported-error
+           :message "schema catalog helpers are incomplete or unavailable")))
+
+(defun %drop-schema-proper-list-p (obj)
+  "Return T if OBJ is a finite proper list (NIL or non-circular cons chain ending in NIL)."
+  (cond
+    ((null obj) t)
+    ((not (consp obj)) nil)
+    (t
+     (loop for slow = obj then (cdr slow)
+           for fast = (cdr obj) then (cddr fast)
+           do (cond
+                ((null fast) (return t))
+                ((not (consp fast)) (return nil))
+                ((null (cdr fast)) (return t))
+                ((not (consp (cdr fast))) (return nil))
+                ((eq slow fast) (return nil))
+                ((eq slow (cdr fast)) (return nil)))))))
+
+(defun %drop-schema-key-in-schema-p (key schema-lc)
+  "True when catalog KEY belongs to schema SCHEMA-LC.
+Matches `<schema-lc>.' prefix (case-insensitive); for `public', also matches
+unqualified keys (no `.' separator)."
+  (when (stringp key)
+    (let ((dot (position #\. key)))
+      (if dot
+          (and (= dot (length schema-lc))
+               (string-equal key schema-lc :end1 dot))
+          (string= schema-lc "public")))))
+
+(defun %drop-schema-system-schema-p (schema-lc)
+  "True when SCHEMA-LC names a protected PostgreSQL system schema."
+  (let ((sys (if (boundp '*pg-system-schemas*)
+                 (symbol-value '*pg-system-schemas*)
+                 '("information_schema" "pg_catalog" "pg_temp"))))
+    (not (null (member schema-lc sys :test #'string=)))))
+
+(defun %capture-drop-schema-extra-undo-ops (db)
+  "Capture additional rollback closures beyond %CAPTURE-SCHEMA-UNDO-OPS for
+state mutated by DROP SCHEMA ... CASCADE (autoinc, FTS5 metadata, dirty-tables,
+and surviving tables' column FK vectors / table-level FK lists)."
+  (let* ((shared (asql-db-shared db))
+         (use-shared (and shared (not (db-isolated-p db))))
+         (owner (if use-shared shared db))
+         (orig-autoinc (asql-db-autoinc owner))
+         (orig-temp-autoinc (asql-db-temp-autoinc db))
+         (orig-fts (asql-db-fts-tables owner))
+         (orig-dirty-tables (asql-db-dirty-tables db))
+         (orig-sh-dirty-tables (and use-shared (asql-db-dirty-tables shared)))
+         (all-tables (asql-db-tables db))
+         (ops nil))
+    (push (if orig-autoinc
+              (%snapshot-ht-for-undo orig-autoinc (lambda (h) (setf (asql-db-autoinc owner) h)))
+              (lambda () (setf (asql-db-autoinc owner) nil)))
+          ops)
+    (push (if orig-temp-autoinc
+              (%snapshot-ht-for-undo orig-temp-autoinc (lambda (h) (setf (asql-db-temp-autoinc db) h)))
+              (lambda () (setf (asql-db-temp-autoinc db) nil)))
+          ops)
+    (push (if orig-fts
+              (%snapshot-ht-for-undo orig-fts (lambda (h) (setf (asql-db-fts-tables owner) h)))
+              (lambda () (setf (asql-db-fts-tables owner) nil)))
+          ops)
+    (push (if orig-dirty-tables
+              (%snapshot-ht-for-undo orig-dirty-tables (lambda (h) (setf (asql-db-dirty-tables db) h)))
+              (lambda () (setf (asql-db-dirty-tables db) nil)))
+          ops)
+    (when use-shared
+      (push (if orig-sh-dirty-tables
+                (%snapshot-ht-for-undo orig-sh-dirty-tables (lambda (h) (setf (asql-db-dirty-tables shared) h)))
+                (lambda () (setf (asql-db-dirty-tables shared) nil)))
+            ops))
+    (when all-tables
+      (let ((saved nil))
+        (maphash (lambda (tn tbl)
+                   (declare (ignore tn))
+                   (let* ((cols (asql-table-columns tbl))
+                          (col-copy (make-array (length cols))))
+                     (dotimes (i (length cols))
+                       (setf (aref col-copy i) (aref cols i)))
+                     (push (list tbl col-copy (asql-table-foreign-keys tbl)) saved)))
+                 all-tables)
+        (when saved
+          (push (lambda ()
+                  (dolist (ent saved)
+                    (let ((tbl (first ent))
+                          (col-copy (second ent))
+                          (orig-tfks (third ent)))
+                      (let ((cols (asql-table-columns tbl)))
+                        (dotimes (i (length col-copy))
+                          (setf (aref cols i) (aref col-copy i))))
+                      (setf (asql-table-foreign-keys tbl) orig-tfks)
+                      (clear-table-row-caches tbl))))
+                ops))))
+    ops))
+
+(defun %collect-schema-physical-keys (ht target-schemas)
+  "Collect sorted keys in hash table HT belonging to any schema in TARGET-SCHEMAS."
+  (let ((matched nil))
+    (when ht
+      (maphash (lambda (k v)
+                 (declare (ignore v))
+                 (when (some (lambda (sc) (%drop-schema-key-in-schema-p k sc))
+                             target-schemas)
+                   (push (copy-seq k) matched)))
+               ht))
+    (sort matched #'string<)))
+
+(defun exec-drop-schema (db stmt)
+  "Execute PostgreSQL DROP SCHEMA [IF EXISTS] name [, ...] [CASCADE | RESTRICT].
+Validates dialect, required helpers, and all schema names before any mutation.
+For RESTRICT, delegates directly to S222's DROP-SCHEMA (2BP01 on any dependent
+object with zero mutation).  For CASCADE, drops all physical tables and views
+belonging to target schemas (plus transitive dependent views and cross-schema
+FK references) and calls S222's DROP-SCHEMA atomically under a full
+statement-level snapshot + undo rollback boundary."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "DROP SCHEMA is only supported in PostgreSQL dialect"))
+  (%require-drop-schema-helpers)
+  (let ((raw-names (stmt-drop-schema-names stmt))
+        (if-exists (stmt-drop-schema-if-exists stmt))
+        (cascade (stmt-drop-schema-cascade stmt)))
+    (unless (and (%drop-schema-proper-list-p raw-names) (consp raw-names))
+      (error 'sql-runtime-error :code "42601"
+             :message "schema names must be a non-empty proper list"))
+    (let ((normalized nil))
+      (dolist (raw raw-names)
+        (unless (and (stringp raw) (> (length (pg-trim-ws raw)) 0))
+          (error 'sql-runtime-error :code "42601"
+                 :message "schema name must be a non-empty string"))
+        (let ((lower (string-downcase (pg-trim-ws raw))))
+          (when (position #\. lower)
+            (error 'sql-runtime-error :code "42601"
+                   :message (format nil "invalid schema name \"~A\"" lower)))
+          (push lower normalized)))
+      (setq normalized (nreverse normalized))
+      ;; Refuse to deadlock if caller already holds *db-type-catalog-lock*.
+      (when (%holding-type-catalog-lock-p)
+        (error 'sql-unsupported-error
+               :message "DROP SCHEMA cannot run while holding the type catalog lock"))
+      ;; Phase 1: validate every target schema before mutating anything.
+      (let ((targets nil)
+            (seen (make-hash-table :test 'equal)))
+        (dolist (lower normalized)
+          (when (%drop-schema-system-schema-p lower)
+            (error 'sql-runtime-error :code "42501"
+                   :message (format nil "permission denied to drop schema \"~A\"" lower)))
+          (cond
+            ((not (funcall 'schema-exists-p db lower))
+             (unless if-exists
+               (error 'sql-runtime-error :code "3F000"
+                      :message (format nil "schema \"~A\" does not exist" lower))))
+            ((and (asql-db-attached db) (attached-schema db lower))
+             (error 'sql-runtime-error :code "0A000"
+                    :message (format nil "cannot drop schema \"~A\" because it shadows an attached database"
+                                     lower)))
+            ((not (gethash lower seen))
+             (setf (gethash lower seen) t)
+             (push lower targets))))
+        (setq targets (nreverse targets))
+        (unless targets
+          (return-from exec-drop-schema
+            (make-exec-result :command-p t :tag "DROP SCHEMA")))
+        ;; Phase 2: RESTRICT delegates straight to S222 DROP-SCHEMA (raises 2BP01 with zero mutation).
+        (unless cascade
+          (funcall 'drop-schema db targets :if-exists if-exists :cascade nil)
+          (db-mark-schema-dirty db)
+          (%invalidate-index-flags-cache)
+          (clrhash *prepared-insert-cache*)
+          (return-from exec-drop-schema
+            (make-exec-result :command-p t :tag "DROP SCHEMA")))
+        ;; Phase 3: CASCADE drops all physical tables/views and catalog entries atomically.
+        (multiple-value-bind (type-snap take-type-snap)
+            (%safe-type-catalog-snapshot db)
+          (unless take-type-snap
+            (error 'sql-unsupported-error
+                   :message "failed to capture catalog snapshot before DROP SCHEMA"))
+          (let ((undo-ops (nconc (%capture-drop-schema-extra-undo-ops db)
+                                 (%capture-schema-undo-ops db)))
+                (ok nil))
+            (unwind-protect
+                 (progn
+                   ;; 3a: Drop all physical tables belonging to target schemas in a single
+                   ;; CASCADE DROP TABLE so cross-schema FKs, partitions, inheritance,
+                   ;; indexes, triggers, and dependent views are handled together.
+                   ;; Qualify unqualified `public' keys as `public.<key>' so a shadowing
+                   ;; TEMP table is never dropped by mistake.
+                   (let* ((table-keys (%collect-schema-physical-keys (asql-db-tables db) targets))
+                          (drop-table-names nil)
+                          (literal-public-keys nil))
+                     (dolist (tk table-keys)
+                       (let ((qual (if (%sql-name-has-dot-p tk)
+                                       tk
+                                       (concatenate 'string "public." tk))))
+                         (if (and (%sql-name-has-dot-p tk)
+                                  (string-equal (subseq tk 0 (position #\. tk)) "public"))
+                             (push tk literal-public-keys)
+                             (push qual drop-table-names))))
+                     (setq drop-table-names (nreverse drop-table-names))
+                     (when drop-table-names
+                       (exec-drop-table db
+                                        (make-stmt-drop-table :name (first drop-table-names)
+                                                              :extra-names (rest drop-table-names)
+                                                              :if-exists nil
+                                                              :cascade t)))
+                     (when literal-public-keys
+                       (let ((tbls (asql-db-tables db)))
+                         (dolist (lk literal-public-keys)
+                           (remhash lk tbls)))))
+                   ;; 3b: Drop any remaining permanent views belonging to target schemas
+                   ;; plus any surviving main/temp views transitively depending on them.
+                   (let* ((mv (db-main-views db))
+                          (tv (db-temp-views db))
+                          (view-keys (%collect-schema-physical-keys mv targets)))
+                     (when view-keys
+                       (multiple-value-bind (dep-main dep-temp)
+                           (%collect-dependent-views
+                            db
+                            (mapcar (lambda (vk) (cons vk nil)) view-keys))
+                         (dolist (vk view-keys)
+                           (remhash vk mv))
+                         (dolist (vn dep-main)
+                           (remhash vn mv))
+                         (dolist (vn dep-temp)
+                           (remhash vn tv)))))
+                   ;; 3c: Remove remaining catalog-owned entries and schema entries via S222.
+                   (funcall 'drop-schema db targets :if-exists if-exists :cascade t)
+                   (db-mark-schema-dirty db)
+                   (setq ok t))
+              (unless ok
+                (dolist (undo undo-ops)
+                  (handler-case (funcall undo) (error () nil)))
+                (when take-type-snap
+                  (handler-case (%safe-type-catalog-restore db type-snap)
+                    (error () nil)))
+                (handler-case (%invalidate-index-flags-cache) (error () nil))
+                (handler-case (clrhash *prepared-insert-cache*) (error () nil))))))
+        (%invalidate-index-flags-cache)
+        (clrhash *prepared-insert-cache*)
+        (make-exec-result :command-p t :tag "DROP SCHEMA")))))
