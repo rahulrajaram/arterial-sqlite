@@ -3369,18 +3369,32 @@ the whole query."
         ((null jinfo) left)
       (let* ((jtype (car jinfo))
              (natural (cdr jinfo))
-             (right (parse-table-factor))
+             (pg-next-p (and (postgres-dialect-p) *pg-enable-next-ast*))
+             ;; In PostgreSQL (and SQL-92), a qualified join's RHS is itself a
+             ;; joined_table, so `a LEFT JOIN b LEFT JOIN c ON c1 ON c2' nests
+             ;; right-associatively without parentheses.  CROSS and NATURAL
+             ;; joins take no ON/USING clause, so they must not consume an
+             ;; enclosing qualified join's ON/USING.
+             (qualified-pg-p (and pg-next-p
+                                  (not natural)
+                                  (not (eq jtype :cross))))
+             (right (if qualified-pg-p
+                        (parse-join-chain)
+                        (parse-table-factor)))
              (on nil)
              (using nil)
              (using-alias nil))
-        (cond
-          ((accept-kw *kw-on*) (setq on (parse-expr)))
-          ((accept-kw *kw-using*)
-           (expect-punct *p-lparen*)
-           (setq using (parse-name-list))
-           (expect-punct *p-rparen*)
-           (when (and (postgres-dialect-p) (accept-kw *kw-as*))
-             (setq using-alias (parse-name "join alias")))))
+        (when (or qualified-pg-p (not pg-next-p))
+          (cond
+            ((accept-kw *kw-on*) (setq on (parse-expr)))
+            ((accept-kw *kw-using*)
+             (expect-punct *p-lparen*)
+             (setq using (parse-name-list))
+             (expect-punct *p-rparen*)
+             (when (and (postgres-dialect-p) (accept-kw *kw-as*))
+               (setq using-alias (parse-name "join alias"))))
+            (qualified-pg-p
+             (syntax-err "expected ON or USING clause after JOIN"))))
         ;; A NATURAL join derives its own column list from the two inputs, so
         ;; an explicit ON / USING would silently contradict it: refuse loudly.
         (when (and natural (or on using))
@@ -4042,6 +4056,11 @@ table factor starting at the LATERAL keyword."
                      (when (and (func-expr-p call) (func-expr-over call))
                        (syntax-err "window function call is not allowed in FROM")))
                    (unsupported "table-valued function ~A() in FROM is not supported" name))))
+           ;; PG inheritance star: relation_expr -> qualified_name '*'
+           ;; Explicitly includes descendants (:only-p nil), identical to bare
+           ;; qualified_name in PostgreSQL 10+.
+           (when (and (postgres-dialect-p) *pg-enable-next-ast* (not only-p))
+             (accept-punct *p-star*))
            (let* ((alias (parse-opt-alias))
                   (col-aliases (when (and (postgres-dialect-p)
                                           alias
