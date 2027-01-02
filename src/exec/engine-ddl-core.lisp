@@ -6243,45 +6243,71 @@ Copies COLINFO cleanly without mutating existing rows."
 
 (defun %pg-default-expr-type-family (dflt orig-type-str)
   "Determine the effective PG type family of column default AST DFLT on a column
-whose original declared type is ORIG-TYPE-STR.  Returns (values FAM NULL-LIT-P).
+whose original declared type is ORIG-TYPE-STR.  Returns (values FAM NULL-LIT-P EFF-TYPE-STR).
 Never evaluates DFLT (so volatile defaults like NEXTVAL are never consumed)."
   (cond
     ((and (asql.sql::lit-expr-p dflt)
           (let ((lv (asql.sql::lit-expr-value dflt)))
             (or (eq lv :null) (sql-null-p lv))))
-     (values nil t))
+     (values nil t nil))
     ((asql.sql::cast-expr-p dflt)
-     (values (or (%pg-default-type-family (asql.sql::cast-expr-type dflt))
-                 (%pg-default-type-family orig-type-str))
-             nil))
+     (let* ((ct (asql.sql::cast-expr-type dflt))
+            (cf (%pg-default-type-family ct)))
+       (if cf
+           (values cf nil ct)
+           (if (and (stringp ct) (> (length (pg-trim-ws ct)) 0))
+               (values nil nil ct)
+               (values (%pg-default-type-family orig-type-str) nil orig-type-str)))))
     ((and (asql.sql::lit-expr-p dflt)
           (integerp (asql.sql::lit-expr-value dflt)))
-     (values (or (%pg-default-type-family orig-type-str) :int) nil))
+     (values (or (%pg-default-type-family orig-type-str) :int) nil (or orig-type-str "INTEGER")))
     ((and (asql.sql::lit-expr-p dflt)
           (floatp (asql.sql::lit-expr-value dflt)))
-     (values (or (%pg-default-type-family orig-type-str) :float) nil))
+     (values (or (%pg-default-type-family orig-type-str) :float) nil (or orig-type-str "DOUBLE PRECISION")))
     (t
-     (values (%pg-default-type-family orig-type-str) nil))))
+     (values (%pg-default-type-family orig-type-str) nil orig-type-str))))
 
-(defun %pg-default-assignment-compatible-p (src-fam dst-fam)
+(defun %pg-default-norm-type-name (type-str)
+  "Normalized uppercase base type name preserving [] array suffix, or \"\"."
+  (if (not (stringp type-str))
+      ""
+      (let* ((raw (pg-trim-ws type-str))
+             (len (length raw)))
+        (if (and (>= len 2) (string= (subseq raw (- len 2)) "[]"))
+            (concatenate 'string (%pg-base-type-name (subseq raw 0 (- len 2))) "[]")
+            (%pg-base-type-name raw)))))
+
+(defun %pg-default-assignment-compatible-p (src-fam dst-fam &optional src-type-str dst-type-str)
   "T when PostgreSQL 17 permits automatic/assignment conversion of an existing
 column DEFAULT from SRC-FAM to DST-FAM during ALTER COLUMN ... TYPE.
 Matches live PG 17.12:
-  - identical family: OK (e.g. int2/4/8, varchar/text)
+  - identical family: OK (e.g. int2/4/8, varchar/text, time/timetz, timestamp/timestamptz)
   - any type -> :text: OK (assignment cast via type output)
+  - (:array . e1) -> (:array . e2): recurse element-wise
   - numeric <-> numeric (:int, :numeric, :float): OK
-  - :date <-> :timestamp, :json <-> :jsonb, :cidr <-> :inet: OK
+  - :date <-> :timestamp, :timestamp -> :time: OK
+  - :time -> :date/:timestamp, :date -> :time: REJECT (42804)
+  - :json <-> :jsonb, :cidr <-> :inet: OK
   - :text -> non-:text (e.g. int/numeric/bool/date/json/bytea): REJECT (42804)
-  - :int <-> :bool, :int -> :date: REJECT (42804)."
+  - :int <-> :bool, :int -> :date: REJECT (42804)
+  - unknown types (either family NIL): fail closed unless normalized base names match."
   (cond
-    ((or (null src-fam) (null dst-fam)) t)
-    ((equal src-fam dst-fam) t)
     ((eq dst-fam :text) t)
+    ((or (null src-fam) (null dst-fam))
+     (let ((sb (%pg-default-norm-type-name src-type-str))
+           (db (%pg-default-norm-type-name dst-type-str)))
+       (and (> (length sb) 0) (string= sb db))))
+    ((and (consp src-fam) (eq (car src-fam) :array)
+          (consp dst-fam) (eq (car dst-fam) :array))
+     (%pg-default-assignment-compatible-p (cdr src-fam) (cdr dst-fam)))
+    ((equal src-fam dst-fam) t)
     ((and (member src-fam '(:int :numeric :float))
           (member dst-fam '(:int :numeric :float)))
      t)
     ((and (member src-fam '(:date :timestamp))
           (member dst-fam '(:date :timestamp)))
+     t)
+    ((and (eq src-fam :timestamp) (eq dst-fam :time))
      t)
     ((and (member src-fam '(:json :jsonb))
           (member dst-fam '(:json :jsonb)))
@@ -6502,11 +6528,12 @@ tables), and incoming FKs (including self-referencing FKs) before committing ato
          ;; (never evaluates DFLT, so explicit-only casts like text '42' -> int fail with 42804
          ;; and volatile sequence defaults like nextval() are never consumed).
          (when dflt
-           (multiple-value-bind (src-fam null-lit-p)
+           (multiple-value-bind (src-fam null-lit-p eff-src-type)
                (%pg-default-expr-type-family dflt orig-type)
              (let ((dst-fam (%pg-default-type-family new-type-str)))
                (unless (or null-lit-p
-                           (%pg-default-assignment-compatible-p src-fam dst-fam))
+                           (%pg-default-assignment-compatible-p
+                            src-fam dst-fam eff-src-type new-type-str))
                  (error 'sql-runtime-error :code "42804"
                         :message (format nil "default for column \"~A\" cannot be cast automatically to type ~A"
                                          cname new-type-str))))))
