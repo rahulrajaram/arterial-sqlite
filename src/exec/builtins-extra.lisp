@@ -593,6 +593,18 @@
           (error 'sql-runtime-error :code "22003"
                  :message "value out of range: overflow"))))))
 
+(defun %extra-pg-cbrt-pos (mag)
+  "Compute cube root of positive finite double MAG using decode-float/scale-float
+and Newton refinement to avoid precision loss and exponent overflow/underflow."
+  (multiple-value-bind (f e) (decode-float mag)
+    (multiple-value-bind (q rem) (floor e 3)
+      (let* ((m (scale-float f rem))
+             (x (expt m (/ 1.0d0 3.0d0))))
+        (dotimes (i 2)
+          (declare (ignore i))
+          (setq x (/ (+ (* 2.0d0 x) (/ m (* x x))) 3.0d0)))
+        (scale-float x q)))))
+
 (defun %extra-pg-cbrt (args)
   (require-exact-args "cbrt" args 1)
   (let ((v (first args)))
@@ -608,13 +620,14 @@
           ((= d 0.0d0) d)
           (t
            (let* ((mag (abs d))
+                  (raw (%extra-pg-cbrt-pos mag))
                   (r (if (and (integerp num) (<= (abs num) 9007199254740992))
-                         (let* ((approx (round (expt mag (/ 1.0d0 3.0d0))))
+                         (let* ((approx (round raw))
                                 (cube (* approx approx approx)))
                            (if (= cube (abs num))
                                (float approx 1.0d0)
-                               (expt mag (/ 1.0d0 3.0d0))))
-                         (expt mag (/ 1.0d0 3.0d0)))))
+                               raw))
+                         raw)))
              (if (> d 0.0d0) r (- r)))))))))
 
 (defun %extra-pg-coerce-float8 (v)
@@ -1832,7 +1845,7 @@
             (setq exp-val (+ (* exp-val 10) d))
             (when (>= exp-val 1073741824)
               (error 'sql-runtime-error :code "22003"
-                     :message "value out of range: numeric overflow")))
+                     :message "value overflows numeric format")))
           (incf i)
           (incf ed))
         (when (= ed 0)
