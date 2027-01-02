@@ -370,10 +370,20 @@ composite), or NIL when any key column is SQL NULL (MATCH SIMPLE)."
 (defun %fk-child-deferred-p (db spec)
   "True when a child-side FOREIGN KEY check (INSERT/UPDATE of child) must be
 deferred to COMMIT.  ON DELETE/UPDATE RESTRICT governs parent DELETE/UPDATE, not
-child INSERT/UPDATE."
-  (and (or (asql-db-defer-fk-all db)
-           (and (fifth spec) (sixth spec)))
-       t))
+child INSERT/UPDATE.  In PostgreSQL dialect mode, consults active tx-scoped
+SET CONSTRAINTS mode via %DEFERRED-CONSTRAINT-MODE when bound (ALL mode only;
+named FK lookup requires constraint name/table on SPEC).  Non-deferrable FKs
+stay immediate even under :DEFERRED."
+  (let ((deferrable-p (and (fifth spec) t))
+        (init-deferred-p (and (sixth spec) t)))
+    (cond
+      ((asql-db-defer-fk-all db) t)
+      ((and (postgres-dialect-p) (fboundp '%deferred-constraint-mode))
+       (case (funcall '%deferred-constraint-mode db nil)
+         (:immediate nil)
+         (:deferred deferrable-p)
+         (otherwise (and deferrable-p init-deferred-p))))
+      (t (and deferrable-p init-deferred-p)))))
 
 (defun fk-deferred-p (db spec &optional (event :delete))
   "True when FOREIGN KEY SPEC must be checked at COMMIT, not per statement.
