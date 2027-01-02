@@ -119,6 +119,8 @@
   (local-scs :unset)
   (tx-entry-scs t)
   (scs-savepoints nil)
+  ;; queued (name . value) ParameterStatus frames to emit after ErrorResponse
+  (pending-param-status nil)
   ;; extended-protocol error recovery: ignore everything until Sync
   (ignore-until-sync nil)
   ;; active COPY ... FROM STDIN state plist (or NIL)
@@ -362,6 +364,15 @@
     (setf (pg-session-failed-tx sess) t))
   (values))
 
+(defun pg-flush-pending-param-status (sess)
+  "Emit queued ParameterStatus frames in FIFO order (after ErrorResponse)."
+  (let ((queued (pg-session-pending-param-status sess)))
+    (when queued
+      (setf (pg-session-pending-param-status sess) nil)
+      (dolist (pair (nreverse queued))
+        (pg-out-parameter-status sess (car pair) (cdr pair)))))
+  (values))
+
 (defun pg-out-error (sess code msg)
   (let ((b (pg-new-buf))
         (text (if (stringp msg) msg (format nil "~A" msg))))
@@ -372,6 +383,7 @@
     (pg-buf-u8 b 0)
     (pg-out-frame sess +r-error+ (pg-buf->octets b)))
   (pg-note-error sess)
+  (pg-flush-pending-param-status sess)
   (values))
 
 (defun pg-raise (code msg)
@@ -2553,7 +2565,7 @@ Returns (values bool valid-p)."
 
 (defun pg-reset-tx-gucs-on-rollback (sess old-effective-tz old-effective-scs)
   "Revert transaction-scoped session GUC state after a rolled-back transaction
-and emit ParameterStatus updates if effective values changed."
+and queue ParameterStatus updates to emit after ErrorResponse (before ReadyForQuery)."
   (setf (pg-session-session-tz sess) (pg-session-tx-entry-tz sess)
         (pg-session-local-tz sess) nil
         (pg-session-tz-savepoints sess) nil
@@ -2566,10 +2578,12 @@ and emit ParameterStatus updates if effective values changed."
   (let ((new-effective-tz (pg-session-effective-tz sess))
         (new-effective-scs (pg-session-effective-scs sess)))
     (unless (string= old-effective-tz new-effective-tz)
-      (pg-out-parameter-status sess "TimeZone" new-effective-tz))
+      (push (cons "TimeZone" new-effective-tz)
+            (pg-session-pending-param-status sess)))
     (unless (eq old-effective-scs new-effective-scs)
-      (pg-out-parameter-status sess "standard_conforming_strings"
-                               (pg-scs-param-str new-effective-scs)))))
+      (push (cons "standard_conforming_strings"
+                  (pg-scs-param-str new-effective-scs))
+            (pg-session-pending-param-status sess)))))
 
 (defun pg-exec-sql-for-session (sess sql &optional params)
   "Execute SQL (with optional PARAMS) for SESS, preserving PG failed-TX semantics

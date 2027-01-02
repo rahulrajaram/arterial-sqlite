@@ -6315,6 +6315,10 @@ the last remaining column is refused loudly rather than left dangling."
   (when (consp mode)
     (getf mode :read-only)))
 
+(defun %begin-mode-deferrable (mode)
+  (when (consp mode)
+    (getf mode :deferrable)))
+
 (defun normalize-isolation-level (value)
   "Normalize and validate a PostgreSQL transaction isolation level string."
   (let ((norm (string-downcase (string-trim-ws (if (stringp value) value (format nil "~A" value))))))
@@ -6516,7 +6520,8 @@ the last remaining column is refused loudly rather than left dangling."
          (iso (normalize-isolation-level raw-iso))
          (ro (or (%begin-mode-read-only bmode)
                  (and (%ro-setting-on-p (setting-get db "default_transaction_read_only"))
-                      :read-only))))
+                      :read-only)))
+         (def (%begin-mode-deferrable bmode)))
     ;; a pgwire session works on its own copy of the committed catalog from here
     ;; on, so nothing it writes is visible to another connection before COMMIT
     (detach-db-view db)
@@ -6536,7 +6541,10 @@ the last remaining column is refused loudly rather than left dangling."
       (setting-set db "transaction_read_only" "on"))
     (when (eq ro :read-write)
       (setf (asql-db-query-only db) nil)
-      (setting-set db "transaction_read_only" "off")))
+      (setting-set db "transaction_read_only" "off"))
+    (when def
+      (setting-set db "transaction_deferrable"
+                   (if (eq def :deferrable) "on" "off"))))
   (begin-tx (asql-db-txm db))
   (make-exec-result :command-p t :tag "BEGIN"))
 
@@ -6642,14 +6650,29 @@ after replay so any violation against concurrent SHARED state is rejected with
                 (asql-db-deferred-fk-pending shared) orig-pending)))))
   (values))
 
-(defun %class-23-sqlstate-p (code)
-  "True when CODE is a PostgreSQL class-23 integrity constraint violation SQLSTATE."
-  (and (stringp code)
-       (>= (length code) 2)
-       (string= code "23" :end1 2)))
+(defun %pg-auto-rollback-commit-error-p (err)
+  "True when ERR is a PostgreSQL COMMIT error that auto-rolls back the
+transaction (class-23 integrity constraint violations or 40001 serialization
+failure), matching PG 17.12 TBLOCK_END semantics."
+  (and (typep err 'sql-runtime-error)
+       (let ((code (asql-error-code err)))
+         (and (stringp code)
+              (or (and (>= (length code) 2)
+                       (string= code "23" :end1 2))
+                  (string= code "40001"))))))
+
+(defun %run-rollback-step (label fn)
+  "Run a single rollback cleanup step FN, warning loudly on failure instead of
+silently swallowing it so remaining steps still execute and the original
+COMMIT error is preserved."
+  (handler-case
+      (funcall fn)
+    (error (cleanup-err)
+      (warn "failed-COMMIT rollback step ~A failed: ~A" label cleanup-err)
+      nil)))
 
 (defun %exec-pg-side-tx-rollback (db)
-  "Invoke PostgreSQL DDL/session side-table rollback hooks when loaded."
+  "Invoke PostgreSQL DDL/session side-table rollback hooks individually when loaded."
   (dolist (hook '(%type-tx-rollback
                   %deferred-constraints-tx-rollback
                   %pg-seq-tx-rollback
@@ -6658,9 +6681,10 @@ after replay so any violation against concurrent SHARED state is rejected with
                   pg-cursor-on-tx-rollback
                   pg-identity-on-tx-rollback))
     (when (fboundp hook)
-      (funcall hook db)))
-  (when (fboundp '%invalidate-index-flags-cache)
-    (funcall '%invalidate-index-flags-cache)))
+      (%run-rollback-step hook (lambda () (funcall hook db)))))
+  (let ((inv '%invalidate-index-flags-cache))
+    (when (fboundp inv)
+      (%run-rollback-step inv (lambda () (funcall inv))))))
 
 (defun exec-commit (db)
   (unless (asql-db-tx-active db)
@@ -6718,19 +6742,18 @@ after replay so any violation against concurrent SHARED state is rejected with
             (%clear-retired-serial-seqs db)))
       (error (e)
         (if (and (postgres-dialect-p)
-                 (typep e 'sql-runtime-error)
-                 (%class-23-sqlstate-p (asql-error-code e)))
+                 (%pg-auto-rollback-commit-error-p e))
             (progn
               ;; PostgreSQL 17.12 auto-rolls back the transaction when COMMIT
-              ;; fails with a class-23 integrity constraint error, returning
-              ;; ReadyForQuery 'I'.
-              (ignore-errors (exec-rollback db))
-              (ignore-errors (%exec-pg-side-tx-rollback db))
+              ;; fails with a class-23 integrity constraint error or 40001
+              ;; serialization failure, returning ReadyForQuery 'I'.
+              (%run-rollback-step 'exec-rollback (lambda () (exec-rollback db)))
+              (%exec-pg-side-tx-rollback db)
               (error e))
             (progn
-              ;; SQLite (and non-class-23 errors): keep the transaction open
-              ;; (and its deferred obligations pending) so the client can
-              ;; ROLLBACK or retry COMMIT; nothing was published.
+              ;; SQLite (and non-recoverable PG errors such as I/O): keep the
+              ;; transaction open (and its deferred obligations pending) so the
+              ;; client can ROLLBACK or retry COMMIT; nothing was published.
               (setf (asql-db-deferred-fk-pending db)
                     (or pending (asql-db-deferred-fk-pending db)))
               (error e))))))

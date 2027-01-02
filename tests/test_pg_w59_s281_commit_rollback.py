@@ -138,6 +138,33 @@ class TestPgFailedCommitAutoRollbackPgwire(unittest.TestCase):
     def _q(self, conn: pg_oracle.PgWireClient, sql: str) -> dict:
         return pg_regress_diff.run_query_safe(conn, sql, timeout_s=5.0)
 
+    def _simple_query_frames(self, conn: pg_oracle.PgWireClient, sql: str) -> list[tuple[bytes, bytes]]:
+        conn._send_msg(b"Q", sql.encode("utf-8") + b"\x00")
+        frames: list[tuple[bytes, bytes]] = []
+        while True:
+            tag, payload = conn._recv_msg()
+            frames.append((tag, payload))
+            if tag == b"Z":
+                break
+        return frames
+
+    @staticmethod
+    def _parse_param_status(payload: bytes) -> tuple[str, str]:
+        i = payload.index(0)
+        j = payload.index(0, i + 1)
+        return payload[:i].decode("utf-8"), payload[i + 1 : j].decode("utf-8")
+
+    @staticmethod
+    def _parse_error_sqlstate(payload: bytes) -> str | None:
+        i = 0
+        while i < len(payload) and payload[i] != 0:
+            ftype = payload[i : i + 1]
+            j = payload.index(0, i + 1)
+            if ftype == b"C":
+                return payload[i + 1 : j].decode("utf-8", "replace")
+            i = j + 1
+        return None
+
     def test_failed_commit_returns_idle_reverts_gucs_and_rolls_back_writes(self) -> None:
         c = self._connect()
         try:
@@ -214,9 +241,22 @@ class TestPgFailedCommitAutoRollbackPgwire(unittest.TestCase):
             self.assertEqual(self._q(c, "SHOW TimeZone")["rows"], [["Asia/Tokyo"]])
             self.assertEqual(self._q(c, "SHOW standard_conforming_strings")["rows"], [["off"]])
 
-            commit_res = self._q(c, "COMMIT")
-            self.assertEqual(commit_res["sqlstate"], "23503", commit_res)
-            self.assertEqual(commit_res["tx_status"], "I", commit_res)
+            frames = self._simple_query_frames(c, "COMMIT")
+            tags = [t for t, _ in frames]
+            self.assertIn(b"E", tags, frames)
+            self.assertEqual(tags[-1], b"Z", frames)
+            err_idx = tags.index(b"E")
+            self.assertEqual(self._parse_error_sqlstate(frames[err_idx][1]), "23503")
+            self.assertEqual(frames[-1][1].decode("ascii"), "I")
+
+            # ParameterStatus updates must arrive AFTER ErrorResponse and BEFORE ReadyForQuery
+            ps_after_err = [
+                self._parse_param_status(p)
+                for t, p in frames[err_idx + 1 : -1]
+                if t == b"S"
+            ]
+            self.assertIn(("TimeZone", orig_tz), ps_after_err, frames)
+            self.assertIn(("standard_conforming_strings", orig_scs), ps_after_err, frames)
             self.assertEqual(self._q(c, "SHOW TimeZone")["rows"], [[orig_tz]])
             self.assertEqual(self._q(c, "SHOW standard_conforming_strings")["rows"], [[orig_scs]])
         finally:
@@ -233,6 +273,16 @@ class TestPgFailedCommitAutoRollbackPgwire(unittest.TestCase):
                 )["sqlstate"]
             )
             orig_tz = self._q(c, "SHOW TimeZone")["rows"][0][0]
+            # Successful COMMIT AND CHAIN keeps the session in a new transaction ('T')
+            self.assertIsNone(self._q(c, "BEGIN")["sqlstate"])
+            self.assertIsNone(self._q(c, "INSERT INTO p3 VALUES (10)")["sqlstate"])
+            ok_chain = self._q(c, "COMMIT AND CHAIN")
+            self.assertIsNone(ok_chain["sqlstate"], ok_chain)
+            self.assertEqual(ok_chain["tx_status"], "T", ok_chain)
+            self.assertIsNone(self._q(c, "COMMIT")["sqlstate"])
+            self.assertEqual(self._q(c, "SELECT id FROM p3")["rows"], [["10"]])
+
+            # Failed COMMIT AND CHAIN auto-rolls back to idle ('I')
             for sql in (
                 "BEGIN",
                 "SET LOCAL TimeZone = 'Asia/Tokyo'",
@@ -313,6 +363,36 @@ class TestPgFailedCommitAutoRollbackPgwire(unittest.TestCase):
                 break
         return {"sqlstate": sqlstate, "tx_status": tx_status}
 
+    def test_begin_and_start_transaction_deferrable(self) -> None:
+        c = self._connect()
+        try:
+            self.assertEqual(self._q(c, "SHOW transaction_deferrable")["rows"], [["off"]])
+            for begin_sql in (
+                "BEGIN DEFERRABLE",
+                "START TRANSACTION DEFERRABLE",
+            ):
+                res = self._q(c, begin_sql)
+                self.assertIsNone(res["sqlstate"], f"{begin_sql}: {res}")
+                self.assertEqual(res["tx_status"], "T", begin_sql)
+                self.assertEqual(
+                    self._q(c, "SHOW transaction_deferrable")["rows"],
+                    [["on"]],
+                    begin_sql,
+                )
+                end_res = self._q(c, "COMMIT")
+                self.assertIsNone(end_res["sqlstate"], end_res)
+                self.assertEqual(
+                    self._q(c, "SHOW transaction_deferrable")["rows"],
+                    [["off"]],
+                    begin_sql,
+                )
+            res = self._q(c, "BEGIN NOT DEFERRABLE")
+            self.assertIsNone(res["sqlstate"], res)
+            self.assertEqual(self._q(c, "SHOW transaction_deferrable")["rows"], [["off"]])
+            self.assertIsNone(self._q(c, "ROLLBACK")["sqlstate"])
+        finally:
+            c.close()
+
     def test_extended_query_failed_commit_returns_idle(self) -> None:
         c = self._connect()
         try:
@@ -347,6 +427,7 @@ class TestFailedCommitDialectContractUnit(unittest.TestCase):
   (execute-sql db "BEGIN" nil)
   (execute-sql db "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE, DEFERRABLE" nil)
   (execute-sql db "SET CONSTRAINTS ALL DEFERRED" nil)
+  (execute-sql db "SAVEPOINT sp1" nil)
   (execute-sql db "INSERT INTO c VALUES (1, 999)" nil)
   (let ((got-err nil))
     (handler-case (execute-sql db "COMMIT" nil)
@@ -389,12 +470,18 @@ class TestFailedCommitDialectContractUnit(unittest.TestCase):
       (sql-runtime-error (e) (setq got-err (asql-error-code e))))
     (format t "KV:err:~A~%" got-err)
     (format t "KV:tx_active:~A~%" (asql-db-tx-active db))
-    (format t "KV:pend:~A~%" (asql-db-deferred-fk-pending db))))
+    (format t "KV:pend:~A~%" (asql-db-deferred-fk-pending db))
+    (execute-sql db "INSERT INTO p VALUES (999)" nil)
+    (execute-sql db "COMMIT" nil)
+    (format t "KV:tx_after_retry:~A~%" (asql-db-tx-active db))
+    (format t "KV:rows:~A~%" (length (exec-result-rows (execute-sql db "SELECT id FROM c" nil))))))
 """
         kv = _run_lisp(body, dialect="sqlite")
         self.assertEqual(kv["err"], "23503")
         self.assertEqual(kv["tx_active"], "T")
         self.assertEqual(kv["pend"], "T")
+        self.assertEqual(kv["tx_after_retry"], "NIL")
+        self.assertEqual(kv["rows"], "1")
 
 
 if __name__ == "__main__":
