@@ -2420,20 +2420,33 @@ When NEGATE-POSIX is T, invert sign (POSIX convention: +5 means 5h west of UTC).
         (error () nil)))))
 
 (defun pg-parse-numeric-tz-hours (s)
-  "Parse SQL numeric timezone offset like '-8' or '10.5'.
+  "Parse SQL numeric timezone offset like '-8', '10.5', or CL float-formatted '10.5d0'.
 Returns (values offset-sec canonical-name) or (values NIL NIL)."
   (let* ((trimmed (string-trim-ws s))
          (n (length trimmed)))
     (when (= n 0) (return-from pg-parse-numeric-tz-hours (values nil nil)))
-    (let ((i 0) (sign 1) (saw-digit nil) (saw-dot nil))
+    (let ((i 0) (sign 1) (saw-digit nil) (saw-dot nil) (saw-exp nil) (saw-exp-digit nil))
       (cond ((char= (char trimmed 0) #\-) (setq sign -1 i 1))
             ((char= (char trimmed 0) #\+) (incf i)))
       (loop while (< i n) do
         (let ((ch (char trimmed i)))
-          (cond ((digit-char-p ch) (setq saw-digit t) (incf i))
-                ((and (char= ch #\.) (not saw-dot)) (setq saw-dot t) (incf i))
+          (cond ((digit-char-p ch)
+                 (if saw-exp (setq saw-exp-digit t) (setq saw-digit t))
+                 (incf i))
+                ((and (char= ch #\.) (not saw-dot) (not saw-exp))
+                 (setq saw-dot t)
+                 (incf i))
+                ((and (not saw-exp) saw-digit
+                      (member ch '(#\d #\D #\e #\E) :test #'char=))
+                 (setq saw-exp t)
+                 (incf i)
+                 (when (and (< i n)
+                            (or (char= (char trimmed i) #\+)
+                                (char= (char trimmed i) #\-)))
+                   (incf i)))
                 (t (return-from pg-parse-numeric-tz-hours (values nil nil))))))
-      (unless saw-digit (return-from pg-parse-numeric-tz-hours (values nil nil)))
+      (unless (and saw-digit (or (not saw-exp) saw-exp-digit))
+        (return-from pg-parse-numeric-tz-hours (values nil nil)))
       (let* ((*read-default-float-format* 'double-float)
              (hours (handler-case (float (read-from-string trimmed) 1.0d0)
                       (error () nil))))
