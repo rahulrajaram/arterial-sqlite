@@ -305,7 +305,7 @@ class TestPgW49S243SetConstraints(unittest.TestCase):
         self.assertEqual(kv["tmp_a_ok"], "OK:T:SET CONSTRAINTS")
         self.assertTrue(kv["tmp_b_fail"].startswith("ERR:23503:"), kv["tmp_b_fail"])
 
-    def test_failed_commit_preserves_deferred_state(self):
+    def test_failed_commit_rolls_back_and_clears_deferred_state(self):
         out = _run_lisp(
             '''
 (ex "CREATE TABLE p (id int PRIMARY KEY)")
@@ -314,17 +314,18 @@ class TestPgW49S243SetConstraints(unittest.TestCase):
 (sc :names '("c_a_fkey") :all-p nil :deferred-p t)
 (ex "INSERT INTO c VALUES (1, 42)")
 (capture "commit_fail" (lambda () (ex "COMMIT")))
-(format t "KV:still_deferred:~A~%" (mode-of "c" "c_a_fkey"))
-(ex "INSERT INTO p VALUES (42)")
-(capture "commit_ok" (lambda () (ex "COMMIT")))
+(format t "KV:tx_active:~A~%" (asql-db-tx-active db))
+(format t "KV:after_fail_mode:~A~%" (mode-of "c" "c_a_fkey"))
 (format t "KV:cleared:~A~%" (state-present-p))
+(format t "KV:rows:~A~%" (length (exec-result-rows (ex "SELECT id FROM c"))))
 '''
         )
         kv = _parse_kv(out)
         self.assertTrue(kv["commit_fail"].startswith("ERR:23503:"), kv["commit_fail"])
-        self.assertEqual(kv["still_deferred"], "DEFERRED")
-        self.assertEqual(kv["commit_ok"], "OK:T:COMMIT")
+        self.assertEqual(kv["tx_active"], "NIL")
+        self.assertEqual(kv["after_fail_mode"], "NIL")
         self.assertEqual(kv["cleared"], "NIL")
+        self.assertEqual(kv["rows"], "0")
 
     def test_proper_list_validation_42601(self):
         out = _run_lisp(
