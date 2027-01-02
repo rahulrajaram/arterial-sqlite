@@ -6153,6 +6153,178 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                              :command-p nil
                              :tag (%select-tag-fast nrows))))))))
 
+(defun %pg-partition-catalog-ready-p ()
+  "True when declarative partition catalog symbols from ddl.lisp are loaded."
+  (and (boundp '*db-partitions*)
+       (boundp '*db-temp-partitions*)
+       (fboundp 'find-partition-def)
+       (fboundp 'find-partition-for-row)))
+
+(defun %pg-partition-insert-p (db stmt)
+  "Cheap O(1) guard: true only in PostgreSQL dialect when STMT is an INSERT
+targeting a table registered in DB's declarative partition catalog.
+Non-partitioned tables and SQLite dialect return NIL immediately."
+  (and (postgres-dialect-p)
+       (stmt-insert-p stmt)
+       (%pg-partition-catalog-ready-p)
+       (let ((mht (gethash db (symbol-value '*db-partitions*)))
+             (tht (gethash db (symbol-value '*db-temp-partitions*))))
+         (and (or (and mht (> (hash-table-count mht) 0))
+                  (and tht (> (hash-table-count tht) 0)))
+              (not (null (funcall 'find-partition-def db (stmt-insert-table stmt))))))))
+
+(defun %pg-resolve-leaf-partition (db parent parent-tbl row)
+  "Route ROW from partitioned table PARENT (layout PARENT-TBL) down through any
+sub-partition levels to the matching leaf partition, remapping ROW to each
+intermediate child table's column layout before routing the next level.
+Returns (VALUES leaf-name leaf-tbl leaf-row). Signals 23514 if any level has
+no matching partition, 42P01 if a child relation is missing, or 42P17 on a cycle."
+  (let ((cur parent)
+        (cur-tbl parent-tbl)
+        (cur-row row)
+        (seen nil))
+    (loop
+      (let ((pdef (funcall 'find-partition-def db cur)))
+        (unless pdef
+          (return (values cur cur-tbl cur-row)))
+        (let* ((local-lc (asql-partition-def-parent pdef))
+               (tht (gethash db (symbol-value '*db-temp-partitions*)))
+               (temp-p (and tht (eq pdef (gethash local-lc tht))))
+               (canon (if temp-p
+                          (concatenate 'string "pg_temp." local-lc)
+                          (concatenate 'string "public." local-lc))))
+          (when (member canon seen :test #'string=)
+            (error 'sql-runtime-error :code "42P17"
+                   :message (format nil "circular partition inheritance involving \"~A\"" canon)))
+          (push canon seen)
+          (let* ((child (funcall 'find-partition-for-row db canon cur-row))
+                 (qualified-child (if temp-p
+                                      (concatenate 'string "pg_temp." child)
+                                      (concatenate 'string "public." child)))
+                 (child-tbl (or (find-table-for-query db qualified-child)
+                                (find-table db qualified-child))))
+            (unless child-tbl
+              (error 'sql-runtime-error :code "42P01"
+                     :message (format nil "relation \"~A\" does not exist" qualified-child)))
+            (%pg-reject-partition-triggers db child-tbl)
+            (let ((child-row (%pg-remap-row-for-partition cur-tbl child-tbl cur-row)))
+              (if (funcall 'find-partition-def db qualified-child)
+                  (setq cur qualified-child
+                        cur-tbl child-tbl
+                        cur-row child-row)
+                  (return (values qualified-child child-tbl child-row))))))))))
+
+(defun %pg-remap-row-for-partition (parent-tbl leaf-tbl row)
+  "Map ROW from PARENT-TBL's column layout to LEAF-TBL's column layout.
+Returns ROW directly when column names match positionally."
+  (let* ((pcols (asql-table-columns parent-tbl))
+         (lcols (asql-table-columns leaf-tbl))
+         (pn (length pcols))
+         (ln (length lcols))
+         (same-order (and (= pn ln)
+                          (loop for i below pn
+                                always (string-equal (colinfo-name (aref pcols i))
+                                                     (colinfo-name (aref lcols i)))))))
+    (if same-order
+        row
+        (let ((out (make-array ln :initial-element +sql-null+)))
+          (dotimes (j ln out)
+            (let ((lname (colinfo-name (aref lcols j))))
+              (dotimes (i pn)
+                (when (string-equal (colinfo-name (aref pcols i)) lname)
+                  (setf (aref out j) (aref row i))
+                  (return)))))))))
+
+(defun %pg-reject-partition-triggers (db tbl)
+  "Refuse to silently bypass INSERT triggers on a partitioned parent or leaf."
+  (when (and (fboundp 'trigger-fire-enabled-p)
+             (funcall 'trigger-fire-enabled-p db (asql-table-name tbl) :insert))
+    (error 'sql-runtime-error :code "0A000"
+           :message (format nil "INSERT triggers on partitioned table \"~A\" are not supported"
+                            (asql-table-name tbl)))))
+
+(defun %pg-exec-partition-insert (db stmt params)
+  "Execute INSERT into a declaratively partitioned table in PostgreSQL dialect.
+Evaluates all candidate rows against the parent table definition, resolves every
+row to its matching leaf partition (remapping at each sub-partition level and
+raising 23514 if none matches), rejects INSERT triggers explicitly (0A000), and
+inserts + evaluates RETURNING atomically (rolling back independent row copies,
+caches, index flags, and dirty tracking on any error)."
+  (let* ((parent-name (stmt-insert-table stmt))
+         (parent-tbl (or (find-table-for-query db parent-name)
+                         (find-table db parent-name)
+                         (require-table db parent-name)))
+         (idxs (resolve-insert-columns parent-tbl (stmt-insert-columns stmt)))
+         (nidxs (length idxs))
+         (returning (stmt-insert-returning stmt)))
+    (%pg-reject-partition-triggers db parent-tbl)
+    (validate-insert-values-arity stmt nidxs)
+    (let* ((cand-rows (insert-candidate-rows db stmt parent-tbl idxs params))
+           (nrows (length cand-rows)))
+      (when (= nrows 0)
+        (setf (asql-db-last-changes db) 0)
+        (return-from %pg-exec-partition-insert
+          (if returning
+              (let* ((cnamev (table-col-name-vec parent-tbl))
+                     (plan (returning-plan returning parent-name cnamev)))
+                (make-exec-result :columns (mapcar #'cdr plan) :rows nil
+                                  :command-p t :tag "INSERT 0 0"))
+              (make-exec-result :command-p t :tag "INSERT 0 0"))))
+      ;; Resolve every candidate row to its leaf partition before mutating any table.
+      (let ((assignments nil)
+            (snaps nil)
+            (result nil))
+        (dolist (row cand-rows)
+          (multiple-value-bind (leaf-name leaf-tbl leaf-row)
+              (%pg-resolve-leaf-partition db parent-name parent-tbl row)
+            (declare (ignore leaf-name))
+            (%pg-reject-partition-triggers db leaf-tbl)
+            (push (list leaf-tbl leaf-row) assignments)
+            (unless (assoc leaf-tbl snaps :test #'eq)
+              (push (list leaf-tbl
+                          (copy-list (asql-table-rows leaf-tbl))
+                          (asql-table-max-rowid leaf-tbl))
+                    snaps))))
+        (setq assignments (nreverse assignments))
+        ;; Atomically apply inserts AND evaluate RETURNING before committing counters.
+        (handler-case
+            (progn
+              (dolist (a assignments)
+                (let ((leaf-tbl (first a))
+                      (leaf-row (second a)))
+                  (%ensure-table-rows-owned leaf-tbl db)
+                  (insert-append-rows-fast leaf-tbl (list leaf-row) db params)))
+              (setq result
+                    (if returning
+                        (let* ((cnamev (table-col-name-vec parent-tbl))
+                               (plan (returning-plan returning parent-name cnamev)))
+                          (multiple-value-bind (rcnames rrows)
+                              (returning-result plan parent-name cnamev cand-rows db params)
+                            (make-exec-result :columns rcnames :rows rrows :command-p t
+                                              :tag (%insert-tag nrows))))
+                        (if (= nrows 1)
+                            *insert-0-1-result*
+                            (make-exec-result :command-p t :tag (%insert-tag nrows)))))
+              (dolist (s snaps)
+                (let ((ltbl (first s)))
+                  (unless (table-temp-p db ltbl)
+                    (db-mark-table-dirty db (asql-table-name ltbl))))))
+          (error (e)
+            (dolist (s snaps)
+              (let ((ltbl (first s))
+                    (old-rows (second s))
+                    (old-max-rowid (third s)))
+                (setf (asql-table-rows ltbl) old-rows
+                      (asql-table-max-rowid ltbl) old-max-rowid)
+                (clear-table-row-caches ltbl)))
+            (when (fboundp '%invalidate-index-flags-cache)
+              (funcall '%invalidate-index-flags-cache))
+            (db-invalidate-dirty-rows db)
+            (error e)))
+        (setf (asql-db-last-changes db) nrows
+              (asql-db-total-changes db) (+ (or (asql-db-total-changes db) 0) nrows))
+        result))))
+
 (defun exec-statement (db stmt params)
   (let* ((file-backed (and (asql-db-pager db)
                            (null (asql-db-shared db))
@@ -6274,7 +6446,8 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
           (let ((no-active-tx (or tx-active
                                   (let ((tm (asql-db-txm db)))
                                     (not (and tm (asql.wal::tx-manager-active tm)))))))
-            (when (and pure-mem no-active-tx)
+            (when (and pure-mem no-active-tx
+                       (not (%pg-partition-insert-p db stmt)))
               (let ((fast-res (%exec-mem-insert-fast db stmt params)))
                 (when fast-res
                   (return-from exec-statement fast-res))))
@@ -6285,9 +6458,11 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                            (null (asql-db-deferred-fk-pending db))))
               (let* ((*tx-serial-db* (when (db-isolated-p db) db))
                      (*tx-serial-allocs* (when *tx-serial-db* (cons :capture nil)))
-                     (res (progn
-                            (%ensure-stmt-tables-owned db stmt)
-                            (exec-statement-1 db stmt params))))
+                     (res (if (%pg-partition-insert-p db stmt)
+                              (%pg-exec-partition-insert db stmt params)
+                              (progn
+                                (%ensure-stmt-tables-owned db stmt)
+                                (exec-statement-1 db stmt params)))))
                 (when (asql-db-ssi-tx db)
                   (ssi-record-stmt db stmt))
                 (when (asql-db-shared db)
@@ -6359,9 +6534,11 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                  (let* ((*exec-update-pk-fast-hit* nil)
                         (*tx-serial-db* (when (and (db-isolated-p db) (stmt-insert-p stmt)) db))
                         (*tx-serial-allocs* (when *tx-serial-db* (cons :capture nil)))
-                        (res (progn
-                               (%ensure-stmt-tables-owned db stmt)
-                               (exec-statement-1 db stmt params))))
+                        (res (if (%pg-partition-insert-p db stmt)
+                                 (%pg-exec-partition-insert db stmt params)
+                                 (progn
+                                   (%ensure-stmt-tables-owned db stmt)
+                                   (exec-statement-1 db stmt params)))))
                    (unless *exec-update-pk-fast-hit*
                      (if (or (stmt-insert-p stmt) (stmt-update-p stmt))
                          (db-invalidate-dirty-rows db)
@@ -6553,14 +6730,16 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                                          (asql-db-tx-active db)
                                          (tx-replayable-p stmt)
                                          (stmt-touches-temp-p db stmt)))
-                          (res (progn
-                                 (when (and (not read-only) (not is-tx-ctrl))
-                                   (%ensure-stmt-tables-owned db stmt))
-                                 (or (and (stmt-update-p stmt)
-                                          (%try-exec-update-pk-fast-direct db stmt params))
-                                     (and (stmt-delete-p stmt)
-                                          (%try-exec-delete-pk-fast-direct db stmt params))
-                                     (exec-statement-1 db stmt params)))))
+                          (res (if (%pg-partition-insert-p db stmt)
+                                   (%pg-exec-partition-insert db stmt params)
+                                   (progn
+                                     (when (and (not read-only) (not is-tx-ctrl))
+                                       (%ensure-stmt-tables-owned db stmt))
+                                     (or (and (stmt-update-p stmt)
+                                              (%try-exec-update-pk-fast-direct db stmt params))
+                                         (and (stmt-delete-p stmt)
+                                              (%try-exec-delete-pk-fast-direct db stmt params))
+                                         (exec-statement-1 db stmt params))))))
                      (when (and (asql-db-ssi-tx db) (not is-tx-ctrl))
                        (ssi-record-stmt db stmt))
                      ;; Any non-fast-path mutating statement invalidates dirty-row tracking
