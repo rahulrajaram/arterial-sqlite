@@ -1244,10 +1244,34 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
        (when (eq class :pg-not-similar)
          (expect-kw "similar"))
        (expect-kw "to")
-       (parse-expr (1+ *cmp-prec*))
-       (when (accept-kw "escape")
-         (parse-expr (1+ *cmp-prec*)))
-       (unsupported "SIMILAR TO is not supported"))
+       (let* ((pat (parse-expr (1+ *cmp-prec*)))
+              (has-esc (accept-kw "escape"))
+              (esc (when has-esc (parse-expr (1+ *cmp-prec*)))))
+         (cond
+           ((and has-esc (lit-expr-p esc) (eq (lit-expr-value esc) :null))
+            (make-lit-expr :value :null))
+           ((and has-esc (lit-expr-p esc) (stringp (lit-expr-value esc))
+                 (> (length (lit-expr-value esc)) 1))
+            (error 'sql-runtime-error :code "22025"
+                   :message "invalid escape string"))
+           ((and (lit-expr-p pat) (eq (lit-expr-value pat) :null))
+            (make-lit-expr :value :null))
+           ((and (lit-expr-p pat) (stringp (lit-expr-value pat))
+                 (or (not has-esc)
+                     (and (lit-expr-p esc) (stringp (lit-expr-value esc)))))
+            (let* ((esc-char (if has-esc
+                                 (let ((es (lit-expr-value esc)))
+                                   (if (> (length es) 0) (char es 0) nil))
+                                 #\\))
+                   (regex (%pg-similar-to-regex (lit-expr-value pat) esc-char
+                                                :substring-p nil))
+                   (call (make-func-expr :name "regexp_like"
+                                         :args (list left (make-lit-expr :value regex)))))
+              (if (eq class :pg-not-similar)
+                  (pg-make-cast-expr (make-unary-expr :op :not :arg call) "boolean")
+                  (pg-make-cast-expr call "boolean"))))
+           (t
+            (unsupported "SIMILAR TO with non-literal pattern or escape is not supported")))))
       ((and (postgres-dialect-p)
             (member class '(:jsonb-path-match :jsonb-path-exists :array-overlap)))
        (if (and *pg-enable-next-ast*
@@ -1267,6 +1291,136 @@ Boolean operators yield `__asql_pg_any_all'; non-boolean operators yield
        (advance-tok)
        (make-collate-expr :arg left :collation (parse-collation-name)))
       (t (syntax-err "unexpected infix operator")))))
+
+(defun %pg-similar-regex-escape-char (ch out)
+  "Write CH to stream OUT, backslash-escaping POSIX regex metacharacters."
+  (when (find ch ".^$*+?()[]{}\\|")
+    (write-char #\\ out))
+  (write-char ch out))
+
+(defun %pg-similar-to-regex (pattern escape-char &key substring-p)
+  "Translate a SQL SIMILAR TO pattern into an anchored POSIX ERE/ARE regex.
+ESCAPE-CHAR is a character or NIL (when ESCAPE '' disables escaping).
+When SUBSTRING-P is true, honors up to two <esc>\" separators and returns
+(VALUES regex-string subexpr-index) where subexpr-index is 0 or 1.
+Otherwise returns regex-string anchored as ^(...)$."
+  (let* ((len (length pattern))
+         (i 0)
+         (in-class nil)
+         (class-start nil)
+         (class-negated nil)
+         (parts (list (make-string-output-stream)))
+         (sep-count 0))
+    (labels ((cur () (car parts))
+             (braced-quant-end (start)
+               (let ((j (1+ start))
+                     (saw-digit nil)
+                     (saw-comma nil))
+                 (loop while (< j len) do
+                   (let ((c (char pattern j)))
+                     (cond
+                       ((digit-char-p c) (setq saw-digit t) (incf j))
+                       ((and (char= c #\,) (not saw-comma) saw-digit)
+                        (setq saw-comma t) (incf j))
+                       ((and (char= c #\}) saw-digit)
+                        (return-from braced-quant-end (1+ j)))
+                       (t (return-from braced-quant-end nil)))))
+                 nil)))
+      (loop while (< i len) do
+        (let ((ch (char pattern i)))
+          (cond
+            (in-class
+             (cond
+               ((and escape-char (char= ch escape-char) (< (1+ i) len))
+                (let ((nxt (char pattern (1+ i))))
+                  (when (find nxt "]\\-^")
+                    (write-char #\\ (cur)))
+                  (write-char nxt (cur))
+                  (incf i 2)))
+               ((and (char= ch #\[) (< (1+ i) len) (char= (char pattern (1+ i)) #\:))
+                ;; Copy POSIX character class [:name:] verbatim
+                (let ((close (search ":]" pattern :start2 (+ i 2))))
+                  (if close
+                      (progn
+                        (write-string pattern (cur) :start i :end (+ close 2))
+                        (setq i (+ close 2)))
+                      (progn
+                        (write-char ch (cur))
+                        (incf i)))))
+               ((and (char= ch #\^) (eql i class-start))
+                (setq class-negated t)
+                (write-char ch (cur))
+                (incf i))
+               ((and (char= ch #\])
+                     (not (eql i class-start))
+                     (not (and class-negated (eql i (1+ class-start)))))
+                (write-char ch (cur))
+                (setq in-class nil)
+                (incf i))
+               ((char= ch #\\)
+                ;; When backslash is not the escape char, it is literal inside [...]
+                (write-string "\\\\" (cur))
+                (incf i))
+               (t
+                (write-char ch (cur))
+                (incf i))))
+            ((and escape-char (char= ch escape-char))
+             (when (>= (1+ i) len)
+               (error 'sql-runtime-error :code "22025"
+                      :message "invalid escape string"))
+             (let ((nxt (char pattern (1+ i))))
+               (cond
+                 ((and substring-p (char= nxt #\"))
+                  (incf sep-count)
+                  (when (> sep-count 2)
+                    (error 'sql-runtime-error :code "2200C"
+                           :message "SQL regular expression may not contain more than two escape-double-quote separators"))
+                  (push (make-string-output-stream) parts)
+                  (incf i 2))
+                 (t
+                  (%pg-similar-regex-escape-char nxt (cur))
+                  (incf i 2)))))
+            ((char= ch #\%)
+             (write-string ".*" (cur))
+             (incf i))
+            ((char= ch #\_)
+             (write-char #\. (cur))
+             (incf i))
+            ((char= ch #\[)
+             (setq in-class t
+                   class-start (1+ i)
+                   class-negated nil)
+             (write-char #\[ (cur))
+             (incf i))
+            ((find ch "()|*+?")
+             (write-char ch (cur))
+             (incf i))
+            ((char= ch #\{)
+             (let ((qend (braced-quant-end i)))
+               (if qend
+                   (progn
+                     (write-string pattern (cur) :start i :end qend)
+                     (setq i qend))
+                   (progn
+                     (write-string "\\{" (cur))
+                     (incf i)))))
+            ((find ch ".^$\\")
+             (write-char #\\ (cur))
+             (write-char ch (cur))
+             (incf i))
+            (t
+             (write-char ch (cur))
+             (incf i)))))
+      (let ((strs (mapcar #'get-output-stream-string (nreverse parts))))
+        (if substring-p
+            (cond
+              ((= sep-count 0)
+               (values (concatenate 'string "^(?:" (first strs) ")$") 0))
+              ((= sep-count 1)
+               (values (concatenate 'string "^(?:" (first strs) ")(" (second strs) ")$") 1))
+              (t
+               (values (concatenate 'string "^(?:" (first strs) ")(" (second strs) ")(?:" (third strs) ")$") 1)))
+            (concatenate 'string "^(" (first strs) ")$"))))))
 
 (defun parse-pg-jsonpath-op (left class prec)
   "Parse PostgreSQL jsonpath infix operator (`@@' or `@?') into a binary-expr."
@@ -2507,11 +2661,41 @@ element is :NULL or a string. Nested dimensions are flattened in row-major order
                   (make-func-expr :name "substring"
                                   :args (if len (list s start len) (list s start))))))
              ((accept-kw "similar")
-              (parse-expr)
-              (expect-kw "escape")
-              (parse-expr)
-              (expect-punct *p-rparen*)
-              (unsupported "SUBSTRING(... SIMILAR ...) is not supported"))
+              (let* ((pat (parse-expr))
+                     (has-esc (accept-kw "escape"))
+                     (esc (when has-esc (parse-expr))))
+                (expect-punct *p-rparen*)
+                (cond
+                  ((and has-esc (lit-expr-p esc) (eq (lit-expr-value esc) :null))
+                   (return-from parse-func-call (make-lit-expr :value :null)))
+                  ((and has-esc (lit-expr-p esc) (stringp (lit-expr-value esc))
+                        (> (length (lit-expr-value esc)) 1))
+                   (error 'sql-runtime-error :code "22025"
+                          :message "invalid escape string"))
+                  ((or (and (lit-expr-p s) (eq (lit-expr-value s) :null))
+                       (and (lit-expr-p pat) (eq (lit-expr-value pat) :null)))
+                   (return-from parse-func-call (make-lit-expr :value :null)))
+                  ((and (lit-expr-p pat) (stringp (lit-expr-value pat))
+                        (or (not has-esc)
+                            (and (lit-expr-p esc) (stringp (lit-expr-value esc)))))
+                   (let ((esc-char (if has-esc
+                                       (let ((es (lit-expr-value esc)))
+                                         (if (> (length es) 0) (char es 0) nil))
+                                       #\\)))
+                     (multiple-value-bind (regex subexpr)
+                         (%pg-similar-to-regex (lit-expr-value pat) esc-char
+                                               :substring-p t)
+                       (return-from parse-func-call
+                         (make-func-expr
+                          :name "regexp_substr"
+                          :args (list s
+                                      (make-lit-expr :value regex)
+                                      (make-lit-expr :value 1)
+                                      (make-lit-expr :value 1)
+                                      (make-lit-expr :value "")
+                                      (make-lit-expr :value subexpr)))))))
+                  (t
+                   (unsupported "SUBSTRING(... SIMILAR ...) with non-literal pattern or escape is not supported")))))
              (t (setq *tpos* saved-pos)))))
         ;; PostgreSQL OVERLAY(s PLACING rep FROM start [FOR len])
         ((and (string= name "overlay")
@@ -5508,6 +5692,14 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
         (make-stmt-alter-add :table table :col (parse-col-def)))))
     ((accept-kw "drop")
      (cond
+       ((and (postgres-dialect-p) *pg-enable-next-ast* (accept-kw "constraint"))
+        (let* ((if-exists (when (and (kw-at-p 0 "if") (kw-at-p 1 "exists"))
+                            (advance-tok) (advance-tok) t))
+               (cname (parse-name "constraint name"))
+               (cascade (cond ((accept-kw "cascade") t)
+                              ((accept-kw "restrict") nil)
+                              (t nil))))
+          (list :alter-drop-constraint table cname if-exists cascade)))
        ((kw-p (peek) "constraint")
         (unsupported "ALTER TABLE ... DROP CONSTRAINT is not supported"))
        (t
@@ -5515,7 +5707,23 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
         (make-stmt-alter-drop-column :table table
                                      :col (parse-name "column name")))))
     ((and (postgres-dialect-p) (accept-kw "alter"))
-     (unsupported "ALTER TABLE ... ALTER COLUMN/CONSTRAINT is not supported"))
+     (if *pg-enable-next-ast*
+         (cond
+           ((accept-kw "constraint")
+            (unsupported "ALTER TABLE ... ALTER CONSTRAINT is not supported"))
+           (t
+            (accept-kw "column")
+            (let ((col (parse-name "column name")))
+              (cond
+                ((and (kw-at-p 0 "set") (kw-at-p 1 "not") (kw-at-p 2 "null"))
+                 (advance-tok) (advance-tok) (advance-tok)
+                 (list :alter-col-set-not-null table col))
+                ((and (kw-at-p 0 "drop") (kw-at-p 1 "not") (kw-at-p 2 "null"))
+                 (advance-tok) (advance-tok) (advance-tok)
+                 (list :alter-col-drop-not-null table col))
+                (t
+                 (unsupported "ALTER TABLE ... ALTER COLUMN action is not supported"))))))
+         (unsupported "ALTER TABLE ... ALTER COLUMN/CONSTRAINT is not supported")))
     ((and (postgres-dialect-p)
           (or (kw-at-p 0 "enable")
               (kw-at-p 0 "disable")
@@ -5556,7 +5764,8 @@ for TABLE, returning the corresponding stmt-alter-* AST node."
     (advance-tok))
   (let ((table (parse-table-name "table name")))
     (cond
-      ((or (kw-at-p 0 "add") (kw-at-p 0 "drop"))
+      ((or (kw-at-p 0 "add") (kw-at-p 0 "drop")
+           (and (postgres-dialect-p) (kw-at-p 0 "alter")))
        (let ((first-action (parse-pg-alter-action table)))
          (if (and (postgres-dialect-p) (punct-at-p 0 *p-comma*))
              (if *pg-enable-next-ast*
@@ -6078,10 +6287,44 @@ Returns the value as text, or :DEFAULT for the DEFAULT keyword."
                 (parse-with t))
                (t (parse-select)))))
       (expect-punct ")")
-      (when (and (postgres-dialect-p)
-                 (or (kw-at-p 0 "search") (kw-at-p 0 "cycle")))
-        (unsupported "CTE SEARCH/CYCLE clause is not supported"))
-      (make-cte-def :name name :columns cols :query q :recursive recursive))))
+      (let ((search-clause nil)
+            (cycle-clause nil))
+        (when (and (postgres-dialect-p)
+                   (or (kw-at-p 0 "search") (kw-at-p 0 "cycle")))
+          (unless *pg-enable-next-ast*
+            (unsupported "CTE SEARCH/CYCLE clause is not supported"))
+          (when (accept-kw "search")
+            (let ((mode (cond ((accept-kw "breadth") :breadth)
+                              ((accept-kw "depth") :depth)
+                              (t (syntax-err "expected BREADTH or DEPTH after SEARCH")))))
+              (expect-kw "first")
+              (expect-kw "by")
+              (let ((scols (parse-name-list)))
+                (expect-kw "set")
+                (let ((seq-col (parse-name "sequence column name")))
+                  (setq search-clause
+                        (list :mode mode :cols scols :seq-col seq-col))))))
+          (when (accept-kw "cycle")
+            (let ((ccols (parse-name-list)))
+              (expect-kw "set")
+              (let ((mark-col (parse-name "cycle mark column name"))
+                    (true-val (make-lit-expr :value "t"))
+                    (false-val (make-lit-expr :value "f")))
+                (when (accept-kw "to")
+                  (setq true-val (parse-expr))
+                  (expect-kw "default")
+                  (setq false-val (parse-expr)))
+                (expect-kw "using")
+                (let ((path-col (parse-name "cycle path column name")))
+                  (setq cycle-clause
+                        (list :cols ccols
+                              :mark-col mark-col
+                              :true-val true-val
+                              :false-val false-val
+                              :path-col path-col)))))))
+        (make-cte-def :name name :columns cols :query q :recursive recursive
+                      :search-clause search-clause
+                      :cycle-clause cycle-clause)))))
 
 (defun parse-with (&optional allow-dml)
   (expect-kw "with")
