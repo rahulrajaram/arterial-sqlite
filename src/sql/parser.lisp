@@ -3901,18 +3901,49 @@ NULL RHS values become JSON null, and scalar intermediates raise 22023."
             targets (reverse keys))
       val)))
 
+(defun %build-pg-array-subscript-expr (base-expr brackets rhs)
+  "Rewrite array subscript/slice assignment `col[...]= rhs' into a helper call.
+For index-only subscripts `col[i1]...[in] = rhs':
+  `__asql_pg_array_sub_set(target, rhs, i1, ..., in)'.
+For assignments containing any slice `col[lo1:hi1]... = rhs':
+  `__asql_pg_array_slice_set(target, rhs, lo1, hi1, ...)'
+with NIL (SQL NULL) for omitted slice bounds and `(k k)' for any non-slice
+dimension mixed with a slice."
+  (if (some #'first brackets)
+      (let ((bounds nil))
+        (dolist (b brackets)
+          (destructuring-bind (slice-p lo hi) b
+            (if slice-p
+                (progn
+                  (push (or lo (make-lit-expr :value :null)) bounds)
+                  (push (or hi (make-lit-expr :value :null)) bounds))
+                (progn
+                  (push lo bounds)
+                  (push lo bounds)))))
+        (make-func-expr :name "__asql_pg_array_slice_set"
+                        :args (list* base-expr rhs (nreverse bounds))))
+      (make-func-expr :name "__asql_pg_array_sub_set"
+                      :args (list* base-expr rhs (mapcar #'second brackets)))))
+
 (defun %parse-pg-subscript-assignment (col tbl-qual)
-  "Parse `[k1]...[kn] = rhs' after consuming COL[.].
-Returns (values KEYS RHS BASE-COL-EXPR) for a JSONB subscript assignment, or
-raises SQLSTATE 42804 / 0A000 for slices, float keys, DEFAULT RHS, or non-JSONB subscripts."
+  "Parse `[s1]...[sn] = rhs' after consuming COL[.].
+Returns (values KIND SPEC RHS BASE-COL-EXPR) where:
+  - KIND is `:jsonb' and SPEC is the list of key exprs for string-keyed JSONB
+    subscript assignments (routed to `__asql_pg_jsonb_sub_set'), or
+  - KIND is `:array' and SPEC is the list of `(SLICE-P LO-OR-IDX HI)' triples
+    for array/integer/expr/slice assignments (routed to
+    `__asql_pg_array_sub_set' or `__asql_pg_array_slice_set').
+Raises SQLSTATE 42804 for JSONB slices or float literal keys, and 0A000 for
+DEFAULT RHS."
   (let ((keys nil)
+        (brackets nil)
         (saw-str-key nil)
         (saw-slice nil)
         (slice-str-key nil))
     (loop while (punct-at-p 0 "[") do
       (advance-tok)
       (multiple-value-bind (slice-p k hi str-k) (%parse-pg-subscript-bracket)
-        (declare (ignore hi))
+        (push (list slice-p k hi) brackets)
         (if slice-p
             (progn
               (setq saw-slice t)
@@ -3924,19 +3955,18 @@ raises SQLSTATE 42804 / 0A000 for slices, float keys, DEFAULT RHS, or non-JSONB 
     (let ((rhs (%parse-pg-set-rhs-expr)))
       (when (eq rhs :default)
         (unsupported "cannot set an array element to DEFAULT"))
-      (when saw-slice
-        (if slice-str-key
-            (error 'sql-runtime-error :code "42804"
-                   :message "jsonb subscripting does not support slices")
-            (unsupported "subscripted column assignment in UPDATE is not supported")))
-      (unless saw-str-key
-        (unsupported "subscripted column assignment in UPDATE is not supported"))
-      (setq keys (nreverse keys))
-      (dolist (k keys)
-        (when (and (lit-expr-p k) (floatp (lit-expr-value k)))
-          (error 'sql-runtime-error :code "42804"
-                 :message "cannot subscript type jsonb because key is not integer or text")))
-      (values keys rhs (make-col-expr :table tbl-qual :name col)))))
+      (when (and saw-slice (or slice-str-key saw-str-key))
+        (error 'sql-runtime-error :code "42804"
+               :message "jsonb subscripting does not support slices"))
+      (if saw-str-key
+          (progn
+            (setq keys (nreverse keys))
+            (dolist (k keys)
+              (when (and (lit-expr-p k) (floatp (lit-expr-value k)))
+                (error 'sql-runtime-error :code "42804"
+                       :message "cannot subscript type jsonb because key is not integer or text")))
+            (values :jsonb keys rhs (make-col-expr :table tbl-qual :name col)))
+          (values :array (nreverse brackets) rhs (make-col-expr :table tbl-qual :name col))))))
 
 (defun parse-assignment-list (&optional target-table)
   "Parse `col = expr [, col = expr ...]' (and PG `(col1, col2) = [ROW](e1, e2)')
@@ -3995,21 +4025,22 @@ and JSONB subscripted assignments `col['k']... = expr' are rewritten."
                                    (format nil "column ~S does not exist"
                                            tbl-qual))))
              (if (and (postgres-dialect-p) (punct-at-p 0 "["))
-                 (multiple-value-bind (keys rhs base-col-expr)
+                 (multiple-value-bind (kind spec rhs base-col-expr)
                      (%parse-pg-subscript-assignment col tbl-qual)
-                   (let ((prev (assoc col seen :test #'string=)))
-                     (when (and prev (eq (cdr prev) :plain))
-                       (error 'sql-runtime-error :code "42601"
-                              :message (format nil "multiple assignments to same column ~S" col)))
-                     (if prev
-                         (let ((existing (assoc col out :test #'string=)))
-                           (setf (cdr existing)
-                                 (%build-pg-jsonb-subscript-expr (cdr existing) keys rhs)))
-                         (progn
-                           (push (cons col :subscript) seen)
-                           (push (cons col
-                                       (%build-pg-jsonb-subscript-expr base-col-expr keys rhs))
-                                 out)))))
+                   (flet ((build-sub (target)
+                            (ecase kind
+                              (:jsonb (%build-pg-jsonb-subscript-expr target spec rhs))
+                              (:array (%build-pg-array-subscript-expr target spec rhs)))))
+                     (let ((prev (assoc col seen :test #'string=)))
+                       (when (and prev (eq (cdr prev) :plain))
+                         (error 'sql-runtime-error :code "42601"
+                                :message (format nil "multiple assignments to same column ~S" col)))
+                       (if prev
+                           (let ((existing (assoc col out :test #'string=)))
+                             (setf (cdr existing) (build-sub (cdr existing))))
+                           (progn
+                             (push (cons col :subscript) seen)
+                             (push (cons col (build-sub base-col-expr)) out))))))
                  (progn
                    (record-plain-col col)
                    (expect-punct "=")
