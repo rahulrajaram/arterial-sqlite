@@ -6206,6 +6206,7 @@ no matching partition, 42P01 if a child relation is missing, or 42P17 on a cycle
             (unless child-tbl
               (error 'sql-runtime-error :code "42P01"
                      :message (format nil "relation \"~A\" does not exist" qualified-child)))
+            (%pg-reject-partition-triggers db child-tbl)
             (let ((child-row (%pg-remap-row-for-partition cur-tbl child-tbl cur-row)))
               (if (funcall 'find-partition-def db qualified-child)
                   (setq cur qualified-child
@@ -6303,7 +6304,11 @@ caches, index flags, and dirty tracking on any error)."
                                               :tag (%insert-tag nrows))))
                         (if (= nrows 1)
                             *insert-0-1-result*
-                            (make-exec-result :command-p t :tag (%insert-tag nrows))))))
+                            (make-exec-result :command-p t :tag (%insert-tag nrows)))))
+              (dolist (s snaps)
+                (let ((ltbl (first s)))
+                  (unless (table-temp-p db ltbl)
+                    (db-mark-table-dirty db (asql-table-name ltbl))))))
           (error (e)
             (dolist (s snaps)
               (let ((ltbl (first s))
@@ -6316,10 +6321,6 @@ caches, index flags, and dirty tracking on any error)."
               (funcall '%invalidate-index-flags-cache))
             (db-invalidate-dirty-rows db)
             (error e)))
-        (dolist (s snaps)
-          (let ((ltbl (first s)))
-            (unless (table-temp-p db ltbl)
-              (db-mark-table-dirty db (asql-table-name ltbl)))))
         (setf (asql-db-last-changes db) nrows
               (asql-db-total-changes db) (+ (or (asql-db-total-changes db) 0) nrows))
         result))))
