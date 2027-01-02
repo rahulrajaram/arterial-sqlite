@@ -7871,7 +7871,7 @@ expressions (used for empty-left LATERAL schema discovery)."
      (let ((gs (append (%tvf-static-out-groups (join-ref-left ref) db)
                        (%tvf-static-out-groups (join-ref-right ref) db)))
            (ua (%join-ref-using-alias-safe ref)))
-       (if (and ua (null (join-ref-using ref)))
+       (if (and (postgres-dialect-p) ua (null (join-ref-using ref)))
            (nth-value 1 (%collapse-paren-join-alias nil gs ua))
            gs)))
     ((table-ref-p ref)
@@ -7925,9 +7925,11 @@ ASTs lacking ASQL.SQL::JOIN-REF-USING-ALIAS."
        (funcall 'asql.sql::join-ref-using-alias ref)))
 
 (defun %paren-join-alias-ref-p (ref)
-  "True when REF is a non-USING JOIN-REF carrying a parenthesized join alias
-(S273 sets JOIN-REF-USING-ALIAS on `(t1 JOIN t2 ON ...) AS tx' with USING NIL)."
-  (and (join-ref-p ref)
+  "True in PostgreSQL mode when REF is a non-USING JOIN-REF carrying a
+parenthesized join alias (S273 sets JOIN-REF-USING-ALIAS on
+`(t1 JOIN t2 ON ...) AS tx' with USING NIL)."
+  (and (postgres-dialect-p)
+       (join-ref-p ref)
        (not (null (%join-ref-using-alias-safe ref)))
        (null (join-ref-using ref))))
 
@@ -7998,7 +8000,57 @@ aliases in FROM subtree REF (without hiding each node's own outer alias)."
       (when (string= (aref names i) name)
         (incf cnt)))))
 
-(defun %validate-paren-join-expr (expr groups hidden-aliases outers &optional outer-excluded outnames-for-bare)
+(defun %check-bare-output-alias-match (nm outnames proj)
+  "Check bare root identifier NM against OUTNAMES/PROJ for ORDER BY or DISTINCT ON.
+Returns T when NM uniquely resolves to output column(s) (single match or
+equivalent expressions), NIL when NM is not in OUTNAMES, and raises 42702 when
+multiple non-equivalent output columns share name NM."
+  (let ((n (length outnames))
+        (first-expr nil)
+        (matches 0))
+    (dotimes (i n)
+      (when (string= (aref outnames i) nm)
+        (let ((ex (when proj (car (nth i proj)))))
+          (incf matches)
+          (cond
+            ((= matches 1)
+             (setq first-expr ex))
+            ((or (null proj) (not (%expr-equiv-p first-expr ex)))
+             (error 'sql-runtime-error :code "42702"
+                    :message (format nil "ORDER BY \"~A\" is ambiguous" nm)))))))
+    (> matches 0)))
+
+(defun %count-logical-unqualified-col-with-pja (groups nm pja-groups ua-groups)
+  "Return (values TOTAL SAW-PJA) for unqualified column NM across GROUPS,
+collapsing each USING group's own span to 1 logical occurrence without
+suppressing sibling joins."
+  (let ((stack nil)
+        (gi 0))
+    (dolist (g groups)
+      (cond
+        ((and ua-groups (member g ua-groups :test #'eq))
+         nil)
+        ((using-group-p g)
+         (let ((c (%count-col-in-group g nm)))
+           (when (> c 0)
+             (let* ((span (or (gethash g *using-group-span-map*) gi))
+                    (scope-start (max 0 (- gi span))))
+               (loop while (and stack (>= (car (first stack)) scope-start))
+                     do (pop stack))
+               (push (list scope-start 1 nil) stack)))))
+        (t
+         (let ((c (%count-col-in-group g nm)))
+           (push (list gi c (and (> c 0) (member g pja-groups :test #'eq)))
+                 stack))))
+      (incf gi))
+    (let ((total 0)
+          (saw-pja nil))
+      (dolist (entry stack (values total saw-pja))
+        (incf total (second entry))
+        (when (third entry)
+          (setq saw-pja t))))))
+
+(defun %validate-paren-join-expr (expr groups hidden-aliases outers &optional outer-excluded outnames-for-bare proj-for-bare)
   "In PostgreSQL mode, reject references to table aliases hidden by a non-USING
 parenthesized join alias (42P01) and ambiguous column references involving a
 collapsed paren-join alias group (42702)."
@@ -8010,7 +8062,8 @@ collapsed paren-join alias group (42702)."
           (skip-root-bare (and outnames-for-bare
                                (col-expr-p expr)
                                (null (col-expr-table expr))
-                               (find (col-expr-name expr) outnames-for-bare :test #'string=))))
+                               (%check-bare-output-alias-match
+                                (col-expr-name expr) outnames-for-bare proj-for-bare))))
       (when (or hidden-aliases pja-groups)
         (walk-expr
          (lambda (e)
@@ -8042,20 +8095,9 @@ collapsed paren-join alias group (42702)."
                                 :message (format nil "column reference \"~A\" is ambiguous" nm))))))
                   ((and pja-groups
                         (not (and skip-root-bare (eq e expr))))
-                   (let ((has-using-match nil)
-                         (total 0)
-                         (saw-pja nil))
-                     (dolist (g groups)
-                       (unless (and ua-groups (member g ua-groups :test #'eq))
-                         (let ((c (%count-col-in-group g nm)))
-                           (when (> c 0)
-                             (if (using-group-p g)
-                                 (setq has-using-match t)
-                                 (progn
-                                   (incf total c)
-                                   (when (member g pja-groups :test #'eq)
-                                     (setq saw-pja t))))))))
-                     (when (and (not has-using-match) saw-pja (> total 1))
+                   (multiple-value-bind (total saw-pja)
+                       (%count-logical-unqualified-col-with-pja groups nm pja-groups ua-groups)
+                     (when (and saw-pja (> total 1))
                        (error 'sql-runtime-error :code "42702"
                               :message (format nil "column reference \"~A\" is ambiguous" nm))))))))))
          expr)))))
@@ -8220,8 +8262,31 @@ excluding implicit rowid columns when ORIG-MAP is non-empty."
                        cec (make-ectx :frame cframe :outers outers :db db :params params)
                        c-on (compile-query-expr eff-on comb-groups db))))))
       (if (null lrows)
-          (let ((sg (%tvf-static-out-groups rref db)))
-            (init-right sg (reduce #'+ sg :key (lambda (g) (length (cdr g))) :initial-value 0)))
+          (progn
+            (when (and (postgres-dialect-p) (subquery-ref-p rref))
+              (let ((sq (subquery-ref-query rref)))
+                (when (and (stmt-select-p sq) (null (stmt-select-from sq)))
+                  (let ((vis (append lgroups
+                                     (mapcan (lambda (f)
+                                               (mapcar (lambda (cg)
+                                                         (cons (colgroup-alias cg)
+                                                               (colgroup-names cg)))
+                                                       (rowframe-groups f)))
+                                             outers))))
+                    (dolist (it (stmt-select-columns sq))
+                      (walk-expr
+                       (lambda (e)
+                         (when (and (col-expr-p e) (col-expr-table e)
+                                    (not (some (lambda (g)
+                                                 (and (car g)
+                                                      (string= (car g) (col-expr-table e))))
+                                               vis)))
+                           (error 'sql-runtime-error :code "42P01"
+                                  :message (format nil "missing FROM-clause entry for table \"~A\""
+                                                   (col-expr-table e)))))
+                       (select-item-expr it)))))))
+            (let ((sg (%tvf-static-out-groups rref db)))
+              (init-right sg (reduce #'+ sg :key (lambda (g) (length (cdr g))) :initial-value 0))))
           (dolist (lr lrows)
             (fill-reusable-frame lframe lr)
             (let* ((r-rs (%select-build-from rref db params row-outers))
@@ -8250,7 +8315,7 @@ excluding implicit rowid columns when ORIG-MAP is non-empty."
           (when (and using-alias orig-using)
             (multiple-value-setq (out-rows out-groups)
               (%attach-using-alias-group out-rows out-groups using-alias eff-using)))))
-      (when (and using-alias (null orig-using))
+      (when (and (postgres-dialect-p) using-alias (null orig-using))
         (multiple-value-setq (out-rows out-groups)
           (%collapse-paren-join-alias out-rows out-groups using-alias)))
       (make-rsource :groups out-groups
@@ -8323,7 +8388,7 @@ Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
                (when (and using-alias orig-using)
                  (multiple-value-setq (rows groups)
                    (%attach-using-alias-group rows groups using-alias using))))
-             (when (and using-alias (null orig-using))
+             (when (and (postgres-dialect-p) using-alias (null orig-using))
                (multiple-value-setq (rows groups)
                  (%collapse-paren-join-alias rows groups using-alias)))
              (make-rsource :groups groups :rows rows)))))
@@ -8397,7 +8462,7 @@ Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
                    ((null ref) nil)
                    ((join-ref-p ref)
                     (let ((ua (%join-ref-using-alias-safe ref)))
-                      (if (and ua (null (join-ref-using ref)))
+                      (if (and (postgres-dialect-p) ua (null (join-ref-using ref)))
                           (let* ((saved entries)
                                  (saved-op opaque)
                                  (child-entries nil)
@@ -8725,7 +8790,7 @@ or NIL if unknown."
      (string-equal (or (tvf-ref-alias ref) (tvf-ref-name ref)) alias))
     ((join-ref-p ref)
      (let ((ua (%join-ref-using-alias-safe ref)))
-       (if (and ua (null (join-ref-using ref)))
+       (if (and (postgres-dialect-p) ua (null (join-ref-using ref)))
            (string-equal ua alias)
            (or (and ua (string-equal ua alias))
                (%from-subtree-has-alias-p (join-ref-left ref) alias)
@@ -10737,8 +10802,6 @@ Returns (values COLUMN-NAMES ROWS)."
                            (dolist (it (stmt-select-columns stmt))
                              (%validate-paren-join-expr (select-item-expr it) groups pja-hidden outers eff-excluded))
                            (%validate-paren-join-expr remaining-where groups pja-hidden outers eff-excluded)
-                           (dolist (d (stmt-select-distinct-on stmt))
-                             (%validate-paren-join-expr d groups pja-hidden outers eff-excluded))
                            (dolist (g (stmt-select-group-by stmt))
                              (%validate-paren-join-expr g groups pja-hidden outers eff-excluded))
                            (%validate-paren-join-expr (stmt-select-having stmt) groups pja-hidden outers eff-excluded))
@@ -10747,8 +10810,10 @@ Returns (values COLUMN-NAMES ROWS)."
                  (outnames (progn
                              (let ((ons (coerce (mapcar #'cdr proj) 'vector)))
                                (when (and (postgres-dialect-p) (or pja-hidden *query-paren-join-alias-groups*))
+                                 (dolist (d (stmt-select-distinct-on stmt))
+                                   (%validate-paren-join-expr d groups pja-hidden outers eff-excluded ons proj))
                                  (dolist (oi (stmt-select-order-by stmt))
-                                   (%validate-paren-join-expr (order-item-expr oi) groups pja-hidden outers eff-excluded ons)))
+                                   (%validate-paren-join-expr (order-item-expr oi) groups pja-hidden outers eff-excluded ons proj)))
                                ons)))
                  (ncols (length proj))
                  (having (stmt-select-having stmt))

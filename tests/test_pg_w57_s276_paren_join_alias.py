@@ -290,35 +290,95 @@ class TestPgW57S276ParenJoinAlias(unittest.TestCase):
         expr = r'''
     (ex "CREATE TABLE t1 (id int, a text)")
     (ex "CREATE TABLE t2 (id int, b text)")
+    (ex "CREATE TABLE t3 (id int, c text)")
+    (ex "CREATE TABLE t4 (id int, d text)")
     (ex "CREATE TABLE e1 (id int, a text)")
     (ex "INSERT INTO t1 VALUES (1, 'one')")
     (ex "INSERT INTO t2 VALUES (1, 'uno')")
+    (ex "INSERT INTO t3 VALUES (1, 'ek')")
+    (ex "INSERT INTO t4 VALUES (1, 'eins')")
     (let* ((rt1 (asql.sql:make-table-ref :name "t1"))
            (rt2 (asql.sql:make-table-ref :name "t2"))
+           (rt3 (asql.sql:make-table-ref :name "t3"))
+           (rt4 (asql.sql:make-table-ref :name "t4"))
            (re1 (asql.sql:make-table-ref :name "e1"))
            (lat-sub (p1 "SELECT t1.id AS lid"))
+           (lat-sub-e (p1 "SELECT e1.id AS lid"))
            (lat-ref (asql.sql:make-subquery-ref :query lat-sub :alias "s" :lateral t))
+           (lat-ref-e (asql.sql:make-subquery-ref :query lat-sub-e :alias "s" :lateral t))
            (j-lat (mk-join :inner rt1 lat-ref :on "true" :using-alias "tx"))
-           (j-lat-empty (mk-join :inner re1 lat-ref :on "true" :using-alias "tx"))
-           ;; Outer t1 referenced inside subquery whose own FROM hides inner t1
-           (inner-j (mk-join :inner rt1 rt2 :on "t1.id = t2.id" :using-alias "tx"))
-           (corr-sq (mk-sel "t1.a" inner-j :where "tx.b = 'uno'"))
-           (outer-sel (let ((s (p1 "SELECT t1.id FROM t1")))
+           (j-lat-empty (mk-join :inner re1 lat-ref-e :on "true" :using-alias "tx"))
+           (j-lat-empty-bad (mk-join :inner re1 lat-ref :on "true" :using-alias "tx"))
+           (j-inner (mk-join :inner rt1 rt2 :on "t1.id = t2.id" :using-alias "tx"))
+           ;; Sibling USING join must not suppress ambiguity in tx
+           (j-sib-using (mk-join :cross j-inner
+                                 (mk-join :inner rt3 rt4 :using '("id"))))
+           ;; Sibling USING join with non-id paren-join alias stays unambiguous
+           (j-sib-using-ok (mk-join :cross
+                                    (mk-join :inner
+                                             (asql.sql:make-table-ref :name "t1" :alias "s1")
+                                             (asql.sql:make-table-ref :name "t2" :alias "s2")
+                                             :on "s1.id = s2.id"
+                                             :using-alias "tx")
+                                    (mk-join :inner rt3 rt4 :using '("id"))))
+           ;; Outer t1 (distinct alias/value via outer table) referenced inside subquery
+           (corr-sq (mk-sel "o.a" j-inner :where "tx.b = 'uno'"))
+           (corr-sq-ambig (mk-sel "tx.id" j-inner))
+           (outer-sel (let ((s (p1 "SELECT o.id FROM t1 o")))
                         (setf (asql.sql::stmt-select-columns s)
                               (list (asql.sql:make-select-item
                                      :expr (asql.sql:make-subquery-expr :query corr-sq)
                                      :alias "v")))
-                        s)))
+                        s))
+           (outer-sel-ambig (let ((s (p1 "SELECT o.id FROM t1 o")))
+                              (setf (asql.sql::stmt-select-columns s)
+                                    (list (asql.sql:make-select-item
+                                           :expr (asql.sql:make-subquery-expr :query corr-sq-ambig)
+                                           :alias "v")))
+                              s))
+           ;; Outer t1 (different row value) shadowed by inner t1 inside subquery
+           (outer-t1-val (progn
+                           (ex "CREATE TABLE o1 (id int, a text)")
+                           (ex "INSERT INTO o1 VALUES (9, 'outer_nine')")
+                           (let ((s (p1 "SELECT t1.id FROM o1 t1")))
+                             (setf (asql.sql::stmt-select-columns s)
+                                   (list (asql.sql:make-select-item
+                                          :expr (asql.sql:make-subquery-expr
+                                                 :query (mk-sel "t1.a" j-inner :where "tx.b = 'uno'"))
+                                          :alias "v")))
+                             s))))
       (capture "lat_ok" (lambda () (run-s (mk-sel "tx.a, tx.lid" j-lat))))
       (capture "lat_hid" (lambda () (run-s (mk-sel "s.lid" j-lat))))
       (capture "lat_empty" (lambda () (run-s (mk-sel "tx.a, tx.lid" j-lat-empty))))
-      (capture "corr_ok" (lambda () (run-s outer-sel))))
+      (capture "lat_empty_bad" (lambda () (run-s (mk-sel "tx.a, tx.lid" j-lat-empty-bad))))
+      (capture "sib_using_ambig" (lambda () (run-s (mk-sel "id" j-sib-using))))
+      (capture "sib_using_tx_id" (lambda () (run-s (mk-sel "tx.id" j-sib-using-ok))))
+      (capture "distinct_on_alias" (lambda () (run-s (mk-sel "tx.a AS id" j-inner :distinct-on "id" :order-by "id"))))
+      (capture "distinct_on_expr_ambig" (lambda () (run-s (mk-sel "tx.a AS id" j-inner :distinct-on "id + 0" :order-by "id + 0"))))
+      (capture "distinct_on_dup_alias" (lambda () (run-s (mk-sel "tx.a AS id, tx.b AS id" j-inner :distinct-on "id" :order-by "id"))))
+      (capture "order_id_expr_ambig" (lambda () (run-s (mk-sel "tx.a AS id" j-inner :order-by "id + 0"))))
+      (capture "order_dup_alias_diff" (lambda () (run-s (mk-sel "tx.a AS z, tx.b AS z" j-inner :order-by "z"))))
+      (capture "order_dup_alias_same" (lambda () (run-s (mk-sel "tx.a AS z, tx.a AS z" j-inner :order-by "z"))))
+      (capture "corr_ok" (lambda () (run-s outer-sel)))
+      (capture "corr_ambig" (lambda () (run-s outer-sel-ambig)))
+      (capture "corr_outer_vs_inner" (lambda () (run-s outer-t1-val))))
 '''
         kv = _parse_kv(_run_lisp(expr, dialect="pg"))
         self.assertEqual(kv["lat_ok"], "OK:a,lid|one,1")
         self.assertTrue(kv["lat_hid"].startswith("ERR:42P01:"), kv["lat_hid"])
         self.assertEqual(kv["lat_empty"], "OK:a,lid|")
+        self.assertTrue(kv["lat_empty_bad"].startswith("ERR:42P01:"), kv["lat_empty_bad"])
+        self.assertTrue(kv["sib_using_ambig"].startswith("ERR:42702:"), kv["sib_using_ambig"])
+        self.assertTrue(kv["sib_using_tx_id"].startswith("ERR:42702:"), kv["sib_using_tx_id"])
+        self.assertEqual(kv["distinct_on_alias"], "OK:id|one")
+        self.assertTrue(kv["distinct_on_expr_ambig"].startswith("ERR:42702:"), kv["distinct_on_expr_ambig"])
+        self.assertTrue(kv["distinct_on_dup_alias"].startswith("ERR:42702:"), kv["distinct_on_dup_alias"])
+        self.assertTrue(kv["order_id_expr_ambig"].startswith("ERR:42702:"), kv["order_id_expr_ambig"])
+        self.assertTrue(kv["order_dup_alias_diff"].startswith("ERR:42702:"), kv["order_dup_alias_diff"])
+        self.assertEqual(kv["order_dup_alias_same"], "OK:z,z|one,one")
         self.assertEqual(kv["corr_ok"], "OK:v|one")
+        self.assertTrue(kv["corr_ambig"].startswith("ERR:42702:"), kv["corr_ambig"])
+        self.assertEqual(kv["corr_outer_vs_inner"], "OK:v|outer_nine")
 
     def test_sqlite_mode_unaffected(self) -> None:
         expr = r'''
@@ -326,10 +386,15 @@ class TestPgW57S276ParenJoinAlias(unittest.TestCase):
     (ex "CREATE TABLE t2 (id INTEGER, b TEXT)")
     (ex "INSERT INTO t1 VALUES (1, 'one')")
     (ex "INSERT INTO t2 VALUES (1, 'uno')")
-    (capture "sq_plain" (lambda () (run-s (p1 "SELECT t1.a, t2.b FROM t1 JOIN t2 ON t1.id = t2.id"))))
+    (let* ((rt1 (asql.sql:make-table-ref :name "t1"))
+           (rt2 (asql.sql:make-table-ref :name "t2"))
+           (j-pja (mk-join :inner rt1 rt2 :on "t1.id = t2.id" :using-alias "tx")))
+      (capture "sq_plain" (lambda () (run-s (p1 "SELECT t1.a, t2.b FROM t1 JOIN t2 ON t1.id = t2.id"))))
+      (capture "sq_pja_inner_visible" (lambda () (run-s (mk-sel "t1.a, t2.b" j-pja)))))
 '''
         kv = _parse_kv(_run_lisp(expr, dialect="sqlite"))
         self.assertEqual(kv["sq_plain"], "OK:a,b|one,uno")
+        self.assertEqual(kv["sq_pja_inner_visible"], "OK:a,b|one,uno")
 
 
 if __name__ == "__main__":
