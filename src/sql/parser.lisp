@@ -4685,14 +4685,16 @@ Returns an FK-DEF describing the reference."
         ((accept-kw "not") (expect-kw "null") (setq notnull t))
         ((accept-kw "null") nil)
         ((accept-kw "unique")
-         (setq uniq t)
-         (when (and (postgres-dialect-p) (accept-kw "nulls"))
-           (let ((not-p (accept-kw "not")))
-             (expect-kw "distinct")
-             (when not-p
-               (if *pg-enable-next-ast*
-                   (setq uniq-nnd t)
-                   (unsupported "UNIQUE NULLS NOT DISTINCT is not supported")))))
+         (let ((this-nnd nil))
+           (when (and (postgres-dialect-p) (accept-kw "nulls"))
+             (let ((not-p (accept-kw "not")))
+               (expect-kw "distinct")
+               (when not-p
+                 (if *pg-enable-next-ast*
+                     (setq this-nnd t uniq-nnd t)
+                     (unsupported "UNIQUE NULLS NOT DISTINCT is not supported")))))
+           (unless this-nnd
+             (setq uniq t)))
          (when (postgres-dialect-p)
            (multiple-value-bind (def init-def saw) (parse-opt-deferrable-clause)
              (declare (ignore def))
