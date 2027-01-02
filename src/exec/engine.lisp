@@ -6742,33 +6742,67 @@ NIL on COMMIT (where TX-REPLAY-INTO-SHARED already replayed DDL verbatim)."
 SHARED's latest committed catalog.  SHARED is restored (without replacing its
 hash tables, so other sessions keep sharing it) when any statement fails, so a
 refused COMMIT publishes nothing at all.
-When DEFER-FK-P is true (or DB has defer-fk-all, deferred-fk-pending, or an
-active PostgreSQL SET CONSTRAINTS mode), replay runs with SHARED's defer-fk-all
-enabled (saved and restored via UNWIND-PROTECT) so DEFERRABLE constraints do
-not fire before later statements in the same transaction replay, while ON
-DELETE/UPDATE RESTRICT still fires immediately via FK-DEFERRED-P.
-FK-DEFERRED-COMMIT runs on SHARED inside the rollback-protected block right
-after replay so any violation against concurrent SHARED state is rejected with
-23503 and rolls back SHARED cleanly."
+When DEFER-FK-P is true (or DB has defer-fk-all, deferred-fk-pending, pending
+deferred UNIQUE checks, or an active PostgreSQL SET CONSTRAINTS mode), replay
+runs with SHARED's defer-fk-all and (when in PostgreSQL dialect) tx-active and
+a transient :all-mode :deferred *DB-DEFERRED-CONSTRAINTS* state enabled (saved
+and restored via UNWIND-PROTECT) so DEFERRABLE FK and UNIQUE/PK constraints do
+not fire before later statements in the same transaction replay — even when
+the transaction later ran SET CONSTRAINTS ... IMMEDIATE before COMMIT — while
+non-deferrable constraints and ON DELETE/UPDATE RESTRICT still fire immediately.
+Callers must serialize replay against SHARED (single-threaded in uring-server).
+FK-DEFERRED-COMMIT (which also invokes UNIQUE-DEFERRED-COMMIT) runs on SHARED
+inside the rollback-protected block right after replay so any violation against
+concurrent SHARED state is rejected with 23503/23505 and rolls back SHARED cleanly."
   (let ((log (reverse (asql-db-txlog db))))
     (when log
       (let* ((snap (or existing-snap (take-snapshot shared)))
-             (sc-mode (and (postgres-dialect-p)
+             (pg-p (postgres-dialect-p))
+             (sc-mode (and pg-p
                            (fboundp '%deferred-constraint-mode)
                            (funcall '%deferred-constraint-mode db nil)))
+             (unique-pending-p (and pg-p
+                                    (fboundp '%unique-deferred-pending-p)
+                                    (funcall '%unique-deferred-pending-p db)))
              (replay-defer-p
                (or defer-fk-p
                    (asql-db-defer-fk-all db)
                    (asql-db-deferred-fk-pending db)
+                   unique-pending-p
                    (eq sc-mode :deferred)
                    (eq sc-mode :immediate)))
              (orig-defer-all (asql-db-defer-fk-all shared))
-             (orig-pending (asql-db-deferred-fk-pending shared)))
+             (orig-pending (asql-db-deferred-fk-pending shared))
+             (orig-tx-active (asql-db-tx-active shared))
+             (orig-unique-pending (and (fboundp '%unique-deferred-pending-p)
+                                       (funcall '%unique-deferred-pending-p shared)))
+             (sc-sym (and pg-p (find-symbol "*DB-DEFERRED-CONSTRAINTS*" (find-package "ASQL.EXEC"))))
+             (sc-ht (and sc-sym (boundp sc-sym) (symbol-value sc-sym)))
+             (orig-sc (and sc-ht (gethash shared sc-ht)))
+             (orig-sc-p (and sc-ht (nth-value 1 (gethash shared sc-ht))))
+             (clear-sc-p (and replay-defer-p pg-p (not orig-tx-active)
+                              (not sc-ht)
+                              (fboundp '%deferred-constraints-tx-rollback))))
         (unwind-protect
              (progn
                (when replay-defer-p
                  (setf (asql-db-defer-fk-all shared) t
-                       (asql-db-deferred-fk-pending shared) nil))
+                       (asql-db-deferred-fk-pending shared) nil)
+                 (when pg-p
+                   (setf (asql-db-tx-active shared) t)
+                   (when (fboundp 'unique-deferred-clear)
+                     (funcall 'unique-deferred-clear shared))
+                   ;; Always install :all-mode :deferred (NOT DB's final mode),
+                   ;; because SET CONSTRAINTS is omitted from txlog and DB may
+                   ;; have switched to IMMEDIATE after resolving a transient dup.
+                   ;; DB already enforced live per-statement modes; replay checks
+                   ;; all deferrable constraints at end via fk-deferred-commit.
+                   (when (and sc-ht
+                              (fboundp 'make-deferred-constraints-state))
+                     (setf (gethash shared sc-ht)
+                           (funcall 'make-deferred-constraints-state
+                                    :all-mode :deferred
+                                    :modes nil)))))
                (handler-case
                    (progn
                      (dolist (entry log)
@@ -6781,13 +6815,28 @@ after replay so any violation against concurrent SHARED state is rejected with
                              (%ensure-stmt-tables-owned shared stmt))
                            (%exec-stmt-1-checked shared stmt params))))
                      (when (or replay-defer-p
-                               (asql-db-deferred-fk-pending shared))
+                               (asql-db-deferred-fk-pending shared)
+                               (and (fboundp '%unique-deferred-pending-p)
+                                    (funcall '%unique-deferred-pending-p shared)))
                        (fk-deferred-commit shared)))
                  (error (e)
                    (ignore-errors (restore-snapshot-in-place shared snap))
                    (error e))))
           (setf (asql-db-defer-fk-all shared) orig-defer-all
-                (asql-db-deferred-fk-pending shared) orig-pending)))))
+                (asql-db-deferred-fk-pending shared) orig-pending
+                (asql-db-tx-active shared) orig-tx-active)
+          (if orig-unique-pending
+              (when (fboundp '%mark-unique-deferred-pending)
+                (funcall '%mark-unique-deferred-pending shared))
+              (when (fboundp 'unique-deferred-clear)
+                (funcall 'unique-deferred-clear shared)))
+          (cond
+            (sc-ht
+             (if orig-sc-p
+                 (setf (gethash shared sc-ht) orig-sc)
+                 (remhash shared sc-ht)))
+            ((and clear-sc-p (not (asql-db-tx-active shared)))
+             (funcall '%deferred-constraints-tx-rollback shared)))))))
   (values))
 
 (defun %pg-auto-rollback-commit-error-p (err)
@@ -6828,20 +6877,30 @@ COMMIT error is preserved."
 
 (defun exec-commit (db)
   (unless (asql-db-tx-active db)
-    (error 'sql-runtime-error :code "25P01"
-           :message "cannot commit - no transaction is active"))
+    (if (postgres-dialect-p)
+        (progn
+          (setf (asql-db-deferred-fk-pending db) nil
+                (asql-db-defer-fk-all db) nil)
+          (when (fboundp 'unique-deferred-clear)
+            (funcall 'unique-deferred-clear db))
+          (return-from exec-commit
+            (make-exec-result :command-p t :tag "COMMIT")))
+        (error 'sql-runtime-error :code "25P01"
+               :message "cannot commit - no transaction is active")))
   (let ((shared (asql-db-shared db))
-        (pending (asql-db-deferred-fk-pending db)))
+        (pending (asql-db-deferred-fk-pending db))
+        (unique-pending (and (fboundp '%unique-deferred-pending-p)
+                             (funcall '%unique-deferred-pending-p db))))
     (handler-case
         (progn
-          ;; 1. deferred FOREIGN KEY obligations are discharged at COMMIT time
+          ;; 1. deferred FOREIGN KEY and UNIQUE obligations are discharged at COMMIT time
           (fk-deferred-commit db)
           ;; 2. merge the session's changes into the latest committed catalog
           ;; (validate SSI *after* replay succeeds, rolling back shared snapshot
           ;; if SSI aborts, so a replay failure never leaves a phantom SSI commit)
           (let ((shared-snap (and shared (asql-db-ssi-tx db) (take-snapshot shared))))
             (when shared
-              (tx-replay-into-shared db shared shared-snap pending))
+              (tx-replay-into-shared db shared shared-snap (or pending unique-pending)))
             (when (asql-db-ssi-tx db)
               (handler-case
                   (asql.wal:ssi-validate-and-commit (db-ssi-tracker db) (asql-db-ssi-tx db))
@@ -6896,6 +6955,9 @@ COMMIT error is preserved."
               ;; client can ROLLBACK or retry COMMIT; nothing was published.
               (setf (asql-db-deferred-fk-pending db)
                     (or pending (asql-db-deferred-fk-pending db)))
+              (when (and unique-pending
+                         (fboundp '%mark-unique-deferred-pending))
+                (funcall '%mark-unique-deferred-pending db))
               (error e))))))
   ;; The durable COMMIT happens in PERSIST-DB (see MAYBE-PERSIST), which logs
   ;; the new page images and fsyncs the log before acknowledging.
@@ -6903,8 +6965,16 @@ COMMIT error is preserved."
 
 (defun exec-rollback (db)
   (unless (asql-db-tx-active db)
-    (error 'sql-runtime-error :code "25P01"
-           :message "cannot rollback - no transaction is active"))
+    (if (postgres-dialect-p)
+        (progn
+          (setf (asql-db-deferred-fk-pending db) nil
+                (asql-db-defer-fk-all db) nil)
+          (when (fboundp 'unique-deferred-clear)
+            (funcall 'unique-deferred-clear db))
+          (return-from exec-rollback
+            (make-exec-result :command-p t :tag "ROLLBACK")))
+        (error 'sql-runtime-error :code "25P01"
+               :message "cannot rollback - no transaction is active")))
   (restore-snapshot db (asql-db-tx-snapshot db))
   (let ((tm (asql-db-txm db)))
     (if (and tm (> (asql.wal::tx-manager-undo-count tm) 0))
