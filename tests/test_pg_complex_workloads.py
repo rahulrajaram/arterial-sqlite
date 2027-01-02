@@ -1093,67 +1093,8 @@ SCENARIOS: tuple[Scenario, ...] = (
 # Populated after verifying the baseline gap profile against live PG 17.12 and arterial-sql.
 # Maps step_id -> short expected gap reason.
 EXPECTED_GAPS: dict[str, str] = {
-    # S2: LATERAL in FROM
-    "s2_03_lateral_gs_having_corr": "0A000: LATERAL in FROM not supported",
-    "s2_04_distinct_on_lateral": "0A000: LATERAL in FROM not supported",
-    "s2_06_left_lateral_empty": "0A000: LATERAL in FROM not supported",
-    # S3: jsonb aggs, jsonpath ops, populate_record
-    "s3_04_aggs_strip": "42883: jsonb_object_agg not implemented",
-    "s3_05b_jsonpath_ops": "0A000: operator @? not supported",
-    "s3_07_populate_record": "0A000: jsonb_populate_record TVF in FROM not supported",
-    "s3_09_object_agg_null_key_22004": "42883 vs 22023: jsonb_object_agg not implemented",
-    # S4: array slices, array_agg, LATERAL unnest
-    "s4_03b_array_slice": "0A000: array slices not supported",
-    "s4_04a_array_agg_filter": "42883: array_agg not implemented",
-    "s4_04b_array_agg_lateral_unnest": "0A000: LATERAL in FROM not supported",
-    "s4_05_custom_bounds_slice_literal": "0A000: array slices not supported",
-    # S5: data-modifying CTEs, subscripted UPDATE, cascading view row count
-    "s5_05_wcte_update_insert_returning": "0A000: data-modifying statements in WITH not supported",
-    "s5_06_update_from_subscript": "0A000: subscripted column assignment in UPDATE not supported",
-    "s5_07a_delete_using_wcte": "0A000: data-modifying statements in WITH not supported",
-    "s5_10_select_view": "SILENT_DIV: cascade from unexecuted s5_05 wCTE update",
-    # S6: ALTER TABLE ADD CONSTRAINT, multi-table DROP TABLE
-    "s6_03_add_pk_depts": "0A000: ALTER TABLE ADD CONSTRAINT not supported",
-    "s6_04_add_pk_emps": "0A000: ALTER TABLE ADD CONSTRAINT not supported",
-    "s6_05_add_uq_emps": "0A000: ALTER TABLE ADD CONSTRAINT not supported",
-    "s6_06_add_chk_emps": "0A000: ALTER TABLE ADD CONSTRAINT not supported",
-    "s6_07_add_fk_cascade": "0A000: ALTER TABLE ADD CONSTRAINT not supported",
-    "s6_14_verify_cascades": "SILENT_DIV: cascade from unsupported s6_07 ALTER ADD FK",
-    "s6_19_multi_drop_table": "0A000: DROP TABLE with multiple tables not supported",
-    # S7: ROLLBACK TO SAVEPOINT leaves tx_status='E' instead of 'T' (cascades to s7_08..s7_17)
-    "s7_07_rollback_sp1": "TX_STATUS_DIFF: ROLLBACK TO SAVEPOINT leaves tx_status=E instead of T",
-    "s7_08_sp2": "25P02: cascade from s7_07 aborted state",
-    "s7_09_insert_t2": "25P02: cascade from s7_07 aborted state",
-    "s7_10_rollback_sp2": "3B001: cascade from s7_07 aborted state",
-    "s7_11_insert_t3": "25P02: cascade from s7_07 aborted state",
-    "s7_13_serial_nontx_check": "SILENT_DIV: missing t3 due to s7_07 aborted state",
-    "s7_17_perm_read_via_schema": "SILENT_DIV: missing t3 due to s7_07 aborted state",
-    # S8: INTERVAL cast/agg, TIME TZ MAX, pg_input_is_valid typmods, NUMERIC rounding/precision
-    "s8_01_interval_timetz_cast": "0A000: CAST to INTERVAL not supported",
-    "s8_02_pg_input_is_valid": "SILENT_DIV: pg_input_is_valid ignores typmod/date validation",
-    "s8_05_numeric_precision_rounding": "SILENT_DIV: NUMERIC(5,2)/ROUND half-away-from-zero/high-precision",
-    "s8_09_temporal_table_query": "SILENT_DIV: SUM(interval)/MAX(timetz)/AVG(numeric)::NUMERIC(8,3)",
-    # S9: INTERSECT ALL, EXCEPT ALL, IS UNKNOWN
-    "s9_10_setops_union_intersect_except": "0A000: INTERSECT ALL not supported",
-    "s9_11_setops_except_all_nulls": "0A000: EXCEPT ALL not supported",
-    "s9_13_is_unknown_3vl": "42703: IS UNKNOWN parsed as column reference",
-    # S10: SET LOCAL TIME ZONE + to_json(timestamptz), row_to_json(alias), json(b)_each, json(b)_array_elements, jsonb_object_agg
-    "s10_05_tz_to_json_in_tx": "SILENT_DIV: SET LOCAL TIME ZONE ignored and to_json(timestamptz) lacks ISO T",
-    "s10_08_row_to_json_subquery": "42703: row_to_json(table_alias) fails with no such column",
-    "s10_09_json_jsonb_each": "0A000: table-valued function jsonb_each() in FROM not supported",
-    "s10_10_json_jsonb_array_elements": "0A000: table-valued function json_array_elements() in FROM not supported",
-    "s10_12_jsonb_object_agg_with_array_to_json": "42883: jsonb_object_agg not implemented",
-    # S11: temporal RANGE interval offsets, INTERVAL ORDER BY / formatting
-    "s11_03_range_date_time_timetz": "22013: window RANGE with interval offset on date/time/timetz rejected",
-    "s11_04_range_ts_tstz_finite_iv": "22013: window RANGE with interval offset on timestamp/timestamptz/interval rejected",
-    "s11_05_interval_infinity_range_order": "SILENT_DIV: INTERVAL ORDER BY sorts text lexicographically and unnormalized iv::text",
-    "s11_06_interval_infinity_range_offset": "22013: window RANGE with interval offset on +-infinity interval rejected",
-    # S12: pg_temp.t lookup, DROP RESTRICT, isolated TX perm-view TEMP insert, ADD COLUMN SERIAL, aborted-TX DROP leak
-    "s12_13_pg_temp_qualified_read": "42P01: pg_temp.<table> schema qualification not resolved",
-    "s12_22_drop_restrict_2bp01": "PG_ERR_ART_OK: DROP TABLE ... RESTRICT ignores dependent view (expected 2BP01)",
+    # S12: isolated TX perm-view TEMP insert
     "s12_25_insert_perm_view_from_temp_in_tx": "0A000: INSERT through view involving TEMP object blocked in isolated TX",
-    "s12_33_main_add_col_serial": "23502: ALTER TABLE ADD COLUMN SERIAL fails on non-empty table",
-    "s12_35_peer_verify_after_drop_add": "42703: DROP COLUMN inside TX aborted by s12_33 leaked past COMMIT rollback",
 }
 
 

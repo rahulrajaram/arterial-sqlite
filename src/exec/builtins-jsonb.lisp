@@ -33,6 +33,7 @@
             %pg-to-jsonb-typed
             %pg-jsonb-populate-record-row
             %pg-jsonb-populate-recordset-rows
+            %pg-jsonb-populate-record-valid
             %pg-jsonb-to-record-row
             %pg-jsonb-to-recordset-rows
             %pg-jsonb-each-rows
@@ -1080,12 +1081,12 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
   (let ((scale (max 0 (- frac-len signed-exp))))
     (when (> scale 16383)
       (error 'sql-runtime-error :code "22003"
-             :message "value out of range: numeric overflow")))
+             :message "value overflows numeric format")))
   (when (< nz rlen)
     (let ((dweight (+ (- int-len nz 1) signed-exp)))
       (when (> dweight 131071)
         (error 'sql-runtime-error :code "22003"
-               :message "value out of range: numeric overflow")))))
+               :message "value overflows numeric format")))))
 
 (defun %pg-jsonb-parse-num (text)
   "Parse validated JSON number TEXT into exact base-10 PG numeric representation:
@@ -1121,7 +1122,7 @@ Returns (values new-node changed-p). For :remove at root '$', NEW-NODE is NIL."
             (setq exp-val (+ (* exp-val 10) d))
             (when (>= exp-val 1073741824)
               (error 'sql-runtime-error :code "22003"
-                     :message "value out of range: numeric overflow"))))
+                     :message "value overflows numeric format"))))
         (incf i)))
     (let* ((signed-exp (if exp-neg (- exp-val) exp-val))
            (int-len (- int-end int-start))
@@ -1735,6 +1736,120 @@ runtime, so untyped strings must be encoded as JSON strings (to_jsonb('{\"a\":1}
               ((string= treatment "delete_key")
                (%fn-jsonb-delete-path-pg (list (first args) (second args))))))))))
 
+(defun %pg-jsonb-sub-make-intermediate (elem)
+  "Create an empty array if ELEM parses as a signed 32-bit integer, else an empty object."
+  (if (and (stringp elem) (%pg-jsonb-try-parse-int32 elem))
+      (make-jnode :kind :array :items nil)
+      (make-jnode :kind :object :items nil)))
+
+(defun %pg-jsonb-pad-array-set (items idx val)
+  "Return a new array list with element at non-negative IDX set to VAL,
+padding any gaps between (LENGTH ITEMS) and IDX with JSON null nodes."
+  (let ((len (length items)))
+    (if (< idx len)
+        (%jsonb-replace-nth items idx val)
+        (let ((acc (nreverse (copy-list items))))
+          (dotimes (k (- idx len))
+            (push (make-jnode :kind :null) acc))
+          (push val acc)
+          (nreverse acc)))))
+
+(defun %pg-jsonb-sub-set-walk (node path pos new-val)
+  "Walk PATH on NODE for PostgreSQL 17.12 JSONB subscript assignment.
+Fills array gaps with JSON null, resolves negative in-bounds indices from the
+end, raises 22023 on negative out-of-range indices, creates missing
+intermediate objects/arrays, and raises 22023 when traversing a scalar."
+  (when (null path)
+    (return-from %pg-jsonb-sub-set-walk node))
+  (let ((elem (first path))
+        (rest (rest path)))
+    (when (sql-null-p elem)
+      (error 'sql-runtime-error :code "22004"
+             :message (format nil "path element at position ~D is null" pos)))
+    (case (jnode-kind node)
+      (:object
+       (let* ((items (jnode-items node))
+              (hit (assoc elem items :test #'string=)))
+         (cond
+           ((null rest)
+            (if hit
+                (make-jnode :kind :object
+                            :items (%jsonb-replace-first-key items elem new-val))
+                (make-jnode :kind :object
+                            :items (%pg-jsonb-dedup-sort-object
+                                    (cons (cons elem new-val) items)))))
+           (hit
+            (let ((new-child (%pg-jsonb-sub-set-walk (cdr hit) rest (1+ pos) new-val)))
+              (if (eq new-child (cdr hit))
+                  node
+                  (make-jnode :kind :object
+                              :items (%jsonb-replace-first-key items elem new-child)))))
+           (t
+            (let* ((init (%pg-jsonb-sub-make-intermediate (first rest)))
+                   (new-child (%pg-jsonb-sub-set-walk init rest (1+ pos) new-val)))
+              (make-jnode :kind :object
+                          :items (%pg-jsonb-dedup-sort-object
+                                  (cons (cons elem new-child) items))))))))
+      (:array
+       (let* ((idx (%pg-jsonb-parse-path-int elem pos))
+              (items (jnode-items node))
+              (len (length items))
+              (eff (if (< idx 0) (+ len idx) idx)))
+         (when (< eff 0)
+           (error 'sql-runtime-error :code "22023"
+                  :message (format nil "path element at position ~D is out of range: ~D"
+                                   pos idx)))
+         (cond
+           ((null rest)
+            (make-jnode :kind :array
+                        :items (%pg-jsonb-pad-array-set items eff new-val)))
+           ((< eff len)
+            (let* ((old-child (nth eff items))
+                   (new-child (%pg-jsonb-sub-set-walk old-child rest (1+ pos) new-val)))
+              (if (eq new-child old-child)
+                  node
+                  (make-jnode :kind :array
+                              :items (%jsonb-replace-nth items eff new-child)))))
+           (t
+            (let* ((init (%pg-jsonb-sub-make-intermediate (first rest)))
+                   (new-child (%pg-jsonb-sub-set-walk init rest (1+ pos) new-val)))
+              (make-jnode :kind :array
+                          :items (%pg-jsonb-pad-array-set items eff new-child)))))))
+      (t
+       (error 'sql-runtime-error :code "22023"
+              :message "cannot set path in scalar")))))
+
+(defun %fn-pg-jsonb-sub-set (args)
+  "Implement PG 17.12 JSONB subscript assignment:
+__asql_pg_jsonb_sub_set(doc, path-array, new-val)."
+  (unless (= (length args) 3)
+    (error 'sql-runtime-error :code "42883"
+           :message "function __asql_pg_jsonb_sub_set does not exist for given argument count"))
+  (when (sql-null-p (second args))
+    (return-from %fn-pg-jsonb-sub-set +sql-null+))
+  (let* ((path (%pg-jsonb-1d-path (second args) "__asql_pg_jsonb_sub_set"))
+         (new-val (if (sql-null-p (third args))
+                      (make-jnode :kind :null)
+                      (%pg-jsonb-parse (third args) "__asql_pg_jsonb_sub_set"))))
+    (cond
+      ((null path)
+       (if (sql-null-p (first args))
+           +sql-null+
+           (%pg-jsonb-render (%pg-jsonb-parse (first args) "__asql_pg_jsonb_sub_set"))))
+      ((sql-null-p (first args))
+       (when (sql-null-p (first path))
+         (error 'sql-runtime-error :code "22004"
+                :message "path element at position 1 is null"))
+       (%pg-jsonb-render
+        (%pg-jsonb-sub-set-walk (%pg-jsonb-sub-make-intermediate (first path))
+                                path 1 new-val)))
+      (t
+       (let ((target (%pg-jsonb-parse (first args) "__asql_pg_jsonb_sub_set")))
+         (unless (member (jnode-kind target) '(:object :array))
+           (error 'sql-runtime-error :code "22023"
+                  :message "cannot set path in scalar"))
+         (%pg-jsonb-render (%pg-jsonb-sub-set-walk target path 1 new-val)))))))
+
 (defun %fn-jsonb-typeof-pg (args)
   (unless (= (length args) 1)
     (error 'sql-runtime-error :code "42883"
@@ -2069,6 +2184,47 @@ runtime, so untyped strings must be encoded as JSON strings (to_jsonb('{\"a\":1}
       (let ((root (%pg-jsonb-parse doc "jsonb_populate_record")))
         (%pg-json-populate-record-row-from-node base-row root nil col-specs t resolve-type))))
 
+(defun %pg-jsonb-soft-error-p (code)
+  "Return T if SQLSTATE CODE is a PG soft-error class for jsonb_populate_record_valid
+(data exceptions 22xxx or integrity constraint violations 23xxx)."
+  (and (stringp code)
+       (>= (length code) 2)
+       (let ((cls (subseq code 0 2)))
+         (or (string= cls "22") (string= cls "23")))))
+
+(defun %pg-jsonb-populate-record-valid (base-row doc col-specs &key resolve-type)
+  "Validate DOC against BASE-ROW and COL-SPECS per PostgreSQL 17.12
+jsonb_populate_record_valid(anyelement, jsonb) -> boolean.
+Returns SQL NULL when DOC is SQL NULL, \"t\" if jsonb_populate_record would
+succeed, and \"f\" on non-object JSONB or soft data/constraint errors."
+  (when (sql-null-p doc)
+    (return-from %pg-jsonb-populate-record-valid +sql-null+))
+  (let ((root (%pg-jsonb-parse doc "jsonb_populate_record_valid")))
+    (unless (eq (jnode-kind root) :object)
+      (return-from %pg-jsonb-populate-record-valid "f"))
+    (handler-case
+        (progn
+          (%pg-json-populate-record-row-from-node
+           base-row root nil col-specs t resolve-type)
+          "t")
+      (sql-runtime-error (c)
+        (if (%pg-jsonb-soft-error-p (asql-error-code c))
+            "f"
+            (error c))))))
+
+(defun %fn-jsonb-populate-record-valid-pg (args)
+  "Scalar fallback for PostgreSQL 17.12 jsonb_populate_record_valid(anyelement, jsonb).
+Validates arity, NULL-doc handling, JSONB syntax, and object shape when the caller
+does not supply resolved composite COL-SPECS. Full field/domain/array validation
+is performed by %PG-JSONB-POPULATE-RECORD-VALID when called with COL-SPECS."
+  (unless (= (length args) 2)
+    (error 'sql-runtime-error :code "42883"
+           :message "function jsonb_populate_record_valid does not exist for given argument count"))
+  (when (sql-null-p (second args))
+    (return-from %fn-jsonb-populate-record-valid-pg +sql-null+))
+  (let ((root (%pg-jsonb-parse (second args) "jsonb_populate_record_valid")))
+    (if (eq (jnode-kind root) :object) "t" "f")))
+
 (defun %pg-jsonb-populate-recordset-rows (base-row doc col-specs &key resolve-type)
   "Populate a list of record row vectors for PG jsonb_populate_recordset(base, doc)."
   (if (sql-null-p doc)
@@ -2111,6 +2267,22 @@ runtime, so untyped strings must be encoded as JSON strings (to_jsonb('{\"a\":1}
       (let ((root (%pg-jsonb-parse doc "jsonb_object_keys")))
         (%pg-json-object-keys-rows-from-node root "jsonb_object_keys"))))
 
+(defun %fn-pg-column-size-pg (args)
+  "Approximate PostgreSQL pg_column_size(any) -> integer byte size.
+Preserves structural equality for canonical JSONB values (e.g., jsonb || and
+jsonb - comparisons in PG regress jsonb.sql)."
+  (unless (= (length args) 1)
+    (error 'sql-runtime-error :code "42883"
+           :message "function pg_column_size does not exist for given argument count"))
+  (let ((v (first args)))
+    (cond
+      ((sql-null-p v) +sql-null+)
+      ((integerp v) (if (<= -2147483648 v 2147483647) 4 8))
+      ((floatp v) 8)
+      ((typep v '(vector (unsigned-byte 8))) (length v))
+      ((stringp v) (+ 4 (length (string-to-utf8 v))))
+      (t (+ 4 (length (string-to-utf8 (sql-to-text v))))))))
+
 ;;; --- Public dispatcher for Wave 3 wiring -----------------------------------
 
 (defun jsonb-scalar-func (name args)
@@ -2139,6 +2311,7 @@ Returns (values result handled-p)."
       ((string= nm "jsonb_build_object")      (values (%fn-jsonb-build-object-pg args) t))
       ((string= nm "jsonb_build_array")       (values (%fn-jsonb-build-array-pg args) t))
       ((string= nm "jsonb_set_lax")           (values (%fn-jsonb-set-lax-pg args) t))
+      ((string= nm "__asql_pg_jsonb_sub_set") (values (%fn-pg-jsonb-sub-set args) t))
       ((string= nm "jsonb_exists")            (values (%fn-jsonb-exists-pg args) t))
       ((string= nm "jsonb_exists_any")        (values (%fn-jsonb-exists-any-pg args) t))
       ((string= nm "jsonb_exists_all")        (values (%fn-jsonb-exists-all-pg args) t))
@@ -2147,4 +2320,8 @@ Returns (values result handled-p)."
       ((string= nm "jsonb_delete")            (values (%fn-jsonb-delete-pg args) t))
       ((string= nm "jsonb_delete_path")       (values (%fn-jsonb-delete-path-pg args) t))
       ((string= nm "jsonb_concat")            (values (%fn-jsonb-concat-pg args) t))
+      ((string= nm "jsonb_populate_record_valid")
+       (values (%fn-jsonb-populate-record-valid-pg args) t))
+      ((string= nm "pg_column_size")
+       (values (%fn-pg-column-size-pg args) t))
       (t (values nil nil)))))

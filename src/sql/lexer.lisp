@@ -162,6 +162,7 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
 (defparameter *infix-jsonb-path-match-info*  (cons :jsonb-path-match 55))
 (defparameter *infix-jsonb-path-exists-info* (cons :jsonb-path-exists 55))
 (defparameter *infix-array-overlap-info*     (cons :array-overlap 55))
+(defparameter *infix-pow-info*               (cons :pow 85))
 
 (defparameter *punct-infix-table*
   (let ((tbl (make-array 128 :initial-element nil)))
@@ -212,6 +213,8 @@ WORD must be lowercase; :ident tokens emitted by the lexer are already lowercase
 (defparameter *p-at-at*           "@@")
 (defparameter *p-at-qmark*        "@?")
 (defparameter *p-amp-amp*         "&&")
+(defparameter *p-caret*           "^")
+(defparameter *p-at*              "@")
 
 ;; Canonical keyword entry shared between lexer and parser for O(1) eq dispatch
 ;; and zero-alloc keyword scanning.
@@ -407,6 +410,11 @@ C0 is (CHAR-CODE (CHAR SQL START)). Returns KW-ENTRY or NIL."
                               ((>= code 128) (char-downcase ch))
                               (t ch))))))))))
 
+(defvar *pg-standard-conforming-strings* t
+  "When NIL in the PostgreSQL dialect, ordinary single-quoted string literals
+interpret backslash escapes like E'...' (standard_conforming_strings = off).
+Defaults to T, matching PostgreSQL 17.12.")
+
 (defun %scan-sql-string (sql start n)
   "Scan a single-quoted SQL string starting at the opening quote at START.
 Returns (values STRING NEXT-INDEX)."
@@ -567,16 +575,61 @@ Returns (values STRING NEXT-INDEX)."
            (vector-push-extend ch buf)
            (incf i)))))))
 
-(defun %scan-dollar-string (sql start n)
-  "Scan a PostgreSQL $$...$$ dollar-quoted string starting at the first '$' at START.
-Returns (values STRING NEXT-INDEX)."
-  (let ((cstart (+ start 2))
-        (i (+ start 2)))
-    (loop while (< (1+ i) n) do
-      (when (and (char= (char sql i) #\$)
-                 (char= (char sql (1+ i)) #\$))
-        (return-from %scan-dollar-string (values (subseq sql cstart i) (+ i 2))))
-      (incf i))
+(defun %dollar-tag-start-p (ch)
+  "True when CH can start a PostgreSQL dollar-quote tag ([A-Za-z_\\x80-\\xff])."
+  (let ((code (char-code ch)))
+    (or (and (>= code 65) (<= code 90))
+        (and (>= code 97) (<= code 122))
+        (= code 95)
+        (>= code 128))))
+
+(defun %dollar-tag-cont-p (ch)
+  "True when CH can continue a PostgreSQL dollar-quote tag ([A-Za-z0-9_\\x80-\\xff])."
+  (let ((code (char-code ch)))
+    (or (and (>= code 65) (<= code 90))
+        (and (>= code 97) (<= code 122))
+        (and (>= code 48) (<= code 57))
+        (= code 95)
+        (>= code 128))))
+
+(defun %match-dollar-tag-end (sql start n)
+  "If SQL[START..] begins a PostgreSQL dollar-quote delimiter ($$ or $tag$),
+return the index of the closing '$' of the opening delimiter; otherwise NIL."
+  (let ((i (1+ start)))
+    (when (< i n)
+      (let ((c1 (char sql i)))
+        (cond
+          ((char= c1 #\$) i)
+          ((%dollar-tag-start-p c1)
+           (incf i)
+           (loop while (and (< i n) (%dollar-tag-cont-p (char sql i)))
+                 do (incf i))
+           (when (and (< i n) (char= (char sql i) #\$))
+             i))
+          (t nil))))))
+
+(defun %scan-dollar-string (sql start delim-end n)
+  "Scan a PostgreSQL $$...$$ or $tag$...$tag$ dollar-quoted string starting at
+START whose opening delimiter ends at DELIM-END. Returns (values STRING NEXT-INDEX)."
+  (let* ((tag-start (1+ start))
+         (tag-len (- delim-end tag-start))
+         (cstart (1+ delim-end))
+         (i cstart)
+         (close-extra (1+ tag-len)))
+    (if (= tag-len 0)
+        (loop while (< (1+ i) n) do
+          (when (and (char= (char sql i) #\$)
+                     (char= (char sql (1+ i)) #\$))
+            (return-from %scan-dollar-string (values (subseq sql cstart i) (+ i 2))))
+          (incf i))
+        (loop while (< (+ i close-extra) n) do
+          (when (and (char= (char sql i) #\$)
+                     (char= (char sql (+ i close-extra)) #\$)
+                     (string= sql sql :start1 (1+ i) :end1 (+ i close-extra)
+                                      :start2 tag-start :end2 delim-end))
+            (return-from %scan-dollar-string
+              (values (subseq sql cstart i) (+ i close-extra 1))))
+          (incf i)))
     (error 'sql-syntax-error
            :message (format nil "unterminated dollar-quoted string literal (at offset ~D)" start))))
 
@@ -812,28 +865,33 @@ Returns TS with LEN/POS/SQL initialized."
                         (emit :int acc i nil))
                        (t
                         (emit :int (parse-integer (subseq sql start i)) i nil)))))))
-            ;; Single-quoted string (fast inline scan for unescaped strings)
+            ;; Single-quoted string (fast inline scan for unescaped strings;
+            ;; PG standard_conforming_strings = off interprets backslash escapes)
             ((= code 39)
-             (let ((cstart (1+ i))
-                   (j (1+ i)))
-               (loop
-                 (when (>= j n)
-                   (error 'sql-syntax-error
-                          :message (format nil "unterminated string literal (at offset ~D)" j)))
-                 (when (char= (char sql j) #\')
-                   (if (and (< (1+ j) n) (char= (char sql (1+ j)) #\'))
-                       (multiple-value-bind (s next) (%scan-sql-string sql i n)
-                         (setq i next)
-                         (emit :str s i nil)
-                         (return))
-                       (let* ((slen (- j cstart))
-                              (out (make-string slen)))
-                         (dotimes (k slen)
-                           (setf (char out k) (char sql (+ cstart k))))
-                         (setq i (1+ j))
-                         (emit :str out i nil)
-                         (return))))
-                 (incf j))))
+             (if (and (postgres-dialect-p) (not *pg-standard-conforming-strings*))
+                 (multiple-value-bind (s next) (%scan-pg-escape-string sql i n)
+                   (setq i next)
+                   (emit :str s i nil))
+                 (let ((cstart (1+ i))
+                       (j (1+ i)))
+                   (loop
+                     (when (>= j n)
+                       (error 'sql-syntax-error
+                              :message (format nil "unterminated string literal (at offset ~D)" j)))
+                     (when (char= (char sql j) #\')
+                       (if (and (< (1+ j) n) (char= (char sql (1+ j)) #\'))
+                           (multiple-value-bind (s next) (%scan-sql-string sql i n)
+                             (setq i next)
+                             (emit :str s i nil)
+                             (return))
+                           (let* ((slen (- j cstart))
+                                  (out (make-string slen)))
+                             (dotimes (k slen)
+                               (setf (char out k) (char sql (+ cstart k))))
+                             (setq i (1+ j))
+                             (emit :str out i nil)
+                             (return))))
+                     (incf j)))))
             ;; Quoted identifiers
             ((= code 34)
              (multiple-value-bind (s next) (%scan-delimited-ident sql i n #\" t)
@@ -852,14 +910,16 @@ Returns TS with LEN/POS/SQL initialized."
             ((and (= code 93) (postgres-dialect-p))
              (incf i)
              (emit :punct "]" i nil))
-            ;; PG dollar-quoted string $$...$$
+            ;; PG dollar-quoted string $$...$$ or $tag$...$tag$
             ((and (= cls 5)
                   (postgres-dialect-p)
-                  (< (1+ i) n)
-                  (char= (char sql (1+ i)) #\$))
-             (multiple-value-bind (s next) (%scan-dollar-string sql i n)
-               (setq i next)
-               (emit :str s i nil)))
+                  (let ((delim-end (%match-dollar-tag-end sql i n)))
+                    (when delim-end
+                      (multiple-value-bind (s next)
+                          (%scan-dollar-string sql i delim-end n)
+                        (setq i next)
+                        (emit :str s i nil))
+                      t))))
             ;; Parameters (? in SQLite; ?, ?|, ?& JSONB operators in PG)
             ((= code 63)
              (if (postgres-dialect-p)
@@ -967,6 +1027,12 @@ Returns TS with LEN/POS/SQL initialized."
                  ((and (= code 58) (postgres-dialect-p))
                   (incf i)
                   (emit :punct *p-colon* i nil))
+                 ((and (= code 94) (postgres-dialect-p))
+                  (incf i)
+                  (emit :punct *p-caret* i *infix-pow-info*))
+                 ((and (= code 64) (postgres-dialect-p))
+                  (incf i)
+                  (emit :punct *p-at* i nil))
                  ((and (= code 126) (postgres-dialect-p))
                   (incf i)
                   (emit :punct *p-tilde* i *infix-pg-regex-info*))

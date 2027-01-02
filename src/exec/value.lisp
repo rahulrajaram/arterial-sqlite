@@ -330,7 +330,10 @@ Returns (VALUES neg-p digits exp10) matching C snprintf(\"%.*g\", ndig, x)."
   (cond ((sql-null-p v) null-text)
         ((stringp v) v)
         ((integerp v) (format nil "~D" v))
-        ((floatp v) (format-sql-float v))
+        ((floatp v)
+         (if (postgres-dialect-p)
+             (pg-format-float v nil 1)
+             (format-sql-float v)))
         ((sql-blob-p v) (concatenate 'string "0x" (bytes-to-hex v)))
         (t (format nil "~A" v))))
 
@@ -510,14 +513,46 @@ Non-numeric text yields 0."
 (defparameter *supported-collations* '("BINARY" "NOCASE" "RTRIM")
   "Collation names this engine understands (SQLite's full built-in set).")
 
+(defun %strip-ident-quotes (s)
+  "Remove one pair of surrounding double quotes from S when present."
+  (let ((n (length s)))
+    (if (and (>= n 2)
+             (char= (char s 0) #\")
+             (char= (char s (1- n)) #\"))
+        (subseq s 1 (1- n))
+        s)))
+
+(defun %pg-normalize-collation-name (raw)
+  "Normalize a PostgreSQL collation name (optional pg_catalog. prefix and
+double quotes).  Maps C, POSIX, and DEFAULT to \"BINARY\"; returns NIL if
+unknown."
+  (let* ((dot (position #\. raw))
+         (unqual (if dot
+                     (let ((schema (%strip-ident-quotes (subseq raw 0 dot))))
+                       (if (string-equal schema "pg_catalog")
+                           (subseq raw (1+ dot))
+                           raw))
+                     raw))
+         (name (string-upcase (%strip-ident-quotes unqual))))
+    (cond ((member name '("C" "POSIX" "DEFAULT") :test #'string=) "BINARY")
+          ((member name *supported-collations* :test #'string=) name)
+          (t nil))))
+
 (defun sql-collation-name (name)
-  "Canonical upper-case collation name; NIL becomes BINARY.  An unknown name is
-refused loudly instead of silently behaving like BINARY."
-  (let ((s (cond ((null name) "BINARY")
-                 ((stringp name) (string-upcase name))
-                 (t (string-upcase (format nil "~A" name))))))
-    (if (member s *supported-collations* :test #'string=)
-        s
+  "Canonical upper-case collation name; NIL becomes BINARY.  In PostgreSQL
+dialect mode, C, POSIX, DEFAULT (and pg_catalog-qualified forms) map to
+BINARY.  An unknown name is refused loudly instead of silently behaving
+like BINARY."
+  (let* ((raw (cond ((null name) "BINARY")
+                    ((stringp name) name)
+                    (t (format nil "~A" name))))
+         (resolved (if (postgres-dialect-p)
+                       (%pg-normalize-collation-name raw)
+                       (let ((s (string-upcase raw)))
+                         (and (member s *supported-collations* :test #'string=)
+                              s)))))
+    (if resolved
+        resolved
         (error 'sql-runtime-error :code "42704"
                :message (format nil "no such collation sequence: ~A" name)))))
 
@@ -1041,27 +1076,68 @@ ESC is NIL or a character."
         (subseq s start end))))
 
 (defun pg-parse-integer (s &optional (type-name "bigint"))
-  "Strict PostgreSQL integer parser. Raises sql-runtime-error 22P02 on invalid syntax
-and 22003 with TYPE-NAME when outside signed 64-bit range."
+  "Strict PostgreSQL integer parser (PG 16+ non-decimal prefixes and underscores).
+Raises sql-runtime-error 22P02 on invalid syntax and 22003 with TYPE-NAME when
+outside signed 64-bit range."
   (let* ((trimmed (pg-trim-ws s))
          (n (length trimmed))
          (i 0)
-         (digits 0))
+         (neg nil)
+         (base 10)
+         (non-decimal nil)
+         (digits 0)
+         (prev-underscore nil)
+         (acc nil))
     (when (= n 0)
       (error 'sql-runtime-error :code "22P02"
              :message (format nil "invalid input syntax for type integer: \"~A\"" s)))
-    (when (or (char= (char trimmed i) #\-) (char= (char trimmed i) #\+))
+    (let ((c (char trimmed i)))
+      (cond ((char= c #\-) (setq neg t) (incf i))
+            ((char= c #\+) (incf i))))
+    (when (and (< (1+ i) n) (char= (char trimmed i) #\0))
+      (let ((p (char trimmed (1+ i))))
+        (cond ((or (char= p #\x) (char= p #\X))
+               (setq base 16 non-decimal t i (+ i 2)))
+              ((or (char= p #\o) (char= p #\O))
+               (setq base 8 non-decimal t i (+ i 2)))
+              ((or (char= p #\b) (char= p #\B))
+               (setq base 2 non-decimal t i (+ i 2))))))
+    (when (and non-decimal (< i n) (char= (char trimmed i) #\_))
+      ;; PG allows a single underscore immediately after 0x/0o/0b prefix.
       (incf i))
-    (do () ((or (>= i n) (not (digit-char-p (char trimmed i)))))
-      (incf i)
-      (incf digits))
-    (when (or (= digits 0) (/= i n))
+    (do () ((>= i n))
+      (let ((ch (char trimmed i)))
+        (cond
+          ((char= ch #\_)
+           (when (or (= digits 0) prev-underscore)
+             (error 'sql-runtime-error :code "22P02"
+                    :message (format nil "invalid input syntax for type integer: \"~A\"" s)))
+           (setq prev-underscore t)
+           (incf i))
+          ((digit-char-p ch base)
+           (push ch acc)
+           (incf digits)
+           (setq prev-underscore nil)
+           (incf i))
+          (t
+           (error 'sql-runtime-error :code "22P02"
+                  :message (format nil "invalid input syntax for type integer: \"~A\"" s))))))
+    (when (or (= digits 0) prev-underscore)
       (error 'sql-runtime-error :code "22P02"
              :message (format nil "invalid input syntax for type integer: \"~A\"" s)))
-    (let ((val (handler-case (parse-integer trimmed)
-                 (error ()
-                   (error 'sql-runtime-error :code "22P02"
-                          :message (format nil "invalid input syntax for type integer: \"~A\"" s))))))
+    (let* ((chars (nreverse acc))
+           (clean (make-string digits))
+           (val (progn
+                  (do ((l chars (cdr l))
+                       (k 0 (1+ k)))
+                      ((null l))
+                    (setf (char clean k) (car l)))
+                  (handler-case
+                      (let ((mag (parse-integer clean :radix base)))
+                        (if neg (- mag) mag))
+                    (error ()
+                      (error 'sql-runtime-error :code "22P02"
+                             :message (format nil "invalid input syntax for type integer: \"~A\"" s)))))))
       (when (or (< val -9223372036854775808) (> val 9223372036854775807))
         (error 'sql-runtime-error :code "22003"
                :message (format nil "value \"~A\" is out of range for type ~A" s type-name)))
@@ -1255,10 +1331,144 @@ Raises sql-runtime-error 22P02 on invalid syntax and 22003 on overflow/underflow
             (replace res out)
             res)))))
 
+(defun pg-truncate-name (s)
+  "Truncate string S to at most 63 UTF-8 bytes (NAMEDATALEN - 1) without
+splitting a multi-byte UTF-8 sequence, matching PostgreSQL name semantics."
+  (let ((bytes 0)
+        (len (length s)))
+    (dotimes (i len s)
+      (let* ((code (char-code (char s i)))
+             (w (cond ((< code #x80) 1)
+                      ((< code #x800) 2)
+                      ((< code #x10000) 3)
+                      (t 4))))
+        (when (> (+ bytes w) 63)
+          (return-from pg-truncate-name (subseq s 0 i)))
+        (incf bytes w)))))
+
+(defun pg-parse-char-cast-type (ty)
+  "Parse PG CHAR/CHARACTER/BPCHAR/VARCHAR/CHARACTER VARYING [(n)] cast type.
+Returns (VALUES kind has-mod max-len) where KIND is :bpchar or :varchar,
+HAS-MOD is T when a parenthesized integer length was supplied, and MAX-LEN is
+that integer (possibly <= 0) or NIL; returns NIL otherwise."
+  (when (stringp ty)
+    (let* ((u (string-upcase (pg-trim-ws ty)))
+           (paren (position #\( u))
+           (base (if paren (pg-trim-ws (subseq u 0 paren)) u))
+           (kind (cond
+                   ((member base '("CHAR" "CHARACTER" "BPCHAR") :test #'string=) :bpchar)
+                   ((member base '("VARCHAR" "CHARACTER VARYING") :test #'string=) :varchar)
+                   (t nil))))
+      (when kind
+        (if (null paren)
+            (values kind nil nil)
+            (let ((close (position #\) u :start (1+ paren))))
+              (when (and close (= close (1- (length u))))
+                (let* ((inner (pg-trim-ws (subseq u (1+ paren) close)))
+                       (n (length inner)))
+                  (when (> n 0)
+                    (let ((start (if (or (char= (char inner 0) #\-)
+                                         (char= (char inner 0) #\+))
+                                     1
+                                     0))
+                          (ok t))
+                      (when (< start n)
+                        (do ((i start (1+ i)))
+                            ((>= i n))
+                          (unless (digit-char-p (char inner i))
+                            (setq ok nil)
+                            (return)))
+                        (when ok
+                          (values kind t (parse-integer inner))))))))))))))
+
+(defun pg-format-char-cast (s kind has-mod max-len)
+  "Apply explicit PostgreSQL CHAR(N)/BPCHAR(N)/VARCHAR(N) cast semantics to string S.
+Unbounded types (HAS-MOD NIL) return S unchanged. MAX-LEN <= 0 raises SQLSTATE 22023.
+Longer strings are silently truncated to MAX-LEN characters (explicit CAST semantics,
+not implicit/column 22001). Shorter :bpchar values are right-padded with ASCII spaces."
+  (cond
+    ((not has-mod) s)
+    ((<= max-len 0)
+     (error 'sql-runtime-error :code "22023"
+            :message (format nil "length for type ~A must be at least 1"
+                             (if (eq kind :bpchar) "char" "varchar"))))
+    ((> (length s) max-len) (subseq s 0 max-len))
+    ((and (eq kind :bpchar) (< (length s) max-len))
+     (concatenate 'string s (make-string (- max-len (length s)) :initial-element #\Space)))
+    (t s)))
+
+(defun pg-coerce-oid-int (val &optional raw-label)
+  "Validate integer VAL for PostgreSQL OID cast (signed 32-bit negative wraps
+mod 2^32, accepting [-2147483648, 4294967295]). Raises SQLSTATE 22003 otherwise."
+  (if (and (>= val -2147483648) (<= val 4294967295))
+      (logand val #xFFFFFFFF)
+      (error 'sql-runtime-error :code "22003"
+             :message (if raw-label
+                          (format nil "value \"~A\" is out of range for type oid" raw-label)
+                          "OID out of range"))))
+
+(defun pg-parse-oid (s)
+  "Strict PostgreSQL OID input parser matching uint32in_subr (C strtoul base 0):
+accepts optional [+-], hex (0x/0X), binary (0b/0B), octal (leading 0), or decimal;
+rejects underscores, 0o prefix, floats, empty/whitespace, and trailing junk with 22P02.
+Accepts [-2147483648, 4294967295] (negatives wrap mod 2^32) and raises 22003 outside."
+  (let* ((trimmed (pg-trim-ws s))
+         (n (length trimmed))
+         (i 0)
+         (neg nil)
+         (base 10)
+         (digits 0)
+         (start-digits 0))
+    (when (= n 0)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "invalid input syntax for type oid: \"~A\"" s)))
+    (let ((c (char trimmed i)))
+      (cond ((char= c #\-) (setq neg t) (incf i))
+            ((char= c #\+) (incf i))))
+    (when (>= i n)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "invalid input syntax for type oid: \"~A\"" s)))
+    (when (char= (char trimmed i) #\0)
+      (cond ((and (< (1+ i) n)
+                  (let ((p (char trimmed (1+ i))))
+                    (or (char= p #\x) (char= p #\X))))
+             (setq base 16 i (+ i 2)))
+            ((and (< (1+ i) n)
+                  (let ((p (char trimmed (1+ i))))
+                    (or (char= p #\b) (char= p #\B))))
+             (setq base 2 i (+ i 2)))
+            ((< (1+ i) n)
+             ;; Leading '0' followed by more characters selects octal (strtoul base 0).
+             (setq base 8 i (1+ i)))))
+    (setq start-digits i)
+    (do () ((>= i n))
+      (let ((ch (char trimmed i)))
+        (if (digit-char-p ch base)
+            (progn (incf digits) (incf i))
+            (error 'sql-runtime-error :code "22P02"
+                   :message (format nil "invalid input syntax for type oid: \"~A\"" s)))))
+    (when (= digits 0)
+      (error 'sql-runtime-error :code "22P02"
+             :message (format nil "invalid input syntax for type oid: \"~A\"" s)))
+    (let* ((mag (parse-integer trimmed :start start-digits :end n :radix base))
+           (val (if neg (- mag) mag)))
+      (pg-coerce-oid-int val s))))
+
 (defun sql-cast-pg (v type)
   "PostgreSQL strict CAST semantics (assumes V is non-NULL)."
   (let ((ty (string-upcase (pg-trim-ws type))))
-    (cond ((member ty '("INTEGER" "INT" "INT2" "INT4" "INT8"
+    (cond ((string= ty "OID")
+           (cond ((integerp v) (pg-coerce-oid-int v))
+                 ((stringp v) (pg-parse-oid v))
+                 ((sql-blob-p v)
+                  (error 'sql-runtime-error :code "42846"
+                         :message "cannot cast type bytea to oid"))
+                 ((or (floatp v) (pg-special-float-kind v))
+                  (error 'sql-runtime-error :code "42846"
+                         :message "cannot cast type double precision to oid"))
+                 (t (error 'sql-runtime-error :code "22P02"
+                           :message (format nil "invalid input syntax for type oid: \"~A\"" v)))))
+          ((member ty '("INTEGER" "INT" "INT2" "INT4" "INT8"
                         "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
                    :test #'string=)
            (cond ((integerp v) (pg-int-cast-result v ty))
@@ -1304,35 +1514,46 @@ Raises sql-runtime-error 22P02 on invalid syntax and 22003 on overflow/underflow
           ((member ty '("TIMESTAMPTZ" "TIMESTAMP" "DATE" "TIME")
                    :test #'string=)
            (let* ((s (pg-trim-ws (sql-to-text v)))
-                  (n (length s))
-                  (has-sep nil)
-                  (ok (> n 0)))
-             (dotimes (i n)
-               (let ((c (char s i)))
-                 (cond ((digit-char-p c) nil)
-                       ((or (char= c #\-) (char= c #\:)) (setq has-sep t))
-                       ((or (char= c #\Space) (char= c #\T) (char= c #\t)
-                            (char= c #\Z) (char= c #\z) (char= c #\.)
-                            (char= c #\+))
-                        nil)
-                       (t (setq ok nil)))))
-             (when (and ok has-sep)
-               (setq ok (and (digit-char-p (char s 0))
-                             (let ((last (char s (1- n))))
-                               (or (digit-char-p last) (char= last #\Z) (char= last #\z))))))
-             (unless (and ok has-sep)
-               (error 'sql-runtime-error :code "22007"
-                      :message (format nil "invalid input syntax for type ~A: \"~A\"" ty s)))
-             s))
-          ((member ty '("TEXT" "VARCHAR" "CHARACTER VARYING" "CHAR" "CHARACTER")
-                   :test #'string=)
+                  (low (string-downcase s)))
+             (cond ((and (not (string= ty "TIME"))
+                         (member low '("infinity" "+infinity" "-infinity")
+                                 :test #'string=))
+                    (if (char= (char low 0) #\-) "-infinity" "infinity"))
+                   (t
+                    (let* ((n (length s))
+                           (has-sep nil)
+                           (ok (> n 0)))
+                      (dotimes (i n)
+                        (let ((c (char s i)))
+                          (cond ((digit-char-p c) nil)
+                                ((or (char= c #\-) (char= c #\:)) (setq has-sep t))
+                                ((or (char= c #\Space) (char= c #\T) (char= c #\t)
+                                     (char= c #\Z) (char= c #\z) (char= c #\.)
+                                     (char= c #\+))
+                                 nil)
+                                (t (setq ok nil)))))
+                      (when (and ok has-sep)
+                        (setq ok (and (digit-char-p (char s 0))
+                                      (let ((last (char s (1- n))))
+                                        (or (digit-char-p last) (char= last #\Z) (char= last #\z))))))
+                      (unless (and ok has-sep)
+                        (error 'sql-runtime-error :code "22007"
+                               :message (format nil "invalid input syntax for type ~A: \"~A\"" ty s)))
+                      s)))))
+          ((string= ty "NAME")
+           (pg-truncate-name (sql-to-text v)))
+          ((string= ty "TEXT")
            (sql-to-text v))
           ((member ty '("BLOB" "BYTEA") :test #'string=)
            (cond ((sql-blob-p v) v)
                  ((stringp v) (pg-parse-bytea v))
                  (t (pg-parse-bytea (sql-to-text v)))))
-          (t (error 'sql-unsupported-error
-                    :message (format nil "CAST to ~A is not supported" type))))))
+          (t
+           (multiple-value-bind (kind has-mod max-len) (pg-parse-char-cast-type ty)
+             (if kind
+                 (pg-format-char-cast (sql-to-text v) kind has-mod max-len)
+                 (error 'sql-unsupported-error
+                        :message (format nil "CAST to ~A is not supported" type))))))))
 
 (defun sql-cast (v type)
   (if (sql-null-p v)

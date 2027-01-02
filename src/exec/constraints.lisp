@@ -370,10 +370,20 @@ composite), or NIL when any key column is SQL NULL (MATCH SIMPLE)."
 (defun %fk-child-deferred-p (db spec)
   "True when a child-side FOREIGN KEY check (INSERT/UPDATE of child) must be
 deferred to COMMIT.  ON DELETE/UPDATE RESTRICT governs parent DELETE/UPDATE, not
-child INSERT/UPDATE."
-  (and (or (asql-db-defer-fk-all db)
-           (and (fifth spec) (sixth spec)))
-       t))
+child INSERT/UPDATE.  In PostgreSQL dialect mode, consults active tx-scoped
+SET CONSTRAINTS mode via %DEFERRED-CONSTRAINT-MODE when bound (ALL mode only;
+named FK lookup requires constraint name/table on SPEC).  Non-deferrable FKs
+stay immediate even under :DEFERRED."
+  (let ((deferrable-p (and (fifth spec) t))
+        (init-deferred-p (and (sixth spec) t)))
+    (cond
+      ((asql-db-defer-fk-all db) t)
+      ((and (postgres-dialect-p) (fboundp '%deferred-constraint-mode))
+       (case (funcall '%deferred-constraint-mode db nil)
+         (:immediate nil)
+         (:deferred deferrable-p)
+         (otherwise (and deferrable-p init-deferred-p))))
+      (t (and deferrable-p init-deferred-p)))))
 
 (defun fk-deferred-p (db spec &optional (event :delete))
   "True when FOREIGN KEY SPEC must be checked at COMMIT, not per statement.
@@ -393,19 +403,41 @@ column index in COL-IDXS of TBL."
                 (if d (eval-expr d ec) +sql-null+)))
             col-idxs)))
 
+(defun %fk-float-sign-changed-p (orow nrow idx-list)
+  "True when any column in IDX-LIST is a non-NaN float whose sign bit changed
+between OROW and NROW (e.g. -0.0d0 -> +0.0d0, which share SQL-VALUE-KEY 0).
+Guards against NaN so (= ov nv) never signals FLOATING-POINT-INVALID-OPERATION."
+  (some (lambda (ci)
+          (let ((ov (aref orow ci))
+                (nv (aref nrow ci)))
+            (and (floatp ov) (floatp nv)
+                 (not (or #+sbcl (or (sb-ext:float-nan-p ov)
+                                     (sb-ext:float-nan-p nv))
+                          #-sbcl (and (fboundp 'rtree-nan-p)
+                                      (or (rtree-nan-p ov)
+                                          (rtree-nan-p nv)))))
+                 (handler-case
+                     (and (= ov nv)
+                          (not (eql (float-sign ov) (float-sign nv))))
+                   (arithmetic-error () nil)))))
+        idx-list))
+
 (defun fk-key-change-map (old-rows new-rows pidxs)
   "Compare OLD-ROWS and NEW-ROWS across parent key indices PIDXS.
 Returns (values REMOVED-HT UPDATED-HT) where:
 - REMOVED-HT maps each non-NULL key present in OLD-ROWS but absent in NEW-ROWS to T.
 - UPDATED-HT maps each old non-NULL key to the list of new column values when
   OLD-ROWS and NEW-ROWS have equal length and pair positionally with a changed
-  non-NULL key.
+  non-NULL key.  In PostgreSQL dialect mode, a float sign-bit change such as
+  -0.0d0 -> +0.0d0 (same SQL-VALUE-KEY) is also recorded so ON UPDATE CASCADE
+  propagates the new representation.
 Note: callers performing UPDATE must pass OLD-ROWS and NEW-ROWS in matching
 positional row order (as EXEC-UPDATE does); when row counts differ (e.g. DELETE
 or INSERT), UPDATED-HT is empty and only REMOVED-HT is populated."
   (let ((idx-list (cond ((listp pidxs) pidxs)
                         ((vectorp pidxs) (coerce pidxs 'list))
                         (t (list pidxs))))
+        (pg-p (postgres-dialect-p))
         (gone (make-hash-table :test 'equal))
         (live (make-hash-table :test 'equal))
         (removed (make-hash-table :test 'equal))
@@ -425,7 +457,10 @@ or INSERT), UPDATED-HT is empty and only REMOVED-HT is populated."
       (mapc (lambda (orow nrow)
               (let ((ok (%fk-row-key orow idx-list))
                     (nk (%fk-row-key nrow idx-list)))
-                (when (and ok nk (not (equal ok nk)))
+                (when (and ok nk
+                           (or (not (equal ok nk))
+                               (and pg-p
+                                    (%fk-float-sign-changed-p orow nrow idx-list))))
                   (setf (gethash ok updated)
                         (mapcar (lambda (pidx) (aref nrow pidx)) idx-list)))))
             old-rows new-rows))
@@ -683,9 +718,41 @@ the implicit commit of an autocommit statement."
     (and (> (length base) 0)
          (not (null (member base *pg-strict-types* :test #'string=))))))
 
+(defun %pg-int-type-label (base)
+  (cond ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=) "smallint")
+        ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=) "integer")
+        (t "bigint")))
+
+(defun %pg-float-nan-p (v)
+  #+sbcl (sb-ext:float-nan-p v)
+  #-sbcl (or (and (fboundp 'rtree-nan-p) (rtree-nan-p v))
+             (handler-case (not (= v v)) (arithmetic-error () t))))
+
+(defun %pg-check-int-range (base val)
+  "Verify integer VAL fits in PostgreSQL integer column type BASE.
+Signals SQLSTATE 22003 on overflow; returns VAL otherwise."
+  (cond
+    ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=)
+     (when (or (< val -32768) (> val 32767))
+       (error 'sql-runtime-error :code "22003"
+              :message "smallint out of range"))
+     val)
+    ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=)
+     (when (or (< val -2147483648) (> val 2147483647))
+       (error 'sql-runtime-error :code "22003"
+              :message "integer out of range"))
+     val)
+    ((member base '("INT8" "BIGINT" "BIGSERIAL") :test #'string=)
+     (when (or (< val -9223372036854775808) (> val 9223372036854775807))
+       (error 'sql-runtime-error :code "22003"
+              :message "bigint out of range"))
+     val)
+    (t (sql-clamp-int64 val))))
+
 (defun pg-check-column-value (tname c v)
   "Enforce PostgreSQL strict column typing for column C of table TNAME on value V.
-Bypasses SQLite manifest affinity coercion and raises SQLSTATE 22P02 on incompatible values."
+Bypasses SQLite manifest affinity coercion and raises SQLSTATE 22P02 on incompatible values
+and SQLSTATE 22003 on out-of-range integer values."
   (when (sql-null-p v)
     (return-from pg-check-column-value v))
   (let ((base (%pg-base-type-name (colinfo-type c))))
@@ -695,15 +762,27 @@ Bypasses SQLite manifest affinity coercion and raises SQLSTATE 22P02 on incompat
       ((member base '("INT" "INTEGER" "INT2" "INT4" "INT8"
                       "BIGINT" "SMALLINT" "SERIAL" "BIGSERIAL" "SMALLSERIAL")
                :test #'string=)
-       (cond ((integerp v) (sql-clamp-int64 v))
+       (cond ((integerp v) (%pg-check-int-range base v))
              ((floatp v)
-              (if (and (= v v) (<= (abs v) 9007199254740992d0)
-                       (= v (float (truncate v) 1.0d0)))
-                  (truncate v)
-                  (error 'sql-runtime-error :code "22P02"
-                         :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
-                                          base tname (colinfo-name c) v))))
-             ((stringp v) (pg-parse-integer v))
+              (cond
+                ((or (%pg-float-nan-p v)
+                     (< v -9223372036854775808d0)
+                     (>= v 9223372036854775808d0))
+                 (error 'sql-runtime-error :code "22003"
+                        :message (format nil "~A out of range" (%pg-int-type-label base))))
+                ((or (>= (abs v) 4503599627370496d0)
+                     (= v (float (truncate v) 1.0d0)))
+                 (%pg-check-int-range base (truncate v)))
+                (t
+                 ;; Check bounds on the rounded value (PG uses round-half-to-even)
+                 ;; so out-of-range fractional floats report 22003; keep 22P02
+                 ;; for in-range fractional floats per test_pg_ddl.py.
+                 (%pg-check-int-range base (round v))
+                 (error 'sql-runtime-error :code "22P02"
+                        :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
+                                         base tname (colinfo-name c) v)))))
+             ((stringp v)
+              (%pg-check-int-range base (pg-parse-integer v (%pg-int-type-label base))))
              (t (error 'sql-runtime-error :code "22P02"
                        :message (format nil "invalid input syntax for type ~A in column ~A.~A: \"~A\""
                                         base tname (colinfo-name c) v)))))

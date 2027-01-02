@@ -16,6 +16,8 @@
   "T while executing a SELECT that references implicit rowid/_rowid_/oid.")
 (defvar *implicit-rowid-orig-cols* nil
   "EQ hash table mapping augmented column-name vector -> original vector.")
+(defvar *implicit-tableoid-active* nil
+  "T while executing a PG SELECT that references tableoid on an INHERITS scan.")
 
 (defun pg-cast-outname (type-name &optional arg)
   "Map a PostgreSQL CAST target type name (and optional inner expression ARG)
@@ -77,6 +79,255 @@ to PostgreSQL's default output column name."
         ((<= i 0) out)
       (push (format nil "column~D" i) out))))
 
+(defun %pg-values-column-cast-types (rexprs ncols)
+  "Infer per-column PostgreSQL target cast type strings from explicit CAST
+expressions in VALUES rows REXPRS.  Returns a vector of length NCOLS where
+each element is a type string when all explicit casts in that column agree
+canonically (and are not \"unknown\"), or NIL otherwise.  When typmods differ
+within the same base type (e.g. varchar(3) vs varchar(5)), falls back to the
+typmod-free canonical base type so uncast literals are not wrongly truncated."
+  (when (and (postgres-dialect-p) (> ncols 0) rexprs)
+    (let ((types (make-array ncols :initial-element nil))
+          (canons (make-array ncols :initial-element nil))
+          (conflicts (make-array ncols :initial-element nil)))
+      (dolist (r rexprs)
+        (when (= (length r) ncols)
+          (let ((i 0))
+            (dolist (e r)
+              (when (and (not (aref conflicts i)) (cast-expr-p e))
+                (let* ((raw (cast-expr-type e))
+                       (trimmed (if (stringp raw)
+                                    (string-trim '(#\Space #\Tab #\Newline #\Return) raw)
+                                    (princ-to-string raw)))
+                       (canon (%pg-canon-col-type trimmed)))
+                  (when (and canon (not (string= canon "")) (not (string= canon "unknown")))
+                    (cond
+                      ((null (aref canons i))
+                       (setf (aref types i) trimmed
+                             (aref canons i) canon))
+                      ((not (string= (aref canons i) canon))
+                       (setf (aref types i) nil
+                             (aref conflicts i) t))
+                      ((not (string-equal (aref types i) trimmed))
+                       (setf (aref types i) canon))))))
+              (incf i)))))
+      types)))
+
+(defun %pg-values-col-array-type (vstmt col-name)
+  "When VSTMT is a STMT-VALUES and COL-NAME is `columnN' (1-based), return the
+unambiguous PG array type string for column N, or NIL."
+  (when (and (stmt-values-p vstmt) col-name (stringp col-name)
+             (> (length col-name) 6)
+             (string-equal col-name "column" :end1 6))
+    (let* ((idx-str (subseq col-name 6))
+           (idx (and (every #'digit-char-p idx-str) (parse-integer idx-str)))
+           (rexprs (stmt-values-rows vstmt)))
+      (when (and idx (>= idx 1) rexprs)
+        (let* ((ncols (length (first rexprs)))
+               (col-idx (1- idx)))
+          (when (< col-idx ncols)
+            (let* ((col-types (%pg-values-column-cast-types rexprs ncols))
+                   (ct (and col-types (aref col-types col-idx))))
+              (cond
+                ((and ct (%pg-array-type-name-p ct)) ct)
+                (t
+                 (let ((found nil) (conflict nil))
+                   (dolist (r rexprs)
+                     (when (and (not conflict) (= (length r) ncols))
+                       (let* ((e (nth col-idx r))
+                              (ty (%pg-array-declared-type e nil)))
+                         (cond
+                           (ty
+                            (if (null found)
+                                (setq found ty)
+                                (unless (string-equal found ty)
+                                  (setq found (or (%pg-merge-array-types found ty)
+                                                  "anyarray")))))
+                           ((and (lit-expr-p e) (eq (lit-expr-value e) :null)) nil)
+                           ((and (cast-expr-p e) (not (%pg-array-type-name-p (cast-expr-type e))))
+                            (setq found nil conflict t))))))
+                   found))))))))))
+
+(defun %pg-infer-scalar-type-in-from (e from ec)
+  "Infer PG scalar type for AST expression E in the context of FROM clause FROM."
+  (cond
+    ((null e) nil)
+    ((cast-expr-p e)
+     (let ((ty (pg-trim-ws (cast-expr-type e))))
+       (if (%pg-array-type-name-p ty)
+           (%pg-array-elem-type ty)
+           ty)))
+    ((col-expr-p e)
+     (let ((ty (and from
+                    (%pg-from-find-col-type from (col-expr-table e) (col-expr-name e) ec))))
+       (cond
+         (ty (if (%pg-array-type-name-p ty) (%pg-array-elem-type ty) ty))
+         (t (%pg-infer-scalar-type e ec)))))
+    ((and (func-expr-p e)
+          (string-equal (func-expr-name e) "__asql_pg_array_lit"))
+     (let ((best nil))
+       (dolist (a (func-expr-args e) best)
+         (setq best (%pg-merge-elem-types best (%pg-infer-scalar-type-in-from a from ec))))))
+    ((and (func-expr-p e)
+          (string-equal (func-expr-name e) "array_agg")
+          (= (length (func-expr-args e)) 1))
+     (%pg-infer-scalar-type-in-from (first (func-expr-args e)) from ec))
+    (t (%pg-infer-scalar-type e ec))))
+
+(defun %pg-expr-array-type-in-from (ex from ec)
+  "Resolve the declared PG array type string for AST node EX using FROM for
+column references (handles nested subqueries, array_agg, ARRAY[...], casts,
+and array-returning functions)."
+  (cond
+    ((null ex) nil)
+    ((and (cast-expr-p ex) (%pg-array-type-name-p (cast-expr-type ex)))
+     (pg-trim-ws (cast-expr-type ex)))
+    ((col-expr-p ex)
+     (or (and from (%pg-from-col-array-type from (col-expr-table ex) (col-expr-name ex) ec))
+         (%pg-array-declared-type ex ec)))
+    ((and (func-expr-p ex)
+          (string-equal (func-expr-name ex) "array_agg")
+          (= (length (func-expr-args ex)) 1))
+     (let* ((a (first (func-expr-args ex)))
+            (sub-arr (%pg-expr-array-type-in-from a from ec)))
+       (if (and sub-arr (not (string-equal sub-arr "anyarray")))
+           sub-arr
+           (let ((elem (%pg-infer-scalar-type-in-from a from ec)))
+             (if elem (concatenate 'string elem "[]") (or sub-arr "anyarray"))))))
+    ((and (func-expr-p ex)
+          (string-equal (func-expr-name ex) "__asql_pg_array_lit"))
+     (let ((best nil))
+       (dolist (a (func-expr-args ex))
+         (setq best (%pg-merge-elem-types best (%pg-infer-scalar-type-in-from a from ec))))
+       (if best (concatenate 'string best "[]") "anyarray")))
+    ((and (func-expr-p ex)
+          (member (string-downcase (func-expr-name ex))
+                  '("array_append" "array_cat" "array_remove" "array_replace"
+                    "trim_array" "array_shuffle" "array_sample"
+                    "__asql_pg_array_slice")
+                  :test #'string=)
+          (>= (length (func-expr-args ex)) 1))
+     (or (%pg-expr-array-type-in-from (first (func-expr-args ex)) from ec)
+         (%pg-array-declared-type ex ec)))
+    ((and (func-expr-p ex)
+          (string-equal (func-expr-name ex) "array_prepend")
+          (>= (length (func-expr-args ex)) 2))
+     (or (%pg-expr-array-type-in-from (second (func-expr-args ex)) from ec)
+         (%pg-array-declared-type ex ec)))
+    ((and (func-expr-p ex)
+          (member (string-downcase (func-expr-name ex))
+                  '("coalesce" "nullif" "ifnull")
+                  :test #'string=))
+     (some (lambda (a) (%pg-expr-array-type-in-from a from ec)) (func-expr-args ex)))
+    ((case-expr-p ex)
+     (or (some (lambda (w) (%pg-expr-array-type-in-from (cdr w) from ec)) (case-expr-whens ex))
+         (and (case-expr-else ex) (%pg-expr-array-type-in-from (case-expr-else ex) from ec))))
+    (t (%pg-array-declared-type ex ec))))
+
+(defun %pg-from-col-array-type (from tbl-alias col-name ec)
+  "Resolve the PG array type string for column COL-NAME (with optional TBL-ALIAS)
+from a FROM AST node, recursing through JOINs and SUBQUERY-REFs (SELECT/VALUES)."
+  (cond
+    ((null from) nil)
+    ((join-ref-p from)
+     (or (%pg-from-col-array-type (join-ref-left from) tbl-alias col-name ec)
+         (%pg-from-col-array-type (join-ref-right from) tbl-alias col-name ec)))
+    ((subquery-ref-p from)
+     (let* ((alias (subquery-ref-alias from))
+            (sq (subquery-ref-query from)))
+       (when (or (null tbl-alias) (and alias (string-equal tbl-alias alias)))
+         (cond
+           ((stmt-values-p sq)
+            (%pg-values-col-array-type sq col-name))
+           ((stmt-select-p sq)
+            (dolist (it (stmt-select-columns sq))
+              (when (select-item-p it)
+                (let* ((ex (select-item-expr it))
+                       (nm (or (select-item-alias it)
+                               (and (col-expr-p ex) (col-expr-name ex)))))
+                  (when (and nm (string-equal nm col-name))
+                    (let ((ty (%pg-expr-array-type-in-from ex (stmt-select-from sq) ec)))
+                      (return (when (and ty (or (string-equal ty "anyarray")
+                                                (%pg-array-type-name-p ty)))
+                                ty))))))))
+           (t nil)))))
+    (t
+     (let ((ty (%pg-from-find-col-type from tbl-alias col-name ec)))
+       (when (and ty (or (string-equal ty "anyarray") (%pg-array-type-name-p ty)))
+         ty)))))
+
+(defun %pg-array-agg-arg-type (arg from base-ec)
+  "When ARG is a column reference whose PG array type is provable from FROM
+(derived SELECT/VALUES subqueries), return that array type string; else NIL."
+  (when (and from (col-expr-p arg))
+    (%pg-from-col-array-type from (col-expr-table arg) (col-expr-name arg) base-ec)))
+
+(defun %pg-eval-array-agg-arrays (node rows groups db params outers)
+  "Evaluate PG array_agg(anyarray) over ROWS when the argument's array type was
+resolved from the query's FROM clause (e.g. VALUES or derived SELECT subquery)."
+  (let ((distinct (func-expr-distinct node)))
+    (setq rows (aggregate-filter-rows node rows groups db params outers))
+    (when (func-expr-order-by node)
+      (setq rows (agg-order-rows node rows groups db params outers)))
+    (when (null rows)
+      (return-from %pg-eval-array-agg-arrays +sql-null+))
+    (let* ((arg (first (func-expr-args node)))
+           (coll (and distinct (expr-collation-name arg db groups)))
+           (seen (when distinct (make-hash-table :test 'equal)))
+           (items nil))
+      (dolist (r rows)
+        (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                              :db db :params params))
+               (v (eval-expr arg ec)))
+          (if distinct
+              (let ((k (sql-collate-key v coll)))
+                (unless (nth-value 1 (gethash k seen))
+                  (setf (gethash k seen) t)
+                  (push v items)))
+              (push v items))))
+      (setq items (nreverse items))
+      (let ((elem-dims nil)
+            (rendered nil))
+        (dolist (v items)
+          (when (sql-null-p v)
+            (error 'sql-runtime-error :code "22004"
+                   :message "array_agg of array values cannot contain NULL arrays"))
+          (multiple-value-bind (tree dims) (%pg-array-parse-with-bounds (sql-to-text v))
+            (declare (ignore tree))
+            (when (null dims)
+              (error 'sql-runtime-error :code "2202E"
+                     :message "cannot accumulate empty arrays"))
+            (if (null elem-dims)
+                (setq elem-dims dims)
+                (unless (equal elem-dims dims)
+                  (error 'sql-runtime-error :code "2202E"
+                         :message "cannot accumulate arrays of different dimensionality")))
+            (push (nth-value 0 (%pg-extract-array-bounds-nd (pg-trim-ws (sql-to-text v)))) rendered)))
+        (%pg-format-array-values (nreverse rendered))))))
+
+(defun %pg-override-derived-array-aggs (amap agg-specs from rows groups db params outers)
+  "Re-evaluate array_agg(col) entries in AMAP when COL is provably array-typed
+via FROM (derived SELECT/VALUES) even though %pg-array-declared-type returned NIL."
+  (when (and from agg-specs)
+    (let ((base-ec nil))
+      (dolist (sp agg-specs)
+        (when (and (null (agg-spec-canon-node sp))
+                   (string-equal (agg-spec-name sp) "array_agg")
+                   (= (length (func-expr-args (agg-spec-node sp))) 1))
+          (let ((arg (first (func-expr-args (agg-spec-node sp)))))
+            (when (col-expr-p arg)
+              (unless base-ec
+                (setq base-ec (%make-schema-ectx groups db params outers)))
+              (when (and (null (%pg-array-declared-type arg base-ec))
+                         (%pg-array-agg-arg-type arg from base-ec))
+                (setf (gethash (agg-spec-node sp) amap)
+                      (%pg-eval-array-agg-arrays (agg-spec-node sp) rows groups db params outers)))))))
+      (dolist (sp agg-specs)
+        (let ((canon (agg-spec-canon-node sp)))
+          (when (and canon (string-equal (agg-spec-name sp) "array_agg"))
+            (setf (gethash (agg-spec-node sp) amap)
+                  (gethash canon amap))))))))
+
 (defun exec-values (stmt db params outer-ectx)
   "Execute a standalone VALUES statement.  Returns (values COLUMN-NAMES ROWS);
 every row must carry the same number of terms."
@@ -86,7 +337,9 @@ every row must carry the same number of terms."
                      (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
                      nil))
          (ec (make-ectx :frame (make-rowframe :groups nil) :outers outers
-                        :db db :params params))
+                        :db db :params params
+                        :excluded (and outer-ectx (ectx-excluded outer-ectx))))
+         (col-types (%pg-values-column-cast-types rexprs ncols))
          (rows nil))
     (dolist (r rexprs)
       (unless (= (length r) ncols)
@@ -95,10 +348,165 @@ every row must carry the same number of terms."
       (let ((vals (make-array ncols))
             (i 0))
         (dolist (e r)
-          (setf (aref vals i) (eval-expr e ec))
+          (let* ((ct (and col-types (aref col-types i)))
+                 (eff (if (and ct (lit-expr-p e) (stringp (lit-expr-value e)))
+                          (make-cast-expr :arg e :type ct)
+                          e)))
+            (setf (aref vals i) (eval-expr eff ec)))
           (incf i))
         (push vals rows)))
     (values (list-to-vec (values-column-names ncols)) (nreverse rows))))
+
+(defun %setop-op-name (op)
+  "Human-readable SQL name for set operation keyword OP."
+  (case op
+    (:intersect-all "INTERSECT ALL")
+    (:except-all "EXCEPT ALL")
+    (t (setop-name op))))
+
+(defun %setop-count-rows (rows)
+  "Return a hash table mapping row-value-key (NULLs equal) to multiplicity in ROWS."
+  (let ((counts (make-hash-table :test 'equal)))
+    (dolist (r rows counts)
+      (incf (gethash (row-value-key r) counts 0)))))
+
+(defun %setop-combine-bag (op lrows rrows)
+  "Combine left and right row lists under OP, adding exact bag/multiset semantics
+with NULLs-equal for :INTERSECT-ALL (min(cL, cR)) and :EXCEPT-ALL (max(0, cL - cR))."
+  (cond
+    ((eq op :intersect-all)
+     (let ((rcounts (%setop-count-rows rrows))
+           (acc nil))
+       (dolist (r lrows (nreverse acc))
+         (let* ((k (row-value-key r))
+                (rem (gethash k rcounts 0)))
+           (when (> rem 0)
+             (setf (gethash k rcounts) (1- rem))
+             (push r acc))))))
+    ((eq op :except-all)
+     (let ((rcounts (%setop-count-rows rrows))
+           (acc nil))
+       (dolist (r lrows (nreverse acc))
+         (let* ((k (row-value-key r))
+                (rem (gethash k rcounts 0)))
+           (if (> rem 0)
+               (setf (gethash k rcounts) (1- rem))
+               (push r acc))))))
+    (t (setop-combine op lrows rrows))))
+
+(defun %setop-collect-select-exprs (stmt)
+  "Collect the SELECT-ITEM expression lists of plain STMT-SELECT arms in a
+setop tree, or NIL if any arm is not a plain STMT-SELECT or contains a star."
+  (cond
+    ((stmt-select-p stmt)
+     (let ((items (stmt-select-columns stmt)))
+       (when (and items
+                  (every (lambda (it)
+                           (and (select-item-p it)
+                                (select-item-expr it)
+                                (not (asql.sql::star-expr-p (select-item-expr it)))))
+                         items))
+         (list (mapcar #'select-item-expr items)))))
+    ((stmt-setop-p stmt)
+     (let ((ls (%setop-collect-select-exprs (stmt-setop-left stmt)))
+           (rs (%setop-collect-select-exprs (stmt-setop-right stmt))))
+       (when (and ls rs)
+         (append ls rs))))
+    (t nil)))
+
+(defun %setop-pg-numeric-target-type (raw)
+  "Return the canonical typmod-free PostgreSQL numeric type name for RAW when
+it belongs to the numeric family, or NIL otherwise."
+  (let ((canon (%pg-canon-col-type raw)))
+    (when (member canon '("integer" "bigint" "smallint" "real"
+                          "double precision" "numeric")
+                  :test #'string=)
+      canon)))
+
+(defun %setop-pg-rewrite-casts (stmt col-types)
+  "Return a shallow copy of STMT with untyped string literal SELECT items
+wrapped in CAST(... AS numeric-type) according to COL-TYPES."
+  (cond
+    ((stmt-select-p stmt)
+     (let* ((items (stmt-select-columns stmt))
+            (changed nil)
+            (new-items
+              (let ((i 0) (acc nil))
+                (dolist (it items (nreverse acc))
+                  (let* ((e (select-item-expr it))
+                         (raw-ct (aref col-types i))
+                         (ct (and raw-ct (%setop-pg-numeric-target-type raw-ct))))
+                    (if (and ct (lit-expr-p e)
+                             (not (lit-expr-bool-p e))
+                             (stringp (lit-expr-value e)))
+                        (progn
+                          (setq changed t)
+                          (push (make-select-item
+                                 :expr (make-cast-expr :arg e :type ct)
+                                 :alias (select-item-alias it))
+                                acc))
+                        (push it acc)))
+                  (incf i)))))
+       (if changed
+           (let ((cp (asql.sql::copy-stmt-select stmt)))
+             (setf (stmt-select-columns cp) new-items)
+             cp)
+           stmt)))
+    ((stmt-setop-p stmt)
+     (let ((nl (%setop-pg-rewrite-casts (stmt-setop-left stmt) col-types))
+           (nr (%setop-pg-rewrite-casts (stmt-setop-right stmt) col-types)))
+       (if (and (eq nl (stmt-setop-left stmt)) (eq nr (stmt-setop-right stmt)))
+           stmt
+           (make-stmt-setop :op (stmt-setop-op stmt)
+                            :left nl
+                            :right nr
+                            :order-by (stmt-setop-order-by stmt)
+                            :limit (stmt-setop-limit stmt)
+                            :offset (stmt-setop-offset stmt)))))
+    (t stmt)))
+
+(defun %setop-pg-coerce-untyped-literals (stmt)
+  "In PostgreSQL mode, coerce untyped string literals in compound SELECT arms
+to the matching explicit numeric cast type from sibling arms
+(e.g. SELECT '3.4'::numeric UNION SELECT 'foo' -> 22P02)."
+  (when (postgres-dialect-p)
+    (let ((expr-rows (%setop-collect-select-exprs stmt)))
+      (when (and expr-rows (cdr expr-rows))
+        (let* ((ncols (length (first expr-rows)))
+               (col-types (when (every (lambda (r) (= (length r) ncols)) expr-rows)
+                            (%pg-values-column-cast-types expr-rows ncols))))
+          (when (and col-types (some #'identity col-types))
+            (return-from %setop-pg-coerce-untyped-literals
+              (%setop-pg-rewrite-casts stmt col-types)))))))
+  stmt)
+
+(defun %exec-setop-select (stmt db params outer-ectx)
+  "Execute a compound SELECT including INTERSECT ALL and EXCEPT ALL bag semantics."
+  (let* ((stmt (%setop-pg-coerce-untyped-literals stmt))
+         (op (stmt-setop-op stmt)))
+    (if (not (or (eq op :intersect-all) (eq op :except-all)))
+        (exec-setop stmt db params outer-ectx)
+        (let ((outers (if outer-ectx
+                          (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
+                          nil)))
+          (multiple-value-bind (lcols lrows)
+              (exec-select (stmt-setop-left stmt) db params outer-ectx)
+            (multiple-value-bind (rcols rrows)
+                (exec-select (stmt-setop-right stmt) db params outer-ectx)
+              (unless (= (length lcols) (length rcols))
+                (error 'sql-runtime-error :code "42601"
+                       :message (format nil "SELECTs to the left and right of ~A do not have the same number of result columns"
+                                        (%setop-op-name op))))
+              (let ((rows (%setop-combine-bag op lrows rrows))
+                    (outnames (coerce lcols 'vector)))
+                (when (stmt-setop-order-by stmt)
+                  (setq rows (sort-value-rows rows outnames (stmt-setop-order-by stmt)
+                                              db params outers)))
+                (setq rows (apply-limit-offset rows
+                                               (stmt-setop-limit stmt)
+                                               (stmt-setop-offset stmt)
+                                               db params outers))
+                (values outnames rows))))))))
 
 (defun exec-select (stmt db params outer-ectx)
   "Execute a SELECT query, simple, compound (set operations) or WITH, or a
@@ -106,7 +514,7 @@ standalone VALUES query.  Returns (values COLUMN-NAMES ROWS)."
   (cond
     ((stmt-values-p stmt) (exec-values stmt db params outer-ectx))
     ((stmt-with-p stmt) (exec-with stmt db params outer-ectx))
-    ((stmt-setop-p stmt) (exec-setop stmt db params outer-ectx))
+    ((stmt-setop-p stmt) (%exec-setop-select stmt db params outer-ectx))
     (t (exec-select-simple stmt db params outer-ectx))))
 
 ;;;; --- WITH RECURSIVE -------------------------------------------------------
@@ -176,10 +584,14 @@ Signals SQL-RUNTIME-ERROR when the counts disagree."
         cols
         (let ((nv (list-to-vec names)))
           (unless (= (length nv) (length cols))
-            (error 'sql-runtime-error :code "42601"
-                   :message (format nil "table ~A has ~D values for ~D columns"
-                                    (cte-def-name def) (length cols)
-                                    (length nv))))
+            (error 'sql-runtime-error
+                   :code (if (postgres-dialect-p) "42P10" "42601")
+                   :message (if (postgres-dialect-p)
+                                (format nil "WITH query \"~A\" has ~D columns available but ~D columns specified"
+                                        (cte-def-name def) (length cols) (length nv))
+                                (format nil "table ~A has ~D values for ~D columns"
+                                        (cte-def-name def) (length cols)
+                                        (length nv)))))
           nv))))
 
 (defun %cte-safe-pass-through-p (stmt cte-name)
@@ -461,6 +873,18 @@ inner WITH shadowing and expression subqueries)."
               (walk-f (join-ref-left ref) shadowed)
               (walk-f (join-ref-right ref) shadowed)
               (when (join-ref-on ref) (walk-e (join-ref-on ref) shadowed)))))
+         (walk-dml-ctes (ctes shadowed)
+           (let ((sh shadowed))
+             (if (some #'cte-def-recursive ctes)
+                 (progn
+                   (dolist (c ctes)
+                     (push (cte-def-name c) sh))
+                   (dolist (c ctes)
+                     (walk-s (cte-def-query c) sh)))
+                 (dolist (c ctes)
+                   (walk-s (cte-def-query c) sh)
+                   (push (cte-def-name c) sh)))
+             sh))
          (walk-s (s shadowed)
            (cond
              ((null s) nil)
@@ -470,25 +894,51 @@ inner WITH shadowing and expression subqueries)."
               (walk-e (stmt-select-where s) shadowed)
               (dolist (g (stmt-select-group-by s)) (walk-e g shadowed))
               (walk-e (stmt-select-having s) shadowed)
-              (dolist (oi (stmt-select-order-by s)) (walk-e (order-item-expr oi) shadowed)))
+              (dolist (oi (stmt-select-order-by s)) (walk-e (order-item-expr oi) shadowed))
+              (walk-e (stmt-select-limit s) shadowed)
+              (walk-e (stmt-select-offset s) shadowed)
+              (dolist (d (stmt-select-distinct-on s)) (walk-e d shadowed))
+              (dolist (w (stmt-select-windows s))
+                (let ((spec (cdr w)))
+                  (when spec
+                    (dolist (p (asql.sql::window-spec-partition spec))
+                      (walk-e p shadowed))
+                    (dolist (oi (asql.sql::window-spec-order-by spec))
+                      (walk-e (order-item-expr oi) shadowed))
+                    (let ((sb (asql.sql::window-spec-start spec))
+                          (eb (asql.sql::window-spec-end spec)))
+                      (when (and sb (window-bound-expr sb))
+                        (walk-e (window-bound-expr sb) shadowed))
+                      (when (and eb (window-bound-expr eb))
+                        (walk-e (window-bound-expr eb) shadowed)))))))
              ((stmt-setop-p s)
               (walk-s (stmt-setop-left s) shadowed)
-              (walk-s (stmt-setop-right s) shadowed))
+              (walk-s (stmt-setop-right s) shadowed)
+              (dolist (oi (stmt-setop-order-by s)) (walk-e (order-item-expr oi) shadowed))
+              (walk-e (stmt-setop-offset s) shadowed)
+              (walk-e (stmt-setop-limit s) shadowed))
              ((stmt-with-p s)
-              (let ((ctes (stmt-with-ctes s))
-                    (sh shadowed))
-                (if (some #'cte-def-recursive ctes)
-                    (progn
-                      (dolist (c ctes)
-                        (push (cte-def-name c) sh))
-                      (dolist (c ctes)
-                        (walk-s (cte-def-query c) sh))
-                      (walk-s (stmt-with-query s) sh))
-                    (progn
-                      (dolist (c ctes)
-                        (walk-s (cte-def-query c) sh)
-                        (push (cte-def-name c) sh))
-                      (walk-s (stmt-with-query s) sh)))))
+              (let ((sh (walk-dml-ctes (stmt-with-ctes s) shadowed)))
+                (walk-s (stmt-with-query s) sh)))
+             ((stmt-insert-p s)
+              (let ((sh (walk-dml-ctes (stmt-insert-ctes s) shadowed)))
+                (dolist (row (stmt-insert-rows s))
+                  (dolist (e row) (walk-e e sh)))
+                (walk-s (stmt-insert-query s) sh)
+                (dolist (st (stmt-insert-upsert-sets s)) (walk-e (cdr st) sh))
+                (walk-e (stmt-insert-upsert-where s) sh)
+                (dolist (it (stmt-insert-returning s)) (walk-e (select-item-expr it) sh))))
+             ((stmt-update-p s)
+              (let ((sh (walk-dml-ctes (stmt-update-ctes s) shadowed)))
+                (dolist (st (stmt-update-sets s)) (walk-e (cdr st) sh))
+                (walk-f (stmt-update-from s) sh)
+                (walk-e (stmt-update-where s) sh)
+                (dolist (it (stmt-update-returning s)) (walk-e (select-item-expr it) sh))))
+             ((stmt-delete-p s)
+              (let ((sh (walk-dml-ctes (stmt-delete-ctes s) shadowed)))
+                (walk-f (stmt-delete-using s) sh)
+                (walk-e (stmt-delete-where s) sh)
+                (dolist (it (stmt-delete-returning s)) (walk-e (select-item-expr it) sh))))
              ((stmt-values-p s)
               (dolist (row (stmt-values-rows s))
                 (dolist (e row) (walk-e e shadowed)))))))
@@ -534,6 +984,282 @@ references inside WITH RECURSIVE resolve cleanly."
         (nreverse ordered))
       ctes))
 
+(defun exec-dml-with-ctes (stmt db params)
+  "Execute a data-modifying CTE body (INSERT / UPDATE / DELETE, with optional
+RETURNING) and return (values COLUMN-NAMES ROWS) as vectors suitable for
+binding into *CTE-ENV*.  When the DML has no RETURNING clause, executes it for
+its side effects and returns empty (values #() nil)."
+  (let ((res (cond
+               ((stmt-insert-p stmt) (exec-insert db stmt params))
+               ((stmt-update-p stmt) (exec-update db stmt params))
+               ((stmt-delete-p stmt) (exec-delete db stmt params))
+               (t (error 'sql-unsupported-error
+                         :message (format nil "unsupported data-modifying CTE statement: ~S"
+                                          (type-of stmt)))))))
+    (if (exec-result-p res)
+        (let ((cols (exec-result-columns res))
+              (rows (exec-result-rows res)))
+          (values (if (vectorp cols) cols (coerce cols 'vector))
+                  (mapcar (lambda (r) (if (vectorp r) r (coerce r 'vector))) rows)))
+        (values (vector) nil))))
+
+(defun %cte-contains-dml-p (stmt)
+  "True when STMT is a data-modifying statement (INSERT / UPDATE / DELETE) or a
+WITH statement whose body or any CTE contains one."
+  (cond
+    ((null stmt) nil)
+    ((or (stmt-insert-p stmt) (stmt-update-p stmt) (stmt-delete-p stmt)) t)
+    ((stmt-with-p stmt)
+     (or (some (lambda (c) (%cte-contains-dml-p (cte-def-query c)))
+               (stmt-with-ctes stmt))
+         (%cte-contains-dml-p (stmt-with-query stmt))))
+    (t nil)))
+
+(defun %cte-dml-without-returning-p (stmt)
+  "True when STMT is a data-modifying statement without a RETURNING clause."
+  (or (and (stmt-insert-p stmt) (null (stmt-insert-returning stmt)))
+      (and (stmt-update-p stmt) (null (stmt-update-returning stmt)))
+      (and (stmt-delete-p stmt) (null (stmt-delete-returning stmt)))))
+
+(defvar *cte-search-seq-meta* nil
+  "When executing a WITH statement containing CTE SEARCH clauses, a hash table
+mapping formatted search-sequence strings to (MODE . STRUCTURED-KEY) cons cells
+so ORDER BY on the sequence column uses exact PG breadth/depth ordering.")
+
+(defun %cte-sc-find-col (cols name)
+  "Return the 0-based index of NAME in vector COLS (case-insensitive), or NIL."
+  (let ((n (length cols)))
+    (dotimes (i n nil)
+      (when (string-equal (aref cols i) name)
+        (return i)))))
+
+(defun %cte-sc-resolve-cols (base-cols col-names clause-label)
+  "Resolve COL-NAMES against BASE-COLS (case-insensitive).
+Signals 42703 for unknown columns and 42701 for duplicate column names."
+  (let ((seen nil)
+        (idxs nil))
+    (dolist (nm col-names (nreverse idxs))
+      (let ((idx (%cte-sc-find-col base-cols nm)))
+        (unless idx
+          (error 'sql-runtime-error :code "42703"
+                 :message (format nil "column \"~A\" specified in ~A clause does not exist"
+                                  nm clause-label)))
+        (when (member nm seen :test #'string-equal)
+          (error 'sql-runtime-error :code "42701"
+                 :message (format nil "~A column name \"~A\" appears more than once"
+                                  clause-label nm)))
+        (push nm seen)
+        (push idx idxs)))))
+
+(defun %cte-sc-extract-tuple (row idxs)
+  "Extract a list of SQL values from ROW vector at column indices IDXS."
+  (mapcar (lambda (i) (aref row i)) idxs))
+
+(defun %cte-sc-format-tuple (vals)
+  "Format a list of SQL values as a PG composite literal `(v1,v2,...)'."
+  (%pg-json-format-composite-row (list-to-vec vals)))
+
+(defun %cte-sc-format-tuple-array (tuples)
+  "Format a list of value-lists as a PG composite array literal `{\"(1,2)\",...}'."
+  (%pg-format-array-values
+   (mapcar (lambda (tup) (%pg-format-array-elem (%cte-sc-format-tuple tup)))
+           tuples)))
+
+(defun %cte-sc-compare-val (a b)
+  "Compare two SQL values A and B using PG default ASC order (NULLs last)."
+  (cond
+    ((and (sql-null-p a) (sql-null-p b)) 0)
+    ((sql-null-p a) 1)
+    ((sql-null-p b) -1)
+    (t (sql-value-compare a b))))
+
+(defun %cte-sc-compare-tuple (ta tb)
+  "Lexicographically compare two tuples (lists of SQL values)."
+  (do ((a ta (cdr a))
+       (b tb (cdr b)))
+      ((or (null a) (null b))
+       (cond ((and (null a) (null b)) 0)
+             ((null a) -1)
+             (t 1)))
+    (let ((c (%cte-sc-compare-val (car a) (car b))))
+      (unless (= c 0)
+        (return c)))))
+
+(defun %cte-sc-compare-key (ka kb)
+  "Compare two structured search-seq keys (MODE . KEY)."
+  (let ((ma (car ka))
+        (va (cdr ka))
+        (mb (car kb))
+        (vb (cdr kb)))
+    (cond
+      ((and (eq ma :depth) (eq mb :depth))
+       (do ((a va (cdr a))
+            (b vb (cdr b)))
+           ((or (null a) (null b))
+            (cond ((and (null a) (null b)) 0)
+                  ((null a) -1)
+                  (t 1)))
+         (let ((c (%cte-sc-compare-tuple (car a) (car b))))
+           (unless (= c 0)
+             (return c)))))
+      ((and (eq ma :breadth) (eq mb :breadth))
+       (%cte-sc-compare-tuple va vb))
+      (t 0))))
+
+(defun %cte-sc-order-compare (va vb dir nulls coll)
+  "Compare VA and VB for ORDER BY, using *CTE-SEARCH-SEQ-META* when both
+values are registered search sequence strings."
+  (let* ((ht *cte-search-seq-meta*)
+         (ka (and ht (stringp va) (gethash va ht)))
+         (kb (and ht (stringp vb) (gethash vb ht))))
+    (if (and ka kb (eq (car ka) (car kb)))
+        (let ((c (%cte-sc-compare-key ka kb)))
+          (if (eq dir :desc) (- c) c))
+        (order-compare-values va vb dir nulls coll))))
+
+(defun %cte-sc-eval-const (expr db params)
+  "Evaluate a constant CYCLE mark expression EXPR with an empty row context."
+  (let ((ec (make-ectx :frame (make-rowframe :groups nil) :outers nil
+                       :db db :params params)))
+    (eval-expr expr ec)))
+
+(defun %cte-sc-expr-kind (expr db params)
+  "Classify a constant CYCLE mark AST expression for basic type-match checking."
+  (cond
+    ((%pg-bool-ast-p expr nil) :bool)
+    ((lit-expr-p expr)
+     (let ((v (lit-expr-value expr)))
+       (cond ((sql-null-p v) :null)
+             ((integerp v) :int)
+             ((floatp v) :real)
+             ((stringp v) :text)
+             (t :other))))
+    (t
+     (let ((v (%cte-sc-eval-const expr db params)))
+       (cond ((sql-null-p v) :null)
+             ((integerp v) :int)
+             ((floatp v) :real)
+             ((stringp v) :text)
+             (t :other))))))
+
+(defun %cte-sc-prepare (def base-cols db params)
+  "Validate SEARCH/CYCLE clauses on DEF against BASE-COLS and return a state
+plist describing indices, column names, and evaluated mark defaults, or NIL."
+  (let ((sc (cte-def-search-clause def))
+        (cc (cte-def-cycle-clause def)))
+    (unless (and (postgres-dialect-p) (or sc cc))
+      (return-from %cte-sc-prepare nil))
+    (let ((s-mode nil) (s-idxs nil) (s-seq-col nil)
+          (c-idxs nil) (c-mark-col nil) (c-path-col nil)
+          (c-true-val "t") (c-false-val "f")
+          (extra-cols nil))
+      (when sc
+        (setq s-mode (getf sc :mode))
+        (setq s-idxs (%cte-sc-resolve-cols base-cols (getf sc :cols) "SEARCH"))
+        (setq s-seq-col (getf sc :seq-col))
+        (when (%cte-sc-find-col base-cols s-seq-col)
+          (error 'sql-runtime-error :code "42701"
+                 :message (format nil "search sequence column name \"~A\" already used"
+                                  s-seq-col)))
+        (push s-seq-col extra-cols))
+      (when cc
+        (setq c-idxs (%cte-sc-resolve-cols base-cols (getf cc :cols) "CYCLE"))
+        (setq c-mark-col (getf cc :mark-col))
+        (setq c-path-col (getf cc :path-col))
+        (when (%cte-sc-find-col base-cols c-mark-col)
+          (error 'sql-runtime-error :code "42701"
+                 :message (format nil "cycle mark column name \"~A\" already used"
+                                  c-mark-col)))
+        (when (%cte-sc-find-col base-cols c-path-col)
+          (error 'sql-runtime-error :code "42701"
+                 :message (format nil "cycle path column name \"~A\" already used"
+                                  c-path-col)))
+        (when (string-equal c-mark-col c-path-col)
+          (error 'sql-runtime-error :code "42701"
+                 :message "cycle mark column name and cycle path column name are the same"))
+        (when (and s-seq-col (string-equal s-seq-col c-mark-col))
+          (error 'sql-runtime-error :code "42701"
+                 :message "search sequence column name and cycle mark column name are the same"))
+        (when (and s-seq-col (string-equal s-seq-col c-path-col))
+          (error 'sql-runtime-error :code "42701"
+                 :message "search sequence column name and cycle path column name are the same"))
+        (let ((te (getf cc :true-val))
+              (fe (getf cc :false-val)))
+          (when (and te fe)
+            (let ((tk (%cte-sc-expr-kind te db params))
+                  (fk (%cte-sc-expr-kind fe db params)))
+              (unless (or (eq tk :null) (eq fk :null) (eq tk fk)
+                          (and (member tk '(:int :real)) (member fk '(:int :real))))
+                (error 'sql-runtime-error :code "42804"
+                       :message "cycle mark value and default value must be of the same data type"))))
+          (when te
+            (setq c-true-val (if (%pg-bool-ast-p te nil)
+                                 (if (sql-truthy-p (%cte-sc-eval-const te db params)) "t" "f")
+                                 (%cte-sc-eval-const te db params))))
+          (when fe
+            (setq c-false-val (if (%pg-bool-ast-p fe nil)
+                                  (if (sql-truthy-p (%cte-sc-eval-const fe db params)) "t" "f")
+                                  (%cte-sc-eval-const fe db params)))))
+        (push c-mark-col extra-cols)
+        (push c-path-col extra-cols))
+      (list :has-search (not (null sc))
+            :s-mode s-mode
+            :s-idxs s-idxs
+            :s-seq-col s-seq-col
+            :has-cycle (not (null cc))
+            :c-idxs c-idxs
+            :c-mark-col c-mark-col
+            :c-path-col c-path-col
+            :c-true-val c-true-val
+            :c-false-val c-false-val
+            :full-cols (list-to-vec (append (vec-to-list base-cols) (nreverse extra-cols)))))))
+
+(defun %cte-sc-augment-row (base-row sc-state parent-meta)
+  "Build an augmented row vector and metadata plist for BASE-ROW under SC-STATE.
+PARENT-META is NIL for anchor rows, or a plist (:s-key :depth :c-path :c-pkeys)."
+  (let ((extra nil)
+        (s-key nil)
+        (depth 0)
+        (c-path nil)
+        (c-pkeys nil)
+        (is-cyclic nil))
+    (when (getf sc-state :has-search)
+      (let* ((s-mode (getf sc-state :s-mode))
+             (tup (%cte-sc-extract-tuple base-row (getf sc-state :s-idxs)))
+             (seq-val nil))
+        (if (eq s-mode :depth)
+            (progn
+              (setq s-key (if parent-meta
+                              (append (getf parent-meta :s-key) (list tup))
+                              (list tup)))
+              (setq seq-val (%cte-sc-format-tuple-array s-key)))
+            (progn
+              (setq depth (if parent-meta (1+ (getf parent-meta :depth)) 0))
+              (setq s-key (cons depth tup))
+              (setq seq-val (%cte-sc-format-tuple s-key))))
+        (when *cte-search-seq-meta*
+          (setf (gethash seq-val *cte-search-seq-meta*) (cons s-mode s-key)))
+        (push seq-val extra)))
+    (when (getf sc-state :has-cycle)
+      (let* ((tup (%cte-sc-extract-tuple base-row (getf sc-state :c-idxs)))
+             (tkey (mapcar #'sql-value-key tup)))
+        (when parent-meta
+          (setq is-cyclic (not (null (member tkey (getf parent-meta :c-pkeys) :test #'equal)))))
+        (setq c-path (if parent-meta
+                         (append (getf parent-meta :c-path) (list tup))
+                         (list tup)))
+        (setq c-pkeys (if parent-meta
+                          (cons tkey (getf parent-meta :c-pkeys))
+                          (list tkey)))
+        (let ((mark-val (if is-cyclic
+                            (getf sc-state :c-true-val)
+                            (getf sc-state :c-false-val)))
+              (path-val (%cte-sc-format-tuple-array c-path)))
+          (push mark-val extra)
+          (push path-val extra))))
+    (values (list-to-vec (append (vec-to-list base-row) (nreverse extra)))
+            (list :s-key s-key :depth depth :c-path c-path :c-pkeys c-pkeys :is-cyclic is-cyclic))))
+
 (defun exec-cte-def (def db params env &optional row-limit)
   "Evaluate one CTE definition DEF.  A CTE of a WITH RECURSIVE clause whose
 body is an anchor UNION [ALL] recursive-term chain is evaluated as a fixpoint:
@@ -549,15 +1275,44 @@ Returns (values COLUMN-NAMES ROWS)."
          (ops (second split))
          (last-arm (and arms (car (last arms)))))
     (cond
+      ;; PG 42P19: recursive CTE body that references itself and contains DML
+      ((and (postgres-dialect-p)
+            (cte-def-recursive def)
+            (%cte-contains-dml-p body)
+            (member name (%cte-stmt-refs body (list name)) :test #'string-equal))
+       (error 'sql-runtime-error :code "42P19"
+              :message (format nil "recursive query \"~A\" must not contain data-modifying statements"
+                               name)))
+      ;; data-modifying CTE body (INSERT/UPDATE/DELETE [RETURNING])
+      ((or (stmt-insert-p body) (stmt-update-p body) (stmt-delete-p body))
+       (let ((*cte-env* env)) (exec-dml-with-ctes body db params)))
       ;; no compound body, or the final arm never reads the CTE name: evaluate
       ;; the whole body as a plain query with the CTE name unbound, so a
       ;; self-reference falls through to a base table of that name or errors
       ;; ("no such table"), exactly like a non-recursive WITH.
       ((null split)
+       (when (and (postgres-dialect-p)
+                  (cte-def-recursive def)
+                  (member name (%cte-stmt-refs body (list name)) :test #'string-equal))
+         (error 'sql-runtime-error :code "42P19"
+                :message (format nil "recursive query \"~A\" does not have the form non-recursive-term UNION [ALL] recursive-term"
+                                 name)))
        (let ((*cte-env* env)) (exec-select body db params nil)))
       ((not (if (postgres-dialect-p)
                 (member name (%cte-stmt-refs last-arm (list name)) :test #'string-equal)
                 (stmt-references-name-p last-arm name)))
+       (when (and (postgres-dialect-p)
+                  (stmt-setop-p body)
+                  (member name (%cte-stmt-refs body (list name)) :test #'string-equal))
+         (when (stmt-setop-order-by body)
+           (error 'sql-unsupported-error :code "0A000"
+                  :message "ORDER BY in a recursive query is not implemented"))
+         (when (stmt-setop-offset body)
+           (error 'sql-unsupported-error :code "0A000"
+                  :message "OFFSET in a recursive query is not implemented"))
+         (when (stmt-setop-limit body)
+           (error 'sql-unsupported-error :code "0A000"
+                  :message "LIMIT in a recursive query is not implemented")))
        (dolist (a (butlast arms))
          (when (if (postgres-dialect-p)
                    (member name (%cte-stmt-refs a (list name)) :test #'string-equal)
@@ -567,7 +1322,52 @@ Returns (values COLUMN-NAMES ROWS)."
        (let ((*cte-env* env)) (exec-select body db params nil)))
       (t
        (when (postgres-dialect-p)
-         (%validate-recursive-cte-term body last-arm name))
+         (when (and (or (cte-def-search-clause def) (cte-def-cycle-clause def))
+                    (stmt-setop-p body)
+                    (not (stmt-select-p (stmt-setop-left body))))
+           (error 'sql-unsupported-error :code "0A000"
+                  :message "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT"))
+         (when (and (or (cte-def-search-clause def) (cte-def-cycle-clause def))
+                    (not (stmt-select-p last-arm)))
+           (error 'sql-runtime-error :code "42601"
+                  :message "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT"))
+         (%validate-recursive-cte-term body last-arm name)
+         ;; PG 0A000: recursive UNION DISTINCT on varbit/bit (unhashable in PG recursive union).
+         (when (member :union ops)
+           (labels ((bit-type-p (ty)
+                      (and (stringp ty)
+                           (let ((u (string-upcase (pg-trim-ws ty))))
+                             (or (search "VARBIT" u)
+                                 (string= u "BIT")
+                                 (and (>= (length u) 4) (string= (subseq u 0 4) "BIT("))
+                                 (and (>= (length u) 11) (string= (subseq u 0 11) "BIT VARYING"))))))
+                    (expr-bit-p (e)
+                      (let ((found nil))
+                        (when e
+                          (walk-expr (lambda (x)
+                                       (when (and (not found)
+                                                  (asql.sql::cast-expr-p x)
+                                                  (bit-type-p (asql.sql::cast-expr-type x)))
+                                         (setq found t)))
+                                     e))
+                        found))
+                    (arm-has-bit-p (arm)
+                      (cond
+                        ((stmt-values-p arm)
+                         (some (lambda (row) (some #'expr-bit-p row)) (stmt-values-rows arm)))
+                        ((stmt-select-p arm)
+                         (some (lambda (it)
+                                 (and (select-item-p it)
+                                      (expr-bit-p (select-item-expr it))))
+                               (stmt-select-columns arm)))
+                        (t nil))))
+             (when (some #'arm-has-bit-p (butlast arms))
+               (error 'sql-unsupported-error :code "0A000"
+                      :message "could not implement recursive UNION"))))
+         (dolist (a (butlast arms))
+           (when (member name (%cte-stmt-refs a (list name)) :test #'string-equal)
+             (error 'sql-runtime-error :code "42P19"
+                    :message (format nil "circular reference: ~A" name)))))
        ;; ---- anchor: the arms before the recursive one, evaluated once ------
        (let ((cols nil)
              (anchor nil)
@@ -581,11 +1381,105 @@ Returns (values COLUMN-NAMES ROWS)."
                      (unless (= (length c) (length cols))
                        (error 'sql-runtime-error :code "42601"
                               :message "SELECTs to the left and right of UNION do not have the same number of result columns"))
-                     (setq anchor (setop-combine (nth (1- idx) ops) anchor rs))))))
+                     (setq anchor (%setop-combine-bag (nth (1- idx) ops) anchor rs))))))
            (incf idx))
          ;; the CTE's declared column names (if any) are what a self-reference
          ;; sees: install them before the recursive term ever runs
          (setq cols (cte-declared-columns def cols))
+         ;; ---- SEARCH / CYCLE path (PG only, untouched fast path otherwise) --
+         (let ((sc-state (%cte-sc-prepare def cols db params)))
+           (when sc-state
+             (let* ((base-ncols (length cols))
+                    (full-cols (getf sc-state :full-cols))
+                    (rec-op (car (last ops)))
+                    (working nil) ;; list of (aug-row . meta-plist)
+                    (result-head nil)
+                    (result-tail nil)
+                    (result-len 0)
+                    (seen (make-hash-table :test 'equal))
+                    (iter 0))
+               (labels ((append-row (r)
+                          (let ((cell (list r)))
+                            (if result-tail
+                                (setf (cdr result-tail) cell
+                                      result-tail cell)
+                                (setf result-head cell
+                                      result-tail cell))
+                            (incf result-len))))
+                 (dolist (ar anchor)
+                   (multiple-value-bind (aug-r meta)
+                       (%cte-sc-augment-row ar sc-state nil)
+                     (if (eq rec-op :union)
+                         (let ((k (row-value-key aug-r)))
+                           (unless (nth-value 1 (gethash k seen))
+                             (setf (gethash k seen) t)
+                             (append-row aug-r)
+                             (unless (getf meta :is-cyclic)
+                               (push (cons aug-r meta) working))))
+                         (progn
+                           (append-row aug-r)
+                           (unless (getf meta :is-cyclic)
+                             (push (cons aug-r meta) working))))))
+                 (setq working (nreverse working))
+                 (do ()
+                     ((or (null working)
+                          (and row-limit (>= result-len row-limit)))
+                      (return-from exec-cte-def
+                        (values full-cols (if row-limit
+                                              (subseq result-head 0 (min result-len row-limit))
+                                              result-head))))
+                   (incf iter)
+                   (when (> iter *recursive-cte-max-iterations*)
+                     (error 'sql-runtime-error :code "54001"
+                            :message (format nil "recursive query ~A exceeded the maximum of ~D iterations"
+                                             name *recursive-cte-max-iterations*)))
+                   (let ((next-working nil))
+                     (dolist (entry working)
+                       (when (and row-limit (>= result-len row-limit))
+                         (return))
+                       (let* ((p-row (car entry))
+                              (p-meta (cdr entry))
+                              (*cte-env* (acons name (cons (vec-copy full-cols)
+                                                           (list (vec-copy p-row)))
+                                                env)))
+                         (multiple-value-bind (rcols rrows)
+                             (exec-select last-arm db params nil)
+                           ;; In PG, SELECT * inside a recursive CTE arm expands
+                           ;; only to the base columns (not the SEARCH/CYCLE cols).
+                           (when (and (= (length rcols) (length full-cols))
+                                      (> (length full-cols) base-ncols)
+                                      (let ((match t))
+                                        (do ((i base-ncols (1+ i)))
+                                            ((>= i (length full-cols)) match)
+                                          (unless (string-equal (aref rcols i) (aref full-cols i))
+                                            (setq match nil)
+                                            (return nil)))))
+                             (setq rcols (subseq rcols 0 base-ncols))
+                             (setq rrows (mapcar (lambda (r) (subseq r 0 base-ncols)) rrows)))
+                           (unless (= (length rcols) base-ncols)
+                             (error 'sql-runtime-error :code "42601"
+                                    :message "SELECTs to the left and right of UNION do not have the same number of result columns"))
+                           (dolist (rr rrows)
+                             (when (and row-limit (>= result-len row-limit))
+                               (return))
+                             (multiple-value-bind (aug-r meta)
+                                 (%cte-sc-augment-row rr sc-state p-meta)
+                               (let ((keep (if (eq rec-op :union)
+                                               (let ((k (row-value-key aug-r)))
+                                                 (unless (nth-value 1 (gethash k seen))
+                                                   (setf (gethash k seen) t)
+                                                   t))
+                                               t)))
+                                 (when keep
+                                   (when (and (null row-limit)
+                                              (>= result-len *recursive-cte-max-rows*))
+                                     (error 'sql-runtime-error :code "54001"
+                                            :message (format nil "recursive query ~A produced more than ~D rows"
+                                                             name *recursive-cte-max-rows*)))
+                                   (append-row aug-r)
+                                   (unless (getf meta :is-cyclic)
+                                     (push (cons aug-r meta) next-working)))))))))
+                     (setq working (nreverse next-working))))))))
          ;; ---- fixpoint loop ------------------------------------------------
          (let* ((rec-op (car (last ops)))
                 (working (copy-list anchor))
@@ -666,8 +1560,35 @@ written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
   (let* ((env *cte-env*)
          (ctes (stmt-with-ctes stmt))
          (query (stmt-with-query stmt))
-         (tail-ctes ctes))
+         (tail-ctes ctes)
+         (*cte-search-seq-meta*
+           (if (some (lambda (c) (cte-def-search-clause c)) ctes)
+               (or *cte-search-seq-meta* (make-hash-table :test 'equal))
+               *cte-search-seq-meta*)))
     (setq tail-ctes (%check-mutual-recursion ctes))
+    (when (postgres-dialect-p)
+      (loop for rem on tail-ctes do
+        (let* ((c (car rem))
+               (rest (cdr rem))
+               (cname (cte-def-name c)))
+          (when (%cte-dml-without-returning-p (cte-def-query c))
+            (let ((referenced nil)
+                  (shadowed nil))
+              (dolist (other rest)
+                (when (%cte-stmt-refs (cte-def-query other) (list cname))
+                  (setq referenced t)
+                  (return))
+                (when (string-equal (cte-def-name other) cname)
+                  (setq shadowed t)
+                  (return)))
+              (when (and (not referenced)
+                         (not shadowed)
+                         (%cte-stmt-refs query (list cname)))
+                (setq referenced t))
+              (when referenced
+                (error 'sql-unsupported-error :code "0A000"
+                       :message (format nil "WITH query \"~A\" does not have a RETURNING clause"
+                                        cname))))))))
     (loop while tail-ctes do
       (let* ((c (car tail-ctes))
              (rest (cdr tail-ctes))
@@ -683,13 +1604,20 @@ written to the catalog.  Returns (values COLUMN-NAMES ROWS)."
         (let ((*cte-env* env))
           (multiple-value-bind (cols rows) (exec-cte-def c db params env lim)
             (let ((names (cte-def-columns c)))
-              (when names
+              (when (and names
+                         (not (and (postgres-dialect-p)
+                                   (or (cte-def-search-clause c)
+                                       (cte-def-cycle-clause c)))))
                 (let ((nv (list-to-vec names)))
                   (unless (= (length nv) (length cols))
-                    (error 'sql-runtime-error :code "42601"
-                           :message (format nil "table ~A has ~D values for ~D columns"
-                                            cname (length cols)
-                                            (length nv))))
+                    (error 'sql-runtime-error
+                           :code (if (postgres-dialect-p) "42P10" "42601")
+                           :message (if (postgres-dialect-p)
+                                        (format nil "WITH query \"~A\" has ~D columns available but ~D columns specified"
+                                                cname (length cols) (length nv))
+                                        (format nil "table ~A has ~D values for ~D columns"
+                                                cname (length cols)
+                                                (length nv)))))
                   (setq cols nv))))
             (setq env (acons cname
                              (cons (vec-copy cols) (mapcar #'vec-copy rows))
@@ -1459,6 +2387,182 @@ recorded in ORIG-MAP, never synthetic rowid/_rowid_/oid columns."
                                      out))))))))
                   (incf gidx))))
             (push (cons e (select-item-outname it)) out))))))
+
+(defun %expr-uses-tableoid-p (expr)
+  "True when EXPR references PostgreSQL system column tableoid."
+  (cond
+    ((null expr) nil)
+    ((col-expr-p expr)
+     (string-equal (col-expr-name expr) "tableoid"))
+    ((subquery-expr-p expr)
+     (%stmt-uses-tableoid-p (subquery-expr-query expr)))
+    ((exists-expr-p expr)
+     (%stmt-uses-tableoid-p (exists-expr-query expr)))
+    ((and (in-expr-p expr) (in-expr-query expr))
+     (or (%expr-uses-tableoid-p (in-expr-arg expr))
+         (%stmt-uses-tableoid-p (in-expr-query expr))))
+    ((and (quantified-expr-p expr) (quantified-expr-query expr))
+     (or (%expr-uses-tableoid-p (quantified-expr-left expr))
+         (%stmt-uses-tableoid-p (quantified-expr-query expr))))
+    (t (some #'%expr-uses-tableoid-p (expr-subexprs expr)))))
+
+(defun %from-uses-tableoid-p (ref)
+  "True when any JOIN ON expression in FROM item REF references tableoid."
+  (cond
+    ((null ref) nil)
+    ((join-ref-p ref)
+     (or (%from-uses-tableoid-p (join-ref-left ref))
+         (%from-uses-tableoid-p (join-ref-right ref))
+         (and (join-ref-on ref) (%expr-uses-tableoid-p (join-ref-on ref)))))
+    (t nil)))
+
+(defun %stmt-uses-tableoid-p (stmt)
+  "True when query STMT references PostgreSQL system column tableoid."
+  (cond
+    ((null stmt) nil)
+    ((stmt-select-p stmt)
+     (or (some (lambda (it) (%expr-uses-tableoid-p (select-item-expr it)))
+               (stmt-select-columns stmt))
+         (%from-uses-tableoid-p (stmt-select-from stmt))
+         (and (stmt-select-where stmt)
+              (%expr-uses-tableoid-p (stmt-select-where stmt)))
+         (some #'%expr-uses-tableoid-p (stmt-select-group-by stmt))
+         (and (stmt-select-having stmt)
+              (%expr-uses-tableoid-p (stmt-select-having stmt)))
+         (some (lambda (oi) (%expr-uses-tableoid-p (order-item-expr oi)))
+               (stmt-select-order-by stmt))
+         (and (stmt-select-limit stmt)
+              (%expr-uses-tableoid-p (stmt-select-limit stmt)))
+         (and (stmt-select-offset stmt)
+              (%expr-uses-tableoid-p (stmt-select-offset stmt)))))
+    ((stmt-setop-p stmt)
+     (or (%stmt-uses-tableoid-p (stmt-setop-left stmt))
+         (%stmt-uses-tableoid-p (stmt-setop-right stmt))))
+    ((stmt-with-p stmt)
+     (or (some (lambda (c) (%stmt-uses-tableoid-p (cte-def-query c)))
+               (stmt-with-ctes stmt))
+         (%stmt-uses-tableoid-p (stmt-with-query stmt))))
+    (t nil)))
+
+(defun %select-inherits-catalog-nonempty-p (db)
+  "O(1) lock-free check for whether DB has any registered INHERITS edges."
+  (or (and (boundp '*db-inherits*)
+           (let ((ht (gethash db (symbol-value '*db-inherits*))))
+             (and ht (> (hash-table-count ht) 0))))
+      (and (boundp '*db-temp-inherits*)
+           (let ((ht (gethash db (symbol-value '*db-temp-inherits*))))
+             (and ht (> (hash-table-count ht) 0))))))
+
+(defun %select-table-ref-inherits-info (db ref)
+  "When REF is a non-ONLY PG base table with INHERITS descendants, return
+(values PARENT-TBL PARENT-LC DESCENDANTS). Otherwise return NIL."
+  (when (and (postgres-dialect-p)
+             (%select-inherits-catalog-nonempty-p db)
+             (fboundp 'collect-inherits-descendants)
+             (table-ref-p ref)
+             (not (and (fboundp 'asql.sql::table-ref-only-p)
+                       (funcall 'asql.sql::table-ref-only-p ref))))
+    (let* ((name (table-ref-name ref))
+           (schema (asql.sql::table-ref-schema ref))
+           (s (and schema (string-downcase schema))))
+      (unless (and (pg-real-schema-name-p schema) (cte-lookup name))
+        (multiple-value-bind (kind obj) (relation-resolve db schema name)
+          (when (eq kind :table)
+            (let* ((allow-temp (or (null s) (string= s "temp") (string= s "pg_temp")))
+                   (parent-temp-p (and allow-temp
+                                       (not (null (gethash name (db-temp-tables db))))))
+                   (rel-name (if (and s (not allow-temp)
+                                      (not (member s '("main" "public") :test #'string=)))
+                                 (concatenate 'string s "." name)
+                                 name))
+                   (descs (funcall 'collect-inherits-descendants db rel-name :temp parent-temp-p)))
+              (when descs
+                (values obj (string-downcase rel-name) descs)))))))))
+
+(defun %inherits-from-has-descendants-p (db ref)
+  "True when FROM subtree REF contains any non-ONLY base table with INHERITS descendants."
+  (when (and (postgres-dialect-p)
+             (%select-inherits-catalog-nonempty-p db)
+             (fboundp 'collect-inherits-descendants))
+    (cond
+      ((null ref) nil)
+      ((table-ref-p ref)
+       (not (null (%select-table-ref-inherits-info db ref))))
+      ((join-ref-p ref)
+       (or (%inherits-from-has-descendants-p db (join-ref-left ref))
+           (%inherits-from-has-descendants-p db (join-ref-right ref))))
+      (t nil))))
+
+(defun %select-maybe-union-inherits (ref rs db)
+  "When REF is a non-ONLY PG base table with INHERITS descendants, append all
+descendants' rows aligned to the parent's column names (and populate per-row
+tableoid when *IMPLICIT-TABLEOID-ACTIVE* is true)."
+  (multiple-value-bind (parent-tbl parent-lc descs)
+      (%select-table-ref-inherits-info db ref)
+    (if (null descs)
+        rs
+        (let* ((g (first (rsource-groups rs)))
+               (alias (car g))
+               (pcols (cdr g))
+               (orig-pcols (or (and *implicit-rowid-orig-cols*
+                                    (gethash pcols *implicit-rowid-orig-cols*))
+                               pcols))
+               (plen (length pcols))
+               (need-tableoid (and *implicit-tableoid-active*
+                                   *implicit-rowid-orig-cols*
+                                   (null (position "tableoid" pcols :test #'string-equal))))
+               (out-cols (if need-tableoid
+                             (let ((v (make-array (1+ plen))))
+                               (replace v pcols)
+                               (setf (aref v plen) "tableoid")
+                               (setf (gethash v *implicit-rowid-orig-cols*) orig-pcols)
+                               v)
+                             pcols))
+               (parent-oid (when need-tableoid (pg-class-oid "r" parent-lc)))
+               (acc nil))
+          ;; Parent rows first (preserving parent scan order).
+          (dolist (prow (rsource-rows rs))
+            (if need-tableoid
+                (let ((nv (make-array (1+ plen))))
+                  (replace nv prow)
+                  (setf (aref nv plen) parent-oid)
+                  (push nv acc))
+                (push prow acc)))
+          ;; Descendant rows aligned by parent column names.
+          (dolist (spec descs)
+            (let* ((dname-lc (string-downcase (car spec)))
+                   (dtemp-p (not (null (cdr spec))))
+                   (desc-tbl (if dtemp-p
+                                 (gethash dname-lc (db-temp-tables db))
+                                 (find-table db dname-lc))))
+              (when desc-tbl
+                (let* ((dcols (table-col-name-vec desc-tbl))
+                       (didx-vec (make-array plen))
+                       (same-layout t)
+                       (desc-oid (when need-tableoid (pg-class-oid "r" dname-lc))))
+                  (dotimes (i plen)
+                    (let ((di (position (aref pcols i) dcols :test #'string=)))
+                      (setf (aref didx-vec i) di)
+                      (unless (eql di i)
+                        (setq same-layout nil))))
+                  (let ((exact-reuse (and same-layout
+                                          (not need-tableoid)
+                                          (= (length dcols) plen))))
+                    (dolist (drow (asql-table-rows desc-tbl))
+                      (if exact-reuse
+                          (push drow acc)
+                          (let ((nv (make-array (if need-tableoid (1+ plen) plen))))
+                            (dotimes (i plen)
+                              (let ((di (aref didx-vec i)))
+                                (setf (aref nv i)
+                                      (if (and di (< di (length drow)))
+                                          (aref drow di)
+                                          +sql-null+))))
+                            (when need-tableoid
+                              (setf (aref nv plen) desc-oid))
+                            (push nv acc)))))))))
+          (make-rsource :groups (list (cons alias out-cols))
+                        :rows (nreverse acc))))))
 
 (defun %resolve-simple-proj-cols (items cnames alias)
   "Resolve plain column-ref SELECT items to (values CIS OUTNAMES), or (values NIL NIL)."
@@ -2474,7 +3578,7 @@ Falls back to SORT-RECORDS otherwise."
                               (vb (aref (orow-values rb) c0)))
                           (if (and (integerp va) (integerp vb))
                               (if (eq d0 :desc) (> va vb) (< va vb))
-                              (< (order-compare-values va vb d0 n0 co0) 0)))))))
+                              (< (%cte-sc-order-compare va vb d0 n0 co0) 0)))))))
       ((= nk 2)
        (let ((c0 (aref kcis 0)) (d0 (aref kdirs 0)) (n0 (aref knulls 0)) (co0 (aref kcolls 0))
              (c1 (aref kcis 1)) (d1 (aref kdirs 1)) (n1 (aref knulls 1)) (co1 (aref kcolls 1)))
@@ -2488,14 +3592,14 @@ Falls back to SORT-RECORDS otherwise."
                                          (cond ((< a0 b0) (if (eq d0 :desc) 1 -1))
                                                ((> a0 b0) (if (eq d0 :desc) -1 1))
                                                (t 0))
-                                         (order-compare-values a0 b0 d0 n0 co0))))
+                                         (%cte-sc-order-compare a0 b0 d0 n0 co0))))
                           (if (/= cmp0 0)
                               (< cmp0 0)
                               (let ((a1 (aref xa c1))
                                     (b1 (aref xb c1)))
                                 (if (and (integerp a1) (integerp b1))
                                     (if (eq d1 :desc) (> a1 b1) (< a1 b1))
-                                    (< (order-compare-values a1 b1 d1 n1 co1) 0)))))))))
+                                    (< (%cte-sc-order-compare a1 b1 d1 n1 co1) 0)))))))))
       ((= nk 3)
        (let ((c0 (aref kcis 0)) (d0 (aref kdirs 0)) (n0 (aref knulls 0)) (co0 (aref kcolls 0))
              (c1 (aref kcis 1)) (d1 (aref kdirs 1)) (n1 (aref knulls 1)) (co1 (aref kcolls 1))
@@ -2510,7 +3614,7 @@ Falls back to SORT-RECORDS otherwise."
                                          (cond ((< a0 b0) (if (eq d0 :desc) 1 -1))
                                                ((> a0 b0) (if (eq d0 :desc) -1 1))
                                                (t 0))
-                                         (order-compare-values a0 b0 d0 n0 co0))))
+                                         (%cte-sc-order-compare a0 b0 d0 n0 co0))))
                           (if (/= cmp0 0)
                               (< cmp0 0)
                               (let* ((a1 (aref xa c1))
@@ -2519,14 +3623,14 @@ Falls back to SORT-RECORDS otherwise."
                                                (cond ((< a1 b1) (if (eq d1 :desc) 1 -1))
                                                      ((> a1 b1) (if (eq d1 :desc) -1 1))
                                                      (t 0))
-                                               (order-compare-values a1 b1 d1 n1 co1))))
+                                               (%cte-sc-order-compare a1 b1 d1 n1 co1))))
                                 (if (/= cmp1 0)
                                     (< cmp1 0)
                                     (let ((a2 (aref xa c2))
                                           (b2 (aref xb c2)))
                                       (if (and (integerp a2) (integerp b2))
                                           (if (eq d2 :desc) (> a2 b2) (< a2 b2))
-                                          (< (order-compare-values a2 b2 d2 n2 co2) 0)))))))))))
+                                          (< (%cte-sc-order-compare a2 b2 d2 n2 co2) 0)))))))))))
       (t
        (stable-sort records
                     (lambda (ra rb)
@@ -2542,9 +3646,9 @@ Falls back to SORT-RECORDS otherwise."
                                           (cond ((< va vb) (if (eq dj :desc) 1 -1))
                                                 ((> va vb) (if (eq dj :desc) -1 1))
                                                 (t 0))
-                                          (order-compare-values va vb dj
-                                                                (aref knulls j)
-                                                                (aref kcolls j)))))
+                                          (%cte-sc-order-compare va vb dj
+                                                                 (aref knulls j)
+                                                                 (aref kcolls j)))))
                             (when (/= cmp 0)
                               (return (< cmp 0))))))))))))
 
@@ -3692,7 +4796,7 @@ or :BAIL."
                               (vb (aref xb c0)))
                           (if (and (integerp va) (integerp vb))
                               (if (eq d0 :desc) (> va vb) (< va vb))
-                              (< (order-compare-values va vb d0 n0 co0) 0)))))))
+                              (< (%cte-sc-order-compare va vb d0 n0 co0) 0)))))))
       (t
        (stable-sort out
                     (lambda (xa xb)
@@ -5781,6 +6885,8 @@ Returns (values OUTNAMES ROWS T) on match, or (values NIL NIL NIL) to fall back.
                   (walk (join-ref-left r))
                   (walk (join-ref-right r)))
                  ((subquery-ref-p r)
+                  nil)
+                 ((tvf-ref-p r)
                   nil))))
       (walk ref))
     (values q u)))
@@ -5803,12 +6909,12 @@ replace `public.t` with `main.t` when `t` resolves as a real main relation."
                         :message (format nil "no such table: ~A" name))))
            ref)))
     ((join-ref-p ref)
-     (asql.sql::make-join-ref :type (join-ref-type ref)
-                              :left (%rewrite-mixed-schema-cte-join (join-ref-left ref) db)
-                              :right (%rewrite-mixed-schema-cte-join (join-ref-right ref) db)
-                              :on (join-ref-on ref)
-                              :using (join-ref-using ref)
-                              :natural (join-ref-natural ref)))
+     (let ((nr (asql.sql::copy-join-ref ref)))
+       (setf (asql.sql::join-ref-left nr)
+             (%rewrite-mixed-schema-cte-join (join-ref-left ref) db)
+             (asql.sql::join-ref-right nr)
+             (%rewrite-mixed-schema-cte-join (join-ref-right ref) db))
+       nr))
     (t ref)))
 
 (defun %select-index-source (db ref where params)
@@ -5818,16 +6924,1201 @@ replace `public.t` with `main.t` when `t` resolves as a real main relation."
         (index-source db ref where params))
       (index-source db ref where params)))
 
-(defun %select-build-from (ref db params outers)
-  "Call BUILD-FROM without ever resolving a schema-qualified table reference to a CTE."
+(defun %from-has-tvf-or-lateral-p (ref)
+  "True when FROM subtree REF contains a `tvf-ref' or a LATERAL `subquery-ref'."
   (cond
+    ((null ref) nil)
+    ((tvf-ref-p ref) t)
+    ((subquery-ref-p ref) (and (subquery-ref-lateral ref) t))
+    ((join-ref-p ref)
+     (or (%from-has-tvf-or-lateral-p (join-ref-left ref))
+         (%from-has-tvf-or-lateral-p (join-ref-right ref))))
+    (t nil)))
+
+(defun %tvf-split-type-schema (type-name)
+  "Split TYPE-NAME like \"public.t\" into (values schema-or-nil name)."
+  (let* ((s (string-trim '(#\Space #\Tab #\Newline #\Return) (sql-to-text type-name)))
+         (dot (position #\. s :from-end t)))
+    (if dot
+        (values (string-downcase (string-trim '(#\Space #\") (subseq s 0 dot)))
+                (string-downcase (string-trim '(#\Space #\") (subseq s (1+ dot)))))
+        (values nil (string-downcase (string-trim '(#\Space #\") s))))))
+
+(defun %tvf-resolve-table-cols (db type-name)
+  "Resolve TYPE-NAME (from NULL::tbl) to a list of COLINFO structs.
+In PostgreSQL dialect, falls back to registered CREATE TYPE composite types
+when no matching table exists."
+  (multiple-value-bind (schema tname) (%tvf-split-type-schema type-name)
+    (let ((tbl (cond
+                 ((and schema (string-equal schema "pg_temp"))
+                  (when (fboundp 'db-temp-tables)
+                    (gethash (string-downcase tname) (db-temp-tables db))))
+                 (t
+                  (multiple-value-bind (kind obj) (relation-resolve db schema tname)
+                    (when (eq kind :table) obj))))))
+      (when (and (null tbl) (null schema))
+        (setq tbl (find-table-for-query db tname)))
+      (when (and (null tbl)
+                 (postgres-dialect-p)
+                 (fboundp 'resolve-composite-type-fields))
+        (let* ((lookup-name (if schema (format nil "~A.~A" schema tname) tname))
+               (resolved (funcall 'resolve-composite-type-fields db lookup-name)))
+          (when (and (consp resolved) (eq (car resolved) :composite))
+            (return-from %tvf-resolve-table-cols
+              (mapcar (lambda (f)
+                        (make-colinfo :name (car f) :type (cdr f)))
+                      (second resolved))))))
+      (unless tbl
+        (error 'sql-runtime-error :code "42704"
+               :message (format nil "type \"~A\" does not exist" type-name)))
+      (coerce (asql-table-columns tbl) 'list))))
+
+(defun %tvf-record-cast-p (base-arg)
+  "True when BASE-ARG is a cast to anonymous PostgreSQL RECORD type."
+  (and (cast-expr-p base-arg)
+       (stringp (cast-expr-type base-arg))
+       (string-equal (string-trim '(#\Space #\Tab #\Newline #\Return #\")
+                                  (cast-expr-type base-arg))
+                     "record")))
+
+(defun %tvf-anon-row-arg-p (base-arg)
+  "True when BASE-ARG is an uncast ROW(...) constructor."
+  (or (row-expr-p base-arg)
+      (and (func-expr-p base-arg)
+           (stringp (func-expr-name base-arg))
+           (string-equal (func-expr-name base-arg) "row"))))
+
+(defun %tvf-norm-type-name (ty)
+  "Normalize common PG type aliases for anonymous-record column-def matching."
+  (let ((s (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return #\") (or ty "")))))
+    (cond
+      ((member s '("int" "int4" "integer") :test #'string=) "integer")
+      ((member s '("int8" "bigint") :test #'string=) "bigint")
+      ((member s '("int2" "smallint") :test #'string=) "smallint")
+      ((member s '("bool" "boolean") :test #'string=) "boolean")
+      ((member s '("float8" "double precision") :test #'string=) "double precision")
+      ((member s '("float4" "real") :test #'string=) "real")
+      (t s))))
+
+(defun %tvf-anon-row-expr-type (e)
+  "Best-effort PG type name for an element of an anonymous ROW(...) argument."
+  (cond
+    ((cast-expr-p e) (%tvf-norm-type-name (cast-expr-type e)))
+    ((lit-expr-p e)
+     (let ((v (lit-expr-value e)))
+       (cond
+         ((integerp v) "integer")
+         ((stringp v) "text")
+         ((floatp v) "double precision")
+         (t "unknown"))))
+    (t nil)))
+
+(defun %tvf-check-anon-row-col-types (base-arg col-types)
+  "Raise SQLSTATE 42804 when an anonymous ROW(...) base argument's arity or
+known element types do not match query-specified COL-TYPES."
+  (let ((items (if (func-expr-p base-arg)
+                   (func-expr-args base-arg)
+                   (%row-like-items base-arg))))
+    (unless (= (length items) (length col-types))
+      (error 'sql-runtime-error :code "42804"
+             :message "function return row and query-specified return row do not match"))
+    (loop for item in items
+          for cty in col-types
+          for ity = (%tvf-anon-row-expr-type item)
+          when (and ity
+                    (not (string= ity "unknown"))
+                    (not (string= ity (%tvf-norm-type-name cty))))
+            do (error 'sql-runtime-error :code "42804"
+                      :message "function return row and query-specified return row do not match"))))
+
+(defun %tvf-resolve-record-specs (ref has-base-p base-arg db)
+  "Resolve (values col-specs default-col-names) for json(b)_populate_record* /
+json(b)_to_record* calls."
+  (let ((col-aliases (tvf-ref-col-aliases ref))
+        (col-types (tvf-ref-col-types ref)))
+    (cond
+      ((and has-base-p col-aliases col-types (%tvf-anon-row-arg-p base-arg))
+       (%tvf-check-anon-row-col-types base-arg col-types)
+       (values (mapcar #'cons col-aliases col-types)
+               (copy-list col-aliases)))
+      ((and has-base-p col-aliases col-types (not (%tvf-record-cast-p base-arg)))
+       (error 'sql-runtime-error :code "42601"
+              :message "a column definition list is redundant for a function returning a named composite type"))
+      ((and col-aliases col-types (= (length col-aliases) (length col-types)))
+       (values (mapcar #'cons col-aliases col-types)
+               (copy-list col-aliases)))
+      ((and has-base-p (cast-expr-p base-arg))
+       (when (%tvf-record-cast-p base-arg)
+         (error 'sql-runtime-error :code "0A000"
+                :message "record type has not been registered"))
+       (let* ((cols (%tvf-resolve-table-cols db (cast-expr-type base-arg)))
+              (names (mapcar #'colinfo-name cols)))
+         (values cols names)))
+      (t
+       (error 'sql-runtime-error :code "42601"
+              :message "a column definition list is required for functions returning \"record\"")))))
+
+(defun %tvf-eval-generate-series (args ec)
+  "Execute generate_series(start, stop [, step]) as a FROM table-valued function."
+  (let ((n (length args)))
+    (unless (or (= n 2) (= n 3))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function generate_series with ~D arguments does not exist" n)))
+    (let* ((vec (%pg-eval-gs-vec args ec))
+           (len (length vec))
+           (rows nil))
+      (dotimes (i len)
+        (push (vector (aref vec i)) rows))
+      (values (list "generate_series") (nreverse rows)))))
+
+(defun %pg-parse-vector-elems (val int2-p)
+  "Split a PG int2vector/oidvector text value into a list of integer elements."
+  (let* ((str (sql-to-text val))
+         (n (length str))
+         (i 0)
+         (out nil))
+    (loop
+      (loop while (and (< i n) (sql-ws-p (char str i))) do (incf i))
+      (when (>= i n) (return (nreverse out)))
+      (let ((start i))
+        (loop while (and (< i n) (not (sql-ws-p (char str i)))) do (incf i))
+        (let* ((tok (subseq str start i))
+               (num (pg-parse-integer tok (if int2-p "smallint" "bigint"))))
+          (if int2-p
+              (push (pg-int-cast-result num "INT2") out)
+              (progn
+                (when (or (< num -2147483648) (> num 4294967295))
+                  (error 'sql-runtime-error :code "22003"
+                         :message (format nil "value \"~A\" is out of range for type oid" tok)))
+                (push (logand num #xFFFFFFFF) out))))))))
+
+(defun %pg-unnest-vector-type (arg raw-arg from ec)
+  "Return \"INT2VECTOR\" or \"OIDVECTOR\" when unnest argument is vector-typed, else NIL."
+  (or (%pg-vector-ast-p arg ec)
+      (and raw-arg (%pg-vector-ast-p raw-arg ec))
+      (and raw-arg from (col-expr-p raw-arg)
+           (let ((ty (%pg-from-find-col-type from (col-expr-table raw-arg) (col-expr-name raw-arg) ec)))
+             (when (and ty (%pg-vector-type-name-p ty))
+               (string-upcase (pg-trim-ws ty)))))))
+
+(defun %tvf-eval-unnest (args ec)
+  "Execute unnest(arr [, ...]) as a FROM table-valued function."
+  (let ((nargs (length args)))
+    (when (zerop nargs)
+      (error 'sql-runtime-error :code "42883"
+             :message "function unnest() does not exist"))
+    (let ((arg-lists nil)
+          (max-len 0))
+      (dolist (arg args)
+        (let ((val (eval-expr arg ec)))
+          (if (sql-null-p val)
+              (push nil arg-lists)
+              (let* ((arr-ty (%pg-array-declared-type arg ec))
+                     (vec-ty (unless arr-ty (%pg-vector-ast-p arg ec))))
+                (if vec-ty
+                    (let ((converted (%pg-parse-vector-elems val (string= vec-ty "INT2VECTOR"))))
+                      (when (> (length converted) max-len)
+                        (setq max-len (length converted)))
+                      (push converted arg-lists))
+                    (let* ((elem-ty (when arr-ty (%pg-array-elem-type arr-ty)))
+                           (elems (multiple-value-bind (tree dims)
+                                      (%pg-array-parse-with-bounds val)
+                                    (if (null dims)
+                                        nil
+                                        (%pg-flatten-array-tree tree (length dims)))))
+                           (converted
+                             (mapcar (lambda (el)
+                                       (cond
+                                         ((or (null el) (eq el :null) (sql-null-p el))
+                                          +sql-null+)
+                                         (elem-ty
+                                          (eval-expr (make-cast-expr
+                                                      :arg (make-lit-expr :value el)
+                                                      :type elem-ty)
+                                                     ec))
+                                         (t el)))
+                                     elems)))
+                      (when (> (length converted) max-len)
+                        (setq max-len (length converted)))
+                      (push converted arg-lists)))))))
+      (setq arg-lists (nreverse arg-lists))
+      (let ((rows nil)
+            (vecs (mapcar (lambda (l) (coerce l 'vector)) arg-lists)))
+        (dotimes (i max-len)
+          (let ((row (make-array nargs :initial-element +sql-null+))
+                (j 0))
+            (dolist (v vecs)
+              (when (< i (length v))
+                (setf (aref row j) (aref v i)))
+              (incf j))
+            (push row rows)))
+        (values (make-list nargs :initial-element "unnest")
+                (nreverse rows))))))
+
+(defun %tvf-eval-string-to-table (args ec)
+  "Execute string_to_table(str, delim [, null_str]) as a FROM table-valued function."
+  (let ((n (length args)))
+    (unless (or (= n 2) (= n 3))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function string_to_table with ~D arguments does not exist" n)))
+    (let ((str (eval-expr (first args) ec))
+          (delim (eval-expr (second args) ec))
+          (null-str (when (= n 3) (eval-expr (third args) ec))))
+      (when (sql-null-p str)
+        (return-from %tvf-eval-string-to-table
+          (values (list "string_to_table") nil)))
+      (let* ((s (sql-to-text str))
+             (slen (length s))
+             (ns (when (and null-str (not (sql-null-p null-str)))
+                   (sql-to-text null-str)))
+             (rows nil))
+        (cond
+          ((zerop slen)
+           nil)
+          ((sql-null-p delim)
+           (dotimes (i slen)
+             (let ((ch (subseq s i (1+ i))))
+               (push (vector (if (and ns (string= ch ns)) +sql-null+ ch)) rows))))
+          (t
+           (let* ((d (sql-to-text delim))
+                  (dlen (length d)))
+             (if (zerop dlen)
+                 (push (vector (if (and ns (string= s ns)) +sql-null+ s)) rows)
+                 (let ((pos 0))
+                   (loop
+                     (let ((hit (search d s :start2 pos)))
+                       (if hit
+                           (let ((part (subseq s pos hit)))
+                             (push (vector (if (and ns (string= part ns)) +sql-null+ part)) rows)
+                             (setq pos (+ hit dlen)))
+                           (let ((part (subseq s pos slen)))
+                             (push (vector (if (and ns (string= part ns)) +sql-null+ part)) rows)
+                             (return))))))))))
+        (values (list "string_to_table") (nreverse rows))))))
+
+(defun %tvf-eval-regexp-split-to-table (args ec)
+  "Execute regexp_split_to_table(str, pattern [, flags]) as a FROM TVF (PG 17)."
+  (let ((n (length args)))
+    (unless (or (= n 2) (= n 3))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function regexp_split_to_table with ~D arguments does not exist" n)))
+    (let ((eval-args (mapcar (lambda (a) (eval-expr a ec)) args)))
+      (when (some #'sql-null-p eval-args)
+        (return-from %tvf-eval-regexp-split-to-table
+          (values (list "regexp_split_to_table") nil)))
+      (let* ((text (sql-to-text (first eval-args)))
+             (pat (sql-to-text (second eval-args)))
+             (flags-str (if (= n 3) (sql-to-text (third eval-args)) ""))
+             (fl (%rx-parse-flags flags-str nil "regexp_split_to_table")))
+        (multiple-value-bind (ast ncaps) (%rx-compile pat fl)
+          (let ((slen (length text))
+                (search-pos 0)
+                (last-end 0)
+                (rows nil))
+            (loop while (<= search-pos slen) do
+              (multiple-value-bind (ms me caps) (%rx-find-next ast ncaps text search-pos fl)
+                (declare (ignore caps))
+                (unless ms (return))
+                (if (= ms me)
+                    (progn
+                      (when (= me slen) (return))
+                      (when (> ms last-end)
+                        (push (vector (subseq text last-end ms)) rows)
+                        (setq last-end me))
+                      (setq search-pos (1+ me)))
+                    (progn
+                      (push (vector (subseq text last-end ms)) rows)
+                      (setq last-end me
+                            search-pos me)))))
+            (push (vector (subseq text last-end slen)) rows)
+            (values (list "regexp_split_to_table") (nreverse rows))))))))
+
+(defun %tvf-apply-ordinality-and-aliases (ref base-cols rows)
+  "Apply optional WITH ORDINALITY and AS alias(col1, ...) to TVF output."
+  (let* ((ord-p (tvf-ref-ordinality ref))
+         (cols (if ord-p
+                   (append base-cols (list "ordinality"))
+                   (copy-list base-cols)))
+         (out-rows (if ord-p
+                       (let ((acc nil)
+                             (idx 1))
+                         (dolist (rv rows (nreverse acc))
+                           (let* ((n (length rv))
+                                  (nv (make-array (1+ n))))
+                             (replace nv rv)
+                             (setf (aref nv n) idx)
+                             (push nv acc)
+                             (incf idx))))
+                       rows))
+         (col-aliases (tvf-ref-col-aliases ref))
+         (col-vec (coerce cols 'vector))
+         (alias (or (tvf-ref-alias ref)
+                    (string-downcase (tvf-ref-name ref)))))
+    (cond
+      (col-aliases
+       (when (> (length col-aliases) (length col-vec))
+         (error 'sql-runtime-error :code "42P10"
+                :message (format nil "table \"~A\" has ~D columns available but ~D columns specified"
+                                 alias (length col-vec) (length col-aliases))))
+       (let ((i 0))
+         (dolist (ca col-aliases)
+           (setf (aref col-vec i) ca)
+           (incf i))))
+      ((and (postgres-dialect-p)
+            (tvf-ref-alias ref)
+            (string-equal (tvf-ref-name ref) "regexp_split_to_table")
+            (= (length base-cols) 1))
+       (setf (aref col-vec 0) (tvf-ref-alias ref))))
+    (make-rsource :groups (list (cons alias col-vec))
+                  :rows out-rows)))
+
+(defun %tvf-expect-arity (fname args expected)
+  (unless (= (length args) expected)
+    (error 'sql-runtime-error :code "42883"
+           :message (format nil "function ~A with ~D arguments does not exist"
+                            fname (length args)))))
+
+(defun %tvf-eval-populate-base-row (base-arg ec)
+  "Evaluate BASE-ARG for json(b)_populate_record*(base, doc).
+Avoids failing on NULL::composite_type or ROW(...)::composite_type casts
+after %tvf-resolve-record-specs has already validated the target type."
+  (cond
+    ((and (cast-expr-p base-arg)
+          (lit-expr-p (cast-expr-arg base-arg))
+          (sql-null-p (lit-expr-value (cast-expr-arg base-arg))))
+     nil)
+    ((and (postgres-dialect-p)
+          (cast-expr-p base-arg)
+          (let ((inner (cast-expr-arg base-arg)))
+            (or (row-expr-p inner)
+                (and (func-expr-p inner)
+                     (stringp (func-expr-name inner))
+                     (string-equal (func-expr-name inner) "row")))))
+     (let ((inner (cast-expr-arg base-arg)))
+       (if (func-expr-p inner)
+           (map 'vector (lambda (a) (eval-expr a ec)) (func-expr-args inner))
+           (let ((val (eval-expr inner ec)))
+             (unless (sql-null-p val) val)))))
+    (t
+     (let ((base-val (eval-expr base-arg ec)))
+       (unless (sql-null-p base-val) base-val)))))
+
+(defun %pg-json-input-ended-unexpectedly-p (s)
+  "True when JSON text S fails with an unexpected EOF (matching PG 17.12
+jsonapi.c detail \"The input string ended unexpectedly.\") rather than a
+syntax error before end-of-input."
+  (let ((n (length s))
+        (i 0))
+    (labels ((ws ()
+               (loop while (and (< i n)
+                                (let ((c (char s i)))
+                                  (or (char= c #\Space) (char= c #\Tab)
+                                      (char= c #\Newline) (char= c #\Return))))
+                     do (incf i)))
+             (eof-fail () (throw 'json-eof t))
+             (syn-fail () (throw 'json-eof nil))
+             (parse-str ()
+               (when (>= i n) (eof-fail))
+               (unless (char= (char s i) #\") (syn-fail))
+               (incf i)
+               (loop
+                 (when (>= i n) (eof-fail))
+                 (let ((c (char s i)))
+                   (cond
+                     ((char= c #\") (incf i) (return))
+                     ((char= c #\\)
+                      (incf i)
+                      (when (>= i n) (eof-fail))
+                      (let ((ec (char s i)))
+                        (cond
+                          ((member ec '(#\" #\\ #\/ #\b #\f #\n #\r #\t))
+                           (incf i))
+                          ((char= ec #\u)
+                           (incf i)
+                           (dotimes (k 4)
+                             (when (>= i n) (eof-fail))
+                             (unless (digit-char-p (char s i) 16) (syn-fail))
+                             (incf i)))
+                          (t (syn-fail)))))
+                     ((< (char-code c) 32) (syn-fail))
+                     (t (incf i))))))
+             (parse-lit (lit)
+               (dotimes (k (length lit))
+                 (when (>= i n) (syn-fail))
+                 (unless (char= (char s i) (char lit k)) (syn-fail))
+                 (incf i)))
+             (parse-num ()
+               (when (and (< i n) (char= (char s i) #\-)) (incf i))
+               (when (>= i n) (syn-fail))
+               (cond
+                 ((char= (char s i) #\0) (incf i))
+                 ((and (char>= (char s i) #\1) (char<= (char s i) #\9))
+                  (incf i)
+                  (loop while (and (< i n) (digit-char-p (char s i))) do (incf i)))
+                 (t (syn-fail)))
+               (when (and (< i n) (char= (char s i) #\.))
+                 (incf i)
+                 (let ((ds i))
+                   (loop while (and (< i n) (digit-char-p (char s i))) do (incf i))
+                   (when (= i ds) (syn-fail))))
+               (when (and (< i n) (let ((c (char s i))) (or (char= c #\e) (char= c #\E))))
+                 (incf i)
+                 (when (and (< i n) (let ((c (char s i))) (or (char= c #\+) (char= c #\-))))
+                   (incf i))
+                 (let ((ds i))
+                   (loop while (and (< i n) (digit-char-p (char s i))) do (incf i))
+                   (when (= i ds) (syn-fail)))))
+             (parse-val (depth)
+               (when (> depth 500) (syn-fail))
+               (ws)
+               (when (>= i n) (eof-fail))
+               (let ((c (char s i)))
+                 (cond
+                   ((char= c #\{)
+                    (incf i) (ws)
+                    (when (>= i n) (eof-fail))
+                    (if (char= (char s i) #\})
+                        (incf i)
+                        (loop
+                          (ws)
+                          (when (>= i n) (eof-fail))
+                          (parse-str)
+                          (ws)
+                          (when (>= i n) (eof-fail))
+                          (unless (char= (char s i) #\:) (syn-fail))
+                          (incf i)
+                          (parse-val (1+ depth))
+                          (ws)
+                          (when (>= i n) (eof-fail))
+                          (cond
+                            ((char= (char s i) #\,) (incf i))
+                            ((char= (char s i) #\}) (incf i) (return))
+                            (t (syn-fail))))))
+                   ((char= c #\[)
+                    (incf i) (ws)
+                    (when (>= i n) (eof-fail))
+                    (if (char= (char s i) #\])
+                        (incf i)
+                        (loop
+                          (parse-val (1+ depth))
+                          (ws)
+                          (when (>= i n) (eof-fail))
+                          (cond
+                            ((char= (char s i) #\,) (incf i))
+                            ((char= (char s i) #\]) (incf i) (return))
+                            (t (syn-fail))))))
+                   ((char= c #\") (parse-str))
+                   ((char= c #\t) (parse-lit "true"))
+                   ((char= c #\f) (parse-lit "false"))
+                   ((char= c #\n) (parse-lit "null"))
+                   (t (parse-num))))))
+      (catch 'json-eof
+        (parse-val 0)
+        nil))))
+
+(defun %pg-json-error-detail (s code)
+  (when (and code (string= code "22P02")
+             (%pg-json-input-ended-unexpectedly-p s))
+    "The input string ended unexpectedly."))
+
+(defun %pg-validate-input-error-info (s raw-ty)
+  "Validate S against PostgreSQL type string RAW-TY using Arterial's own type
+parsers/validators.  Returns (VALUES NIL NIL NIL) when valid, or
+(VALUES SQLSTATE MESSAGE DETAIL) when input parsing fails.  Invalid type names
+and invalid type modifiers signal SQL-RUNTIME-ERROR directly, matching PG 17."
+  (multiple-value-bind (norm typmods arr-suffix)
+      (%extra-pg-parse-type-typmod raw-ty)
+    (when arr-suffix
+      (if (fboundp '%pg-cast-array)
+          (let* ((base-canon (cond ((string= norm "time with time zone") "timetz")
+                                   ((string= norm "time without time zone") "time")
+                                   ((string= norm "timestamp with time zone") "timestamptz")
+                                   ((string= norm "timestamp without time zone") "timestamp")
+                                   (t norm)))
+                 (arr-ty (if typmods
+                             (format nil "~A(~{~D~^,~})[]" base-canon typmods)
+                             (concatenate 'string base-canon "[]"))))
+            (return-from %pg-validate-input-error-info
+              (multiple-value-bind (code msg unknown-p)
+                  (handler-case
+                      (multiple-value-bind (_ handled)
+                          (%pg-cast-array s arr-ty)
+                        (declare (ignore _))
+                        (if handled
+                            (values nil nil nil)
+                            (values nil nil t)))
+                    (sql-runtime-error (c)
+                      (values (asql-error-code c) (asql-error-message c) nil)))
+                (if unknown-p
+                    (error 'sql-runtime-error :code "42704"
+                           :message (format nil "type \"~A\" does not exist" raw-ty))
+                    (values code msg)))))
+          (error 'sql-runtime-error :code "42704"
+                 :message (format nil "type \"~A\" does not exist" raw-ty))))
+    (flet ((catch-err (thunk)
+             (handler-case (progn (funcall thunk) (values nil nil))
+               (sql-runtime-error (c)
+                 (values (asql-error-code c) (asql-error-message c))))))
+      (cond
+        ((member norm '("bool" "boolean") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "22023"
+                  :message "type modifier is not allowed for type \"boolean\""))
+         (catch-err (lambda () (pg-parse-boolean s))))
+        ((member norm '("int2" "smallint") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (catch-err (lambda () (pg-int-cast-result (pg-parse-integer s "smallint") "INT2"))))
+        ((member norm '("int4" "int" "integer") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (catch-err (lambda () (pg-int-cast-result (pg-parse-integer s "integer") "INT4"))))
+        ((member norm '("int8" "bigint") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (catch-err (lambda () (pg-int-cast-result (pg-parse-integer s "bigint") "INT8"))))
+        ((member norm '("float4" "real") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (catch-err (lambda () (pg-coerce-float4 (pg-parse-float s "real") s))))
+        ((member norm '("float8" "float" "double precision") :test #'string=)
+         (when (and typmods (string/= norm "float"))
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (catch-err (lambda () (pg-parse-float s "double precision"))))
+        ((member norm '("numeric" "decimal") :test #'string=)
+         (when typmods
+           (when (> (length typmods) 2)
+             (error 'sql-runtime-error :code "22023"
+                    :message "NUMERIC type modifier takes at most 2 arguments"))
+           (let ((p (first typmods)))
+             (when (or (< p 1) (> p 1000))
+               (error 'sql-runtime-error :code "22023"
+                      :message (format nil "NUMERIC precision ~D must be between 1 and 1000" p)))))
+         (catch-err
+           (lambda ()
+             (%extra-pg-valid-numeric-p s)
+             (when (and typmods
+                        (not (%extra-pg-numeric-fits-typmod-p s (first typmods)
+                                                              (or (second typmods) 0))))
+               (error 'sql-runtime-error :code "22003"
+                      :message "numeric field overflow")))))
+        ((member norm '("varchar" "character varying" "char" "character" "bpchar")
+                 :test #'string=)
+         (when typmods
+           (when (> (length typmods) 1)
+             (error 'sql-runtime-error :code "22023"
+                    :message (format nil "type modifier for ~A takes 1 argument" norm)))
+           (when (< (first typmods) 1)
+             (let ((disp (cond ((member norm '("varchar" "character varying") :test #'string=) "varchar")
+                               (t "char"))))
+               (error 'sql-runtime-error :code "22023"
+                      :message (format nil "length for type ~A must be at least 1" disp)))))
+         (cond
+           ((find (code-char 0) s)
+            (values "22021" "invalid byte sequence for encoding \"UTF8\": 0x00"))
+           ((and typmods (> (length (string-right-trim '(#\Space) s)) (first typmods)))
+            (values "22001"
+                    (format nil "value too long for type ~A(~D)"
+                            (if (member norm '("varchar" "character varying") :test #'string=)
+                                "character varying" "character")
+                            (first typmods))))
+           (t (values nil nil))))
+        ((member norm '("text" "name") :test #'string=)
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message (format nil "type modifier is not allowed for type \"~A\"" norm)))
+         (if (find (code-char 0) s)
+             (values "22021" "invalid byte sequence for encoding \"UTF8\": 0x00")
+             (values nil nil)))
+        ((string= norm "bytea")
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message "type modifier is not allowed for type \"bytea\""))
+         (catch-err (lambda () (pg-parse-bytea s))))
+        ((string= norm "json")
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message "type modifier is not allowed for type \"json\""))
+         (multiple-value-bind (code msg)
+             (catch-err
+               (lambda ()
+                 (let ((*json-pg-strict-unicode* nil))
+                   (json-parse-document s))))
+           (values code msg (%pg-json-error-detail s code))))
+        ((string= norm "jsonb")
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message "type modifier is not allowed for type \"jsonb\""))
+         (multiple-value-bind (code msg)
+             (catch-err (lambda () (%pg-jsonb-parse s "jsonb")))
+           (values code msg (%pg-json-error-detail s code))))
+        ((member norm '("timetz" "time with time zone") :test #'string=)
+         (when typmods
+           (when (or (> (length typmods) 1) (< (first typmods) 0))
+             (error 'sql-runtime-error :code "22023"
+                    :message "invalid type modifier for time with time zone")))
+         (catch-err (lambda () (%extra-pg-valid-timetz-p s))))
+        ((member norm '("time" "time without time zone") :test #'string=)
+         (when typmods
+           (when (or (> (length typmods) 1) (< (first typmods) 0))
+             (error 'sql-runtime-error :code "22023"
+                    :message "invalid type modifier for time")))
+         (catch-err (lambda () (%extra-pg-valid-time-part-p s))))
+        ((string= norm "interval")
+         (if (fboundp '%pg-parse-and-format-interval)
+             (catch-err (lambda () (%pg-parse-and-format-interval s)))
+             (values "22007" (format nil "invalid input syntax for type interval: \"~A\"" s))))
+        ((string= norm "date")
+         (when typmods
+           (error 'sql-runtime-error :code "42601"
+                  :message "type modifier is not allowed for type \"date\""))
+         (catch-err (lambda () (%extra-pg-valid-date-p s))))
+        ((member norm '("timestamp" "timestamptz"
+                        "timestamp without time zone" "timestamp with time zone")
+                 :test #'string=)
+         (when typmods
+           (when (or (> (length typmods) 1) (< (first typmods) 0))
+             (error 'sql-runtime-error :code "22023"
+                    :message "invalid type modifier for timestamp")))
+         (catch-err (lambda () (%extra-pg-valid-timestamp-p s))))
+        (t
+         (error 'sql-runtime-error :code "42704"
+                :message (format nil "type \"~A\" does not exist" raw-ty)))))))
+
+(defun %tvf-eval-pg-input-error-info (args ec)
+  "Evaluate pg_input_error_info(string, type) in FROM.
+Returns one row with PG 17 columns (message, detail, hint, sql_error_code)."
+  (%tvf-expect-arity "pg_input_error_info" args 2)
+  (let ((cols '("message" "detail" "hint" "sql_error_code"))
+        (val-arg (eval-expr (first args) ec))
+        (ty-arg (eval-expr (second args) ec)))
+    (if (or (sql-null-p val-arg) (sql-null-p ty-arg))
+        (values cols (list (vector +sql-null+ +sql-null+ +sql-null+ +sql-null+)))
+        (multiple-value-bind (code msg detail)
+            (%pg-validate-input-error-info (sql-to-text val-arg) (sql-to-text ty-arg))
+          (if (null code)
+              (values cols (list (vector +sql-null+ +sql-null+ +sql-null+ +sql-null+)))
+              (values cols (list (vector (or msg +sql-null+)
+                                         (or detail +sql-null+)
+                                         +sql-null+
+                                         code))))))))
+
+(defun %select-exec-tvf (ref db params outers)
+  "Execute a `tvf-ref' AST node and return an RSource."
+  (let* ((schema (tvf-ref-schema ref))
+         (fname (string-downcase (tvf-ref-name ref)))
+         (args (tvf-ref-args ref))
+         (ec (make-ectx :frame (make-rowframe :groups nil)
+                        :outers outers :db db :params params)))
+    (when (and schema (not (or (string-equal schema "pg_catalog")
+                               (string-equal schema "public"))))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function ~A.~A() does not exist" schema fname)))
+    (multiple-value-bind (base-cols rows)
+        (cond
+          ((string= fname "generate_series")
+           (%tvf-eval-generate-series args ec))
+          ((string= fname "unnest")
+           (%tvf-eval-unnest args ec))
+          ((string= fname "string_to_table")
+           (%tvf-eval-string-to-table args ec))
+          ((and (postgres-dialect-p) (string= fname "regexp_split_to_table"))
+           (%tvf-eval-regexp-split-to-table args ec))
+          ((and (postgres-dialect-p) (string= fname "pg_input_error_info"))
+           (%tvf-eval-pg-input-error-info args ec))
+          ;; json_* record helpers
+          ((string= fname "json_populate_record")
+           (%tvf-expect-arity fname args 2)
+           (multiple-value-bind (specs names)
+               (%tvf-resolve-record-specs ref t (first args) db)
+             (let* ((base-row (%tvf-eval-populate-base-row (first args) ec))
+                    (doc (eval-expr (second args) ec)))
+               (values names (list (%pg-json-populate-record-row base-row doc specs))))))
+          ((string= fname "json_populate_recordset")
+           (%tvf-expect-arity fname args 2)
+           (multiple-value-bind (specs names)
+               (%tvf-resolve-record-specs ref t (first args) db)
+             (let* ((base-row (%tvf-eval-populate-base-row (first args) ec))
+                    (doc (eval-expr (second args) ec)))
+               (values names (%pg-json-populate-recordset-rows base-row doc specs)))))
+          ((string= fname "json_to_record")
+           (%tvf-expect-arity fname args 1)
+           (multiple-value-bind (specs names)
+               (%tvf-resolve-record-specs ref nil nil db)
+             (let ((doc (eval-expr (first args) ec)))
+               (values names (list (%pg-json-to-record-row doc specs))))))
+          ((string= fname "json_to_recordset")
+           (%tvf-expect-arity fname args 1)
+           (multiple-value-bind (specs names)
+               (%tvf-resolve-record-specs ref nil nil db)
+             (let ((doc (eval-expr (first args) ec)))
+               (values names (%pg-json-to-recordset-rows doc specs)))))
+          ((string= fname "json_each")
+           (%tvf-expect-arity fname args 1)
+           (values '("key" "value") (%pg-json-each-rows (eval-expr (first args) ec) nil)))
+          ((string= fname "json_each_text")
+           (%tvf-expect-arity fname args 1)
+           (values '("key" "value") (%pg-json-each-rows (eval-expr (first args) ec) t)))
+          ((string= fname "json_array_elements")
+           (%tvf-expect-arity fname args 1)
+           (values '("value") (%pg-json-array-elements-rows (eval-expr (first args) ec) nil)))
+          ((string= fname "json_array_elements_text")
+           (%tvf-expect-arity fname args 1)
+           (values '("value") (%pg-json-array-elements-rows (eval-expr (first args) ec) t)))
+          ((string= fname "json_object_keys")
+           (%tvf-expect-arity fname args 1)
+           (values '("json_object_keys") (%pg-json-object-keys-rows (eval-expr (first args) ec))))
+          ;; jsonb_* record helpers
+          ((string= fname "jsonb_populate_record")
+           (%tvf-expect-arity fname args 2)
+           (multiple-value-bind (specs names)
+               (%tvf-resolve-record-specs ref t (first args) db)
+             (let* ((base-row (%tvf-eval-populate-base-row (first args) ec))
+                    (doc (eval-expr (second args) ec)))
+               (values names (list (%pg-jsonb-populate-record-row base-row doc specs))))))
+          ((string= fname "jsonb_populate_recordset")
+           (%tvf-expect-arity fname args 2)
+           (multiple-value-bind (specs names)
+               (%tvf-resolve-record-specs ref t (first args) db)
+             (let* ((base-row (%tvf-eval-populate-base-row (first args) ec))
+                    (doc (eval-expr (second args) ec)))
+               (values names (%pg-jsonb-populate-recordset-rows base-row doc specs)))))
+          ((string= fname "jsonb_to_record")
+           (%tvf-expect-arity fname args 1)
+           (multiple-value-bind (specs names)
+               (%tvf-resolve-record-specs ref nil nil db)
+             (let ((doc (eval-expr (first args) ec)))
+               (values names (list (%pg-jsonb-to-record-row doc specs))))))
+          ((string= fname "jsonb_to_recordset")
+           (%tvf-expect-arity fname args 1)
+           (multiple-value-bind (specs names)
+               (%tvf-resolve-record-specs ref nil nil db)
+             (let ((doc (eval-expr (first args) ec)))
+               (values names (%pg-jsonb-to-recordset-rows doc specs)))))
+          ((string= fname "jsonb_each")
+           (%tvf-expect-arity fname args 1)
+           (values '("key" "value") (%pg-jsonb-each-rows (eval-expr (first args) ec) nil)))
+          ((string= fname "jsonb_each_text")
+           (%tvf-expect-arity fname args 1)
+           (values '("key" "value") (%pg-jsonb-each-rows (eval-expr (first args) ec) t)))
+          ((string= fname "jsonb_array_elements")
+           (%tvf-expect-arity fname args 1)
+           (values '("value") (%pg-jsonb-array-elements-rows (eval-expr (first args) ec) nil)))
+          ((string= fname "jsonb_array_elements_text")
+           (%tvf-expect-arity fname args 1)
+           (values '("value") (%pg-jsonb-array-elements-rows (eval-expr (first args) ec) t)))
+          ((string= fname "jsonb_object_keys")
+           (%tvf-expect-arity fname args 1)
+           (values '("jsonb_object_keys") (%pg-jsonb-object-keys-rows (eval-expr (first args) ec))))
+          (t
+           (error 'sql-unsupported-error
+                  :message (format nil "table-valued function ~A() in FROM is not supported" fname))))
+      (%tvf-apply-ordinality-and-aliases ref base-cols rows))))
+
+(defun %from-has-explicit-lateral-p (ref)
+  "True when FROM subtree REF explicitly specifies LATERAL."
+  (cond
+    ((null ref) nil)
+    ((tvf-ref-p ref) (and (tvf-ref-lateral ref) t))
+    ((subquery-ref-p ref) (and (subquery-ref-lateral ref) t))
+    ((join-ref-p ref)
+     (or (%from-has-explicit-lateral-p (join-ref-left ref))
+         (%from-has-explicit-lateral-p (join-ref-right ref))))
+    (t nil)))
+
+(defun %expr-refs-groups-p (expr groups)
+  "True when EXPR references any table alias or column name present in GROUPS."
+  (cond
+    ((null expr) nil)
+    ((col-expr-p expr)
+     (let ((tbl (col-expr-table expr))
+           (nm (col-expr-name expr)))
+       (if tbl
+           (and (find tbl groups :key #'car :test #'string-equal) t)
+           (and (some (lambda (g) (find nm (cdr g) :test #'string-equal)) groups) t))))
+    ((binary-expr-p expr)
+     (or (%expr-refs-groups-p (binary-expr-left expr) groups)
+         (%expr-refs-groups-p (binary-expr-right expr) groups)))
+    ((unary-expr-p expr)
+     (%expr-refs-groups-p (unary-expr-arg expr) groups))
+    ((cast-expr-p expr)
+     (%expr-refs-groups-p (cast-expr-arg expr) groups))
+    ((func-expr-p expr)
+     (some (lambda (a) (%expr-refs-groups-p a groups)) (func-expr-args expr)))
+    ((case-expr-p expr)
+     (or (%expr-refs-groups-p (case-expr-operand expr) groups)
+         (some (lambda (br)
+                 (or (%expr-refs-groups-p (car br) groups)
+                     (%expr-refs-groups-p (cdr br) groups)))
+               (case-expr-whens expr))
+         (%expr-refs-groups-p (case-expr-else expr) groups)))
+    ((is-null-expr-p expr)
+     (%expr-refs-groups-p (is-null-expr-arg expr) groups))
+    ((like-expr-p expr)
+     (or (%expr-refs-groups-p (like-expr-arg expr) groups)
+         (%expr-refs-groups-p (like-expr-pattern expr) groups)
+         (%expr-refs-groups-p (like-expr-escape expr) groups)))
+    ((between-expr-p expr)
+     (or (%expr-refs-groups-p (between-expr-arg expr) groups)
+         (%expr-refs-groups-p (between-expr-low expr) groups)
+         (%expr-refs-groups-p (between-expr-high expr) groups)))
+    ((in-expr-p expr)
+     (or (%expr-refs-groups-p (in-expr-arg expr) groups)
+         (some (lambda (it) (%expr-refs-groups-p it groups)) (in-expr-items expr))))
+    (t nil)))
+
+(defun %from-refs-groups-p (ref groups)
+  "True when any TVF argument expression in REF references GROUPS."
+  (cond
+    ((null ref) nil)
+    ((tvf-ref-p ref)
+     (some (lambda (a) (%expr-refs-groups-p a groups)) (tvf-ref-args ref)))
+    ((join-ref-p ref)
+     (or (%from-refs-groups-p (join-ref-left ref) groups)
+         (%from-refs-groups-p (join-ref-right ref) groups)))
+    (t nil)))
+
+(defun %tvf-static-out-groups (ref db)
+  "Derive output GROUPS for FROM node REF statically without evaluating RHS
+expressions (used for empty-left LATERAL schema discovery)."
+  (cond
+    ((tvf-ref-p ref)
+     (let* ((schema (tvf-ref-schema ref))
+            (fname (string-downcase (tvf-ref-name ref)))
+            (args (tvf-ref-args ref)))
+       (when (and schema (not (or (string-equal schema "pg_catalog")
+                                  (string-equal schema "public"))))
+         (error 'sql-runtime-error :code "42883"
+                :message (format nil "function ~A.~A() does not exist" schema fname)))
+       (let ((base-cols
+               (cond
+                 ((string= fname "generate_series")
+                  (unless (or (= (length args) 2) (= (length args) 3))
+                    (error 'sql-runtime-error :code "42883"
+                           :message (format nil "function generate_series with ~D arguments does not exist" (length args))))
+                  '("generate_series"))
+                 ((string= fname "unnest")
+                  (when (zerop (length args))
+                    (error 'sql-runtime-error :code "42883"
+                           :message "function unnest() does not exist"))
+                  (make-list (length args) :initial-element "unnest"))
+                 ((string= fname "string_to_table")
+                  (unless (or (= (length args) 2) (= (length args) 3))
+                    (error 'sql-runtime-error :code "42883"
+                           :message (format nil "function string_to_table with ~D arguments does not exist" (length args))))
+                  '("string_to_table"))
+                 ((and (postgres-dialect-p) (string= fname "regexp_split_to_table"))
+                  (unless (or (= (length args) 2) (= (length args) 3))
+                    (error 'sql-runtime-error :code "42883"
+                           :message (format nil "function regexp_split_to_table with ~D arguments does not exist" (length args))))
+                  '("regexp_split_to_table"))
+                 ((and (postgres-dialect-p) (string= fname "pg_input_error_info"))
+                  (%tvf-expect-arity fname args 2)
+                  '("message" "detail" "hint" "sql_error_code"))
+                 ((member fname '("json_populate_record" "json_populate_recordset"
+                                  "jsonb_populate_record" "jsonb_populate_recordset")
+                          :test #'string=)
+                  (%tvf-expect-arity fname args 2)
+                  (nth-value 1 (%tvf-resolve-record-specs ref t (first args) db)))
+                 ((member fname '("json_to_record" "json_to_recordset"
+                                  "jsonb_to_record" "jsonb_to_recordset")
+                          :test #'string=)
+                  (%tvf-expect-arity fname args 1)
+                  (nth-value 1 (%tvf-resolve-record-specs ref nil nil db)))
+                 ((member fname '("json_each" "json_each_text"
+                                  "jsonb_each" "jsonb_each_text")
+                          :test #'string=)
+                  (%tvf-expect-arity fname args 1)
+                  '("key" "value"))
+                 ((member fname '("json_array_elements" "json_array_elements_text"
+                                  "jsonb_array_elements" "jsonb_array_elements_text")
+                          :test #'string=)
+                  (%tvf-expect-arity fname args 1)
+                  '("value"))
+                 ((member fname '("json_object_keys" "jsonb_object_keys")
+                          :test #'string=)
+                  (%tvf-expect-arity fname args 1)
+                  (list fname))
+                 (t
+                  (error 'sql-unsupported-error
+                         :message (format nil "table-valued function ~A() in FROM is not supported" fname))))))
+         (rsource-groups (%tvf-apply-ordinality-and-aliases ref base-cols nil)))))
+    ((subquery-ref-p ref)
+     (multiple-value-bind (subq col-aliases wrapped-p)
+         (%pg-unwrap-col-alias-subquery (subquery-ref-query ref))
+       (let* ((cv (%subquery-stmt-outcols subq))
+              (alias (subquery-ref-alias ref))
+              (out-cols (cond
+                          ((null cv) (vector))
+                          (wrapped-p (%pg-apply-subquery-col-aliases cv col-aliases alias))
+                          (t (vec-copy cv)))))
+         (list (cons alias out-cols)))))
+    ((join-ref-p ref)
+     (append (%tvf-static-out-groups (join-ref-left ref) db)
+             (%tvf-static-out-groups (join-ref-right ref) db)))
+    ((table-ref-p ref)
+     (let* ((name (table-ref-name ref))
+            (schema (asql.sql::table-ref-schema ref))
+            (alias (or (table-ref-alias ref) name))
+            (cte (and (pg-real-schema-name-p schema) (cte-lookup name))))
+       (if cte
+           (list (cons alias (vec-copy (car cte))))
+           (multiple-value-bind (kind obj) (relation-resolve db schema name)
+             (cond
+               ((eq kind :table)
+                (list (cons alias (table-col-name-vec obj))))
+               (t
+                (prepare-from ref db nil nil)))))))
+    (t nil)))
+
+(defun %build-using-eq-expr (lgroups rgroups using)
+  "Build equality conjunction expression for JOIN ... USING / NATURAL JOIN."
+  (let ((eqs nil))
+    (dolist (col using)
+      (let ((lg (find-if (lambda (g) (find col (cdr g) :test #'string=)) lgroups))
+            (rg (find-if (lambda (g) (find col (cdr g) :test #'string=)) rgroups)))
+        (unless (and lg rg)
+          (error 'sql-runtime-error :code "42703"
+                 :message (format nil "column \"~A\" specified in USING clause does not exist in both tables" col)))
+        (push (make-binary-expr
+               :op :eq
+               :left (make-col-expr :table (car lg) :name col)
+               :right (make-col-expr :table (car rg) :name col))
+              eqs)))
+    (when eqs
+      (reduce (lambda (a b)
+                (make-binary-expr :op :and :left a :right b))
+              (nreverse eqs)))))
+
+(defvar *query-using-alias-groups* nil
+  "List of synthetic JOIN ... USING (...) AS alias group conses created during
+the current EXEC-SELECT-SIMPLE call, excluded from unqualified `*' expansion.")
+
+(defun %join-ref-using-alias-safe (ref)
+  "Return the USING alias of JOIN-REF REF when present, guarded for pre-merge
+ASTs lacking ASQL.SQL::JOIN-REF-USING-ALIAS."
+  (and (join-ref-p ref)
+       (fboundp 'asql.sql::join-ref-using-alias)
+       (funcall 'asql.sql::join-ref-using-alias ref)))
+
+(defun %from-has-using-alias-p (ref)
+  "True when FROM subtree REF contains a JOIN ... USING (...) AS alias."
+  (and (join-ref-p ref)
+       (or (not (null (%join-ref-using-alias-safe ref)))
+           (%from-has-using-alias-p (join-ref-left ref))
+           (%from-has-using-alias-p (join-ref-right ref)))))
+
+(defun %attach-using-alias-group (rows groups using-alias using)
+  "Append a synthetic group (USING-ALIAS . #(using...)) mirroring the coalesced
+USING group appended by ADD-USING-GROUP, and register it in
+*QUERY-USING-ALIAS-GROUPS* so unqualified `*' expansion skips it."
+  (when (and using-alias using)
+    ;; PostgreSQL 42712: USING alias may not collide with any table/alias
+    ;; already visible in the joined left/right inputs.
+    (dolist (g groups)
+      (when (and (car g)
+                 (not (using-group-p g))
+                 (string-equal (car g) using-alias))
+        (error 'sql-runtime-error :code "42712"
+               :message (format nil "table name \"~A\" specified more than once"
+                                using-alias))))
+    (let ((ugrp (car (last groups))))
+      (unless (and ugrp (using-group-p ugrp))
+        (return-from %attach-using-alias-group (values rows groups)))
+      (let* ((u-names (cdr ugrp))
+             (nu (length u-names))
+             (base-offset (reduce #'+ (butlast groups)
+                                  :key (lambda (g) (length (cdr g)))
+                                  :initial-value 0))
+             (new-rows nil)
+             (alias-grp (cons using-alias (vec-copy u-names))))
+        (dolist (row rows)
+          (let ((av (make-array nu)))
+            (dotimes (i nu)
+              (setf (aref av i) (aref row (+ base-offset i))))
+            (push (concat-rows row av) new-rows)))
+        (when (boundp '*query-using-alias-groups*)
+          (push alias-grp *query-using-alias-groups*))
+        (values (nreverse new-rows)
+                (append groups (list alias-grp)))))))
+
+(defun %mask-using-alias-groups (groups)
+  "Return a copy of GROUPS with synthetic JOIN ... USING alias groups replaced
+by empty *USING-GROUP-ALIAS* placeholders, preserving group indices and
+*USING-GROUP-SPAN-MAP* spans for unqualified `*' expansion."
+  (if (and (boundp '*query-using-alias-groups*) *query-using-alias-groups*)
+      (mapcar (lambda (g)
+                (if (member g *query-using-alias-groups* :test #'eq)
+                    (cons *using-group-alias* #())
+                    g))
+              groups)
+      groups))
+
+(defun %expand-projection-smart (items groups orig-map)
+  "Expand projection ITEMS over GROUPS, skipping synthetic USING-alias groups
+only for unqualified `*' while keeping them visible for `alias.*', and
+excluding implicit rowid columns when ORIG-MAP is non-empty."
+  (let ((star-groups (%mask-using-alias-groups groups))
+        (has-orig (and orig-map (> (hash-table-count orig-map) 0))))
+    (if (eq star-groups groups)
+        (if has-orig
+            (%expand-projection-excluding-rowid items groups orig-map)
+            (expand-projection items groups))
+        (let ((out nil))
+          (dolist (it items (nreverse out))
+            (let* ((e (select-item-expr it))
+                   (eff-groups (if (and (star-expr-p e) (null (star-expr-table e)))
+                                   star-groups
+                                   groups))
+                   (part (if has-orig
+                             (%expand-projection-excluding-rowid (list it) eff-groups orig-map)
+                             (expand-projection (list it) eff-groups))))
+              (dolist (p part)
+                (push p out))))))))
+
+(defun %select-build-lateral-join (jtype l rref on using natural db params outers &optional using-alias)
+  "Nested-loop execution for LATERAL (or implicitly lateral TVF) right side RREF."
+  (when (member jtype '(:right :full))
+    (error 'sql-runtime-error :code "42P10"
+           :message "invalid reference to FROM-clause entry in RIGHT/FULL JOIN LATERAL"))
+  (let* ((lgroups (rsource-groups l))
+         (lrows (rsource-rows l))
+         (lwidth (rsource-width l))
+         (lframe (make-reusable-frame lgroups))
+         (row-outers (cons lframe outers))
+         (rgroups nil)
+         (rwidth 0)
+         (eff-using using)
+         (eff-on on)
+         (comb-groups nil)
+         (cframe nil)
+         (cec nil)
+         (c-on nil)
+         (acc nil))
+    (flet ((init-right (groups-in width-in)
+             (unless rgroups
+               (setq rgroups groups-in
+                     rwidth width-in
+                     comb-groups (append lgroups rgroups))
+               (when natural
+                 (setq eff-using
+                       (natural-join-columns (%strip-rowid-rsource (make-rsource :groups lgroups :rows nil))
+                                             (%strip-rowid-rsource (make-rsource :groups rgroups :rows nil)))))
+               (when (and (null eff-on) eff-using)
+                 (setq eff-on (%build-using-eq-expr lgroups rgroups eff-using)))
+               (when (and eff-on (not (eq jtype :cross)))
+                 (setq cframe (make-reusable-frame comb-groups)
+                       cec (make-ectx :frame cframe :outers outers :db db :params params)
+                       c-on (compile-query-expr eff-on comb-groups db))))))
+      (if (null lrows)
+          (let ((sg (%tvf-static-out-groups rref db)))
+            (init-right sg (reduce #'+ sg :key (lambda (g) (length (cdr g))) :initial-value 0)))
+          (dolist (lr lrows)
+            (fill-reusable-frame lframe lr)
+            (let* ((r-rs (%select-build-from rref db params row-outers))
+                   (matched nil))
+              (init-right (rsource-groups r-rs) (rsource-width r-rs))
+              (dolist (rr (rsource-rows r-rs))
+                (let ((combined (concat-rows lr rr)))
+                  (when (or (eq jtype :cross)
+                            (null c-on)
+                            (progn
+                              (fill-reusable-frame cframe combined)
+                              (sql-truthy-p (eval-expr c-on cec))))
+                    (setq matched t)
+                    (push combined acc))))
+              (when (and (eq jtype :left) (not matched))
+                (push (concat-rows lr (make-array rwidth :initial-element +sql-null+))
+                      acc))))))
+    (let ((out-rows (nreverse acc))
+          (out-groups (append lgroups rgroups)))
+      (when eff-using
+        (let ((ukeys (using-join-keys (make-rsource :groups lgroups :rows nil)
+                                      (make-rsource :groups rgroups :rows nil)
+                                      eff-using)))
+          (multiple-value-setq (out-rows out-groups)
+            (add-using-group out-rows lwidth lgroups rgroups eff-using ukeys))
+          (when using-alias
+            (multiple-value-setq (out-rows out-groups)
+              (%attach-using-alias-group out-rows out-groups using-alias eff-using)))))
+      (make-rsource :groups out-groups
+                    :rows out-rows))))
+
+(defun %select-build-from (ref db params outers)
+  "Call BUILD-FROM without ever resolving a schema-qualified table reference to a CTE.
+Also executes Wave 28 `tvf-ref' and LATERAL joins directly."
+  (cond
+    ((tvf-ref-p ref)
+     (%select-exec-tvf ref db params outers))
+    ((and (join-ref-p ref)
+          (or (%from-has-tvf-or-lateral-p ref)
+              (%inherits-from-has-descendants-p db ref)
+              (%from-has-using-alias-p ref)))
+     (let* ((lref (join-ref-left ref))
+            (rref (join-ref-right ref))
+            (jtype (join-ref-type ref))
+            (on (join-ref-on ref))
+            (using (join-ref-using ref))
+            (using-alias (%join-ref-using-alias-safe ref))
+            (natural (join-ref-natural ref))
+            (l (%select-build-from lref db params outers)))
+       (if (and (%from-has-tvf-or-lateral-p rref)
+                (or (%from-has-explicit-lateral-p rref)
+                    (%from-refs-groups-p rref (rsource-groups l))))
+           (%select-build-lateral-join jtype l rref on using natural db params outers using-alias)
+           ;; Uncorrelated TVF or only left side has TVF/LATERAL; materialize right side independently.
+           (let* ((r (%select-build-from rref db params outers))
+                  (lgroups (rsource-groups l))
+                  (rgroups (rsource-groups r))
+                  (groups (append lgroups rgroups))
+                  (lrows (rsource-rows l))
+                  (rrows (rsource-rows r))
+                  (lwidth (rsource-width l))
+                  (rwidth (rsource-width r))
+                  (ukeys nil)
+                  (rows nil))
+             (when natural
+               (setq using (natural-join-columns (%strip-rowid-rsource l)
+                                                 (%strip-rowid-rsource r))))
+             (if (eq jtype :cross)
+                 (let ((acc nil))
+                   (dolist (lr lrows)
+                     (dolist (rr rrows) (push (concat-rows lr rr) acc)))
+                   (setq rows (nreverse acc)))
+                 (progn
+                   (when using
+                     (setq ukeys (using-join-keys l r using)))
+                   (if (and ukeys
+                            (not (nocase-join-p on using db))
+                            (not (%mixed-affinity-join-p on using lgroups rgroups db)))
+                       (setq rows (hash-join-rows lrows rrows ukeys nil groups outers db params
+                                                  jtype lwidth rwidth))
+                       (let ((eff-on (if (and (null on) using)
+                                         (%build-using-eq-expr lgroups rgroups using)
+                                         on)))
+                         (setq rows (nested-loop-join lrows rrows eff-on groups outers db params
+                                                      jtype lwidth rwidth))))))
+             (when using
+               (unless ukeys
+                 (setq ukeys (using-join-keys l r using)))
+               (multiple-value-setq (rows groups)
+                 (add-using-group rows lwidth lgroups rgroups using ukeys))
+               (when using-alias
+                 (multiple-value-setq (rows groups)
+                   (%attach-using-alias-group rows groups using-alias using))))
+             (make-rsource :groups groups :rows rows)))))
     ((null *cte-env*)
-     (build-from ref db params outers))
+     (%select-maybe-union-inherits ref (build-from ref db params outers) db))
     ((table-ref-p ref)
      (if (%table-ref-schema-qualified-p ref)
          (let ((*cte-env* nil))
-           (build-from ref db params outers))
-         (build-from ref db params outers)))
+           (%select-maybe-union-inherits ref (build-from ref db params outers) db))
+         (%select-maybe-union-inherits ref (build-from ref db params outers) db)))
     ((join-ref-p ref)
      (multiple-value-bind (q u) (%from-collect-schema-cte-names ref)
        (cond
@@ -5891,7 +8182,10 @@ replace `public.t` with `main.t` when `t` resolves as a real main relation."
                    ((null ref) nil)
                    ((join-ref-p ref)
                     (add-from (join-ref-left ref))
-                    (add-from (join-ref-right ref)))
+                    (add-from (join-ref-right ref))
+                    (let ((ua (%join-ref-using-alias-safe ref)))
+                      (when (and ua (join-ref-using ref))
+                        (push (cons ua (coerce (join-ref-using ref) 'vector)) entries))))
                    ((table-ref-p ref)
                     (let* ((nm (table-ref-name ref))
                            (sch (asql.sql::table-ref-schema ref))
@@ -6181,8 +8475,12 @@ or NIL if unknown."
     ((subquery-ref-p ref)
      (and (subquery-ref-alias ref)
           (string-equal (subquery-ref-alias ref) alias)))
+    ((tvf-ref-p ref)
+     (string-equal (or (tvf-ref-alias ref) (tvf-ref-name ref)) alias))
     ((join-ref-p ref)
-     (or (%from-subtree-has-alias-p (join-ref-left ref) alias)
+     (or (let ((ua (%join-ref-using-alias-safe ref)))
+           (and ua (string-equal ua alias)))
+         (%from-subtree-has-alias-p (join-ref-left ref) alias)
          (%from-subtree-has-alias-p (join-ref-right ref) alias)))
     (t nil)))
 
@@ -6313,7 +8611,7 @@ RESOLVE-COLUMN on any remaining unresolved COL-EXPR so empty result sets still
 report 42703.  Does not exempt SELECT output aliases inside subexpressions."
   (cond
     ((null expr) nil)
-    ((or (lit-expr-p expr) (colref-node-p expr) (in-const-node-p expr)) nil)
+    ((or (lit-expr-p expr) (colref-node-p expr) (in-const-node-p expr) (functionp expr)) nil)
     ((col-expr-p expr)
      (resolve-column ec (col-expr-table expr) (col-expr-name expr)))
     ((or (subquery-expr-p expr) (exists-expr-p expr)) nil)
@@ -6380,13 +8678,159 @@ output column aliases only as bare top-level COL-EXPRs."
               (or (string-equal nm "generate_series")
                   (string-equal nm "pg_catalog.generate_series"))))))
 
+(defun %pg-unnest-func-node-p (e)
+  "True when E is a plain unnest(...) or pg_catalog.unnest(...) call."
+  (and (func-expr-p e)
+       (not (func-expr-distinct e))
+       (not (func-expr-star e))
+       (not (func-expr-filter e))
+       (not (func-expr-over e))
+       (not (func-expr-order-by e))
+       (let ((nm (func-expr-name e)))
+         (and (stringp nm)
+              (or (string-equal nm "unnest")
+                  (string-equal nm "pg_catalog.unnest"))))))
+
+(defun %pg-regexp-matches-func-node-p (e)
+  "True when E is a plain regexp_matches(...) or pg_catalog.regexp_matches(...) call."
+  (and (postgres-dialect-p)
+       (func-expr-p e)
+       (not (func-expr-distinct e))
+       (not (func-expr-star e))
+       (not (func-expr-filter e))
+       (not (func-expr-over e))
+       (not (func-expr-order-by e))
+       (let ((nm (func-expr-name e)))
+         (and (stringp nm)
+              (or (string-equal nm "regexp_matches")
+                  (string-equal nm "pg_catalog.regexp_matches"))))))
+
+(defun %pg-json-srf-func-kind (e)
+  "Return the keyword kind when E is a supported PG JSON/JSONB SELECT-list SRF call, else NIL."
+  (when (and (postgres-dialect-p)
+             (func-expr-p e)
+             (not (func-expr-distinct e))
+             (not (func-expr-star e))
+             (not (func-expr-filter e))
+             (not (func-expr-over e))
+             (not (func-expr-order-by e))
+             (stringp (func-expr-name e)))
+    (let* ((raw (string-downcase (func-expr-name e)))
+           (nm (cond
+                 ((and (> (length raw) 11) (string= raw "pg_catalog." :end1 11))
+                  (subseq raw 11))
+                 ((and (> (length raw) 7) (string= raw "public." :end1 7))
+                  (subseq raw 7))
+                 (t raw))))
+      (cond
+        ((string= nm "json_object_keys") :json-object-keys)
+        ((string= nm "jsonb_object_keys") :jsonb-object-keys)
+        ((string= nm "json_array_elements") :json-array-elements)
+        ((string= nm "json_array_elements_text") :json-array-elements-text)
+        ((string= nm "jsonb_array_elements") :jsonb-array-elements)
+        ((string= nm "jsonb_array_elements_text") :jsonb-array-elements-text)
+        ((string= nm "json_each") :json-each)
+        ((string= nm "json_each_text") :json-each-text)
+        ((string= nm "jsonb_each") :jsonb-each)
+        ((string= nm "jsonb_each_text") :jsonb-each-text)
+        ((string= nm "json_populate_recordset") :json-populate-recordset)
+        ((string= nm "jsonb_populate_recordset") :jsonb-populate-recordset)
+        (t nil)))))
+
+(defun %pg-json-srf-name (kind)
+  (ecase kind
+    (:json-object-keys "json_object_keys")
+    (:jsonb-object-keys "jsonb_object_keys")
+    (:json-array-elements "json_array_elements")
+    (:json-array-elements-text "json_array_elements_text")
+    (:jsonb-array-elements "jsonb_array_elements")
+    (:jsonb-array-elements-text "jsonb_array_elements_text")
+    (:json-each "json_each")
+    (:json-each-text "json_each_text")
+    (:jsonb-each "jsonb_each")
+    (:jsonb-each-text "jsonb_each_text")
+    (:json-populate-recordset "json_populate_recordset")
+    (:jsonb-populate-recordset "jsonb_populate_recordset")))
+
+(defun %pg-eval-json-populate-recordset-vec (kind args ec)
+  "Evaluate PG json_populate_recordset(base, doc) or
+jsonb_populate_recordset(base, doc) in a SELECT list and return a vector of
+formatted composite record strings."
+  (let* ((fname (%pg-json-srf-name kind))
+         (jsonb-p (eq kind :jsonb-populate-recordset))
+         (base-arg (first args))
+         (doc (eval-expr (second args) ec))
+         (db (ectx-db ec))
+         (resolver (%pg-make-catalog-type-resolver db)))
+    (when (%pg-anon-record-cast-p base-arg)
+      (error 'sql-runtime-error :code "0A000"
+             :message (format nil "could not determine row type for result of ~A" fname)))
+    (multiple-value-bind (base-row col-specs check-fn)
+        (if (cast-expr-p base-arg)
+            (multiple-value-bind (specs cfn)
+                (%pg-resolve-populate-record-type db (cast-expr-type base-arg))
+              (values (%pg-eval-populate-base-row-safe base-arg ec) specs cfn))
+            (let ((brow (%pg-eval-populate-base-row-safe base-arg ec)))
+              (unless (and brow (vectorp brow) (not (stringp brow)) (not (sql-blob-p brow)))
+                (error 'sql-runtime-error :code "0A000"
+                       :message (format nil "could not determine row type for result of ~A" fname)))
+              (values brow (%pg-anon-row-col-specs brow) nil)))
+      (let ((rows (if jsonb-p
+                      (%pg-jsonb-populate-recordset-rows
+                       base-row doc col-specs :resolve-type resolver)
+                      (%pg-json-populate-recordset-rows
+                       base-row doc col-specs :resolve-type resolver))))
+        (coerce
+         (mapcar (lambda (rv)
+                   (let ((formatted (%pg-json-format-composite-row rv)))
+                     (when check-fn (funcall check-fn formatted))
+                     formatted))
+                 rows)
+         'vector)))))
+
+(defun %pg-eval-json-srf-vec (kind args ec)
+  "Evaluate a PostgreSQL JSON/JSONB set-returning function in a SELECT list
+and return a vector of single-column values."
+  (when (member kind '(:json-populate-recordset :jsonb-populate-recordset))
+    (return-from %pg-eval-json-srf-vec
+      (%pg-eval-json-populate-recordset-vec kind args ec)))
+  (let* ((val (eval-expr (first args) ec))
+         (rows (ecase kind
+                 (:json-object-keys (%pg-json-object-keys-rows val))
+                 (:jsonb-object-keys (%pg-jsonb-object-keys-rows val))
+                 (:json-array-elements (%pg-json-array-elements-rows val nil))
+                 (:json-array-elements-text (%pg-json-array-elements-rows val t))
+                 (:jsonb-array-elements (%pg-jsonb-array-elements-rows val nil))
+                 (:jsonb-array-elements-text (%pg-jsonb-array-elements-rows val t))
+                 (:json-each (%pg-json-each-rows val nil))
+                 (:json-each-text (%pg-json-each-rows val t))
+                 (:jsonb-each (%pg-jsonb-each-rows val nil))
+                 (:jsonb-each-text (%pg-jsonb-each-rows val t))))
+         (composite-p (member kind '(:json-each :json-each-text :jsonb-each :jsonb-each-text))))
+    (coerce
+     (mapcar (lambda (rv)
+               (if composite-p
+                   (%pg-json-format-composite-row rv)
+                   (aref rv 0)))
+             rows)
+     'vector)))
+
+(defun %pg-srf-func-kind (e)
+  "Return :GENERATE-SERIES, :UNNEST, :REGEXP-MATCHES, or a JSON SRF keyword
+when E is a supported SELECT-list SRF call, else NIL."
+  (cond
+    ((%pg-gs-func-node-p e) :generate-series)
+    ((%pg-unnest-func-node-p e) :unnest)
+    ((%pg-regexp-matches-func-node-p e) :regexp-matches)
+    (t (%pg-json-srf-func-kind e))))
+
 (defun %pg-expr-has-gs-p (expr)
-  "True when EXPR contains a generate_series(...) call outside nested subqueries."
+  "True when EXPR contains a generate_series(...) or unnest(...) call outside nested subqueries."
   (let ((found nil))
     (labels ((rec (e)
                (unless (or found (null e)
                            (subquery-expr-p e) (exists-expr-p e))
-                 (if (%pg-gs-func-node-p e)
+                 (if (%pg-srf-func-kind e)
                      (setq found t)
                      (dolist (ch (expr-subexprs e))
                        (rec ch))))))
@@ -6397,12 +8841,26 @@ output column aliases only as bare top-level COL-EXPRs."
   "True when any projection expression in PROJ contains generate_series(...)."
   (some (lambda (p) (%pg-expr-has-gs-p (car p))) proj))
 
-(defun %pg-subst-gs-expr (e gs-map)
+(defun %pg-subst-gs-expr (e gs-map &optional gs-ty-map)
   "Return a copy of AST expression E with each generate_series node in GS-MAP
-replaced by its current-step LIT-EXPR.  Does not descend into nested subqueries."
+replaced by its current-step LIT-EXPR.  When GS-TY-MAP maps an SRF node to a
+type name string (e.g. \"oid\"), rewrite pg_typeof(srf) directly to that type
+string literal.  Does not descend into nested subqueries."
   (when (null e) (return-from %pg-subst-gs-expr nil))
   (multiple-value-bind (rep hit) (gethash e gs-map)
     (when hit (return-from %pg-subst-gs-expr rep)))
+  (when (and gs-ty-map
+             (func-expr-p e)
+             (not (func-expr-over e))
+             (not (func-expr-filter e))
+             (= (length (func-expr-args e)) 1)
+             (let ((fn (func-expr-name e)))
+               (and (stringp fn)
+                    (or (string-equal fn "pg_typeof")
+                        (string-equal fn "pg_catalog.pg_typeof")))))
+    (let ((ty (gethash (first (func-expr-args e)) gs-ty-map)))
+      (when ty
+        (return-from %pg-subst-gs-expr (make-lit-expr :value ty)))))
   (cond
     ((or (lit-expr-p e) (col-expr-p e) (star-expr-p e) (param-expr-p e)
          (colref-node-p e) (in-const-node-p e)
@@ -6410,102 +8868,148 @@ replaced by its current-step LIT-EXPR.  Does not descend into nested subqueries.
      e)
     ((unary-expr-p e)
      (make-unary-expr :op (unary-expr-op e)
-                      :arg (%pg-subst-gs-expr (unary-expr-arg e) gs-map)))
+                      :arg (%pg-subst-gs-expr (unary-expr-arg e) gs-map gs-ty-map)))
     ((binary-expr-p e)
      (make-binary-expr :op (binary-expr-op e)
-                       :left (%pg-subst-gs-expr (binary-expr-left e) gs-map)
-                       :right (%pg-subst-gs-expr (binary-expr-right e) gs-map)))
+                       :left (%pg-subst-gs-expr (binary-expr-left e) gs-map gs-ty-map)
+                       :right (%pg-subst-gs-expr (binary-expr-right e) gs-map gs-ty-map)))
     ((func-expr-p e)
      (make-func-expr :name (func-expr-name e)
-                     :args (mapcar (lambda (a) (%pg-subst-gs-expr a gs-map))
+                     :args (mapcar (lambda (a) (%pg-subst-gs-expr a gs-map gs-ty-map))
                                    (func-expr-args e))
                      :distinct (func-expr-distinct e)
                      :star (func-expr-star e)
                      :filter (when (func-expr-filter e)
-                               (%pg-subst-gs-expr (func-expr-filter e) gs-map))
+                               (%pg-subst-gs-expr (func-expr-filter e) gs-map gs-ty-map))
                      :over (func-expr-over e)
                      :order-by (when (func-expr-order-by e)
                                  (mapcar (lambda (oi)
                                            (make-order-item
-                                            :expr (%pg-subst-gs-expr (order-item-expr oi) gs-map)
+                                            :expr (%pg-subst-gs-expr (order-item-expr oi) gs-map gs-ty-map)
                                             :dir (order-item-dir oi)
                                             :nulls (order-item-nulls oi)))
                                          (func-expr-order-by e)))))
     ((case-expr-p e)
      (make-case-expr :operand (when (case-expr-operand e)
-                                (%pg-subst-gs-expr (case-expr-operand e) gs-map))
+                                (%pg-subst-gs-expr (case-expr-operand e) gs-map gs-ty-map))
                      :whens (mapcar (lambda (w)
-                                      (cons (%pg-subst-gs-expr (car w) gs-map)
-                                            (%pg-subst-gs-expr (cdr w) gs-map)))
+                                      (cons (%pg-subst-gs-expr (car w) gs-map gs-ty-map)
+                                            (%pg-subst-gs-expr (cdr w) gs-map gs-ty-map)))
                                     (case-expr-whens e))
                      :else (when (case-expr-else e)
-                             (%pg-subst-gs-expr (case-expr-else e) gs-map))))
+                             (%pg-subst-gs-expr (case-expr-else e) gs-map gs-ty-map))))
     ((cast-expr-p e)
-     (make-cast-expr :arg (%pg-subst-gs-expr (cast-expr-arg e) gs-map)
+     (make-cast-expr :arg (%pg-subst-gs-expr (cast-expr-arg e) gs-map gs-ty-map)
                      :type (cast-expr-type e)))
     ((between-expr-p e)
-     (make-between-expr :arg (%pg-subst-gs-expr (between-expr-arg e) gs-map)
-                        :low (%pg-subst-gs-expr (between-expr-low e) gs-map)
-                        :high (%pg-subst-gs-expr (between-expr-high e) gs-map)
+     (make-between-expr :arg (%pg-subst-gs-expr (between-expr-arg e) gs-map gs-ty-map)
+                        :low (%pg-subst-gs-expr (between-expr-low e) gs-map gs-ty-map)
+                        :high (%pg-subst-gs-expr (between-expr-high e) gs-map gs-ty-map)
                         :not-p (between-expr-not-p e)))
     ((in-expr-p e)
-     (make-in-expr :arg (%pg-subst-gs-expr (in-expr-arg e) gs-map)
-                   :items (mapcar (lambda (it) (%pg-subst-gs-expr it gs-map))
+     (make-in-expr :arg (%pg-subst-gs-expr (in-expr-arg e) gs-map gs-ty-map)
+                   :items (mapcar (lambda (it) (%pg-subst-gs-expr it gs-map gs-ty-map))
                                   (in-expr-items e))
                    :query (in-expr-query e)
                    :not-p (in-expr-not-p e)))
     ((like-expr-p e)
-     (make-like-expr :arg (%pg-subst-gs-expr (like-expr-arg e) gs-map)
-                     :pattern (%pg-subst-gs-expr (like-expr-pattern e) gs-map)
+     (make-like-expr :arg (%pg-subst-gs-expr (like-expr-arg e) gs-map gs-ty-map)
+                     :pattern (%pg-subst-gs-expr (like-expr-pattern e) gs-map gs-ty-map)
                      :escape (when (like-expr-escape e)
-                               (%pg-subst-gs-expr (like-expr-escape e) gs-map))
+                               (%pg-subst-gs-expr (like-expr-escape e) gs-map gs-ty-map))
                      :not-p (like-expr-not-p e)
                      :glob-p (like-expr-glob-p e)
                      :ilike-p (like-expr-ilike-p e)))
     ((is-null-expr-p e)
-     (make-is-null-expr :arg (%pg-subst-gs-expr (is-null-expr-arg e) gs-map)
+     (make-is-null-expr :arg (%pg-subst-gs-expr (is-null-expr-arg e) gs-map gs-ty-map)
                         :not-p (is-null-expr-not-p e)))
     ((is-distinct-expr-p e)
-     (make-is-distinct-expr :left (%pg-subst-gs-expr (is-distinct-expr-left e) gs-map)
-                            :right (%pg-subst-gs-expr (is-distinct-expr-right e) gs-map)
+     (make-is-distinct-expr :left (%pg-subst-gs-expr (is-distinct-expr-left e) gs-map gs-ty-map)
+                            :right (%pg-subst-gs-expr (is-distinct-expr-right e) gs-map gs-ty-map)
                             :not-p (is-distinct-expr-not-p e)))
     ((quantified-expr-p e)
      (make-quantified-expr :op (quantified-expr-op e)
                            :quantifier (quantified-expr-quantifier e)
-                           :left (%pg-subst-gs-expr (quantified-expr-left e) gs-map)
+                           :left (%pg-subst-gs-expr (quantified-expr-left e) gs-map gs-ty-map)
                            :query (quantified-expr-query e)))
     ((collate-expr-p e)
-     (make-collate-expr :arg (%pg-subst-gs-expr (collate-expr-arg e) gs-map)
+     (make-collate-expr :arg (%pg-subst-gs-expr (collate-expr-arg e) gs-map gs-ty-map)
                         :collation (collate-expr-collation e)))
     ((match-expr-p e)
-     (make-match-expr :left (%pg-subst-gs-expr (match-expr-left e) gs-map)
-                      :right (%pg-subst-gs-expr (match-expr-right e) gs-map)))
+     (make-match-expr :left (%pg-subst-gs-expr (match-expr-left e) gs-map gs-ty-map)
+                      :right (%pg-subst-gs-expr (match-expr-right e) gs-map gs-ty-map)))
     ((row-expr-p e)
-     (make-row-expr :items (mapcar (lambda (it) (%pg-subst-gs-expr it gs-map))
+     (make-row-expr :items (mapcar (lambda (it) (%pg-subst-gs-expr it gs-map gs-ty-map))
                                    (row-expr-items e))))
     (t e)))
 
 (defun %pg-compile-select-gs-plan (proj groups db)
   "Build a lockstep ProjectSet plan for SELECT projection PROJ containing
-generate_series(...) calls.  Returns (values col-specs srf-specs)."
+generate_series(...) or unnest(...) calls.  Returns (values col-specs srf-specs)."
   (let ((srf-list nil)
         (srf-idx 0)
         (col-specs (make-array (length proj)))
         (ci 0))
     (labels ((register-srf (node)
-               (let ((args (func-expr-args node)))
-                 (unless (or (= (length args) 2) (= (length args) 3))
-                   (error 'sql-runtime-error :code "42883"
-                          :message (format nil "function generate_series() with ~D arguments does not exist"
-                                           (length args))))
-                 (dolist (a args)
-                   (when (%pg-expr-has-gs-p a)
-                     (error 'sql-unsupported-error :code "0A000"
-                            :message "set-returning functions cannot be nested inside generate_series arguments")))
+               (let ((kind (%pg-srf-func-kind node))
+                     (args (func-expr-args node)))
+                 (cond
+                   ((eq kind :generate-series)
+                    (unless (or (= (length args) 2) (= (length args) 3))
+                      (error 'sql-runtime-error :code "42883"
+                             :message (format nil "function generate_series() with ~D arguments does not exist"
+                                              (length args))))
+                    (dolist (a args)
+                      (when (%pg-expr-has-gs-p a)
+                        (error 'sql-unsupported-error :code "0A000"
+                               :message "set-returning functions cannot be nested inside generate_series arguments"))))
+                   ((eq kind :unnest)
+                    (when (zerop (length args))
+                      (error 'sql-runtime-error :code "42883"
+                             :message "function unnest() does not exist"))
+                    (unless (= (length args) 1)
+                      (error 'sql-runtime-error :code "42883"
+                             :message (format nil "function unnest() with ~D arguments does not exist"
+                                              (length args))))
+                    (when (%pg-expr-has-gs-p (first args))
+                      (error 'sql-unsupported-error :code "0A000"
+                             :message "set-returning functions cannot be nested inside unnest arguments")))
+                   ((eq kind :regexp-matches)
+                    (unless (or (= (length args) 2) (= (length args) 3))
+                      (error 'sql-runtime-error :code "42883"
+                             :message (format nil "function regexp_matches() with ~D arguments does not exist"
+                                              (length args))))
+                    (dolist (a args)
+                      (when (%pg-expr-has-gs-p a)
+                        (error 'sql-unsupported-error :code "0A000"
+                               :message "set-returning functions cannot be nested inside regexp_matches arguments"))))
+                   ((member kind '(:json-object-keys :jsonb-object-keys
+                                   :json-array-elements :json-array-elements-text
+                                   :jsonb-array-elements :jsonb-array-elements-text
+                                   :json-each :json-each-text
+                                   :jsonb-each :jsonb-each-text))
+                    (unless (= (length args) 1)
+                      (error 'sql-runtime-error :code "42883"
+                             :message (format nil "function ~A with ~D arguments does not exist"
+                                              (%pg-json-srf-name kind) (length args))))
+                    (when (%pg-expr-has-gs-p (first args))
+                      (error 'sql-unsupported-error :code "0A000"
+                             :message (format nil "set-returning functions cannot be nested inside ~A arguments"
+                                              (%pg-json-srf-name kind)))))
+                   ((member kind '(:json-populate-recordset :jsonb-populate-recordset))
+                    (unless (= (length args) 2)
+                      (error 'sql-runtime-error :code "42883"
+                             :message (format nil "function ~A with ~D arguments does not exist"
+                                              (%pg-json-srf-name kind) (length args))))
+                    (dolist (a args)
+                      (when (%pg-expr-has-gs-p a)
+                        (error 'sql-unsupported-error :code "0A000"
+                               :message (format nil "set-returning functions cannot be nested inside ~A arguments"
+                                                (%pg-json-srf-name kind)))))))
                  (let ((idx srf-idx)
                        (cargs (mapcar (lambda (a) (compile-query-expr a groups db)) args)))
                    (incf srf-idx)
-                   (push (list idx node cargs) srf-list)
+                   (push (list idx node cargs kind args) srf-list)
                    idx)))
              (collect-srfs (e acc)
                (cond
@@ -6528,7 +9032,7 @@ generate_series(...) calls.  Returns (values col-specs srf-specs)."
                     (error 'sql-unsupported-error :code "0A000"
                            :message "set-returning functions are not allowed in CASE"))
                   acc)
-                 ((%pg-gs-func-node-p e)
+                 ((%pg-srf-func-kind e)
                   (let ((idx (register-srf e)))
                     (cons (cons idx e) acc)))
                  (t
@@ -6537,7 +9041,7 @@ generate_series(...) calls.  Returns (values col-specs srf-specs)."
       (dolist (p proj)
         (let ((expr (car p)))
           (cond
-            ((%pg-gs-func-node-p expr)
+            ((%pg-srf-func-kind expr)
              (setf (aref col-specs ci) (list :direct (register-srf expr))))
             ((%pg-expr-has-gs-p expr)
              (let ((local-srfs (nreverse (collect-srfs expr nil))))
@@ -6575,6 +9079,72 @@ vector of generated integer values (empty vector on NULL arg or empty range)."
           (setf (aref out i) cur)
           (incf cur step))))))
 
+(defun %pg-eval-regexp-matches-vec (cargs ec)
+  "Evaluate compiled regexp_matches(text, pattern [, flags]) under EC and return
+a vector of text[] match strings (empty vector on NULL arg or no match)."
+  (let* ((n (length cargs))
+         (eval-args (mapcar (lambda (a) (eval-expr a ec)) cargs)))
+    (when (some #'sql-null-p eval-args)
+      (return-from %pg-eval-regexp-matches-vec #()))
+    (let* ((text (sql-to-text (first eval-args)))
+           (pat (sql-to-text (second eval-args)))
+           (flags-str (if (= n 3) (sql-to-text (third eval-args)) ""))
+           (fl (%rx-parse-flags flags-str t "regexp_matches")))
+      (multiple-value-bind (ast ncaps) (%rx-compile pat fl)
+        (let ((matches (%rx-find-all ast ncaps text 0 fl
+                                     (if (rx-flags-global-p fl) nil 1))))
+          (if (null matches)
+              #()
+              (coerce (mapcar (lambda (m)
+                                (%pg-format-rx-matches-array text ncaps m))
+                              matches)
+                      'vector)))))))
+
+(defun %pg-eval-unnest-vec (cargs ec &optional raw-args from)
+  "Evaluate compiled single-argument unnest(arr) under EC and return
+(values vec preserved-elem-ty) where VEC is a vector of flattened element
+values (empty vector on NULL or empty array) and PRESERVED-ELEM-TY is the
+element type name for vector types (int2vector/oidvector or arrays thereof), else NIL."
+  (let* ((arg (first cargs))
+         (raw-arg (first raw-args))
+         (val (eval-expr arg ec))
+         (arr-ty (or (%pg-array-declared-type arg ec)
+                     (and raw-arg from
+                          (%pg-expr-array-type-in-from raw-arg from ec))))
+         (vec-ty (unless arr-ty (%pg-unnest-vector-type arg raw-arg from ec)))
+         (elem-ty (when arr-ty (%pg-array-elem-type arr-ty)))
+         (preserved-ty (cond
+                         (vec-ty (if (string= vec-ty "INT2VECTOR") "smallint" "oid"))
+                         ((and elem-ty (%pg-vector-type-name-p elem-ty)) elem-ty)
+                         (t nil))))
+    (when (sql-null-p val)
+      (return-from %pg-eval-unnest-vec (values #() preserved-ty)))
+    (when vec-ty
+      (let ((velems (%pg-parse-vector-elems val (string= vec-ty "INT2VECTOR"))))
+        (return-from %pg-eval-unnest-vec
+          (values (if velems (coerce velems 'vector) #()) preserved-ty))))
+    (let ((elems (multiple-value-bind (tree dims)
+                     (%pg-array-parse-with-bounds val)
+                   (if (null dims)
+                       nil
+                       (%pg-flatten-array-tree tree (length dims))))))
+      (when (null elems)
+        (return-from %pg-eval-unnest-vec (values #() preserved-ty)))
+      (let ((out (make-array (length elems)))
+            (i 0))
+        (dolist (el elems (values out preserved-ty))
+          (setf (aref out i)
+                (cond
+                  ((or (null el) (eq el :null) (sql-null-p el))
+                   +sql-null+)
+                  (elem-ty
+                   (eval-expr (make-cast-expr
+                               :arg (make-lit-expr :value el)
+                               :type elem-ty)
+                              ec))
+                  (t el)))
+          (incf i))))))
+
 (defun %pg-gs-static-limit-cap (limit-expr offset-expr params)
   "Return non-negative (+ OFFSET LIMIT) when LIMIT-EXPR (and optional OFFSET-EXPR)
 are static integer literals or bound parameters, else NIL."
@@ -6596,7 +9166,7 @@ are static integer literals or bound parameters, else NIL."
         (when (and lim off)
           (+ off lim))))))
 
-(defun %pg-expand-gs-row (col-specs srf-specs ec groups db emit-fn &optional remaining-cap)
+(defun %pg-expand-gs-row (col-specs srf-specs ec groups db emit-fn &optional remaining-cap from)
   "Evaluate one surviving input row through COL-SPECS/SRF-SPECS using PG 10+
 lockstep ProjectSet semantics, calling (FUNCALL EMIT-FN VALS) per output row.
 :PLAIN expressions are evaluated once per emitted row (so volatile functions
@@ -6607,18 +9177,31 @@ Returns the number of emitted rows; stops once REMAINING-CAP rows are emitted."
   (let* ((ncols (length col-specs))
          (nsrf (length srf-specs))
          (srf-vecs (make-array nsrf))
+         (srf-elem-types (make-array nsrf :initial-element nil))
          (max-len 0)
          (emitted 0))
     (dotimes (si nsrf)
       (let* ((s (aref srf-specs si))
-             (vec (%pg-eval-gs-vec (third s) ec))
-             (len (length vec)))
-        (setf (aref srf-vecs si) vec)
-        (when (> len max-len) (setq max-len len))))
+             (kind (fourth s)))
+        (multiple-value-bind (vec elem-ty)
+            (cond
+              ((eq kind :unnest)
+               (%pg-eval-unnest-vec (third s) ec (fifth s) from))
+              ((eq kind :generate-series)
+               (%pg-eval-gs-vec (third s) ec))
+              ((eq kind :regexp-matches)
+               (%pg-eval-regexp-matches-vec (third s) ec))
+              (t
+               (%pg-eval-json-srf-vec kind (third s) ec)))
+          (let ((len (length vec)))
+            (setf (aref srf-vecs si) vec)
+            (setf (aref srf-elem-types si) elem-ty)
+            (when (> len max-len) (setq max-len len))))))
     (when (and remaining-cap (> max-len remaining-cap))
       (setq max-len remaining-cap))
     (when (> max-len 0)
-      (let ((gs-map (make-hash-table :test 'eq)))
+      (let ((gs-map (make-hash-table :test 'eq))
+            (gs-ty-map (make-hash-table :test 'eq)))
         (dotimes (k max-len)
           (let ((vals (make-array ncols)))
             (dotimes (i ncols)
@@ -6632,93 +9215,1286 @@ Returns the number of emitted rows; stops once REMAINING-CAP rows are emitted."
                            (if (< k (length vec)) (aref vec k) +sql-null+))))
                   (:compound
                    (clrhash gs-map)
+                   (clrhash gs-ty-map)
                    (dolist (pair (third spec))
-                     (let ((vec (aref srf-vecs (car pair))))
+                     (let* ((si (car pair))
+                            (vec (aref srf-vecs si))
+                            (elem-ty (aref srf-elem-types si))
+                            (lit (make-lit-expr :value (if (< k (length vec))
+                                                           (aref vec k)
+                                                           +sql-null+))))
                        (setf (gethash (cdr pair) gs-map)
-                             (make-lit-expr :value (if (< k (length vec))
-                                                       (aref vec k)
-                                                       +sql-null+)))))
-                   (let ((rewritten (%pg-subst-gs-expr (second spec) gs-map)))
+                             (if (and elem-ty (not (string-equal elem-ty "oid")))
+                                 (make-cast-expr :arg lit :type elem-ty)
+                                 lit))
+                       (when (and elem-ty (string-equal elem-ty "oid"))
+                         (setf (gethash (cdr pair) gs-ty-map) "oid"))))
+                   (let ((rewritten (%pg-subst-gs-expr (second spec) gs-map gs-ty-map)))
                      (setf (aref vals i)
                            (eval-expr (compile-query-expr rewritten groups db) ec)))))))
             (funcall emit-fn vals)
             (incf emitted)))))
     emitted))
 
+(defun %pg-find-from-node-by-alias (from alias)
+  "Locate the FROM AST node whose effective alias matches ALIAS, or NIL."
+  (cond
+    ((null from) nil)
+    ((join-ref-p from)
+     (or (%pg-find-from-node-by-alias (join-ref-left from) alias)
+         (%pg-find-from-node-by-alias (join-ref-right from) alias)))
+    ((subquery-ref-p from)
+     (when (and (subquery-ref-alias from)
+                (string-equal (subquery-ref-alias from) alias))
+       from))
+    ((table-ref-p from)
+     (let ((eff (or (table-ref-alias from) (table-ref-name from))))
+       (when (and eff (string-equal eff alias))
+         from)))
+    (t nil)))
+
+(defun %pg-ast-expr-timestamp-p (expr from db)
+  "True when SELECT-list AST expression EXPR in a query with FROM/DB is provably
+a PostgreSQL TIMESTAMP or TIMESTAMPTZ."
+  (cond
+    ((null expr) nil)
+    ((cast-expr-p expr)
+     (and (fboundp '%pg-timestamp-type-name-p)
+          (%pg-timestamp-type-name-p (cast-expr-type expr))))
+    ((func-expr-p expr)
+     (let ((fn (string-downcase (func-expr-name expr))))
+       (cond
+         ((member fn '("now" "current_timestamp" "clock_timestamp"
+                       "statement_timestamp" "transaction_timestamp")
+                  :test #'string=)
+          t)
+         ((member fn '("coalesce" "nullif" "ifnull") :test #'string=)
+          (some (lambda (a) (%pg-ast-expr-timestamp-p a from db))
+                (func-expr-args expr)))
+         (t nil))))
+    ((col-expr-p expr)
+     (let ((tbl-alias (col-expr-table expr))
+           (cname (col-expr-name expr)))
+       (if tbl-alias
+           (%pg-from-col-timestamp-p (%pg-find-from-node-by-alias from tbl-alias)
+                                     cname db)
+           (%pg-from-col-timestamp-p from cname db))))
+    (t nil)))
+
+(defun %pg-from-col-timestamp-p (from cname db)
+  "True when output column CNAME from FROM subtree is provably a PostgreSQL
+TIMESTAMP or TIMESTAMPTZ."
+  (cond
+    ((or (null from) (null cname)) nil)
+    ((join-ref-p from)
+     (or (%pg-from-col-timestamp-p (join-ref-left from) cname db)
+         (%pg-from-col-timestamp-p (join-ref-right from) cname db)))
+    ((table-ref-p from)
+     (let* ((schema (asql.sql::table-ref-schema from))
+            (tname (table-ref-name from))
+            (tbl (when (and db (db-schema-visible-p db schema))
+                   (find-table db (db-qual-name schema tname)))))
+       (when (and tbl (fboundp '%pg-timestamp-type-name-p))
+         (let ((ci (find cname (asql-table-columns tbl)
+                         :key #'colinfo-name :test #'string-equal)))
+           (and ci (%pg-timestamp-type-name-p (colinfo-type ci)))))))
+    ((subquery-ref-p from)
+     (multiple-value-bind (subq col-aliases wrapped-p)
+         (%pg-unwrap-col-alias-subquery (subquery-ref-query from))
+       (let ((target-name cname))
+         ;; Map alias back to underlying subquery column position when wrapped.
+         (when (and wrapped-p col-aliases (stmt-select-p subq))
+           (let ((pos (position cname col-aliases :test #'string-equal)))
+             (when (and pos (< pos (length (stmt-select-columns subq))))
+               (let ((it (nth pos (stmt-select-columns subq))))
+                 (return-from %pg-from-col-timestamp-p
+                   (%pg-ast-expr-timestamp-p (select-item-expr it)
+                                             (stmt-select-from subq) db))))))
+         (when (stmt-select-p subq)
+           (dolist (it (stmt-select-columns subq) nil)
+             (let ((ex (select-item-expr it))
+                   (al (select-item-alias it)))
+               (cond
+                 ((and al (string-equal al target-name))
+                  (return (%pg-ast-expr-timestamp-p ex (stmt-select-from subq) db)))
+                 ((and (null al) (col-expr-p ex)
+                       (string-equal (col-expr-name ex) target-name))
+                  (return (%pg-ast-expr-timestamp-p ex (stmt-select-from subq) db)))
+                 ((star-expr-p ex)
+                  (let* ((st (star-expr-table ex))
+                         (src (if st
+                                  (%pg-find-from-node-by-alias (stmt-select-from subq) st)
+                                  (stmt-select-from subq))))
+                    (when (%pg-from-col-timestamp-p src target-name db)
+                      (return t)))))))))))
+    (t nil)))
+
+(defun %pg-ast-expr-json-type (expr from db)
+  "Return \"json\" or \"jsonb\" when SELECT-list AST expression EXPR in a query
+with FROM/DB is provably a PostgreSQL JSON or JSONB value, else NIL."
+  (cond
+    ((null expr) nil)
+    ((cast-expr-p expr)
+     (let ((ty (cast-expr-type expr)))
+       (cond
+         ((and (fboundp '%pg-jsonb-type-name-p) (%pg-jsonb-type-name-p ty)) "jsonb")
+         ((and (fboundp '%pg-json-type-name-p) (%pg-json-type-name-p ty)) "json")
+         (t nil))))
+    ((func-expr-p expr)
+     (let ((fn (string-downcase (func-expr-name expr))))
+       (cond
+         ((member fn '("to_json" "array_to_json" "row_to_json"
+                       "json_build_object" "json_build_array"
+                       "json_object" "json_agg" "json_object_agg"
+                       "json_strip_nulls")
+                  :test #'string=)
+          "json")
+         ((member fn '("to_jsonb" "jsonb_build_object" "jsonb_build_array"
+                       "jsonb_object" "jsonb_agg" "jsonb_object_agg"
+                       "jsonb_strip_nulls" "jsonb_set" "jsonb_set_lax"
+                       "jsonb_insert")
+                  :test #'string=)
+          "jsonb")
+         ((member fn '("coalesce" "nullif" "ifnull") :test #'string=)
+          (some (lambda (a) (%pg-ast-expr-json-type a from db))
+                (func-expr-args expr)))
+         (t nil))))
+    ((col-expr-p expr)
+     (let ((tbl-alias (col-expr-table expr))
+           (cname (col-expr-name expr)))
+       (if tbl-alias
+           (%pg-from-col-json-type (%pg-find-from-node-by-alias from tbl-alias)
+                                   cname db)
+           (%pg-from-col-json-type from cname db))))
+    (t nil)))
+
+(defun %pg-from-col-json-type (from cname db)
+  "Return \"json\" or \"jsonb\" when output column CNAME from FROM subtree is
+provably a PostgreSQL JSON or JSONB column, else NIL."
+  (cond
+    ((or (null from) (null cname)) nil)
+    ((join-ref-p from)
+     (or (%pg-from-col-json-type (join-ref-left from) cname db)
+         (%pg-from-col-json-type (join-ref-right from) cname db)))
+    ((table-ref-p from)
+     (let* ((schema (asql.sql::table-ref-schema from))
+            (tname (table-ref-name from))
+            (tbl (when (and db (db-schema-visible-p db schema))
+                   (find-table db (db-qual-name schema tname)))))
+       (when tbl
+         (let ((ci (find cname (asql-table-columns tbl)
+                         :key #'colinfo-name :test #'string-equal)))
+           (when ci
+             (let ((ty (colinfo-type ci)))
+               (cond
+                 ((and (fboundp '%pg-jsonb-type-name-p) (%pg-jsonb-type-name-p ty)) "jsonb")
+                 ((and (fboundp '%pg-json-type-name-p) (%pg-json-type-name-p ty)) "json")
+                 (t nil))))))))
+    ((subquery-ref-p from)
+     (multiple-value-bind (subq col-aliases wrapped-p)
+         (%pg-unwrap-col-alias-subquery (subquery-ref-query from))
+       (let ((target-name cname))
+         (when (and wrapped-p col-aliases (stmt-select-p subq))
+           (let ((pos (position cname col-aliases :test #'string-equal)))
+             (when (and pos (< pos (length (stmt-select-columns subq))))
+               (let ((it (nth pos (stmt-select-columns subq))))
+                 (return-from %pg-from-col-json-type
+                   (%pg-ast-expr-json-type (select-item-expr it)
+                                           (stmt-select-from subq) db))))))
+         (when (stmt-select-p subq)
+           (dolist (it (stmt-select-columns subq) nil)
+             (let ((ex (select-item-expr it))
+                   (al (select-item-alias it)))
+               (cond
+                 ((and al (string-equal al target-name))
+                  (return (%pg-ast-expr-json-type ex (stmt-select-from subq) db)))
+                 ((and (null al) (col-expr-p ex)
+                       (string-equal (col-expr-name ex) target-name))
+                  (return (%pg-ast-expr-json-type ex (stmt-select-from subq) db)))
+                 ((star-expr-p ex)
+                  (let* ((st (star-expr-table ex))
+                         (src (if st
+                                  (%pg-find-from-node-by-alias (stmt-select-from subq) st)
+                                  (stmt-select-from subq))))
+                    (let ((hit (%pg-from-col-json-type src target-name db)))
+                      (when hit (return hit))))))))))))
+    (t nil)))
+
+(defun %pg-type-name-json-schema (ty)
+  "Convert a PG type name string TY into a JSON schema node."
+  (if (and (stringp ty) (%pg-array-type-name-p ty))
+      (cons :array (%pg-type-name-json-schema (%pg-array-elem-type ty)))
+      (cons :scalar (when (stringp ty) (pg-trim-ws ty)))))
+
+(defun %pg-schema-has-row-p (schema)
+  "True when JSON schema node SCHEMA is or contains a :ROW composite schema."
+  (and (consp schema)
+       (or (eq (car schema) :row)
+           (and (eq (car schema) :array)
+                (%pg-schema-has-row-p (cdr schema))))))
+
+(defun %pg-star-field-json-schemas (star from db)
+  "Expand a STAR-EXPR inside ROW(...) into a list of field JSON schemas."
+  (let* ((alias (star-expr-table star))
+         (node (when (and alias from) (%pg-find-from-node-by-alias from alias))))
+    (cond
+      ((null node) (list (cons :scalar nil)))
+      ((tvf-ref-p node)
+       (let ((tname (string-downcase (or (tvf-ref-name node) ""))))
+         (cond
+           ((string= tname "generate_series")
+            (let ((a1 (first (tvf-ref-args node))))
+              (list (cons :scalar (and a1 (%pg-infer-scalar-type a1 nil))))))
+           ((tvf-ref-col-types node)
+            (mapcar #'%pg-type-name-json-schema (tvf-ref-col-types node)))
+           ((tvf-ref-col-aliases node)
+            (make-list (length (tvf-ref-col-aliases node))
+                       :initial-element (cons :scalar nil)))
+           (t (list (cons :scalar nil))))))
+      ((table-ref-p node)
+       (let ((tname (table-ref-name node)))
+         (cond
+           ((%pg-gs-encoded-name-p tname)
+            (list (cons :scalar "bigint")))
+           (db
+            (let* ((schema (asql.sql::table-ref-schema node))
+                   (tbl (when (db-schema-visible-p db schema)
+                          (find-table db (db-qual-name schema tname)))))
+              (if tbl
+                  (map 'list (lambda (ci) (%pg-type-name-json-schema (colinfo-type ci)))
+                       (asql-table-columns tbl))
+                  (list (cons :scalar nil)))))
+           (t (list (cons :scalar nil))))))
+      ((subquery-ref-p node)
+       (multiple-value-bind (subq col-aliases wrapped-p)
+           (%pg-unwrap-col-alias-subquery (subquery-ref-query node))
+         (declare (ignore col-aliases wrapped-p))
+         (if (stmt-select-p subq)
+             (mapcar (lambda (it)
+                       (%pg-expr-json-schema (select-item-expr it)
+                                             (stmt-select-from subq) db))
+                     (stmt-select-columns subq))
+             (list (cons :scalar nil)))))
+      (t (list (cons :scalar nil))))))
+
+(defun %pg-expr-json-schema (expr from db)
+  "Infer a JSON serialization schema for AST expression EXPR within FROM/DB.
+Handles anonymous ROW(...), ARRAY[...], casts, literals, and column refs."
+  (cond
+    ((null expr) (cons :scalar nil))
+    ((%row-like-p expr)
+     (let ((schemas nil))
+       (dolist (it (%row-like-items expr))
+         (if (star-expr-p it)
+             (dolist (fs (%pg-star-field-json-schemas it from db))
+               (push fs schemas))
+             (push (%pg-expr-json-schema it from db) schemas)))
+       (let ((fields nil)
+             (idx 1))
+         (dolist (sc (nreverse schemas) (cons :row (nreverse fields)))
+           (push (cons (format nil "f~D" idx) sc) fields)
+           (incf idx)))))
+    ((and (func-expr-p expr)
+          (string-equal (func-expr-name expr) "__asql_pg_array_lit"))
+     (let ((elem-schema nil))
+       (dolist (a (func-expr-args expr))
+         (unless (and (lit-expr-p a) (eq (lit-expr-value a) :null))
+           (setq elem-schema (%pg-expr-json-schema a from db))
+           (return)))
+       (cons :array (or elem-schema (cons :scalar nil)))))
+    ((cast-expr-p expr)
+     (%pg-type-name-json-schema (cast-expr-type expr)))
+    ((lit-expr-p expr)
+     (let ((v (lit-expr-value expr)))
+       (cond
+         ((eq v :null) (cons :scalar nil))
+         ((lit-expr-bool-p expr) (cons :scalar "boolean"))
+         ((integerp v) (cons :scalar "integer"))
+         ((floatp v) (cons :scalar "double precision"))
+         ((stringp v) (cons :scalar "text"))
+         ((sql-blob-p v) (cons :scalar "bytea"))
+         (t (cons :scalar nil)))))
+    ((col-expr-p expr)
+     (or (%pg-from-col-json-schema from (col-expr-name expr) db
+                                    (col-expr-table expr))
+         (let ((ty (%pg-from-find-col-type from (col-expr-table expr)
+                                           (col-expr-name expr) nil)))
+           (if ty
+               (%pg-type-name-json-schema ty)
+               (cons :scalar nil)))))
+    (t
+     (let ((jty (%pg-ast-expr-json-type expr from db)))
+       (cond
+         (jty (cons :scalar jty))
+         ((%pg-ast-expr-timestamp-p expr from db) (cons :scalar "timestamp"))
+         (t (cons :scalar (%pg-infer-scalar-type expr nil))))))))
+
+(defun %pg-from-col-json-schema (from cname db &optional tbl-alias)
+  "Resolve JSON schema for output column CNAME from FROM subtree when available."
+  (cond
+    ((or (null from) (null cname)) nil)
+    ((join-ref-p from)
+     (or (%pg-from-col-json-schema (join-ref-left from) cname db tbl-alias)
+         (%pg-from-col-json-schema (join-ref-right from) cname db tbl-alias)))
+    ((subquery-ref-p from)
+     (when (or (null tbl-alias)
+               (and (subquery-ref-alias from)
+                    (string-equal (subquery-ref-alias from) tbl-alias)))
+       (multiple-value-bind (subq col-aliases wrapped-p)
+           (%pg-unwrap-col-alias-subquery (subquery-ref-query from))
+         (when (and wrapped-p col-aliases (stmt-select-p subq))
+           (let ((pos (position cname col-aliases :test #'string-equal)))
+             (when (and pos (< pos (length (stmt-select-columns subq))))
+               (let ((it (nth pos (stmt-select-columns subq))))
+                 (return-from %pg-from-col-json-schema
+                   (%pg-expr-json-schema (select-item-expr it)
+                                         (stmt-select-from subq) db))))))
+         (when (stmt-select-p subq)
+           (dolist (it (stmt-select-columns subq) nil)
+             (let ((ex (select-item-expr it))
+                   (al (select-item-alias it)))
+               (cond
+                 ((and al (string-equal al cname))
+                  (return (%pg-expr-json-schema ex (stmt-select-from subq) db)))
+                 ((and (null al) (col-expr-p ex)
+                       (string-equal (col-expr-name ex) cname))
+                  (return (%pg-expr-json-schema ex (stmt-select-from subq) db)))
+                 ((star-expr-p ex)
+                  (let* ((st (star-expr-table ex))
+                         (src (if st
+                                  (%pg-find-from-node-by-alias (stmt-select-from subq) st)
+                                  (stmt-select-from subq))))
+                    (let ((hit (%pg-from-col-json-schema src cname db)))
+                      (when hit (return hit))))))))))))
+    (t nil)))
+
+(defun %pg-write-value-with-json-schema (val schema out)
+  "Write SQL value VAL to stream OUT as compact JSON according to SCHEMA."
+  (when (or (null val) (eq val :null) (sql-null-p val))
+    (write-string "null" out)
+    (return-from %pg-write-value-with-json-schema))
+  (case (car schema)
+    (:scalar
+     (let* ((ty (cdr schema))
+            (u (and (stringp ty) (string-upcase (pg-trim-ws ty)))))
+       (cond
+         ((member u '("REAL" "FLOAT" "FLOAT4" "FLOAT8" "DOUBLE PRECISION"
+                      "NUMERIC" "DECIMAL")
+                  :test #'string=)
+          (let ((fv (if (floatp val) val (pg-parse-float (sql-to-text val) u))))
+            (if (stringp fv)
+                (%json-write-string fv out)
+                (write-string (if (= fv 0.0d0) "0.0" (format-sql-float fv)) out))))
+         (ty
+          (write-string (%pg-to-json-typed val ty) out))
+         (t
+          (write-string (%json-render (%pg-json-sql->jnode val)) out)))))
+    (:array
+     (let ((elem-schema (cdr schema)))
+       (multiple-value-bind (tree dims)
+           (%pg-array-parse-with-bounds val)
+         (if (null dims)
+             (write-string "[]" out)
+             (labels ((emit-arr (node depth)
+                        (if (zerop depth)
+                            (%pg-write-value-with-json-schema node elem-schema out)
+                            (progn
+                              (write-char #\[ out)
+                              (let ((firstp t))
+                                (dolist (ch node)
+                                  (if firstp (setq firstp nil) (write-char #\, out))
+                                  (emit-arr ch (1- depth))))
+                              (write-char #\] out)))))
+               (emit-arr tree (length dims)))))))
+    (:row
+     (let ((fields (cdr schema))
+           (vals (%pg-json-parse-composite-literal (sql-to-text val))))
+       (write-char #\{ out)
+       (let ((firstp t))
+         (dolist (f fields)
+           (if firstp (setq firstp nil) (write-char #\, out))
+           (%json-write-string (car f) out)
+           (write-char #\: out)
+           (%pg-write-value-with-json-schema (pop vals) (cdr f) out)))
+       (write-char #\} out)))
+    (t
+     (write-string (%json-render (%pg-json-sql->jnode val)) out))))
+
+(defun %pg-render-value-with-json-schema (val schema)
+  "Render SQL value VAL as compact JSON text according to SCHEMA."
+  (with-output-to-string (out)
+    (%pg-write-value-with-json-schema val schema out)))
+
+(defun %pg-compile-row-to-json-proj (expr groups db &optional from)
+  "When EXPR is `row_to_json(alias [, pretty])' where ALIAS is a table/subquery
+alias in GROUPS (not a column name), return a closure (lambda (ec) ...) that
+renders that group's row as a compact JSON object.  Otherwise return NIL."
+  (when (and (postgres-dialect-p)
+             (func-expr-p expr)
+             (not (func-expr-over expr))
+             (string-equal (func-expr-name expr) "row_to_json"))
+    (let* ((args (func-expr-args expr))
+           (nargs (length args)))
+      (let* ((a0 (first args))
+             (star-p (and (star-expr-p a0) (star-expr-table a0)))
+             (col-p (and (col-expr-p a0) (null (col-expr-table a0)))))
+        (when (and (or (= nargs 1) (= nargs 2))
+                   (or star-p col-p))
+          (let* ((alias (if star-p (star-expr-table a0) (col-expr-name a0)))
+                 (grp (find alias groups :key #'car :test #'string-equal))
+                 (col-hit (and col-p
+                               (some (lambda (g)
+                                       (find alias (cdr g) :test #'string-equal))
+                                     groups))))
+            (when (and grp (not col-hit))
+            (let* ((cnames (cdr grp))
+                   (ncols (length cnames))
+                   (col-specs (make-array ncols))
+                   (from-node (when from (%pg-find-from-node-by-alias from alias)))
+                   (pretty-expr (when (= nargs 2) (compile-query-expr (second args) groups db))))
+              (dotimes (i ncols)
+                (let* ((cn (aref cnames i))
+                       (ce (make-col-expr :table (car grp) :name cn))
+                       (cce (compile-query-expr ce groups db))
+                       (ts-p (when from-node (%pg-from-col-timestamp-p from-node cn db)))
+                       (json-ty (when from-node (%pg-from-col-json-type from-node cn db)))
+                       (jschema (when (and from-node (null json-ty))
+                                  (let ((sc (%pg-from-col-json-schema from-node cn db)))
+                                    (when (%pg-schema-has-row-p sc) sc)))))
+                  (setf (aref col-specs i) (list cn cce ts-p json-ty jschema))))
+              (lambda (ec)
+                (let ((pretty-val (when pretty-expr (eval-expr pretty-expr ec))))
+                  (if (and pretty-expr (sql-null-p pretty-val))
+                      +sql-null+
+                      (let ((pretty-p (and pretty-expr (sql-truthy-p pretty-val)))
+                            (pairs nil))
+                        (dotimes (i ncols)
+                          (let* ((spec (aref col-specs i))
+                                 (cn (first spec))
+                                 (cce (second spec))
+                                 (ts-p (third spec))
+                                 (json-ty (fourth spec))
+                                 (jschema (fifth spec))
+                                 (val (eval-expr cce ec))
+                                 (jn (cond
+                                       ((sql-null-p val) (make-jnode :kind :null))
+                                       ((and json-ty (fboundp '%pg-to-json-typed))
+                                        (make-jnode :kind :raw-num
+                                                    :val (%pg-to-json-typed val json-ty)))
+                                       (jschema
+                                        (make-jnode :kind :raw-num
+                                                    :val (%pg-render-value-with-json-schema val jschema)))
+                                       ((or ts-p
+                                            (and (fboundp '%pg-timestamp-ast-p)
+                                                 (%pg-timestamp-ast-p cce ec)))
+                                        (make-jnode :kind :string
+                                                    :val (%pg-format-timestamp-iso (sql-to-text val))))
+                                       (t (%pg-json-sql->jnode val)))))
+                            (push (cons cn jn) pairs)))
+                        (let ((obj (make-jnode :kind :object :items (nreverse pairs))))
+                          (if pretty-p
+                              (%pg-json-build-render obj)
+                              (%json-render obj)))))))))))))))
+
+(defun %pg-eval-cproj-item (sp ec)
+  (if (functionp sp)
+      (funcall sp ec)
+      (eval-expr sp ec)))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL WITHIN GROUP ordered-set & hypothetical-set aggregates (S230)
+;;;; ---------------------------------------------------------------------------
+
+(defparameter *pg-ordered-set-agg-names*
+  '("percentile_cont" "percentile_disc" "mode"))
+
+(defparameter *pg-hypothetical-set-agg-names*
+  '("rank" "dense_rank" "percent_rank" "cume_dist"))
+
+(defun %func-expr-within-group-safe (node)
+  "Return the WITHIN GROUP order-item list of FUNC-EXPR NODE when present,
+guarded for pre-merge ASTs lacking FUNC-EXPR-WITHIN-GROUP."
+  (and (func-expr-p node)
+       (fboundp 'asql.sql::func-expr-within-group)
+       (funcall 'asql.sql::func-expr-within-group node)))
+
+(defun %wg-node-p (node)
+  (not (null (%func-expr-within-group-safe node))))
+
+(defun %wg-subexprs-no-subquery (e)
+  "Direct sub-expressions of E including WITHIN GROUP ORDER BY items,
+never entering subqueries."
+  (let ((wg (%func-expr-within-group-safe e)))
+    (if wg
+        (append (expr-subexprs e) (mapcar #'order-item-expr wg))
+        (expr-subexprs e))))
+
+(defun %wg-expr-has-any-p (e)
+  (when e
+    (or (%wg-node-p e)
+        (some #'%wg-expr-has-any-p (%wg-subexprs-no-subquery e)))))
+
+(defun %wg-stmt-has-any-p (stmt)
+  "True when STMT references any WITHIN GROUP call in its clauses."
+  (or (some (lambda (it) (%wg-expr-has-any-p (select-item-expr it)))
+            (stmt-select-columns stmt))
+      (%wg-expr-has-any-p (stmt-select-where stmt))
+      (some #'%wg-expr-has-any-p (stmt-select-group-by stmt))
+      (%wg-expr-has-any-p (stmt-select-having stmt))
+      (some (lambda (oi) (%wg-expr-has-any-p (order-item-expr oi)))
+            (stmt-select-order-by stmt))))
+
+(defun %wg-expr-has-agg-p (e)
+  "True when E contains any regular aggregate or WITHIN GROUP aggregate call
+(never entering subqueries)."
+  (when e
+    (or (%wg-node-p e)
+        (aggregate-func-node-p e)
+        (some #'%wg-expr-has-agg-p (%wg-subexprs-no-subquery e)))))
+
+(defun %wg-validate-node (node)
+  "Validate a WITHIN GROUP FUNC-EXPR NODE against PostgreSQL 17.12 rules."
+  (let* ((nm (string-downcase (func-expr-name node)))
+         (wg-items (%func-expr-within-group-safe node))
+         (args (func-expr-args node))
+         (nargs (length args))
+         (nwg (length wg-items)))
+    (when (func-expr-over node)
+      (error 'sql-runtime-error :code "42809"
+             :message (format nil "cannot use WITHIN GROUP with window specification for ~A" nm)))
+    (when (func-expr-distinct node)
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "DISTINCT is not allowed in ordered-set aggregate ~A" nm)))
+    (when (func-expr-star node)
+      (error 'sql-runtime-error :code "42601"
+             :message (format nil "(*) is not allowed in ordered-set aggregate ~A" nm)))
+    (unless (or (member nm *pg-ordered-set-agg-names* :test #'string=)
+                (member nm *pg-hypothetical-set-agg-names* :test #'string=))
+      (error 'sql-runtime-error :code "42809"
+             :message (format nil "~A is not an ordered-set aggregate, so it cannot have WITHIN GROUP" nm)))
+    (dolist (a args)
+      (when (%wg-expr-has-agg-p a)
+        (error 'sql-runtime-error :code "42803"
+               :message "aggregate function calls cannot be nested")))
+    (when (and (func-expr-filter node) (%wg-expr-has-agg-p (func-expr-filter node)))
+      (error 'sql-runtime-error :code "42803"
+             :message "misuse of aggregate function in FILTER clause"))
+    (dolist (oi wg-items)
+      (when (%wg-expr-has-agg-p (order-item-expr oi))
+        (error 'sql-runtime-error :code "42803"
+               :message "aggregate function calls cannot be nested")))
+    (cond
+      ((or (string= nm "percentile_cont") (string= nm "percentile_disc"))
+       (unless (= nargs 1)
+         (error 'sql-runtime-error :code "42883"
+                :message (format nil "ordered-set aggregate ~A requires 1 direct argument" nm)))
+       (unless (= nwg 1)
+         (error 'sql-runtime-error :code "42883"
+                :message (format nil "ordered-set aggregate ~A requires 1 WITHIN GROUP ORDER BY item" nm))))
+      ((string= nm "mode")
+       (unless (= nargs 0)
+         (error 'sql-runtime-error :code "42883"
+                :message "ordered-set aggregate mode takes no direct arguments"))
+       (unless (= nwg 1)
+         (error 'sql-runtime-error :code "42883"
+                :message "ordered-set aggregate mode requires 1 WITHIN GROUP ORDER BY item")))
+      (t
+       (unless (and (>= nargs 1) (= nargs nwg))
+         (error 'sql-runtime-error :code "42883"
+                :message (format nil "hypothetical-set aggregate ~A requires matching direct and WITHIN GROUP argument counts" nm)))
+       (when (postgres-dialect-p)
+         (do ((a-it args (cdr a-it))
+              (w-it wg-items (cdr w-it)))
+             ((null a-it))
+           (let ((d-coll (expr-explicit-collation (car a-it)))
+                 (w-coll (expr-explicit-collation (order-item-expr (car w-it)))))
+             (when (and d-coll w-coll (not (string= d-coll w-coll)))
+               (error 'sql-runtime-error :code "42P21"
+                      :message (format nil "collation mismatch between explicit collations ~S and ~S"
+                                       d-coll w-coll))))))))))
+
+(defun %select-collect-agg-and-wg-nodes (stmt)
+  "Collect (VALUES REGULAR-AGG-NODES WITHIN-GROUP-NODES) for STMT, validating
+WITHIN GROUP usage without delegating to operators.lisp COLLECT-AGG-NODES."
+  (let ((reg-acc nil)
+        (wg-acc nil)
+        (pg-p (postgres-dialect-p)))
+    (when (%wg-expr-has-any-p (stmt-select-where stmt))
+      (error 'sql-runtime-error :code "42803"
+             :message "aggregate functions are not allowed in WHERE"))
+    (when (some #'%wg-expr-has-any-p (stmt-select-group-by stmt))
+      (error 'sql-runtime-error :code "42803"
+             :message "aggregate functions are not allowed in GROUP BY"))
+    (labels ((scan (e)
+               (when e
+                 (cond
+                   ((%wg-node-p e)
+                    (%wg-validate-node e)
+                    (pushnew e wg-acc :test #'eq))
+                   (t
+                    (when (and pg-p
+                               (func-expr-p e)
+                               (null (func-expr-over e))
+                               (let ((nm (string-downcase (func-expr-name e))))
+                                 (member nm *pg-ordered-set-agg-names* :test #'string=)))
+                      (error 'sql-runtime-error :code "42809"
+                             :message (format nil "WITHIN GROUP is required for ordered-set aggregate ~A"
+                                              (string-downcase (func-expr-name e)))))
+                    (when (aggregate-func-node-p e)
+                      (pushnew e reg-acc :test #'eq))
+                    (dolist (c (expr-subexprs e))
+                      (scan c)))))))
+      (dolist (it (stmt-select-columns stmt)) (scan (select-item-expr it)))
+      (scan (stmt-select-having stmt))
+      (dolist (oi (stmt-select-order-by stmt)) (scan (order-item-expr oi))))
+    (values (nreverse reg-acc) (nreverse wg-acc))))
+
+(defun %wg-resolve-col-pos (col groups)
+  "Resolve COL-EXPR against GROUPS to (GI . CI), or NIL if not found in GROUPS."
+  (let ((tbl (col-expr-table col))
+        (nm (col-expr-name col))
+        (eq-fn (if (postgres-dialect-p) #'string= #'string-equal))
+        (gi 0))
+    (dolist (g groups nil)
+      (when (or (null tbl) (and (car g) (funcall eq-fn (car g) tbl)))
+        (let ((names (cdr g)))
+          (dotimes (ci (length names))
+            (when (funcall eq-fn (aref names ci) nm)
+              (return-from %wg-resolve-col-pos (cons gi ci))))))
+      (incf gi))))
+
+(defun %wg-expr-in-group-by-p (expr group-by groups)
+  "True when EXPR matches any expression in GROUP-BY (directly or by resolved column)."
+  (some (lambda (g)
+          (or (%expr-equiv-p expr g)
+              (and (col-expr-p expr)
+                   (col-expr-p g)
+                   (let ((p1 (%wg-resolve-col-pos expr groups))
+                         (p2 (%wg-resolve-col-pos g groups)))
+                     (and p1 p2 (equal p1 p2))))))
+        group-by))
+
+(defun %wg-resolve-col-in-frame (col frame)
+  "True when COL-EXPR resolves to a column in ROWFRAME FRAME."
+  (let ((tbl (col-expr-table col))
+        (nm (col-expr-name col))
+        (eq-fn (if (postgres-dialect-p) #'string= #'string-equal)))
+    (some (lambda (cg)
+            (and (or (null tbl)
+                     (and (colgroup-alias cg) (funcall eq-fn (colgroup-alias cg) tbl)))
+                 (let ((names (colgroup-names cg)))
+                   (dotimes (i (length names) nil)
+                     (when (funcall eq-fn (aref names i) nm)
+                       (return t))))))
+          (rowframe-groups frame))))
+
+(defun %wg-col-level (col groups outers)
+  "Return the nesting level of COL-EXPR: 0 for current GROUPS, 1+ for OUTER
+frames, or NIL if unresolved."
+  (cond
+    ((and groups (%wg-resolve-col-pos col groups)) 0)
+    (t
+     (let ((lvl 1))
+       (dolist (frame outers nil)
+         (when (and (rowframe-p frame) (%wg-resolve-col-in-frame col frame))
+           (return lvl))
+         (incf lvl))))))
+
+(defun %wg-agg-level (node groups outers)
+  "Compute the nesting level of a WITHIN GROUP aggregate NODE: the minimum
+(innermost) variable level referenced in its WITHIN GROUP ORDER BY items and
+FILTER clause, or 0 if none resolve."
+  (let ((min-lvl nil))
+    (labels ((scan (e)
+               (when e
+                 (cond
+                   ((col-expr-p e)
+                    (let ((lvl (%wg-col-level e groups outers)))
+                      (when (and lvl (or (null min-lvl) (< lvl min-lvl)))
+                        (setq min-lvl lvl))))
+                   (t
+                    (dolist (c (expr-subexprs e))
+                      (scan c)))))))
+      (dolist (oi (%func-expr-within-group-safe node))
+        (scan (order-item-expr oi)))
+      (scan (func-expr-filter node)))
+    (or min-lvl 0)))
+
+(defun %wg-validate-direct-arg-grouping (wg-nodes group-by groups &optional outers)
+  "In PostgreSQL mode, reject (42803) either:
+(a) a direct argument containing a variable at a strictly lower query level
+    than an outer-level WITHIN GROUP aggregate, or
+(b) ungrouped local columns in direct arguments of WITHIN GROUP aggregates."
+  (when (postgres-dialect-p)
+    (when outers
+      (dolist (node wg-nodes)
+        (let ((agg-lvl (%wg-agg-level node groups outers)))
+          (when (> agg-lvl 0)
+            (labels ((check-level (e)
+                       (when e
+                         (cond
+                           ((col-expr-p e)
+                            (let ((lvl (%wg-col-level e groups outers)))
+                              (when (and lvl (< lvl agg-lvl))
+                                (error 'sql-runtime-error :code "42803"
+                                       :message "outer-level aggregate cannot contain a lower-level variable in its direct arguments"))))
+                           (t
+                            (dolist (c (expr-subexprs e))
+                              (check-level c)))))))
+              (dolist (a (func-expr-args node))
+                (check-level a)))))))
+    (when groups
+      (labels ((check (e)
+                 (when e
+                   (cond
+                     ((%wg-expr-in-group-by-p e group-by groups) nil)
+                     ((col-expr-p e)
+                      (when (%wg-resolve-col-pos e groups)
+                        (let ((label (if (col-expr-table e)
+                                         (format nil "~A.~A" (col-expr-table e) (col-expr-name e))
+                                         (col-expr-name e))))
+                          (error 'sql-runtime-error :code "42803"
+                                 :message (format nil "column \"~A\" must appear in the GROUP BY clause or be used in an aggregate function"
+                                                  label)))))
+                     (t
+                      (dolist (c (expr-subexprs e))
+                        (check c)))))))
+        (dolist (node wg-nodes)
+          (dolist (a (func-expr-args node))
+            (check a)))))))
+
+(defun %wg-parse-fraction (val)
+  "Parse and validate a single percentile fraction in [0, 1].
+Returns :NULL for SQL NULL, or a finite double-float in [0.0d0, 1.0d0].
+Raises SQLSTATE 22023 for NaN, Infinity, < 0, or > 1."
+  (cond
+    ((or (sql-null-p val) (eq val :null)) :null)
+    ((let ((sk (pg-special-float-kind val)))
+       (when sk
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "percentile value ~A is not between 0 and 1"
+                                 (pg-special-float-string sk)))))
+     nil)
+    ((integerp val)
+     (let ((p (float val 1.0d0)))
+       (when (or (< p 0.0d0) (> p 1.0d0))
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "percentile value ~A is not between 0 and 1" val)))
+       p))
+    ((floatp val)
+     (cond
+       ((/= val val)
+        (error 'sql-runtime-error :code "22023"
+               :message "percentile value NaN is not between 0 and 1"))
+       ((/= (- val val) 0.0d0)
+        (error 'sql-runtime-error :code "22023"
+               :message (format nil "percentile value ~A is not between 0 and 1"
+                                (if (< val 0.0d0) "-Infinity" "Infinity"))))
+       (t
+        (let ((p (float val 1.0d0)))
+          (when (or (< p 0.0d0) (> p 1.0d0))
+            (error 'sql-runtime-error :code "22023"
+                   :message (format nil "percentile value ~A is not between 0 and 1"
+                                    (sql-to-text p))))
+          p))))
+    ((stringp val)
+     (let* ((parsed (pg-parse-float val "double precision"))
+            (sk (pg-special-float-kind parsed)))
+       (when sk
+         (error 'sql-runtime-error :code "22023"
+                :message (format nil "percentile value ~A is not between 0 and 1"
+                                 (pg-special-float-string sk))))
+       (let ((p (float parsed 1.0d0)))
+         (when (or (/= p p) (< p 0.0d0) (> p 1.0d0))
+           (error 'sql-runtime-error :code "22023"
+                  :message (format nil "percentile value ~A is not between 0 and 1"
+                                   (sql-to-text p))))
+         p)))
+    (t
+     (error 'sql-runtime-error :code "22023"
+            :message (format nil "percentile value ~A is not between 0 and 1" val)))))
+
+(defun %wg-array-arg-p (arg-expr arg-val ec)
+  (and (not (sql-null-p arg-val))
+       (or (%pg-array-ast-p arg-expr ec)
+           (and (stringp arg-val)
+                (let ((ts (pg-trim-ws arg-val)))
+                  (and (>= (length ts) 2)
+                       (or (char= (char ts 0) #\{)
+                           (char= (char ts 0) #\[))))))))
+
+(defun %wg-validate-fraction-tree (tree depth)
+  (if (= depth 0)
+      (%wg-parse-fraction tree)
+      (dolist (ch tree)
+        (%wg-validate-fraction-tree ch (1- depth)))))
+
+(defun %wg-numeric-value (val fn-name)
+  (cond
+    ((integerp val) (float val 1.0d0))
+    ((floatp val)
+     (cond ((/= val val) "NaN")
+           ((/= (- val val) 0.0d0) (if (< val 0.0d0) "-Infinity" "Infinity"))
+           (t (float val 1.0d0))))
+    ((stringp val)
+     (let ((sk (pg-special-float-kind val)))
+       (if sk
+           (pg-special-float-string sk)
+           (pg-parse-float val "double precision"))))
+    (t
+     (error 'sql-runtime-error :code "22P02"
+            :message (format nil "~A requires numeric input" fn-name)))))
+
+(defun %wg-compare-numeric (a b dir coll)
+  (let* ((sa (pg-special-float-kind a))
+         (sb (pg-special-float-kind b))
+         (c (cond
+              ((or sa sb)
+               (let ((ra (case sa (:neg-inf 0) ((nil) 1) (:pos-inf 2) (:nan 3)))
+                     (rb (case sb (:neg-inf 0) ((nil) 1) (:pos-inf 2) (:nan 3))))
+                 (cond ((< ra rb) -1) ((> ra rb) 1) (t 0))))
+              (t (sql-value-compare a b coll)))))
+    (if (eq dir :desc) (- c) c)))
+
+(defun %wg-percentile-cont-scalar (p vec has-nan)
+  (when has-nan
+    (return-from %wg-percentile-cont-scalar "NaN"))
+  (let* ((n (length vec))
+         (rn (* p (float (1- n) 1.0d0)))
+         (frn (floor rn))
+         (crn (ceiling rn))
+         (lo (aref vec frn))
+         (hi (aref vec crn)))
+    (if (= frn crn)
+        lo
+        (let ((slo (pg-special-float-kind lo))
+              (shi (pg-special-float-kind hi)))
+          (cond
+            ((or slo shi)
+             (cond
+               ((or (eq slo :nan) (eq shi :nan)) "NaN")
+               ((and slo shi (not (eq slo shi))) "NaN")
+               (slo lo)
+               (t hi)))
+            (t
+             (+ lo (* (- rn (float frn 1.0d0)) (- hi lo)))))))))
+
+(defun %wg-percentile-disc-scalar (p vec)
+  (let* ((n (length vec))
+         (idx (max 0 (min (1- n) (1- (ceiling (* p (float n 1.0d0))))))))
+    (aref vec idx)))
+
+(defun %wg-collect-sorted-single (oi wg-rows groups db params outers numeric-p fn-name)
+  "Evaluate OI over WG-ROWS, drop NULLs, and sort non-NULL values.
+Returns (VALUES SORTED-VEC HAS-NAN)."
+  (let* ((expr (order-item-expr oi))
+         (dir (order-item-dir oi))
+         (nulls (agg-order-nulls-effective dir (order-item-nulls oi)))
+         (coll (expr-collation-name expr db groups))
+         (vals nil)
+         (has-nan nil))
+    (dolist (r wg-rows)
+      (let* ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                            :db db :params params))
+             (v (eval-expr expr ec)))
+        (unless (sql-null-p v)
+          (if numeric-p
+              (let ((nv (%wg-numeric-value v fn-name)))
+                (when (eq (pg-special-float-kind nv) :nan)
+                  (setq has-nan t))
+                (push nv vals))
+              (push v vals)))))
+    (if (null vals)
+        (values (make-array 0) nil)
+        (let ((sorted (sort vals
+                            (lambda (a b)
+                              (< (if numeric-p
+                                     (%wg-compare-numeric a b dir coll)
+                                     (order-compare-values a b dir nulls coll))
+                                 0)))))
+          (values (coerce sorted 'vector) has-nan)))))
+
+(defun %wg-eval-percentile (node is-disc-p wg-rows groups db params outers direct-ec)
+  (let* ((fn-name (if is-disc-p "percentile_disc" "percentile_cont"))
+         (arg-expr (first (func-expr-args node)))
+         (oi (first (%func-expr-within-group-safe node)))
+         (arg-val (eval-expr arg-expr direct-ec)))
+    (if (%wg-array-arg-p arg-expr arg-val direct-ec)
+        (multiple-value-bind (tree dims) (%pg-array-parse-with-bounds arg-val)
+          (when (null dims)
+            (return-from %wg-eval-percentile "{}"))
+          (let ((depth (length dims)))
+            (%wg-validate-fraction-tree tree depth)
+            (multiple-value-bind (vec has-nan)
+                (%wg-collect-sorted-single oi wg-rows groups db params outers
+                                           (not is-disc-p) fn-name)
+              (when (= (length vec) 0)
+                (return-from %wg-eval-percentile +sql-null+))
+              (labels ((map-tree (tr d)
+                         (if (= d 0)
+                             (let ((p (%wg-parse-fraction tr)))
+                               (if (eq p :null)
+                                   +sql-null+
+                                   (if is-disc-p
+                                       (%wg-percentile-disc-scalar p vec)
+                                       (%wg-percentile-cont-scalar p vec has-nan))))
+                             (mapcar (lambda (ch) (map-tree ch (1- d))) tr))))
+                (%pg-render-array-tree (map-tree tree depth) depth)))))
+        (let ((p (%wg-parse-fraction arg-val)))
+          (when (eq p :null)
+            (return-from %wg-eval-percentile +sql-null+))
+          (multiple-value-bind (vec has-nan)
+              (%wg-collect-sorted-single oi wg-rows groups db params outers
+                                         (not is-disc-p) fn-name)
+            (when (= (length vec) 0)
+              (return-from %wg-eval-percentile +sql-null+))
+            (if is-disc-p
+                (%wg-percentile-disc-scalar p vec)
+                (%wg-percentile-cont-scalar p vec has-nan)))))))
+
+(defun %wg-eval-mode (node wg-rows groups db params outers)
+  (let* ((oi (first (%func-expr-within-group-safe node)))
+         (dir (order-item-dir oi))
+         (nulls (agg-order-nulls-effective dir (order-item-nulls oi)))
+         (coll (expr-collation-name (order-item-expr oi) db groups)))
+    (multiple-value-bind (vec _has-nan)
+        (%wg-collect-sorted-single oi wg-rows groups db params outers nil "mode")
+      (declare (ignore _has-nan))
+      (let ((n (length vec)))
+        (when (= n 0)
+          (return-from %wg-eval-mode +sql-null+))
+        (let ((best-val (aref vec 0))
+              (best-cnt 1)
+              (cur-val (aref vec 0))
+              (cur-cnt 1))
+          (loop for i from 1 below n do
+            (let ((v (aref vec i)))
+              (if (= (order-compare-values v cur-val dir nulls coll) 0)
+                  (incf cur-cnt)
+                  (progn
+                    (when (> cur-cnt best-cnt)
+                      (setq best-val cur-val best-cnt cur-cnt))
+                    (setq cur-val v cur-cnt 1)))))
+          (when (> cur-cnt best-cnt)
+            (setq best-val cur-val))
+          best-val)))))
+
+(defun %wg-coerce-hyp-val (val sample-val)
+  (cond
+    ((sql-null-p val) val)
+    ((and (stringp val) (integerp sample-val))
+     (pg-parse-integer val "integer"))
+    ((and (stringp val) (floatp sample-val))
+     (pg-parse-float val "double precision"))
+    ((and (or (integerp val) (floatp val))
+          (stringp sample-val)
+          (null (pg-special-float-kind sample-val)))
+     (error 'sql-runtime-error :code "42804"
+            :message (format nil "WITHIN GROUP types text and ~A cannot be matched"
+                             (if (integerp val) "integer" "double precision"))))
+    (t val)))
+
+(defun %wg-eval-hypothetical (node nm wg-rows groups db params outers direct-ec)
+  (let* ((wg-items (%func-expr-within-group-safe node))
+         (eff-items (mapcar (lambda (oi)
+                              (let ((dir (order-item-dir oi)))
+                                (make-order-item
+                                 :expr (order-item-expr oi)
+                                 :dir dir
+                                 :nulls (agg-order-nulls-effective
+                                         dir (order-item-nulls oi)))))
+                            wg-items))
+         (colls (mapcar (lambda (oi a)
+                          (or (expr-explicit-collation (order-item-expr oi))
+                              (expr-explicit-collation a)
+                              (expr-collation-name (order-item-expr oi) db groups)))
+                        wg-items (func-expr-args node)))
+         (hyp-raw (mapcar (lambda (a) (eval-expr a direct-ec))
+                          (func-expr-args node)))
+         (row-keys nil))
+    (dolist (r wg-rows)
+      (let ((ec (make-ectx :frame (row->frame groups r) :outers outers
+                           :db db :params params)))
+        (push (mapcar (lambda (oi) (eval-expr (order-item-expr oi) ec))
+                      wg-items)
+              row-keys)))
+    (setq row-keys (nreverse row-keys))
+    ;; Coerce hypothetical direct arguments against sample non-NULL column values
+    (let ((hyp-vals nil)
+          (j 0))
+      (dolist (hv hyp-raw)
+        (let ((sample nil))
+          (dolist (rk row-keys)
+            (let ((cv (nth j rk)))
+              (unless (sql-null-p cv)
+                (setq sample cv)
+                (return))))
+          (push (if sample (%wg-coerce-hyp-val hv sample) hv) hyp-vals))
+        (incf j))
+      (setq hyp-vals (nreverse hyp-vals))
+      (let ((n (length row-keys))
+            (strict-before 0)
+            (equal-count 0)
+            (before-keys nil))
+        (dolist (rk row-keys)
+          (let ((c (compare-key-lists rk hyp-vals eff-items colls)))
+            (cond ((< c 0)
+                   (incf strict-before)
+                   (push rk before-keys))
+                  ((= c 0)
+                   (incf equal-count)))))
+        (cond
+          ((string= nm "rank")
+           (1+ strict-before))
+          ((string= nm "dense_rank")
+           (let ((distinct-before 0))
+             (when before-keys
+               (let ((sorted (sort before-keys
+                                   (lambda (a b)
+                                     (< (compare-key-lists a b eff-items colls) 0)))))
+                 (setq distinct-before 1)
+                 (let ((prev (first sorted)))
+                   (dolist (k (rest sorted))
+                     (when (/= (compare-key-lists k prev eff-items colls) 0)
+                       (incf distinct-before)
+                       (setq prev k))))))
+             (1+ distinct-before)))
+          ((string= nm "percent_rank")
+           (if (zerop n)
+               0.0d0
+               (float (/ strict-before n) 1.0d0)))
+          ((string= nm "cume_dist")
+           (float (/ (+ strict-before equal-count 1) (1+ n)) 1.0d0)))))))
+
+(defun %wg-compute-bucket-values (wg-nodes rows groups db params outers bframe amap)
+  "Evaluate all WITHIN GROUP aggregate nodes for one bucket and return an EQ hash table."
+  (let ((wg-amap (make-hash-table :test 'eq))
+        (direct-ec (make-ectx :frame bframe :outers outers :db db :params params :agg amap)))
+    (dolist (node wg-nodes wg-amap)
+      (let* ((nm (string-downcase (func-expr-name node)))
+             (wg-rows (aggregate-filter-rows node rows groups db params outers))
+             (val (cond
+                    ((string= nm "percentile_cont")
+                     (%wg-eval-percentile node nil wg-rows groups db params outers direct-ec))
+                    ((string= nm "percentile_disc")
+                     (%wg-eval-percentile node t wg-rows groups db params outers direct-ec))
+                    ((string= nm "mode")
+                     (%wg-eval-mode node wg-rows groups db params outers))
+                    (t
+                     (%wg-eval-hypothetical node nm wg-rows groups db params outers direct-ec)))))
+        (setf (gethash node wg-amap) val)))))
+
+(defun %wg-subst-expr (e wg-amap)
+  "Return a copy of expression E with every node present in WG-AMAP replaced
+by a LIT-EXPR holding its computed bucket value.  Preserves EQ identity for
+subtrees containing no WG-AMAP keys (so window-node hashes remain valid)."
+  (cond
+    ((null e) nil)
+    ((and (func-expr-p e) (nth-value 1 (gethash e wg-amap)))
+     (let ((v (gethash e wg-amap)))
+       (make-lit-expr :value (if (sql-null-p v) :null v))))
+    ((not (%wg-expr-has-any-p e)) e)
+    ((unary-expr-p e)
+     (make-unary-expr :op (unary-expr-op e)
+                      :arg (%wg-subst-expr (unary-expr-arg e) wg-amap)))
+    ((binary-expr-p e)
+     (make-binary-expr :op (binary-expr-op e)
+                       :left (%wg-subst-expr (binary-expr-left e) wg-amap)
+                       :right (%wg-subst-expr (binary-expr-right e) wg-amap)))
+    ((func-expr-p e)
+     (let ((wg (%func-expr-within-group-safe e)))
+       (if wg
+           (make-func-expr :name (func-expr-name e)
+                           :args (mapcar (lambda (a) (%wg-subst-expr a wg-amap))
+                                         (func-expr-args e))
+                           :distinct (func-expr-distinct e)
+                           :star (func-expr-star e)
+                           :filter (when (func-expr-filter e)
+                                     (%wg-subst-expr (func-expr-filter e) wg-amap))
+                           :over (func-expr-over e)
+                           :order-by (func-expr-order-by e)
+                           :within-group wg)
+           (make-func-expr :name (func-expr-name e)
+                           :args (mapcar (lambda (a) (%wg-subst-expr a wg-amap))
+                                         (func-expr-args e))
+                           :distinct (func-expr-distinct e)
+                           :star (func-expr-star e)
+                           :filter (when (func-expr-filter e)
+                                     (%wg-subst-expr (func-expr-filter e) wg-amap))
+                           :over (func-expr-over e)
+                           :order-by (func-expr-order-by e)))))
+    ((case-expr-p e)
+     (make-case-expr :operand (when (case-expr-operand e)
+                                (%wg-subst-expr (case-expr-operand e) wg-amap))
+                     :whens (mapcar (lambda (w)
+                                      (cons (%wg-subst-expr (car w) wg-amap)
+                                            (%wg-subst-expr (cdr w) wg-amap)))
+                                    (case-expr-whens e))
+                     :else (when (case-expr-else e)
+                             (%wg-subst-expr (case-expr-else e) wg-amap))))
+    ((cast-expr-p e)
+     (make-cast-expr :arg (%wg-subst-expr (cast-expr-arg e) wg-amap)
+                     :type (cast-expr-type e)))
+    ((between-expr-p e)
+     (make-between-expr :arg (%wg-subst-expr (between-expr-arg e) wg-amap)
+                        :low (%wg-subst-expr (between-expr-low e) wg-amap)
+                        :high (%wg-subst-expr (between-expr-high e) wg-amap)
+                        :not-p (between-expr-not-p e)))
+    ((in-expr-p e)
+     (make-in-expr :arg (%wg-subst-expr (in-expr-arg e) wg-amap)
+                   :items (mapcar (lambda (it) (%wg-subst-expr it wg-amap))
+                                  (in-expr-items e))
+                   :query (in-expr-query e)
+                   :not-p (in-expr-not-p e)))
+    ((like-expr-p e)
+     (make-like-expr :arg (%wg-subst-expr (like-expr-arg e) wg-amap)
+                     :pattern (%wg-subst-expr (like-expr-pattern e) wg-amap)
+                     :escape (when (like-expr-escape e)
+                               (%wg-subst-expr (like-expr-escape e) wg-amap))
+                     :not-p (like-expr-not-p e)
+                     :glob-p (like-expr-glob-p e)
+                     :ilike-p (like-expr-ilike-p e)))
+    ((is-null-expr-p e)
+     (make-is-null-expr :arg (%wg-subst-expr (is-null-expr-arg e) wg-amap)
+                        :not-p (is-null-expr-not-p e)))
+    ((is-distinct-expr-p e)
+     (make-is-distinct-expr :left (%wg-subst-expr (is-distinct-expr-left e) wg-amap)
+                            :right (%wg-subst-expr (is-distinct-expr-right e) wg-amap)
+                            :not-p (is-distinct-expr-not-p e)))
+    ((collate-expr-p e)
+     (make-collate-expr :arg (%wg-subst-expr (collate-expr-arg e) wg-amap)
+                        :collation (collate-expr-collation e)))
+    ((row-expr-p e)
+     (make-row-expr :items (mapcar (lambda (it) (%wg-subst-expr it wg-amap))
+                                   (row-expr-items e))))
+    (t e)))
+
+(defun %wg-sort-records (records outnames order-items rec-wg-map db params outers groups)
+  "Sort OROW RECORDS when ORDER-ITEMS contains WITHIN GROUP aggregate nodes.
+Check positional indices against the original ORDER-ITEM expression so a
+substituted integer aggregate result (e.g. 10) is never misinterpreted as
+an ORDER BY column position."
+  (let ((pairs nil)
+        (colls (mapcar (lambda (oi) (expr-collation-name (order-item-expr oi) db groups))
+                       order-items)))
+    (dolist (rec records)
+      (let* ((wg-amap (gethash rec rec-wg-map))
+             (rowvals (orow-values rec))
+             (outgroup (make-colgroup :alias nil :names outnames :values rowvals))
+             (frame (make-rowframe :groups (list outgroup)))
+             (baseframe (orow-base-frame rec))
+             (ec (make-ectx :frame frame
+                            :outers (if baseframe (cons baseframe outers) outers)
+                            :db db :params params
+                            :agg (orow-agg rec)))
+             (keys (mapcar (lambda (oi)
+                             (let* ((orig-e (order-item-expr oi))
+                                    (pos (order-positional-index orig-e outnames)))
+                               (if pos
+                                   (aref rowvals pos)
+                                   (eval-expr (if wg-amap
+                                                  (%wg-subst-expr orig-e wg-amap)
+                                                  orig-e)
+                                              ec))))
+                           order-items)))
+        (push (cons rec keys) pairs)))
+    (mapcar #'car (sort-pairs-by-keys (nreverse pairs) order-items colls))))
+
 (defun exec-select-simple (stmt db params outer-ectx)
   "Execute a single (non-compound) SELECT statement.
 Returns (values COLUMN-NAMES ROWS)."
-  ;; Fast path for plain single-table point lookup `SELECT c1, ... FROM t WHERE k = lit`.
-  (when (null outer-ectx)
-    (multiple-value-bind (pcols prows phit)
-        (%exec-simple-point-lookup stmt db params)
-      (when phit
-        (return-from exec-select-simple (values pcols prows)))))
-  (let* ((outers (if outer-ectx
-                     (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
-                     nil))
-         (use-rowid (%stmt-uses-implicit-rowid-p stmt))
-         ;; a MATCH evaluated anywhere in this statement records itself here,
-         ;; which is what bm25()/rank/highlight()/snippet() read back.
-         ;; Hash tables are allocated lazily on first use.
-         (*fts5-match-context* nil)
-         (*fts5-match-ctx-cache* :lazy)
-         (*in-subquery-cache* :lazy)
-         (*query-collation-cache* (cons db nil))
-         (*implicit-rowid-active* use-rowid)
-         (*implicit-rowid-orig-cols* (when use-rowid (make-hash-table :test 'eq))))
-    (multiple-value-bind (fcols frows fused)
-        (if use-rowid
-            (values nil nil nil)
-            (%fused-join-aggregate-fast stmt db params outers))
-      (when (and (not fused) (not use-rowid) (null outer-ectx))
-        (multiple-value-setq (fcols frows fused)
-          (%exec-fused-join-group-by-cond stmt db params outers)))
-      (when (and (not fused) (not use-rowid) (null outer-ectx))
-        (multiple-value-setq (fcols frows fused)
-          (%exec-fused-join-group-by-semi stmt db params outers)))
-      (when (and (not fused) (not use-rowid) (null outer-ectx))
-        (multiple-value-setq (fcols frows fused)
-          (%exec-fused-multi-join-group-by stmt db params outers)))
-      (if fused
-          (values fcols frows)
-          (let* ((from (stmt-select-from stmt))
-                 (where (stmt-select-where stmt))
-                 (remaining-where where)
-                 (rs (if from
-                         (or (let ((fts (asql-db-fts-tables db)))
-                               (when (or (and fts (> (hash-table-count fts) 0))
-                                         (and (table-ref-p from)
-                                              (string-equal (table-ref-name from) "dbstat")))
-                                 (%vtab-row-source from db where params outers)))
-                             (unless (or use-rowid (%temp-shadowed-table-ref-p db from))
-                               (%select-index-source db from where params))
-                             (unless use-rowid
-                               (try-window-topk-rsource stmt db params))
-                             (if (and where (%has-cross-join-p from))
-                                 (%build-cross-with-preds from (conjuncts where) db params outers)
-                                 (if (and where (not use-rowid) (%pure-inner-join-p from))
-                                     (multiple-value-bind (jrs rem)
-                                         (%build-inner-join-with-preds from (conjuncts where) db params outers)
-                                       (setq remaining-where (when rem (make-and-list rem)))
-                                       jrs)
-                                     (%select-build-from from db params outers))))
+  (let ((has-inh (and (postgres-dialect-p)
+                      (%inherits-from-has-descendants-p db (stmt-select-from stmt))))
+        (has-wg (%wg-stmt-has-any-p stmt)))
+    ;; Fast path for plain single-table point lookup `SELECT c1, ... FROM t WHERE k = lit`.
+    (when (and (null outer-ectx) (not has-inh) (not has-wg))
+      (multiple-value-bind (pcols prows phit)
+          (%exec-simple-point-lookup stmt db params)
+        (when phit
+          (return-from exec-select-simple (values pcols prows)))))
+    (let* ((outers (if outer-ectx
+                       (cons (ectx-frame outer-ectx) (ectx-outers outer-ectx))
+                       nil))
+           (use-rowid (%stmt-uses-implicit-rowid-p stmt))
+           (use-tableoid (and (postgres-dialect-p)
+                              (%select-inherits-catalog-nonempty-p db)
+                              (%stmt-uses-tableoid-p stmt)))
+           ;; a MATCH evaluated anywhere in this statement records itself here,
+           ;; which is what bm25()/rank/highlight()/snippet() read back.
+           ;; Hash tables are allocated lazily on first use.
+           (*fts5-match-context* nil)
+           (*fts5-match-ctx-cache* :lazy)
+           (*in-subquery-cache* :lazy)
+           (*query-collation-cache* (cons db nil))
+           (*implicit-rowid-active* use-rowid)
+           (*implicit-tableoid-active* use-tableoid)
+           (outer-excluded (and outer-ectx (ectx-excluded outer-ectx)))
+           (*query-using-alias-groups* nil)
+           (*implicit-rowid-orig-cols* (when (or use-rowid use-tableoid)
+                                         (make-hash-table :test 'eq))))
+      (multiple-value-bind (fcols frows fused)
+          (if (or use-rowid has-inh has-wg)
+              (values nil nil nil)
+              (%fused-join-aggregate-fast stmt db params outers))
+        (when (and (not fused) (not use-rowid) (not has-inh) (not has-wg) (null outer-ectx))
+          (multiple-value-setq (fcols frows fused)
+            (%exec-fused-join-group-by-cond stmt db params outers)))
+        (when (and (not fused) (not use-rowid) (not has-inh) (not has-wg) (null outer-ectx))
+          (multiple-value-setq (fcols frows fused)
+            (%exec-fused-join-group-by-semi stmt db params outers)))
+        (when (and (not fused) (not use-rowid) (not has-inh) (not has-wg) (null outer-ectx))
+          (multiple-value-setq (fcols frows fused)
+            (%exec-fused-multi-join-group-by stmt db params outers)))
+        (if fused
+            (values fcols frows)
+            (let* ((from (stmt-select-from stmt))
+                   (where (stmt-select-where stmt))
+                   (remaining-where where)
+                   (rs (if from
+                           (let ((has-tvf-lat (%from-has-tvf-or-lateral-p from)))
+                             (or (unless has-tvf-lat
+                                   (let ((fts (asql-db-fts-tables db)))
+                                     (when (or (and fts (> (hash-table-count fts) 0))
+                                               (and (table-ref-p from)
+                                                    (string-equal (table-ref-name from) "dbstat")))
+                                       (%vtab-row-source from db where params outers))))
+                                 (unless (or has-tvf-lat use-rowid has-inh (%temp-shadowed-table-ref-p db from))
+                                   (%select-index-source db from where params))
+                                 (unless (or has-tvf-lat use-rowid has-inh)
+                                   (try-window-topk-rsource stmt db params))
+                               (if (and where (not has-tvf-lat) (%has-cross-join-p from))
+                                   (%build-cross-with-preds from (conjuncts where) db params outers)
+                                   (if (and where (not has-tvf-lat) (not use-rowid) (%pure-inner-join-p from))
+                                       (multiple-value-bind (jrs rem)
+                                           (%build-inner-join-with-preds from (conjuncts where) db params outers)
+                                         (setq remaining-where (when rem (make-and-list rem)))
+                                         jrs)
+                                       (%select-build-from from db params outers)))))
                          (make-rsource :groups nil :rows (list (make-array 0)))))
                  (groups (rsource-groups rs))
+                 (eff-excluded (when (and outer-excluded
+                                          (not (some (lambda (g)
+                                                       (and (car g)
+                                                            (string-equal (car g) "excluded")))
+                                                     groups)))
+                                 outer-excluded))
                  (width (rsource-width rs))
                  (rows (rsource-rows rs))
-                 (proj (if (and *implicit-rowid-orig-cols*
-                                (> (hash-table-count *implicit-rowid-orig-cols*) 0))
-                           (%expand-projection-excluding-rowid
-                            (stmt-select-columns stmt) groups *implicit-rowid-orig-cols*)
-                           (expand-projection (stmt-select-columns stmt) groups)))
+                 (proj (%expand-projection-smart
+                        (stmt-select-columns stmt) groups *implicit-rowid-orig-cols*))
                  (outnames (coerce (mapcar #'cdr proj) 'vector))
                  (ncols (length proj))
                  (having (stmt-select-having stmt))
                  (win-nodes (validate-window-usage stmt))
                  (group-by (expand-group-by (stmt-select-group-by stmt) stmt))
                  (outer-agg-map (and outer-ectx (ectx-agg outer-ectx)))
-                 (own-agg-nodes (let ((raw (collect-agg-nodes stmt)))
+                 (wg-nodes nil)
+                 (own-agg-nodes (let ((raw (if has-wg
+                                               (multiple-value-bind (reg wg)
+                                                   (%select-collect-agg-and-wg-nodes stmt)
+                                                 (setq wg-nodes wg)
+                                                 reg)
+                                               (collect-agg-nodes stmt))))
                                   (if outer-agg-map
                                       (remove-if (lambda (n)
                                                    (nth-value 1 (gethash n outer-agg-map)))
@@ -6726,8 +10502,26 @@ Returns (values COLUMN-NAMES ROWS)."
                                       raw)))
                  (lifted-agg-nodes (%collect-lifted-outer-aggs stmt groups db outer-agg-map))
                  (agg-nodes (nconc own-agg-nodes lifted-agg-nodes))
-                 (is-agg (or group-by agg-nodes))
-                 (cwhere (when remaining-where (compile-query-expr remaining-where groups db)))
+                 (is-agg (or group-by agg-nodes wg-nodes))
+                 (cwhere (when remaining-where
+                           (let* ((cs (conjuncts remaining-where))
+                                  (has-sq-p nil))
+                             (labels ((sq-p (e)
+                                        (cond
+                                          ((null e) nil)
+                                          ((or (subquery-expr-p e)
+                                               (exists-expr-p e)
+                                               (and (in-expr-p e) (in-expr-query e))
+                                               (and (quantified-expr-p e) (quantified-expr-query e)))
+                                           t)
+                                          (t (some #'sq-p (expr-subexprs e))))))
+                               (setq has-sq-p (and (cdr cs) (some #'sq-p cs)))
+                               (let ((ordered (if (and has-sq-p (some (lambda (c) (not (sq-p c))) cs))
+                                                  (make-and-list
+                                                   (nconc (remove-if #'sq-p cs)
+                                                          (remove-if-not #'sq-p cs)))
+                                                  remaining-where)))
+                                 (compile-query-expr ordered groups db))))))
                  (single-group-p (and groups (null (cdr groups)))))
             (dolist (e group-by)
               (window-check-misuse e "GROUP BY"))
@@ -6746,7 +10540,8 @@ Returns (values COLUMN-NAMES ROWS)."
                        (frame (make-reusable-frame groups))
                        (cg0 (when single-group-p (car (rowframe-groups frame))))
                        (ec (make-ectx :frame frame :outers outers
-                                      :db db :params params :agg outer-agg-map))
+                                      :db db :params params :agg outer-agg-map
+                                      :excluded eff-excluded))
                        (order-by (stmt-select-order-by stmt))
                        (distinct (stmt-select-distinct stmt))
                        (distinct-on (stmt-select-distinct-on stmt))
@@ -6756,7 +10551,10 @@ Returns (values COLUMN-NAMES ROWS)."
                         (%pg-compile-select-gs-plan proj groups db))
                       (let ((pidx 0))
                         (dolist (p proj)
-                          (setf (aref cproj pidx) (compile-query-expr (car p) groups db))
+                          (setf (aref cproj pidx)
+                                (or (%pg-compile-row-to-json-proj (car p) groups db
+                                                                  (stmt-select-from stmt))
+                                    (compile-query-expr (car p) groups db)))
                           (incf pidx))))
                   (when (and (postgres-dialect-p) (null outer-ectx) (null rows))
                     (%validate-unresolved-cols-empty cwhere ec))
@@ -6775,10 +10573,12 @@ Returns (values COLUMN-NAMES ROWS)."
                                    (push (make-orow :values vals
                                                     :base-frame (row->frame groups r)
                                                     :agg nil)
-                                         acc)))
+                                         acc))
+                                 nil
+                                 from)
                                 (let ((vals (make-array ncols)))
                                   (dotimes (i ncols)
-                                    (setf (aref vals i) (eval-expr (aref cproj i) ec)))
+                                    (setf (aref vals i) (%pg-eval-cproj-item (aref cproj i) ec)))
                                   (push (make-orow :values vals
                                                    :base-frame (row->frame groups r)
                                                    :agg nil)
@@ -6796,7 +10596,10 @@ Returns (values COLUMN-NAMES ROWS)."
                           (cond
                             (distinct-on
                              (when order-by
-                               (setq records (sort-records records outnames order-by db params outers groups)))
+                               (setq records
+                                     (if *cte-search-seq-meta*
+                                         (%sort-records-fast records outnames proj order-by db params outers groups)
+                                         (sort-records records outnames order-by db params outers groups))))
                              (setq records (%dedup-distinct-on records distinct-on outnames db params outers groups)))
                             (t
                              (when distinct
@@ -6815,7 +10618,10 @@ Returns (values COLUMN-NAMES ROWS)."
                                        (push rec dacc))))
                                  (setq records (nreverse dacc))))
                              (when order-by
-                               (setq records (sort-records records outnames order-by db params outers groups)))))
+                               (setq records
+                                     (if *cte-search-seq-meta*
+                                         (%sort-records-fast records outnames proj order-by db params outers groups)
+                                         (sort-records records outnames order-by db params outers groups))))))
                           (setq records (apply-limit-offset records
                                                             (stmt-select-limit stmt)
                                                             (stmt-select-offset stmt)
@@ -6841,10 +10647,11 @@ Returns (values COLUMN-NAMES ROWS)."
                                       (%pg-expand-gs-row
                                        gs-col-specs gs-srf-specs ec groups db
                                        (lambda (vals) (push vals acc))
-                                       (when gs-stop-cap (- gs-stop-cap gs-emitted))))
+                                       (when gs-stop-cap (- gs-stop-cap gs-emitted))
+                                       from))
                                 (let ((vals (make-array ncols)))
                                   (dotimes (i ncols)
-                                    (setf (aref vals i) (eval-expr (aref cproj i) ec)))
+                                    (setf (aref vals i) (%pg-eval-cproj-item (aref cproj i) ec)))
                                   (push vals acc)))))
                         (when (and (postgres-dialect-p) (null outer-ectx) (null acc))
                           (if has-gs
@@ -6876,12 +10683,18 @@ Returns (values COLUMN-NAMES ROWS)."
                 (let ((records nil)
                       (win-cols nil)
                       (win-row-idx nil)
+                      (rec-wg-map (when wg-nodes (make-hash-table :test 'eq)))
+                      (wg-order-by-p (and wg-nodes
+                                          (some (lambda (oi)
+                                                  (%wg-expr-has-any-p (order-item-expr oi)))
+                                                (stmt-select-order-by stmt))))
                       (win-ob-p (and win-nodes (order-by-has-window-p (stmt-select-order-by stmt)))))
                   (when cwhere
                     (let* ((frame (make-reusable-frame groups))
                            (cg0 (when single-group-p (car (rowframe-groups frame))))
                            (ec (make-ectx :frame frame :outers outers
-                                          :db db :params params :agg outer-agg-map))
+                                          :db db :params params :agg outer-agg-map
+                                          :excluded eff-excluded))
                            (acc nil))
                       (dolist (r rows)
                         (when groups
@@ -6916,6 +10729,7 @@ Returns (values COLUMN-NAMES ROWS)."
                         (when (and group-by
                                    (null having)
                                    (null win-nodes)
+                                   (null wg-nodes)
                                    (null lifted-agg-nodes)
                                    (null outer-agg-map)
                                    (null (stmt-select-distinct stmt))
@@ -6940,9 +10754,12 @@ Returns (values COLUMN-NAMES ROWS)."
                         (let* ((frame (make-reusable-frame groups))
                                (cg0 (when single-group-p (car (rowframe-groups frame))))
                                (rec-ec (make-ectx :frame frame :outers outers
-                                                  :db db :params params))
+                                                  :db db :params params
+                                                  :excluded eff-excluded))
                                (agg-specs (%compile-agg-specs agg-nodes groups db))
                                (buckets nil))
+                        (when wg-nodes
+                          (%wg-validate-direct-arg-grouping wg-nodes group-by groups outers))
                         (if group-by
                             (let* ((tbl (make-hash-table :test 'equal))
                                    (cgby (mapcar (lambda (e) (compile-query-expr e groups db)) group-by))
@@ -7024,7 +10841,8 @@ Returns (values COLUMN-NAMES ROWS)."
                                                        having)
                                                       (when found t))))))
                               (mm-spec (%sqlite-minmax-bare-col-spec agg-specs proj having group-by pg-p))
-                              (passing nil))
+                              (passing nil)
+                              (passing-wg nil))
                           (when (and pg-p having
                                      (or (and (lit-expr-p having)
                                               (not (lit-expr-bool-p having))
@@ -7046,16 +10864,32 @@ Returns (values COLUMN-NAMES ROWS)."
                                              agg-specs (gbucket-rows b) groups
                                              db params outers frame cg0 single-group-p rec-ec pg-p)
                                             (gbucket-rep b)))
+                              (when pg-p
+                                (%pg-override-derived-array-aggs
+                                 amap agg-specs from (gbucket-rows b) groups db params outers))
                               (when outer-agg-map
                                 (maphash (lambda (k v)
                                            (unless (nth-value 1 (gethash k amap))
                                              (setf (gethash k amap) v)))
                                          outer-agg-map))
                               (let* ((bframe (row->frame groups rep))
+                                     (wg-amap (when wg-nodes
+                                                (%wg-compute-bucket-values
+                                                 wg-nodes (gbucket-rows b) groups
+                                                 db params outers bframe amap)))
+                                     (eff-having (if (and wg-amap having)
+                                                     (%wg-subst-expr having wg-amap)
+                                                     having))
                                      (ec (make-ectx :frame bframe :outers outers :db db :params params
-                                                    :agg amap)))
+                                                    :agg amap :excluded eff-excluded)))
                                 (when (if having-aliases
-                                          (let* ((vals (provisional-project-values proj ec ncols))
+                                          (let* ((eff-proj (if wg-amap
+                                                               (mapcar (lambda (p)
+                                                                         (cons (%wg-subst-expr (car p) wg-amap)
+                                                                               (cdr p)))
+                                                                       proj)
+                                                               proj))
+                                                 (vals (provisional-project-values eff-proj ec ncols))
                                                  (alias-frame (make-rowframe
                                                                :groups (list (make-colgroup
                                                                               :alias nil
@@ -7063,20 +10897,66 @@ Returns (values COLUMN-NAMES ROWS)."
                                                                               :values vals))))
                                                  (hec (make-ectx :frame bframe
                                                                  :outers (cons alias-frame outers)
-                                                                 :db db :params params :agg amap)))
-                                            (sql-truthy-p (eval-expr having hec)))
-                                          (or (null having) (sql-truthy-p (eval-expr having ec))))
-                                  (push ec passing)))))
+                                                                 :db db :params params :agg amap
+                                                                 :excluded eff-excluded)))
+                                            (sql-truthy-p (eval-expr eff-having hec)))
+                                          (or (null eff-having) (sql-truthy-p (eval-expr eff-having ec))))
+                                  (push ec passing)
+                                  (when wg-amap
+                                    (push wg-amap passing-wg))))))
                           (setq passing (nreverse passing))
-                          (let ((cproj (when win-nodes
-                                         (let ((v (make-array ncols))
-                                               (pidx 0))
-                                           (dolist (p proj v)
-                                             (setf (aref v pidx) (compile-query-expr (car p) groups db))
-                                             (incf pidx))))))
-                            (setq win-cols (compute-window-columns win-nodes passing db params groups))
-                            (multiple-value-setq (records win-row-idx)
-                              (project-records-with-windows passing win-cols proj ncols cproj win-ob-p))))))
+                          (when wg-nodes
+                            (setq passing-wg (nreverse passing-wg)))
+                          (if wg-nodes
+                              (progn
+                                (setq win-cols (compute-window-columns win-nodes passing db params groups))
+                                (let ((row-idx-ht (when win-ob-p (make-hash-table :test 'eq)))
+                                      (win-ht (when win-cols (make-hash-table :test 'eq)))
+                                      (recs nil)
+                                      (ri 0))
+                                  (do ((ecs-it passing (cdr ecs-it))
+                                       (wg-it passing-wg (cdr wg-it)))
+                                      ((null ecs-it))
+                                    (let ((ec (car ecs-it))
+                                          (wg-amap (car wg-it)))
+                                      (when win-ht
+                                        (clrhash win-ht)
+                                        (dolist (wc win-cols)
+                                          (setf (gethash (car wc) win-ht) (aref (cdr wc) ri))))
+                                      (let* ((eval-ec (if win-ht
+                                                          (make-ectx :frame (ectx-frame ec)
+                                                                     :outers (ectx-outers ec)
+                                                                     :db (ectx-db ec)
+                                                                     :params (ectx-params ec)
+                                                                     :agg (ectx-agg ec)
+                                                                     :excluded (ectx-excluded ec)
+                                                                     :win win-ht)
+                                                          ec))
+                                             (vals (make-array ncols))
+                                             (i 0))
+                                        (dolist (p proj)
+                                          (setf (aref vals i)
+                                                (eval-expr (%wg-subst-expr (car p) wg-amap) eval-ec))
+                                          (incf i))
+                                        (let ((rec (make-orow :values vals
+                                                              :base-frame (ectx-frame ec)
+                                                              :agg (ectx-agg ec))))
+                                          (setf (gethash rec rec-wg-map) wg-amap)
+                                          (when row-idx-ht
+                                            (setf (gethash rec row-idx-ht) ri))
+                                          (push rec recs))))
+                                    (incf ri))
+                                  (setq records (nreverse recs))
+                                  (setq win-row-idx row-idx-ht)))
+                              (let ((cproj (when win-nodes
+                                             (let ((v (make-array ncols))
+                                                   (pidx 0))
+                                               (dolist (p proj v)
+                                                 (setf (aref v pidx) (compile-query-expr (car p) groups db))
+                                                 (incf pidx))))))
+                                (setq win-cols (compute-window-columns win-nodes passing db params groups))
+                                (multiple-value-setq (records win-row-idx)
+                                  (project-records-with-windows passing win-cols proj ncols cproj win-ob-p)))))))
                       (let ((ecs nil)
                             (cproj (when win-nodes
                                      (let ((v (make-array ncols))
@@ -7086,7 +10966,8 @@ Returns (values COLUMN-NAMES ROWS)."
                                          (incf pidx))))))
                         (dolist (r rows)
                           (push (make-ectx :frame (row->frame groups r) :outers outers
-                                           :db db :params params :agg outer-agg-map)
+                                           :db db :params params :agg outer-agg-map
+                                           :excluded eff-excluded)
                                 ecs))
                         (setq ecs (nreverse ecs))
                         (setq win-cols (compute-window-columns win-nodes ecs db params groups))
@@ -7099,11 +10980,15 @@ Returns (values COLUMN-NAMES ROWS)."
                       (distinct-on
                        (when order-by
                          (setq records
-                               (if win-row-idx
-                                   (sort-records-with-windows records win-cols win-row-idx
-                                                              outnames order-by db params outers groups)
-                                   (%sort-records-fast records outnames proj
-                                                       order-by db params outers groups))))
+                               (cond
+                                 (win-row-idx
+                                  (sort-records-with-windows records win-cols win-row-idx
+                                                             outnames order-by db params outers groups))
+                                 (wg-order-by-p
+                                  (%wg-sort-records records outnames order-by rec-wg-map db params outers groups))
+                                 (t
+                                  (%sort-records-fast records outnames proj
+                                                      order-by db params outers groups)))))
                        (setq records (%dedup-distinct-on records distinct-on outnames
                                                          db params outers groups)))
                       (t
@@ -7124,14 +11009,18 @@ Returns (values COLUMN-NAMES ROWS)."
                            (setq records (nreverse acc))))
                        (when order-by
                          (setq records
-                               (if win-row-idx
-                                   (sort-records-with-windows records win-cols win-row-idx
-                                                              outnames order-by db params outers groups)
-                                   (%sort-records-fast records outnames proj
-                                                       order-by db params outers groups)))))))
+                               (cond
+                                 (win-row-idx
+                                  (sort-records-with-windows records win-cols win-row-idx
+                                                             outnames order-by db params outers groups))
+                                 (wg-order-by-p
+                                  (%wg-sort-records records outnames order-by rec-wg-map db params outers groups))
+                                 (t
+                                  (%sort-records-fast records outnames proj
+                                                      order-by db params outers groups))))))))
                   ;; ---- LIMIT / OFFSET ----------------------------------------------------
                   (setq records (apply-limit-offset records
                                                     (stmt-select-limit stmt)
                                                     (stmt-select-offset stmt)
                                                     db params outers))
-                  (values outnames (mapcar #'orow-values records)))))))))
+                  (values outnames (mapcar #'orow-values records))))))))))

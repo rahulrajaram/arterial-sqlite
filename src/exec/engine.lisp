@@ -43,7 +43,9 @@
   (predicate nil) (predicate-text nil)
   (seq 0)                                    ; creation order (PRAGMA index_list ordering)
   (key-exprs nil)                            ; expression keys (NIL = a plain column index)
-  (key-texts nil))                           ; source text of each expression key (catalog)
+  (key-texts nil)                            ; source text of each expression key (catalog)
+  (key-colls nil)                            ; per-key collation name (NIL = col/expr default)
+  (key-opclasses nil))                       ; per-key operator class name (NIL = default)
 (defstruct asql-view name query-text (temp nil) (columns nil))
 (defstruct exec-result columns rows tag command-p)
 (defstruct snapshot tables indexes (user-version 0) (attached-versions nil)
@@ -1487,12 +1489,17 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
             (setf (asql-db-fts-tables db) (make-hash-table :test 'equal))))))
 
 (defun find-table-for-query (db name)
-  "Resolve NAME for SQL: a TEMP table shadows a main/attached table."
-  (let ((name (if (and (stringp name) (>= (length name) 5)
-                       (string-equal (subseq name 0 5) "temp."))
-                  (subseq name 5) name)))
-    (or (gethash name (db-temp-tables db))
-        (find-table db name))))
+  "Resolve NAME for SQL: a TEMP table shadows a main/attached table.
+An explicit temp./pg_temp. prefix resolves only from the session's TEMP catalog."
+  (when (stringp name)
+    (let ((len (length name)))
+      (cond
+        ((and (>= len 5) (string-equal (subseq name 0 5) "temp."))
+         (gethash (subseq name 5) (db-temp-tables db)))
+        ((and (>= len 8) (string-equal (subseq name 0 8) "pg_temp."))
+         (gethash (subseq name 8) (db-temp-tables db)))
+        (t (or (gethash name (db-temp-tables db))
+               (find-table db name)))))))
 
 (defun require-table-for-query (db name)
   (or (find-table-for-query db name)
@@ -1506,7 +1513,8 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
   "Return the view (main or temp) named NAME under SCHEMA, or NIL."
   (let ((s (and schema (string-downcase schema))))
     (cond
-      ((and s (string= s "temp")) (gethash name (db-temp-views db)))
+      ((and s (or (string= s "temp") (string= s "pg_temp")))
+       (gethash name (db-temp-views db)))
       ((and s (string= s "main")) (gethash name (db-main-views db)))
       ((and s (string/= s "public") (db-normal-schema-name schema)) nil)
       (t (or (gethash name (db-temp-views db))
@@ -1515,8 +1523,7 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
 (defun resolve-relation (db schema name)
   "Return (values KIND OBJECT) where KIND is :view, :table or NIL."
   (let* ((s (and schema (string-downcase schema)))
-         (temp-schema (and s (string= s "temp")))
-         (base (if temp-schema name name)))
+         (temp-schema (and s (or (string= s "temp") (string= s "pg_temp")))))
     (cond
       ((find-table-for-query db (if temp-schema (concatenate 'string "temp." name) name))
        (values :table (find-table-for-query db (if temp-schema (concatenate 'string "temp." name) name))))
@@ -2303,37 +2310,488 @@ EXPLICIT-EXPRS is :EXPLICIT)."
 ;;;; INSERT
 ;;;; ---------------------------------------------------------------------------
 
+(defun %multi-col-set-p (entry)
+  "True when assignment ENTRY uses the S235 :MULTI-COL tag."
+  (and (consp entry) (eq (car entry) :multi-col)))
+
+(defun %valid-multi-col-entry-p (entry)
+  "True when ENTRY is a proper 3-element (:multi-col (col...) subq) list."
+  (and (consp entry)
+       (eq (car entry) :multi-col)
+       (consp (cdr entry))
+       (consp (cddr entry))
+       (null (cdddr entry))))
+
+(defun %multi-col-subquery-stmt (subq)
+  "Extract the query statement from a (:multi-col cols SUBQ) RHS.
+Accepts a SUBQUERY-EXPR wrapping a query statement, or a direct query stmt;
+returns NIL for any non-query payload."
+  (let ((q (if (asql.sql::subquery-expr-p subq)
+               (asql.sql::subquery-expr-query subq)
+               subq)))
+    (when (or (asql.sql::stmt-select-p q)
+              (asql.sql::stmt-values-p q)
+              (asql.sql::stmt-with-p q)
+              (asql.sql::stmt-setop-p q))
+      q)))
+
+(defun %assignment-entry-expr (entry)
+  "Return the expression AST for assignment ENTRY, or NIL for :DEFAULT or
+malformed entries."
+  (cond
+    ((%multi-col-set-p entry)
+     (when (%valid-multi-col-entry-p entry)
+       (third entry)))
+    ((not (consp entry)) nil)
+    ((eq (cdr entry) :default) nil)
+    (t (cdr entry))))
+
+(defun %resolved-target-indices (resolved)
+  "Flat list of target column indices across plain and :MULTI-COL entries."
+  (let ((out nil))
+    (dolist (s resolved (nreverse out))
+      (if (%valid-multi-col-entry-p s)
+          (dolist (ci (second s)) (push ci out))
+          (push (car s) out)))))
+
+(defun %resolved-set-column-names-by-vec (cnamev resolved)
+  "Flat list of target column names using column-name vector CNAMEV."
+  (mapcar (lambda (ci) (aref cnamev ci))
+          (%resolved-target-indices resolved)))
+
+(defun %resolved-set-column-names (tbl resolved)
+  "Flat list of target column names for TBL across plain and :MULTI-COL entries."
+  (let ((cols (asql-table-columns tbl)))
+    (mapcar (lambda (ci) (colinfo-name (aref cols ci)))
+            (%resolved-target-indices resolved))))
+
+(defun %resolve-assignment-entries (cnames cols sets)
+  "Resolve assignment list SETS against column name sequence CNAMES (and
+optional column info vector COLS for generated-column rejection).
+Supports plain (col . expr/:default) and S235 multi-column subquery entries
+(:multi-col (col1 col2 ...) <subquery-expr>)."
+  (let ((has-multi (some #'%multi-col-set-p sets))
+        (pg-p (postgres-dialect-p)))
+    (when (and has-multi (not pg-p))
+      (error 'sql-unsupported-error
+             :message "multi-column SET from subquery is not supported in SQLite mode"))
+    (let ((seen (when pg-p (make-hash-table :test 'equal))))
+      (flet ((resolve-one (cn)
+               (unless (stringp cn)
+                 (error 'sql-runtime-error :code "42601"
+                        :message "invalid target column in assignment list"))
+               (let ((pos (position cn cnames :test #'string=)))
+                 (unless pos
+                   (error 'sql-runtime-error :code "42703"
+                          :message (format nil "no such column: ~A" cn)))
+                 (when (and seen (nth-value 1 (gethash cn seen)))
+                   (error 'sql-runtime-error :code "42701"
+                          :message (format nil "multiple assignments to same column ~S" cn)))
+                 (when seen
+                   (setf (gethash cn seen) t))
+                 (when (and cols (colinfo-generated-expr (aref cols pos)))
+                   (error 'sql-runtime-error :code "42000"
+                          :message (format nil "cannot UPDATE generated column \"~A\"" cn)))
+                 pos)))
+        (mapcar (lambda (s)
+                  (if (%multi-col-set-p s)
+                      (progn
+                        (unless (and (%valid-multi-col-entry-p s)
+                                     (consp (second s))
+                                     (null (cdr (last (second s)))))
+                          (error 'sql-runtime-error :code "42601"
+                                 :message "malformed multi-column UPDATE assignment"))
+                        (unless (%multi-col-subquery-stmt (third s))
+                          (error 'sql-runtime-error :code "42601"
+                                 :message "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"))
+                        (list :multi-col
+                              (mapcar #'resolve-one (second s))
+                              (third s)))
+                      (progn
+                        (unless (consp s)
+                          (error 'sql-runtime-error :code "42601"
+                                 :message "malformed UPDATE assignment"))
+                        (cons (resolve-one (car s)) (cdr s)))))
+                sets)))))
+
+(defun %validate-multi-col-subqueries (resolved alias cnamev db &optional extra-groups)
+  "In PostgreSQL dialect, validate every multi-column SET subquery's table/column
+references and output column count even when 0 rows match the UPDATE.
+Includes active *TRIGGER-BINDINGS* (NEW/OLD) in an outer frame so references
+like NEW.x / OLD.y inside trigger bodies validate cleanly while FROM aliases
+still shadow them."
+  (when (and (postgres-dialect-p) db (fboundp 'prepare-query))
+    (let* ((tb (and (boundp '*trigger-bindings*) (symbol-value '*trigger-bindings*)))
+           (trig-groups
+             (when (consp tb)
+               (let ((acc nil))
+                 (do ((rem tb (cdr rem)))
+                     ((not (consp rem)) (nreverse acc))
+                   (let ((b (car rem)))
+                     (when (and (consp b)
+                                (stringp (car b))
+                                (consp (cdr b))
+                                (or (vectorp (cadr b)) (listp (cadr b))))
+                       (push (cons (car b) (cadr b)) acc)))))))
+           (inner (cons (cons alias cnamev) extra-groups))
+           (frames (if trig-groups
+                       (list inner trig-groups)
+                       (list inner)))
+           (env (when *cte-env*
+                  (mapcar (lambda (e) (cons (car e) (coerce (cadr e) 'list)))
+                          *cte-env*))))
+      (dolist (s resolved)
+        (when (%multi-col-set-p s)
+          (let* ((expected (length (second s)))
+                 (q (%multi-col-subquery-stmt (third s)))
+                 (qcols (prepare-query q db env frames)))
+            (unless (= (length qcols) expected)
+              (error 'sql-runtime-error :code "42601"
+                     :message "number of columns does not match number of values"))))))))
+
+(defun %apply-update-assignments (tbl nr resolved ec db params)
+  "Apply resolved SET assignments (plain (idx . expr/:default) and
+(:multi-col idxs subq)) to target row vector NR, evaluating all RHS expressions
+against EC.  Each multi-column subquery is evaluated ONCE per row."
+  (dolist (s resolved)
+    (if (%multi-col-set-p s)
+        (let* ((idxs (second s))
+               (q (%multi-col-subquery-stmt (third s)))
+               (expected (length idxs)))
+          (unless q
+            (error 'sql-runtime-error :code "42601"
+                   :message "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"))
+          (multiple-value-bind (qcols qrows)
+              (exec-select q db params ec)
+            (unless (= (length qcols) expected)
+              (error 'sql-runtime-error :code "42601"
+                     :message "number of columns does not match number of values"))
+            (cond
+              ((null qrows)
+               (dolist (ci idxs)
+                 (setf (aref nr ci) +sql-null+)))
+              ((cdr qrows)
+               (error 'sql-runtime-error :code "21000"
+                      :message "more than one row returned by a subquery used as an expression"))
+              (t
+               (let ((qrow (first qrows))
+                     (j 0))
+                 (unless (and (vectorp qrow) (= (length qrow) expected))
+                   (error 'sql-runtime-error :code "42601"
+                          :message "number of columns does not match number of values"))
+                 (dolist (ci idxs)
+                   (setf (aref nr ci) (aref qrow j))
+                   (incf j)))))))
+        (setf (aref nr (car s))
+              (if (eq (cdr s) :default)
+                  (if tbl
+                      (%eval-col-default tbl (car s) db params)
+                      +sql-null+)
+                  (eval-expr (cdr s) ec))))))
+
 (defun resolve-assignment-columns (tbl sets)
   "Resolve the column names of an assignment list SETS against TBL, refusing
-unknown or generated target columns.  Duplicate target columns are permitted
-matching SQLite 3.53.1 (the last assignment wins)."
-  (let ((cnames (table-col-names tbl)))
-    (mapcar (lambda (s)
-              (let ((cn (car s)))
-                (let ((pos (position cn cnames :test #'string=)))
-                  (unless pos
-                    (error 'sql-runtime-error :code "42703"
-                           :message (format nil "no such column: ~A" cn)))
-                  (when (colinfo-generated-expr (aref (asql-table-columns tbl) pos))
-                    (error 'sql-runtime-error :code "42000"
-                           :message (format nil "cannot UPDATE generated column \"~A\"" cn)))
-                  (cons pos (cdr s)))))
-            sets)))
+unknown or generated target columns (and duplicate targets when multi-column
+subquery SET entries are present).  Plain duplicate target columns remain
+permitted in SQLite mode (the last assignment wins)."
+  (%resolve-assignment-entries (table-col-names tbl) (asql-table-columns tbl) sets))
 
 (defvar *insert-cols-cache* (make-hash-table :test 'eq)
   "Bounded cache mapping a table's column vector (EQ identity) to the last
 resolved (STMT-COLS . IDXS) pair for RESOLVE-INSERT-COLUMNS.  ALTER TABLE
 installs a fresh column vector, so entries invalidate automatically.")
 
+(defun %insert-col-subscript-p (entry)
+  "True when INSERT column target ENTRY uses the S245 subscripted form
+(:subscript COL KIND SPEC)."
+  (and (consp entry) (eq (car entry) :subscript)))
+
+(defun %insert-stmt-has-subscript-p (stmt)
+  "True when STMT is an INSERT with any subscripted column target."
+  (and (stmt-insert-p stmt)
+       (some #'%insert-col-subscript-p (stmt-insert-columns stmt))))
+
+(defun %insert-proper-list-p (lst)
+  "Cycle-safe check that LST is a proper list (including NIL)."
+  (do ((slow lst (cdr slow))
+       (fast lst (cddr fast)))
+      (nil)
+    (cond
+      ((null fast) (return t))
+      ((not (consp fast)) (return nil))
+      ((null (cdr fast)) (return t))
+      ((not (consp (cdr fast))) (return nil))
+      ((and (not (eq slow fast)) (eq slow (cdr fast))) (return nil))
+      ((eq slow (cddr fast)) (return nil)))))
+
+(defun %valid-insert-col-subscript-p (entry)
+  "True when ENTRY is a proper 4-element (:subscript COL KIND SPEC) target matching
+S245: COL is a string, KIND is :ARRAY or :JSONB, and SPEC is a non-empty proper list."
+  (and (consp entry)
+       (eq (car entry) :subscript)
+       (consp (cdr entry))
+       (stringp (cadr entry))
+       (consp (cddr entry))
+       (member (caddr entry) '(:array :jsonb) :test #'eq)
+       (consp (cdddr entry))
+       (null (cddddr entry))
+       (consp (cadddr entry))
+       (%insert-proper-list-p (cadddr entry))))
+
+(defun %pg-insert-step-parts (step)
+  "Decode one bracket step from (:subscript COL :array SPEC).
+Accepts S212 %parse-pg-subscript-bracket triples (SLICE-P K-OR-LO HI) (and optional
+4th element STR-K). Returns (values SLICE-P K-OR-LO HI STR-K). Signals 42601 on
+malformed steps."
+  (unless (and (consp step)
+               (consp (cdr step))
+               (consp (cddr step))
+               (or (null (cdddr step))
+                   (and (consp (cdddr step)) (null (cddddr step)))))
+    (error 'sql-runtime-error :code "42601"
+           :message "malformed subscript in INSERT column target"))
+  (let ((slice-p (first step))
+        (k (second step))
+        (hi (third step))
+        (str-k (fourth step)))
+    (unless (or (eq slice-p t) (null slice-p))
+      (error 'sql-runtime-error :code "42601"
+             :message "malformed subscript slice flag in INSERT column target"))
+    (when (null slice-p)
+      (when (null k)
+        (error 'sql-runtime-error :code "42601"
+               :message "missing subscript expression in INSERT column target"))
+      (when hi
+        (error 'sql-runtime-error :code "42601"
+               :message "unexpected upper bound on non-slice subscript in INSERT column target")))
+    (when (and (not str-k)
+               (or (and (not slice-p) (lit-expr-p k) (stringp (lit-expr-value k)))
+                   (and slice-p
+                        (or (and k (lit-expr-p k) (stringp (lit-expr-value k)))
+                            (and hi (lit-expr-p hi) (stringp (lit-expr-value hi)))))))
+      (setq str-k t))
+    (values slice-p k hi str-k)))
+
+(defun %pg-insert-col-array-type-p (ct)
+  "True when column type string CT names a PG array type (including fixed-size int[3])."
+  (and (stringp ct)
+       (let ((s (pg-trim-ws ct)))
+         (or (and (fboundp '%pg-array-type-name-p) (%pg-array-type-name-p s))
+             (and (plusp (length s)) (char= (char s (1- (length s))) #\]))))))
+
+(defun %pg-validate-insert-subscript-type (ct kind spec)
+  "Validate column type CT against S245 subscript KIND (:array/:jsonb) and SPEC."
+  (let ((col-jsonb-p (and (stringp ct) (string-equal (pg-trim-ws ct) "jsonb")))
+        (col-array-p (%pg-insert-col-array-type-p ct)))
+    (when (and (stringp ct)
+               (> (length (pg-trim-ws ct)) 0)
+               (not col-array-p)
+               (not (and (fboundp '%pg-subscriptable-scalar-type-p)
+                         (%pg-subscriptable-scalar-type-p ct))))
+      (error 'sql-runtime-error :code "42804"
+             :message (format nil "cannot subscript type ~A because it does not support subscripting"
+                              (if (fboundp '%pg-pretty-type-name)
+                                  (%pg-pretty-type-name ct)
+                                  (string-downcase ct)))))
+    (if (eq kind :jsonb)
+        (progn
+          (when col-array-p
+            (error 'sql-runtime-error :code "42804"
+                   :message (format nil "cannot subscript type ~A because key is not integer"
+                                    (if (fboundp '%pg-pretty-type-name)
+                                        (%pg-pretty-type-name ct)
+                                        (string-downcase ct)))))
+          (dolist (k spec)
+            (when (null k)
+              (error 'sql-runtime-error :code "42601"
+                     :message "missing subscript key expression in INSERT column target"))
+            (when (and (lit-expr-p k) (floatp (lit-expr-value k)))
+              (error 'sql-runtime-error :code "42804"
+                     :message "cannot subscript type jsonb because key is not integer or text"))))
+        (let ((saw-slice nil)
+              (saw-str-key nil))
+          (dolist (step spec)
+            (multiple-value-bind (slice-p k hi str-k) (%pg-insert-step-parts step)
+              (declare (ignore hi))
+              (when slice-p (setq saw-slice t))
+              (when str-k (setq saw-str-key t))
+              (when (and col-jsonb-p (not slice-p)
+                         (lit-expr-p k) (floatp (lit-expr-value k)))
+                (error 'sql-runtime-error :code "42804"
+                       :message "cannot subscript type jsonb because key is not integer or text"))))
+          (when (and col-array-p saw-str-key)
+            (error 'sql-runtime-error :code "42804"
+                   :message (format nil "cannot subscript type ~A because key is not integer"
+                                    (if (fboundp '%pg-pretty-type-name)
+                                        (%pg-pretty-type-name ct)
+                                        (string-downcase ct)))))
+          (when (and (or col-jsonb-p saw-str-key) saw-slice)
+            (error 'sql-runtime-error :code "42804"
+                   :message "jsonb subscripting does not support slices"))))))
+
+(defun %pg-apply-insert-subscript-target (tbl col-idx kind spec base-val rhs-val ec)
+  "Apply one PG INSERT subscripted target (:subscript COL KIND SPEC) onto
+BASE-VAL with RHS-VAL, reusing S213's %PG-ARRAY-SUB-SET / %PG-ARRAY-SLICE-SET
+(and %FN-PG-JSONB-SUB-SET for JSONB targets).
+Raises 0A000 for DEFAULT RHS, 42804 for JSONB slices, float literal keys, or
+text keys on array columns, and 22004 for NULL keys."
+  (when (eq rhs-val :default)
+    (error 'sql-unsupported-error
+           :message "cannot set an array element to DEFAULT"))
+  (let* ((col (aref (asql-table-columns tbl) col-idx))
+         (ct (colinfo-type col))
+         (col-jsonb-p (and (stringp ct) (string-equal (pg-trim-ws ct) "jsonb"))))
+    (%pg-validate-insert-subscript-type ct kind spec)
+    (if (eq kind :jsonb)
+        (progn
+          (unless (fboundp '%fn-pg-jsonb-sub-set)
+            (error 'sql-unsupported-error
+                   :message "JSONB subscript assignment helper is not available"))
+          (let ((path-elems
+                  (loop for k in spec
+                        for v = (eval-expr k ec)
+                        when (sql-null-p v)
+                          do (error 'sql-runtime-error :code "22004"
+                                    :message "jsonb subscript in assignment must not be null")
+                        collect (%pg-format-array-elem v))))
+            (%fn-pg-jsonb-sub-set
+             (list base-val (%pg-format-array-values path-elems) rhs-val))))
+        (let ((saw-slice nil)
+              (saw-str-key nil)
+              (brackets nil)
+              (keys nil))
+          (dolist (step spec)
+            (multiple-value-bind (slice-p k hi str-k) (%pg-insert-step-parts step)
+              (push (list slice-p k hi) brackets)
+              (if slice-p
+                  (setq saw-slice t)
+                  (progn
+                    (when str-k (setq saw-str-key t))
+                    (push k keys)))))
+          (setq brackets (nreverse brackets)
+                keys (nreverse keys))
+          (cond
+            ((or col-jsonb-p saw-str-key)
+             (unless (fboundp '%fn-pg-jsonb-sub-set)
+               (error 'sql-unsupported-error
+                      :message "JSONB subscript assignment helper is not available"))
+             (let ((path-elems
+                     (loop for k in keys
+                           for v = (eval-expr k ec)
+                           when (sql-null-p v)
+                             do (error 'sql-runtime-error :code "22004"
+                                       :message "jsonb subscript in assignment must not be null")
+                           collect (%pg-format-array-elem v))))
+               (%fn-pg-jsonb-sub-set
+                (list base-val (%pg-format-array-values path-elems) rhs-val))))
+            (saw-slice
+             (let ((bounds nil))
+               (dolist (b brackets)
+                 (destructuring-bind (slice-p lo hi) b
+                   (if slice-p
+                       (let ((lv (if lo (eval-expr lo ec) :__asql_omitted__))
+                             (hv (if hi (eval-expr hi ec) :__asql_omitted__)))
+                         (push lv bounds)
+                         (push hv bounds))
+                       (let ((iv (eval-expr lo ec)))
+                         (push 1 bounds)
+                         (push iv bounds)))))
+               (%pg-array-slice-set (list* base-val rhs-val (nreverse bounds)))))
+            (t
+             (let ((idx-vals (mapcar (lambda (b) (eval-expr (second b) ec)) brackets)))
+               (%pg-array-sub-set (list* base-val rhs-val idx-vals)))))))))
+
+(defun %evict-prepared-insert-cache (stmt)
+  "Drop STMT from *PREPARED-INSERT-CACHE* if present (prevents subscripted INSERTs
+from hitting or lingering in the plain single-row prepared INSERT cache)."
+  (let ((pic (and (boundp '*prepared-insert-cache*)
+                  (symbol-value '*prepared-insert-cache*))))
+    (when pic
+      (remhash stmt pic))))
+
+(defun %exec-stmt-1-checked (db stmt params)
+  "Execute STMT via EXEC-STATEMENT-1, ensuring subscripted INSERTs are never left
+in *PREPARED-INSERT-CACHE*."
+  (if (%insert-stmt-has-subscript-p stmt)
+      (unwind-protect
+           (progn
+             (%evict-prepared-insert-cache stmt)
+             (exec-statement-1 db stmt params))
+        (%evict-prepared-insert-cache stmt))
+      (exec-statement-1 db stmt params)))
+
 (defun resolve-insert-columns (tbl stmt-cols)
   "Column indices of INSERT target STMT-COLS (all columns when NIL), refusing
-unknown or duplicate target columns (shared by execution and EXPLAIN)."
+unknown or duplicate target columns (shared by execution and EXPLAIN).
+In PostgreSQL dialect, also accepts (:subscript COL KIND SPEC) targets, allowing
+multiple subscript targets for the same column while rejecting mixed plain +
+subscripted duplicates with SQLSTATE 42701."
   (let* ((cols (asql-table-columns tbl))
-         (cached (gethash cols *insert-cols-cache*)))
-    (when (and cached
-               (or (eq stmt-cols (car cached))
-                   (and stmt-cols (car cached) (equal stmt-cols (car cached)))))
-      (return-from resolve-insert-columns (cdr cached)))
+         (has-sub (and stmt-cols (some #'%insert-col-subscript-p stmt-cols))))
+    (when has-sub
+      (unless (postgres-dialect-p)
+        (error 'sql-unsupported-error
+               :message "subscripted column target in INSERT is not supported in SQLite mode"))
+      (return-from resolve-insert-columns
+        (let ((ncols (length cols))
+              (seen (make-hash-table :test 'equal))
+              (out nil))
+          (dolist (entry stmt-cols (nreverse out))
+            (if (%insert-col-subscript-p entry)
+                (progn
+                  (unless (%valid-insert-col-subscript-p entry)
+                    (error 'sql-runtime-error :code "42601"
+                           :message "malformed subscripted column target in INSERT"))
+                  (let ((cn (cadr entry))
+                        (kind (caddr entry))
+                        (spec (cadddr entry)))
+                    (let ((prev (gethash cn seen)))
+                      (when (eq prev :plain)
+                        (error 'sql-runtime-error :code "42701"
+                               :message (format nil "multiple assignments to same column ~S" cn)))
+                      (unless prev
+                        (setf (gethash cn seen) :subscript)))
+                    (let ((pos nil))
+                      (dotimes (i ncols)
+                        (when (string= cn (colinfo-name (aref cols i)))
+                          (setq pos i)
+                          (return)))
+                      (unless pos
+                        (error 'sql-runtime-error :code "42703"
+                               :message (format nil "no such column: ~A" cn)))
+                      (when (colinfo-generated-expr (aref cols pos))
+                        (error 'sql-runtime-error :code "42000"
+                               :message (format nil "cannot INSERT into generated column \"~A\"" cn)))
+                      (%pg-validate-insert-subscript-type (colinfo-type (aref cols pos)) kind spec)
+                      (push pos out))))
+                (progn
+                  (unless (stringp entry)
+                    (error 'sql-runtime-error :code "42601"
+                           :message "invalid column target in INSERT"))
+                  (let ((prev (gethash entry seen)))
+                    (when prev
+                      (error 'sql-runtime-error :code "42701"
+                             :message (if (eq prev :subscript)
+                                          (format nil "multiple assignments to same column ~S" entry)
+                                          (format nil "duplicate column name: ~A" entry))))
+                    (setf (gethash entry seen) :plain))
+                  (let ((pos nil))
+                    (dotimes (i ncols)
+                      (when (string= entry (colinfo-name (aref cols i)))
+                        (setq pos i)
+                        (return)))
+                    (unless pos
+                      (error 'sql-runtime-error :code "42703"
+                             :message (format nil "no such column: ~A" entry)))
+                    (when (colinfo-generated-expr (aref cols pos))
+                      (error 'sql-runtime-error :code "42000"
+                             :message (format nil "cannot INSERT into generated column \"~A\"" entry)))
+                    (push pos out))))))))
+    (let ((cached (gethash cols *insert-cols-cache*)))
+      (when (and cached
+                 (or (eq stmt-cols (car cached))
+                     (and stmt-cols (car cached) (equal stmt-cols (car cached)))))
+        (return-from resolve-insert-columns (cdr cached))))
     (let* ((ncols (length cols))
            (resolved
              (if stmt-cols
@@ -2391,17 +2849,30 @@ unknown or duplicate target columns (shared by execution and EXPLAIN)."
       resolved)))
 
 (defun validate-insert-values-arity (stmt nidxs)
-  "Refuse a VALUES row whose term count disagrees with the target column count."
+  "Refuse a VALUES row whose term count disagrees with the target column count.
+In PostgreSQL dialect with no explicit target column list, a VALUES row may
+supply fewer expressions than target columns (at least 1); trailing columns
+receive their DEFAULT expression or NULL."
   (when (stmt-insert-default-values stmt)
     (if (null (stmt-insert-columns stmt))
         (return-from validate-insert-values-arity t)
         (error 'sql-runtime-error :code "42601"
                :message (format nil "INSERT has 0 values for ~D columns" nidxs))))
-  (dolist (rexprs (stmt-insert-rows stmt))
-    (unless (= (length rexprs) nidxs)
-      (error 'sql-runtime-error :code "42601"
-             :message (format nil "INSERT has ~D values for ~D columns"
-                              (length rexprs) nidxs))))
+  (let* ((allow-short-p (and (postgres-dialect-p)
+                             (null (stmt-insert-columns stmt))))
+         (srows (stmt-insert-rows stmt))
+         (first-len (when srows (length (car srows)))))
+    (dolist (rexprs srows)
+      (let ((nvals (length rexprs)))
+        (when (and allow-short-p (/= nvals first-len))
+          (error 'sql-runtime-error :code "42601"
+                 :message "VALUES lists must all be the same length"))
+        (unless (if allow-short-p
+                    (and (> nvals 0) (<= nvals nidxs))
+                    (= nvals nidxs))
+          (error 'sql-runtime-error :code "42601"
+                 :message (format nil "INSERT has ~D values for ~D columns"
+                                  nvals nidxs))))))
   t)
 
 (defvar *table-col-meta-cache* (make-hash-table :test 'eq)
@@ -2434,25 +2905,117 @@ installs a fresh column vector, so entries invalidate automatically.")
   "T when any column of TBL has a DEFAULT expression or generated-column expression."
   (svref (%cached-table-col-meta (asql-table-columns tbl)) 3))
 
+(defun %pg-normalize-insert-array-val (col v)
+  "Normalize a PostgreSQL array literal string V for array column COL.
+Enforces CHAR(N)/CHARACTER(N)/BPCHAR(N)/VARCHAR(N)/CHARACTER VARYING(N) length
+limits (SQLSTATE 22001) and CHAR(N) space-padding; delegates other supported
+array element types to %PG-CAST-ARRAY."
+  (when (and (stringp v) (fboundp '%pg-array-type-name-p))
+    (let ((ct (colinfo-type col)))
+      (when (and (stringp ct) (%pg-array-type-name-p ct))
+        (let* ((elem-type (%pg-array-elem-type ct))
+               (u (and elem-type (string-upcase (pg-trim-ws elem-type)))))
+          (when u
+            (when (and (fboundp '%pg-json-parse-type-mod)
+                       (fboundp '%pg-json-pad-or-check-char)
+                       (fboundp '%pg-extract-array-bounds-nd)
+                       (fboundp '%pg-parse-array-tree))
+              (multiple-value-bind (base mod) (%pg-json-parse-type-mod elem-type)
+                (let ((bpchar-p (member base '("CHAR" "CHARACTER" "BPCHAR") :test #'string=))
+                      (varchar-p (member base '("VARCHAR" "CHARACTER VARYING") :test #'string=)))
+                  (when (and (or bpchar-p varchar-p)
+                             (or mod (member base '("CHAR" "CHARACTER") :test #'string=)))
+                    (let* ((effective-mod (or mod (if bpchar-p 1 nil)))
+                           (pretty (if bpchar-p "character" "character varying"))
+                           (trimmed (pg-trim-ws v)))
+                      (multiple-value-bind (body has-bounds bounds)
+                          (%pg-extract-array-bounds-nd trimmed)
+                        (multiple-value-bind (tree dims)
+                            (%pg-parse-array-tree body v)
+                          (when has-bounds
+                            (when (or (null dims)
+                                      (/= (length bounds) (length dims)))
+                              (error 'sql-runtime-error :code "22P02"
+                                     :message (format nil "malformed array literal: \"~A\"" v)))
+                            (loop for (lb . ub) in bounds
+                                  for d in dims do
+                              (when (/= (1+ (- ub lb)) d)
+                                (error 'sql-runtime-error :code "22P02"
+                                       :message (format nil "malformed array literal: \"~A\"" v)))))
+                          (when (null dims)
+                            (return-from %pg-normalize-insert-array-val "{}"))
+                          (labels ((render-node (node depth-rem)
+                                     (if (= depth-rem 0)
+                                         (if (sql-null-p node)
+                                             "NULL"
+                                             (%pg-format-array-elem
+                                              (%pg-json-pad-or-check-char
+                                               (sql-to-text node) effective-mod bpchar-p pretty)))
+                                         (%pg-format-array-values
+                                          (mapcar (lambda (ch) (render-node ch (1- depth-rem)))
+                                                  node)))))
+                            (let ((formatted (render-node tree (length dims)))
+                                  (emit-bounds (and has-bounds
+                                                    (some (lambda (b) (/= (car b) 1)) bounds))))
+                              (return-from %pg-normalize-insert-array-val
+                                (if emit-bounds
+                                    (with-output-to-string (out)
+                                      (dolist (b bounds)
+                                        (format out "[~D:~D]" (car b) (cdr b)))
+                                      (write-char #\= out)
+                                      (write-string formatted out))
+                                    formatted)))))))))))
+            (when (fboundp '%pg-cast-array)
+              (multiple-value-bind (res handled) (%pg-cast-array v ct)
+                (when handled
+                  (return-from %pg-normalize-insert-array-val res)))))))))
+  v)
+
+(defun %pg-normalize-insert-array-row (tbl row idxs)
+  "In PostgreSQL dialect, normalize array-literal values in ROW for columns IDXS
+(or all columns of TBL when IDXS is :ALL)."
+  (when (and (postgres-dialect-p) (fboundp '%pg-array-type-name-p))
+    (let ((cols (asql-table-columns tbl)))
+      (flet ((norm-col (i)
+               (let* ((col (aref cols i))
+                      (ct (colinfo-type col))
+                      (ov (aref row i)))
+                 (when (and (stringp ov) (stringp ct) (%pg-array-type-name-p ct))
+                   (let ((nv (%pg-normalize-insert-array-val col ov)))
+                     (unless (eq nv ov)
+                       (setf (aref row i) nv)))))))
+        (if (eq idxs :all)
+            (dotimes (i (length cols))
+              (norm-col i))
+            (dolist (i idxs)
+              (norm-col i))))))
+  row)
+
 (defun insert-candidate-rows (db stmt tbl idxs params)
   "Evaluate the VALUES / SELECT / DEFAULT VALUES source of STMT into the list of
 proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritten)."
   (when (stmt-insert-returning stmt)
     (validate-returning-subqueries (stmt-insert-returning stmt)
-                                   (stmt-insert-table stmt)
+                                   (or (asql.sql::stmt-insert-alias stmt)
+                                       (stmt-insert-table stmt))
                                    (table-col-name-vec tbl)
                                    db))
-  (let ((rows nil))
+  (let ((rows nil)
+        (stmt-cols (stmt-insert-columns stmt))
+        (has-sub (some #'%insert-col-subscript-p (stmt-insert-columns stmt))))
     (cond
       ((stmt-insert-default-values stmt)
        (let ((row (%make-insert-default-row tbl db params)))
+         (%pg-normalize-insert-array-row tbl row :all)
          (compute-generated-columns tbl row db params)
          (return-from insert-candidate-rows (list row))))
       ((stmt-insert-rows stmt)
        (let ((srows (stmt-insert-rows stmt))
-             (has-def-gen (%table-has-default-or-gen-p tbl)))
+             (has-def-gen (%table-has-default-or-gen-p tbl))
+             (allow-short-p (and (postgres-dialect-p)
+                                 (null stmt-cols))))
          ;; Fast path: single-row literal/param VALUES into a table with no DEFAULT/generated cols.
-         (when (and (null (cdr srows)) (not has-def-gen))
+         (when (and (null (cdr srows)) (not has-def-gen) (not has-sub))
            (let* ((rexprs (car srows))
                   (cols (asql-table-columns tbl))
                   (ncols (length cols)))
@@ -2465,9 +3028,11 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                  (do ()
                      ((null is))
                    (when (null es)
-                     (error 'sql-runtime-error :code "42601"
-                            :message (format nil "INSERT has ~D values for ~D columns"
-                                             (length rexprs) (length idxs))))
+                     (if (and allow-short-p (not (null rexprs)))
+                         (return)
+                         (error 'sql-runtime-error :code "42601"
+                                :message (format nil "INSERT has ~D values for ~D columns"
+                                                 (length rexprs) (length idxs)))))
                    (let ((e (car es)))
                      (if (lit-expr-p e)
                          (let ((v (lit-expr-value e)))
@@ -2485,13 +3050,22 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                    (error 'sql-runtime-error :code "42601"
                           :message (format nil "INSERT has ~D values for ~D columns"
                                            (length rexprs) (length idxs))))
+                 (%pg-normalize-insert-array-row tbl row idxs)
                  (return-from insert-candidate-rows (list row))))))
-         (let ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
+         (let ((ec (make-ectx :frame (make-rowframe :groups nil) :db db :params params))
+               (first-len (length (car srows))))
            (dolist (rexprs srows)
-             (unless (= (length rexprs) (length idxs))
-               (error 'sql-runtime-error :code "42601"
-                      :message (format nil "INSERT has ~D values for ~D columns"
-                                       (length rexprs) (length idxs))))
+             (let ((nvals (length rexprs))
+                   (nidxs (length idxs)))
+               (when (and allow-short-p (/= nvals first-len))
+                 (error 'sql-runtime-error :code "42601"
+                        :message "VALUES lists must all be the same length"))
+               (unless (if allow-short-p
+                           (and (> nvals 0) (<= nvals nidxs))
+                           (= nvals nidxs))
+                 (error 'sql-runtime-error :code "42601"
+                        :message (format nil "INSERT has ~D values for ~D columns"
+                                         nvals nidxs))))
              (let* ((has-default-kw (some (lambda (x) (eq x :default)) rexprs))
                     (vals (if has-default-kw
                               (mapcar (lambda (e)
@@ -2501,14 +3075,40 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
                                       rexprs)
                               (eval-row-values rexprs ec)))
                     (row (if has-def-gen
-                             (%make-insert-default-row tbl db params idxs rexprs)
+                             (if has-sub
+                                 ;; Preserve DEFAULT evaluation on subscripted target columns.
+                                 (let ((p-idxs nil) (p-exprs nil))
+                                   (do ((sc stmt-cols (cdr sc))
+                                        (is idxs (cdr is))
+                                        (es rexprs (cdr es)))
+                                       ((or (null sc) (null is) (null es)))
+                                     (unless (%insert-col-subscript-p (car sc))
+                                       (push (car is) p-idxs)
+                                       (push (car es) p-exprs)))
+                                   (%make-insert-default-row tbl db params
+                                                             (nreverse p-idxs)
+                                                             (nreverse p-exprs)))
+                                 (%make-insert-default-row tbl db params idxs rexprs))
                              (make-array (length (asql-table-columns tbl))
                                          :initial-element +sql-null+))))
-               (do ((is idxs (cdr is))
-                    (vs vals (cdr vs)))
-                   ((null is))
-                 (unless (eq (car vs) :default)
-                   (setf (aref row (car is)) (car vs))))
+               (if has-sub
+                   (do ((sc stmt-cols (cdr sc))
+                        (is idxs (cdr is))
+                        (vs vals (cdr vs)))
+                       ((or (null is) (null vs)))
+                     (if (and sc (%insert-col-subscript-p (car sc)))
+                         (let ((ci (car is)))
+                           (setf (aref row ci)
+                                 (%pg-apply-insert-subscript-target
+                                  tbl ci (caddr (car sc)) (cadddr (car sc)) (aref row ci) (car vs) ec)))
+                         (unless (eq (car vs) :default)
+                           (setf (aref row (car is)) (car vs)))))
+                   (do ((is idxs (cdr is))
+                        (vs vals (cdr vs)))
+                       ((or (null is) (null vs)))
+                     (unless (eq (car vs) :default)
+                       (setf (aref row (car is)) (car vs)))))
+               (%pg-normalize-insert-array-row tbl row (if has-def-gen :all idxs))
                (when has-def-gen
                  (compute-generated-columns tbl row db params))
                (push row rows))))))
@@ -2519,32 +3119,538 @@ proposed row vectors for TBL (column DEFAULTs applied, listed columns overwritte
            (error 'sql-runtime-error :code "42601"
                   :message (format nil "INSERT has ~D values for ~D columns"
                                    (length qcols) (length idxs))))
-         (dolist (r qrows)
-           (unless (= (length r) (length idxs))
-             (error 'sql-runtime-error :code "42601"
-                    :message (format nil "INSERT has ~D values for ~D columns"
-                                     (length r) (length idxs))))
-           (let ((row (%make-insert-default-row tbl db params idxs :explicit)))
-             (do ((is idxs (cdr is))
-                  (i 0 (1+ i)))
-                 ((null is))
-               (setf (aref row (car is)) (aref r i)))
-             (compute-generated-columns tbl row db params)
-             (push row rows)))))
+         (let ((has-def-gen (%table-has-default-or-gen-p tbl))
+               (ec (when has-sub
+                     (make-ectx :frame (make-rowframe :groups nil) :db db :params params)))
+               (plain-idxs (when has-sub
+                             (let ((acc nil))
+                               (do ((sc stmt-cols (cdr sc))
+                                    (is idxs (cdr is)))
+                                   ((or (null sc) (null is)) (nreverse acc))
+                                 (unless (%insert-col-subscript-p (car sc))
+                                   (push (car is) acc)))))))
+           (dolist (r qrows)
+             (unless (= (length r) (length idxs))
+               (error 'sql-runtime-error :code "42601"
+                      :message (format nil "INSERT has ~D values for ~D columns"
+                                       (length r) (length idxs))))
+             (let ((row (if has-sub
+                            (%make-insert-default-row tbl db params plain-idxs :explicit)
+                            (%make-insert-default-row tbl db params idxs :explicit))))
+               (if has-sub
+                   (do ((sc stmt-cols (cdr sc))
+                        (is idxs (cdr is))
+                        (i 0 (1+ i)))
+                       ((null is))
+                     (if (and sc (%insert-col-subscript-p (car sc)))
+                         (let ((ci (car is)))
+                           (setf (aref row ci)
+                                 (%pg-apply-insert-subscript-target
+                                  tbl ci (caddr (car sc)) (cadddr (car sc)) (aref row ci) (aref r i) ec)))
+                         (setf (aref row (car is)) (aref r i))))
+                   (do ((is idxs (cdr is))
+                        (i 0 (1+ i)))
+                       ((null is))
+                     (setf (aref row (car is)) (aref r i))))
+               (%pg-normalize-insert-array-row tbl row (if has-def-gen :all idxs))
+               (compute-generated-columns tbl row db params)
+               (push row rows))))))
       (t (error 'sql-syntax-error :message "INSERT requires VALUES or SELECT")))
     (nreverse rows)))
 
-(defun resolve-upsert-target (tbl target &optional db)
-  "Conflict target columns of an ON CONFLICT clause: :ANY when the target was
-omitted, else the sorted column indexes of the matching PRIMARY KEY / UNIQUE
-constraint (or non-expression UNIQUE index when DB is supplied).  A target that
-names no unique constraint is refused like SQLite."
+(defun %pg-strip-catalog-prefix (name)
+  "Strip a leading case-insensitive pg_catalog. prefix from NAME, preserving
+the case of the remainder.  Other schema qualifiers are preserved verbatim."
+  (when (stringp name)
+    (let ((plen 11)) ; (length "pg_catalog.")
+      (if (and (> (length name) plen)
+               (string-equal name "pg_catalog." :end1 plen))
+          (subseq name plen)
+          name))))
+
+(defun %pg-normalize-arbiter-collation (coll)
+  "Normalize a collation name for PG ON CONFLICT arbiter matching.
+Strips pg_catalog. prefix and maps DEFAULT to BINARY; preserves exact case."
+  (when (and coll (stringp coll))
+    (let ((s (%pg-strip-catalog-prefix coll)))
+      (if (string-equal s "DEFAULT") "BINARY" s))))
+
+(defun %pg-normalize-arbiter-opclass (opclass)
+  "Normalize an operator class name for PG ON CONFLICT arbiter matching.
+Strips pg_catalog. prefix while keeping other schema qualifiers and case."
+  (when (and opclass (stringp opclass))
+    (%pg-strip-catalog-prefix opclass)))
+
+(defun %pg-arbiter-expr-equal-p (a b &optional a-quals b-quals)
+  "Case-sensitive structural equality for PG ON CONFLICT arbiter expressions
+and partial-index predicates.  A-QUALS and B-QUALS are lists of self-table
+qualifier strings treated as equivalent to unqualified references for A and B
+respectively.  Fails closed (returns NIL) on unknown or subquery AST nodes."
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((stringp a) (and (stringp b) (string= a b)))
+    ((characterp a) (and (characterp b) (char= a b)))
+    ((numberp a) (and (numberp b) (eql a b)))
+    ((symbolp a) (eq a b))
+    ((consp a)
+     (and (consp b)
+          (%pg-arbiter-expr-equal-p (car a) (car b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (cdr a) (cdr b) a-quals b-quals)))
+    ((vectorp a)
+     (and (vectorp b)
+          (not (stringp b))
+          (= (length a) (length b))
+          (dotimes (i (length a) t)
+            (unless (%pg-arbiter-expr-equal-p (aref a i) (aref b i) a-quals b-quals)
+              (return nil)))))
+    ((not (eq (type-of a) (type-of b))) nil)
+    ((lit-expr-p a)
+     (and (eq (not (null (lit-expr-bool-p a)))
+              (not (null (lit-expr-bool-p b))))
+          (%pg-arbiter-expr-equal-p (lit-expr-value a) (lit-expr-value b) nil nil)))
+    ((col-expr-p a)
+     (let ((ta (let ((q (col-expr-table a)))
+                 (if (and q a-quals (member q a-quals :test #'string=)) nil q)))
+           (tb (let ((q (col-expr-table b)))
+                 (if (and q b-quals (member q b-quals :test #'string=)) nil q))))
+       (and (%pg-arbiter-expr-equal-p ta tb nil nil)
+            (%pg-arbiter-expr-equal-p (col-expr-name a) (col-expr-name b) nil nil))))
+    ((star-expr-p a)
+     (let ((ta (let ((q (star-expr-table a)))
+                 (if (and q a-quals (member q a-quals :test #'string=)) nil q)))
+           (tb (let ((q (star-expr-table b)))
+                 (if (and q b-quals (member q b-quals :test #'string=)) nil q))))
+       (%pg-arbiter-expr-equal-p ta tb nil nil)))
+    ((unary-expr-p a)
+     (and (eq (unary-expr-op a) (unary-expr-op b))
+          (%pg-arbiter-expr-equal-p (unary-expr-arg a) (unary-expr-arg b) a-quals b-quals)))
+    ((binary-expr-p a)
+     (and (eq (binary-expr-op a) (binary-expr-op b))
+          (%pg-arbiter-expr-equal-p (binary-expr-left a) (binary-expr-left b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (binary-expr-right a) (binary-expr-right b) a-quals b-quals)))
+    ((func-expr-p a)
+     (and (%pg-arbiter-expr-equal-p (func-expr-name a) (func-expr-name b) nil nil)
+          (eq (not (null (func-expr-distinct a)))
+              (not (null (func-expr-distinct b))))
+          (eq (not (null (func-expr-star a)))
+              (not (null (func-expr-star b))))
+          (null (func-expr-filter a)) (null (func-expr-filter b))
+          (null (func-expr-over a)) (null (func-expr-over b))
+          (null (func-expr-order-by a)) (null (func-expr-order-by b))
+          (null (func-expr-within-group a)) (null (func-expr-within-group b))
+          (%pg-arbiter-expr-equal-p (func-expr-args a) (func-expr-args b) a-quals b-quals)))
+    ((case-expr-p a)
+     (and (%pg-arbiter-expr-equal-p (case-expr-operand a) (case-expr-operand b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (case-expr-whens a) (case-expr-whens b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (case-expr-else a) (case-expr-else b) a-quals b-quals)))
+    ((cast-expr-p a)
+     (and (%pg-arbiter-expr-equal-p (cast-expr-arg a) (cast-expr-arg b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (cast-expr-type a) (cast-expr-type b) nil nil)))
+    ((between-expr-p a)
+     (and (eq (not (null (between-expr-not-p a)))
+              (not (null (between-expr-not-p b))))
+          (%pg-arbiter-expr-equal-p (between-expr-arg a) (between-expr-arg b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (between-expr-low a) (between-expr-low b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (between-expr-high a) (between-expr-high b) a-quals b-quals)))
+    ((in-expr-p a)
+     (and (eq (not (null (in-expr-not-p a)))
+              (not (null (in-expr-not-p b))))
+          (null (in-expr-query a))
+          (null (in-expr-query b))
+          (%pg-arbiter-expr-equal-p (in-expr-arg a) (in-expr-arg b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (in-expr-items a) (in-expr-items b) a-quals b-quals)))
+    ((like-expr-p a)
+     (and (eq (not (null (like-expr-not-p a)))
+              (not (null (like-expr-not-p b))))
+          (eq (not (null (like-expr-glob-p a)))
+              (not (null (like-expr-glob-p b))))
+          (eq (not (null (like-expr-ilike-p a)))
+              (not (null (like-expr-ilike-p b))))
+          (%pg-arbiter-expr-equal-p (like-expr-arg a) (like-expr-arg b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (like-expr-pattern a) (like-expr-pattern b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (like-expr-escape a) (like-expr-escape b) a-quals b-quals)))
+    ((match-expr-p a)
+     (and (%pg-arbiter-expr-equal-p (match-expr-left a) (match-expr-left b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (match-expr-right a) (match-expr-right b) a-quals b-quals)))
+    ((is-null-expr-p a)
+     (and (eq (not (null (is-null-expr-not-p a)))
+              (not (null (is-null-expr-not-p b))))
+          (%pg-arbiter-expr-equal-p (is-null-expr-arg a) (is-null-expr-arg b) a-quals b-quals)))
+    ((is-distinct-expr-p a)
+     (and (eq (not (null (is-distinct-expr-not-p a)))
+              (not (null (is-distinct-expr-not-p b))))
+          (%pg-arbiter-expr-equal-p (is-distinct-expr-left a) (is-distinct-expr-left b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (is-distinct-expr-right a) (is-distinct-expr-right b) a-quals b-quals)))
+    ((row-expr-p a)
+     (%pg-arbiter-expr-equal-p (row-expr-items a) (row-expr-items b) a-quals b-quals))
+    ((collate-expr-p a)
+     (and (%pg-arbiter-expr-equal-p (collate-expr-arg a) (collate-expr-arg b) a-quals b-quals)
+          (%pg-arbiter-expr-equal-p (%pg-normalize-arbiter-collation (collate-expr-collation a))
+                                    (%pg-normalize-arbiter-collation (collate-expr-collation b))
+                                    nil nil)))
+    ((param-expr-p a)
+     (eql (param-expr-index a) (param-expr-index b)))
+    (t nil)))
+
+(defconstant +pg-max-safe-implication-int+ 9007199254740992
+  "2^53: largest integer magnitude exactly representable in IEEE-754 double.")
+
+(defun %pg-arbiter-proper-list-p (lst)
+  "Return T when LST is a finite, proper (non-dotted, non-cyclic) list."
+  (loop for slow = lst then (cdr slow)
+        for fast = (and (consp lst) (cdr lst))
+              then (and (consp fast) (consp (cdr fast)) (cddr fast))
+        while slow
+        do (unless (consp slow) (return nil))
+           (when (and fast (eq slow fast)) (return nil))
+        finally (return t)))
+
+(defun %pg-proper-plist-p (lst)
+  "Return T when LST is a finite, proper (non-dotted, non-cyclic) plist with
+symbol keys and even length."
+  (loop for cur = lst then (cddr cur)
+        for fast = (and (consp lst) (consp (cdr lst)) (cddr lst))
+              then (and (consp fast) (consp (cdr fast))
+                        (let ((n1 (cddr fast)))
+                          (and (consp n1) (consp (cdr n1)) (cddr n1))))
+        while cur
+        do (unless (and (consp cur) (consp (cdr cur)) (symbolp (car cur)))
+             (return nil))
+           (when (and fast (eq cur fast))
+             (return nil))
+        finally (return t)))
+
+(defun %pg-default-btree-opclass (type-name)
+  "Return the default PostgreSQL btree operator class for declared column
+TYPE-NAME, or NIL when unknown (fail closed)."
+  (when (and type-name (stringp type-name))
+    (let* ((s (string-downcase (string-trim '(#\Space #\Tab #\Newline #\Return) type-name)))
+           (paren (position #\( s))
+           (base (if paren
+                     (string-trim '(#\Space #\Tab #\Newline #\Return) (subseq s 0 paren))
+                     s)))
+      (cond
+        ((member base '("int2" "smallint" "smallserial") :test #'string=) "int2_ops")
+        ((member base '("int4" "int" "integer" "serial") :test #'string=) "int4_ops")
+        ((member base '("int8" "bigint" "bigserial") :test #'string=) "int8_ops")
+        ((member base '("text" "varchar" "character varying")
+                 :test #'string=) "text_ops")
+        ((member base '("char" "character" "bpchar")
+                 :test #'string=) "bpchar_ops")
+        ((member base '("float4" "real") :test #'string=) "float4_ops")
+        ((member base '("float8" "double precision") :test #'string=) "float8_ops")
+        ((member base '("numeric" "decimal") :test #'string=) "numeric_ops")
+        ((member base '("bool" "boolean") :test #'string=) "bool_ops")
+        ((string= base "date") "date_ops")
+        ((member base '("timestamp" "timestamp without time zone") :test #'string=)
+         "timestamp_ops")
+        ((member base '("timestamptz" "timestamp with time zone") :test #'string=)
+         "timestamptz_ops")
+        (t nil)))))
+
+(defun %pg-numeric-literal-value (expr)
+  "Return (VALUES INT T) if EXPR is a finite non-boolean exact integer literal
+within +/- 2^53 (allowing unary :NEG/:PLUS wrappers), else (VALUES NIL NIL).
+Rejects floats, ratios, huge integers, booleans, and non-numeric literals so
+IEEE-754 double rounding cannot cause unsound implications."
+  (cond
+    ((and (lit-expr-p expr)
+          (not (lit-expr-bool-p expr))
+          (integerp (lit-expr-value expr)))
+     (let ((n (lit-expr-value expr)))
+       (if (<= (abs n) +pg-max-safe-implication-int+)
+           (values n t)
+           (values nil nil))))
+    ((and (unary-expr-p expr) (eq (unary-expr-op expr) :neg))
+     (multiple-value-bind (n ok) (%pg-numeric-literal-value (unary-expr-arg expr))
+       (if (and ok (<= (abs (- n)) +pg-max-safe-implication-int+))
+           (values (- n) t)
+           (values nil nil))))
+    ((and (unary-expr-p expr) (eq (unary-expr-op expr) :plus))
+     (%pg-numeric-literal-value (unary-expr-arg expr)))
+    (t (values nil nil))))
+
+(defun %pg-extract-numeric-cmp (expr)
+  "Normalize EXPR of form (expr op const) or (const op expr) into
+(VALUES NORM-OP LHS-EXPR RATIONAL-CONST), or NIL if not a numeric comparison."
+  (when (binary-expr-p expr)
+    (let ((op (binary-expr-op expr)))
+      (when (member op '(:eq :ne :lt :le :gt :ge))
+        (let ((l (binary-expr-left expr))
+              (r (binary-expr-right expr)))
+          (multiple-value-bind (rv rok) (%pg-numeric-literal-value r)
+            (if rok
+                (values op l rv)
+                (multiple-value-bind (lv lok) (%pg-numeric-literal-value l)
+                  (when lok
+                    (values (case op
+                              (:eq :eq) (:ne :ne)
+                              (:lt :gt) (:le :ge)
+                              (:gt :lt) (:ge :le))
+                            r lv))))))))))
+
+(defun %pg-atomic-cmp-implies-p (target-where idx-pred target-quals idx-quals)
+  "Conservative implication check for two atomic numeric comparisons over
+structurally identical expressions."
+  (multiple-value-bind (w-op w-lhs w-val) (%pg-extract-numeric-cmp target-where)
+    (when w-op
+      (multiple-value-bind (p-op p-lhs p-val) (%pg-extract-numeric-cmp idx-pred)
+        (when (and p-op
+                   (%pg-arbiter-expr-equal-p w-lhs p-lhs target-quals idx-quals))
+          (case w-op
+            (:eq (case p-op
+                   (:eq (= w-val p-val))
+                   (:ne (/= w-val p-val))
+                   (:gt (> w-val p-val))
+                   (:ge (>= w-val p-val))
+                   (:lt (< w-val p-val))
+                   (:le (<= w-val p-val))
+                   (t nil)))
+            (:gt (case p-op
+                   ((:gt :ge :ne) (>= w-val p-val))
+                   (t nil)))
+            (:ge (case p-op
+                   (:ge (>= w-val p-val))
+                   ((:gt :ne) (> w-val p-val))
+                   (t nil)))
+            (:lt (case p-op
+                   ((:lt :le :ne) (<= w-val p-val))
+                   (t nil)))
+            (:le (case p-op
+                   (:le (<= w-val p-val))
+                   ((:lt :ne) (< w-val p-val))
+                   (t nil)))
+            (:ne (case p-op
+                   (:ne (= w-val p-val))
+                   (t nil)))
+            (t nil)))))))
+
+(defun %pg-predicate-implies-p (target-where idx-pred target-quals idx-quals)
+  "Return T when TARGET-WHERE provably implies IDX-PRED under SQL truth
+(non-NULL, non-FALSE) semantics.  Always fails closed (NIL) when unsure."
+  (cond
+    ((null idx-pred) t)
+    ((null target-where) nil)
+    ((%pg-arbiter-expr-equal-p target-where idx-pred target-quals idx-quals) t)
+    ((and (binary-expr-p idx-pred) (eq (binary-expr-op idx-pred) :and))
+     (and (%pg-predicate-implies-p target-where (binary-expr-left idx-pred) target-quals idx-quals)
+          (%pg-predicate-implies-p target-where (binary-expr-right idx-pred) target-quals idx-quals)))
+    ((and (binary-expr-p target-where) (eq (binary-expr-op target-where) :and))
+     (or (%pg-predicate-implies-p (binary-expr-left target-where) idx-pred target-quals idx-quals)
+         (%pg-predicate-implies-p (binary-expr-right target-where) idx-pred target-quals idx-quals)))
+    ((and (binary-expr-p target-where) (eq (binary-expr-op target-where) :or))
+     (and (%pg-predicate-implies-p (binary-expr-left target-where) idx-pred target-quals idx-quals)
+          (%pg-predicate-implies-p (binary-expr-right target-where) idx-pred target-quals idx-quals)))
+    ((and (binary-expr-p idx-pred) (eq (binary-expr-op idx-pred) :or))
+     (or (%pg-predicate-implies-p target-where (binary-expr-left idx-pred) target-quals idx-quals)
+         (%pg-predicate-implies-p target-where (binary-expr-right idx-pred) target-quals idx-quals)))
+    ((%pg-atomic-cmp-implies-p target-where idx-pred target-quals idx-quals) t)
+    (t nil)))
+
+(defun %pg-validate-arbiter-expr-cols (expr cnames valid-quals)
+  "Reject invalid table qualifiers (42P01) and unknown columns (42703) in EXPR."
+  (when expr
+    (walk-expr (lambda (e)
+                 (cond
+                   ((col-expr-p e)
+                    (let ((q (col-expr-table e))
+                          (nm (col-expr-name e)))
+                      (when (and q
+                                 (not (and valid-quals
+                                           (member q valid-quals :test #'string=))))
+                        (error 'sql-runtime-error :code "42P01"
+                               :message (format nil "invalid reference to FROM-clause entry for table \"~A\"" q)))
+                      (unless (member nm cnames :test #'string=)
+                        (error 'sql-runtime-error :code "42703"
+                               :message (format nil "no such column: ~A" nm)))))
+                   ((star-expr-p e)
+                    (let ((q (star-expr-table e)))
+                      (when (and q
+                                 (not (and valid-quals
+                                           (member q valid-quals :test #'string=))))
+                        (error 'sql-runtime-error :code "42P01"
+                               :message (format nil "invalid reference to FROM-clause entry for table \"~A\"" q)))))))
+               expr)))
+
+(defun %pg-valid-arbiter-elem-p (elem)
+  "Return T when ELEM is a proper finite (:expr EXPR :collation C :opclass O) plist
+with non-NIL :expr and NIL-or-string :collation and :opclass."
+  (and (%pg-proper-plist-p elem)
+       (not (null (getf elem :expr)))
+       (let ((coll (getf elem :collation))
+             (op (getf elem :opclass)))
+         (and (or (null coll) (stringp coll))
+              (or (null op) (stringp op))))))
+
+(defun %pg-index-effective-keys (ix tbl)
+  "Return list of (:expr EXPR :collation NORM-COLL :opclass NORM-OP) for each
+key position of index IX on TBL, or NIL if the index metadata is invalid/inconsistent."
+  (let* ((cols (asql-table-columns tbl))
+         (cnames (table-col-names tbl))
+         (base-name (base-table-name (asql-table-name tbl)))
+         (kexprs (asql-index-key-exprs ix))
+         (kcols (asql-index-columns ix))
+         (kcolls (asql-index-key-colls ix))
+         (kops (asql-index-key-opclasses ix))
+         (nkeys (if kexprs (length kexprs) (length kcols))))
+    (when (or (= nkeys 0)
+              (and kcolls (/= (length kcolls) nkeys))
+              (and kops (/= (length kops) nkeys)))
+      (return-from %pg-index-effective-keys nil))
+    (let ((out nil))
+      (if kexprs
+          (loop for e in kexprs
+                for i from 0
+                do (let* ((expr e)
+                          (slot-coll (%pg-normalize-arbiter-collation (nth i kcolls)))
+                          (expr-coll nil)
+                          (op (%pg-normalize-arbiter-opclass (nth i kops))))
+                     (when (collate-expr-p expr)
+                       (setq expr-coll (%pg-normalize-arbiter-collation (collate-expr-collation expr))
+                             expr (collate-expr-arg expr)))
+                     ;; Fail closed on inconsistent collation metadata
+                     (when (and slot-coll expr-coll (not (string= slot-coll expr-coll)))
+                       (return-from %pg-index-effective-keys nil))
+                     (let* ((col-pos (when (and (col-expr-p expr)
+                                                (or (null (col-expr-table expr))
+                                                    (string= (col-expr-table expr) base-name)))
+                                       (position (col-expr-name expr) cnames :test #'string=)))
+                            (coll (or slot-coll expr-coll
+                                      (when col-pos
+                                        (%pg-normalize-arbiter-collation
+                                         (or (colinfo-collation (aref cols col-pos)) "BINARY")))
+                                      "BINARY"))
+                            (eff-op (or op
+                                        (when col-pos
+                                          (%pg-default-btree-opclass
+                                           (colinfo-type (aref cols col-pos)))))))
+                       (push (list :expr expr :collation coll :opclass eff-op) out))))
+          (loop for cn in kcols
+                for i from 0
+                do (let ((pos (position cn cnames :test #'string=)))
+                     (unless pos (return-from %pg-index-effective-keys nil))
+                     (let ((coll (or (%pg-normalize-arbiter-collation (nth i kcolls))
+                                     (%pg-normalize-arbiter-collation
+                                      (or (colinfo-collation (aref cols pos)) "BINARY"))))
+                           (op (or (%pg-normalize-arbiter-opclass (nth i kops))
+                                   (%pg-default-btree-opclass
+                                    (colinfo-type (aref cols pos))))))
+                       (push (list :expr (make-col-expr :name cn) :collation coll :opclass op) out)))))
+      (nreverse out))))
+
+(defun %pg-constraint-effective-keys (tbl cs)
+  "Return effective key descriptors for table UNIQUE/PRIMARY KEY column index list CS."
+  (let ((cols (asql-table-columns tbl))
+        (cnames (table-col-names tbl)))
+    (mapcar (lambda (ci)
+              (let ((cinfo (aref cols ci)))
+                (list :expr (make-col-expr :name (nth ci cnames))
+                      :collation (%pg-normalize-arbiter-collation
+                                  (or (colinfo-collation cinfo) "BINARY"))
+                      :opclass (%pg-default-btree-opclass (colinfo-type cinfo)))))
+            cs)))
+
+(defun %pg-arbiter-elem-matches-key-p (elem key idx-quals)
+  "Return T if arbiter element ELEM matches single index key descriptor KEY.
+Omitted :collation / :opclass in ELEM match any index collation / opclass;
+explicit specifiers must match KEY jointly (never cross-matching across keys)."
+  (let ((e-expr (getf elem :expr))
+        (e-coll (%pg-normalize-arbiter-collation (getf elem :collation)))
+        (e-op (%pg-normalize-arbiter-opclass (getf elem :opclass)))
+        (k-expr (getf key :expr))
+        (k-coll (getf key :collation))
+        (k-op (getf key :opclass)))
+    (and (%pg-arbiter-expr-equal-p e-expr k-expr nil idx-quals)
+         (or (null e-coll)
+             (and (not (null k-coll)) (string= e-coll k-coll)))
+         (or (null e-op)
+             (and (not (null k-op)) (string= e-op k-op))))))
+
+(defun %pg-arbiter-matches-keys-p (elems keys idx-quals)
+  "Order-independent, duplicate-tolerant bidirectional coverage check:
+every arbiter element in ELEMS must match some key in KEYS, and every key
+in KEYS must be matched by some element in ELEMS."
+  (and elems keys
+       (every (lambda (el)
+                (some (lambda (k) (%pg-arbiter-elem-matches-key-p el k idx-quals)) keys))
+              elems)
+       (every (lambda (k)
+                (some (lambda (el) (%pg-arbiter-elem-matches-key-p el k idx-quals)) elems))
+              keys)))
+
+(defun %pg-infer-arbiter-spec (tbl elems twhere db alias)
+  "Match PG ON CONFLICT arbiter specification (ELEMS, TWHERE) against TBL's
+unique constraints and cataloged unique indexes.  Returns
+(:ARBITER :CONSTRAINTS CS-LIST :INDEXES IX-LIST) or signals 42P10."
+  (let* ((cnames (table-col-names tbl))
+         (base-name (base-table-name (asql-table-name tbl)))
+         (eff-alias (or alias base-name))
+         (target-quals (when eff-alias (list eff-alias)))
+         (idx-quals (when base-name (list base-name)))
+         (matched-constraints nil)
+         (matched-indexes nil))
+    (dolist (el elems)
+      (unless (%pg-valid-arbiter-elem-p el)
+        (error 'sql-runtime-error :code "42P10"
+               :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+      (%pg-validate-arbiter-expr-cols (getf el :expr) cnames nil))
+    (when twhere
+      (%pg-validate-arbiter-expr-cols twhere cnames target-quals))
+    ;; Constraints are always non-partial, so any TWHERE is trivially implied.
+    (dolist (cs (unique-constraint-columns tbl))
+      (when (%pg-arbiter-matches-keys-p elems (%pg-constraint-effective-keys tbl cs) idx-quals)
+        (push (sort (copy-list cs) #'<) matched-constraints)))
+    (when db
+      (dolist (ix (table-indexes db tbl))
+        (when (and (asql-index-unique ix)
+                   (%pg-predicate-implies-p twhere (asql-index-predicate ix)
+                                            target-quals idx-quals))
+          (let ((keys (%pg-index-effective-keys ix tbl)))
+            (when (and keys (%pg-arbiter-matches-keys-p elems keys idx-quals))
+              (push ix matched-indexes))))))
+    (unless (or matched-constraints matched-indexes)
+      (error 'sql-runtime-error :code "42P10"
+             :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+    (list :arbiter
+          :constraints (nreverse matched-constraints)
+          :indexes (nreverse matched-indexes))))
+
+(defun resolve-upsert-target (tbl target &optional db action alias)
+  "Conflict target specification of an ON CONFLICT clause:
+  - :ANY when the target was omitted (refused with 42601 in PG DO UPDATE);
+  - in PostgreSQL dialect, (:ARBITER :CONSTRAINTS CS-LIST :INDEXES IX-LIST)
+    holding the exact matched PK/UNIQUE constraints and cataloged unique indexes
+    (42P10 when none matches);
+  - in SQLite dialect, the sorted column indexes of the matching PRIMARY KEY /
+    UNIQUE constraint or non-expression non-partial UNIQUE index (42601 when none)."
   (if (eq target :any)
-      :any
+      (progn
+        (when (and (eq action :update) (postgres-dialect-p))
+          (error 'sql-runtime-error :code "42601"
+                 :message "ON CONFLICT DO UPDATE requires inference specification or constraint name"))
+        :any)
       (progn
         (when (null target)
           (error 'sql-runtime-error :code "42601"
                  :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+        (when (and (consp target) (eq (car target) :target-elems))
+          (unless (postgres-dialect-p)
+            (error 'sql-runtime-error :code "42601"
+                   :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+          (unless (%pg-proper-plist-p target)
+            (error 'sql-runtime-error :code "42P10"
+                   :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+          (let ((elems (getf target :target-elems))
+                (twhere (getf target :where)))
+            (when (null elems)
+              (error 'sql-runtime-error :code "42601"
+                     :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+            (unless (%pg-arbiter-proper-list-p elems)
+              (error 'sql-runtime-error :code "42P10"
+                     :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"))
+            (return-from resolve-upsert-target
+              (%pg-infer-arbiter-spec tbl elems twhere db alias))))
         (let ((cnames (table-col-names tbl))
               (idxs nil))
           (dolist (cname target)
@@ -2553,6 +3659,14 @@ names no unique constraint is refused like SQLite."
                 (error 'sql-runtime-error :code "42703"
                        :message (format nil "no such column: ~A" cname)))
               (push idx idxs)))
+          (when (postgres-dialect-p)
+            (let ((elems (mapcar (lambda (cn)
+                                   (list :expr (make-col-expr :name cn)
+                                         :collation nil
+                                         :opclass nil))
+                                 target)))
+              (return-from resolve-upsert-target
+                (%pg-infer-arbiter-spec tbl elems nil db alias))))
           (setq idxs (sort (remove-duplicates idxs) #'<))
           (unless (or (some (lambda (cs) (equal (sort (copy-list cs) #'<) idxs))
                             (unique-constraint-columns tbl))
@@ -2572,28 +3686,42 @@ names no unique constraint is refused like SQLite."
           idxs))))
 
 (defun row-unique-index-conflict (tbl row others db params &optional tcols)
-  "First existing row of OTHERS colliding with ROW on a UNIQUE index of TBL
-(restricted to column index list TCOLS when TCOLS is a list), or NIL."
+  "First existing row of OTHERS colliding with ROW on a UNIQUE index of TBL.
+TCOLS may be :ANY / NIL (all unique indexes), an (:ARBITER :CONSTRAINTS ...
+:INDEXES ...) spec returned by RESOLVE-UPSERT-TARGET (checks only those exact
+inferred unique indexes), or a sorted column index list (checks matching plain
+non-partial unique indexes)."
   (when db
-    (let ((cnames (when (listp tcols) (table-col-names tbl))))
-      (dolist (ix (table-indexes db tbl) nil)
-        (when (and (asql-index-unique ix)
-                   (or (not (listp tcols))
-                       (and (null (asql-index-predicate ix))
-                            (null (asql-index-key-exprs ix))
-                            (let ((ixidxs (mapcar (lambda (cn)
-                                                    (position cn cnames :test #'string=))
-                                                  (asql-index-columns ix))))
-                              (and (every #'identity ixidxs)
-                                   (equal (sort (remove-duplicates ixidxs) #'<) tcols)))))
-                   (index-predicate-matches-p ix tbl row db params))
-          (let ((k (index-eval-key-tuple ix tbl row db params)))
-            (unless (eq k :null)
-              (dolist (r others)
-                (when (and (not (eq r row))
-                           (index-predicate-matches-p ix tbl r db params)
-                           (equal k (index-eval-key-tuple ix tbl r db params)))
-                  (return-from row-unique-index-conflict r))))))))))
+    (if (and (consp tcols) (eq (car tcols) :arbiter))
+        (dolist (ix (getf (cdr tcols) :indexes) nil)
+          (when (and (asql-index-unique ix)
+                     (index-predicate-matches-p ix tbl row db params))
+            (let ((k (index-eval-key-tuple ix tbl row db params)))
+              (unless (eq k :null)
+                (dolist (r others)
+                  (when (and (not (eq r row))
+                             (index-predicate-matches-p ix tbl r db params)
+                             (equal k (index-eval-key-tuple ix tbl r db params)))
+                    (return-from row-unique-index-conflict r)))))))
+        (let ((cnames (when (listp tcols) (table-col-names tbl))))
+          (dolist (ix (table-indexes db tbl) nil)
+            (when (and (asql-index-unique ix)
+                       (or (not (listp tcols))
+                           (and (null (asql-index-predicate ix))
+                                (null (asql-index-key-exprs ix))
+                                (let ((ixidxs (mapcar (lambda (cn)
+                                                        (position cn cnames :test #'string=))
+                                                      (asql-index-columns ix))))
+                                  (and (every #'identity ixidxs)
+                                       (equal (sort (remove-duplicates ixidxs) #'<) tcols)))))
+                       (index-predicate-matches-p ix tbl row db params))
+              (let ((k (index-eval-key-tuple ix tbl row db params)))
+                (unless (eq k :null)
+                  (dolist (r others)
+                    (when (and (not (eq r row))
+                               (index-predicate-matches-p ix tbl r db params)
+                               (equal k (index-eval-key-tuple ix tbl r db params)))
+                      (return-from row-unique-index-conflict r)))))))))))
 
 (defstruct ins-state
   db tbl name alias cnames params or-clause upsert-action target-cols sets uwhere
@@ -2684,6 +3812,28 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
     (signal-violation (row-unique-violation tbl row (ins-state-rows st) db params))
     (insert-install-row st row)))
 
+(defun %check-pg-excluded-ambiguity (alias sets where)
+  "In PostgreSQL dialect, reject referencing excluded.<col> in ON CONFLICT DO
+UPDATE SET/WHERE when the target table's base name/alias is \"excluded\"."
+  (when (postgres-dialect-p)
+    (let* ((dot (position #\. alias :from-end t))
+           (base (if dot (subseq alias (1+ dot)) alias)))
+      (when (string-equal base "excluded")
+        (flet ((expr-refs-excluded-p (expr)
+                 (when expr
+                   (walk-expr (lambda (e)
+                                (when (and (col-expr-p e)
+                                           (col-expr-table e)
+                                           (string-equal (col-expr-table e) "excluded"))
+                                  (error 'sql-runtime-error :code "42P09"
+                                         :message "table reference \"excluded\" is ambiguous")))
+                              expr))))
+          (expr-refs-excluded-p where)
+          (dolist (s sets)
+            (let ((e (%assignment-entry-expr s)))
+              (when e
+                (expr-refs-excluded-p e)))))))))
+
 (defun upsert-do-update (st cand existing &optional (sets nil sets-p) (uwhere nil uwhere-p))
   "ON CONFLICT DO UPDATE: rewrite the conflicting row EXISTING from CAND."
   (let* ((tbl (ins-state-tbl st))
@@ -2713,12 +3863,8 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
         (let* ((nr (vec-copy existing))
                (others (remove existing rows :test #'eq))
                (tkey (asql-table-name tbl))
-               (setcols (set-column-names tbl eff-sets)))
-          (dolist (s eff-sets)
-            (setf (aref nr (car s))
-                  (if (eq (cdr s) :default)
-                      (%eval-col-default tbl (car s) db params)
-                      (eval-expr (cdr s) ec))))
+               (setcols (%resolved-set-column-names tbl eff-sets)))
+          (%apply-update-assignments tbl nr eff-sets ec db params)
           (compute-generated-columns tbl nr db params)
           (signal-violation (row-violation tbl nr others db params))
           (unless (eq (fire-trigger-phase db tkey :before :update setcols params
@@ -2742,13 +3888,20 @@ UNIQUE constraint, then insert the replacement (SQLite REPLACE semantics)."
 
 (defun %find-upsert-conflict (tbl cand rows db params tcols)
   "First existing row of ROWS colliding with CAND on conflict target TCOLS."
-  (if (eq tcols :any)
-      (or (dolist (cs (unique-constraint-columns tbl) nil)
-            (let ((r (row-conflict-on-cols tbl cand rows cs)))
-              (when r (return r))))
-          (row-unique-index-conflict tbl cand rows db params :any))
-      (or (row-conflict-on-cols tbl cand rows tcols)
-          (row-unique-index-conflict tbl cand rows db params tcols))))
+  (cond
+    ((eq tcols :any)
+     (or (dolist (cs (unique-constraint-columns tbl) nil)
+           (let ((r (row-conflict-on-cols tbl cand rows cs)))
+             (when r (return r))))
+         (row-unique-index-conflict tbl cand rows db params :any)))
+    ((and (consp tcols) (eq (car tcols) :arbiter))
+     (or (dolist (cs (getf (cdr tcols) :constraints) nil)
+           (let ((r (row-conflict-on-cols tbl cand rows cs)))
+             (when r (return r))))
+         (row-unique-index-conflict tbl cand rows db params tcols)))
+    (t
+     (or (row-conflict-on-cols tbl cand rows tcols)
+         (row-unique-index-conflict tbl cand rows db params tcols)))))
 
 (defun insert-upsert-row (st cand)
   "One row of an INSERT ... ON CONFLICT statement (single or chained clauses).
@@ -2805,6 +3958,7 @@ matching clause (including when DO UPDATE's WHERE evaluates false or DO NOTHING)
 changes the row set the next row sees.  The statement is atomic: an error
 restores the pre-statement rows."
   (let* ((tkey (asql-table-name tbl))
+         (alias (or (asql.sql::stmt-insert-alias stmt) name))
          (cnames (table-col-name-vec tbl))
          (or-clause (stmt-insert-or-clause stmt))
          (action (stmt-insert-upsert-action stmt))
@@ -2819,12 +3973,16 @@ restores the pre-statement rows."
          (resolved-clauses nil)
          (update-setcols-list nil))
     (dolist (cl raw-clauses)
-      (let* ((c-target (resolve-upsert-target tbl (first cl) db))
+      (let* ((c-target (resolve-upsert-target tbl (first cl) db (second cl) alias))
              (c-action (second cl))
              (c-sets (resolve-assignment-columns tbl (third cl)))
              (c-where (fourth cl)))
         (when (eq c-action :update)
-          (push (set-column-names tbl c-sets) update-setcols-list))
+          (%check-pg-excluded-ambiguity alias c-sets c-where)
+          (when (some #'%multi-col-set-p c-sets)
+            (%validate-multi-col-subqueries c-sets alias cnames db
+                                            (list (cons "excluded" cnames))))
+          (push (%resolved-set-column-names tbl c-sets) update-setcols-list))
         (push (list c-target c-action c-sets c-where) resolved-clauses)))
     (setq resolved-clauses (nreverse resolved-clauses)
           update-setcols-list (nreverse update-setcols-list))
@@ -2836,7 +3994,7 @@ restores the pre-statement rows."
                    (snapshot-trigger-state db)))
            (orig (asql-table-rows tbl))
            (rows (copy-list orig))
-           (st (make-ins-state :db db :tbl tbl :name name :alias name :cnames cnames
+           (st (make-ins-state :db db :tbl tbl :name name :alias alias :cnames cnames
                                :params params
                                :or-clause or-clause
                                :upsert-action action
@@ -2849,7 +4007,7 @@ restores the pre-statement rows."
                                                                resolved-clauses))
                                                 (make-hash-table :test 'eq))
                                :ret-plan (when returning
-                                           (returning-plan returning name cnames))
+                                           (returning-plan returning alias cnames))
                                :rows rows
                                :tail (last rows)
                                :tally 0)))
@@ -2909,20 +4067,14 @@ Signals 42P01 when neither exists."
 
 (defun %resolve-assignment-columns-by-names (cnames sets)
   "Resolve assignment list SETS against column name sequence CNAMES (no generated check)."
-  (mapcar (lambda (s)
-            (let* ((cn (car s))
-                   (pos (position cn cnames :test #'string=)))
-              (unless pos
-                (error 'sql-runtime-error :code "42703"
-                       :message (format nil "no such column: ~A" cn)))
-              (cons pos (cdr s))))
-          sets))
+  (%resolve-assignment-entries cnames nil sets))
 
 (defun exec-insert-view-instead-of (db stmt params view)
   "Handle INSERT into VIEW via INSTEAD OF INSERT triggers.
 Callable from EXEC-INSERT when target is a view."
-  (let ((vname (asql-view-name view))
-        (tname (stmt-insert-table stmt)))
+  (let* ((vname (asql-view-name view))
+         (tname (stmt-insert-table stmt))
+         (alias (or (asql.sql::stmt-insert-alias stmt) tname)))
     (unless (%instead-of-triggers-ready-p db vname :insert)
       (error 'sql-runtime-error :code "42809"
              :message (format nil "cannot modify view ~A" tname)))
@@ -2932,7 +4084,7 @@ Callable from EXEC-INSERT when target is a view."
            (probe (make-asql-table :name vname :columns colinfos :rows nil))
            (idxs (resolve-insert-columns probe (stmt-insert-columns stmt)))
            (returning (stmt-insert-returning stmt))
-           (rplan (when returning (returning-plan returning tname cnamev)))
+           (rplan (when returning (returning-plan returning alias cnamev)))
            (ret-rows nil))
       (validate-insert-values-arity stmt (length idxs))
       (let ((cands (insert-candidate-rows db stmt probe idxs params))
@@ -2941,7 +4093,7 @@ Callable from EXEC-INSERT when target is a view."
             (dolist (r cands)
               (when (funcall 'exec-instead-of-triggers db vname :insert params nil r nil)
                 (when rplan
-                  (push (returning-eval rplan tname cnamev r db params) ret-rows))))
+                  (push (returning-eval rplan alias cnamev r db params) ret-rows))))
           (error (e)
             (unless (restore-trigger-error db snap e)
               (restore-trigger-state snap))
@@ -2965,7 +4117,7 @@ Callable from EXEC-INSERT when target is a view."
            (cnamev (cdr (first groups)))
            (vrows (rsource-rows src))
            (resolved (%resolve-assignment-columns-by-names cnamev (stmt-update-sets stmt)))
-           (setcols (mapcar (lambda (s) (aref cnamev (car s))) resolved))
+           (setcols (%resolved-set-column-names-by-vec cnamev resolved))
            (where (stmt-update-where stmt))
            (from (stmt-update-from stmt))
            (returning (stmt-update-returning stmt))
@@ -2976,6 +4128,8 @@ Callable from EXEC-INSERT when target is a view."
            (allgroups (when fsrc (append groups fgroups)))
            (ret-rows nil)
            (snap (snapshot-trigger-state db)))
+      (when (some #'%multi-col-set-p resolved)
+        (%validate-multi-col-subqueries resolved alias cnamev db fgroups))
       (when returning
         (validate-returning-subqueries returning alias cnamev db fgroups))
       (handler-case
@@ -2994,11 +4148,7 @@ Callable from EXEC-INSERT when target is a view."
                       (setq match ec))))
               (when match
                 (let ((nr (vec-copy r)))
-                  (dolist (s resolved)
-                    (setf (aref nr (car s))
-                          (if (eq (cdr s) :default)
-                              +sql-null+
-                              (eval-expr (cdr s) match))))
+                  (%apply-update-assignments nil nr resolved match db params)
                   (when (funcall 'exec-instead-of-triggers
                                  db vname :update params r nr setcols)
                     (when rplan
@@ -3351,7 +4501,8 @@ through to general EXEC-UPDATE with zero mutation."
         (ctes (stmt-update-ctes stmt))
         (where (stmt-update-where stmt))
         (sets (stmt-update-sets stmt)))
-    (when (or from returning ctes (null where) (null sets))
+    (when (or from returning ctes (null where) (null sets)
+              (some #'%multi-col-set-p sets))
       (return-from %exec-update-pk-fast nil)))
   (when (or (%sql-name-has-dot-p tname)
             (asql-db-foreign-keys db)
@@ -3560,6 +4711,7 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
         (where (stmt-update-where stmt))
         (sets (stmt-update-sets stmt)))
     (when (or from returning ctes (null where) (null sets)
+              (some #'%multi-col-set-p sets)
               (asql-table-without-rowid tbl)
               (not (asql.sql::in-expr-p where))
               (asql.sql::in-expr-not-p where)
@@ -3701,17 +4853,131 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
               (setq *exec-update-pk-fast-hit* t)
               (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count)))))))))
 
+(defun %exec-update-triggered-multi-col (db stmt params tbl alias cnamev groups resolved setcols)
+  "Triggered UPDATE path supporting S235 (:multi-col idxs subq) assignments.
+Evaluates every matching row's assignments against the pre-UPDATE snapshot
+before firing triggers so correlated self-subqueries observe statement snapshot
+visibility and 21000/42601 errors abort with zero trigger or row side effects.
+Any trigger or constraint error rolls back all tables via CALL-TRIGGERED-STATEMENT."
+  (call-triggered-statement
+   db
+   (lambda ()
+     (let* ((tname (stmt-update-table stmt))
+            (where (stmt-update-where stmt))
+            (from (stmt-update-from stmt))
+            (returning (stmt-update-returning stmt))
+            (tkey (asql-table-name tbl))
+            (orig (copy-list (asql-table-rows tbl)))
+            (src (when from (build-from from db params nil)))
+            (fgroups (when src (rsource-groups src)))
+            (frows (when src (rsource-rows src)))
+            (allgroups (when src (append groups fgroups)))
+            (pg-ret-from (and (postgres-dialect-p) returning from))
+            (rplan (when returning
+                     (if pg-ret-from
+                         (%returning-plan-groups returning allgroups)
+                         (returning-plan returning alias cnamev))))
+            (planned nil)
+            (count 0)
+            (changed nil)
+            (ret-rows nil))
+       (%validate-multi-col-subqueries resolved alias cnamev db fgroups)
+       (when (and pg-ret-from rplan)
+         (validate-returning-subqueries returning alias cnamev db fgroups))
+       (validate-active-triggers db tbl :update setcols)
+       ;; Phase 1: evaluate all matched rows against the pre-statement snapshot.
+       (dolist (r orig)
+         (if from
+             (let ((matched nil))
+               (dolist (fr frows)
+                 (unless matched
+                   (let ((ec (make-ectx :frame (row->frame allgroups (concat-rows r fr))
+                                        :outers nil :db db :params params)))
+                     (when (or (null where) (sql-truthy-p (eval-expr where ec)))
+                       (let ((nr (vec-copy r)))
+                         (%apply-update-assignments tbl nr resolved ec db params)
+                         (compute-generated-columns tbl nr db params)
+                         (push (list r nr fr) planned)
+                         (setq matched t)))))))
+             (let ((ec (make-ectx :frame (row->frame groups r)
+                                  :outers nil :db db :params params)))
+               (when (or (null where) (sql-truthy-p (eval-expr where ec)))
+                 (let ((nr (vec-copy r)))
+                   (%apply-update-assignments tbl nr resolved ec db params)
+                   (compute-generated-columns tbl nr db params)
+                   (push (list r nr nil) planned))))))
+       (setq planned (nreverse planned))
+       ;; Phase 2: fire BEFORE/AFTER triggers, install, validate, and collect RETURNING.
+       (let ((*validated-trigger-key* (list tkey :update (or setcols t)))
+             (before-trs (collect-triggers db tkey :update :before setcols))
+             (after-trs (collect-triggers db tkey :update :after setcols)))
+         (dolist (item planned)
+           (let ((r (first item))
+                 (newrow (second item))
+                 (match-fr (third item)))
+             (when (member r (asql-table-rows tbl) :test #'eq)
+               (when (fboundp 'fts5-reject-locale-blob)
+                 (funcall 'fts5-reject-locale-blob db tbl (list newrow)))
+               (unless (eq (%fire-trigger-list db before-trs tkey :update setcols params
+                                               r newrow)
+                           :ignore)
+                 (let ((rows (asql-table-rows tbl)))
+                   (when (member r rows :test #'eq)
+                     (setf (asql-table-rows tbl) (substitute newrow r rows :test #'eq))
+                     (clear-table-row-caches tbl)
+                     (validate-row-set tbl (asql-table-rows tbl) (list newrow) db params)
+                     (incf count)
+                     (push newrow changed)
+                     (when (and pg-ret-from rplan)
+                       (let ((ret-ec (make-ectx
+                                      :frame (row->frame allgroups (concat-rows newrow match-fr))
+                                      :outers nil :db db :params params)))
+                         (push (mapcar (lambda (p) (eval-expr (car p) ret-ec)) rplan)
+                               ret-rows)))
+                     (%fire-trigger-list db after-trs tkey :update setcols params
+                                         r newrow))))))))
+       (when (> count 0)
+         (fk-enforce-parent-change db tname orig (asql-table-rows tbl) params :update)
+         (when (fboundp 'sort-without-rowid-rows)
+           (funcall 'sort-without-rowid-rows tbl))
+         (db-mark-table-dirty db tname))
+       (let ((changed (nreverse changed))
+             (ret-rows (nreverse ret-rows)))
+         (if rplan
+             (make-exec-result :columns (mapcar #'cdr rplan)
+                               :rows (if pg-ret-from
+                                         ret-rows
+                                         (mapcar (lambda (r)
+                                                   (returning-eval rplan alias cnamev r
+                                                                   db params))
+                                                 changed))
+                               :command-p t :tag (format nil "UPDATE ~D" count))
+             (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count))))))))
+
 (defun exec-update (db stmt params)
+  (when (and (not (postgres-dialect-p))
+             (some #'%multi-col-set-p (stmt-update-sets stmt)))
+    (error 'sql-unsupported-error
+           :message "multi-column SET from subquery is not supported in SQLite mode"))
   (when (stmt-update-where stmt)
     (window-check-misuse (stmt-update-where stmt) "WHERE"))
   (dolist (s (stmt-update-sets stmt))
-    (unless (eq (cdr s) :default)
-      (window-check-misuse (cdr s) "UPDATE")))
+    (let ((e (%assignment-entry-expr s)))
+      (when e
+        (window-check-misuse e "UPDATE"))))
   (when (stmt-update-returning stmt)
     (dolist (it (stmt-update-returning stmt))
       (window-check-misuse (select-item-expr it) "RETURNING")))
   (let ((tname (stmt-update-table stmt)))
     (multiple-value-bind (kind target) (%lookup-dml-target db tname)
+      (%check-delete-hidden-table-ref
+       tname (stmt-update-alias stmt)
+       (stmt-update-where stmt)
+       (stmt-update-returning stmt)
+       (stmt-update-from stmt)
+       (loop for s in (stmt-update-sets stmt)
+             for e = (%assignment-entry-expr s)
+             when e collect e))
       (when (eq kind :view)
         (return-from exec-update (exec-update-view-instead-of db stmt params target)))
       (let* ((tbl target)
@@ -3725,8 +4991,8 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                       (and (stmt-update-from stmt)
                            (%from-touches-temp-p db (stmt-update-from stmt) cte-names))
                       (some (lambda (pair)
-                              (and (not (eq (cdr pair) :default))
-                                   (%expr-touches-temp-p db (cdr pair) cte-names)))
+                              (let ((e (%assignment-entry-expr pair)))
+                                (and e (%expr-touches-temp-p db e cte-names))))
                             (stmt-update-sets stmt))
                       (and (stmt-update-where stmt)
                            (%expr-touches-temp-p db (stmt-update-where stmt) cte-names)))
@@ -3742,69 +5008,85 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
         (let* ((cnamev (table-col-name-vec tbl))
                (groups (list (cons alias cnamev)))
                (resolved (resolve-assignment-columns tbl (stmt-update-sets stmt)))
+               (has-multi (some #'%multi-col-set-p resolved))
+               (setcols (%resolved-set-column-names tbl resolved))
                (where (stmt-update-where stmt))
                (from (stmt-update-from stmt))
                (returning (stmt-update-returning stmt))
-               (rplan (when returning (returning-plan returning alias cnamev)))
+               (rplan nil)
+               (from-allgroups nil)
+               (ret-rows nil)
+               (ret-pairs nil)
                (new-rows nil)
                (changed nil)
                (count 0))
           (when (and returning (null from))
+            (setq rplan (returning-plan returning alias cnamev))
             (validate-returning-subqueries returning alias cnamev db))
-          (when (trigger-fire-enabled-p db (asql-table-name tbl) :update
-                                        (set-column-names tbl resolved))
-            (when (and (postgres-dialect-p) returning from)
+          (when (and returning from (not (postgres-dialect-p)))
+            (setq rplan (returning-plan returning alias cnamev)))
+          (when (trigger-fire-enabled-p db (asql-table-name tbl) :update setcols)
+            (when (and (not has-multi) (postgres-dialect-p) returning from)
               (let ((src (build-from from db params nil)))
                 (validate-returning-subqueries returning alias cnamev db (rsource-groups src))))
             (return-from exec-update
               (progn
                 (db-mark-dirty-structural db t)
-                (exec-update-triggered db stmt params))))
-        (if from
-            ;; UPDATE ... FROM: nested loop of every target row against the FROM
-            ;; sources; the first matching source row updates the target row (SQLite
-            ;; leaves the choice unspecified, this picks a deterministic first match)
-            (let* ((src (build-from from db params nil))
-                   (fgroups (rsource-groups src))
-                   (frows (rsource-rows src))
-                   (allgroups (append groups fgroups)))
-              (when returning
-                (validate-returning-subqueries returning alias cnamev db fgroups))
-              (dolist (r (asql-table-rows tbl))
-                (let ((match nil))
-                  (dolist (fr frows)
-                    (unless match
-                      (let ((ec (make-ectx :frame (row->frame allgroups (concat-rows r fr))
-                                           :outers nil :db db :params params)))
-                        (when (or (null where) (sql-truthy-p (eval-expr where ec)))
-                          (setq match ec)))))
-                  (if match
-                      (let ((nr (vec-copy r)))
-                        (dolist (s resolved)
-                          (setf (aref nr (car s))
-                                (if (eq (cdr s) :default)
-                                    (%eval-col-default tbl (car s) db params)
-                                    (eval-expr (cdr s) match))))
-                        (compute-generated-columns tbl nr db params)
-                        (incf count)
-                        (push nr changed)
-                        (push nr new-rows))
-                      (push r new-rows)))))
-            (dolist (r (asql-table-rows tbl))
-              (let* ((frame (row->frame groups r))
-                     (ec (make-ectx :frame frame :outers nil :db db :params params)))
-                (if (or (null where) (sql-truthy-p (eval-expr where ec)))
-                    (let ((nr (vec-copy r)))
-                      (dolist (s resolved)
-                        (setf (aref nr (car s))
-                              (if (eq (cdr s) :default)
-                                  (%eval-col-default tbl (car s) db params)
-                                  (eval-expr (cdr s) ec))))
-                      (compute-generated-columns tbl nr db params)
-                      (incf count)
-                      (push nr changed)
-                      (push nr new-rows))
-                    (push r new-rows)))))
+                (if has-multi
+                    (%exec-update-triggered-multi-col db stmt params tbl alias cnamev
+                                                      groups resolved setcols)
+                    (exec-update-triggered db stmt params)))))
+          (if from
+              ;; UPDATE ... FROM: nested loop of every target row against the FROM
+              ;; sources; the first matching source row updates the target row (SQLite
+              ;; leaves the choice unspecified, this picks a deterministic first match)
+              (let* ((src (build-from from db params nil))
+                     (fgroups (rsource-groups src))
+                     (frows (rsource-rows src))
+                     (allgroups (append groups fgroups)))
+                (setq from-allgroups allgroups)
+                (when has-multi
+                  (%validate-multi-col-subqueries resolved alias cnamev db fgroups))
+                (when returning
+                  (validate-returning-subqueries returning alias cnamev db fgroups)
+                  (when (postgres-dialect-p)
+                    (setq rplan (%returning-plan-groups returning allgroups))))
+                (dolist (r (asql-table-rows tbl))
+                  (let ((match nil)
+                        (match-fr nil))
+                    (dolist (fr frows)
+                      (unless match
+                        (let ((ec (make-ectx :frame (row->frame allgroups (concat-rows r fr))
+                                             :outers nil :db db :params params)))
+                          (when (or (null where) (sql-truthy-p (eval-expr where ec)))
+                            (setq match ec
+                                  match-fr fr)))))
+                    (if match
+                        (let ((nr (vec-copy r)))
+                          (%apply-update-assignments tbl nr resolved match db params)
+                          (compute-generated-columns tbl nr db params)
+                          (incf count)
+                          (push nr changed)
+                          (push nr new-rows)
+                          (when (and (postgres-dialect-p) rplan)
+                            (push (cons nr match-fr) ret-pairs)))
+                        (push r new-rows))))
+                (when (and (postgres-dialect-p) rplan)
+                  (setq ret-pairs (nreverse ret-pairs))))
+              (progn
+                (when has-multi
+                  (%validate-multi-col-subqueries resolved alias cnamev db))
+                (dolist (r (asql-table-rows tbl))
+                  (let* ((frame (row->frame groups r))
+                         (ec (make-ectx :frame frame :outers nil :db db :params params)))
+                    (if (or (null where) (sql-truthy-p (eval-expr where ec)))
+                        (let ((nr (vec-copy r)))
+                          (%apply-update-assignments tbl nr resolved ec db params)
+                          (compute-generated-columns tbl nr db params)
+                          (incf count)
+                          (push nr changed)
+                          (push nr new-rows))
+                        (push r new-rows))))))
         (setq new-rows (nreverse new-rows)
               changed (nreverse changed))
         (when (> count 0)
@@ -3814,15 +5096,14 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
           ;; rewrote; skip full-table uniqueness, snapshot-all-table-rows, and
           ;; fk-enforce-parent-change when no updated column affects them.
           (let* ((cols (asql-table-columns tbl))
+                 (tidxs (%resolved-target-indices resolved))
+                 (tnames setcols)
                  (has-gen (dotimes (i (length cols) nil)
                             (when (colinfo-generated-expr (aref cols i))
                               (return t))))
                  (touches-unique
                    (or has-gen
-                       (let ((tidxs (mapcar #'car resolved))
-                             (tnames (mapcar (lambda (s) (colinfo-name (aref cols (car s))))
-                                             resolved))
-                             (ih (asql-db-indexes db))
+                       (let ((ih (asql-db-indexes db))
                              (tbl-name (asql-table-name tbl)))
                          (or (some (lambda (ucs)
                                      (some (lambda (ci) (member ci tidxs :test #'=)) ucs))
@@ -3847,25 +5128,20 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                         (or has-gen
                             (let ((specs (fk-child-specs-referencing db tname tbl)))
                               (when specs
-                                (let ((tnames (mapcar (lambda (s) (colinfo-name (aref cols (car s))))
-                                                      resolved)))
-                                  (some (lambda (sp)
-                                          (let ((pcols (third (third sp))))
-                                            (or (null pcols)
-                                                (some (lambda (pc) (member pc tnames :test #'string=))
-                                                      pcols))))
-                                        specs)))))))
+                                (some (lambda (sp)
+                                        (let ((pcols (third (third sp))))
+                                          (or (null pcols)
+                                              (some (lambda (pc) (member pc tnames :test #'string=))
+                                                    pcols))))
+                                      specs))))))
                  (touches-child-fk
                    (and (asql-db-foreign-keys db)
                         (or has-gen
-                            (let ((tidxs (mapcar #'car resolved))
-                                  (tnames (mapcar (lambda (s) (colinfo-name (aref cols (car s))))
-                                                  resolved)))
-                              (or (some (lambda (ci) (colinfo-fks (aref cols ci))) tidxs)
-                                  (some (lambda (tfk)
-                                          (some (lambda (cn) (member cn tnames :test #'string=))
-                                                (first tfk)))
-                                        (asql-table-foreign-keys tbl)))))))
+                            (or (some (lambda (ci) (colinfo-fks (aref cols ci))) tidxs)
+                                (some (lambda (tfk)
+                                        (some (lambda (cn) (member cn tnames :test #'string=))
+                                              (first tfk)))
+                                      (asql-table-foreign-keys tbl))))))
                  (self-fk-cascade-p
                    (and touches-parent-fk
                         (some (lambda (spec)
@@ -3904,6 +5180,14 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
                     (validate-checks tbl changed db params))
                   (when touches-child-fk
                     (validate-foreign-keys tbl changed db nil :replace new-rows self-fk-cascade-p))))
+            (when (and from (postgres-dialect-p) rplan)
+              (setq ret-rows
+                    (mapcar (lambda (pr)
+                              (let ((ret-ec (make-ectx
+                                             :frame (row->frame from-allgroups (concat-rows (car pr) (cdr pr)))
+                                             :outers nil :db db :params params)))
+                                (mapcar (lambda (p) (eval-expr (car p) ret-ec)) rplan)))
+                            ret-pairs)))
             (if touches-parent-fk
                 (let ((snap (snapshot-all-table-rows db))
                       (old (asql-table-rows tbl))
@@ -3927,10 +5211,12 @@ spine (HS-ROWS-HEAD, UNIQUE-CACHE, ROWS-TAIL) and SAVEPOINT snapshots stay intac
         (when (> count 0) (db-mark-table-dirty db tname))
         (if rplan
             (make-exec-result :columns (mapcar #'cdr rplan)
-                              :rows (mapcar (lambda (r)
-                                              (returning-eval rplan alias cnamev r
-                                                              db params))
-                                            changed)
+                              :rows (if (and from (postgres-dialect-p))
+                                        ret-rows
+                                        (mapcar (lambda (r)
+                                                  (returning-eval rplan alias cnamev r
+                                                                  db params))
+                                                changed))
                               :command-p t :tag (format nil "UPDATE ~D" count))
             (make-exec-result :command-p t :tag (format nil "UPDATE ~D" count))))))))
 
@@ -4172,11 +5458,12 @@ zero mutation."
             (%collect-from-clause-aliases (asql.sql::join-ref-right from))))
     (t nil)))
 
-(defun %check-delete-hidden-table-ref (tname raw-alias where returning &optional using)
-  "In PostgreSQL dialect, when DELETE declares an alias that hides the base
-table name, reject references to the hidden table name in WHERE or RETURNING
-(outside subqueries) with SQLSTATE 42P01, unless USING exposes that name.
-Uses case-sensitive STRING= so quoted aliases like AS \"T\" stay distinct from unquoted t."
+(defun %check-delete-hidden-table-ref (tname raw-alias where returning &optional using extra-exprs)
+  "In PostgreSQL dialect, when DELETE/UPDATE declares an alias that hides the base
+table name, reject references to the hidden table name in WHERE, RETURNING, or
+EXTRA-EXPRS (outside subqueries) with SQLSTATE 42P01, unless USING/FROM exposes
+that name.  Uses case-sensitive STRING= so quoted aliases like AS \"T\" stay
+distinct from unquoted t."
   (when (and (postgres-dialect-p) raw-alias)
     (multiple-value-bind (schema base) (db-schema-qualifier tname)
       (declare (ignore schema))
@@ -4201,6 +5488,8 @@ Uses case-sensitive STRING= so quoted aliases like AS \"T\" stay distinct from u
                                        (check-table-ref (star-expr-table e)))))
                                   expr))))
               (check-expr where)
+              (dolist (e extra-exprs)
+                (check-expr e))
               (dolist (it returning)
                 (check-expr (select-item-expr it))))))))))
 
@@ -4419,7 +5708,10 @@ and drained once by the outermost frame.")
 
 (defun fk-update-key-map (old-rows new-rows pidxs key-changes &optional colls)
   "Hash mapping OLD-KEY -> NEW-VALS-LIST for parent rows whose key columns
-changed value, or NIL when 1-to-1 pairing is unavailable."
+changed value, or NIL when 1-to-1 pairing is unavailable.  In PostgreSQL
+dialect mode, a non-NaN float sign-bit change (e.g. -0.0d0 -> +0.0d0, which
+share SQL-VALUE-KEY) is also recorded so ON UPDATE CASCADE propagates the new
+sign bit."
   (let ((pairs (cond
                  (key-changes key-changes)
                  ((= (length old-rows) (length new-rows))
@@ -4429,14 +5721,21 @@ changed value, or NIL when 1-to-1 pairing is unavailable."
                         ((null os) (nreverse acc))
                       (unless (eq (car os) (car ns))
                         (push (cons (car os) (car ns)) acc)))))
-                 (t :none))))
+                 (t :none)))
+        (pg-p (postgres-dialect-p)))
     (unless (eq pairs :none)
       (let ((ht (make-hash-table :test 'equal)))
         (dolist (p pairs ht)
-          (let ((ok (%fk-tuple-key (car p) pidxs colls))
-                (nk (%fk-tuple-key (cdr p) pidxs colls)))
-            (when (and ok (not (equal ok nk)))
-              (setf (gethash ok ht) (%fk-tuple-vals (cdr p) pidxs)))))))))
+          (let* ((orow (car p))
+                 (nrow (cdr p))
+                 (ok (%fk-tuple-key orow pidxs colls))
+                 (nk (%fk-tuple-key nrow pidxs colls)))
+            (when (and ok
+                       (or (not (equal ok nk))
+                           (and nk pg-p
+                                (fboundp '%fk-float-sign-changed-p)
+                                (%fk-float-sign-changed-p orow nrow pidxs))))
+              (setf (gethash ok ht) (%fk-tuple-vals nrow pidxs)))))))))
 
 (defun %fk-child-default-vals (ctbl cidxs db params)
   "Evaluate the DEFAULT expression (or +SQL-NULL+) for each column in CIDXS."
@@ -5036,7 +6335,9 @@ the last remaining column is refused loudly rather than left dangling."
            (setf (gethash tn reads) t))
          (%ssi-collect-from-reads (asql.sql::stmt-update-from stmt) reads inner-ctes)
          (dolist (pair (stmt-update-sets stmt))
-           (%ssi-collect-expr-reads (cdr pair) reads inner-ctes))
+           (let ((e (%assignment-entry-expr pair)))
+             (when e
+               (%ssi-collect-expr-reads e reads inner-ctes))))
          (%ssi-collect-expr-reads (stmt-update-where stmt) reads inner-ctes)))
       ((stmt-delete-p stmt)
        (let ((tn (string-downcase (stmt-delete-table stmt)))
@@ -5182,7 +6483,7 @@ refused COMMIT publishes nothing at all."
                 (unless (stmt-declares-temp-p stmt)
                   (unless (stmt-read-only-p stmt)
                     (%ensure-stmt-tables-owned shared stmt))
-                  (exec-statement-1 shared stmt params))))
+                  (%exec-stmt-1-checked shared stmt params))))
           (error (e)
             (ignore-errors (restore-snapshot-in-place shared snap))
             (error e))))))
@@ -5341,7 +6642,9 @@ refused COMMIT publishes nothing at all."
       (stmt-values-p stmt) (stmt-pragma-p stmt)
       (asql.sql::stmt-explain-p stmt)
       (asql.sql::stmt-set-p stmt) (asql.sql::stmt-show-p stmt)
-      (asql.sql::stmt-reset-p stmt)))
+      (asql.sql::stmt-reset-p stmt)
+      (and (fboundp 'asql.sql::stmt-set-constraints-p)
+           (funcall 'asql.sql::stmt-set-constraints-p stmt))))
 
 (defun pragma-base-name (stmt)
   "Lower-cased base name of a possibly schema-qualified PRAGMA statement."
@@ -5952,6 +7255,15 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                   (when (floatp v)
                     (setf (aref r i) (pg-maybe-int v))))))))
         (cond
+          ((= ncols 0)
+           (dolist (r rows)
+             (declare (ignore r))
+             (incf nrows)
+             (push nil rlist))
+           (make-exec-result :columns nil
+                             :rows rlist
+                             :command-p nil
+                             :tag (%select-tag-fast nrows)))
           ((= ncols 2)
            (dolist (r rows)
              (incf nrows)
@@ -5984,6 +7296,392 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                              :rows (nreverse rlist)
                              :command-p nil
                              :tag (%select-tag-fast nrows))))))))
+
+(defun %pg-partition-catalog-ready-p ()
+  "True when declarative partition catalog symbols from ddl.lisp are loaded."
+  (and (boundp '*db-partitions*)
+       (boundp '*db-temp-partitions*)
+       (fboundp 'find-partition-def)
+       (fboundp 'find-partition-for-row)))
+
+(defun %pg-partition-insert-p (db stmt)
+  "Cheap O(1) guard: true only in PostgreSQL dialect when STMT is an INSERT
+targeting a table registered in DB's declarative partition catalog.
+Non-partitioned tables and SQLite dialect return NIL immediately."
+  (and (postgres-dialect-p)
+       (stmt-insert-p stmt)
+       (%pg-partition-catalog-ready-p)
+       (let ((mht (gethash db (symbol-value '*db-partitions*)))
+             (tht (gethash db (symbol-value '*db-temp-partitions*))))
+         (and (or (and mht (> (hash-table-count mht) 0))
+                  (and tht (> (hash-table-count tht) 0)))
+              (not (null (funcall 'find-partition-def db (stmt-insert-table stmt))))))))
+
+(defun %pg-resolve-leaf-partition (db parent parent-tbl row)
+  "Route ROW from partitioned table PARENT (layout PARENT-TBL) down through any
+sub-partition levels to the matching leaf partition, remapping ROW to each
+intermediate child table's column layout before routing the next level.
+Returns (VALUES leaf-name leaf-tbl leaf-row). Signals 23514 if any level has
+no matching partition, 42P01 if a child relation is missing, or 42P17 on a cycle."
+  (let ((cur parent)
+        (cur-tbl parent-tbl)
+        (cur-row row)
+        (seen nil))
+    (loop
+      (let ((pdef (funcall 'find-partition-def db cur)))
+        (unless pdef
+          (return (values cur cur-tbl cur-row)))
+        (let* ((local-lc (asql-partition-def-parent pdef))
+               (tht (gethash db (symbol-value '*db-temp-partitions*)))
+               (temp-p (and tht (eq pdef (gethash local-lc tht))))
+               (canon (if temp-p
+                          (concatenate 'string "pg_temp." local-lc)
+                          (concatenate 'string "public." local-lc))))
+          (when (member canon seen :test #'string=)
+            (error 'sql-runtime-error :code "42P17"
+                   :message (format nil "circular partition inheritance involving \"~A\"" canon)))
+          (push canon seen)
+          (let* ((child (funcall 'find-partition-for-row db canon cur-row))
+                 (qualified-child (if temp-p
+                                      (concatenate 'string "pg_temp." child)
+                                      (concatenate 'string "public." child)))
+                 (child-tbl (or (find-table-for-query db qualified-child)
+                                (find-table db qualified-child))))
+            (unless child-tbl
+              (error 'sql-runtime-error :code "42P01"
+                     :message (format nil "relation \"~A\" does not exist" qualified-child)))
+            (%pg-reject-partition-triggers db child-tbl)
+            (let ((child-row (%pg-remap-row-for-partition cur-tbl child-tbl cur-row)))
+              (if (funcall 'find-partition-def db qualified-child)
+                  (setq cur qualified-child
+                        cur-tbl child-tbl
+                        cur-row child-row)
+                  (return (values qualified-child child-tbl child-row))))))))))
+
+(defun %pg-remap-row-for-partition (parent-tbl leaf-tbl row)
+  "Map ROW from PARENT-TBL's column layout to LEAF-TBL's column layout.
+Returns ROW directly when column names match positionally."
+  (let* ((pcols (asql-table-columns parent-tbl))
+         (lcols (asql-table-columns leaf-tbl))
+         (pn (length pcols))
+         (ln (length lcols))
+         (same-order (and (= pn ln)
+                          (loop for i below pn
+                                always (string-equal (colinfo-name (aref pcols i))
+                                                     (colinfo-name (aref lcols i)))))))
+    (if same-order
+        row
+        (let ((out (make-array ln :initial-element +sql-null+)))
+          (dotimes (j ln out)
+            (let ((lname (colinfo-name (aref lcols j))))
+              (dotimes (i pn)
+                (when (string-equal (colinfo-name (aref pcols i)) lname)
+                  (setf (aref out j) (aref row i))
+                  (return)))))))))
+
+(defun %pg-reject-partition-triggers (db tbl)
+  "Refuse to silently bypass INSERT triggers on a partitioned parent or leaf."
+  (when (and (fboundp 'trigger-fire-enabled-p)
+             (funcall 'trigger-fire-enabled-p db (asql-table-name tbl) :insert))
+    (error 'sql-runtime-error :code "0A000"
+           :message (format nil "INSERT triggers on partitioned table \"~A\" are not supported"
+                            (asql-table-name tbl)))))
+
+(defun %pg-key-exact-equal-p (k1 k2 q1 q2)
+  "Strict bidirectional equality of two effective index key descriptors."
+  (let ((c1 (getf k1 :collation))
+        (c2 (getf k2 :collation))
+        (o1 (getf k1 :opclass))
+        (o2 (getf k2 :opclass)))
+    (and (%pg-arbiter-expr-equal-p (getf k1 :expr) (getf k2 :expr) q1 q2)
+         (or (and (null c1) (null c2))
+             (and (stringp c1) (stringp c2) (string= c1 c2)))
+         (or (and (null o1) (null o2))
+             (and (stringp o1) (stringp o2) (string= o1 o2))))))
+
+(defun %pg-keys-exact-match-p (keys1 keys2 q1 q2)
+  "Order-independent exact bidirectional match of two effective key lists."
+  (and keys1 keys2
+       (every (lambda (k1) (some (lambda (k2) (%pg-key-exact-equal-p k1 k2 q1 q2)) keys2)) keys1)
+       (every (lambda (k2) (some (lambda (k1) (%pg-key-exact-equal-p k1 k2 q1 q2)) keys1)) keys2)))
+
+(defun %pg-remap-parent-index-to-leaf (pix parent-tbl leaf-tbl db)
+  "Re-resolve parent unique index PIX onto LEAF-TBL's own unique indexes or
+constraints.  Never reuses the parent ASQL-INDEX object; signals 42P10 when no
+matching unique index or constraint exists on LEAF-TBL."
+  (let* ((parent-base (base-table-name (asql-table-name parent-tbl)))
+         (leaf-base (base-table-name (asql-table-name leaf-tbl)))
+         (pquals (when parent-base (list parent-base)))
+         (lquals (when leaf-base (list leaf-base)))
+         (pkeys (%pg-index-effective-keys pix parent-tbl))
+         (ppred (asql-index-predicate pix))
+         (matched-lix nil)
+         (matched-cs nil))
+    (unless (and db pkeys)
+      (error 'sql-runtime-error :code "42P10"
+             :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint on partition"))
+    (dolist (lix (table-indexes db leaf-tbl))
+      (when (and (asql-index-unique lix)
+                 (%pg-predicate-implies-p ppred (asql-index-predicate lix) pquals lquals))
+        (let ((lkeys (%pg-index-effective-keys lix leaf-tbl)))
+          (when (and lkeys (%pg-keys-exact-match-p pkeys lkeys pquals lquals))
+            (push lix matched-lix)))))
+    (unless matched-lix
+      (dolist (cs (unique-constraint-columns leaf-tbl))
+        (let ((ckeys (%pg-constraint-effective-keys leaf-tbl cs)))
+          (when (%pg-keys-exact-match-p pkeys ckeys pquals lquals)
+            (push (sort (copy-list cs) #'<) matched-cs)))))
+    (unless (or matched-lix matched-cs)
+      (error 'sql-runtime-error :code "42P10"
+             :message "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint on partition"))
+    (values (nreverse matched-cs) (nreverse matched-lix))))
+
+(defun %pg-remap-upsert-clauses (parent-tbl leaf-tbl clauses &optional db)
+  "Remap parent-table column indices and re-resolve parent unique indexes in
+resolved ON CONFLICT CLAUSES ((target-cols action sets where) ...) to LEAF-TBL.
+Never copies parent ASQL-INDEX objects onto LEAF-TBL."
+  (let* ((pcols (asql-table-columns parent-tbl))
+         (lcols (asql-table-columns leaf-tbl))
+         (pn (length pcols))
+         (ln (length lcols))
+         (same-order (and (= pn ln)
+                          (loop for i below pn
+                                always (string-equal (colinfo-name (aref pcols i))
+                                                     (colinfo-name (aref lcols i))))))
+         (has-parent-indexes
+           (some (lambda (cl)
+                   (let ((tcols (first cl)))
+                     (and (consp tcols)
+                          (eq (car tcols) :arbiter)
+                          (getf (cdr tcols) :indexes))))
+                 clauses)))
+    (if (and same-order (not has-parent-indexes))
+        clauses
+        (flet ((map-idx (pidx)
+                 (let ((pname (colinfo-name (aref pcols pidx))))
+                   (dotimes (j ln
+                             (error 'sql-runtime-error :code "42703"
+                                    :message (format nil "no such column: ~A" pname)))
+                     (when (string-equal (colinfo-name (aref lcols j)) pname)
+                       (return j))))))
+          (mapcar (lambda (cl)
+                    (let* ((tcols (first cl))
+                           (mapped-target
+                             (cond
+                               ((eq tcols :any) :any)
+                               ((and (consp tcols) (eq (car tcols) :arbiter))
+                                (let ((lcs (mapcar (lambda (cs)
+                                                     (sort (mapcar #'map-idx cs) #'<))
+                                                   (getf (cdr tcols) :constraints)))
+                                      (lix nil))
+                                  (dolist (pix (getf (cdr tcols) :indexes))
+                                    (multiple-value-bind (new-cs new-ix)
+                                        (%pg-remap-parent-index-to-leaf pix parent-tbl leaf-tbl db)
+                                      (dolist (cs new-cs)
+                                        (unless (member cs lcs :test #'equal)
+                                          (push cs lcs)))
+                                      (dolist (ix new-ix)
+                                        (unless (member ix lix :test #'eq)
+                                          (push ix lix)))))
+                                  (list :arbiter
+                                        :constraints lcs
+                                        :indexes (nreverse lix))))
+                               (t (sort (mapcar #'map-idx tcols) #'<))))
+                           (mapped-sets
+                             (if same-order
+                                 (third cl)
+                                 (mapcar (lambda (s)
+                                           (cons (map-idx (car s)) (cdr s)))
+                                         (third cl)))))
+                      (list mapped-target (second cl) mapped-sets (fourth cl))))
+                  clauses)))))
+
+(defun %pg-exec-partition-insert (db stmt params)
+  "Execute INSERT into a declaratively partitioned table in PostgreSQL dialect.
+Evaluates all candidate rows against the parent table definition, resolves every
+row to its matching leaf partition (remapping at each sub-partition level and
+raising 23514 if none matches), rejects INSERT triggers explicitly (0A000), and
+inserts + evaluates RETURNING atomically (rolling back independent row copies,
+caches, index flags, and dirty tracking on any error)."
+  (let* ((parent-name (stmt-insert-table stmt))
+         (alias (or (asql.sql::stmt-insert-alias stmt) parent-name))
+         (parent-tbl (or (find-table-for-query db parent-name)
+                         (find-table db parent-name)
+                         (require-table db parent-name)))
+         (idxs (resolve-insert-columns parent-tbl (stmt-insert-columns stmt)))
+         (nidxs (length idxs))
+         (returning (stmt-insert-returning stmt))
+         (upsert-action (stmt-insert-upsert-action stmt))
+         (resolved-clauses nil))
+    (%pg-reject-partition-triggers db parent-tbl)
+    (when upsert-action
+      (let ((raw-clauses (cons (list (stmt-insert-upsert-target stmt)
+                                     upsert-action
+                                     (stmt-insert-upsert-sets stmt)
+                                     (stmt-insert-upsert-where stmt))
+                               (stmt-insert-extra-conflicts stmt))))
+        (dolist (cl raw-clauses)
+          (let* ((c-target (resolve-upsert-target parent-tbl (first cl) db (second cl) alias))
+                 (c-action (second cl))
+                 (c-sets (resolve-assignment-columns parent-tbl (third cl)))
+                 (c-where (fourth cl)))
+            (when (eq c-action :update)
+              (%check-pg-excluded-ambiguity alias c-sets c-where)
+              (when (some #'%multi-col-set-p c-sets)
+                (let ((pcnames (table-col-name-vec parent-tbl)))
+                  (%validate-multi-col-subqueries c-sets alias pcnames db
+                                                  (list (cons "excluded" pcnames))))))
+            (push (list c-target c-action c-sets c-where) resolved-clauses)))
+        (setq resolved-clauses (nreverse resolved-clauses))))
+    (validate-insert-values-arity stmt nidxs)
+    (let* ((cand-rows (insert-candidate-rows db stmt parent-tbl idxs params))
+           (nrows (length cand-rows)))
+      (when (= nrows 0)
+        (setf (asql-db-last-changes db) 0)
+        (return-from %pg-exec-partition-insert
+          (if returning
+              (let* ((cnamev (table-col-name-vec parent-tbl))
+                     (plan (returning-plan returning alias cnamev)))
+                (make-exec-result :columns (mapcar #'cdr plan) :rows nil
+                                  :command-p t :tag "INSERT 0 0"))
+              (make-exec-result :command-p t :tag "INSERT 0 0"))))
+      ;; Resolve every candidate row to its leaf partition before mutating any table.
+      (let ((assignments nil)
+            (snaps nil)
+            (result nil))
+        (dolist (row cand-rows)
+          (multiple-value-bind (leaf-name leaf-tbl leaf-row)
+              (%pg-resolve-leaf-partition db parent-name parent-tbl row)
+            (%pg-reject-partition-triggers db leaf-tbl)
+            (push (list leaf-name leaf-tbl leaf-row) assignments)
+            (unless (assoc leaf-tbl snaps :test #'eq)
+              (push (list leaf-tbl
+                          (copy-list (asql-table-rows leaf-tbl))
+                          (asql-table-max-rowid leaf-tbl))
+                    snaps))))
+        (setq assignments (nreverse assignments))
+        ;; Atomically apply inserts AND evaluate RETURNING before committing counters.
+        (if upsert-action
+            (let* ((leaf-states nil)
+                   (shared-affected (when (some (lambda (cl) (eq (second cl) :update))
+                                                resolved-clauses)
+                                      (make-hash-table :test 'eq)))
+                   (parent-ret-plan (when returning
+                                      (returning-plan returning alias
+                                                      (table-col-name-vec parent-tbl))))
+                   (ret-cols (when parent-ret-plan
+                               (mapcar #'cdr parent-ret-plan)))
+                   (ret-rows nil)
+                   (total-tally 0))
+              (handler-case
+                  (progn
+                    (dolist (a assignments)
+                      (let* ((leaf-name (first a))
+                             (leaf-tbl (second a))
+                             (leaf-row (third a))
+                             (entry (assoc leaf-tbl leaf-states :test #'eq))
+                             (lst (if entry
+                                      (cdr entry)
+                                      (let* ((lclauses (%pg-remap-upsert-clauses
+                                                        parent-tbl leaf-tbl resolved-clauses db))
+                                             (first-cl (first lclauses))
+                                             (lcnames (table-col-name-vec leaf-tbl))
+                                             (lrows (copy-list (asql-table-rows leaf-tbl)))
+                                             (new-st (make-ins-state
+                                                      :db db :tbl leaf-tbl
+                                                      :name leaf-name :alias alias
+                                                      :cnames lcnames :params params
+                                                      :or-clause (stmt-insert-or-clause stmt)
+                                                      :upsert-action upsert-action
+                                                      :target-cols (first first-cl)
+                                                      :sets (third first-cl)
+                                                      :uwhere (fourth first-cl)
+                                                      :upsert-clauses lclauses
+                                                      :affected-rows shared-affected
+                                                      :ret-plan parent-ret-plan
+                                                      :rows lrows
+                                                      :tail (last lrows)
+                                                      :tally 0)))
+                                        (%ensure-table-rows-owned leaf-tbl db)
+                                        (push (cons leaf-tbl new-st) leaf-states)
+                                        new-st)))
+                             (prev-tally (ins-state-tally lst)))
+                        (insert-upsert-row lst leaf-row)
+                        (when (and returning (> (ins-state-tally lst) prev-tally))
+                          (push (first (ins-state-ret-rows lst)) ret-rows))))
+                    (dolist (entry leaf-states)
+                      (let ((ltbl (car entry))
+                            (lst (cdr entry)))
+                        (incf total-tally (ins-state-tally lst))
+                        (when (> (ins-state-tally lst) 0)
+                          (setf (asql-table-rows ltbl)
+                                (sort-without-rowid-row-list ltbl (ins-state-rows lst)))
+                          (clear-table-row-caches ltbl)
+                          (unless (table-temp-p db ltbl)
+                            (db-mark-table-dirty db (asql-table-name ltbl))))))
+                    (setq result
+                          (if returning
+                              (make-exec-result :columns ret-cols
+                                                :rows (nreverse ret-rows)
+                                                :command-p t
+                                                :tag (format nil "INSERT 0 ~D" total-tally))
+                              (if (= total-tally 1)
+                                  *insert-0-1-result*
+                                  (make-exec-result :command-p t
+                                                    :tag (format nil "INSERT 0 ~D" total-tally))))))
+                (error (e)
+                  (dolist (s snaps)
+                    (let ((ltbl (first s))
+                          (old-rows (second s))
+                          (old-max-rowid (third s)))
+                      (setf (asql-table-rows ltbl) old-rows
+                            (asql-table-max-rowid ltbl) old-max-rowid)
+                      (clear-table-row-caches ltbl)))
+                  (when (fboundp '%invalidate-index-flags-cache)
+                    (funcall '%invalidate-index-flags-cache))
+                  (db-invalidate-dirty-rows db)
+                  (error e)))
+              (setf (asql-db-last-changes db) total-tally
+                    (asql-db-total-changes db) (+ (or (asql-db-total-changes db) 0) total-tally))
+              result)
+            (progn
+              (handler-case
+                  (progn
+                    (dolist (a assignments)
+                      (let ((leaf-tbl (second a))
+                            (leaf-row (third a)))
+                        (%ensure-table-rows-owned leaf-tbl db)
+                        (insert-append-rows-fast leaf-tbl (list leaf-row) db params)))
+                    (setq result
+                          (if returning
+                              (let* ((cnamev (table-col-name-vec parent-tbl))
+                                     (plan (returning-plan returning alias cnamev)))
+                                (multiple-value-bind (rcnames rrows)
+                                    (returning-result plan alias cnamev cand-rows db params)
+                                  (make-exec-result :columns rcnames :rows rrows :command-p t
+                                                    :tag (%insert-tag nrows))))
+                              (if (= nrows 1)
+                                  *insert-0-1-result*
+                                  (make-exec-result :command-p t :tag (%insert-tag nrows)))))
+                    (dolist (s snaps)
+                      (let ((ltbl (first s)))
+                        (unless (table-temp-p db ltbl)
+                          (db-mark-table-dirty db (asql-table-name ltbl))))))
+                (error (e)
+                  (dolist (s snaps)
+                    (let ((ltbl (first s))
+                          (old-rows (second s))
+                          (old-max-rowid (third s)))
+                      (setf (asql-table-rows ltbl) old-rows
+                            (asql-table-max-rowid ltbl) old-max-rowid)
+                      (clear-table-row-caches ltbl)))
+                  (when (fboundp '%invalidate-index-flags-cache)
+                    (funcall '%invalidate-index-flags-cache))
+                  (db-invalidate-dirty-rows db)
+                  (error e)))
+              (setf (asql-db-last-changes db) nrows
+                    (asql-db-total-changes db) (+ (or (asql-db-total-changes db) 0) nrows))
+              result))))))
 
 (defun exec-statement (db stmt params)
   (let* ((file-backed (and (asql-db-pager db)
@@ -6106,7 +7804,9 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
           (let ((no-active-tx (or tx-active
                                   (let ((tm (asql-db-txm db)))
                                     (not (and tm (asql.wal::tx-manager-active tm)))))))
-            (when (and pure-mem no-active-tx)
+            (when (and pure-mem no-active-tx
+                       (not (%insert-stmt-has-subscript-p stmt))
+                       (not (%pg-partition-insert-p db stmt)))
               (let ((fast-res (%exec-mem-insert-fast db stmt params)))
                 (when fast-res
                   (return-from exec-statement fast-res))))
@@ -6117,9 +7817,11 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                            (null (asql-db-deferred-fk-pending db))))
               (let* ((*tx-serial-db* (when (db-isolated-p db) db))
                      (*tx-serial-allocs* (when *tx-serial-db* (cons :capture nil)))
-                     (res (progn
-                            (%ensure-stmt-tables-owned db stmt)
-                            (exec-statement-1 db stmt params))))
+                     (res (if (%pg-partition-insert-p db stmt)
+                              (%pg-exec-partition-insert db stmt params)
+                              (progn
+                                (%ensure-stmt-tables-owned db stmt)
+                                (%exec-stmt-1-checked db stmt params)))))
                 (when (asql-db-ssi-tx db)
                   (ssi-record-stmt db stmt))
                 (when (asql-db-shared db)
@@ -6159,7 +7861,7 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                         (%ensure-stmt-tables-owned db stmt)
                         (or (and (stmt-update-p stmt)
                                  (%try-exec-update-pk-fast-direct db stmt params))
-                            (exec-statement-1 db stmt params)))))
+                            (%exec-stmt-1-checked db stmt params)))))
             (unless *exec-update-pk-fast-hit*
               (if (or (stmt-insert-p stmt) (stmt-update-p stmt))
                   (db-invalidate-dirty-rows db)
@@ -6191,9 +7893,11 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                  (let* ((*exec-update-pk-fast-hit* nil)
                         (*tx-serial-db* (when (and (db-isolated-p db) (stmt-insert-p stmt)) db))
                         (*tx-serial-allocs* (when *tx-serial-db* (cons :capture nil)))
-                        (res (progn
-                               (%ensure-stmt-tables-owned db stmt)
-                               (exec-statement-1 db stmt params))))
+                        (res (if (%pg-partition-insert-p db stmt)
+                                 (%pg-exec-partition-insert db stmt params)
+                                 (progn
+                                   (%ensure-stmt-tables-owned db stmt)
+                                   (%exec-stmt-1-checked db stmt params)))))
                    (unless *exec-update-pk-fast-hit*
                      (if (or (stmt-insert-p stmt) (stmt-update-p stmt))
                          (db-invalidate-dirty-rows db)
@@ -6385,14 +8089,16 @@ Avoids EXEC-STATEMENT-1 re-dispatch, per-row VEC-TO-LIST loop overhead for
                                          (asql-db-tx-active db)
                                          (tx-replayable-p stmt)
                                          (stmt-touches-temp-p db stmt)))
-                          (res (progn
-                                 (when (and (not read-only) (not is-tx-ctrl))
-                                   (%ensure-stmt-tables-owned db stmt))
-                                 (or (and (stmt-update-p stmt)
-                                          (%try-exec-update-pk-fast-direct db stmt params))
-                                     (and (stmt-delete-p stmt)
-                                          (%try-exec-delete-pk-fast-direct db stmt params))
-                                     (exec-statement-1 db stmt params)))))
+                          (res (if (%pg-partition-insert-p db stmt)
+                                   (%pg-exec-partition-insert db stmt params)
+                                   (progn
+                                     (when (and (not read-only) (not is-tx-ctrl))
+                                       (%ensure-stmt-tables-owned db stmt))
+                                     (or (and (stmt-update-p stmt)
+                                              (%try-exec-update-pk-fast-direct db stmt params))
+                                         (and (stmt-delete-p stmt)
+                                              (%try-exec-delete-pk-fast-direct db stmt params))
+                                         (%exec-stmt-1-checked db stmt params))))))
                      (when (and (asql-db-ssi-tx db) (not is-tx-ctrl))
                        (ssi-record-stmt db stmt))
                      ;; Any non-fast-path mutating statement invalidates dirty-row tracking

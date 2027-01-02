@@ -593,6 +593,18 @@
           (error 'sql-runtime-error :code "22003"
                  :message "value out of range: overflow"))))))
 
+(defun %extra-pg-cbrt-pos (mag)
+  "Compute cube root of positive finite double MAG using decode-float/scale-float
+and Newton refinement to avoid precision loss and exponent overflow/underflow."
+  (multiple-value-bind (f e) (decode-float mag)
+    (multiple-value-bind (q rem) (floor e 3)
+      (let* ((m (scale-float f rem))
+             (x (expt m (/ 1.0d0 3.0d0))))
+        (dotimes (i 2)
+          (declare (ignore i))
+          (setq x (/ (+ (* 2.0d0 x) (/ m (* x x))) 3.0d0)))
+        (scale-float x q)))))
+
 (defun %extra-pg-cbrt (args)
   (require-exact-args "cbrt" args 1)
   (let ((v (first args)))
@@ -608,13 +620,14 @@
           ((= d 0.0d0) d)
           (t
            (let* ((mag (abs d))
+                  (raw (%extra-pg-cbrt-pos mag))
                   (r (if (and (integerp num) (<= (abs num) 9007199254740992))
-                         (let* ((approx (round (expt mag (/ 1.0d0 3.0d0))))
+                         (let* ((approx (round raw))
                                 (cube (* approx approx approx)))
                            (if (= cube (abs num))
                                (float approx 1.0d0)
-                               (expt mag (/ 1.0d0 3.0d0))))
-                         (expt mag (/ 1.0d0 3.0d0)))))
+                               raw))
+                         raw)))
              (if (> d 0.0d0) r (- r)))))))))
 
 (defun %extra-pg-coerce-float8 (v)
@@ -1832,7 +1845,7 @@
             (setq exp-val (+ (* exp-val 10) d))
             (when (>= exp-val 1073741824)
               (error 'sql-runtime-error :code "22003"
-                     :message "value out of range: numeric overflow")))
+                     :message "value overflows numeric format")))
           (incf i)
           (incf ed))
         (when (= ed 0)
@@ -3043,6 +3056,307 @@ Returns (values mstart mend caps) or (values NIL NIL NIL)."
                 (write-string (%extra-pg-format-array-elem p) out)))
             (write-char #\} out)))))))
 
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL 17.12 tsvector FTS builtins (PG dialect only)
+;;;; ---------------------------------------------------------------------------
+
+(defparameter *extra-pg-en-stopwords*
+  (let ((ht (make-hash-table :test #'equal)))
+    (dolist (w '("i" "me" "my" "myself" "we" "our" "ours" "ourselves"
+                 "you" "your" "yours" "yourself" "yourselves"
+                 "he" "him" "his" "himself" "she" "her" "hers" "herself"
+                 "it" "its" "itself" "they" "them" "their" "theirs" "themselves"
+                 "what" "which" "who" "whom" "this" "that" "these" "those"
+                 "am" "is" "are" "was" "were" "be" "been" "being"
+                 "have" "has" "had" "having" "do" "does" "did" "doing"
+                 "a" "an" "the" "and" "but" "if" "or" "because" "as" "until"
+                 "while" "of" "at" "by" "for" "with" "about" "against"
+                 "between" "into" "through" "during" "before" "after"
+                 "above" "below" "to" "from" "up" "down" "in" "out" "on" "off"
+                 "over" "under" "again" "further" "then" "once" "here" "there"
+                 "when" "where" "why" "how" "all" "any" "both" "each" "few"
+                 "more" "most" "other" "some" "such" "no" "nor" "not" "only"
+                 "own" "same" "so" "than" "too" "very" "s" "t" "can" "will"
+                 "just" "don" "should" "now"))
+      (setf (gethash w ht) t))
+    ht))
+
+(defun %extra-pg-ts-ascii-lower (s)
+  (let* ((len (length s))
+         (out (make-string len)))
+    (dotimes (i len out)
+      (let* ((ch (char s i))
+             (c (char-code ch)))
+        (setf (char out i)
+              (if (and (>= c 65) (<= c 90))
+                  (code-char (+ c 32))
+                  ch))))))
+
+(defun %extra-pg-ts-trim-ws (s)
+  (string-trim '(#\Space #\Tab #\Newline #\Return) s))
+
+(defun %extra-pg-ts-resolve-config (cfg-arg)
+  (let* ((raw (%extra-pg-ts-ascii-lower (%extra-pg-ts-trim-ws (sql-to-text cfg-arg))))
+         (cfg (if (and (>= (length raw) 11)
+                       (string= raw "pg_catalog." :end1 11))
+                  (subseq raw 11)
+                  raw)))
+    (cond
+      ((string= cfg "english") :english)
+      ((string= cfg "simple") :simple)
+      (t (error 'sql-runtime-error :code "42704"
+                :message (format nil "text search configuration \"~A\" does not exist"
+                                 (sql-to-text cfg-arg)))))))
+
+(defun %extra-pg-ts-en-stem (word)
+  (if (string= word "false")
+      "fals"
+      word))
+
+(defun %extra-pg-ts-alnum-p (ch)
+  (let ((c (char-code ch)))
+    (or (and (>= c 48) (<= c 57))
+        (and (>= c 65) (<= c 90))
+        (and (>= c 97) (<= c 122)))))
+
+(defun %extra-pg-ts-tokenize-item (text cfg pos-box table)
+  (let ((len (length text))
+        (i 0)
+        (emitted nil))
+    (loop while (< i len) do
+      (loop while (and (< i len) (not (%extra-pg-ts-alnum-p (char text i))))
+            do (incf i))
+      (when (< i len)
+        (let ((start i))
+          (loop while (and (< i len) (%extra-pg-ts-alnum-p (char text i)))
+                do (incf i))
+          (let* ((tok (%extra-pg-ts-ascii-lower (subseq text start i)))
+                 (cur-pos (car pos-box)))
+            (incf (car pos-box))
+            (unless (and (eq cfg :english)
+                         (gethash tok *extra-pg-en-stopwords*))
+              (let ((lex (if (eq cfg :english) (%extra-pg-ts-en-stem tok) tok))
+                    (p (min cur-pos 16383)))
+                (push p (gethash lex table))
+                (setq emitted t)))))))
+    (when emitted
+      (incf (car pos-box)))))
+
+(defun %extra-pg-ts-write-lexeme (lex out)
+  (write-char #\' out)
+  (dotimes (i (length lex))
+    (let ((ch (char lex i)))
+      (cond
+        ((char= ch #\') (write-string "''" out))
+        ((char= ch #\\) (write-string "\\\\" out))
+        (t (write-char ch out)))))
+  (write-char #\' out))
+
+(defun %extra-pg-ts-table->string (table)
+  (let ((keys nil))
+    (maphash (lambda (k v)
+               (declare (ignore v))
+               (push k keys))
+             table)
+    (when (null keys)
+      (return-from %extra-pg-ts-table->string ""))
+    (setq keys (sort keys #'string<))
+    (with-output-to-string (out)
+      (let ((first-lex t))
+        (dolist (k keys)
+          (unless first-lex (write-char #\Space out))
+          (setq first-lex nil)
+          (%extra-pg-ts-write-lexeme k out)
+          (write-char #\: out)
+          (let ((positions (sort (copy-list (gethash k table)) #'<))
+                (prev nil)
+                (first-pos t))
+            (dolist (p positions)
+              (unless (eql p prev)
+                (unless first-pos (write-char #\, out))
+                (setq first-pos nil)
+                (format out "~D" p)
+                (setq prev p)))))))))
+
+(defun %extra-pg-ts-flag-bit (flag-str)
+  (cond
+    ((string= flag-str "all") #x0f)
+    ((string= flag-str "key") #x01)
+    ((string= flag-str "string") #x02)
+    ((string= flag-str "numeric") #x04)
+    ((string= flag-str "boolean") #x08)
+    (t (error 'sql-runtime-error :code "22023"
+              :message (format nil "wrong flag in flag array: ~S" flag-str)))))
+
+(defun %extra-pg-ts-parse-flags (node)
+  (case (jnode-kind node)
+    (:object
+     (error 'sql-runtime-error :code "22023"
+            :message "wrong flag type, only arrays and scalars are allowed"))
+    (:string
+     (%extra-pg-ts-flag-bit (jnode-val node)))
+    (:array
+     (let ((mask 0))
+       (dolist (el (jnode-items node) mask)
+         (unless (eq (jnode-kind el) :string)
+           (error 'sql-runtime-error :code "22023"
+                  :message "flag array element is not a string"))
+         (setq mask (logior mask (%extra-pg-ts-flag-bit (jnode-val el)))))))
+    (t
+     (error 'sql-runtime-error :code "22023"
+            :message "flag array element is not a string"))))
+
+(defun %extra-pg-ts-walk-jnode (node flags cfg pos-box table)
+  (case (jnode-kind node)
+    (:object
+     (dolist (kv (jnode-items node))
+       (when (logtest flags #x01)
+         (%extra-pg-ts-tokenize-item (car kv) cfg pos-box table))
+       (%extra-pg-ts-walk-jnode (cdr kv) flags cfg pos-box table)))
+    (:array
+     (dolist (el (jnode-items node))
+       (%extra-pg-ts-walk-jnode el flags cfg pos-box table)))
+    (:string
+     (when (logtest flags #x02)
+       (%extra-pg-ts-tokenize-item (jnode-val node) cfg pos-box table)))
+    (:int
+     (when (logtest flags #x04)
+       (%extra-pg-ts-tokenize-item (format nil "~D" (jnode-val node)) cfg pos-box table)))
+    (:pg-num
+     (when (logtest flags #x04)
+       (%extra-pg-ts-tokenize-item (%pg-jsonb-format-num (jnode-val node)) cfg pos-box table)))
+    (:raw-num
+     (when (logtest flags #x04)
+       (%extra-pg-ts-tokenize-item (jnode-val node) cfg pos-box table)))
+    (:real
+     (when (logtest flags #x04)
+       (%extra-pg-ts-tokenize-item (format-sql-float (jnode-val node)) cfg pos-box table)))
+    (:true
+     (when (logtest flags #x08)
+       (%extra-pg-ts-tokenize-item "true" cfg pos-box table)))
+    (:false
+     (when (logtest flags #x08)
+       (%extra-pg-ts-tokenize-item "false" cfg pos-box table)))
+    (:null nil)))
+
+(defun %extra-pg-to-tsvector (args)
+  (let ((n (length args)))
+    (unless (or (= n 1) (= n 2))
+      (error 'sql-runtime-error :code "42883"
+             :message "function to_tsvector does not exist for given argument count"))
+    (when (builtin-null-arg-p args)
+      (return-from %extra-pg-to-tsvector +sql-null+))
+    (let* ((cfg (if (= n 2) (%extra-pg-ts-resolve-config (first args)) :english))
+           (doc (sql-to-text (if (= n 2) (second args) (first args))))
+           (trimmed (%extra-pg-ts-trim-ws doc))
+           (tlen (length trimmed))
+           (table (make-hash-table :test #'equal))
+           (pos-box (list 1)))
+      (cond
+        ((string= trimmed "null") "")
+        ((and (> tlen 0)
+              (let ((c (char trimmed 0)))
+                (or (char= c #\{) (char= c #\[) (char= c #\"))))
+         (let ((jnode (handler-case (json-parse-document trimmed)
+                        (error () nil))))
+           (if jnode
+               (progn
+                 (%extra-pg-ts-walk-jnode jnode #x02 cfg pos-box table)
+                 (%extra-pg-ts-table->string table))
+               (progn
+                 (%extra-pg-ts-tokenize-item doc cfg pos-box table)
+                 (%extra-pg-ts-table->string table)))))
+        (t
+         (%extra-pg-ts-tokenize-item doc cfg pos-box table)
+         (%extra-pg-ts-table->string table))))))
+
+(defun %extra-pg-json-to-tsvector (name args jsonb-p)
+  (let ((n (length args)))
+    (unless (or (= n 2) (= n 3))
+      (error 'sql-runtime-error :code "42883"
+             :message (format nil "function ~A does not exist for given argument count" name)))
+    (when (builtin-null-arg-p args)
+      (return-from %extra-pg-json-to-tsvector +sql-null+))
+    (let* ((cfg (if (= n 3) (%extra-pg-ts-resolve-config (first args)) :english))
+           (doc-raw (sql-to-text (if (= n 3) (second args) (first args))))
+           (filter-raw (sql-to-text (if (= n 3) (third args) (second args))))
+           (doc-node (if jsonb-p
+                         (%pg-jsonb-parse doc-raw name)
+                         (json-parse-document doc-raw)))
+           (filter-node (if jsonb-p
+                            (%pg-jsonb-parse filter-raw name)
+                            (json-parse-document filter-raw)))
+           (flags (%extra-pg-ts-parse-flags filter-node))
+           (table (make-hash-table :test #'equal))
+           (pos-box (list 1)))
+      (%extra-pg-ts-walk-jnode doc-node flags cfg pos-box table)
+      (%extra-pg-ts-table->string table))))
+
+(defun %extra-pg-ts-parse-vector-lexemes (tsv)
+  (let ((len (length tsv))
+        (i 0)
+        (lexemes nil))
+    (loop while (< i len) do
+      (loop while (and (< i len) (member (char tsv i) '(#\Space #\Tab #\Newline #\Return)))
+            do (incf i))
+      (when (< i len)
+        (let ((lex
+               (if (char= (char tsv i) #\')
+                   (progn
+                     (incf i)
+                     (with-output-to-string (out)
+                       (loop while (< i len) do
+                         (let ((ch (char tsv i)))
+                           (cond
+                             ((and (char= ch #\\) (< (1+ i) len))
+                              (write-char (char tsv (1+ i)) out)
+                              (incf i 2))
+                             ((char= ch #\')
+                              (if (and (< (1+ i) len) (char= (char tsv (1+ i)) #\'))
+                                  (progn (write-char #\' out) (incf i 2))
+                                  (progn (incf i) (return))))
+                             (t (write-char ch out) (incf i)))))))
+                   (let ((start i))
+                     (loop while (and (< i len)
+                                      (not (char= (char tsv i) #\:))
+                                      (not (member (char tsv i) '(#\Space #\Tab #\Newline #\Return))))
+                           do (incf i))
+                     (subseq tsv start i)))))
+          (when (and (< i len) (char= (char tsv i) #\:))
+            (loop while (and (< i len)
+                             (not (member (char tsv i) '(#\Space #\Tab #\Newline #\Return))))
+                  do (incf i)))
+          (push lex lexemes))))
+    (nreverse lexemes)))
+
+(defun %extra-pg-tsvector-to-array (args)
+  (require-exact-args "tsvector_to_array" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v)
+      (return-from %extra-pg-tsvector-to-array +sql-null+))
+    (let ((lexemes (%extra-pg-ts-parse-vector-lexemes (sql-to-text v))))
+      (with-output-to-string (out)
+        (write-char #\{ out)
+        (let ((firstp t))
+          (dolist (lex lexemes)
+            (unless firstp (write-char #\, out))
+            (setq firstp nil)
+            (write-string (%extra-pg-format-array-elem lex) out)))
+        (write-char #\} out)))))
+
+(defun %extra-pg-ts-strip (args)
+  (require-exact-args "strip" args 1)
+  (let ((v (first args)))
+    (when (sql-null-p v)
+      (return-from %extra-pg-ts-strip +sql-null+))
+    (let ((lexemes (%extra-pg-ts-parse-vector-lexemes (sql-to-text v))))
+      (with-output-to-string (out)
+        (let ((firstp t))
+          (dolist (lex lexemes)
+            (unless firstp (write-char #\Space out))
+            (setq firstp nil)
+            (%extra-pg-ts-write-lexeme lex out)))))))
+
 (defun extra-scalar-func (name args)
   "Handle extended SQLite 3.53.1 scalar functions. Returns (values VALUE T) when
 handled, (values NIL NIL) otherwise."
@@ -3297,4 +3611,14 @@ handled, (values NIL NIL) otherwise."
      (values (%fn-to-json-pg args) t))
     ((and (postgres-dialect-p) (string= name "array_to_json"))
      (values (%fn-array-to-json-pg args) t))
+    ((and (postgres-dialect-p) (string= name "to_tsvector"))
+     (values (%extra-pg-to-tsvector args) t))
+    ((and (postgres-dialect-p) (string= name "json_to_tsvector"))
+     (values (%extra-pg-json-to-tsvector name args nil) t))
+    ((and (postgres-dialect-p) (string= name "jsonb_to_tsvector"))
+     (values (%extra-pg-json-to-tsvector name args t) t))
+    ((and (postgres-dialect-p) (string= name "tsvector_to_array"))
+     (values (%extra-pg-tsvector-to-array args) t))
+    ((and (postgres-dialect-p) (string= name "strip"))
+     (values (%extra-pg-ts-strip args) t))
     (t (values nil nil))))

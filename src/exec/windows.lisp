@@ -457,13 +457,52 @@ BY's) window call nodes."
           (push (subseq s start i) out))))
     (nreverse out)))
 
+(defun %window-parse-interval-fallback (s)
+  "Fallback parser for PG interval strings with units %pg-parse-and-format-interval
+may reject (e.g. usec/usecs, msec/msecs, month/months).  Returns
+(:interval months days us) or NIL."
+  (let ((tokens (%window-split-spaces s))
+        (months 0)
+        (days 0)
+        (us 0)
+        (saw-any nil))
+    (loop while tokens do
+      (let* ((tok (pop tokens))
+             (val (handler-case (parse-integer tok) (error () nil)))
+             (unit (and tokens (string-downcase (pop tokens)))))
+        (unless (and val unit)
+          (return-from %window-parse-interval-fallback nil))
+        (setq saw-any t)
+        (cond
+          ((member unit '("year" "years" "yr" "yrs") :test #'string=)
+           (incf months (* val 12)))
+          ((member unit '("mon" "mons" "month" "months") :test #'string=)
+           (incf months val))
+          ((member unit '("day" "days") :test #'string=)
+           (incf days val))
+          ((member unit '("hour" "hours" "hr" "hrs") :test #'string=)
+           (incf us (* val 3600000000)))
+          ((member unit '("min" "mins" "minute" "minutes") :test #'string=)
+           (incf us (* val 60000000)))
+          ((member unit '("sec" "secs" "second" "seconds") :test #'string=)
+           (incf us (* val 1000000)))
+          ((member unit '("msec" "msecs" "millisecond" "milliseconds") :test #'string=)
+           (incf us (* val 1000)))
+          ((member unit '("usec" "usecs" "microsecond" "microseconds") :test #'string=)
+           (incf us val))
+          (t (return-from %window-parse-interval-fallback nil)))))
+    (when saw-any
+      (list :interval months days us))))
+
 (defun %window-parse-interval-parts (v)
   "Parse PostgreSQL interval value V into :pos-inf, :neg-inf,
 (:interval months days us), or NIL when invalid."
   (unless (stringp v) (return-from %window-parse-interval-parts nil))
   (let ((canon (handler-case (%pg-parse-and-format-interval v)
                  (error () nil))))
-    (unless canon (return-from %window-parse-interval-parts nil))
+    (unless canon
+      (return-from %window-parse-interval-parts
+        (%window-parse-interval-fallback v)))
     (cond
       ((string= canon "infinity") :pos-inf)
       ((string= canon "-infinity") :neg-inf)
@@ -685,6 +724,40 @@ interval OFF (:pos-inf or (:interval m d u)), matching PG 17.12 infinity rules."
       ((eq off :pos-inf)
        (if moving-up :pos-inf :neg-inf))
       (t (%window-temporal-add cur off (not moving-up) tkind)))))
+
+(defun %window-interval-unit-token-p (tok)
+  "True when TOK is an explicit PostgreSQL interval unit keyword."
+  (not (null (member (string-downcase tok)
+                     '("year" "years" "yr" "yrs"
+                       "mon" "mons" "month" "months"
+                       "day" "days"
+                       "hour" "hours" "hr" "hrs"
+                       "min" "mins" "minute" "minutes"
+                       "sec" "secs" "second" "seconds"
+                       "msec" "msecs" "millisecond" "milliseconds"
+                       "usec" "usecs" "microsecond" "microseconds")
+                     :test #'string=))))
+
+(defun %window-argvec-looks-like-interval-p (argvec nrows)
+  "True when every non-null value in ARGVEC is a string parseable as a PG
+interval and at least one carries an explicit interval unit keyword (so untyped
+VALUES columns carrying interval casts route to interval SUM/AVG without
+affecting bare numeric/float \"infinity\" values)."
+  (when (and argvec (> nrows 0))
+    (let ((saw-unit nil)
+          (saw-any nil))
+      (do ((i 0 (1+ i)))
+          ((>= i nrows) (and saw-any saw-unit))
+        (let ((v (aref argvec i)))
+          (unless (sql-null-p v)
+            (unless (and (stringp v) (%window-parse-interval-parts v))
+              (return-from %window-argvec-looks-like-interval-p nil))
+            (setq saw-any t)
+            (unless saw-unit
+              (dolist (tok (%window-split-spaces v))
+                (when (%window-interval-unit-token-p tok)
+                  (setq saw-unit t)
+                  (return))))))))))
 
 (defun %window-interval-agg-finalize (nm cnt inf-state sum-m sum-d sum-u)
   "Emit final canonical interval string for window SUM/AVG over interval."
@@ -2479,12 +2552,13 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
                                    "stddev_pop" "stddev_samp" "stddev")
                         :test #'string=)
                 (not (%window-expr-float-p (first (func-expr-args node)) db groups))))
+         (agg-arg-oid
+           (when (and (postgres-dialect-p)
+                      agg-name
+                      (member agg-name '("sum" "avg") :test #'string=))
+             (pg-expr-range-static-type (first (func-expr-args node)) db groups)))
          (interval-agg-p
-           (and (postgres-dialect-p)
-                agg-name
-                (member agg-name '("sum" "avg") :test #'string=)
-                (eql (pg-expr-range-static-type (first (func-expr-args node)) db groups)
-                     1186)))
+           (eql agg-arg-oid 1186))
          (order-indep-agg-p
            (and agg-name
                 (member agg-name '("count" "sum" "avg" "total" "min" "max") :test #'string=)))
@@ -2568,6 +2642,15 @@ without allocating PSTART/PEND/DENSE vectors or dispatching through WINDOW-VALUE
                   (mapcar (lambda (a) (if (star-expr-p a) a (compile-query-expr a groups db)))
                           (func-expr-args node))))
          (argvecs (when argkind (window-arg-vectors node ecv cargs)))
+         (interval-agg-p
+           (or interval-agg-p
+               (and (postgres-dialect-p)
+                    agg-name
+                    (null agg-arg-oid)
+                    (member agg-name '("sum" "avg") :test #'string=)
+                    (%window-argvec-looks-like-interval-p (first argvecs) nrows))))
+         (running-rows-agg-p (and running-rows-agg-p (not interval-agg-p)))
+         (running-range-agg-p (and running-range-agg-p (not interval-agg-p)))
          (cfilter (when (and groups (eq kind :agg) (func-expr-filter node))
                     (compile-query-expr (func-expr-filter node) groups db)))
          (filtvec (when (eq kind :agg) (window-filter-vector node ecv cfilter)))

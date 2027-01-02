@@ -66,6 +66,29 @@
   (dolist (frame frames)
     (when (prepare-find-col frame table name)
       (return-from prepare-resolve-col t)))
+  (when (postgres-dialect-p)
+    (when (null table)
+      (dolist (frame frames)
+        (dolist (g frame)
+          (let ((alias (car g)))
+            (when (and (stringp alias)
+                       (not (string= alias *using-group-alias*))
+                       (string= alias name))
+              (return-from prepare-resolve-col t))))))
+    (when (string-equal name "tableoid")
+      (dolist (frame frames)
+        (let ((matches 0))
+          (dolist (g frame)
+            (let ((alias (car g)))
+              (when (and (stringp alias)
+                         (not (string= alias *using-group-alias*))
+                         (or (null table) (string= alias table)))
+                (incf matches))))
+          (cond ((= matches 1)
+                 (return-from prepare-resolve-col t))
+                ((> matches 1)
+                 (error 'sql-runtime-error :code "42702"
+                        :message (format nil "ambiguous column name: ~A" name))))))))
   (error 'sql-runtime-error :code "42703"
          :message (format nil "no such column: ~A"
                           (if table (concatenate 'string table "." name) name))))
@@ -289,14 +312,22 @@ evaluated, no row is materialized and nothing is written."
        (dolist (rexprs (asql.sql::stmt-insert-rows stmt))
          (dolist (e rexprs) (prepare-expr e nil nil db)))
        (when (asql.sql::stmt-insert-upsert-action stmt)
-         (resolve-upsert-target tbl (asql.sql::stmt-insert-upsert-target stmt))
-         (let* ((sets (resolve-assignment-columns
-                       tbl (asql.sql::stmt-insert-upsert-sets stmt)))
-                (fgroups (list (cons tname cnames) (cons "excluded" cnames))))
-           (dolist (s sets)
-             (prepare-expr (cdr s) (list fgroups) nil db))
-           (let ((uw (asql.sql::stmt-insert-upsert-where stmt)))
-             (when uw (prepare-expr uw (list fgroups) nil db)))))
+         (let ((ualias (or (and (fboundp 'asql.sql::stmt-insert-alias)
+                                (funcall 'asql.sql::stmt-insert-alias stmt))
+                           tname)))
+           (resolve-upsert-target tbl (asql.sql::stmt-insert-upsert-target stmt)
+                                  db (asql.sql::stmt-insert-upsert-action stmt) ualias)
+           (let* ((sets (resolve-assignment-columns
+                         tbl (asql.sql::stmt-insert-upsert-sets stmt)))
+                  (fgroups (list (cons ualias cnames) (cons "excluded" cnames))))
+             (dolist (s sets)
+               (let ((se (if (fboundp '%assignment-entry-expr)
+                             (funcall '%assignment-entry-expr s)
+                             (cdr s))))
+                 (when se
+                   (prepare-expr se (list fgroups) nil db))))
+             (let ((uw (asql.sql::stmt-insert-upsert-where stmt)))
+               (when uw (prepare-expr uw (list fgroups) nil db))))))
        (dolist (it (asql.sql::stmt-insert-returning stmt))
          (let ((e (asql.sql::select-item-expr it)))
            (if (asql.sql::star-expr-p e)
@@ -472,8 +503,7 @@ evaluated, no row is materialized and nothing is written."
     ((asql.sql::stmt-explain-p stmt)
      (error 'sql-unsupported-error :message "nested EXPLAIN is not supported"))
     (t (error 'sql-unsupported-error
-              :message "EXPLAIN of this statement is not supported")))
-  t)
+              :message "EXPLAIN of this statement is not supported"))))
 
 (defun explain-tag (stmt)
   "A short SQLite-style name for STMT."
@@ -672,14 +702,609 @@ access path return zero rows rather than a fabricated plan line."
 
 (defun exec-explain (db stmt params)
   (let ((inner (asql.sql::stmt-explain-inner stmt)))
-    (if (asql.sql::stmt-explain-query-plan stmt)
-        (progn
-          (explain-prepare db inner params)
-          (make-exec-result :columns '("id" "parent" "notused" "detail")
-                            :rows (eqp-rows db inner params)
-                            :command-p nil
-                            :tag "EXPLAIN"))
-        (exec-explain-plain db inner params))))
+    (cond
+      ((and (postgres-dialect-p)
+            (fboundp 'asql.sql::stmt-explain-options)
+            (funcall 'asql.sql::stmt-explain-options stmt))
+       (exec-explain-pg db inner params
+                        (funcall 'asql.sql::stmt-explain-options stmt)))
+      ((asql.sql::stmt-explain-query-plan stmt)
+       (explain-prepare db inner params)
+       (make-exec-result :columns '("id" "parent" "notused" "detail")
+                         :rows (eqp-rows db inner params)
+                         :command-p nil
+                         :tag "EXPLAIN"))
+      (t (exec-explain-plain db inner params)))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL EXPLAIN (...) options and formatters
+;;;; ---------------------------------------------------------------------------
+;;;
+;;; Pure helpers for PG 17.12 EXPLAIN options (ANALYZE, VERBOSE, COSTS,
+;;; SETTINGS, BUFFERS, WAL, TIMING, SUMMARY, FORMAT TEXT|JSON|YAML|XML).
+;;; Kept separate from SQLite's EXEC-EXPLAIN / EXEC-EXPLAIN-PLAIN / EQP-ROWS
+;;; so SQLite parity is preserved untouched.
+
+(defstruct (pg-explain-options (:constructor %make-pg-explain-options))
+  (analyze  nil :type boolean)
+  (verbose  nil :type boolean)
+  (costs    t   :type boolean)
+  (settings nil :type boolean)
+  (buffers  nil :type boolean)
+  (wal      nil :type boolean)
+  (timing   nil :type boolean)
+  (summary  nil :type boolean)
+  (format   :text :type keyword))
+
+(defstruct (pg-plan-node (:constructor %make-pg-plan-node))
+  (node-type      "Result" :type string)
+  (relation-name  nil)
+  (alias          nil)
+  (index-name     nil)
+  (index-cond     nil)
+  (output         nil)
+  (startup-cost   0.0d0 :type double-float)
+  (total-cost     0.0d0 :type double-float)
+  (plan-rows      0 :type integer)
+  (plan-width     0 :type integer)
+  (actual-startup 0.0d0 :type double-float)
+  (actual-total   0.0d0 :type double-float)
+  (actual-rows    0 :type integer)
+  (actual-loops   1 :type integer)
+  (plans          nil))
+
+(defun pg-explain-opt-name (x)
+  "Normalize an option name symbol or string to lowercase."
+  (string-downcase (if (symbolp x) (symbol-name x) (princ-to-string x))))
+
+(defun pg-explain-parse-bool (raw opt-name)
+  "Parse a PG boolean EXPLAIN option value.  NIL (bare option) means true."
+  (cond
+    ((null raw) t)
+    ((eq raw t) t)
+    ((eq raw :false) nil)
+    ((integerp raw)
+     (cond ((= raw 1) t)
+           ((= raw 0) nil)
+           (t (error 'sql-runtime-error :code "22023"
+                     :message (format nil "~A requires a Boolean value" opt-name)))))
+    (t (let ((s (pg-explain-opt-name raw)))
+         (cond
+           ((member s '("on" "true" "t" "yes" "y" "1") :test #'string=) t)
+           ((member s '("off" "false" "f" "no" "n" "0") :test #'string=) nil)
+           (t (error 'sql-runtime-error :code "22023"
+                     :message (format nil "~A requires a Boolean value" opt-name))))))))
+
+(defun pg-explain-parse-format (raw)
+  "Parse a PG EXPLAIN FORMAT option value."
+  (when (null raw)
+    (error 'sql-runtime-error :code "22023"
+           :message "FORMAT requires a parameter"))
+  (let ((s (pg-explain-opt-name raw)))
+    (cond
+      ((string= s "text") :text)
+      ((string= s "json") :json)
+      ((string= s "yaml") :yaml)
+      ((string= s "xml")  :xml)
+      (t (error 'sql-runtime-error :code "22023"
+                :message (format nil "EXPLAIN option \"FORMAT\" value \"~A\" is not recognized"
+                                 raw))))))
+
+(defun parse-pg-explain-options (raw-options)
+  "Parse RAW-OPTIONS into a PG-EXPLAIN-OPTIONS struct.
+Each entry may be a bare name (string/symbol), a (NAME . VALUE) cons, or a
+two-element list (NAME VALUE).  Raises SQL-RUNTIME-ERROR with SQLSTATE 22023
+for invalid values/combinations and 42601 for duplicate/unrecognized options."
+  (let ((analyze nil)
+        (verbose nil)
+        (costs t)
+        (settings nil)
+        (buffers nil)
+        (wal nil)
+        (timing :unset)
+        (summary :unset)
+        (fmt :text)
+        (seen nil)
+        (opts-list (if (or (null raw-options) (eq raw-options :empty))
+                       nil
+                       raw-options)))
+    (dolist (entry opts-list)
+      (multiple-value-bind (raw-name raw-val has-val)
+          (cond
+            ((consp entry)
+             (if (and (consp (cdr entry)) (null (cddr entry)))
+                 (values (car entry) (cadr entry) t)
+                 (values (car entry) (cdr entry) t)))
+            (t (values entry nil nil)))
+        (let ((name (pg-explain-opt-name raw-name)))
+          (when (member name seen :test #'string=)
+            (error 'sql-runtime-error :code "42601"
+                   :message "conflicting or redundant options"))
+          (push name seen)
+          (cond
+            ((string= name "analyze")
+             (setq analyze (pg-explain-parse-bool (if has-val raw-val t) "analyze")))
+            ((string= name "verbose")
+             (setq verbose (pg-explain-parse-bool (if has-val raw-val t) "verbose")))
+            ((string= name "costs")
+             (setq costs (pg-explain-parse-bool (if has-val raw-val t) "costs")))
+            ((string= name "settings")
+             (setq settings (pg-explain-parse-bool (if has-val raw-val t) "settings")))
+            ((string= name "buffers")
+             (setq buffers (pg-explain-parse-bool (if has-val raw-val t) "buffers")))
+            ((string= name "wal")
+             (setq wal (pg-explain-parse-bool (if has-val raw-val t) "wal")))
+            ((string= name "timing")
+             (setq timing (pg-explain-parse-bool (if has-val raw-val t) "timing")))
+            ((string= name "summary")
+             (setq summary (pg-explain-parse-bool (if has-val raw-val t) "summary")))
+            ((string= name "format")
+             (setq fmt (pg-explain-parse-format (if has-val raw-val nil))))
+            (t
+             (error 'sql-runtime-error :code "42601"
+                    :message (format nil "unrecognized EXPLAIN option \"~A\"" name)))))))
+    (let ((eff-timing (if (eq timing :unset) analyze timing))
+          (eff-summary (if (eq summary :unset) analyze summary)))
+      (when (and wal (not analyze))
+        (error 'sql-runtime-error :code "22023"
+               :message "EXPLAIN option WAL requires ANALYZE"))
+      (when (and eff-timing (not analyze))
+        (error 'sql-runtime-error :code "22023"
+               :message "EXPLAIN option TIMING requires ANALYZE"))
+      (%make-pg-explain-options :analyze analyze
+                                :verbose verbose
+                                :costs costs
+                                :settings settings
+                                :buffers buffers
+                                :wal wal
+                                :timing (and eff-timing t)
+                                :summary (and eff-summary t)
+                                :format fmt))))
+
+(defun pg-explain-escape-string (s pairs)
+  "Replace characters in S according to alist PAIRS of (CHAR . REPLACEMENT)."
+  (with-output-to-string (out)
+    (loop for ch across (princ-to-string s)
+          for hit = (assoc ch pairs)
+          do (if hit
+                 (write-string (cdr hit) out)
+                 (write-char ch out)))))
+
+(defun pg-explain-json-str (s)
+  (concatenate 'string "\""
+               (pg-explain-escape-string
+                s '((#\\ . "\\\\") (#\" . "\\\"")
+                    (#\Newline . "\\n") (#\Return . "\\r") (#\Tab . "\\t")))
+               "\""))
+
+(defun pg-explain-xml-str (s)
+  (pg-explain-escape-string
+   s '((#\& . "&amp;") (#\< . "&lt;") (#\> . "&gt;")
+       (#\" . "&quot;") (#\' . "&apos;"))))
+
+(defun pg-explain-yaml-str (s)
+  (let ((txt (princ-to-string s)))
+    (if (and (plusp (length txt))
+             (every (lambda (c)
+                      (or (alphanumericp c)
+                          (find c " _-./()")))
+                    txt)
+             (not (member (string-downcase txt) '("true" "false" "null" "yes" "no")
+                          :test #'string=)))
+        txt
+        (pg-explain-json-str txt))))
+
+(defun pg-explain-output-cols (db stmt)
+  "Best-effort output column names for VERBOSE Output lines."
+  (cond
+    ((asql.sql::stmt-select-p stmt)
+     (let ((out nil))
+       (dolist (it (asql.sql::stmt-select-columns stmt))
+         (let ((e (asql.sql::select-item-expr it)))
+           (if (asql.sql::star-expr-p e)
+               (let ((from (asql.sql::stmt-select-from stmt)))
+                 (when (and from (table-ref-p from))
+                   (let ((tbl (find-table db (explain-table-key from))))
+                     (when tbl
+                       (dolist (c (table-col-names tbl))
+                         (push c out))))))
+               (push (select-item-outname it) out))))
+       (nreverse out)))
+    (t nil)))
+
+(defun pg-explain-build-from-node (db ref where)
+  "Build a PG-PLAN-NODE for a FROM clause item REF."
+  (cond
+    ((null ref)
+     (%make-pg-plan-node :node-type "Result"))
+    ((table-ref-p ref)
+     (let* ((name (table-ref-name ref))
+            (alias (or (table-ref-alias ref) name))
+            (key (explain-table-key ref))
+            (tbl (find-table db key))
+            (hit nil))
+       (when (and tbl where)
+         (let ((cnames (table-col-name-vec tbl)))
+           (dolist (c (conjuncts where))
+             (when (and (null hit) (binary-expr-p c))
+               (let ((h (index-cmp-hit c cnames alias)))
+                 (when h (setq hit h)))))))
+       (if (and tbl hit)
+           (let* ((colidx (first hit))
+                  (op (second hit))
+                  (colname (aref (table-col-name-vec tbl) colidx))
+                  (ix (eqp-named-index db key colname)))
+             (if (or ix (integer-primary-key-p (aref (asql-table-columns tbl) colidx)))
+                 (%make-pg-plan-node
+                  :node-type "Index Scan"
+                  :relation-name name
+                  :alias alias
+                  :index-name (if ix (asql-index-name ix) (concatenate 'string name "_pkey"))
+                  :index-cond (format nil "(~A ~A ?)" colname (eqp-op-text op)))
+                 (%make-pg-plan-node
+                  :node-type "Seq Scan"
+                  :relation-name name
+                  :alias alias)))
+           (%make-pg-plan-node
+            :node-type "Seq Scan"
+            :relation-name name
+            :alias alias))))
+    ((subquery-ref-p ref)
+     (%make-pg-plan-node
+      :node-type "Subquery Scan"
+      :alias (asql.sql::subquery-ref-alias ref)
+      :plans (list (pg-explain-build-plan-node db (asql.sql::subquery-ref-query ref) nil))))
+    ((join-ref-p ref)
+     (%make-pg-plan-node
+      :node-type "Nested Loop"
+      :plans (list (pg-explain-build-from-node db (asql.sql::join-ref-left ref) nil)
+                   (pg-explain-build-from-node db (asql.sql::join-ref-right ref) nil))))
+    (t (%make-pg-plan-node :node-type "Result"))))
+
+(defun pg-explain-build-plan-node (db stmt params &key output actual-rows actual-time-ms)
+  "Construct a truthful PG-PLAN-NODE tree for STMT without running it."
+  (declare (ignore params))
+  (let* ((ar (or actual-rows 0))
+         (at (coerce (or actual-time-ms 0.0d0) 'double-float))
+         (node
+          (cond
+            ((asql.sql::stmt-select-p stmt)
+             (pg-explain-build-from-node db
+                                         (asql.sql::stmt-select-from stmt)
+                                         (asql.sql::stmt-select-where stmt)))
+            ((asql.sql::stmt-values-p stmt)
+             (%make-pg-plan-node :node-type "Values Scan" :alias "*VALUES*"))
+            ((asql.sql::stmt-with-p stmt)
+             (pg-explain-build-plan-node db (asql.sql::stmt-with-query stmt) nil))
+            ((asql.sql::stmt-setop-p stmt)
+             (%make-pg-plan-node
+              :node-type "Append"
+              :plans (list (pg-explain-build-plan-node db (asql.sql::stmt-setop-left stmt) nil)
+                           (pg-explain-build-plan-node db (asql.sql::stmt-setop-right stmt) nil))))
+            ((asql.sql::stmt-insert-p stmt)
+             (%make-pg-plan-node
+              :node-type "Insert"
+              :relation-name (asql.sql::stmt-insert-table stmt)
+              :alias (asql.sql::stmt-insert-table stmt)
+              :plans (list (let ((q (asql.sql::stmt-insert-query stmt)))
+                             (if q
+                                 (pg-explain-build-plan-node db q nil)
+                                 (%make-pg-plan-node :node-type "Result"))))))
+            ((asql.sql::stmt-update-p stmt)
+             (%make-pg-plan-node
+              :node-type "Update"
+              :relation-name (asql.sql::stmt-update-table stmt)
+              :alias (or (asql.sql::stmt-update-alias stmt)
+                         (asql.sql::stmt-update-table stmt))))
+            ((asql.sql::stmt-delete-p stmt)
+             (%make-pg-plan-node
+              :node-type "Delete"
+              :relation-name (asql.sql::stmt-delete-table stmt)
+              :alias (or (asql.sql::stmt-delete-alias stmt)
+                         (asql.sql::stmt-delete-table stmt))))
+            (t (%make-pg-plan-node :node-type "Result")))))
+    (setf (pg-plan-node-output node) (or output (pg-explain-output-cols db stmt))
+          (pg-plan-node-actual-rows node) ar
+          (pg-plan-node-actual-total node) at)
+    node))
+
+(defun pg-explain-node-header (node opts)
+  "Format the primary headline for NODE in PG TEXT format."
+  (let* ((ntype (pg-plan-node-node-type node))
+         (rel (pg-plan-node-relation-name node))
+         (alias (pg-plan-node-alias node))
+         (ix (pg-plan-node-index-name node))
+         (base
+          (cond
+            ((and ix rel)
+             (if (and alias (not (string= alias rel)))
+                 (format nil "~A using ~A on ~A ~A" ntype ix rel alias)
+                 (format nil "~A using ~A on ~A" ntype ix rel)))
+            (rel
+             (if (and alias (not (string= alias rel)))
+                 (format nil "~A on ~A ~A" ntype rel alias)
+                 (format nil "~A on ~A" ntype rel)))
+            (alias
+             (format nil "~A on ~A" ntype alias))
+            (t ntype)))
+         (parts (list base)))
+    (when (pg-explain-options-costs opts)
+      (push (format nil " (cost=~,2F..~,2F rows=~D width=~D)"
+                    (pg-plan-node-startup-cost node)
+                    (pg-plan-node-total-cost node)
+                    (pg-plan-node-plan-rows node)
+                    (pg-plan-node-plan-width node))
+            parts))
+    (when (pg-explain-options-analyze opts)
+      (if (pg-explain-options-timing opts)
+          (push (format nil " (actual time=~,3F..~,3F rows=~D loops=~D)"
+                        (pg-plan-node-actual-startup node)
+                        (pg-plan-node-actual-total node)
+                        (pg-plan-node-actual-rows node)
+                        (pg-plan-node-actual-loops node))
+                parts)
+          (push (format nil " (actual rows=~D loops=~D)"
+                        (pg-plan-node-actual-rows node)
+                        (pg-plan-node-actual-loops node))
+                parts)))
+    (apply #'concatenate 'string (nreverse parts))))
+
+(defun format-pg-explain-text-node (node opts depth)
+  "Render NODE and its children as indented PG TEXT lines."
+  (let* ((pad (if (zerop depth)
+                  ""
+                  (make-string (+ 2 (* (1- depth) 6)) :initial-element #\Space)))
+         (sub-pad (if (zerop depth) "  " (concatenate 'string pad "      ")))
+         (lines (list (if (zerop depth)
+                          (pg-explain-node-header node opts)
+                          (concatenate 'string pad "->  "
+                                       (pg-explain-node-header node opts))))))
+    (when (and (pg-explain-options-verbose opts) (pg-plan-node-output node))
+      (push (format nil "~AOutput: ~{~A~^, ~}" sub-pad (pg-plan-node-output node)) lines))
+    (when (pg-plan-node-index-cond node)
+      (push (format nil "~AIndex Cond: ~A" sub-pad (pg-plan-node-index-cond node)) lines))
+    (when (pg-explain-options-buffers opts)
+      (push (format nil "~ABuffers: shared hit=0" sub-pad) lines))
+    (when (pg-explain-options-wal opts)
+      (push (format nil "~AWAL: records=0" sub-pad) lines))
+    (setq lines (nreverse lines))
+    (dolist (child (pg-plan-node-plans node))
+      (setq lines (nconc lines (format-pg-explain-text-node child opts (1+ depth)))))
+    lines))
+
+(defun format-pg-explain-text (node opts &key (planning-ms 0.0d0) (execution-ms 0.0d0))
+  "Format NODE according to OPTS as PG TEXT plan lines."
+  (let ((lines (format-pg-explain-text-node node opts 0)))
+    (when (pg-explain-options-summary opts)
+      (setq lines (nconc lines (list (format nil "Planning Time: ~,3F ms" planning-ms))))
+      (when (pg-explain-options-analyze opts)
+        (setq lines (nconc lines (list (format nil "Execution Time: ~,3F ms" execution-ms))))))
+    lines))
+
+(defun format-pg-explain-json-node (node opts)
+  "Render NODE as a JSON object string."
+  (let ((fields (list (format nil "\"Node Type\": ~A"
+                              (pg-explain-json-str (pg-plan-node-node-type node))))))
+    (when (pg-plan-node-relation-name node)
+      (push (format nil "\"Relation Name\": ~A"
+                    (pg-explain-json-str (pg-plan-node-relation-name node)))
+            fields))
+    (when (pg-plan-node-alias node)
+      (push (format nil "\"Alias\": ~A"
+                    (pg-explain-json-str (pg-plan-node-alias node)))
+            fields))
+    (when (pg-plan-node-index-name node)
+      (push (format nil "\"Index Name\": ~A"
+                    (pg-explain-json-str (pg-plan-node-index-name node)))
+            fields))
+    (when (pg-plan-node-index-cond node)
+      (push (format nil "\"Index Cond\": ~A"
+                    (pg-explain-json-str (pg-plan-node-index-cond node)))
+            fields))
+    (when (pg-explain-options-costs opts)
+      (push (format nil "\"Startup Cost\": ~,2F" (pg-plan-node-startup-cost node)) fields)
+      (push (format nil "\"Total Cost\": ~,2F" (pg-plan-node-total-cost node)) fields)
+      (push (format nil "\"Plan Rows\": ~D" (pg-plan-node-plan-rows node)) fields)
+      (push (format nil "\"Plan Width\": ~D" (pg-plan-node-plan-width node)) fields))
+    (when (pg-explain-options-analyze opts)
+      (when (pg-explain-options-timing opts)
+        (push (format nil "\"Actual Startup Time\": ~,3F" (pg-plan-node-actual-startup node)) fields)
+        (push (format nil "\"Actual Total Time\": ~,3F" (pg-plan-node-actual-total node)) fields))
+      (push (format nil "\"Actual Rows\": ~D" (pg-plan-node-actual-rows node)) fields)
+      (push (format nil "\"Actual Loops\": ~D" (pg-plan-node-actual-loops node)) fields))
+    (when (and (pg-explain-options-verbose opts) (pg-plan-node-output node))
+      (push (format nil "\"Output\": [~{~A~^, ~}]"
+                    (mapcar #'pg-explain-json-str (pg-plan-node-output node)))
+            fields))
+    (when (pg-explain-options-buffers opts)
+      (push "\"Shared Hit Blocks\": 0" fields))
+    (when (pg-explain-options-wal opts)
+      (push "\"WAL Records\": 0" fields))
+    (when (pg-plan-node-plans node)
+      (push (format nil "\"Plans\": [~{~A~^, ~}]"
+                    (mapcar (lambda (c) (format-pg-explain-json-node c opts))
+                            (pg-plan-node-plans node)))
+            fields))
+    (format nil "{~{~A~^, ~}}" (nreverse fields))))
+
+(defun format-pg-explain-json (node opts &key (planning-ms 0.0d0) (execution-ms 0.0d0))
+  "Format NODE according to OPTS as a single-element JSON array string."
+  (let ((fields (list (format nil "\"Plan\": ~A" (format-pg-explain-json-node node opts)))))
+    (when (pg-explain-options-summary opts)
+      (push (format nil "\"Planning Time\": ~,3F" planning-ms) fields)
+      (when (pg-explain-options-analyze opts)
+        (push (format nil "\"Execution Time\": ~,3F" execution-ms) fields)))
+    (list (format nil "[{~{~A~^, ~}}]" (nreverse fields)))))
+
+(defun format-pg-explain-yaml-node (node opts indent)
+  (let* ((pad (make-string indent :initial-element #\Space))
+         (lines (list (format nil "~ANode Type: ~A" pad
+                              (pg-explain-yaml-str (pg-plan-node-node-type node))))))
+    (when (pg-plan-node-relation-name node)
+      (push (format nil "~ARelation Name: ~A" pad
+                    (pg-explain-yaml-str (pg-plan-node-relation-name node)))
+            lines))
+    (when (pg-plan-node-alias node)
+      (push (format nil "~AAlias: ~A" pad
+                    (pg-explain-yaml-str (pg-plan-node-alias node)))
+            lines))
+    (when (pg-plan-node-index-name node)
+      (push (format nil "~AIndex Name: ~A" pad
+                    (pg-explain-yaml-str (pg-plan-node-index-name node)))
+            lines))
+    (when (pg-plan-node-index-cond node)
+      (push (format nil "~AIndex Cond: ~A" pad
+                    (pg-explain-yaml-str (pg-plan-node-index-cond node)))
+            lines))
+    (when (pg-explain-options-costs opts)
+      (push (format nil "~AStartup Cost: ~,2F" pad (pg-plan-node-startup-cost node)) lines)
+      (push (format nil "~ATotal Cost: ~,2F" pad (pg-plan-node-total-cost node)) lines)
+      (push (format nil "~APlan Rows: ~D" pad (pg-plan-node-plan-rows node)) lines)
+      (push (format nil "~APlan Width: ~D" pad (pg-plan-node-plan-width node)) lines))
+    (when (pg-explain-options-analyze opts)
+      (when (pg-explain-options-timing opts)
+        (push (format nil "~AActual Startup Time: ~,3F" pad (pg-plan-node-actual-startup node)) lines)
+        (push (format nil "~AActual Total Time: ~,3F" pad (pg-plan-node-actual-total node)) lines))
+      (push (format nil "~AActual Rows: ~D" pad (pg-plan-node-actual-rows node)) lines)
+      (push (format nil "~AActual Loops: ~D" pad (pg-plan-node-actual-loops node)) lines))
+    (when (and (pg-explain-options-verbose opts) (pg-plan-node-output node))
+      (push (format nil "~AOutput:" pad) lines)
+      (dolist (c (pg-plan-node-output node))
+        (push (format nil "~A  - ~A" pad (pg-explain-yaml-str c)) lines)))
+    (when (pg-explain-options-buffers opts)
+      (push (format nil "~AShared Hit Blocks: 0" pad) lines))
+    (when (pg-explain-options-wal opts)
+      (push (format nil "~AWAL Records: 0" pad) lines))
+    (setq lines (nreverse lines))
+    (when (pg-plan-node-plans node)
+      (setq lines (nconc lines (list (format nil "~APlans:" pad))))
+      (dolist (c (pg-plan-node-plans node))
+        (let ((clines (format-pg-explain-yaml-node c opts (+ indent 4))))
+          (when clines
+            (setq lines (nconc lines
+                               (cons (format nil "~A  - ~A" pad (string-left-trim " " (first clines)))
+                                     (rest clines))))))))
+    lines))
+
+(defun format-pg-explain-yaml (node opts &key (planning-ms 0.0d0) (execution-ms 0.0d0))
+  "Format NODE according to OPTS as PG YAML plan lines."
+  (let* ((pnode (format-pg-explain-yaml-node node opts 4))
+         (lines (append (list "- Plan:") pnode)))
+    (when (pg-explain-options-summary opts)
+      (setq lines (nconc lines (list (format nil "  Planning Time: ~,3F" planning-ms))))
+      (when (pg-explain-options-analyze opts)
+        (setq lines (nconc lines (list (format nil "  Execution Time: ~,3F" execution-ms))))))
+    lines))
+
+(defun format-pg-explain-xml-node (node opts indent)
+  (let* ((pad (make-string indent :initial-element #\Space))
+         (lines (list (format nil "~A<Node-Type>~A</Node-Type>" pad
+                              (pg-explain-xml-str (pg-plan-node-node-type node))))))
+    (when (pg-plan-node-relation-name node)
+      (push (format nil "~A<Relation-Name>~A</Relation-Name>" pad
+                    (pg-explain-xml-str (pg-plan-node-relation-name node)))
+            lines))
+    (when (pg-plan-node-alias node)
+      (push (format nil "~A<Alias>~A</Alias>" pad
+                    (pg-explain-xml-str (pg-plan-node-alias node)))
+            lines))
+    (when (pg-plan-node-index-name node)
+      (push (format nil "~A<Index-Name>~A</Index-Name>" pad
+                    (pg-explain-xml-str (pg-plan-node-index-name node)))
+            lines))
+    (when (pg-plan-node-index-cond node)
+      (push (format nil "~A<Index-Cond>~A</Index-Cond>" pad
+                    (pg-explain-xml-str (pg-plan-node-index-cond node)))
+            lines))
+    (when (pg-explain-options-costs opts)
+      (push (format nil "~A<Startup-Cost>~,2F</Startup-Cost>" pad (pg-plan-node-startup-cost node)) lines)
+      (push (format nil "~A<Total-Cost>~,2F</Total-Cost>" pad (pg-plan-node-total-cost node)) lines)
+      (push (format nil "~A<Plan-Rows>~D</Plan-Rows>" pad (pg-plan-node-plan-rows node)) lines)
+      (push (format nil "~A<Plan-Width>~D</Plan-Width>" pad (pg-plan-node-plan-width node)) lines))
+    (when (pg-explain-options-analyze opts)
+      (when (pg-explain-options-timing opts)
+        (push (format nil "~A<Actual-Startup-Time>~,3F</Actual-Startup-Time>" pad (pg-plan-node-actual-startup node)) lines)
+        (push (format nil "~A<Actual-Total-Time>~,3F</Actual-Total-Time>" pad (pg-plan-node-actual-total node)) lines))
+      (push (format nil "~A<Actual-Rows>~D</Actual-Rows>" pad (pg-plan-node-actual-rows node)) lines)
+      (push (format nil "~A<Actual-Loops>~D</Actual-Loops>" pad (pg-plan-node-actual-loops node)) lines))
+    (when (and (pg-explain-options-verbose opts) (pg-plan-node-output node))
+      (push (format nil "~A<Output>" pad) lines)
+      (dolist (c (pg-plan-node-output node))
+        (push (format nil "~A  <Item>~A</Item>" pad (pg-explain-xml-str c)) lines))
+      (push (format nil "~A</Output>" pad) lines))
+    (when (pg-explain-options-buffers opts)
+      (push (format nil "~A<Shared-Hit-Blocks>0</Shared-Hit-Blocks>" pad) lines))
+    (when (pg-explain-options-wal opts)
+      (push (format nil "~A<WAL-Records>0</WAL-Records>" pad) lines))
+    (setq lines (nreverse lines))
+    (when (pg-plan-node-plans node)
+      (setq lines (nconc lines (list (format nil "~A<Plans>" pad))))
+      (dolist (c (pg-plan-node-plans node))
+        (setq lines (nconc lines
+                           (list (format nil "~A  <Plan>" pad))
+                           (format-pg-explain-xml-node c opts (+ indent 4))
+                           (list (format nil "~A  </Plan>" pad)))))
+      (setq lines (nconc lines (list (format nil "~A</Plans>" pad)))))
+    lines))
+
+(defun format-pg-explain-xml (node opts &key (planning-ms 0.0d0) (execution-ms 0.0d0))
+  "Format NODE according to OPTS as PG XML plan lines."
+  (let ((lines (append (list "<explain xmlns=\"http://www.postgresql.org/2009/explain\">"
+                             "  <Query>"
+                             "    <Plan>")
+                       (format-pg-explain-xml-node node opts 6)
+                       (list "    </Plan>"))))
+    (when (pg-explain-options-summary opts)
+      (setq lines (nconc lines (list (format nil "    <Planning-Time>~,3F</Planning-Time>" planning-ms))))
+      (when (pg-explain-options-analyze opts)
+        (setq lines (nconc lines (list (format nil "    <Execution-Time>~,3F</Execution-Time>" execution-ms))))))
+    (nconc lines (list "  </Query>" "</explain>"))))
+
+(defun format-pg-explain (node opts &key (planning-ms 0.0d0) (execution-ms 0.0d0))
+  "Dispatch NODE formatting by (PG-EXPLAIN-OPTIONS-FORMAT OPTS)."
+  (case (pg-explain-options-format opts)
+    (:json (format-pg-explain-json node opts
+                                   :planning-ms planning-ms
+                                   :execution-ms execution-ms))
+    (:yaml (format-pg-explain-yaml node opts
+                                   :planning-ms planning-ms
+                                   :execution-ms execution-ms))
+    (:xml  (format-pg-explain-xml node opts
+                                  :planning-ms planning-ms
+                                  :execution-ms execution-ms))
+    (t     (format-pg-explain-text node opts
+                                   :planning-ms planning-ms
+                                   :execution-ms execution-ms))))
+
+(defun exec-explain-pg (db inner params &optional raw-options)
+  "Execute PostgreSQL EXPLAIN (<options>) <inner> and return a QUERY PLAN result.
+Validates options and inner statement names; runs INNER only when ANALYZE is on."
+  (let* ((opts (parse-pg-explain-options raw-options))
+         (t0 (get-internal-real-time))
+         (prep (explain-prepare db inner params))
+         (t1 (get-internal-real-time))
+         (planning-ms (* 1000.0d0 (/ (- t1 t0)
+                                     (coerce internal-time-units-per-second 'double-float))))
+         (actual-rows 0)
+         (exec-ms 0.0d0))
+    (when (pg-explain-options-analyze opts)
+      (let* ((e0 (get-internal-real-time))
+             (res (exec-statement db inner params))
+             (e1 (get-internal-real-time)))
+        (setq exec-ms (* 1000.0d0 (/ (- e1 e0)
+                                     (coerce internal-time-units-per-second 'double-float))))
+        (setq actual-rows (length (exec-result-rows res)))))
+    (let* ((node (pg-explain-build-plan-node db inner params
+                                             :output (when (listp prep) prep)
+                                             :actual-rows actual-rows
+                                             :actual-time-ms exec-ms))
+           (lines (format-pg-explain node opts
+                                     :planning-ms planning-ms
+                                     :execution-ms exec-ms)))
+      (make-exec-result :columns '("QUERY PLAN")
+                        :rows (mapcar #'list lines)
+                        :command-p nil
+                        :tag "EXPLAIN"))))
 
 
 (defun exec-statement-safe (db stmt params)
