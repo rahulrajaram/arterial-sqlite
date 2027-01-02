@@ -4445,7 +4445,7 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
           (return-from %find-default-constraint (list cname :foreign-key (cons :col-fk i))))))
     nil))
 
-(defun %same-col-set-p (cols-a cols-b)
+(defun %alter-same-col-set-p (cols-a cols-b)
   "T when COLS-A and COLS-B contain the exact same set of column names."
   (and (= (length cols-a) (length cols-b))
        (every (lambda (c) (member c cols-b :test #'string=)) cols-a)))
@@ -4459,7 +4459,7 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
                          (find-table db pname))))
       (when (eq resolved ptbl)
         (let ((pcols (or (asql.sql::fk-def-cols fk-def) pk-cols)))
-          (%same-col-set-p pk-cols pcols))))))
+          (%alter-same-col-set-p pk-cols pcols))))))
 
 (defun %drop-dependent-pk-fks (db pkey ptbl pk-cols)
   "Remove all FOREIGN KEY constraints (including self-references) referencing
@@ -4468,7 +4468,7 @@ PKEY/PTBL's exact PK-COLS set.  Marks modified child tables dirty."
     (dolist (spec (fk-child-specs-referencing db pkey ptbl))
       (let* ((ctbl (first spec))
              (pcols (fk-parent-col-names db (third spec) (asql-table-name ctbl))))
-        (when (%same-col-set-p pk-cols pcols)
+        (when (%alter-same-col-set-p pk-cols pcols)
           (pushnew ctbl targets :test #'eq))))
     (dolist (ctbl targets)
       (let ((newcols (%clone-table-columns (asql-table-columns ctbl)))
@@ -4543,7 +4543,7 @@ clearing caches and marking the table and schema dirty."
                     (dolist (spec (fk-child-specs-referencing db pkey tbl))
                       (let* ((ctbl (first spec))
                              (pcols (fk-parent-col-names db (third spec) (asql-table-name ctbl))))
-                        (when (%same-col-set-p pk-cols pcols)
+                        (when (%alter-same-col-set-p pk-cols pcols)
                           (error 'sql-runtime-error :code "2BP01"
                                  :message (format nil "cannot drop constraint ~A on table ~A because other objects depend on it"
                                                   cname tname))))))))
