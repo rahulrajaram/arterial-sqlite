@@ -5630,7 +5630,7 @@ SQLite by refusing non-constant DEFAULT expressions on non-empty tables."
 marking UNIQUE constraints created with NULLS NOT DISTINCT.")
 
 (defvar *db-unique-deferrable* (%make-weak-db-table)
-  "Weak map DB -> hash-table(canon-table-key -> hash-table(sorted-col-idxs -> list of plist(:name ... :deferrable t :initially-deferred ...)))
+  "Weak map DB -> hash-table(canon-table-key -> hash-table(sorted-col-idxs -> list of plist(:name ... :deferrable t :initially-deferred ... [:kind :pk|:unique])))
 storing DEFERRABLE / INITIALLY DEFERRED metadata for UNIQUE and PRIMARY KEY constraints.")
 
 (defvar *db-col-storage* (%make-weak-db-table)
@@ -5901,16 +5901,33 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
 (defvar *db-pg-ddl-side-tx-state* (%make-weak-db-table)
   "Weak map DB -> PG-DDL-SIDE-TX-STATE snapshotting NND, column storage, ACL, aggregate, rule, cast, policy, comment, enum, operator, cursor, and unique-deferrable catalogs.")
 
+(defun %unique-deferrable-norm-kind (kind)
+  (case kind
+    ((:pk :primary-key) :pk)
+    (:unique :unique)
+    (otherwise nil)))
+
 (defun %copy-unique-deferrable-plist (plist)
+  "Copy public deferrable info plist (:name ... :deferrable ... :initially-deferred ...)."
   (when plist
     (let ((nm (getf plist :name)))
       (list :name (if (stringp nm) (copy-seq nm) nm)
             :deferrable (getf plist :deferrable)
             :initially-deferred (getf plist :initially-deferred)))))
 
+(defun %copy-unique-deferrable-entry (entry)
+  "Copy internal bucket entry plist (preserving optional :kind and copying :name)."
+  (when entry
+    (let ((nm (getf entry :name))
+          (kind (%unique-deferrable-norm-kind (getf entry :kind))))
+      (nconc (list :name (if (stringp nm) (copy-seq nm) nm)
+                   :deferrable (getf entry :deferrable)
+                   :initially-deferred (getf entry :initially-deferred))
+             (when kind (list :kind kind))))))
+
 (defun %copy-unique-deferrable-bucket (bucket)
   (when bucket
-    (mapcar #'%copy-unique-deferrable-plist bucket)))
+    (mapcar #'%copy-unique-deferrable-entry bucket)))
 
 (defun %copy-unique-deferrable-ht (ht)
   "Deep copy HT mapping canon-table-key -> inner-ht(sorted-col-idxs -> list of plists), or NIL when empty."
@@ -6224,19 +6241,21 @@ cannot mutate shared catalog definitions. Cycle-safe via SEEN alist."
             (setf (gethash canon ht-copy) icopy)
             (setf (gethash db *db-unique-deferrable*) ht-copy)))))))
 
-(defun %unique-deferrable-register (db tbl col-idxs &key name deferrable initially-deferred)
+(defun %unique-deferrable-register (db tbl col-idxs &key name kind deferrable initially-deferred)
   "Register or update DEFERRABLE / INITIALLY DEFERRED metadata for UNIQUE/PK COL-IDXS on TBL.
 Uses list-buckets keyed by sorted column indices so overlapping PK and UNIQUE constraints
 on the same column-set coexist without overwriting each other, with copy-on-write on both
 outer and inner hash tables for safe TX/savepoint rollback.
-When DEFERRABLE is NIL, unregisters matching NAME (or one unnamed entry when NAME is NIL)."
+KIND is normalized to :PK or :UNIQUE when supplied.
+When DEFERRABLE is NIL, unregisters matching NAME (or one unnamed entry matching KIND)."
   (when (and db tbl)
-    (let ((sorted (%unique-deferrable-sort-idxs col-idxs)))
+    (let ((sorted (%unique-deferrable-sort-idxs col-idxs))
+          (norm-kind (%unique-deferrable-norm-kind kind)))
       (when sorted
         (if (not deferrable)
             (if (stringp name)
                 (%unique-deferrable-unregister-by-name db tbl name)
-                (%unique-deferrable-unregister-unnamed db tbl sorted))
+                (%unique-deferrable-unregister-unnamed db tbl sorted :kind norm-kind))
             (let ((canon (%unique-deferrable-tkey db tbl)))
               (when canon
                 (with-type-catalog-lock
@@ -6248,16 +6267,24 @@ When DEFERRABLE is NIL, unregisters matching NAME (or one unnamed entry when NAM
                                           (make-hash-table :test 'equal))))
                          (bucket (gethash sorted inner))
                          (name-copy (and (stringp name) (copy-seq name)))
-                         (entry (list :name name-copy
-                                      :deferrable t
-                                      :initially-deferred (and initially-deferred t)))
-                         (kept (if (stringp name-copy)
-                                   (remove-if (lambda (p)
-                                                (let ((n (getf p :name)))
-                                                  (and (stringp n)
-                                                       (string= n name-copy))))
-                                              bucket)
-                                   bucket)))
+                         (entry (nconc (list :name name-copy
+                                             :deferrable t
+                                             :initially-deferred (and initially-deferred t))
+                                       (when norm-kind (list :kind norm-kind))))
+                         (kept (cond
+                                 ((stringp name-copy)
+                                  (remove-if (lambda (p)
+                                               (let ((n (getf p :name)))
+                                                 (and (stringp n)
+                                                      (string= n name-copy))))
+                                             bucket))
+                                 (norm-kind
+                                  (remove-if (lambda (p)
+                                               (and (null (getf p :name))
+                                                    (eq (%unique-deferrable-norm-kind (getf p :kind))
+                                                        norm-kind)))
+                                             bucket))
+                                 (t bucket))))
                     (setf (gethash sorted inner) (cons entry kept))
                     (setf (gethash db *db-unique-deferrable*) ht-copy))))))))))
 
@@ -6280,12 +6307,14 @@ When DEFERRABLE is NIL, unregisters matching NAME (or one unnamed entry when NAM
                       (setf (gethash db *db-unique-deferrable*) ht-copy)
                       (remhash db *db-unique-deferrable*)))))))))))
 
-(defun %unique-deferrable-unregister-unnamed (db tbl col-idxs)
+(defun %unique-deferrable-unregister-unnamed (db tbl col-idxs &key kind)
   "Remove one unnamed (:NAME NIL) DEFERRABLE metadata entry for COL-IDXS on TBL (CoW).
-Returns T when an entry was removed, NIL otherwise."
+When KIND (:PK or :UNIQUE) is supplied, matches only entries with that :KIND (or legacy
+entries stored without :KIND).  Returns T when an entry was removed, NIL otherwise."
   (when (and db tbl)
     (let ((sorted (%unique-deferrable-sort-idxs col-idxs))
-          (canon (%unique-deferrable-tkey db tbl)))
+          (canon (%unique-deferrable-tkey db tbl))
+          (norm-kind (%unique-deferrable-norm-kind kind)))
       (when (and sorted canon)
         (with-type-catalog-lock
           (let ((old (gethash db *db-unique-deferrable*)))
@@ -6294,7 +6323,12 @@ Returns T when an entry was removed, NIL otherwise."
                      (inner (gethash canon ht-copy))
                      (bucket (and inner (gethash sorted inner))))
                 (when bucket
-                  (let ((kept (remove-if (lambda (p) (null (getf p :name)))
+                  (let ((kept (remove-if (lambda (p)
+                                           (and (null (getf p :name))
+                                                (or (null norm-kind)
+                                                    (null (getf p :kind))
+                                                    (eq (%unique-deferrable-norm-kind (getf p :kind))
+                                                        norm-kind))))
                                          bucket :count 1)))
                     (when (< (length kept) (length bucket))
                       (if kept
@@ -6373,6 +6407,22 @@ Returns T when at least one entry was removed, NIL otherwise."
                       (setf (gethash db *db-unique-deferrable*) ht-copy)
                       (remhash db *db-unique-deferrable*)))))))))))
 
+(defun pg-unique-constraint-deferrable-entries (db tbl col-idxs)
+  "Return a fresh list of copied deferrable entry plists
+(:name ... :deferrable t :initially-deferred ... [:kind :pk|:unique]) for all
+overlapping DEFERRABLE UNIQUE/PRIMARY KEY constraints on (DB, TBL, COL-IDXS),
+or NIL otherwise (including in SQLite dialect mode)."
+  (when (and (postgres-dialect-p) db tbl)
+    (let ((sorted (%unique-deferrable-sort-idxs col-idxs))
+          (canon (%unique-deferrable-tkey db tbl)))
+      (when (and sorted canon)
+        (with-type-catalog-lock
+          (let* ((ht (gethash db *db-unique-deferrable*))
+                 (inner (and ht (gethash canon ht)))
+                 (bucket (and inner (gethash sorted inner))))
+            (when bucket
+              (%copy-unique-deferrable-bucket bucket))))))))
+
 (defun pg-unique-constraint-deferrable-info (db tbl col-idxs)
   "Return a fresh plist (:name ... :deferrable t :initially-deferred ...) when
 a UNIQUE/PRIMARY KEY constraint on (DB, TBL, COL-IDXS) is registered DEFERRABLE,
@@ -6391,7 +6441,9 @@ constraints share COL-IDXS, prefers an :INITIALLY-DEFERRED entry."
                (or (find-if (lambda (p) (getf p :initially-deferred)) bucket)
                    (first bucket))))))))))
 
-(export 'pg-unique-constraint-deferrable-info '#:asql.exec)
+(export '(pg-unique-constraint-deferrable-info
+          pg-unique-constraint-deferrable-entries)
+        '#:asql.exec)
 
 (defun %unwrap-create-table-nnd-uniques (raw-uniques)
   "Separate tagged (:unique-nnd col-list) / (:nulls-not-distinct col-list) entries
@@ -10337,6 +10389,7 @@ Validates existing rows (unless NOT VALID), updates catalog metadata, and clears
       (when (and (postgres-dialect-p) deferrable def-col-idxs)
         (%unique-deferrable-register db tbl def-col-idxs
                                      :name cname
+                                     :kind (if (eq kind :primary-key) :pk :unique)
                                      :deferrable t
                                      :initially-deferred (and init-deferred t)))
       (when cname
@@ -10505,7 +10558,8 @@ clearing caches and marking the table and schema dirty."
   (%call-with-alter-multi-lock
    (lambda ()
      (let* ((tbl (require-table db tname))
-            (entry (or (%lookup-table-constraint db tbl cname)
+            (named-entry (%lookup-table-constraint db tbl cname))
+            (entry (or named-entry
                        (%find-default-constraint db tbl cname)
                        (%find-unnamed-table-level-default-constraint db tbl cname))))
        (unless entry
@@ -10544,17 +10598,22 @@ clearing caches and marking the table and schema dirty."
                             (colinfo-pk-desc ci) nil
                             (colinfo-autoincrement ci) nil))))
                 (setf (asql-table-columns tbl) newcols))
-              (unless (%unique-deferrable-unregister-by-name db tbl cname)
-                (when pk-idxs
-                  (%unique-deferrable-unregister-unnamed db tbl pk-idxs)))))
+              (if named-entry
+                  (%unique-deferrable-unregister-by-name db tbl cname)
+                  (unless (%unique-deferrable-unregister-by-name db tbl cname)
+                    (when pk-idxs
+                      (%unique-deferrable-unregister-unnamed db tbl pk-idxs :kind :pk))))))
            (:unique
             (cond
               ((and (consp payload) (eq (car payload) :col-unique))
                (let ((newcols (%clone-table-columns cols)))
                  (setf (colinfo-unique (aref newcols (cdr payload))) nil)
                  (setf (asql-table-columns tbl) newcols))
-               (unless (%unique-deferrable-unregister-by-name db tbl cname)
-                 (%unique-deferrable-unregister-unnamed db tbl (list (cdr payload)))))
+               (if named-entry
+                   (%unique-deferrable-unregister-by-name db tbl cname)
+                   (unless (%unique-deferrable-unregister-by-name db tbl cname)
+                     (%unique-deferrable-unregister-unnamed db tbl (list (cdr payload))
+                                                            :kind :unique))))
               (t
                (let* ((us (asql-table-uniques tbl))
                       (target (or (find payload us :test #'eq)
@@ -10562,12 +10621,15 @@ clearing caches and marking the table and schema dirty."
                  (when target
                    (%unique-nnd-unregister db tbl target)
                    (setf (asql-table-uniques tbl) (remove target us :test #'eq :count 1)))
-                 (unless (%unique-deferrable-unregister-by-name db tbl cname)
-                   (when target
-                     (let* ((cnames (table-col-names tbl))
-                            (idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) target)))
-                       (when (and idxs (every #'integerp idxs))
-                         (%unique-deferrable-unregister-unnamed db tbl idxs)))))))))
+                 (if named-entry
+                     (%unique-deferrable-unregister-by-name db tbl cname)
+                     (unless (%unique-deferrable-unregister-by-name db tbl cname)
+                       (when target
+                         (let* ((cnames (table-col-names tbl))
+                                (idxs (mapcar (lambda (cn) (position cn cnames :test #'string=)) target)))
+                           (when (and idxs (every #'integerp idxs))
+                             (%unique-deferrable-unregister-unnamed db tbl idxs
+                                                                    :kind :unique))))))))))
            (:check
             (let* ((cks (asql-table-checks tbl))
                    (target (or (find payload cks :test #'eq)
@@ -11475,41 +11537,50 @@ references (e.g. ctid and t.ctid)."
 
 (defun %pg-fk-array-elem-type (base)
   "Map an uppercase PG array element base type name BASE to its exact canonical
-element type keyword for PG 17 array_eq FK checking, or NIL if unrecognized."
-  (cond
-    ((zerop (length base)) nil)
-    ((member base '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=) :int2)
-    ((member base '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=) :int4)
-    ((member base '("INT8" "BIGINT" "BIGSERIAL") :test #'string=) :int8)
-    ((member base '("REAL" "FLOAT4") :test #'string=) :float4)
-    ((member base '("DOUBLE PRECISION" "FLOAT8" "FLOAT") :test #'string=) :float8)
-    ((member base '("NUMERIC" "DECIMAL") :test #'string=) :numeric)
-    ((string= base "TEXT") :text)
-    ((member base '("VARCHAR" "CHARACTER VARYING") :test #'string=) :varchar)
-    ((member base '("CHAR" "CHARACTER" "BPCHAR") :test #'string=) :bpchar)
-    ((string= base "NAME") :name)
-    ((member base '("BOOL" "BOOLEAN") :test #'string=) :bool)
-    ((string= base "INET") :inet)
-    ((string= base "CIDR") :cidr)
-    ((string= base "MACADDR") :macaddr)
-    ((string= base "MACADDR8") :macaddr8)
-    ((string= base "UUID") :uuid)
-    ((string= base "BYTEA") :bytea)
-    ((string= base "JSONB") :jsonb)
-    ((string= base "JSON") :json)
-    ((string= base "DATE") :date)
-    ((member base '("TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE") :test #'string=) :timestamp)
-    ((member base '("TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE") :test #'string=) :timestamptz)
-    ((member base '("TIME" "TIME WITHOUT TIME ZONE") :test #'string=) :time)
-    ((member base '("TIMETZ" "TIME WITH TIME ZONE") :test #'string=) :timetz)
-    ((string= base "INTERVAL") :interval)
-    (t nil)))
+element type key for PG 17 array_eq FK checking.  Returns a keyword for known
+built-in types and a lowercased trimmed string for all other non-empty types so
+array FK compatibility fails closed on unrecognized element types (e.g. oid[] vs
+integer[]), returning NIL only for an empty type name."
+  (let* ((trimmed (pg-trim-ws (if (stringp base) base "")))
+         (norm (if (and (>= (length trimmed) 11)
+                        (string= (subseq trimmed 0 11) "PG_CATALOG."))
+                   (pg-trim-ws (subseq trimmed 11))
+                   trimmed)))
+    (cond
+      ((zerop (length norm)) nil)
+      ((member norm '("INT2" "SMALLINT" "SMALLSERIAL") :test #'string=) :int2)
+      ((member norm '("INT" "INTEGER" "INT4" "SERIAL") :test #'string=) :int4)
+      ((member norm '("INT8" "BIGINT" "BIGSERIAL") :test #'string=) :int8)
+      ((member norm '("REAL" "FLOAT4") :test #'string=) :float4)
+      ((member norm '("DOUBLE PRECISION" "FLOAT8" "FLOAT") :test #'string=) :float8)
+      ((member norm '("NUMERIC" "DECIMAL") :test #'string=) :numeric)
+      ((string= norm "TEXT") :text)
+      ((member norm '("VARCHAR" "CHARACTER VARYING") :test #'string=) :varchar)
+      ((member norm '("CHAR" "CHARACTER" "BPCHAR") :test #'string=) :bpchar)
+      ((string= norm "NAME") :name)
+      ((member norm '("BOOL" "BOOLEAN") :test #'string=) :bool)
+      ((string= norm "INET") :inet)
+      ((string= norm "CIDR") :cidr)
+      ((string= norm "MACADDR") :macaddr)
+      ((string= norm "MACADDR8") :macaddr8)
+      ((string= norm "UUID") :uuid)
+      ((string= norm "BYTEA") :bytea)
+      ((string= norm "JSONB") :jsonb)
+      ((string= norm "JSON") :json)
+      ((string= norm "DATE") :date)
+      ((member norm '("TIMESTAMP" "TIMESTAMP WITHOUT TIME ZONE") :test #'string=) :timestamp)
+      ((member norm '("TIMESTAMPTZ" "TIMESTAMP WITH TIME ZONE") :test #'string=) :timestamptz)
+      ((member norm '("TIME" "TIME WITHOUT TIME ZONE") :test #'string=) :time)
+      ((member norm '("TIMETZ" "TIME WITH TIME ZONE") :test #'string=) :timetz)
+      ((string= norm "INTERVAL") :interval)
+      (t (string-downcase norm)))))
 
 (defun %pg-fk-type-family (col)
   "Return a canonical PG type family for COL's declared type, or NIL if unknown/untyped.
 Scalar families reflect PG 17 cross-type btree equality operators (e.g. int2/int4/int8 share
-:int), while array types encode the exact canonical element type (so int4[] /= int8[] and
-inet[] /= cidr[])."
+:int), while array types encode the exact canonical element type key (keyword for built-ins,
+lowercased string for any other type, so int4[] /= int8[], inet[] /= cidr[], and oid[] /=
+integer[])."
   (when (and col (colinfo-type-given col) (stringp (colinfo-type col)))
     (let* ((raw (pg-trim-ws (colinfo-type col)))
            (len (length raw)))

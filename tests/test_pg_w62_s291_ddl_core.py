@@ -264,6 +264,56 @@ class TestW62S291DdlCore(unittest.TestCase):
         (assert-equal (length (bucket-of "pg_temp.tmp_ov2" '(0))) 2 "TEMP rename moves bucket")
         (assert-equal (bucket-of "pg_temp.tmp_ov" '(0)) nil "TEMP rename clears old key")
 
+        ;; 9. Astra r1: pg-unique-constraint-deferrable-entries exported & returns both copied entries
+        (multiple-value-bind (sym status)
+            (find-symbol "PG-UNIQUE-CONSTRAINT-DEFERRABLE-ENTRIES" "ASQL.EXEC")
+          (assert-true sym "entries helper symbol exists")
+          (assert-equal status :external "entries helper is exported"))
+        (let ((entries (pg-unique-constraint-deferrable-entries db (tbl-of "tmp_ov2") '(0))))
+          (assert-equal (length entries) 2 "entries returns both overlapping entries")
+          (assert-true (find "tmp_pk" entries :key (lambda (p) (getf p :name)) :test #'equal)
+                       "entries includes tmp_pk")
+          (assert-true (find "tmp_uq" entries :key (lambda (p) (getf p :name)) :test #'equal)
+                       "entries includes tmp_uq")
+          (assert-equal (getf (find "tmp_pk" entries :key (lambda (p) (getf p :name)) :test #'equal) :kind)
+                        :pk "tmp_pk has :kind :pk")
+          (assert-equal (getf (find "tmp_uq" entries :key (lambda (p) (getf p :name)) :test #'equal) :kind)
+                        :unique "tmp_uq has :kind :unique")
+          ;; In-place mutation on returned entries list does not corrupt catalog
+          (setf (aref (getf (first entries) :name) 0) #\X)
+          (assert-true (not (some (lambda (p) (char= (aref (getf p :name) 0) #\X))
+                                  (pg-unique-constraint-deferrable-entries db (tbl-of "tmp_ov2") '(0))))
+                       "entries returns fresh :name copies"))
+
+        ;; 10. Astra r1: Dropping a named non-deferrable sibling preserves an unnamed deferrable sibling
+        (execute-sql db "CREATE TABLE astra_nnd (a int)")
+        (execute-sql db "ALTER TABLE astra_nnd ADD UNIQUE (a) DEFERRABLE")
+        (execute-sql db "ALTER TABLE astra_nnd ADD CONSTRAINT astra_pk_nd PRIMARY KEY (a)")
+        (execute-sql db "ALTER TABLE astra_nnd DROP CONSTRAINT astra_pk_nd")
+        (assert-equal (info-of "astra_nnd" '(0)) '(:name nil :deferrable t :initially-deferred nil)
+                      "named non-deferrable PK drop keeps unnamed deferrable UNIQUE")
+        ;; Also reverse: unnamed deferrable PK survives named non-deferrable UNIQUE drop
+        (execute-sql db "CREATE TABLE astra_nnd2 (a int)")
+        (execute-sql db "ALTER TABLE astra_nnd2 ADD PRIMARY KEY (a) DEFERRABLE INITIALLY DEFERRED")
+        (execute-sql db "ALTER TABLE astra_nnd2 ADD CONSTRAINT astra_uq_nd UNIQUE (a)")
+        (execute-sql db "ALTER TABLE astra_nnd2 DROP CONSTRAINT astra_uq_nd")
+        (assert-equal (info-of "astra_nnd2" '(0)) '(:name nil :deferrable t :initially-deferred t)
+                      "named non-deferrable UNIQUE drop keeps unnamed deferrable PK")
+
+        ;; 11. Astra r1: Dropping an unnamed non-deferrable PK preserves an unnamed deferrable UNIQUE
+        (execute-sql db "CREATE TABLE astra_un_pk (a int PRIMARY KEY)")
+        (execute-sql db "ALTER TABLE astra_un_pk ADD UNIQUE (a) DEFERRABLE")
+        (execute-sql db "ALTER TABLE astra_un_pk DROP CONSTRAINT astra_un_pk_pkey")
+        (assert-equal (info-of "astra_un_pk" '(0)) '(:name nil :deferrable t :initially-deferred nil)
+                      "unnamed PK drop keeps unnamed deferrable UNIQUE via :kind")
+        ;; Reverse: dropping an unnamed non-deferrable UNIQUE preserves an unnamed deferrable PK
+        (execute-sql db "CREATE TABLE astra_un_uq (a int)")
+        (execute-sql db "ALTER TABLE astra_un_uq ADD UNIQUE (a)")
+        (execute-sql db "ALTER TABLE astra_un_uq ADD PRIMARY KEY (a) DEFERRABLE INITIALLY DEFERRED")
+        (execute-sql db "ALTER TABLE astra_un_uq DROP CONSTRAINT astra_un_uq_a_key")
+        (assert-equal (info-of "astra_un_uq" '(0)) '(:name nil :deferrable t :initially-deferred t)
+                      "unnamed UNIQUE drop keeps unnamed deferrable PK via :kind")
+
         (format t "UNIQUE_DEFERRABLE_BUCKETS_OK~%"))
     (close-db db)))
 '''
@@ -321,6 +371,24 @@ class TestW62S291DdlCore(unittest.TestCase):
             (catch-err "ALTER TABLE bad_alt ADD CONSTRAINT fk_bad FOREIGN KEY (a) REFERENCES p_i4a(a)")
           (declare (ignore msg))
           (assert-equal code "42804" "ALTER TABLE int8[] -> int4[]"))
+
+        ;; Unrecognized array element types fail closed (oid[] vs integer[] -> 42804; oid[] vs oid[] -> OK)
+        (execute-sql db "CREATE TABLE p_oida (a oid[] PRIMARY KEY)")
+        (execute-sql db "CREATE TABLE c_oida (a oid[] REFERENCES p_oida(a))")
+        (execute-sql db "CREATE TABLE c_oida_pgcat (a pg_catalog.oid[] REFERENCES p_oida(a))")
+        (execute-sql db "CREATE TABLE p_int_sc (a integer PRIMARY KEY)")
+        (dolist (sql '("CREATE TABLE bad_oid_i4 (a oid[] REFERENCES p_i4a(a))"
+                       "CREATE TABLE bad_i4_oid (a integer[] REFERENCES p_oida(a))"
+                       "CREATE TABLE bad_oid_sc (a oid[] REFERENCES p_int_sc(a))"
+                       "CREATE TABLE bad_rg_i4 (a int4range[] REFERENCES p_i4a(a))"))
+          (multiple-value-bind (code msg) (catch-err sql)
+            (declare (ignore msg))
+            (assert-equal code "42804" (format nil "unknown array CREATE mismatch: ~A" sql))))
+        (execute-sql db "CREATE TABLE bad_oid_alt (a oid[])")
+        (multiple-value-bind (code msg)
+            (catch-err "ALTER TABLE bad_oid_alt ADD CONSTRAINT fk_oid_i4 FOREIGN KEY (a) REFERENCES p_i4a(a)")
+          (declare (ignore msg))
+          (assert-equal code "42804" "ALTER TABLE oid[] -> int4[]"))
 
         ;; Omitted parent cols lacking PK -> 42704 in PG mode
         (execute-sql db "CREATE TABLE p_no_pk (a int)")
