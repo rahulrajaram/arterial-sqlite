@@ -51,6 +51,7 @@
     "src/exec/explain.lisp"
     "src/exec/engine-ddl-core.lisp"
     "src/exec/pg-cursors.lisp"
+    "src/exec/pg-identity.lisp"
     "src/exec/attach.lisp"
     "src/server/pgwire.lisp"
     #+arterial "src/server/uring-server.lisp"
