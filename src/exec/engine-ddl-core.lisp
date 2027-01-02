@@ -2550,6 +2550,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
+      (stmt-create-schema-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
       (asql.sql::stmt-attach-partition-p stmt)
@@ -2575,6 +2576,7 @@ exact EOF (legacy catalog).  Signals IO-ERROR [58030] on a 1-3 byte truncated ta
       (stmt-drop-table-p stmt)
       (stmt-create-index-p stmt) (stmt-drop-index-p stmt)
       (stmt-create-view-p stmt) (stmt-drop-view-p stmt)
+      (stmt-create-schema-p stmt)
       (%stmt-create-type-p stmt) (%stmt-drop-type-p stmt)
       (%stmt-create-domain-p stmt) (%stmt-drop-domain-p stmt)
       (asql.sql::stmt-attach-partition-p stmt)
@@ -3107,6 +3109,7 @@ containing only resolved permanent target names when mixed."
                      ((stmt-create-virtual-table-p stmt) (exec-create-virtual-table db stmt))
                      ((stmt-create-view-p stmt) (exec-create-view db stmt))
                      ((stmt-drop-view-p stmt) (exec-drop-view db stmt))
+                     ((stmt-create-schema-p stmt) (exec-create-schema db stmt))
                      ((%stmt-create-type-p stmt)
                       (unless (postgres-dialect-p)
                         (error 'sql-unsupported-error
@@ -4248,7 +4251,8 @@ TEMP views, and TEMP autoinc entries.  Delegates permanent tables to ddl.lisp."
       (setf (attached-schema-indexes sc) (make-hash-table :test 'equal))))
 
 (defun db-tables-for (db name)
-  "The table hash an object named NAME lives in: its ATTACHed schema or main.
+  "The table hash an object named NAME lives in: its ATTACHed schema, a
+registered PostgreSQL schema (stored in main under its qualified key), or main.
 An unknown schema qualifier is refused loudly (SQLite's unknown database)."
   (multiple-value-bind (schema base) (db-schema-qualifier name)
     (declare (ignore base))
@@ -4257,6 +4261,10 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
         ((null ns) (asql-db-tables db))
         (t (let ((sc (attached-schema db ns)))
              (cond (sc (%attached-tables sc))
+                   ((and (postgres-dialect-p)
+                         (fboundp 'schema-exists-p)
+                         (funcall 'schema-exists-p db ns))
+                    (asql-db-tables db))
                    (t (error 'sql-runtime-error :code "HY000"
                              :message (format nil "unknown database ~A" schema))))))))))
 
@@ -4279,7 +4287,8 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
           (asql-db-indexes db)))))
 
 (defun find-table (db name)
-  "The table NAME names (schema-qualified through an ATTACHed schema or main)."
+  "The table NAME names (schema-qualified through an ATTACHed schema, a
+registered PostgreSQL schema, or main)."
   (when (stringp name)
     (multiple-value-bind (schema base) (db-schema-qualifier name)
       (let ((ns (db-normal-schema-name schema)))
@@ -4288,7 +4297,10 @@ An unknown schema qualifier is refused loudly (SQLite's unknown database)."
           (t (let ((sc (attached-schema db ns)))
                (cond (sc (let ((ht (attached-schema-tables sc)))
                            (and ht (gethash (concatenate 'string ns "." base) ht))))
-                     (t (gethash name (asql-db-tables db)))))))))))
+                     (t (or (gethash name (asql-db-tables db))
+                            (and (postgres-dialect-p)
+                                 (gethash (concatenate 'string ns "." base)
+                                          (asql-db-tables db)))))))))))))
 
 (defun exec-attach (db stmt params)
   "ATTACH [DATABASE] target AS name: delegates to EXEC-ATTACH-IMPL when loaded;
@@ -5722,3 +5734,258 @@ Returns (VALUES updated-infos clean-uniques)."
                     (%invalidate-index-flags-cache))))))))
       (unless temp (db-mark-schema-dirty db))
       (make-exec-result :command-p t :tag "CREATE TABLE")))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; PostgreSQL CREATE SCHEMA (Wave 46 S223)
+;;;; ---------------------------------------------------------------------------
+
+(defun %schema-helpers-available-p ()
+  "True when S222's schema catalog helpers (REGISTER-SCHEMA and SCHEMA-EXISTS-P)
+and a usable catalog snapshot/restore pair for the active
+*DB-TYPE-CATALOG-LOCK* ownership state are bound."
+  (and (fboundp 'register-schema)
+       (fboundp 'schema-exists-p)
+       (%inherits-snapshot-pair-available-p)))
+
+(defun %require-schema-helpers ()
+  "Fail explicitly before mutating state if S222 schema catalog helpers or
+snapshot/restore hooks are missing or only partially loaded."
+  (unless (%schema-helpers-available-p)
+    (error 'sql-unsupported-error
+           :message "schema catalog helpers are incomplete or unavailable")))
+
+(defun %schema-qualify-name (schema-lc name)
+  "Qualify unqualified NAME with SCHEMA-LC prefix (`schema.name').
+Already schema-qualified names, non-strings, and objects in `public'/`main'
+are returned unchanged."
+  (if (and (stringp name)
+           (> (length name) 0)
+           (not (%sql-name-has-dot-p name))
+           (db-normal-schema-name schema-lc))
+      (concatenate 'string schema-lc "." name)
+      name))
+
+(defun %schema-qualify-fk-def (schema-lc fk)
+  "Return a fresh FK-DEF copy with unqualified PARENT qualified by SCHEMA-LC,
+without mutating FK."
+  (if (and (fk-def-p fk)
+           (stringp (asql.sql::fk-def-parent fk))
+           (not (%sql-name-has-dot-p (asql.sql::fk-def-parent fk)))
+           (db-normal-schema-name schema-lc))
+      (let ((nfk (asql.sql::copy-fk-def fk)))
+        (setf (asql.sql::fk-def-parent nfk)
+              (%schema-qualify-name schema-lc (asql.sql::fk-def-parent fk)))
+        nfk)
+      fk))
+
+(defun %schema-qualify-col-def (schema-lc cd)
+  "Return a COL-DEF copy with unqualified FK REFERENCES qualified by SCHEMA-LC,
+without mutating CD or its FK-DEF entries."
+  (if (col-def-p cd)
+      (let ((refs (col-def-references cd)))
+        (if (and refs (db-normal-schema-name schema-lc)
+                 (some (lambda (fk)
+                         (and (fk-def-p fk)
+                              (stringp (asql.sql::fk-def-parent fk))
+                              (not (%sql-name-has-dot-p (asql.sql::fk-def-parent fk)))))
+                       refs))
+            (let ((ncd (asql.sql::copy-col-def cd)))
+              (setf (col-def-references ncd)
+                    (mapcar (lambda (fk) (%schema-qualify-fk-def schema-lc fk)) refs))
+              ncd)
+            cd))
+      cd))
+
+(defun %schema-qualify-element (schema-lc el)
+  "Return a fresh copy of schema element AST EL with unqualified object and
+reference names qualified by SCHEMA-LC, without mutating EL.
+Signals SQLSTATE 42601 for statements that are not valid CREATE SCHEMA elements."
+  (cond
+    ((stmt-create-table-p el)
+     (let ((copy (asql.sql::copy-stmt-create-table el))
+           (temp (stmt-create-table-temp el)))
+       (unless temp
+         (setf (stmt-create-table-name copy)
+               (%schema-qualify-name schema-lc (stmt-create-table-name el)))
+         (setf (stmt-create-table-columns copy)
+               (mapcar (lambda (cd) (%schema-qualify-col-def schema-lc cd))
+                       (stmt-create-table-columns el)))
+         (when (asql.sql::stmt-create-table-foreign-keys el)
+           (setf (asql.sql::stmt-create-table-foreign-keys copy)
+                 (mapcar (lambda (entry)
+                           (if (and (consp entry) (fk-def-p (second entry)))
+                               (list (first entry)
+                                     (%schema-qualify-fk-def schema-lc (second entry)))
+                               entry))
+                         (asql.sql::stmt-create-table-foreign-keys el))))
+         (when (asql.sql::stmt-create-table-partition-of el)
+           (setf (asql.sql::stmt-create-table-partition-of copy)
+                 (%schema-qualify-name schema-lc
+                                       (asql.sql::stmt-create-table-partition-of el))))
+         (let ((inh (%stmt-create-table-inherits el)))
+           (when (and inh (fboundp '(setf asql.sql::stmt-create-table-inherits)))
+             (funcall (fdefinition '(setf asql.sql::stmt-create-table-inherits))
+                      (mapcar (lambda (p) (%schema-qualify-name schema-lc p)) inh)
+                      copy))))
+       copy))
+    ((stmt-create-table-as-p el)
+     (let ((copy (asql.sql::copy-stmt-create-table-as el)))
+       (unless (stmt-create-table-as-temp el)
+         (setf (stmt-create-table-as-name copy)
+               (%schema-qualify-name schema-lc (stmt-create-table-as-name el))))
+       copy))
+    ((stmt-create-view-p el)
+     (let ((copy (asql.sql::copy-stmt-create-view el)))
+       (unless (stmt-create-view-temp el)
+         (setf (stmt-create-view-name copy)
+               (%schema-qualify-name schema-lc (stmt-create-view-name el))))
+       copy))
+    ((stmt-create-index-p el)
+     (let ((copy (asql.sql::copy-stmt-create-index el)))
+       (setf (stmt-create-index-name copy)
+             (%schema-qualify-name schema-lc (stmt-create-index-name el)))
+       (setf (stmt-create-index-table copy)
+             (%schema-qualify-name schema-lc (stmt-create-index-table el)))
+       copy))
+    ((stmt-create-trigger-p el)
+     (let ((copy (asql.sql::copy-stmt-create-trigger el)))
+       (unless (stmt-create-trigger-temp el)
+         (setf (stmt-create-trigger-name copy)
+               (%schema-qualify-name schema-lc (stmt-create-trigger-name el)))
+         (setf (stmt-create-trigger-table copy)
+               (%schema-qualify-name schema-lc (stmt-create-trigger-table el))))
+       copy))
+    (t
+     (error 'sql-runtime-error :code "42601"
+            :message (format nil "unsupported element in CREATE SCHEMA: ~S" el)))))
+
+(defun %snapshot-ht-for-undo (ht)
+  "Return a rollback closure that restores hash table HT's exact entries while
+preserving HT object identity (for DB-ISOLATED-P and shared catalog refs)."
+  (let ((saved (make-hash-table :test (hash-table-test ht)
+                                :size (hash-table-count ht))))
+    (maphash (lambda (k v) (setf (gethash k saved) v)) ht)
+    (lambda ()
+      (clrhash ht)
+      (maphash (lambda (k v) (setf (gethash k ht) v)) saved))))
+
+(defun %capture-schema-undo-ops (db)
+  "Capture rollback closures covering all catalog hash tables and dirty/sequence
+flags that CREATE SCHEMA elements may mutate."
+  (let* ((shared (asql-db-shared db))
+         (use-shared (and shared (not (db-isolated-p db))))
+         (views-owner (if use-shared shared db))
+         (triggers-owner (if use-shared shared db))
+         (orig-tables (asql-db-tables db))
+         (orig-indexes (asql-db-indexes db))
+         (orig-views (asql-db-views views-owner))
+         (orig-triggers (asql-db-triggers triggers-owner))
+         (orig-temp-tables (asql-db-temp-tables db))
+         (orig-temp-indexes (asql-db-temp-indexes db))
+         (orig-temp-views (asql-db-temp-views db))
+         (orig-temp-triggers (asql-db-temp-triggers db))
+         (orig-schema-dirty (asql-db-schema-dirty db))
+         (orig-dirty-struct (asql-db-dirty-structural-p db))
+         (orig-dirty-rows (asql-db-dirty-rows db))
+         (orig-dirty-rows-cnt (asql-db-dirty-rows-count db))
+         (orig-index-seq (asql-db-index-seq db))
+         (orig-trigger-seq (asql-db-trigger-seq db))
+         (orig-sh-schema-dirty (and use-shared (asql-db-schema-dirty shared)))
+         (orig-sh-dirty-struct (and use-shared (asql-db-dirty-structural-p shared)))
+         (orig-sh-dirty-rows (and use-shared (asql-db-dirty-rows shared)))
+         (orig-sh-dirty-rows-cnt (and use-shared (asql-db-dirty-rows-count shared)))
+         (ops nil))
+    (push (if orig-tables
+              (%snapshot-ht-for-undo orig-tables)
+              (lambda () (setf (asql-db-tables db) nil)))
+          ops)
+    (push (if orig-indexes
+              (%snapshot-ht-for-undo orig-indexes)
+              (lambda () (setf (asql-db-indexes db) nil)))
+          ops)
+    (push (if orig-views
+              (%snapshot-ht-for-undo orig-views)
+              (lambda () (setf (asql-db-views views-owner) nil)))
+          ops)
+    (push (if orig-triggers
+              (%snapshot-ht-for-undo orig-triggers)
+              (lambda () (setf (asql-db-triggers triggers-owner) nil)))
+          ops)
+    (push (if orig-temp-tables
+              (%snapshot-ht-for-undo orig-temp-tables)
+              (lambda () (setf (asql-db-temp-tables db) nil)))
+          ops)
+    (push (if orig-temp-indexes
+              (%snapshot-ht-for-undo orig-temp-indexes)
+              (lambda () (setf (asql-db-temp-indexes db) nil)))
+          ops)
+    (push (if orig-temp-views
+              (%snapshot-ht-for-undo orig-temp-views)
+              (lambda () (setf (asql-db-temp-views db) nil)))
+          ops)
+    (push (if orig-temp-triggers
+              (%snapshot-ht-for-undo orig-temp-triggers)
+              (lambda () (setf (asql-db-temp-triggers db) nil)))
+          ops)
+    (push (lambda ()
+            (setf (asql-db-schema-dirty db) orig-schema-dirty
+                  (asql-db-dirty-structural-p db) orig-dirty-struct
+                  (asql-db-dirty-rows db) orig-dirty-rows
+                  (asql-db-dirty-rows-count db) orig-dirty-rows-cnt
+                  (asql-db-index-seq db) orig-index-seq
+                  (asql-db-trigger-seq db) orig-trigger-seq)
+            (when use-shared
+              (setf (asql-db-schema-dirty shared) orig-sh-schema-dirty
+                    (asql-db-dirty-structural-p shared) orig-sh-dirty-struct
+                    (asql-db-dirty-rows shared) orig-sh-dirty-rows
+                    (asql-db-dirty-rows-count shared) orig-sh-dirty-rows-cnt)))
+          ops)
+    ops))
+
+(defun exec-create-schema (db stmt)
+  "Execute PostgreSQL CREATE SCHEMA [IF NOT EXISTS] [name] [AUTHORIZATION role]
+[schema_element ...].  Atomically registers the schema and runs inline DDL
+elements with unqualified names qualified to `<schema>.'; on any failure,
+rolls back the schema catalog entry and all objects created in this call."
+  (unless (postgres-dialect-p)
+    (error 'sql-unsupported-error
+           :message "CREATE SCHEMA is only supported in PostgreSQL dialect"))
+  (%require-schema-helpers)
+  (let* ((raw-name (stmt-create-schema-name stmt))
+         (auth (stmt-create-schema-authorization stmt))
+         (if-not-exists (stmt-create-schema-if-not-exists stmt))
+         (elements (stmt-create-schema-elements stmt))
+         (schema-name (or raw-name auth)))
+    (unless (and (stringp schema-name) (> (length (pg-trim-ws schema-name)) 0))
+      (error 'sql-runtime-error :code "42601"
+             :message "schema name or AUTHORIZATION role is required"))
+    (let* ((schema-lc (string-downcase (pg-trim-ws schema-name)))
+           (pre-exists-p (funcall 'schema-exists-p db schema-lc)))
+      (when (and pre-exists-p if-not-exists)
+        (return-from exec-create-schema
+          (make-exec-result :command-p t :tag "CREATE SCHEMA")))
+      (multiple-value-bind (type-snap take-type-snap)
+          (%safe-type-catalog-snapshot db)
+        (let ((undo-ops (%capture-schema-undo-ops db))
+              (ok nil))
+          (unwind-protect
+               (progn
+                 (funcall 'register-schema db schema-lc
+                          :if-not-exists if-not-exists
+                          :authorization auth)
+                 (when (and pre-exists-p (not if-not-exists))
+                   (error 'sql-runtime-error :code "42P06"
+                          :message (format nil "schema \"~A\" already exists" schema-lc)))
+                 (dolist (el elements)
+                   (exec-statement-1 db (%schema-qualify-element schema-lc el) nil))
+                 (db-mark-schema-dirty db)
+                 (setq ok t))
+            (unless ok
+              (dolist (undo undo-ops)
+                (handler-case (funcall undo) (error () nil)))
+              (when take-type-snap
+                (handler-case (%safe-type-catalog-restore db type-snap)
+                  (error () nil)))
+              (handler-case (%invalidate-index-flags-cache) (error () nil))
+              (handler-case (clrhash *prepared-insert-cache*) (error () nil))))))
+      (make-exec-result :command-p t :tag "CREATE SCHEMA"))))
