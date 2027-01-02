@@ -2554,6 +2554,16 @@ malformed steps."
         (k (second step))
         (hi (third step))
         (str-k (fourth step)))
+    (unless (or (eq slice-p t) (null slice-p))
+      (error 'sql-runtime-error :code "42601"
+             :message "malformed subscript slice flag in INSERT column target"))
+    (when (null slice-p)
+      (when (null k)
+        (error 'sql-runtime-error :code "42601"
+               :message "missing subscript expression in INSERT column target"))
+      (when hi
+        (error 'sql-runtime-error :code "42601"
+               :message "unexpected upper bound on non-slice subscript in INSERT column target")))
     (when (and (not str-k)
                (or (and (not slice-p) (lit-expr-p k) (stringp (lit-expr-value k)))
                    (and slice-p
@@ -2592,6 +2602,9 @@ malformed steps."
                                         (%pg-pretty-type-name ct)
                                         (string-downcase ct)))))
           (dolist (k spec)
+            (when (null k)
+              (error 'sql-runtime-error :code "42601"
+                     :message "missing subscript key expression in INSERT column target"))
             (when (and (lit-expr-p k) (floatp (lit-expr-value k)))
               (error 'sql-runtime-error :code "42804"
                      :message "cannot subscript type jsonb because key is not integer or text"))))
@@ -2681,7 +2694,7 @@ text keys on array columns, and 22004 for NULL keys."
                          (push lv bounds)
                          (push hv bounds))
                        (let ((iv (eval-expr lo ec)))
-                         (push iv bounds)
+                         (push 1 bounds)
                          (push iv bounds)))))
                (%pg-array-slice-set (list* base-val rhs-val (nreverse bounds)))))
             (t

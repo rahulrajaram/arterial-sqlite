@@ -247,6 +247,11 @@ class TestPgW50S247Engine(unittest.TestCase):
     (let ((s8 (mk-ins-sel "t" (list "id" (sub-arr "b" (list nil (lit 3) nil)))
                           "SELECT 8, 333")))
       (capture "s8" (lambda () (exec-statement db s8 nil))))
+    ;; Mixed scalar+slice multidimensional target: PG 17.12 treats a[2][1:2] as a[1:2][1:2]
+    (let ((s9 (mk-ins "t" (list "id"
+                                (sub-arr "m" (list nil (lit 2) nil) (list t (lit 1) (lit 2))))
+                      (list (list (lit 9) (lit "{{10,20},{30,40}}"))))))
+      (capture "s9" (lambda () (exec-statement db s9 nil))))
     ;; Repeated prepared $1, $2 execution must NOT cache plain plan in *prepared-insert-cache*
     (ex "CREATE TABLE p2 (id int PRIMARY KEY, a int[])")
     (let ((sp (mk-ins "p2" (list "id" (sub-arr "a" (list nil (lit 2) nil)))
@@ -268,6 +273,7 @@ class TestPgW50S247Engine(unittest.TestCase):
         self.assertEqual(kv["s6"], "OK:INSERT 0 1")
         self.assertEqual(kv["s7"], "OK:INSERT 0 1")
         self.assertEqual(kv["s8"], "OK:INSERT 0 1")
+        self.assertEqual(kv["s9"], "OK:INSERT 0 1")
         self.assertEqual(kv["p2_cached"], "NIL")
         self.assertEqual(
             kv["rows"],
@@ -278,7 +284,8 @@ class TestPgW50S247Engine(unittest.TestCase):
             "5,NULL,{10,20,30},{{4,5}},NULL;"
             '6,NULL,{10,20,30},NULL,{"x": 1, "y": {"z": 2}};'
             '7,NULL,{10,20,30},NULL,["hi"];'
-            "8,NULL,{10,20,333},NULL,NULL",
+            "8,NULL,{10,20,333},NULL,NULL;"
+            "9,NULL,{10,20,30},{{10,20},{30,40}},NULL",
         )
         self.assertEqual(kv["p2"], "1,[2:2]={10};2,[2:2]={20}")
 
@@ -308,6 +315,14 @@ class TestPgW50S247Engine(unittest.TestCase):
         (lambda () (resolve-insert-columns tbl (list (list :subscript "a" :bogus (list (list nil (lit 1) nil)))))))
       (capture "bad_step"
         (lambda () (resolve-insert-columns tbl (list (sub-arr "a" (list nil (lit 1)))))))
+      (capture "bad_slice_flag"
+        (lambda () (resolve-insert-columns tbl (list (sub-arr "a" (list :yes (lit 1) nil))))))
+      (capture "bad_nil_idx"
+        (lambda () (resolve-insert-columns tbl (list (sub-arr "a" (list nil nil nil))))))
+      (capture "bad_unexp_hi"
+        (lambda () (resolve-insert-columns tbl (list (sub-arr "a" (list nil (lit 1) (lit 2)))))))
+      (capture "bad_jb_nil_key"
+        (lambda () (resolve-insert-columns tbl (list (sub-jb "j" nil)))))
       ;; JSONB slice / float key / text key on int[] -> 42804
       (capture "jb_slice"
         (lambda () (resolve-insert-columns tbl (list (sub-arr "j" (list t (lit 0) (lit 1)))))))
@@ -344,6 +359,10 @@ class TestPgW50S247Engine(unittest.TestCase):
         self.assertTrue(kv["bad_form"].startswith("ERR:42601:"), kv["bad_form"])
         self.assertTrue(kv["bad_kind"].startswith("ERR:42601:"), kv["bad_kind"])
         self.assertTrue(kv["bad_step"].startswith("ERR:42601:"), kv["bad_step"])
+        self.assertTrue(kv["bad_slice_flag"].startswith("ERR:42601:"), kv["bad_slice_flag"])
+        self.assertTrue(kv["bad_nil_idx"].startswith("ERR:42601:"), kv["bad_nil_idx"])
+        self.assertTrue(kv["bad_unexp_hi"].startswith("ERR:42601:"), kv["bad_unexp_hi"])
+        self.assertTrue(kv["bad_jb_nil_key"].startswith("ERR:42601:"), kv["bad_jb_nil_key"])
         self.assertTrue(kv["jb_slice"].startswith("ERR:42804:"), kv["jb_slice"])
         self.assertTrue(kv["jb_float"].startswith("ERR:42804:"), kv["jb_float"])
         self.assertTrue(kv["arr_text"].startswith("ERR:42804:"), kv["arr_text"])
